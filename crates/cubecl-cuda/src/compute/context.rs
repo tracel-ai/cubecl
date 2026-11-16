@@ -96,6 +96,9 @@ impl CudaContext {
 
     /// Switches the current CUDA context to this context.
     pub fn unsafe_set_current(&self) -> Result<(), DriverError> {
+        if cudarc::driver::result::ctx::get_current()? == Some(self.retained.context()) {
+            return Ok(());
+        }
         // SAFETY: `self.retained` keeps the context alive for as long as `self` is.
         unsafe { cudarc::driver::result::ctx::set_current(self.retained.context()) }
     }
