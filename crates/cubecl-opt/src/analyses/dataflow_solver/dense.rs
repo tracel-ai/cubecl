@@ -107,6 +107,7 @@ impl<T: LatticeValue> AnalysisState for DenseLattice<T> {
 
 pub trait DenseForwardDataflowAnalysis: Sized + 'static {
     type LatticeValue: LatticeValue;
+    const NEEDS_EQUIVALENT_LATTICE_ANCHORS: bool = false;
 
     fn on_load(&self, solver: &mut DataflowSolver) {
         let _ = solver;
@@ -295,6 +296,9 @@ impl<T: DenseForwardDataflowAnalysis> DataflowAnalysis for DenseForward<T> {
         ctx: &Context,
         root: Ptr<Operation>,
     ) {
+        if !T::NEEDS_EQUIVALENT_LATTICE_ANCHORS {
+            return;
+        }
         walk_op(
             ctx,
             &mut (self, solver),
@@ -606,6 +610,7 @@ impl<T: DenseForwardDataflowAnalysis> DenseForward<T> {
 
 pub trait DenseBackwardDataflowAnalysis: Sized + 'static {
     type LatticeValue: LatticeValue;
+    const NEEDS_EQUIVALENT_LATTICE_ANCHORS: bool = false;
 
     fn on_load(&self, solver: &mut DataflowSolver) {
         let _ = solver;
@@ -834,6 +839,9 @@ impl<T: DenseBackwardDataflowAnalysis> DataflowAnalysis for DenseBackward<T> {
         ctx: &Context,
         root: Ptr<Operation>,
     ) {
+        if !T::NEEDS_EQUIVALENT_LATTICE_ANCHORS {
+            return;
+        }
         walk_op(
             ctx,
             &mut (self, solver),
