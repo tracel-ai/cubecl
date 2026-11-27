@@ -3,6 +3,7 @@
 use core::f64::consts::PI;
 use cubecl_runtime::runtime::Runtime;
 
+use alloc::vec::Vec;
 use core::fmt::Display;
 
 use crate::{self as cubecl, as_type};
@@ -1378,6 +1379,154 @@ pub fn test_non_finite_constants<
     }
 }
 
+#[derive(CubeType, Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum HalfFunction {
+    Exp,
+    Exp2,
+    Ln,
+    Sin,
+    Cos,
+    Tan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asin,
+    Acos,
+    Atan,
+    Asinh,
+    Acosh,
+    Atanh,
+    Atan2,
+    Powf,
+}
+
+#[cube(launch_unchecked)]
+fn half_function_kernel<F: Float, N: Size>(
+    lhs: &[Vector<F, N>],
+    rhs: &[Vector<F, N>],
+    output: &mut [Vector<F, N>],
+    #[comptime] function: HalfFunction,
+) {
+    if ABSOLUTE_POS < lhs.len() {
+        let x = lhs[ABSOLUTE_POS];
+        output[ABSOLUTE_POS] = match function {
+            HalfFunction::Exp => x.exp(),
+            HalfFunction::Exp2 => x.exp2(),
+            HalfFunction::Ln => x.ln(),
+            HalfFunction::Sin => x.sin(),
+            HalfFunction::Cos => x.cos(),
+            HalfFunction::Tan => x.tan(),
+            HalfFunction::Sinh => x.sinh(),
+            HalfFunction::Cosh => x.cosh(),
+            HalfFunction::Tanh => x.tanh(),
+            HalfFunction::Asin => x.asin(),
+            HalfFunction::Acos => x.acos(),
+            HalfFunction::Atan => x.atan(),
+            HalfFunction::Asinh => x.asinh(),
+            HalfFunction::Acosh => x.acosh(),
+            HalfFunction::Atanh => x.atanh(),
+            HalfFunction::Atan2 => x.atan2(rhs[ABSOLUTE_POS]),
+            HalfFunction::Powf => x.powf(rhs[ABSOLUTE_POS]),
+        };
+    }
+}
+
+/// The bits of a 16-bit float, ordered as its value is, so that adjacent values differ by one.
+fn ordered_half_bits<F: CubeElement>(value: F) -> i32 {
+    let bytes = F::as_bytes(core::slice::from_ref(&value));
+    let bits = u16::from_le_bytes([bytes[0], bytes[1]]) as i32;
+    if bits & 0x8000 != 0 {
+        -(bits & 0x7fff)
+    } else {
+        bits
+    }
+}
+
+/// Transcendental functions of `f16` and `bf16` are within one ulp of the exact value rounded once
+/// to the half type, as when they are evaluated in `f32`. The inputs include those where some
+/// drivers' half-precision builtins are far off, such as Intel's `tanh(1e-4) = 0`.
+pub fn test_half_functions_round_once<
+    R: Runtime,
+    F: Float + num_traits::Float + CubeElement + Display,
+>(
+    client: Client,
+) {
+    if core::mem::size_of::<F>() != 2 {
+        return;
+    }
+    let half = |value: f64| <F as num_traits::NumCast>::from(value).unwrap();
+
+    #[rustfmt::skip]
+    let cases: &[(HalfFunction, &[f64], &[f64], fn(f64, f64) -> f64)] = &[
+        (HalfFunction::Exp, &[-10.0, -3.3, 0.7, 10.5], &[], |x, _| x.exp()),
+        (HalfFunction::Exp2, &[-12.3, -0.5, 3.7, 15.5], &[], |x, _| x.exp2()),
+        (HalfFunction::Ln, &[1e-3, 0.3, 1.7, 99.0], &[], |x, _| x.ln()),
+        (HalfFunction::Sin, &[-6.285, -3.0, 0.1, 6.0], &[], |x, _| x.sin()),
+        (HalfFunction::Cos, &[-4.711, -1.57, 0.5, 6.2], &[], |x, _| x.cos()),
+        (HalfFunction::Tan, &[-1.2, 0.3, 1.0, 1.5], &[], |x, _| x.tan()),
+        (HalfFunction::Sinh, &[-5.0, 1e-3, 0.5, 3.0], &[], |x, _| x.sinh()),
+        (HalfFunction::Cosh, &[-5.0, 0.25, 2.0, 9.0], &[], |x, _| x.cosh()),
+        (HalfFunction::Tanh, &[1e-4, -4e-4, 2.23e-3, -1.5], &[], |x, _| x.tanh()),
+        (HalfFunction::Asin, &[-0.9, 0.25, 0.5, 0.99], &[], |x, _| x.asin()),
+        (HalfFunction::Acos, &[-0.9, 0.0, 0.5, 0.99], &[], |x, _| x.acos()),
+        (HalfFunction::Atan, &[-20.0, -0.5, 1e-3, 3.0], &[], |x, _| x.atan()),
+        (HalfFunction::Asinh, &[-10.0, 1e-3, 0.5, 100.0], &[], |x, _| x.asinh()),
+        (HalfFunction::Acosh, &[1.01, 1.5, 10.0, 1000.0], &[], |x, _| x.acosh()),
+        (HalfFunction::Atanh, &[-0.9, 1e-3, 0.5, 0.99], &[], |x, _| x.atanh()),
+        (HalfFunction::Atan2, &[1.0, -0.5, 3.0, -2.0], &[2.0, -1.5, -0.25, 0.75], |y, x| y.atan2(x)),
+        (HalfFunction::Powf, &[2.5, 0.7, 10.0, 1.5], &[3.3, 0.5, -2.2, 7.0], |x, y| x.powf(y)),
+    ];
+
+    let mut failures = Vec::new();
+    for &(function, lhs, rhs, exact) in cases {
+        let binary = !rhs.is_empty();
+        let lhs: Vec<F> = lhs.iter().map(|&x| half(x)).collect();
+        let rhs: Vec<F> = match rhs.is_empty() {
+            true => lhs.clone(),
+            false => rhs.iter().map(|&x| half(x)).collect(),
+        };
+        let expected: Vec<F> = lhs
+            .iter()
+            .zip(&rhs)
+            .map(|(x, y)| half(exact(x.to_f64().unwrap(), y.to_f64().unwrap())))
+            .collect();
+
+        for vector_size in [1, 4] {
+            let len = lhs.len();
+            let output = client.empty(len * core::mem::size_of::<F>());
+            unsafe {
+                half_function_kernel::launch_unchecked::<F>(
+                    &client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d((len / vector_size) as u32),
+                    vector_size,
+                    BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&lhs)), len),
+                    BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&rhs)), len),
+                    BufferArg::from_raw_parts(output.clone(), len),
+                    function,
+                )
+            };
+            let actual = client.read_one_unchecked(output);
+            let actual = F::from_bytes(&actual);
+
+            for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                let ulps = ordered_half_bits(a).abs_diff(ordered_half_bits(e));
+                if ulps > 1 {
+                    let operands = match binary {
+                        true => alloc::format!("{}, {}", lhs[i], rhs[i]),
+                        false => alloc::format!("{}", lhs[i]),
+                    };
+                    failures.push(alloc::format!(
+                        "{function:?}({operands}) with vector size {vector_size} is {a}, \
+                         expected {e} ({ulps} ulp off)"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_unary {
@@ -1433,6 +1582,7 @@ macro_rules! testgen_unary {
             add_test!(test_trunc);
             add_test!(test_is_nan);
             add_test!(test_is_inf);
+            add_test!(test_half_functions_round_once);
 
             #[$crate::runtime_tests::test_log::test]
             fn test_expm1_f32() {
