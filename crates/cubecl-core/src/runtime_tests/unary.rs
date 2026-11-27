@@ -532,6 +532,25 @@ test_unary_impl!(test_tanh, F, Vector::tanh, [
     }
 ]);
 
+// `tanh` is `±1` for large `|x|` in every float type, never NaN, also past where `e^|x|`
+// overflows (88.7 in `f32`, 11.1 in `f16`). NaN stays NaN.
+test_unary_impl!(test_tanh_large, F, Vector::tanh, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 15., 30., 89., 1000., f64::INFINITY, -15., -30., -89.,
+            -1000., f64::NEG_INFINITY, f64::NAN, 4.],
+        expected: as_type![F: 1., 1., 1., 1., 1., -1., -1., -1., -1., -1., f64::NAN, 0.999_329_3]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 15., 30., 89., 1000., f64::INFINITY, -15., -30., -89.,
+            -1000., f64::NEG_INFINITY, f64::NAN, 4.],
+        expected: as_type![F: 1., 1., 1., 1., 1., -1., -1., -1., -1., -1., f64::NAN, 0.999_329_3]
+    }
+], 1e-3);
+
 test_unary_impl!(test_exp, F, Vector::exp, [
     {
         input_vectorization: 1,
@@ -1331,6 +1350,7 @@ macro_rules! testgen_unary {
             add_test!(test_sinh);
             add_test!(test_cosh);
             add_test!(test_tanh);
+            add_test!(test_tanh_large);
             add_test!(test_exp);
             add_test!(test_exp2);
             add_test!(test_ln);
