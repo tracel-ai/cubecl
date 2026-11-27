@@ -201,7 +201,7 @@ impl LowerOp for SModFloorOp {
 }
 lower_binop!(FModFloorOp, f_mod_floor);
 
-lower_unop!(TanhOp, safe_tanh, |_, _| cfg!(target_os = "macos"));
+lower_unop!(TanhOp, safe_tanh);
 
 /// use the simple version because otherwise we'd get an infinite lowering loop
 #[cube]
@@ -213,10 +213,23 @@ fn simple_tanh<T: Float, N: Size>(input: Vector<T, N>) -> Vector<T, N> {
     })
 }
 
+/// `tanh` with `±1` past the magnitude where it rounds to `±1` in `T`. Some drivers evaluate
+/// `tanh` as `(e^x - e^-x) / (e^x + e^-x)`, which is NaN once `e^|x|` overflows: Intel's DX12
+/// driver from `|x| = 89` in `f32`, and Metal from `43`.
 #[cube]
 fn safe_tanh<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
-    let threshold = Vector::new(T::new(43.0));
-    select(x > threshold, Vector::one(), simple_tanh(x))
+    // `1 - tanh(x) ≈ 2e^(-2x)` is below half an ulp of `1` from about 4.5 in `f16`, 9 in `f32`
+    // and 19.1 in `f64`, each below where `e^x` overflows.
+    let size = T::size().comptime();
+    let threshold = comptime![match size {
+        2 => 5.0,
+        4 => 10.0,
+        _ => 20.0,
+    }];
+    let threshold = Vector::new(T::new(threshold));
+    let one = Vector::one();
+    let tanh = select(x > threshold, one, simple_tanh(x));
+    select(x < -threshold, -one, tanh)
 }
 
 define_scalar!(UInt);
