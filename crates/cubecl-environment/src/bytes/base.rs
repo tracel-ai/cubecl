@@ -24,9 +24,75 @@ use core::{
 /// The first `len` bytes of the allocation are guaranteed to be initialized. Accessing bytes beyond `len` is undefined behavior unless explicitly initialized.
 pub struct Bytes {
     /// The buffer used to store data.
-    controller: Box<dyn AllocationController>,
+    controller: BytesController,
     /// The length of data actually used and initialized in the current buffer.
     len: usize,
+}
+
+/// The controller of a [`Bytes`].
+///
+/// Memory from the global allocator or from a [`BufferAllocator`] keeps its controller inline, so
+/// such a buffer costs one allocation, of its memory, and none from the global allocator for the
+/// controller. A user of a [`BufferAllocator`] may have no global heap to spare. Every other
+/// controller is boxed.
+enum BytesController {
+    Native(NativeAllocationController),
+    Allocator(AllocatorController),
+    Other(Box<dyn AllocationController>),
+}
+
+impl BytesController {
+    /// Allocates `capacity` uninitialized bytes in the same memory as this controller, rounding
+    /// `capacity` up to a multiple of `align`.
+    ///
+    /// When the memory of this controller has no allocator of its own, the memory comes from the
+    /// global allocator.
+    fn allocate_like(&self, capacity: usize, align: usize) -> Result<Self, AllocationError> {
+        let capacity = capacity.next_multiple_of(align);
+        match self {
+            Self::Native(controller) => controller.alloc_sibling(capacity, align).map(Self::Native),
+            Self::Allocator(controller) => controller
+                .alloc_sibling(capacity, align)
+                .map(Self::Allocator),
+            Self::Other(controller) => match controller.alloc_like(capacity, align) {
+                Some(controller) => controller.map(Self::Other),
+                None => NativeAllocationController::alloc_with_capacity(Global, capacity, align)
+                    .map(Self::Native),
+            },
+        }
+    }
+
+    /// Copies `data` into a new allocation in the same memory as this controller.
+    fn copy_like(&self, data: &[u8], align: usize) -> Result<Self, AllocationError> {
+        let mut controller = self.allocate_like(data.len(), align)?;
+        // SAFETY: Only initialized bytes are written.
+        let memory = unsafe { controller.memory_mut(AccessPolicy::default()) }
+            .expect("a new allocation is always host-resident");
+        write_init(&mut memory[..data.len()], data);
+        Ok(controller)
+    }
+}
+
+impl Deref for BytesController {
+    type Target = dyn AllocationController;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Native(controller) => controller,
+            Self::Allocator(controller) => controller,
+            Self::Other(controller) => &**controller,
+        }
+    }
+}
+
+impl DerefMut for BytesController {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Native(controller) => controller,
+            Self::Allocator(controller) => controller,
+            Self::Other(controller) => &mut **controller,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +496,7 @@ impl Bytes {
         let controller = SharedAllocationController::new(Arc::new(self), 0, len);
 
         Self {
-            controller: Box::new(controller),
+            controller: BytesController::Other(Box::new(controller)),
             len,
         }
     }
@@ -458,7 +524,7 @@ impl Bytes {
         let controller = crate::bytes::file::FileAllocationController::new(file, size, offset);
 
         Self {
-            controller: Box::new(controller),
+            controller: BytesController::Other(Box::new(controller)),
             len: size as usize,
         }
     }
@@ -475,7 +541,7 @@ impl Bytes {
         let controller = crate::bytes::file::FileAllocationController::opened(file, path, size);
 
         Self {
-            controller: Box::new(controller),
+            controller: BytesController::Other(Box::new(controller)),
             len: size as usize,
         }
     }
@@ -518,7 +584,7 @@ impl Bytes {
             crate::bytes::shared::SharedBytesAllocationController::new(bytes, property);
 
         Self {
-            controller: Box::new(controller),
+            controller: BytesController::Other(Box::new(controller)),
             len,
         }
     }
@@ -540,7 +606,7 @@ impl Bytes {
         );
 
         Self {
-            controller: Box::new(controller),
+            controller: BytesController::Other(Box::new(controller)),
             len,
         }
     }
@@ -566,7 +632,7 @@ impl Bytes {
         )?;
 
         Ok(Self {
-            controller: Box::new(controller),
+            controller: BytesController::Allocator(controller),
             len: 0,
         })
     }
@@ -631,7 +697,7 @@ impl Bytes {
         )?;
 
         Ok(Self {
-            controller: Box::new(controller),
+            controller: BytesController::Native(controller),
             len: 0,
         })
     }
@@ -701,7 +767,7 @@ impl Bytes {
         align: usize,
     ) -> Result<Self, AllocationError> {
         Ok(Self {
-            controller: alloc_like(&*self.controller, capacity, align)?,
+            controller: self.controller.allocate_like(capacity, align)?,
             len: 0,
         })
     }
@@ -797,7 +863,7 @@ impl Bytes {
     /// Copies `data` into new bytes in the same memory as `self`, with the same alignment.
     fn copy_like(&self, data: &[u8]) -> Result<Self, AllocationError> {
         Ok(Self {
-            controller: copy_like(&*self.controller, data, self.align())?,
+            controller: self.controller.copy_like(data, self.align())?,
             len: data.len(),
         })
     }
@@ -883,7 +949,10 @@ impl Bytes {
     /// `memory()` may force a lazy controller to materialize its data (e.g. a device-backed
     /// allocation), defeating the laziness this constructor is meant to preserve.
     pub unsafe fn from_controller(controller: Box<dyn AllocationController>, len: usize) -> Self {
-        Self { controller, len }
+        Self {
+            controller: BytesController::Other(controller),
+            len,
+        }
     }
 
     /// Create a sequence of [Bytes] from the memory representation of an unknown type of elements.
@@ -919,7 +988,7 @@ impl Bytes {
         let controller = NativeAllocationController::from_elems(elems);
 
         Self {
-            controller: Box::new(controller),
+            controller: BytesController::Native(controller),
             len: byte_len,
         }
     }
@@ -1028,7 +1097,7 @@ impl Bytes {
         let controller = NativeAllocationController::alloc_with_data(Global, data, align)?;
 
         Ok(Self {
-            controller: Box::new(controller),
+            controller: BytesController::Native(controller),
             len: data.len(),
         })
     }
@@ -1066,7 +1135,9 @@ impl Bytes {
             Ok(()) => {}
             Err(_err) => {
                 // Keep the data in the same memory, for example the same arena.
-                let new_controller = alloc_like(&*self.controller, new_cap, align)
+                let new_controller = self
+                    .controller
+                    .allocate_like(new_cap, align)
                     .unwrap_or_else(|err| panic!("failed to grow bytes to {new_cap} bytes: {err}"));
                 let mut new_bytes = Self {
                     controller: new_controller,
@@ -1186,7 +1257,7 @@ impl Clone for Bytes {
     fn clone(&self) -> Self {
         if let Some(controller) = self.controller.duplicate() {
             return Self {
-                controller,
+                controller: BytesController::Other(controller),
                 len: self.len,
             };
         }

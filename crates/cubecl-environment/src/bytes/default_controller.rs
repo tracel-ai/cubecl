@@ -216,6 +216,17 @@ impl<P: Provider> Controller<P> {
         Ok(controller)
     }
 
+    /// Allocates `capacity` uninitialized bytes from the same provider as `self`.
+    ///
+    /// `capacity` must be a multiple of `align`.
+    pub(crate) fn alloc_sibling(
+        &self,
+        capacity: usize,
+        align: usize,
+    ) -> Result<Self, AllocationError> {
+        Self::alloc_with_capacity(self.provider, capacity, align)
+    }
+
     fn layout(&self) -> Layout {
         // SAFETY: The size and the alignment come from a valid layout.
         unsafe { Layout::from_size_align_unchecked(self.size, self.align) }
@@ -358,7 +369,7 @@ impl<P: Provider> AllocationController for Controller<P> {
         align: usize,
     ) -> Option<Result<Box<dyn AllocationController>, AllocationError>> {
         Some(
-            Self::alloc_with_capacity(self.provider, capacity, align)
+            self.alloc_sibling(capacity, align)
                 .map(|controller| Box::new(controller) as Box<dyn AllocationController>),
         )
     }
