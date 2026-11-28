@@ -7,8 +7,8 @@ use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, std::tensor::TensorHandle, zspace::Shape};
 use cubecl_tile::kind::{Boundary, Storage};
 use cubecl_tile::{
-    Dimension, Level, Levels, Partitioning, Projection, Semiring, SoftwareMatmul, Space, TileSpec,
-    TileTensor, TileTensorLaunch,
+    Dimension, Level, Levels, Partitioning, Projection, Semiring, SoftwareMatmul, Space, Tile,
+    TileSpec, TileTensor, TileTensorLaunch,
 };
 
 use super::{Form, implied};
@@ -25,19 +25,43 @@ const COLS: usize = 4;
 /// The depth `a` stores.
 const DEPTH: usize = 8;
 
-/// `c = a · b`, a leaf of one tile of rows at a time, `a` read up to row `until`.
+/// `c = a · b`, a leaf of one tile of rows at a time, `a` placed at row `from` and read up to row
+/// `until`.
 #[cube(launch)]
-fn tiled_bounds_matmul(
+fn placed_matmul(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
     c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
+    from: usize,
     until: usize,
 ) {
-    let a = a.tile(&space).within(M, 0usize, until);
-    let b = b.tile(&space);
-    let mut c = c.tile_mut(&space);
+    let a = a.tile(&space).within(M, from, until);
+    contract(&a, &b.tile(&space), &mut c.tile_mut(&space), &space, level);
+}
+
+/// `c = a · b`, a leaf of one tile of rows at a time, `a` read where it lies.
+#[cube(launch)]
+fn plain_matmul(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] level: Level,
+) {
+    contract(
+        &a.tile(&space),
+        &b.tile(&space),
+        &mut c.tile_mut(&space),
+        &space,
+        level,
+    );
+}
+
+/// `c = a · b` region by region through the software matmul, `c` zeroed first.
+#[cube]
+fn contract(a: &Tile, b: &Tile, c: &mut Tile, space: &Partitioning, #[comptime] level: Level) {
     c.zero();
     for region in space.over(&level).unrolled() {
         let mut c_r = c
@@ -51,14 +75,27 @@ fn value(i: usize) -> f32 {
     ((i * 7 + i / 3) % 9) as f32 - 4.0
 }
 
-/// `c = a · b` over `depth` of `k`, `a` stored `DEPTH` deep under `boundaries` and read up to
-/// row `until`; the product and `a`'s values as the host holds them.
-fn product(depth: usize, until: usize, boundaries: &[Option<Boundary>]) -> (HostData, Vec<f32>) {
+/// How `c`'s rows read `a`'s.
+#[derive(Clone, Copy, Debug)]
+enum Rows {
+    /// `a` placed at row `from` and read up to row `until`, zero past it.
+    Placed { from: usize, until: usize },
+    /// `a` read where it lies over `rows` rows, clamped onto its last.
+    Clamped { rows: usize },
+}
+
+/// `c = a · b` over `depth` of `k`, `a` stored `ROWS` by `DEPTH` under `boundaries` and its rows
+/// read as `rows` says; the product, and the one the host computes.
+fn product(depth: usize, rows: Rows, boundaries: &[Option<Boundary>]) -> (HostData, Vec<f32>) {
     let client = cubecl::test_device().client();
+    let out_rows = match rows {
+        Rows::Placed { .. } => ROWS,
+        Rows::Clamped { rows } => rows,
+    };
     let launcher = implied(
         &client,
         Partitioning::new(
-            Space::new(&[(M, ROWS), (N, COLS), (K, depth)]),
+            Space::new(&[(M, out_rows), (N, COLS), (K, depth)]),
             Levels::leaf(&[(M, TILE_ROWS), (N, COLS), (K, depth)])
                 .walk_every(&[M, N, K])
                 .build(),
@@ -85,39 +122,58 @@ fn product(depth: usize, until: usize, boundaries: &[Option<Boundary>]) -> (Host
         vec![COLS, 1],
         dtype,
     );
-    let c = TestInput::builder(client.clone(), Shape::from(vec![ROWS, COLS]))
+    let c = TestInput::builder(client.clone(), Shape::from(vec![out_rows, COLS]))
         .zeros()
         .generate_without_host_data();
-    let mut spec = TileSpec::new(Projection::tiled(&[M, K], &[(M, 0), (K, 0), (M, 1)]));
-    spec.storage = Storage::Tiled(None);
-    spec.boundaries = boundaries.iter().copied().collect();
-    tiled_bounds_matmul::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        TileTensorLaunch::new(a_handle.binding().into_tensor_arg(), dtype, 1, spec),
-        TileTensorLaunch::new(
-            b_handle.binding().into_tensor_arg(),
-            dtype,
-            1,
-            TileSpec::direct(&[K, N]),
-        ),
-        TileTensorLaunch::new(
-            c.clone().binding().into_tensor_arg(),
-            c.dtype,
-            1,
-            TileSpec::direct(&[M, N]),
-        ),
-        launcher.partitioning_arg(),
-        launcher.partitioning().level(0),
-        until,
+    let mut a_spec = TileSpec::new(Projection::tiled(&[M, K], &[(M, 0), (K, 0), (M, 1)]));
+    a_spec.storage = Storage::Tiled(None);
+    a_spec.boundaries = boundaries.iter().copied().collect();
+    let mut c_spec = TileSpec::direct(&[M, N]);
+    c_spec.boundaries = [Some(Boundary::Zero), None].into_iter().collect();
+    let a_arg = TileTensorLaunch::new(a_handle.binding().into_tensor_arg(), dtype, 1, a_spec);
+    let b_arg = TileTensorLaunch::new(
+        b_handle.binding().into_tensor_arg(),
+        dtype,
+        1,
+        TileSpec::direct(&[K, N]),
     );
+    let c_arg = TileTensorLaunch::new(c.clone().binding().into_tensor_arg(), c.dtype, 1, c_spec);
+    let level = launcher.partitioning().level(0);
+    match rows {
+        Rows::Placed { from, until } => placed_matmul::launch(
+            &client,
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            a_arg,
+            b_arg,
+            c_arg,
+            launcher.partitioning_arg(),
+            level,
+            from,
+            until,
+        ),
+        Rows::Clamped { .. } => plain_matmul::launch(
+            &client,
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            a_arg,
+            b_arg,
+            c_arg,
+            launcher.partitioning_arg(),
+            level,
+        ),
+    }
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
-    let mut want = vec![0f32; ROWS * COLS];
-    for (i, row) in want.chunks_mut(COLS).enumerate().take(until) {
+    let source_row = |i: usize| match rows {
+        Rows::Placed { from, until } => (i + from < until).then_some(i + from),
+        Rows::Clamped { .. } => Some(i.min(ROWS - 1)),
+    };
+    let mut want = vec![0f32; out_rows * COLS];
+    for (i, row) in want.chunks_mut(COLS).enumerate() {
+        let Some(r) = source_row(i) else { continue };
         for (j, cell) in row.iter_mut().enumerate() {
             *cell = (0..depth)
-                .map(|l| a[i * DEPTH + l.min(DEPTH - 1)] * b[l * COLS + j])
+                .map(|l| a[r * DEPTH + l.min(DEPTH - 1)] * b[l * COLS + j])
                 .sum();
         }
     }
@@ -125,7 +181,8 @@ fn product(depth: usize, until: usize, boundaries: &[Option<Boundary>]) -> (Host
 }
 
 fn assert_product((got, want): (HostData, Vec<f32>), case: &str) {
-    for i in 0..ROWS {
+    let rows = want.len() / COLS;
+    for i in 0..rows {
         for j in 0..COLS {
             assert_eq!(
                 got.get_f32(&[i, j]),
@@ -140,8 +197,26 @@ fn assert_product((got, want): (HostData, Vec<f32>), case: &str) {
 #[test]
 fn a_tiled_operand_placed_within_rows_reads_zero_past_them() {
     assert_product(
-        product(DEPTH, 40, &[Some(Boundary::Zero), None]),
+        product(
+            DEPTH,
+            Rows::Placed { from: 0, until: 40 },
+            &[Some(Boundary::Zero), None],
+        ),
         "rows up to 40",
+    );
+}
+
+/// A window placed eight rows into the buffer, half a stored tile, and cut a tile of rows at a
+/// time from there: each window's origin along `M` falls inside a stored tile.
+#[test]
+fn a_tiled_operand_placed_mid_tile_reads_from_its_origin() {
+    assert_product(
+        product(
+            DEPTH,
+            Rows::Placed { from: 8, until: 40 },
+            &[Some(Boundary::Zero), None],
+        ),
+        "rows 8 to 40",
     );
 }
 
@@ -149,7 +224,27 @@ fn a_tiled_operand_placed_within_rows_reads_zero_past_them() {
 #[test]
 fn a_tiled_operand_clamped_along_a_whole_coordinate_reads_its_edge() {
     assert_product(
-        product(DEPTH + 2, ROWS, &[None, Some(Boundary::Clamp)]),
+        product(
+            DEPTH + 2,
+            Rows::Placed {
+                from: 0,
+                until: ROWS,
+            },
+            &[Some(Boundary::Zero), Some(Boundary::Clamp)],
+        ),
         "k clamped onto its last column",
+    );
+}
+
+/// Rows past the buffer read its last row, `m` stored as two pieces.
+#[test]
+fn a_tiled_operand_clamped_along_a_coordinate_stored_as_pieces_reads_its_edge() {
+    assert_product(
+        product(
+            DEPTH,
+            Rows::Clamped { rows: 52 },
+            &[Some(Boundary::Clamp), None],
+        ),
+        "m clamped onto its last row",
     );
 }

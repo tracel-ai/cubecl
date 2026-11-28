@@ -143,8 +143,8 @@ fn check(tiles: Tiles) {
     let a_arg = match tiles {
         Tiles::Stated => {
             let metadata = Metadata::new(shape, strides)
-                .with_tiling(Tiling::new(&[2, 2]).expect("two pieces a dimension"))
-                .expect("the tiling lists the buffer's axes");
+                .with_tiling(Tiling::new(&[2, 2]).expect("each dimension should be two pieces"))
+                .expect("the tiling should list the buffer's axes");
             launcher
                 .arg(
                     TensorHandle::from_metadata(a_handle, metadata, fp8).binding(),
@@ -153,7 +153,7 @@ fn check(tiles: Tiles) {
                 .dimensions(&[M, K])
                 .vectorize(TILE_K)
                 .build()
-                .expect("a load of a tile's row of `k` lies in one piece")
+                .expect("a load of a tile's row of `k` should lie in one piece")
                 .arg()
         }
         Tiles::Unstated => {
