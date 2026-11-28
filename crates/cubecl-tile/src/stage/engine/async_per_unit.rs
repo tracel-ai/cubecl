@@ -45,7 +45,7 @@ pub fn async_lines<I2: Numeric, W: Size>(
     d: &mut [Vector<I2, W>],
     s: &Masked<'_, Vector<I2, W>, CoordsDyn>,
     layout: &BufferLayout,
-    split: &ProjectionInKernel,
+    split: &PieceSplit,
     total: usize,
     #[comptime] fill: Level,
 ) {
@@ -72,7 +72,7 @@ fn copy_line_async<I2: Numeric, W: Size>(
     d: &mut [Vector<I2, W>],
     s: &Masked<'_, Vector<I2, W>, CoordsDyn>,
     layout: &BufferLayout,
-    split: &ProjectionInKernel,
+    split: &PieceSplit,
     i: usize,
 ) {
     let coords = layout.row_major_coords(i);

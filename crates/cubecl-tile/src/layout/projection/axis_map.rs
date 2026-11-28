@@ -523,9 +523,14 @@ impl PhysicalAxisMap {
     }
 
     /// How term `term` moves when its dimension moves `coords_per_count` a count, in this axis's
-    /// units read `lines` values a line ([`TermStep`]): a digit as [`Digit::step_by_coords`] says,
-    /// scaled by its coefficient; a plain term by its coefficient times the move, over the divisor
-    /// and the line, where both divide it; every other one evaluated again.
+    /// units read `lines` values a line ([`TermStep`]):
+    /// - a digit as [`Digit::step_by_coords`] says, an `Adds` scaled by its coefficient;
+    /// - a plain term of static coefficient `s` under a static divisor `d` (`1` on an integer
+    ///   axis) adds `coords_per_count·s / (d·lines)` where that division is exact;
+    /// - a plain term of dynamic coefficient on an integer axis adds its coefficient times
+    ///   `coords_per_count`;
+    /// - every other term is evaluated again, a term under a dynamic divisor and a dynamic
+    ///   coefficient under a divisor among them, whatever its coefficient.
     ///
     /// # Assumptions
     ///
@@ -540,8 +545,6 @@ impl PhysicalAxisMap {
     ///   less its value at `x` is `n·c` under `Adds(c)`, `n·u` times its runtime coefficient
     ///   under `AddsCoefficient(u)`, and `0` under `Holds`; under a division, the axis's value
     ///   moves so whatever its other terms.
-    /// - It answers [`TermStep::Reevaluates`] only where no such constant exists or a radix or
-    ///   divisor it needs is only known at runtime.
     pub(crate) fn term_step(&self, term: usize, coords_per_count: usize, lines: usize) -> TermStep {
         let at = self.terms[term];
         match at.digit.map(|digit| digit.step_by_coords(coords_per_count)) {

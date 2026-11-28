@@ -159,12 +159,12 @@ impl ContractShape {
 
     /// The walk over every contracted dimension, a coordinate a count: how a cell's contracted
     /// positions are reached from where they are all zero.
-    pub(crate) fn reduce_walk(&self) -> WalkUnits {
+    pub fn reduce_walk(&self) -> WalkUnits {
         WalkUnits::over(&self.reduce.iter().map(|&d| (d, 1)).collect::<Vec<_>>())
     }
 
     /// The walk along the fastest contracted dimension alone, a coordinate a count.
-    pub(crate) fn fastest_walk(&self) -> WalkUnits {
+    pub fn fastest_walk(&self) -> WalkUnits {
         WalkUnits::along(self.fastest_dimension(), 1)
     }
 

@@ -80,7 +80,8 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
             let words = split.map.anchor_len(&walk);
             comptime!(assert!(
                 words == rank,
-                "RowVectors::anchor: a walk the map moves only by constants should keep one word                  an axis"
+                "RowVectors::anchor: a walk the map moves only by constants should keep one word \
+                 an axis"
             ));
             let rows_per_vector = problem.rows_per_vector();
             let run = problem.block.fastest_extent();
@@ -178,13 +179,7 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
         let rank = comptime!(split.rank);
         let anchor = Anchor::load_from(&self.anchors, row_vector * comptime!(rank), rank);
         let walk = comptime!(problem.block.fastest_walk());
-        let walked_at = comptime!(
-            walk.positions_in(problem.space(Side::Lhs))
-                .collect::<Vec<_>>()
-        );
-        let at = split
-            .map
-            .advance(&anchor, &Coords::picked(&pos, walked_at), &walk);
+        let at = split.map.advance_to(&anchor, &pos, &walk);
         split.view.read_unchecked(at)
     }
 }

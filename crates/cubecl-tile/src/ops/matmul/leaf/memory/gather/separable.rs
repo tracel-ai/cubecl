@@ -31,10 +31,6 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
     let rhs_reader = rhs.nd_split::<ER, V>();
     // A cell's contracted positions are reached from where they are all zero, a coordinate a count.
     let walk = comptime!(problem.block.reduce_walk());
-    let walked_at = comptime!(
-        walk.positions_in(problem.space(Side::Rhs))
-            .collect::<Vec<_>>()
-    );
     let rhs_check = comptime!(rhs_reader.view.check);
     let factors = problem
         .factors
@@ -195,11 +191,7 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
                             comptime!(Side::Rhs),
                             problem.clone(),
                         );
-                        let base = rhs_reader.map.advance(
-                            &anchor,
-                            &Coords::picked(&pos, comptime!(walked_at.clone())),
-                            &walk,
-                        );
+                        let base = rhs_reader.map.advance_to(&anchor, &pos, &walk);
                         let value = Vector::<E, V>::cast_from(rhs_reader.view.read(base));
                         // One semiring step, for the reason [`registers::rank1_update`] gives.
                         c[i * nr + n] = semiring.step::<Vector<E, V>>(
@@ -232,11 +224,7 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
                         comptime!(Side::Rhs),
                         problem.clone(),
                     );
-                    let base = rhs_reader.map.advance(
-                        &row_anchor,
-                        &Coords::picked(&pos, comptime!(walked_at.clone())),
-                        &walk,
-                    );
+                    let base = rhs_reader.map.advance_to(&row_anchor, &pos, &walk);
 
                     #[unroll(unroll)]
                     for n in 0..nr {
@@ -343,12 +331,7 @@ fn factor_walk<EL: Numeric>(
                             problem.clone(),
                         );
                         let walk = comptime!(problem.block.reduce_walk());
-                        let walked_at = comptime!(
-                            walk.positions_in(problem.space(Side::Rhs))
-                                .collect::<Vec<_>>()
-                        );
-                        let physical_pos =
-                            rhs_map.advance(anchor, &Coords::picked(&rhs_pos, walked_at), &walk);
+                        let physical_pos = rhs_map.advance_to(anchor, &rhs_pos, &walk);
                         select(
                             rhs.separable_physical_tap_in_bounds(
                                 &physical_pos,

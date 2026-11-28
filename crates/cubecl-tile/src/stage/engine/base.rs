@@ -15,7 +15,7 @@ pub fn move_lines<I2: Numeric, W: Size>(
     d: &mut [Vector<I2, W>],
     s: &Masked<'_, Vector<I2, W>, CoordsDyn>,
     layout: &BufferLayout,
-    split: &ProjectionInKernel,
+    split: &PieceSplit,
     total: usize,
     #[comptime] delivery: Delivery,
     #[comptime] fill: Level,

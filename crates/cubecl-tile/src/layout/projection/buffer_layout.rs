@@ -74,7 +74,7 @@ impl BufferLayout {
     /// constant where the kernel expands, [`Radix::Dynamic`] where it is read off the buffer. A
     /// stated tile's extent is pushed into `physical_shape` as a constant (`Memory::global`, and
     /// every extent of a stage), and that constness is what makes its radices static here.
-    pub(crate) fn radices(&self) -> comptime_type!(Vec<(Radix, Radix)>) {
+    pub fn radices(&self) -> comptime_type!(Vec<(Radix, Radix)>) {
         let rank = comptime!(self.projection.physical_rank());
         let mut radices = comptime!(Vec::new());
         #[unroll]
@@ -89,7 +89,7 @@ impl BufferLayout {
     /// The radices `digits` reads off the buffer ([`Projection::dynamic_radices`]), `digits`
     /// being this buffer's pieces read as digits over [`radices`](BufferLayout::radices).
     #[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
-    pub(crate) fn digit_radices(&self, #[comptime] digits: &Projection) -> Coords<u32> {
+    pub fn digit_radices(&self, #[comptime] digits: &Projection) -> Coords<u32> {
         let read = comptime!(digits.dynamic_radices().collect::<Vec<_>>());
         let mut dynamic = Coords::<u32>::new();
         #[unroll]
@@ -102,9 +102,10 @@ impl BufferLayout {
     /// One radix `read` names: an axis's extent, or its place value.
     fn radix_of_axis(&self, #[comptime] read: (usize, bool)) -> u32 {
         let (pa, is_extent) = comptime!(read);
-        match is_extent {
-            true => self.physical_shape.at(pa),
-            false => self.place_value_of_axis(pa),
+        if is_extent {
+            self.physical_shape.at(pa)
+        } else {
+            self.place_value_of_axis(pa)
         }
     }
 

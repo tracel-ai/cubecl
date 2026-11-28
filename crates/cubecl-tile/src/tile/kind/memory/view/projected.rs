@@ -166,10 +166,17 @@ impl Tile {
         match &self.kind {
             TileKind::Memory(data) => {
                 let load = data.vector_tile(&self.place.space);
+                let space = comptime!(self.place.space.clone());
                 comptime!(
                     matches!(data.store.packing, Packing::Plain)
                         && !data.window.boundaries.contains(&Some(Boundary::Clamp))
-                        && data.projection.run_bounded_by_ends(walk, load.values())
+                        && data.projection.run_bounded_by_ends(
+                            walk,
+                            LineRead {
+                                width: load.values(),
+                                dimension: space.dimension_at(space.rank() - 1),
+                            },
+                        )
                 )
             }
             TileKind::PlaneTile(_)

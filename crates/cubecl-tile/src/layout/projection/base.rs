@@ -5,8 +5,8 @@ use cubecl::zspace::SmallVec;
 
 use crate::layout::storage::pieces_named;
 use crate::{
-    AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, Offset,
-    PhysicalAxisMap, Quotient, Radix, Space, TermStep, WalkUnits,
+    AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
+    Offset, PhysicalAxisMap, Quotient, Radix, Space, TermStep, WalkUnits,
 };
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
@@ -435,54 +435,66 @@ impl Projection {
         self.physical.iter().any(|m| m.has_negative_scale())
     }
 
-    /// How term `t` of physical axis `pa` moves along `walk`, read `width` values a line
-    /// ([`PhysicalAxisMap::term_step`]); `None` where the walk does not move its dimension.
+    /// How term `t` of physical axis `pa` moves along `walk`, the innermost axis read as `lines`
+    /// says ([`PhysicalAxisMap::term_step`]); `None` where the walk does not move its dimension.
     pub(crate) fn walked_step(
         &self,
         pa: usize,
         t: usize,
         walk: &WalkUnits,
-        width: usize,
+        lines: LineRead,
     ) -> Option<TermStep> {
         let axis = &self.physical[pa];
         let dimension = axis.terms()[t].dimension;
         walk.coords_per_count(dimension)
-            .map(|unit| axis.term_step(t, unit, self.lines_of_term(pa, dimension, width)))
+            .map(|unit| axis.term_step(t, unit, self.lines_of_term(pa, dimension, lines)))
     }
 
-    /// The values a line holds where a term of `dimension` on physical axis `pa` is read `width`
-    /// values a line: `width` on the innermost axis for a dimension other than the innermost,
-    /// whose coordinate already counts lines; `1` everywhere else.
-    pub(crate) fn lines_of_term(&self, pa: usize, dimension: Dimension, width: usize) -> usize {
-        let innermost = self.dimensions.last() == Some(&dimension);
-        match pa + 1 == self.physical_rank() && !innermost {
-            true => width,
-            false => 1,
+    /// Whether term `t` of physical axis `pa` is a digit `walk` evaluates again where it lands.
+    pub(crate) fn reevaluates_digit(
+        &self,
+        pa: usize,
+        t: usize,
+        walk: &WalkUnits,
+        lines: LineRead,
+    ) -> bool {
+        self.physical[pa].terms()[t].digit.is_some()
+            && self.walked_step(pa, t, walk, lines) == Some(TermStep::Reevaluates)
+    }
+
+    /// The values a line holds where a term of `dimension` on physical axis `pa` is read as
+    /// `lines` says: its width on the innermost axis for a dimension other than the space's
+    /// innermost, whose coordinate already counts lines; `1` everywhere else.
+    pub(crate) fn lines_of_term(&self, pa: usize, dimension: Dimension, lines: LineRead) -> usize {
+        if pa + 1 == self.physical_rank() && dimension != lines.dimension {
+            lines.width
+        } else {
+            1
         }
     }
 
-    /// Whether the ends of a run along `walk`, read `width` values a line, bound every position
-    /// between them: no coefficient steps backward, and every term the walk moves adds or holds
-    /// ([`TermStep`]), where a term evaluated again, a digit wrapping or a floor, may land outside
-    /// both ends' box.
-    pub(crate) fn run_bounded_by_ends(&self, walk: &WalkUnits, width: usize) -> bool {
+    /// Whether the ends of a run along `walk`, the innermost axis read as `lines` says, bound every
+    /// position between them: no coefficient steps backward, and every term the walk moves adds
+    /// or holds ([`TermStep`]), where a term evaluated again, a digit wrapping or a floor, may land
+    /// outside both ends' box.
+    pub(crate) fn run_bounded_by_ends(&self, walk: &WalkUnits, lines: LineRead) -> bool {
         !self.has_negative_scale()
             && (0..self.physical_rank()).all(|pa| {
                 (0..self.physical[pa].terms().len())
-                    .all(|t| self.walked_step(pa, t, walk, width) != Some(TermStep::Reevaluates))
+                    .all(|t| self.walked_step(pa, t, walk, lines) != Some(TermStep::Reevaluates))
             })
     }
 
-    /// Where each word of a walk's [`Anchor`](crate::Anchor) over this map sits, the walk read
-    /// `width` values a line.
-    pub(crate) fn anchor_slots(&self, walk: &WalkUnits, width: usize) -> AnchorSlots {
-        let reevaluated = |pa: usize, t: usize| {
-            self.walked_step(pa, t, walk, width) == Some(TermStep::Reevaluates)
-        };
+    /// Where each word of a walk's [`Anchor`](crate::Anchor) over this map sits, the innermost
+    /// axis read as `lines` says.
+    pub(crate) fn anchor_slots(&self, walk: &WalkUnits, lines: LineRead) -> AnchorSlots {
         let floors = (0..self.physical_rank())
             .filter(|&pa| {
                 let axis = &self.physical[pa];
-                (0..axis.terms().len()).any(|t| axis.kept_in_floor(t) && reevaluated(pa, t))
+                (0..axis.terms().len()).any(|t| {
+                    axis.kept_in_floor(t)
+                        && self.walked_step(pa, t, walk, lines) == Some(TermStep::Reevaluates)
+                })
             })
             .collect();
         let origins = walk
@@ -491,15 +503,11 @@ impl Projection {
             .map(|walked| walked.dimension)
             .filter(|&dimension| {
                 (0..self.physical_rank()).any(|pa| {
-                    self.physical[pa]
-                        .terms()
-                        .iter()
-                        .enumerate()
-                        .any(|(t, term)| {
-                            term.dimension == dimension
-                                && term.digit.is_some()
-                                && reevaluated(pa, t)
-                        })
+                    let terms = self.physical[pa].terms();
+                    (0..terms.len()).any(|t| {
+                        terms[t].dimension == dimension
+                            && self.reevaluates_digit(pa, t, walk, lines)
+                    })
                 })
             })
             .collect();
@@ -1151,6 +1159,36 @@ mod tests {
         )
     }
 
+    /// `[m/16][k/8][m%16][k%8]` read a load a line along `k`, its innermost dimension.
+    const LOADS: LineRead = LineRead {
+        width: 1,
+        dimension: B,
+    };
+
+    /// A term on the innermost axis is read in lines unless it is the space's innermost
+    /// dimension: an output stored `[B, A]` drained from an `[A, B]` fragment counts `B` in lines,
+    /// so `A`'s term on the innermost axis is a count of values, divided by the line.
+    #[test]
+    fn a_term_is_read_in_lines_unless_it_is_the_spaces_innermost() {
+        let stored = Projection::direct(&[B, A]);
+        let lines = LineRead {
+            width: 2,
+            dimension: B,
+        };
+        assert_eq!(stored.lines_of_term(1, A, lines), 2);
+    }
+
+    /// The space's innermost dimension already counts lines.
+    #[test]
+    fn the_spaces_innermost_term_is_read_as_it_counts() {
+        let stored = Projection::direct(&[A, B]);
+        let lines = LineRead {
+            width: 2,
+            dimension: B,
+        };
+        assert_eq!(stored.lines_of_term(1, B, lines), 1);
+    }
+
     /// The FP8 activation stored for RDNA4's matrix instruction, `[m/16][k/8][m%16][k%8]`, read
     /// eight values a load, so its buffer counts `[m/16][k/8][16][1]` loads: its tiles stated, its
     /// tile counts the buffer's.
@@ -1277,7 +1315,7 @@ mod tests {
         let digits = tiled
             .untiled()
             .pieces_as_digits(&tiled.positional(), &radices);
-        assert!(!digits.run_bounded_by_ends(&WalkUnits::along(A, 1), 1));
+        assert!(!digits.run_bounded_by_ends(&WalkUnits::along(A, 1), LOADS));
     }
 
     /// Walked a tile of rows at a time, the tile adds one and the row inside it holds.
@@ -1287,7 +1325,7 @@ mod tests {
         let digits = tiled
             .untiled()
             .pieces_as_digits(&tiled.positional(), &radices);
-        assert!(digits.run_bounded_by_ends(&WalkUnits::along(A, 16), 1));
+        assert!(digits.run_bounded_by_ends(&WalkUnits::along(A, 16), LOADS));
     }
 
     /// The row inside a tile, evaluated again along a walk of rows, reads where the walk started:
@@ -1298,7 +1336,7 @@ mod tests {
         let digits = tiled
             .untiled()
             .pieces_as_digits(&tiled.positional(), &radices);
-        let slots = digits.anchor_slots(&WalkUnits::along(A, 1), 1);
+        let slots = digits.anchor_slots(&WalkUnits::along(A, 1), LOADS);
         assert_eq!(slots.origins, vec![A]);
         assert_eq!(slots.origin_slot(A), 4);
     }
@@ -1312,7 +1350,9 @@ mod tests {
             .untiled()
             .pieces_as_digits(&tiled.positional(), &radices);
         assert_eq!(
-            digits.anchor_slots(&WalkUnits::along(B, 2), 1).word_count(),
+            digits
+                .anchor_slots(&WalkUnits::along(B, 2), LOADS)
+                .word_count(),
             4
         );
     }

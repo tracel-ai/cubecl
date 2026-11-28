@@ -259,16 +259,15 @@ impl Memory {
 
     /// The backing as a [`View`] over the buffer's own coordinates, the base composed under the
     /// split of each into its pieces ([`coordinate_split`](Memory::coordinate_split)).
-    pub(crate) fn coordinate_view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
+    pub fn coordinate_view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
         self.read_view::<T, W>(self.base())
             .view(self.coordinate_split())
     }
 
-    /// The split of a coordinate of this buffer into the pieces it stores it as: each piece the
-    /// digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds, a coordinate
-    /// stored whole the coordinate itself. It only addresses: the window above it masks and clamps
-    /// the coordinate.
-    pub(crate) fn coordinate_split(&self) -> ProjectionInKernel {
+    /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
+    /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
+    /// a coordinate stored whole the coordinate itself.
+    pub fn coordinate_split(&self) -> PieceSplit {
         let positional = comptime!(self.layout.projection.clone());
         let rank = comptime!(positional.coordinate_rank());
         let radices = self.layout.radices();
@@ -287,13 +286,13 @@ impl Memory {
             digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
             digit_radices: self.layout.digit_radices(&comptime!(split.clone())),
         };
-        ProjectionInKernel::new(
+        PieceSplit::new(ProjectionInKernel::new(
             logical_extent(&positional, &self.layout.physical_shape),
             map,
             space,
             split,
             1usize,
-        )
+        ))
     }
 
     /// [`window_view`](Memory::window_view) at the storage element `I`, grouped `WP` wide.
