@@ -5,6 +5,7 @@
 //! itself lives in `cubecl-runtime` and is re-exported here.
 
 mod base;
+mod budget;
 mod cache_key;
 mod loader;
 mod record;

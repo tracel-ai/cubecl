@@ -172,6 +172,12 @@ impl CompilationRecording {
         }
     }
 
+    /// Whether [`source`](Self::source) keeps the text it is given: a backend
+    /// that prints its source only for those who read it asks this first.
+    pub fn keeps_source(&self) -> bool {
+        keeps_code_of(self.open.as_ref())
+    }
+
     /// The backend's compiler produced `source`: keep it, at
     /// [`RecordLevel::Full`] only.
     pub fn source(&mut self, source: &str) {
@@ -213,6 +219,11 @@ impl CompilationRecording {
     }
 }
 
+/// Whether a recording keeps code: it is open, at [`RecordLevel::Full`].
+fn keeps_code_of(open: Option<&OpenRecording>) -> bool {
+    open.is_some() && keeps_code()
+}
+
 /// Whether a record keeps the kernel's code, its IR and its source: code is
 /// the heaviest thing a record can carry.
 fn keeps_code() -> bool {
@@ -225,5 +236,15 @@ fn effect(stored: bool) -> RecordEffect {
         RecordEffect::Changed
     } else {
         RecordEffect::Observed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_recording_keeps_no_source() {
+        assert!(!keeps_code_of(None));
     }
 }

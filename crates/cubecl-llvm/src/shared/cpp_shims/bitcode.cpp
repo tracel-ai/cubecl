@@ -34,11 +34,18 @@ extern "C" char *cubecl_link_device_bitcode(LLVMModuleRef dest,
   auto buffer =
       llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(data, len), "device-lib",
                                        /*RequiresNullTerminator=*/false);
+  // Read lazily: the libraries define thousands of functions and a kernel
+  // calls a few, and `LinkOnlyNeeded` then builds only the bodies it pulls in.
+  // `data` outlives the module, which the link consumes.
   auto parsed =
-      llvm::parseBitcodeFile(buffer->getMemBufferRef(), module.getContext());
+      llvm::getLazyBitcodeModule(buffer->getMemBufferRef(), module.getContext());
   if (!parsed) {
     return owned("parsing device bitcode: " +
                  llvm::toString(parsed.takeError()));
+  }
+  if (llvm::Error err = (*parsed)->materializeMetadata()) {
+    return owned("reading device bitcode metadata: " +
+                 llvm::toString(std::move(err)));
   }
 
   if (llvm::Linker::linkModules(module, std::move(*parsed),

@@ -39,6 +39,31 @@ pub(crate) fn scale_kernel(address_type: AddressType) -> impl CubeKernel {
     )
 }
 
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn tangent(input: &[f32], output: &mut [f32]) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = input[ABSOLUTE_POS].tan();
+    }
+}
+
+/// A kernel whose `tan` only the device math library defines on AMDGPU.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn tangent_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(64),
+        ExecutionMode::Checked,
+        AddressType::U32,
+    );
+    tangent::Tangent::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// A buffer struct: two coordinates and two indices, 16 bytes.
 #[derive(CubeType, Clone, Copy)]
 #[repr(C)]

@@ -4,8 +4,10 @@ use cubecl_core::ir::amd::GfxArch;
 use cubecl_core::prelude::KernelDefinition;
 use cubecl_cpp::shared::CompilationOptions;
 use cubecl_cpp::{ComputeKernel, shared::CppCompiler, target::Hip};
+use cubecl_llvm::IrText;
 use cubecl_server::compiler::{CompilationError, Compiler};
 use cubecl_server::kernel::BufferIOAttr;
+use std::num::NonZeroU64;
 
 /// Which backend turns a `KernelDefinition` into something the HIP driver can load.
 ///
@@ -18,6 +20,16 @@ pub enum HipBackend {
     Cpp,
     /// Lower through pliron and LLVM to a linked AMD code object.
     Llvm,
+}
+
+impl HipBackend {
+    /// The most host memory one compile holds, which bounds how many compile at once.
+    pub fn compile_host_bytes(self) -> Option<NonZeroU64> {
+        match self {
+            HipBackend::Cpp => None,
+            HipBackend::Llvm => Some(cubecl_llvm::AMDGPU_COMPILE_HOST_BYTES),
+        }
+    }
 }
 
 impl Default for HipBackend {
@@ -65,6 +77,9 @@ pub struct HipCompilationOptions {
     /// calling thread's current device, and kernels compile on threads that
     /// never selected the server's.
     pub target: String,
+    /// Whether the LLVM backend keeps the text of the IR it compiled. The C++
+    /// backend always keeps its source.
+    pub ir_text: IrText,
 }
 
 pub enum HipRepresentation {
@@ -101,7 +116,9 @@ impl core::fmt::Display for HipRepresentation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             HipRepresentation::Cpp(kernel) => write!(f, "{kernel}"),
-            HipRepresentation::Llvm(module) => write!(f, "{}", module.ir),
+            HipRepresentation::Llvm(module) => {
+                write!(f, "{}", module.ir.as_deref().unwrap_or_default())
+            }
         }
     }
 }
@@ -135,6 +152,7 @@ impl Compiler for HipCompiler {
                     // The HIP entry ABI has no parameter block to put them in.
                     grid_constants: false,
                     arch: options.arch.clone(),
+                    ir_text: options.ir_text,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {
@@ -159,5 +177,23 @@ impl Compiler for HipCompiler {
             HipCompiler::Cpp(compiler) => compiler.lang_tag(),
             HipCompiler::Llvm(compiler) => compiler.lang_tag(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llvm_compiles_declare_their_host_memory() {
+        assert_eq!(
+            HipBackend::Llvm.compile_host_bytes(),
+            Some(cubecl_llvm::AMDGPU_COMPILE_HOST_BYTES)
+        );
+    }
+
+    #[test]
+    fn cpp_compiles_declare_none() {
+        assert_eq!(HipBackend::Cpp.compile_host_bytes(), None);
     }
 }

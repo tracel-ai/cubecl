@@ -5,6 +5,7 @@
 
 use core::fmt::Debug;
 use core::hash::Hash;
+use core::num::NonZeroU64;
 
 use super::{CompilationError, CompilationRecording, SpillReport};
 use crate::id::KernelId;
@@ -88,6 +89,21 @@ pub trait ArtifactCompiler: Sync {
     /// `None`, the default, never refuses the artifact.
     fn spill_report(artifact: &Self::Artifact) -> Option<SpillReport> {
         let _ = artifact;
+        None
+    }
+
+    /// The most host memory one [`lower`](Self::lower) followed by its
+    /// [`finalize`](Self::finalize) holds on its thread. A batch then compiles
+    /// on no more threads than the available host memory, beyond the
+    /// configured
+    /// [reserve](cubecl_runtime::config::compilation::CompilationConfig::host_memory_reserve_bytes),
+    /// can hold at that much each.
+    ///
+    /// Every implementation that returns `Some` returns at least the peak it
+    /// measured on the largest kernels it compiles, and the same value for
+    /// the compiler's whole life. `None`, the default, leaves the threads to
+    /// the configured parallelism alone.
+    fn compile_host_bytes(&self) -> Option<NonZeroU64> {
         None
     }
 }

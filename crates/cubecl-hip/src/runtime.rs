@@ -33,6 +33,7 @@ use cubecl_cpp::{
     },
 };
 use cubecl_hip_sys::{hipDeviceScheduleSpin, hipGetDeviceCount, hipSetDeviceFlags};
+use cubecl_llvm::IrText;
 use cubecl_llvm::shared::lowered_features::{GpuTarget, restrict_features};
 use cubecl_monitoring::{
     DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
@@ -226,6 +227,8 @@ impl DeviceService for HipServer {
             },
             arch: Some(gfx),
             target: probe.arch_name.clone(),
+            // Each compile decides whether its IR text is read.
+            ir_text: IrText::Keep,
         };
         let hip_ctx = HipContext::new(comp_opts, device_props.clone(), fingerprint, backend);
         let logger = Arc::new(ServerLogger::default());

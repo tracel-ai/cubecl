@@ -9,7 +9,7 @@ use crate::{
     },
     prelude::{BufferIOAttr, Context, ModuleOp},
     shared::{
-        AmdGpuModule,
+        AmdGpuModule, IrText,
         buffer_params::{AtomicReads, annotate_buffer_params},
         debug_info::{check_debug_info, convert_module},
         llvm_module::{EntryFunction, LlvmModule, TargetMachine, TargetSpec},
@@ -81,28 +81,27 @@ pub struct AmdGpuEntry {
     pub peers: Vec<usize>,
 }
 
-pub fn emit_code_object(
-    ctx: &Context,
+/// Compiles the kernel lowered in `ctx` to a linked code object. `ctx` is consumed: the pliron
+/// IR, and every module built from it before the one LLVM optimizes, are freed before the
+/// optimization, the code generation and the link, which hold most of a compile's memory.
+pub(crate) fn emit_code_object(
+    ctx: Context,
     module: ModuleOp,
     entrypoint: &str,
     arch: &GfxArch,
     entry: AmdGpuEntry,
     debug_info: DebugInfo,
+    ir_text: IrText,
 ) -> Result<AmdGpuModule, String> {
-    let llvm_ctx = LLVMContext::default();
-
-    set_data_layout(ctx, module, DATA_LAYOUT.to_string());
-    let converted =
-        convert_module(ctx, &llvm_ctx, module, debug_info, true).map_err(|err| err.to_string())?;
-
-    let module = LlvmModule::new(&converted.to_string())?;
+    let module = LlvmModule::new(&llvm_text_of(ctx, module, debug_info)?)?;
     check_debug_info(&module, entrypoint, debug_info);
     finalize(&module, entrypoint, arch, &entry)?;
-    let ir = module.print();
     let dump = KernelDump::new(entrypoint);
+    let ir = kept_ir(ir_text, &module, &dump);
     let (object, asm) = compile(module, arch, Assembly::wanted(&dump))?;
 
-    dump.write("amdgpu.ll", || &ir);
+    // A dumped kernel always keeps its text.
+    dump.write("amdgpu.ll", || ir.as_deref().unwrap_or_default());
     if let Some(asm) = &asm {
         dump.write("amdgpu.s", || asm);
     }
@@ -117,6 +116,26 @@ pub fn emit_code_object(
         shared_memory_size: entry.shared_memory_size,
         io: entry.io,
     })
+}
+
+/// The LLVM IR text of the kernel lowered in `ctx`. The pliron context, pliron-llvm's context
+/// and the module converted into it are all dropped by the time it returns.
+fn llvm_text_of(ctx: Context, module: ModuleOp, debug_info: DebugInfo) -> Result<String, String> {
+    let llvm_ctx = LLVMContext::default();
+    set_data_layout(&ctx, module, DATA_LAYOUT.to_string());
+    let converted =
+        convert_module(&ctx, &llvm_ctx, module, debug_info, true).map_err(|err| err.to_string())?;
+
+    Ok(converted.to_string())
+}
+
+/// The finalized IR of `module`, when `ir_text` keeps it or the kernel is dumped. Printing it
+/// costs as much memory as the module's text, so a compile nothing reads it from skips it.
+fn kept_ir(ir_text: IrText, module: &LlvmModule, dump: &KernelDump) -> Option<String> {
+    match (ir_text, dump.is_enabled()) {
+        (IrText::Skip, false) => None,
+        _ => Some(module.print()),
+    }
 }
 
 /// Whether a compile also emits the assembly, which only a debugging dump reads.

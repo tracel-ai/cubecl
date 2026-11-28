@@ -52,10 +52,17 @@ pub struct CompilationConfig {
     /// [`LaunchMode::Queue`](crate::execution::LaunchMode::Queue). The
     /// queue itself is as long as what was queued; each thread takes the next
     /// kernel as it finishes one. `None` uses every core the process may run
-    /// on; a smaller number leaves cores to other work. It does not bound
-    /// memory: a batch holds every queued kernel's artifacts until it ends.
+    /// on; a smaller number leaves cores to other work. A backend that states
+    /// how much host memory one of its compiles holds also runs no more
+    /// threads than the available memory beyond
+    /// [`host_memory_reserve_bytes`](Self::host_memory_reserve_bytes) can
+    /// hold, and always at least one.
     #[serde(default)]
     pub parallelism: Option<usize>,
+    /// The host memory a server's compile threads leave free for the rest of
+    /// the process and the system, in bytes. `None` leaves 4 GiB.
+    #[serde(default)]
+    pub host_memory_reserve_bytes: Option<u64>,
     /// Whether a kernel whose compiled code spills registers to scratch memory fails to compile
     /// with [`CompilationError::RegisterSpill`](crate::compiler::CompilationError::RegisterSpill).
     /// An autotune then drops the candidate as it drops any that fails to compile, and a launch
@@ -81,6 +88,12 @@ impl CompilationConfig {
         resolve_debug_info(requested, self.debug_info)
     }
 
+    /// The host memory compile threads leave free: the configured amount, or 4 GiB.
+    pub fn reserved_host_bytes(&self) -> u64 {
+        self.host_memory_reserve_bytes
+            .unwrap_or(DEFAULT_RESERVED_HOST_BYTES)
+    }
+
     /// How many threads compile at once: the configured count, or every core
     /// the process may run on. Never zero, and one without threads — on wasm
     /// too, whatever is configured, since it cannot spawn them.
@@ -95,6 +108,9 @@ impl CompilationConfig {
         threads.max(1)
     }
 }
+
+/// The host memory compile threads leave free when no amount is configured.
+const DEFAULT_RESERVED_HOST_BYTES: u64 = 4 << 30;
 
 /// How far an f32 intermediate is allowed to travel before it is rounded back to f16.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -212,6 +228,20 @@ mod tests {
         };
 
         assert_eq!(config.parallelism(), 1);
+    }
+
+    #[test]
+    fn the_reserve_defaults_to_four_gib() {
+        assert_eq!(CompilationConfig::default().reserved_host_bytes(), 4 << 30);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_configured_reserve_is_kept() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nhost_memory_reserve_bytes = 1024").unwrap();
+
+        assert_eq!(config.compilation.reserved_host_bytes(), 1024);
     }
 
     #[test]

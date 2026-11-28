@@ -14,6 +14,7 @@ use cubecl_runtime::execution::{
 };
 use cubecl_runtime::id::KernelId;
 
+use super::budget::{CompileBudget, available_host_bytes};
 use super::{
     ArtifactCompiler, ArtifactId, BatchOutcome, CompilationBatchRecording, CompilationError,
     CompilationOutcome, CompilationRecording, CompilationTarget, SpillReport, VariantOf,
@@ -36,7 +37,12 @@ use crate::server::LaunchError;
 /// half of the work any thread can do then runs on as many threads as
 /// there are kernels, up to the configured
 /// [parallelism](crate::config::compilation::CompilationConfig::parallelism),
-/// each taking the next kernel as it finishes one. However long the queue,
+/// each taking the next kernel as it finishes one. For a compiler that states
+/// the [host memory one compile holds](ArtifactCompiler::compile_host_bytes),
+/// it also runs no more threads than the host memory available beyond the
+/// configured reserve can hold, read once per batch, and always at least one.
+/// After a batch runs on several threads, the memory they freed is handed
+/// back to the system. However long the queue,
 /// it compiles in one phase that lasts about as long as its slowest kernel.
 pub struct KernelLoader<T: CompilationTarget> {
     target: T,
@@ -57,6 +63,8 @@ pub struct KernelLoader<T: CompilationTarget> {
     failed: HashMap<ArtifactId<VariantOf<T>>, LaunchError>,
     /// How many threads compile at once.
     parallelism: usize,
+    /// The host memory compile threads leave free.
+    reserved_host_bytes: u64,
     /// Whether an artifact whose compiler reported a register spill fails
     /// rather than loads.
     refuse_register_spills: bool,
@@ -82,6 +90,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
             queue: KernelQueue::new(),
             failed: HashMap::new(),
             parallelism: config.compilation.parallelism(),
+            reserved_host_bytes: config.compilation.reserved_host_bytes(),
             refuse_register_spills: config.compilation.refuse_register_spills,
         }
     }
@@ -298,18 +307,29 @@ impl<T: CompilationTarget> KernelLoader<T> {
         let compiler = self.target.compiler();
         let mut missing: Vec<&mut Job<'_, T>> =
             jobs.iter_mut().filter(|job| job.is_missing()).collect();
-        let threads = self.parallelism.min(missing.len()).max(1);
+        // Memory only limits a batch that would run on several threads.
+        let compile_host_bytes = compiler.compile_host_bytes().filter(|_| missing.len() > 1);
+        let budget = CompileBudget {
+            thread_count: self.parallelism,
+            kernel_count: missing.len(),
+            available_host_bytes: available_host_bytes(compile_host_bytes),
+            reserved_host_bytes: self.reserved_host_bytes,
+            compile_host_bytes,
+        };
+        let batch_threads = budget.threads();
+        let threads = batch_threads.thread_count;
         if missing.len() > 1 {
             log::info!(
                 target: "cubecl::compilation",
-                "Compiling {} kernels together ({} asked, the rest read from the store) on {} threads",
+                "Compiling {} kernels together ({} asked, the rest read from the store) on {} threads{}",
                 missing.len(),
                 jobs_len,
                 threads,
+                budget.memory_hold(batch_threads.bound),
             );
         }
         let reuses = self.target.persists();
-        for_each_at_once(&mut missing, self.parallelism, |job| {
+        for_each_at_once(&mut missing, threads, |job| {
             job.lower(compiler, logger);
             // With no artifact to reuse it by, a kernel finalizes on the thread
             // that lowered it, without waiting for the rest of the batch to
@@ -344,7 +364,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
         jobs.iter_mut().for_each(Job::settle);
         let mut lowered: Vec<&mut Job<'_, T>> =
             jobs.iter_mut().filter(|job| job.is_lowered()).collect();
-        for_each_at_once(&mut lowered, self.parallelism, |job| {
+        for_each_at_once(&mut lowered, threads, |job| {
             job.finalize(compiler);
             job.settle();
         });
@@ -389,6 +409,7 @@ impl<T: CompilationTarget + core::fmt::Debug> core::fmt::Debug for KernelLoader<
             .field("queued", &self.queue.len())
             .field("failed", &self.failed.len())
             .field("parallelism", &self.parallelism)
+            .field("reserved_host_bytes", &self.reserved_host_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -955,6 +976,9 @@ fn for_each_at_once<J: Send>(jobs: &mut [J], parallelism: usize, work: impl Fn(&
                 .into_iter()
                 .fold(None, |first, worker| first.or(worker.join().err()))
         });
+        // Each worker's allocator arena keeps what it freed; without this,
+        // the batch's peak stays counted against the process after it ends.
+        cubecl_common::device_handle::HostMemory::release_freed();
         // The first panic goes on with its own payload, as it would have
         // on one thread.
         if let Some(payload) = panic {
@@ -986,6 +1010,9 @@ mod tests {
         CacheOption, MemoryStorage, Namespace, Store, StoreOptions,
     };
     use std::sync::Mutex;
+
+    #[cfg(target_os = "linux")]
+    mod memory_tests;
 
     /// Nothing compiles before something asks: queuing is free, and a load
     /// compiles the queue with the kernel it asked for.
@@ -1833,6 +1860,8 @@ mod tests {
         lowered_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
         /// The thread each kernel finalized on, by number.
         finalized_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
+        /// The host memory it says one compile holds.
+        compile_host_bytes: Option<core::num::NonZeroU64>,
     }
 
     impl FakeCompiler {
@@ -1884,6 +1913,10 @@ mod tests {
 
         fn source(lowered: &(u32, Option<String>)) -> Option<&str> {
             lowered.1.as_deref()
+        }
+
+        fn compile_host_bytes(&self) -> Option<core::num::NonZeroU64> {
+            self.compile_host_bytes
         }
 
         fn spill_report(artifact: &u32) -> Option<SpillReport> {

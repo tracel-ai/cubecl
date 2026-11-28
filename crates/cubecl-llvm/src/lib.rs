@@ -16,11 +16,11 @@ pub use cpu::host_cpu_target;
 pub use cpu::jit::data::{PlironData, SharedData};
 pub use cpu::jit::engine::{KernelRequirements, PlironEngine};
 pub use cpu::shared_memory::{SharedMemories, SharedMemoryBlock};
-#[cfg(feature = "amdgpu")]
-pub use shared::AmdGpuModule;
 #[cfg(feature = "nvptx")]
 pub use shared::NvptxModule;
-pub use shared::{PlironArtifact, PlironCompiler, PlironOptions};
+#[cfg(feature = "amdgpu")]
+pub use shared::{AMDGPU_COMPILE_HOST_BYTES, AmdGpuModule};
+pub use shared::{IrText, PlironArtifact, PlironCompiler, PlironOptions};
 pub use target::LlvmTarget;
 
 /// The parts of `build.rs` that the build script cannot test itself.

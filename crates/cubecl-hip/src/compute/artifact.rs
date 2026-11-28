@@ -10,6 +10,7 @@ use cubecl_core::{
 use cubecl_cpp::{formatter::format_cpp, shared::signature::source_forbids_contraction};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_hip_sys::get_hip_include_path;
+use cubecl_llvm::IrText;
 use cubecl_llvm::amdgpu::code_object::CodeObject;
 use cubecl_server::compiler::{
     ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, SpillReport,
@@ -19,6 +20,7 @@ use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_shared_memory, validate_units};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
+use std::num::NonZeroU64;
 
 /// Compiles kernels for one HIP device, through whichever backend the build
 /// selected: C++ through HIP RTC, or LLVM straight to a linked code object.
@@ -65,13 +67,16 @@ impl ArtifactCompiler for HipArtifactCompiler {
         validate_cube_dim(&self.properties, &id.kernel)?;
         validate_units(&self.properties, &id.kernel)?;
 
+        // The LLVM backend's IR text is as large as the module, and only the
+        // log with sources, a full record and a dump read it.
+        let options = HipCompilationOptions {
+            ir_text: IrText::from_read(
+                logger.compilation_source_activated() || recording.keeps_source(),
+            ),
+            ..self.options.clone()
+        };
         let mut lowered = CompiledKernel::lower(kernel, recording, |definition| {
-            CompiledKernel::compile(
-                kernel,
-                definition,
-                &mut HipCompiler::default(),
-                &self.options,
-            )
+            CompiledKernel::compile(kernel, definition, &mut HipCompiler::default(), &options)
         })?;
 
         validate_shared_memory(
@@ -104,6 +109,10 @@ impl ArtifactCompiler for HipArtifactCompiler {
             HipBackend::Cpp => Some(&lowered.source),
             HipBackend::Llvm => None,
         }
+    }
+
+    fn compile_host_bytes(&self) -> Option<NonZeroU64> {
+        HipBackend::default().compile_host_bytes()
     }
 
     fn finalize(

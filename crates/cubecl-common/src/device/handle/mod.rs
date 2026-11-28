@@ -16,6 +16,12 @@ mod placement;
 pub use placement::ProcessCpus;
 
 #[cfg(feature = "std")]
+mod host_memory;
+
+#[cfg(feature = "std")]
+pub use host_memory::HostMemory;
+
+#[cfg(feature = "std")]
 mod exit;
 
 #[allow(dead_code)]

@@ -91,7 +91,37 @@ pub struct PlironOptions {
     pub grid_constants: bool,
     /// Whether to retain compiled object bytes in the resulting engine for caching.
     pub keep_object: bool,
+    /// Whether an AMDGPU compile keeps its finalized IR text. Other targets always keep it.
+    pub ir_text: IrText,
 }
+
+/// Whether a compile keeps the text of its finalized LLVM IR, which only the compilation log,
+/// a full record and a dump read. A dumped kernel keeps it either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IrText {
+    /// Keep the text.
+    #[default]
+    Keep,
+    /// Print no text.
+    Skip,
+}
+
+impl IrText {
+    /// `Keep` when something reads the text.
+    pub fn from_read(read: bool) -> Self {
+        match read {
+            true => IrText::Keep,
+            false => IrText::Skip,
+        }
+    }
+}
+
+/// The most host memory one AMDGPU compile holds, from the kernel to its linked code object:
+/// most of it is LLVM's optimization and code generation of a large unrolled kernel. Measured
+/// at about 0.9 GiB per compile on gfx1151, for the staged half-precision matrix products.
+#[cfg(feature = "amdgpu")]
+pub const AMDGPU_COMPILE_HOST_BYTES: core::num::NonZeroU64 =
+    core::num::NonZeroU64::new(1 << 30).expect("should be non-zero");
 
 #[cfg(feature = "amdgpu")]
 /// Compiled AMDGPU module.
@@ -101,8 +131,9 @@ pub struct AmdGpuModule {
     pub code_object: Bytes,
     /// Kernel entry point symbol.
     pub entrypoint: String,
-    /// IR for logging and cache keys.
-    pub ir: String,
+    /// The finalized IR, for the compilation log, a record and a dump: `Some` exactly when
+    /// [`IrText::Keep`] was asked or the kernel is dumped.
+    pub ir: Option<String>,
     /// Assembly available when `CUBECL_DEBUG_PLIRON` is set.
     pub asm: Option<String>,
     /// Shared memory required per launch, in bytes.
@@ -156,7 +187,9 @@ impl core::fmt::Display for PlironArtifact {
         match self {
             PlironArtifact::Jit(engine) => write!(f, "{engine}"),
             #[cfg(feature = "amdgpu")]
-            PlironArtifact::AmdGpuCode(module) => write!(f, "{}", module.ir),
+            PlironArtifact::AmdGpuCode(module) => {
+                write!(f, "{}", module.ir.as_deref().unwrap_or_default())
+            }
             #[cfg(feature = "nvptx")]
             PlironArtifact::NvptxCode(module) => write!(f, "{}", module.ir),
         }
@@ -234,9 +267,11 @@ impl PlironCompiler {
                 let arch = options.arch.as_ref().ok_or_else(|| {
                     generic("the AMDGPU target needs the device it compiles for".to_string())
                 })?;
-                Ok(PlironArtifact::AmdGpuCode(
-                    self.compile_amdgpu(kernel, arch)?,
-                ))
+                Ok(PlironArtifact::AmdGpuCode(self.compile_amdgpu(
+                    kernel,
+                    arch,
+                    options.ir_text,
+                )?))
             }
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => {
@@ -276,6 +311,7 @@ impl PlironCompiler {
         self,
         kernel: KernelDefinition,
         arch: &GfxArch,
+        ir_text: IrText,
     ) -> Result<AmdGpuModule, CompilationError> {
         let module = kernel.body.state().module;
         let ir = KernelIr::of(&kernel);
@@ -304,7 +340,7 @@ impl PlironCompiler {
         let shared_memory_size = ctx.shared_memory_size();
 
         crate::amdgpu::codegen::emit_code_object(
-            &ctx,
+            ctx,
             module,
             &kernel.settings.kernel_name,
             arch,
@@ -316,6 +352,7 @@ impl PlironCompiler {
                 peers,
             },
             kernel.settings.debug_info,
+            ir_text,
         )
         .map_err(|err| {
             generic(format!(
