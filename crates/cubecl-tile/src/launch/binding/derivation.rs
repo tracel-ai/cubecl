@@ -9,8 +9,8 @@ use hashbrown::{Equivalent, HashMap};
 
 use super::base::{ArgData, Derived};
 use crate::{
-    BoundaryPolicy, Decline, Delivery, Dimension, Geometry, Packing, Partitioning, Projection,
-    Space,
+    BoundaryPolicy, Decline, Delivery, Dimension, DimensionSpread, Geometry, Packing, Partitioning,
+    Projection, Space,
 };
 
 /// Every input [`Arg::realize`](super::Arg) derives an operand's spec and settled geometry from:
@@ -33,6 +33,7 @@ pub(crate) struct Derivation {
     packing: Packing,
     delivery: Delivery,
     in_stride_order: bool,
+    spread: Option<DimensionSpread>,
     stored: Tiling,
     partitioning: Partitioning,
     space: Space,
@@ -52,6 +53,7 @@ pub(crate) struct DerivationView<'a> {
     packing: Packing,
     delivery: Delivery,
     in_stride_order: bool,
+    spread: Option<DimensionSpread>,
     stored: Tiling,
     partitioning: &'a Partitioning,
     space: &'a Space,
@@ -85,6 +87,7 @@ impl Derivation {
             packing,
             delivery: data.delivery,
             in_stride_order: data.in_stride_order,
+            spread: data.spread,
             stored,
             partitioning: data.launch.partitioning(),
             space: data.launch.space(),
@@ -122,6 +125,7 @@ impl DerivationView<'_> {
             packing: self.packing,
             delivery: self.delivery,
             in_stride_order: self.in_stride_order,
+            spread: self.spread,
             stored: self.stored,
             partitioning: self.partitioning.clone(),
             space: self.space.clone(),
@@ -141,6 +145,7 @@ impl Equivalent<Derivation> for DerivationView<'_> {
             && self.packing == kept.packing
             && self.delivery == kept.delivery
             && self.in_stride_order == kept.in_stride_order
+            && self.spread == kept.spread
             && self.stored == kept.stored
             && *self.partitioning == kept.partitioning
             && *self.space == kept.space

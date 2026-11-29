@@ -6,8 +6,8 @@ use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
 use cubecl::prelude::*;
 
 use crate::{
-    Arg, Decline, Dimension, Geometry, Partitioning, PartitioningLaunch, Space, SpaceLaunch,
-    Unlabelled,
+    Arg, Decline, Dimension, DimensionSpread, Geometry, Partitioning, PartitioningLaunch, Space,
+    SpaceLaunch, SpreadOperand, Unlabelled,
 };
 
 /// How many cubes of how many units the launch runs: stated, or read off the levels.
@@ -82,6 +82,8 @@ pub struct Launcher {
     overhanging: Arc<[Dimension]>,
     /// The leaf over the concrete space.
     leaf: Arc<Space>,
+    /// The spread the operands that offer to take one take ([`spread_along`](Self::spread_along)).
+    spread: Option<DimensionSpread>,
 }
 
 impl Launcher {
@@ -135,6 +137,7 @@ impl Launcher {
             cube_dim,
             overhanging: over_concrete.overhanging().into(),
             leaf: Arc::new(over_concrete.leaf()),
+            spread: None,
         })
     }
 
@@ -150,6 +153,46 @@ impl Launcher {
             true => Err(Decline::SharedMemoryPastDevice { bytes, most }),
             false => Ok(self),
         }
+    }
+
+    /// This launch with `dimension`'s coordinates spread over the device's memory channels,
+    /// where the Lowering decides a spread buys something on a device of `hardware`, for the
+    /// operands that then take it ([`Arg::spread`]). `hardware` is the device the launch is
+    /// prepared for: its client's, or one described.
+    ///
+    /// # Assumptions
+    ///
+    /// - No Tile Operation of the kernel combines values along `dimension` or reads its
+    ///   coordinate: the result is the same under any permutation of it that every operand
+    ///   spanning it shares, as a matmul's `N` is.
+    /// - `operands` are every operand spanning `dimension` that holds the caller's data, each of
+    ///   which is bound with [`Arg::spread`].
+    ///
+    /// # Guarantees
+    ///
+    /// - The partitioning, the grid, the stages and the shared memory are those of the launch it
+    ///   was given.
+    /// - Where the device states no memory interleave, or no spread buys anything, every operand
+    ///   binds as it would without it.
+    pub fn spread_along(
+        mut self,
+        hardware: &HardwareProperties,
+        dimension: Dimension,
+        operands: &[SpreadOperand<'_>],
+    ) -> Self {
+        self.spread = DimensionSpread::of_launch(
+            hardware,
+            &self.partitioning,
+            &self.concrete,
+            dimension,
+            operands,
+        );
+        self
+    }
+
+    /// The spread this launch's marked operands take, `None` where it spreads nothing.
+    pub fn spread(&self) -> Option<DimensionSpread> {
+        self.spread
     }
 
     pub fn client(&self) -> &Client {

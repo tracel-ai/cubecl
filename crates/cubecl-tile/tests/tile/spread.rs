@@ -6,7 +6,8 @@
 use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, std::tensor::TensorHandle, zspace::shape};
 
-use cubecl_tile::launch::Grid;
+use cubecl::ir::MemoryInterleave;
+use cubecl_tile::launch::{Delivery, Grid, SpreadOperand};
 use cubecl_tile::layout::DimensionSpread;
 use cubecl_tile::stage::Prefetch;
 use cubecl_tile::*;
@@ -28,10 +29,29 @@ enum Ring {
     Registers { units: u32 },
 }
 
-/// `C = A·B` over row-major `m × k` and `k × n` operands, B's and C's columns laid out under
-/// `spread`, read in lines `width` wide, each cube's box `spread.box_coordinates()` columns,
-/// staged through `ring`.
-fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize, ring: Ring) {
+/// Who lays B's and C's columns out.
+#[derive(Clone, Copy, Debug)]
+enum Statement {
+    /// Each operand states the spread in its own projection.
+    Stated(DimensionSpread),
+    /// The launch decides it for a device stating a 256 B granule over 16 channels, and each
+    /// operand takes it ([`Arg::spread`](cubecl_tile::Arg::spread)): this spread, on `n` columns.
+    Decided(DimensionSpread),
+}
+
+impl Statement {
+    fn spread(self) -> DimensionSpread {
+        match self {
+            Statement::Stated(spread) | Statement::Decided(spread) => spread,
+        }
+    }
+}
+
+/// `C = A·B` over row-major `m × k` and `k × n` operands, B's and C's columns laid out under the
+/// spread `statement` names, read in lines `width` wide, each cube's box 64 columns, staged
+/// through `ring`.
+fn check_spread_matmul(m: usize, k: usize, statement: Statement, width: usize, ring: Ring) {
+    let spread = statement.spread();
     let n = spread.extent_coordinates;
     let client = cubecl::test_device().client();
     let space = Space::new(&[(M, m), (N, n), (K, k)]);
@@ -40,9 +60,9 @@ fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize
             &client,
             Partitioning::new(
                 space,
-                Levels::leaf(&[(M, 4), (N, spread.run_coordinates), (K, 4)])
+                Levels::leaf(&[(M, 4), (N, 8), (K, 4)])
                     .walk_every(&[M, K])
-                    .walk(&[(N, spread.run_count)])
+                    .walk(&[(N, 8)])
                     .cubes(&[N])
                     .build(),
             ),
@@ -51,7 +71,7 @@ fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize
         Ring::Registers { units } => {
             let partitioning = Partitioning::new(
                 space.clone(),
-                Levels::leaf(&[(M, m), (N, spread.box_coordinates()), (K, 4)])
+                Levels::leaf(&[(M, m), (N, 64), (K, 4)])
                     .walk_every(&[K])
                     .cubes(&[M, N])
                     .build(),
@@ -61,6 +81,31 @@ fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize
                 cube_dim: CubeDim::new_1d(units),
             };
             Launcher::new(&client, partitioning, &space, grid).unwrap()
+        }
+    };
+    let (rhs_geometry, out_geometry) = (Geometry::row_major(&[k, n]), Geometry::row_major(&[m, n]));
+    let launcher = match statement {
+        Statement::Stated(_) => launcher,
+        Statement::Decided(_) => {
+            let mut hardware = client.properties().hardware.clone();
+            hardware.memory_interleave = Some(MemoryInterleave {
+                granule_bytes: 256,
+                channel_count: 16,
+            });
+            let offered = |geometry| SpreadOperand {
+                geometry,
+                dimensions: &[K, N],
+                element_bytes: 4,
+                stretch_elements: width,
+                delivery: Delivery::SyncPerUnit,
+            };
+            let launcher = launcher.spread_along(
+                &hardware,
+                N,
+                &[offered(&rhs_geometry), offered(&out_geometry)],
+            );
+            assert_eq!(launcher.spread(), Some(spread), "the launch's decision");
+            launcher
         }
     };
     let lhs: Vec<f32> = (0..m * k).map(|i| (i % 13) as f32).collect();
@@ -77,9 +122,12 @@ fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize
 
     let bound = |handle: &TensorHandle, dimensions: &'static [Dimension], spread_it: bool| {
         let arg = launcher.arg(handle.clone().binding(), handle.dtype);
-        let arg = match spread_it {
-            true => arg.gathered(Projection::direct(dimensions).spread_along(&spread)),
-            false => arg.dimensions(dimensions),
+        let arg = match (spread_it, statement) {
+            (true, Statement::Stated(_)) => {
+                arg.gathered(Projection::direct(dimensions).spread_along(&spread))
+            }
+            (true, Statement::Decided(_)) => arg.dimensions(dimensions).spread(),
+            (false, _) => arg.dimensions(dimensions),
         };
         arg.vectorize(width)
             .build()
@@ -132,7 +180,7 @@ fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize
     }
     assert!(
         wrong.is_empty(),
-        "{spread:?} at width {width} through {ring:?}: {} of {} cells wrong, first (row, column, \
+        "{statement:?} at width {width} through {ring:?}: {} of {} cells wrong, first (row, column, \
          stored at, got, want): {:?}",
         wrong.len(),
         m * n,
@@ -161,12 +209,24 @@ fn f32_on_a_256_byte_granule(n: usize) -> DimensionSpread {
 
 #[test]
 fn a_spread_matmul_matches_the_reference_in_scalars() {
-    check_spread_matmul(8, 8, f32_on_a_256_byte_granule(1024), 1, Ring::Slots);
+    check_spread_matmul(
+        8,
+        8,
+        Statement::Stated(f32_on_a_256_byte_granule(1024)),
+        1,
+        Ring::Slots,
+    );
 }
 
 #[test]
 fn a_spread_matmul_matches_the_reference_in_lines() {
-    check_spread_matmul(8, 8, f32_on_a_256_byte_granule(1024), 4, Ring::Slots);
+    check_spread_matmul(
+        8,
+        8,
+        Statement::Stated(f32_on_a_256_byte_granule(1024)),
+        4,
+        Ring::Slots,
+    );
 }
 
 #[test]
@@ -174,8 +234,23 @@ fn a_spread_stage_prefetched_into_registers_matches_the_reference() {
     check_spread_matmul(
         8,
         16,
-        f32_on_a_256_byte_granule(1024),
+        Statement::Stated(f32_on_a_256_byte_granule(1024)),
         4,
         Ring::Registers { units: 64 },
     );
+}
+
+/// Lines four wide give runs of four: sixteen runs a box, one per channel.
+#[test]
+fn a_spread_the_launch_decides_matches_the_reference() {
+    let decided = DimensionSpread {
+        dimension: N,
+        extent_coordinates: 1024,
+        run_coordinates: 4,
+        run_count: 16,
+        pitch_coordinates: 64,
+    };
+    for ring in [Ring::Slots, Ring::Registers { units: 64 }] {
+        check_spread_matmul(8, 16, Statement::Decided(decided), 4, ring);
+    }
 }

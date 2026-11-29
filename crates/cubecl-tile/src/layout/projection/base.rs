@@ -810,7 +810,10 @@ mod tests {
     fn a_folded_projection_does_not_map_whole_lines() {
         let projection = Projection::new(
             &[SK, SN],
-            &[PhysicalAxisMap::affine(&[(SK, 1), (SN, 1)]), PhysicalAxisMap::of(SN)],
+            &[
+                PhysicalAxisMap::affine(&[(SK, 1), (SN, 1)]),
+                PhysicalAxisMap::of(SN),
+            ],
         );
         assert!(!projection.maps_whole_lines());
     }

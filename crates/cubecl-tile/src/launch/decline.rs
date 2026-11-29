@@ -39,6 +39,12 @@ pub enum Decline {
     /// A spread dimension read in lines that do not divide its runs, so a line would cross into
     /// the next run.
     SpreadRunNotLines { run: usize, width: usize },
+    /// An operand marked to take the launch's spread whose values are packed several a word.
+    SpreadPackedValues,
+    /// An operand marked to take the launch's spread whose buffer is stored in tiles.
+    SpreadStoredTiles,
+    /// An operand marked to take the launch's spread that states its own projection.
+    SpreadOfAStatedLayout,
     /// A dimension spanning several axes, its dimensions not in the order of its coordinates, or
     /// read in lines along an innermost axis that does not carry its last dimension.
     DimensionsOutOfAxisOrder {
@@ -293,6 +299,20 @@ impl Display for Decline {
                 f,
                 "a spread dimension is laid out in runs of {run} values, which lines {width} wide \
                  do not divide; serve narrower lines"
+            ),
+            Decline::SpreadPackedValues => write!(
+                f,
+                "Arg::spread: a packed operand's columns cannot be spread, its values share words"
+            ),
+            Decline::SpreadStoredTiles => write!(
+                f,
+                "Arg::spread: a storage-tiled operand's columns cannot be spread, its tiles are \
+                 stored as they lie"
+            ),
+            Decline::SpreadOfAStatedLayout => write!(
+                f,
+                "Arg::spread: an operand stating its own projection takes no spread; state the \
+                 spread in it (Projection::spread_along)"
             ),
             Decline::GatherInnermostNotInLines => write!(
                 f,

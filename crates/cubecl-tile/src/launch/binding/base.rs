@@ -10,8 +10,8 @@ use cubecl::prelude::*;
 use super::{boundaries::Boundaries, derivation::Derivation, labels::Labels};
 use crate::BoundaryPolicy;
 use crate::{
-    Boundary, Decline, Delivery, Dimension, Extent, Field, Geometry, Indexing, Launcher,
-    LineMisfit, Packing, Projection, Space, Storage, StoragePartitioning, TileSpec,
+    Boundary, Decline, Delivery, Dimension, DimensionSpread, Extent, Field, Geometry, Indexing,
+    Launcher, LineMisfit, Packing, Projection, Space, Storage, StoragePartitioning, TileSpec,
     TileTensorLaunch, VectorTile,
 };
 
@@ -39,6 +39,8 @@ pub(crate) struct ArgData<'a> {
     pub(crate) delivery: Delivery,
     /// Whether the labelled axes bind in stride order ([`in_stride_order`](Arg::in_stride_order)).
     pub(crate) in_stride_order: bool,
+    /// The launch's spread, where the operand takes it ([`spread`](Arg::spread)).
+    pub(crate) spread: Option<DimensionSpread>,
 }
 
 /// One operand of a launch, being described; `S` says whether its dimensions are stated yet.
@@ -75,6 +77,7 @@ impl<'a> Arg<'a, Unlabelled> {
                 packing: Packing::Plain,
                 delivery: Delivery::SyncPerUnit,
                 in_stride_order: false,
+                spread: None,
             },
             _state: PhantomData,
         }
@@ -112,6 +115,13 @@ impl<'a> Arg<'a, Labelled> {
     /// Bind the labelled axes in the order they step, coarsest first; batch axes stay put.
     pub fn in_stride_order(mut self) -> Self {
         self.data.in_stride_order = true;
+        self
+    }
+
+    /// This operand holds the caller's data along the launch's spread dimension and takes its
+    /// spread ([`Launcher::spread_along`]); nothing where the launch spreads nothing.
+    pub fn spread(mut self) -> Self {
+        self.data.spread = self.data.launch.spread();
         self
     }
 
@@ -242,6 +252,12 @@ impl<'a> Arg<'a, Labelled> {
             projection,
             addressed,
         } = labels;
+        let projection = match data.spread {
+            Some(spread) if projection.addresses(spread.dimension) => {
+                spread.applied_to(projection, packing, stored)?
+            }
+            _ => projection,
+        };
         if data.projection.is_some() && !stored.is_tiled() {
             projection.dimensions_in_axis_order(width)?;
         }

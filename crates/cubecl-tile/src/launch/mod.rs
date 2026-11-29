@@ -7,6 +7,7 @@ pub(crate) mod base;
 pub(crate) mod binding;
 pub(crate) mod decline;
 pub(crate) mod spec;
+pub(crate) mod spread;
 pub(crate) mod vectorization;
 
 pub use crate::ops::matmul::leaf::memory::gather::LhsVectorMisfit;
@@ -26,4 +27,6 @@ pub use binding::{Arg, Bound, Labelled, Unbound, Unlabelled};
 pub use decline::Decline;
 pub use spec::{BoundaryPolicy, Delivery};
 pub(crate) use spec::{Engine, Issuer, Landing, Route};
+pub use spread::SpreadOperand;
+pub(crate) use spread::SpreadRequest;
 pub use vectorization::{MaskedExtent, VectorRequirement, Vectorization};

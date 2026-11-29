@@ -18,8 +18,8 @@ pub(crate) use row_arrangement::*;
 
 pub use compaction::Compaction;
 pub use paging::{PageEntry, Paging};
-pub use spread::DimensionSpread;
 pub use projection::{AxesBuilder, Divisor, Offset, PhysicalAxisMap, Scale, split};
+pub use spread::DimensionSpread;
 pub use storage::{
     ElemAlignment, LineMisfit, Run, RuntimeGeometry, Stagger, StorageLevels, StoragePartitioning,
     TileMisfit, VectorTile,
