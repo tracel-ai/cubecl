@@ -8,7 +8,7 @@ use crate::*;
 
 /// The split of a buffer's coordinate into the pieces the buffer stores it as: a layout that only
 /// addresses, and answers every position in its bounds, so a checked read through it checks only
-/// what the window above it and the buffer check.
+/// what its caller and the buffer check.
 ///
 /// # Assumptions
 ///

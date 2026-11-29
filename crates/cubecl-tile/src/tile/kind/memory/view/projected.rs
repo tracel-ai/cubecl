@@ -172,7 +172,7 @@ impl Tile {
                         && !data.window.boundaries.contains(&Some(Boundary::Clamp))
                         && data
                             .projection
-                            .run_bounded_by_ends(walk, LineRead::of(&space, load.values()),)
+                            .run_bounded_by_ends(walk, LineRead::of(&space, load.values()))
                 )
             }
             TileKind::PlaneTile(_)

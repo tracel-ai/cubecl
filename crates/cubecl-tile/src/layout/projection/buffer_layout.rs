@@ -204,7 +204,14 @@ impl BufferLayout {
                 cell.push(line[p]);
             }
         }
-        self.to_source_pos(self.split().to_source_pos(cell))
+        self.coordinate_offset(cell)
+    }
+
+    /// Where the buffer's own coordinate `coords` lies: split into its pieces
+    /// ([`split`](BufferLayout::split)), then placed. What a reader holding a coordinate of the
+    /// buffer's box, rather than a window over it, reads it at.
+    pub(crate) fn coordinate_offset(&self, coords: CoordsDyn) -> usize {
+        self.to_source_pos(self.split().to_source_pos(coords))
     }
 
     /// The cells from one value of a `width`-wide line along this buffer's last logical dimension
