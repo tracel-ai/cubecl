@@ -30,6 +30,60 @@ use dummy::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+#[cfg(feature = "std")]
+#[serial_test::serial]
+fn shutdown_releases_clients_captured_by_the_autotuner() {
+    use cubecl_common::device_handle::DeviceHandle;
+    use cubecl_server::tune::Tunable;
+
+    // Use private device IDs so shutting one down cannot stop another test's runner.
+    let closing = DeviceId::new(u16::MAX, 68);
+    let running = DeviceId::new(u16::MAX, 69);
+    let tuner = LocalTuner::<String, &str>::new("shutdown_releases_clients");
+    let initialize = |id, client: Arc<Client>| {
+        tuner.init(&id, move || {
+            let client = client.clone();
+            TunableSet::<String, (), ()>::new(
+                |_: &()| "key".to_string(),
+                move |_: &String, _: &()| {
+                    let _ = client.service_id();
+                },
+            )
+            .with(Tunable::new("only", |()| Ok::<_, String>(())))
+        })
+    };
+    let first = Arc::new(Client::load::<DummyServer>(closing));
+    let second = Arc::new(Client::load::<DummyServer>(running));
+    let captured = Arc::downgrade(&first);
+    let before = initialize("first", first.clone());
+    let cached = Arc::downgrade(&before);
+    tuner.execute(&"first", &first, before, ());
+    let other = initialize("second", second.clone());
+    let unaffected = Arc::downgrade(&other);
+    tuner.execute(&"second", &second, other, ());
+    let pending = Arc::downgrade(&initialize("never executed", first.clone()));
+    drop(first);
+    assert!(captured.upgrade().is_some());
+
+    DeviceHandle::<()>::shutdown(closing);
+
+    assert!(captured.upgrade().is_none());
+    assert!(cached.upgrade().is_none());
+    assert!(pending.upgrade().is_none());
+    assert!(Arc::ptr_eq(
+        &unaffected.upgrade().unwrap(),
+        &initialize("second", second.clone())
+    ));
+    let reopened = Arc::new(Client::load::<DummyServer>(closing));
+    let fresh = initialize("first", reopened.clone());
+    tuner.execute(&"first", &reopened, fresh, ());
+    drop(reopened);
+    drop(second);
+    DeviceHandle::<()>::shutdown(closing);
+    DeviceHandle::<()>::shutdown(running);
+}
+
 #[test_log::test]
 fn created_resource_is_the_same_when_read() {
     let client = test_client(&DummyDevice);
