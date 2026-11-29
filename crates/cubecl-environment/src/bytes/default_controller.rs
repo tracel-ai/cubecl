@@ -24,6 +24,10 @@ pub(crate) trait Provider: BufferAllocator + Copy + 'static {
     const DETACHABLE: bool;
     /// The property that the controller reports.
     const PROPERTY: AllocationProperty;
+    /// The largest alignment the memory may have. Memory that may become a `Vec`, or be
+    /// serialized and read back, keeps to [`MAX_ALIGN`]; other memory takes any alignment its
+    /// allocator gives.
+    const MAX_ALIGN: usize;
     /// Whether the memory may share storage with another owner that can write to it, for
     /// example mapped device memory. See [`AllocationController::may_alias_mutable_storage`].
     ///
@@ -45,6 +49,7 @@ pub(crate) static GLOBAL: Global = Global;
 impl Provider for Global {
     const DETACHABLE: bool = true;
     const PROPERTY: AllocationProperty = AllocationProperty::Native;
+    const MAX_ALIGN: usize = MAX_ALIGN;
 }
 
 // SAFETY: The global allocator gives the guarantees of `BufferAllocator`.
@@ -174,7 +179,7 @@ impl<P: Provider> Controller<P> {
             "capacity must be a multiple of alignment"
         );
 
-        let layout = layout(capacity, align)?;
+        let layout = layout::<P>(capacity, align)?;
         let ptr = if capacity == 0 {
             dangling(align)
         } else {
@@ -268,9 +273,9 @@ impl NativeAllocationController {
     }
 }
 
-/// Makes the layout of an allocation, with the alignment limit of [`Bytes`](super::Bytes).
-fn layout(size: usize, align: usize) -> Result<Layout, AllocationError> {
-    if align > MAX_ALIGN {
+/// Makes the layout of an allocation, with the alignment limit of its provider.
+fn layout<P: Provider>(size: usize, align: usize) -> Result<Layout, AllocationError> {
+    if align > P::MAX_ALIGN {
         return Err(AllocationError::UnsupportedOperation);
     }
     Layout::from_size_align(size, align).map_err(|_| AllocationError::OutOfMemory)
@@ -289,7 +294,7 @@ pub(crate) fn dangling(align: usize) -> NonNull<u8> {
 impl<P: Provider> AllocationController for Controller<P> {
     fn grow(&mut self, size: usize, align: usize) -> Result<(), AllocationError> {
         debug_assert!(
-            align <= MAX_ALIGN,
+            align <= P::MAX_ALIGN,
             "alignment exceeds maximum supported alignment"
         );
         debug_assert!(
@@ -299,7 +304,7 @@ impl<P: Provider> AllocationController for Controller<P> {
 
         // Don't let data become less aligned
         let align = align.max(self.align);
-        let new = layout(size.next_multiple_of(align), align)?;
+        let new = layout::<P>(size.next_multiple_of(align), align)?;
         let ptr = if self.size == 0 {
             self.provider.allocate(new)?
         } else {

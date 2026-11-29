@@ -51,7 +51,7 @@ impl BytesController {
     fn allocate_like(&self, capacity: usize, align: usize) -> Result<Self, AllocationError> {
         let capacity = capacity.next_multiple_of(align);
         match self {
-            Self::Native(controller) => controller.alloc_sibling(capacity, align).map(Self::Native),
+            Self::Native(_) => Self::alloc_global(capacity, align),
             Self::Allocator(controller) => controller
                 .alloc_sibling(capacity, align)
                 .map(Self::Allocator),
@@ -644,8 +644,11 @@ impl Bytes {
     ///
     /// # Errors
     ///
-    /// - [`AllocationError::OutOfMemory`] when `allocator` has no memory for `capacity` bytes.
-    /// - [`AllocationError::UnsupportedOperation`] when `align` is larger than 16 bytes.
+    /// - [`AllocationError::OutOfMemory`] when `allocator` has no memory for `capacity` bytes
+    ///   at `align`, or `align` is not a power of two.
+    ///
+    /// `allocator` gives any alignment, unlike the global allocator's 16-byte limit: a large one
+    /// may cost an arena padding, or fail.
     pub fn with_capacity_in(
         allocator: &'static dyn BufferAllocator,
         capacity: usize,
@@ -784,9 +787,9 @@ impl Bytes {
     ///
     /// # Errors
     ///
-    /// - [`AllocationError::OutOfMemory`] when the memory of `self` has no space for `capacity`
-    ///   bytes.
-    /// - [`AllocationError::UnsupportedOperation`] when `align` is larger than 16 bytes.
+    /// [`AllocationError::OutOfMemory`] when the memory of `self` has no space for `capacity`
+    /// bytes, or `align` is not a power of two. Global memory aligned past 16 bytes is zeroed
+    /// memory of its own alignment.
     pub fn with_capacity_like(
         &self,
         capacity: usize,

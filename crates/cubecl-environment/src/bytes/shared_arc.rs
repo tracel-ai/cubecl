@@ -68,8 +68,10 @@ impl SharedAllocationController {
     /// memory as the inner bytes. Called lazily on first mutable access (copy-on-write).
     fn init_mutable(&self) -> &dyn AllocationController {
         &**self.controller.call_once(|| {
-            // Allocate with `MAX_ALIGN` to keep the data usable for any element type.
-            copy_like(self, self.view(), MAX_ALIGN).unwrap_or_else(|err| {
+            // At least `MAX_ALIGN`, to keep the data usable for any element type, and no less
+            // aligned than the bytes it copies.
+            let align = self.inner.align().max(MAX_ALIGN);
+            copy_like(self, self.view(), align).unwrap_or_else(|err| {
                 panic!("failed to allocate copy-on-write buffer for shared bytes: {err}")
             })
         })

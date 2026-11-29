@@ -200,10 +200,12 @@ unsafe impl<A: BufferAllocator + ?Sized> BufferAllocator for &A {
 }
 
 // Memory from an allocator of the application never becomes a `Vec`, because a `Vec` releases
-// its memory with the global allocator.
+// its memory with the global allocator. So it takes any alignment: the allocator gives the one
+// its `Layout` asks for.
 impl Provider for &'static dyn BufferAllocator {
     const DETACHABLE: bool = false;
     const PROPERTY: AllocationProperty = AllocationProperty::Other;
+    const MAX_ALIGN: usize = usize::MAX;
 }
 
 /// Allocation controller whose memory comes from a [`BufferAllocator`].
@@ -433,14 +435,38 @@ mod tests {
         let _ = bytes.clone();
     }
 
+    /// Above the global allocator's limit, as a DMA buffer on a 32-byte cache line needs: the
+    /// alignment holds for the memory, its clone and its growth, all in the arena.
     #[test_log::test]
-    fn alignment_above_the_maximum_is_unsupported() {
+    fn alignment_above_the_global_limit_is_honored() {
         let arena = Counting::leak(usize::MAX);
-        assert_eq!(
-            Bytes::zeroed_in(arena, 64, 2 * MAX_ALIGN).unwrap_err(),
-            AllocationError::UnsupportedOperation
-        );
-        assert_eq!(arena.counts(), (0, 0, 0));
+        let align = 2 * MAX_ALIGN;
+        let mut bytes = Bytes::zeroed_in(arena, 48, align).unwrap();
+        assert_eq!(bytes.align(), align);
+        assert_eq!(bytes.as_ptr().align_offset(align), 0);
+        assert_eq!(bytes.capacity(), 64);
+
+        let clone = bytes.clone();
+        assert_eq!(clone.as_ptr().align_offset(align), 0);
+        bytes.extend_from_byte_slice(&[1; 64]);
+        assert_eq!(bytes.as_ptr().align_offset(align), 0);
+        assert_eq!(bytes.align(), align);
+        assert_eq!(&bytes[48..], &[1; 64]);
+        // Allocated, cloned and grown in the arena, none from the global allocator.
+        assert_eq!(arena.counts().0 + arena.counts().1, 3);
+    }
+
+    /// Writing to shared bytes copies them, and the copy keeps their alignment.
+    #[test_log::test]
+    fn copy_on_write_keeps_the_alignment() {
+        let arena = Counting::leak(usize::MAX);
+        // A page: a copy at `MAX_ALIGN` is this aligned only by rare chance.
+        let align = 4096;
+        let shared = Bytes::zeroed_in(arena, 64, align).unwrap().shared();
+        let mut view = shared.view(0, 64).unwrap();
+        view[0] = 9;
+        assert_eq!(view.as_ptr().align_offset(align), 0);
+        assert_eq!(shared[0], 0);
     }
 
     #[test_log::test]
