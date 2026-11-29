@@ -9,6 +9,7 @@ use crate::bytes::{
 use crate::sync::Arc;
 use alloc::{boxed::Box, vec::Vec};
 use core::{
+    alloc::Layout,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
     ptr::NonNull,
@@ -56,10 +57,22 @@ impl BytesController {
                 .map(Self::Allocator),
             Self::Other(controller) => match controller.alloc_like(capacity, align) {
                 Some(controller) => controller.map(Self::Other),
-                None => NativeAllocationController::alloc_with_capacity(Global, capacity, align)
-                    .map(Self::Native),
+                None => Self::alloc_global(capacity, align),
             },
         }
+    }
+
+    /// `capacity` uninitialized bytes from the global allocator. An alignment above
+    /// [`MAX_ALIGN`](default_controller::MAX_ALIGN) gets memory of its own alignment (zeroed).
+    fn alloc_global(capacity: usize, align: usize) -> Result<Self, AllocationError> {
+        if align > default_controller::MAX_ALIGN {
+            let layout = Layout::from_size_align(capacity, align)
+                .map_err(|_| AllocationError::OutOfMemory)?;
+            let controller = super::aligned::AlignedAllocationController::zeroed(layout)
+                .ok_or(AllocationError::OutOfMemory)?;
+            return Ok(Self::Other(Box::new(controller)));
+        }
+        NativeAllocationController::alloc_with_capacity(Global, capacity, align).map(Self::Native)
     }
 
     /// Copies `data` into a new allocation in the same memory as this controller.
@@ -70,6 +83,17 @@ impl BytesController {
             .expect("a new allocation is always host-resident");
         write_init(&mut memory[..data.len()], data);
         Ok(controller)
+    }
+}
+
+impl BytesController {
+    /// This controller as a boxed trait object.
+    fn into_boxed(self) -> Box<dyn AllocationController> {
+        match self {
+            Self::Native(controller) => Box::new(controller),
+            Self::Allocator(controller) => Box::new(controller),
+            Self::Other(controller) => controller,
+        }
     }
 }
 
@@ -321,8 +345,7 @@ pub(crate) fn alloc_like(
     let capacity = capacity.next_multiple_of(align);
     match source.alloc_like(capacity, align) {
         Some(controller) => controller,
-        None => NativeAllocationController::alloc_with_capacity(Global, capacity, align)
-            .map(|controller| Box::new(controller) as Box<dyn AllocationController>),
+        None => BytesController::alloc_global(capacity, align).map(BytesController::into_boxed),
     }
 }
 
@@ -529,16 +552,19 @@ impl Bytes {
         }
     }
 
-    /// The `size` bytes of `file`, opened at `path`, read from the open file
-    /// when first used: a file renamed over `path` meanwhile is not the one
-    /// read.
-    #[cfg(native_cache)]
-    pub(crate) fn from_opened_file(
-        file: std::fs::File,
-        path: std::path::PathBuf,
-        size: u64,
-    ) -> Self {
-        let controller = crate::bytes::file::FileAllocationController::opened(file, path, size);
+    #[cfg(feature = "std")]
+    /// The `size` bytes of `file` that start `offset` bytes in, read when
+    /// first used.
+    ///
+    /// # Assumptions
+    ///
+    /// - The file holds at least `offset + size` bytes when they are read.
+    pub fn from_opened_file(file: &crate::bytes::OpenedFile, size: u64, offset: u64) -> Self {
+        let controller = crate::bytes::file::FileAllocationController::from_source(
+            file.source().clone(),
+            size,
+            offset,
+        );
 
         Self {
             controller: BytesController::Other(Box::new(controller)),
@@ -955,6 +981,22 @@ impl Bytes {
         }
     }
 
+    /// `size_bytes` zeroed bytes whose first byte is aligned to `align`, a power of two, which may
+    /// exceed what [`Self::from_elems`] aligns to.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocationError::OutOfMemory`] when `align` is not a power of two, or the host cannot
+    /// allocate `size_bytes` at it.
+    pub fn zeroed_aligned(size_bytes: usize, align: usize) -> Result<Self, AllocationError> {
+        let layout =
+            Layout::from_size_align(size_bytes, align).map_err(|_| AllocationError::OutOfMemory)?;
+        let controller = super::aligned::AlignedAllocationController::zeroed(layout)
+            .ok_or(AllocationError::OutOfMemory)?;
+        // SAFETY: the controller holds `size_bytes` zeroed bytes.
+        Ok(unsafe { Self::from_controller(Box::new(controller), size_bytes) })
+    }
+
     /// Create a sequence of [Bytes] from the memory representation of an unknown type of elements.
     /// Prefer this over [`Self::from_elems`] when the datatype is not statically known and erased at runtime.
     pub fn from_bytes_vec(bytes: Vec<u8>) -> Self {
@@ -1094,6 +1136,14 @@ impl Bytes {
 
     /// Copy an existing slice of data into Bytes that are aligned to `align`
     fn try_from_data(align: usize, data: &[u8]) -> Result<Self, AllocationError> {
+        if align > default_controller::MAX_ALIGN {
+            let controller = super::aligned::AlignedAllocationController::with_data(data, align)
+                .map_err(|_| AllocationError::OutOfMemory)?;
+            return Ok(Self {
+                controller: BytesController::Other(Box::new(controller)),
+                len: data.len(),
+            });
+        }
         let controller = NativeAllocationController::alloc_with_data(Global, data, align)?;
 
         Ok(Self {
@@ -1279,8 +1329,57 @@ impl Eq for Bytes {}
 // The type is no-std; its tests need std (test_log, std collections).
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use super::{Bytes, SplitPolicy, ViewError};
+    use super::{AllocationError, Bytes, SplitPolicy, ViewError};
     use alloc::{vec, vec::Vec};
+
+    #[test]
+    fn zeroed_aligned_bytes_are_zeroed_and_aligned() {
+        let bytes = Bytes::zeroed_aligned(3 * 4096, 64 * 1024).unwrap();
+        assert_eq!(bytes.len(), 3 * 4096);
+        assert_eq!(bytes.as_ptr() as usize % (64 * 1024), 0);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn a_copy_of_zeroed_aligned_bytes_keeps_their_alignment() {
+        let mut bytes = Bytes::zeroed_aligned(2 * 4096, 64 * 1024).unwrap();
+        bytes[1] = 7;
+        let copy = bytes.clone();
+        assert_eq!(copy.as_ptr() as usize % (64 * 1024), 0);
+        assert_eq!(&copy[..], &bytes[..]);
+    }
+
+    #[test]
+    fn extending_zeroed_aligned_bytes_keeps_their_alignment() {
+        let mut bytes = Bytes::zeroed_aligned(17, 64 * 1024).unwrap();
+        bytes[16] = 7;
+        bytes.extend_from_byte_slice(&[9]);
+        assert_eq!(bytes.as_ptr() as usize % (64 * 1024), 0);
+        assert_eq!(&bytes[16..], &[7, 9]);
+    }
+
+    #[test]
+    fn zeroed_aligned_bytes_split_into_owned_halves() {
+        let mut bytes = Bytes::zeroed_aligned(2 * 4096, 64 * 1024).unwrap();
+        bytes[4096] = 7;
+        let (_, second) = bytes.split(4096, SplitPolicy::Owned).unwrap();
+        assert_eq!(second[0], 7);
+    }
+
+    #[test]
+    fn zeroed_aligned_bytes_may_be_empty() {
+        let bytes = Bytes::zeroed_aligned(0, 64 * 1024).unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(bytes.as_ptr() as usize % (64 * 1024), 0);
+    }
+
+    #[test]
+    fn zeroed_aligned_bytes_refuse_an_alignment_off_a_power_of_two() {
+        assert_eq!(
+            Bytes::zeroed_aligned(16, 3).unwrap_err(),
+            AllocationError::OutOfMemory
+        );
+    }
 
     const _CONST_ASSERTS: fn() = || {
         fn test_send<T: Send>() {}
@@ -1454,6 +1553,18 @@ mod tests {
                 .expect("MAX_ALIGN-aligned bytes must convert to Vec<u128>");
             assert_eq!(vec.len(), 1);
         }
+    }
+
+    /// A copy of memory aligned past `MAX_ALIGN` falls back to the global allocator, and keeps
+    /// the alignment there.
+    #[test_log::test]
+    fn test_over_aligned_clone_keeps_alignment() {
+        let mut bytes = Bytes::zeroed_aligned(64, 64).unwrap();
+        bytes[3] = 7;
+        let clone = bytes.clone();
+        assert_eq!(clone.align(), 64);
+        assert_eq!(clone.as_ptr().align_offset(64), 0);
+        assert_eq!(&clone[..], &bytes[..]);
     }
 
     #[test_log::test]
