@@ -325,7 +325,6 @@ const UNROLLED_BLOCK_LINES: usize = 64;
 /// the block's `c` along `along`, and at the line's own place along the ones they omit, which the
 /// block spans. `fixed` is the line's number where it is known at expansion; otherwise it is `l`,
 /// unravelled at run time over the order the block's lines are walked in.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn block_line_at(
     start: &Coords<u32>,
@@ -368,14 +367,14 @@ fn line_offset_in(
     #[comptime] block: &Space,
     #[comptime] dimension: Dimension,
 ) -> u32 {
-    let order = comptime!(line.order(block));
-    let p = comptime!(block.position(dimension));
+    let order = line.order(block);
+    let p = block.position(dimension);
     let mut rest = l;
     let mut loads = 0u32;
     #[unroll]
     for i in 0..order.len() {
         let (at, count, step) = comptime!(order[order.len() - 1 - i]);
-        if comptime!(at == p) {
+        if at == p {
             loads += (rest % comptime!(count as u32)) * comptime!(step as u32);
         }
         rest /= comptime!(count as u32);
