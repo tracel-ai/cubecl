@@ -220,6 +220,7 @@ impl DeviceService for CpuServer {
             min_tensor_cores_dim: None,
             max_vector_size: VectorSize::MAX,
             cube_mma_reserved_shared_memory: 0,
+            memory_interleave: None,
         };
 
         const ALIGNMENT: u64 = cubecl_server::storage::BytesStorage::ALIGNMENT as u64;

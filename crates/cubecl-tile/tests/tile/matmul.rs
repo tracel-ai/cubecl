@@ -175,7 +175,7 @@ fn contract_in_place<E: Numeric>(
 /// level: both operands staged in shared memory per region of the walk under the cube, `depth`
 /// regions in flight through the stages.
 #[cube(launch)]
-fn matmul_smem_ring(
+pub(crate) fn matmul_smem_ring(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
     c: &mut TileTensor<'_>,

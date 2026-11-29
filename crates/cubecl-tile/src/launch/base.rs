@@ -306,6 +306,7 @@ mod tests {
             min_tensor_cores_dim: None,
             max_vector_size: 4,
             cube_mma_reserved_shared_memory: 0,
+            memory_interleave: None,
         };
         let cube_dim = CubeDim::new_2d(32, 1);
         for count in [

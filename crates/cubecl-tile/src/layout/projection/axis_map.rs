@@ -3,7 +3,7 @@
 use cubecl::zspace::SmallVec;
 
 use crate::space::extent::Extent;
-use crate::{Dimension, Space, algebra::gcd};
+use crate::{Dimension, DimensionSpread, Space, algebra::gcd};
 
 /// How far one unit of a dimension moves along one physical axis.
 /// A `Static` coefficient is signed: a negative one steps the physical axis backward. A `Dynamic`
@@ -160,6 +160,9 @@ pub(crate) enum Composition {
     Translated,
     /// Two positions may land on the same cell, as with a stencil or a resample.
     Overlapping,
+    /// No two logical positions share a cell: the terms are digits of one dimension that permute
+    /// its coordinates ([`PhysicalAxisMap::spread`]).
+    Spread(DimensionSpread),
 }
 
 /// One buffer axis as `(Σ coordinate(dimension) * scale + offset) / divisor`, floored.
@@ -262,6 +265,40 @@ impl PhysicalAxisMap {
         }
     }
 
+    /// `spread.dimension` permuted by `spread`: four digits of it, the box and run digits swapped.
+    pub(crate) fn spread(spread: &DimensionSpread) -> Self {
+        let run = spread.run_coordinates;
+        let pitch = spread.pitch_coordinates;
+        let box_coordinates = spread.box_coordinates();
+        let block = spread.block_coordinates();
+        let digit = |place_value, extent, quotient, scale: usize| DimensionTerm {
+            dimension: spread.dimension,
+            scale: Scale::Static(isize::try_from(scale).expect("a coefficient fits an isize")),
+            digit: Some(Digit {
+                place_value,
+                extent,
+                quotient,
+            }),
+        };
+        PhysicalAxisMap {
+            terms: SmallVec::from_slice(&[
+                digit(
+                    block,
+                    spread.extent_coordinates.div_ceil(block),
+                    Quotient::Whole,
+                    block,
+                ),
+                digit(run, spread.run_count, Quotient::Modulo, pitch),
+                digit(box_coordinates, pitch / run, Quotient::Modulo, run),
+                digit(1, run, Quotient::Modulo, 1),
+            ]),
+            offset: Offset::Static(0),
+            divisor: Divisor::Static(1),
+            composition: Composition::Spread(*spread),
+            piece: 0,
+        }
+    }
+
     /// The same combination plus a signed constant or dynamic `offset`, added before any
     /// [`over`](Self::over). A partition shifted stays one cell a position, moved:
     /// `Composition::Translated`.
@@ -273,7 +310,9 @@ impl PhysicalAxisMap {
         );
         if offset != Offset::Static(0) {
             self.composition = match self.composition {
-                Composition::Disjoint | Composition::Translated => Composition::Translated,
+                Composition::Disjoint | Composition::Translated | Composition::Spread(_) => {
+                    Composition::Translated
+                }
                 Composition::Overlapping => Composition::Overlapping,
             };
         }
@@ -416,7 +455,9 @@ impl PhysicalAxisMap {
     /// otherwise.
     pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); Space::MAX_RANK]> {
         match self.composition {
-            Composition::Overlapping | Composition::Translated => SmallVec::new(),
+            Composition::Overlapping | Composition::Translated | Composition::Spread(_) => {
+                SmallVec::new()
+            }
             Composition::Disjoint => self
                 .terms
                 .iter()

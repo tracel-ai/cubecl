@@ -8,6 +8,7 @@ pub(crate) mod paging;
 pub(crate) mod projection;
 pub(crate) mod reads;
 pub(crate) mod row_arrangement;
+pub(crate) mod spread;
 pub(crate) mod storage;
 
 pub(crate) use compaction::*;
@@ -17,6 +18,7 @@ pub(crate) use row_arrangement::*;
 
 pub use compaction::Compaction;
 pub use paging::{PageEntry, Paging};
+pub use spread::DimensionSpread;
 pub use projection::{AxesBuilder, Divisor, Offset, PhysicalAxisMap, Scale, split};
 pub use storage::{
     ElemAlignment, LineMisfit, Run, RuntimeGeometry, Stagger, StorageLevels, StoragePartitioning,

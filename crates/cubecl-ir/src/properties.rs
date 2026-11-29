@@ -74,6 +74,53 @@ pub struct HardwareProperties {
     pub max_vector_size: VectorSize,
     /// Memory reserved for the driver when using cube-scoped matrices
     pub cube_mma_reserved_shared_memory: usize,
+    /// How the device picks a memory channel from an address's low bits alone, where a
+    /// documented or measured value backs one; `None` where none does, and where the device
+    /// hashes higher bits into the choice, which no power-of-two stride pins to one channel.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub memory_interleave: Option<MemoryInterleave>,
+}
+
+/// How a device spreads its memory over channels: `granule_bytes` consecutive bytes go to one
+/// channel, and `channel_count` channels take consecutive granules in turn.
+///
+/// Rows a multiple of [`period_bytes`](Self::period_bytes) apart start in the same channel, so a
+/// kernel whose every load shares those low address bits reads one channel at a time.
+///
+/// # Assumptions
+///
+/// - `granule_bytes` and `channel_count` are powers of two, at least `1`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemoryInterleave {
+    /// Consecutive bytes one channel serves before the next takes over.
+    pub granule_bytes: usize,
+    /// Channels the granules of one period rotate over.
+    pub channel_count: usize,
+}
+
+impl MemoryInterleave {
+    /// The distance at which addresses fall in the same channel again.
+    pub fn period_bytes(&self) -> usize {
+        self.granule_bytes * self.channel_count
+    }
+
+    /// How many distinct channels the starts of rows `stride_bytes` apart reach.
+    ///
+    /// The row starts fall every `gcd(stride_bytes, period)` bytes of a period, so they reach a
+    /// channel every `max(gcd, granule_bytes)` bytes.
+    pub fn channels_reached_by_row_stride_bytes(&self, stride_bytes: usize) -> usize {
+        let period = self.period_bytes();
+        let spacing = gcd(stride_bytes % period, period);
+        period / spacing.max(self.granule_bytes)
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    match b {
+        0 => a,
+        b => gcd(b, a % b),
+    }
 }
 
 /// A device's vector registers, counted in elements of one type.
@@ -685,6 +732,41 @@ mod tests {
     use crate::FloatKind;
     use alloc::string::ToString;
 
+    /// The interleave the gfx1151 measurements point at: 256 B granules over 16 channels.
+    const GRANULES_OF_256_OVER_16: MemoryInterleave = MemoryInterleave {
+        granule_bytes: 256,
+        channel_count: 16,
+    };
+
+    #[test]
+    fn the_period_is_a_granule_per_channel() {
+        assert_eq!(GRANULES_OF_256_OVER_16.period_bytes(), 4096);
+    }
+
+    #[test]
+    fn rows_a_period_apart_start_in_one_channel() {
+        assert_eq!(
+            GRANULES_OF_256_OVER_16.channels_reached_by_row_stride_bytes(8192),
+            1
+        );
+    }
+
+    #[test]
+    fn rows_off_the_granule_start_in_every_channel() {
+        assert_eq!(
+            GRANULES_OF_256_OVER_16.channels_reached_by_row_stride_bytes(8192 + 64),
+            16
+        );
+    }
+
+    #[test]
+    fn rows_half_a_period_apart_start_in_two_channels() {
+        assert_eq!(
+            GRANULES_OF_256_OVER_16.channels_reached_by_row_stride_bytes(2048),
+            2
+        );
+    }
+
     /// Properties sent to another host read back as they were sent, the element-type tables
     /// keyed by a non-string type included, and a stated capacity of zero reads back as none.
     #[cfg(feature = "serde")]
@@ -1064,6 +1146,7 @@ mod tests {
             min_tensor_cores_dim: None,
             max_vector_size: VectorSize::MAX,
             cube_mma_reserved_shared_memory: 0,
+            memory_interleave: None,
         }
     }
 

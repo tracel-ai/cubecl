@@ -49,6 +49,7 @@ mod smem_accumulation;
 mod softmax_gradient;
 mod space;
 mod split_contraction;
+mod spread;
 mod stored_window;
 mod stream;
 mod tensor_core_layout;

@@ -766,6 +766,7 @@ fn try_create_server<C: WgpuCompiler>(
         max_vector_size: 4,
         // Init later if extension is enabled
         cube_mma_reserved_shared_memory: 0,
+        memory_interleave: None,
     };
 
     let mut compilation_options = Default::default();

@@ -154,6 +154,7 @@ impl DeviceService for HipServer {
             last_level_cache_size: None,
             max_vector_size: VectorSize::MAX,
             cube_mma_reserved_shared_memory: 0,
+            memory_interleave: None,
         };
 
         // The full `gcnArchName`, target-feature suffix included: HIP RTC

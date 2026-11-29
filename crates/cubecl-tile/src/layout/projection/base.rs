@@ -5,7 +5,8 @@ use cubecl::zspace::SmallVec;
 
 use crate::layout::storage::pieces_named;
 use crate::{
-    AxesBuilder, Composition, Decline, Dimension, Divisor, Geometry, Offset, PhysicalAxisMap, Space,
+    AxesBuilder, Composition, Decline, Dimension, DimensionSpread, Divisor, Geometry, Offset,
+    PhysicalAxisMap, Space,
 };
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
@@ -15,6 +16,59 @@ pub struct Projection {
     physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
     /// The dimensions, in tile order; the last is the vectorized dimension.
     dimensions: SmallVec<[Dimension; Space::MAX_RANK]>,
+    /// What the maps make this projection, recorded when it is built.
+    shape: ProjectionShape,
+}
+
+/// What a projection's maps make it: whether each dimension is its own axis's identity, one of
+/// them spread ([`DimensionSpread`]), or neither.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ProjectionShape {
+    /// Each dimension is the identity of its axis, in order: the [`direct`](Projection::direct)
+    /// mapping.
+    Direct,
+    /// As `Direct`, but axis `axis` lays its dimension out under `spread`.
+    Spread {
+        axis: usize,
+        spread: DimensionSpread,
+    },
+    /// Any other mapping.
+    Gathered,
+}
+
+impl ProjectionShape {
+    /// The shape of `physical` over `dimensions`.
+    fn of(physical: &[PhysicalAxisMap], dimensions: &[Dimension]) -> ProjectionShape {
+        if physical.len() != dimensions.len() {
+            return ProjectionShape::Gathered;
+        }
+        let mut spread = None;
+        for (axis, (map, &dimension)) in physical.iter().zip(dimensions).enumerate() {
+            match (map.is_identity(dimension), map.composition(), spread) {
+                (true, _, _) => {}
+                (false, Composition::Spread(s), None) if s.dimension == dimension => {
+                    spread = Some(ProjectionShape::Spread { axis, spread: s })
+                }
+                _ => return ProjectionShape::Gathered,
+            }
+        }
+        spread.unwrap_or(ProjectionShape::Direct)
+    }
+
+    fn is_direct(self) -> bool {
+        self == ProjectionShape::Direct
+    }
+
+    fn maps_whole_lines(self) -> bool {
+        self != ProjectionShape::Gathered
+    }
+
+    fn spread(self) -> Option<(usize, DimensionSpread)> {
+        match self {
+            ProjectionShape::Spread { axis, spread } => Some((axis, spread)),
+            ProjectionShape::Direct | ProjectionShape::Gathered => None,
+        }
+    }
 }
 
 impl Projection {
@@ -211,6 +265,37 @@ impl Projection {
         Projection::new(&dimensions, &physical)
     }
 
+    /// The same operand with `spread.dimension`'s coordinates permuted by `spread`
+    /// ([`DimensionSpread`]): the axis carrying it reads them at the cells the spread lays them at.
+    ///
+    /// # Assumptions
+    ///
+    /// - Exactly one physical axis carries `spread.dimension`, as its identity.
+    ///
+    /// # Panics
+    ///
+    /// Where the assumption is broken.
+    pub fn spread_along(&self, spread: &DimensionSpread) -> Projection {
+        let carrying: SmallVec<[usize; Space::MAX_RANK]> = (0..self.physical.len())
+            .filter(|&pa| self.physical[pa].addresses(spread.dimension))
+            .collect();
+        let [pa] = carrying.as_slice() else {
+            panic!(
+                "Projection::spread_along: {:?} should be carried by exactly one physical axis, \
+                 not {carrying:?}",
+                spread.dimension
+            );
+        };
+        assert!(
+            self.physical[*pa].is_identity(spread.dimension),
+            "Projection::spread_along: {:?} should be its axis's identity to be spread",
+            spread.dimension
+        );
+        let mut physical = self.physical.clone();
+        physical[*pa] = PhysicalAxisMap::spread(spread);
+        Projection::of_maps(&self.dimensions, physical)
+    }
+
     /// How physical axis `pa` carries `dimension`: the positions of its finer carriers, whose
     /// extents a coordinate is divided by first, and the one whose extent bounds `pa`'s coordinate
     /// (`None` for the outermost, which keeps the whole quotient).
@@ -291,15 +376,13 @@ impl Projection {
             [(dimension, 1)] => PhysicalAxisMap::of(*dimension),
             _ => PhysicalAxisMap::disjoint(&kept),
         };
-        Projection {
-            physical,
-            dimensions: self
-                .dimensions
-                .iter()
-                .copied()
-                .filter(|dimension| !omitted.contains(dimension))
-                .collect(),
-        }
+        let dimensions: Vec<Dimension> = self
+            .dimensions
+            .iter()
+            .copied()
+            .filter(|dimension| !omitted.contains(dimension))
+            .collect();
+        Projection::of_maps(&dimensions, physical)
     }
 
     /// `dimensions` in the tile's logical order, `physical` one per physical axis in buffer order.
@@ -318,6 +401,7 @@ impl Projection {
         physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
     ) -> Self {
         let projection = Projection {
+            shape: ProjectionShape::of(&physical, dimensions),
             physical,
             dimensions: SmallVec::from_slice(dimensions),
         };
@@ -345,12 +429,19 @@ impl Projection {
 
     /// Whether this is the [`direct`](Projection::direct) mapping.
     pub(crate) fn is_direct(&self) -> bool {
-        self.physical.len() == self.dimensions.len()
-            && self
-                .physical
-                .iter()
-                .zip(self.dimensions.iter())
-                .all(|(map, &dimension)| map.is_identity(dimension))
+        self.shape.is_direct()
+    }
+
+    /// Whether each dimension is carried by its own axis, in order, one line of the operand
+    /// moving whole between a buffer and a stage that holds the logical box: the direct mapping,
+    /// or one with a dimension spread ([`spread_along`](Projection::spread_along)).
+    pub(crate) fn maps_whole_lines(&self) -> bool {
+        self.shape.maps_whole_lines()
+    }
+
+    /// The axis a dimension is spread along and its spread, `None` where none is.
+    pub(crate) fn spread(&self) -> Option<(usize, DimensionSpread)> {
+        self.shape.spread()
     }
 
     /// The dimensions carried by the trailing physical axes, up to the innermost broadcast.
@@ -559,13 +650,21 @@ impl Projection {
             let innermost = self.dimensions[self.dimensions.len() - 1];
             let last = &self.physical[self.physical.len() - 1];
             let steps_by_lines = match last.composition() {
-                Composition::Disjoint => {
+                Composition::Disjoint | Composition::Spread(_) => {
                     last.terms().last().map(|t| t.dimension) == Some(innermost)
                 }
                 Composition::Overlapping | Composition::Translated => last.is_identity(innermost),
             };
             if !steps_by_lines {
                 return Err(Decline::GatherInnermostNotInLines);
+            }
+            if let Composition::Spread(spread) = last.composition()
+                && !spread.run_coordinates.is_multiple_of(vector_size)
+            {
+                return Err(Decline::SpreadRunNotLines {
+                    run: spread.run_coordinates,
+                    width: vector_size,
+                });
             }
         }
         for &dimension in self.dimensions.iter() {
@@ -673,6 +772,65 @@ impl Projection {
 mod tests {
     use super::*;
     use crate::Scale;
+
+    const SK: Dimension = Dimension(10);
+    const SN: Dimension = Dimension(11);
+
+    /// Runs of 8 values, 8 runs a box, a pitch of 64: an f32 operand on 256 B granules.
+    fn spread_of(extent_coordinates: usize) -> DimensionSpread {
+        DimensionSpread {
+            dimension: SN,
+            extent_coordinates,
+            run_coordinates: 8,
+            run_count: 8,
+            pitch_coordinates: 64,
+        }
+    }
+
+    #[test]
+    fn a_spread_projection_maps_whole_lines_but_is_not_direct() {
+        let spread = spread_of(1024);
+        let projection = Projection::direct(&[SK, SN]).spread_along(&spread);
+        assert!(!projection.is_direct());
+        assert!(projection.maps_whole_lines());
+        assert_eq!(projection.spread(), Some((1, spread)));
+        assert_eq!(projection.composition(), Composition::Disjoint);
+        assert!(!projection.is_tiled());
+    }
+
+    #[test]
+    fn a_direct_projection_spreads_nothing() {
+        let projection = Projection::direct(&[SK, SN]);
+        assert!(projection.is_direct());
+        assert!(projection.maps_whole_lines());
+        assert_eq!(projection.spread(), None);
+    }
+
+    #[test]
+    fn a_folded_projection_does_not_map_whole_lines() {
+        let projection = Projection::new(
+            &[SK, SN],
+            &[PhysicalAxisMap::affine(&[(SK, 1), (SN, 1)]), PhysicalAxisMap::of(SN)],
+        );
+        assert!(!projection.maps_whole_lines());
+    }
+
+    #[test]
+    fn spreading_a_dimension_two_axes_carry_panics() {
+        let tiled = Projection::tiled(&[SK, SN], &[(SK, 0), (SN, 0), (SN, 1)]);
+        let refused = std::panic::catch_unwind(|| tiled.spread_along(&spread_of(1024)));
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn lines_that_do_not_divide_a_run_are_refused() {
+        let projection = Projection::direct(&[SK, SN]).spread_along(&spread_of(1024));
+        assert_eq!(projection.validate(8), Ok(()));
+        assert_eq!(
+            projection.validate(16),
+            Err(Decline::SpreadRunNotLines { run: 8, width: 16 })
+        );
+    }
 
     /// Block scales omit the in-block dimension and count the split axis in blocks.
     #[test]

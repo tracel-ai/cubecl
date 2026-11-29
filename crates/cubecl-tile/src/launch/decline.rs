@@ -36,6 +36,9 @@ pub enum Decline {
     /// A gathered mapping read in vector lines whose innermost physical axis does not step by the
     /// operand's last dimension at coefficient 1.
     GatherInnermostNotInLines,
+    /// A spread dimension read in lines that do not divide its runs, so a line would cross into
+    /// the next run.
+    SpreadRunNotLines { run: usize, width: usize },
     /// A dimension spanning several axes, its dimensions not in the order of its coordinates, or
     /// read in lines along an innermost axis that does not carry its last dimension.
     DimensionsOutOfAxisOrder {
@@ -285,6 +288,11 @@ impl Display for Decline {
                  their first axes, {by_axis:?} (not {stated:?}), and a line runs along the innermost \
                  axis's, the last; bind its axes so each dimension's innermost axis follows the \
                  others' (Arg::dimensions does)"
+            ),
+            Decline::SpreadRunNotLines { run, width } => write!(
+                f,
+                "a spread dimension is laid out in runs of {run} values, which lines {width} wide \
+                 do not divide; serve narrower lines"
             ),
             Decline::GatherInnermostNotInLines => write!(
                 f,

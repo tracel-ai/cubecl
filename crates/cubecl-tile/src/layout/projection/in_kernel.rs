@@ -93,6 +93,23 @@ fn line_scale(
     (scale / width as isize) as u32
 }
 
+/// How many values one coordinate of `dimension` counts on physical axis `pa`: the line width
+/// where `pa` is the innermost axis, read in lines, and `dimension` the innermost dimension, whose
+/// coordinates then count lines; `1` otherwise.
+fn lined_width(
+    space: &Space,
+    projection: &Projection,
+    width: usize,
+    pa: usize,
+    dimension: Dimension,
+) -> usize {
+    let innermost = space.dimension_at(space.rank() - 1);
+    match pa == projection.physical_rank() - 1 && dimension == innermost {
+        true => width,
+        false => 1,
+    }
+}
+
 #[cube]
 impl ProjectionInKernel {
     /// The source coordinate of `pos` with every dimension in `moving` held at zero.
@@ -173,7 +190,9 @@ impl ProjectionInKernel {
     }
 
     /// Term `t` of physical axis `pa`, a digit, at `pos`: its digit of the position plus the
-    /// tile's start along the dimension, times its coefficient.
+    /// tile's start along the dimension, times its coefficient. The start counts values; on the
+    /// innermost axis read in lines, a digit of the innermost dimension is taken of the position
+    /// in values and its product counted back in lines.
     fn digit_term(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
         let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
         let digit = term.digit.unwrap();
@@ -182,14 +201,24 @@ impl ProjectionInKernel {
             .map
             .digit_starts
             .at(comptime!(self.projection.digit_start_index(term.dimension)));
+        let width = comptime!(lined_width(
+            &self.space,
+            &self.projection,
+            self.width,
+            pa,
+            term.dimension
+        ));
         let quotient = pos[p]
+            .times(comptime!(width as u32))
             .plus(start)
             .divided_by(comptime!(digit.place_value as u32));
         let place = match digit.quotient {
             Quotient::Whole => quotient,
             Quotient::Modulo => quotient.remainder(comptime!(digit.extent as u32)),
         };
-        place.times(comptime!(term.scale.get() as u32))
+        place
+            .times(comptime!(term.scale.get() as u32))
+            .divided_by(comptime!(width as u32))
     }
 
     /// `anchor` moved to where `pos` places the `moving` dimensions it was anchored against.
