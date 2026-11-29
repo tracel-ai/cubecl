@@ -105,6 +105,21 @@ impl MemoryInterleave {
         self.granule_bytes * self.channel_count
     }
 
+    /// The interleave of the AMD architecture named `name` (`gfx1151`), where one backs it.
+    ///
+    /// gfx1151 (Strix Halo): rows a multiple of 4 KB apart run a matmul about 1.4x slower than
+    /// rows off it by 64 B, on the same pages and cube count; a 256 B granule over 16 channels
+    /// fits that, and is inferred from it alone, not yet measured as such.
+    pub fn of_architecture_name(name: &str) -> Option<MemoryInterleave> {
+        match name {
+            "gfx1151" => Some(MemoryInterleave {
+                granule_bytes: 256,
+                channel_count: 16,
+            }),
+            _ => None,
+        }
+    }
+
     /// How many distinct channels the starts of rows `stride_bytes` apart reach.
     ///
     /// The row starts fall every `gcd(stride_bytes, period)` bytes of a period, so they reach a
@@ -737,6 +752,15 @@ mod tests {
         granule_bytes: 256,
         channel_count: 16,
     };
+
+    #[test]
+    fn only_a_listed_architecture_states_an_interleave() {
+        assert_eq!(
+            MemoryInterleave::of_architecture_name("gfx1151"),
+            Some(GRANULES_OF_256_OVER_16)
+        );
+        assert_eq!(MemoryInterleave::of_architecture_name("gfx1201"), None);
+    }
 
     #[test]
     fn the_period_is_a_granule_per_channel() {

@@ -413,6 +413,12 @@ impl Memory {
             !self.access.overhang.masks(),
             "Memory::window_offset: cmma cannot mask an overhang"
         ));
+        // A base and a row stride would read a spread row's runs as one, past the first.
+        comptime!(assert!(
+            self.projection.spread().is_none(),
+            "Memory::window_offset: a spread window's rows are runs a pitch apart, not one raw \
+             run; stage it"
+        ));
         // A base and row stride above a storage tile would silently read another tile's cells.
         match comptime!(self.access.storage) {
             WindowStorage::Stored(Storage::Strided) => {}

@@ -360,6 +360,11 @@ impl GfxArch {
         self.family.plane_dim()
     }
 
+    /// How this device spreads memory over its channels, where a value backs one.
+    pub fn memory_interleave(&self) -> Option<crate::MemoryInterleave> {
+        crate::MemoryInterleave::of_architecture_name(&self.name)
+    }
+
     /// Which WMMA this device has, or `None` where it has none at all.
     pub fn wmma(&self) -> Option<AmdWmma> {
         self.family.wmma_generation()
