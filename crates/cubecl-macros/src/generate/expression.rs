@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
@@ -1107,16 +1109,15 @@ fn struct_if_return_tokens(
         },
         _ => return None,
     };
-    if then_path != else_path
-        || then_fields.len() != else_fields.len()
-        || then_fields
-            .iter()
-            .zip(else_fields.iter())
-            .any(|(left, right)| left.0 != right.0)
-    {
+    if then_path != else_path || then_fields.len() != else_fields.len() {
         return None;
     }
     if path_has_fn_generics(then_path) {
+        return None;
+    }
+    let then_members: HashSet<_> = then_fields.iter().map(|(member, _)| member).collect();
+    let else_members: HashSet<_> = else_fields.iter().map(|(member, _)| member).collect();
+    if then_members != else_members {
         return None;
     }
 
