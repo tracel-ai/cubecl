@@ -10,7 +10,14 @@ use crate::*;
 /// buffer axis: their offset once paged, placed and dotted with the strides, with no division.
 /// `projection` is [`Projection::positional`]'s synthetic map, which the inverse reads and which
 /// says how a coordinate splits into the pieces a storage-tiled buffer keeps it as
-/// (`Memory::coordinate_split`, which a reader holding coordinates composes this layout under).
+/// ([`split`](BufferLayout::split)).
+///
+/// # Assumptions
+///
+/// - Every position given to its forward map ([`Layout::to_source_pos`], `shape`,
+///   `is_in_bounds`) is a piece coordinate, one per buffer axis: a reader holding a coordinate
+///   composes this layout under [`split`](BufferLayout::split), as the window views,
+///   [`cell_offset`](BufferLayout::cell_offset) and the copy engines do.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub(crate) struct BufferLayout {
@@ -70,6 +77,38 @@ impl Layout for BufferLayout {
 
 #[cube]
 impl BufferLayout {
+    /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
+    /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
+    /// a coordinate stored whole the coordinate itself. What every reader holding a coordinate
+    /// composes this layout under; for an untiled buffer, the identity.
+    pub fn split(&self) -> PieceSplit {
+        let positional = comptime!(self.projection.clone());
+        let rank = comptime!(positional.coordinate_rank());
+        let radices = self.radices();
+        let split = comptime!(positional.untiled().pieces_as_digits(&positional, &radices));
+        let space = comptime!(
+            Space::new(
+                &(0..rank)
+                    .map(|c| (Dimension(c as u8), 1usize))
+                    .collect::<Vec<_>>()
+            )
+            .all_dynamic()
+        );
+        let map = RuntimeMap {
+            coefficients: Coords::<u32>::new(),
+            residues: Coords::constant(comptime!(vec![0; positional.physical_rank()])),
+            digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
+            digit_radices: self.digit_radices(&comptime!(split.clone())),
+        };
+        PieceSplit::new(ProjectionInKernel::new(
+            logical_extent(&positional, &self.physical_shape),
+            map,
+            space,
+            split,
+            1usize,
+        ))
+    }
+
     /// Each buffer axis's place value and extent in loads: [`Radix::Static`] where the extent is a
     /// constant where the kernel expands, [`Radix::Dynamic`] where it is read off the buffer. A
     /// stated tile's extent is pushed into `physical_shape` as a constant (`Memory::global`, and
@@ -118,7 +157,7 @@ impl BufferLayout {
     }
 
     /// The logical coordinate line `i` of this buffer holds: a coordinate, which a read of the
-    /// buffer splits into its pieces first (`Memory::coordinate_split`).
+    /// buffer splits into its pieces first ([`split`](BufferLayout::split)).
     pub(crate) fn line_coords(&self, i: usize) -> CoordsDyn {
         let physical = self.placed(&self.line_physical(i));
         self.logical_of_physical(&physical)
@@ -143,11 +182,10 @@ impl BufferLayout {
         lines.unravel(j.cast::<u32>()).to_dyn()
     }
 
-    /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits, `split`
-    /// splitting a coordinate into the pieces this layout places ([`Memory::coordinate_split`]).
+    /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits, split into
+    /// this layout's pieces first ([`split`](BufferLayout::split)).
     pub(crate) fn cell_offset(
         &self,
-        split: &PieceSplit,
         line: &CoordsDyn,
         #[comptime] width: usize,
         #[comptime] v: usize,
@@ -166,7 +204,7 @@ impl BufferLayout {
                 cell.push(line[p]);
             }
         }
-        self.to_source_pos(split.to_source_pos(cell))
+        self.to_source_pos(self.split().to_source_pos(cell))
     }
 
     /// The cells from one value of a `width`-wide line along this buffer's last logical dimension

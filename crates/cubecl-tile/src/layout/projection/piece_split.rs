@@ -7,8 +7,14 @@ use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 use crate::*;
 
 /// The split of a buffer's coordinate into the pieces the buffer stores it as: a layout that only
-/// addresses. Every position is in its bounds, since the window above it masks and clamps the
-/// coordinate, so a checked read through it checks only what the window and the buffer check.
+/// addresses, and answers every position in its bounds, so a checked read through it checks only
+/// what the window above it and the buffer check.
+///
+/// # Assumptions
+///
+/// - Every coordinate it is given lies in the buffer's coordinate box: the window views mask and
+///   clamp it first, and the copy engines and the transposed store give it the lines of the
+///   buffer's own box.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct PieceSplit {

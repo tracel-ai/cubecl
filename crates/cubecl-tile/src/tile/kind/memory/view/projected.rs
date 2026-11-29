@@ -170,13 +170,9 @@ impl Tile {
                 comptime!(
                     matches!(data.store.packing, Packing::Plain)
                         && !data.window.boundaries.contains(&Some(Boundary::Clamp))
-                        && data.projection.run_bounded_by_ends(
-                            walk,
-                            LineRead {
-                                width: load.values(),
-                                dimension: space.dimension_at(space.rank() - 1),
-                            },
-                        )
+                        && data
+                            .projection
+                            .run_bounded_by_ends(walk, LineRead::of(&space, load.values()),)
                 )
             }
             TileKind::PlaneTile(_)

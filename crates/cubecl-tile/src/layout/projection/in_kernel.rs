@@ -32,12 +32,23 @@ pub(crate) struct ProjectionInKernel {
     lines: LineRead,
 }
 
-/// How a map's innermost physical axis is read: `width` values a line, the coordinate of the
-/// space's innermost `dimension` counting lines ([`Projection::lines_of_term`]).
+/// How a map's innermost physical axis is read: `values_per_line` values a line, the coordinate of
+/// the space's innermost `dimension` counting lines ([`Projection::lines_of_term`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LineRead {
-    pub width: usize,
+    pub values_per_line: usize,
     pub dimension: Dimension,
+}
+
+impl LineRead {
+    /// A map over `space` read `values_per_line` values a line: its innermost dimension counts
+    /// lines.
+    pub fn of(space: &Space, values_per_line: usize) -> Self {
+        LineRead {
+            values_per_line,
+            dimension: space.dimension_at(space.rank() - 1),
+        }
+    }
 }
 
 /// Where a walk over a [`ProjectionInKernel`] starts, evaluated once
@@ -57,7 +68,7 @@ pub struct Anchor {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct AnchorSlots {
     /// The physical axes, one word each, first.
-    pub axes: usize,
+    pub axis_count: usize,
     /// The physical axes whose floor the walk takes again, in axis order: read by position, a
     /// slot each, and searched for an axis ([`floor_slot_of_axis`](Self::floor_slot_of_axis)).
     pub floors: Vec<usize>,
@@ -69,7 +80,7 @@ pub struct AnchorSlots {
 impl AnchorSlots {
     /// The words an anchor of these slots holds.
     pub fn word_count(&self) -> usize {
-        self.axes + self.floors.len() + self.origins.len()
+        self.axis_count + self.floors.len() + self.origins.len()
     }
 
     /// The word holding the numerator of physical axis `pa`'s floor, `None` where the walk does
@@ -78,7 +89,7 @@ impl AnchorSlots {
         self.floors
             .iter()
             .position(|&floor| floor == pa)
-            .map(|at| self.axes + at)
+            .map(|at| self.axis_count + at)
     }
 
     /// The word holding the start's coordinate along `dimension`.
@@ -92,7 +103,7 @@ impl AnchorSlots {
             .iter()
             .position(|&origin| origin == dimension)
             .expect("AnchorSlots: a dimension read again should have its start kept");
-        self.axes + self.floors.len() + at
+        self.axis_count + self.floors.len() + at
     }
 }
 
@@ -161,10 +172,7 @@ impl ProjectionInKernel {
              should be one for each, but {radices} were given",
             projection.dynamic_radices().count()
         ));
-        let lines = comptime!(LineRead {
-            width,
-            dimension: space.dimension_at(space.rank() - 1),
-        });
+        let lines = comptime!(LineRead::of(&space, width));
         ProjectionInKernel {
             shape,
             map,
@@ -198,7 +206,7 @@ impl ProjectionInKernel {
         let mut words = Coords::<u32>::new();
 
         #[unroll]
-        for pa in 0..slots.axes {
+        for pa in 0..slots.axis_count {
             words.push(self.anchored_axis(&pos, pa, walk));
         }
         #[unroll]
@@ -271,6 +279,13 @@ impl ProjectionInKernel {
         pos: &CoordsDyn,
         #[comptime] walk: &WalkUnits,
     ) -> CoordsDyn {
+        comptime!(assert!(
+            walk.dimensions
+                .iter()
+                .all(|walked| walked.coords_per_count == 1),
+            "ProjectionInKernel::advance_to: every walked dimension should move one coordinate a \
+             count, so a coordinate of the position is its count; got {walk:?}"
+        ));
         let at = comptime!(walk.positions_in(&self.space).collect::<Vec<_>>());
         self.advance(anchor, &Coords::picked(pos, at), walk)
     }

@@ -467,7 +467,7 @@ impl Projection {
     /// innermost, whose coordinate already counts lines; `1` everywhere else.
     pub(crate) fn lines_of_term(&self, pa: usize, dimension: Dimension, lines: LineRead) -> usize {
         if pa + 1 == self.physical_rank() && dimension != lines.dimension {
-            lines.width
+            lines.values_per_line
         } else {
             1
         }
@@ -512,7 +512,7 @@ impl Projection {
             })
             .collect();
         AnchorSlots {
-            axes: self.physical_rank(),
+            axis_count: self.physical_rank(),
             floors,
             origins,
         }
@@ -1161,7 +1161,7 @@ mod tests {
 
     /// `[m/16][k/8][m%16][k%8]` read a load a line along `k`, its innermost dimension.
     const LOADS: LineRead = LineRead {
-        width: 1,
+        values_per_line: 1,
         dimension: B,
     };
 
@@ -1172,7 +1172,7 @@ mod tests {
     fn a_term_is_read_in_lines_unless_it_is_the_spaces_innermost() {
         let stored = Projection::direct(&[B, A]);
         let lines = LineRead {
-            width: 2,
+            values_per_line: 2,
             dimension: B,
         };
         assert_eq!(stored.lines_of_term(1, A, lines), 2);
@@ -1183,7 +1183,7 @@ mod tests {
     fn the_spaces_innermost_term_is_read_as_it_counts() {
         let stored = Projection::direct(&[A, B]);
         let lines = LineRead {
-            width: 2,
+            values_per_line: 2,
             dimension: B,
         };
         assert_eq!(stored.lines_of_term(1, B, lines), 1);

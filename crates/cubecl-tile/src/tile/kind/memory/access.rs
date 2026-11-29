@@ -258,41 +258,10 @@ impl Memory {
     }
 
     /// The backing as a [`View`] over the buffer's own coordinates, the base composed under the
-    /// split of each into its pieces ([`coordinate_split`](Memory::coordinate_split)).
+    /// split of each into its pieces ([`BufferLayout::split`]).
     pub fn coordinate_view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
         self.read_view::<T, W>(self.base())
-            .view(self.coordinate_split())
-    }
-
-    /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
-    /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
-    /// a coordinate stored whole the coordinate itself.
-    pub fn coordinate_split(&self) -> PieceSplit {
-        let positional = comptime!(self.layout.projection.clone());
-        let rank = comptime!(positional.coordinate_rank());
-        let radices = self.layout.radices();
-        let split = comptime!(positional.untiled().pieces_as_digits(&positional, &radices));
-        let space = comptime!(
-            Space::new(
-                &(0..rank)
-                    .map(|c| (Dimension(c as u8), 1usize))
-                    .collect::<Vec<_>>()
-            )
-            .all_dynamic()
-        );
-        let map = RuntimeMap {
-            coefficients: Coords::<u32>::new(),
-            residues: Coords::constant(comptime!(vec![0; positional.physical_rank()])),
-            digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
-            digit_radices: self.layout.digit_radices(&comptime!(split.clone())),
-        };
-        PieceSplit::new(ProjectionInKernel::new(
-            logical_extent(&positional, &self.layout.physical_shape),
-            map,
-            space,
-            split,
-            1usize,
-        ))
+            .view(self.layout.split())
     }
 
     /// [`window_view`](Memory::window_view) at the storage element `I`, grouped `WP` wide.
@@ -309,7 +278,7 @@ impl Memory {
             WindowStorage::Stored(_) => WindowedView::new(
                 self.lines_storage::<I, WP>()
                     .view(self.base())
-                    .view(self.coordinate_split()),
+                    .view(self.layout.split()),
                 self.window().with_guard(guard),
                 comptime!(PastEdge::Clamp),
             )
@@ -333,7 +302,7 @@ impl Memory {
             WindowStorage::Stored(_) => {
                 let base = self.base();
                 let window = self.window().with_guard(guard);
-                let split = self.coordinate_split();
+                let split = self.layout.split();
                 WindowedViewMut::new(self.write_view::<T, W>(base).view_mut(split), window)
                     .view_mut()
             }

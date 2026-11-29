@@ -174,7 +174,6 @@ fn fetch_block<T: Numeric, W: Size>(
 fn store_block<T: Numeric, R: Size, W: Size>(
     d: &mut [Vector<T, R>],
     layout: &BufferLayout,
-    split: &PieceSplit,
     #[comptime] blocks: RunBlocks,
     block: usize,
     rows: &Array<Vector<T, W>>,
@@ -186,7 +185,7 @@ fn store_block<T: Numeric, R: Size, W: Size>(
     let step = layout.line_cell_step(W::value());
     // Each column starts on a whole line of the run, so the step between two is whole lines.
     let step = comptime!(step.filter(|step| step.is_multiple_of(run)));
-    let base = layout.cell_offset(split, &line, W::value(), 0usize) / run;
+    let base = layout.cell_offset(&line, W::value(), 0usize) / run;
     #[unroll]
     for v in 0..W::value() {
         let mut column = Vector::<T, R>::empty();
@@ -199,7 +198,7 @@ fn store_block<T: Numeric, R: Size, W: Size>(
                 d[base + comptime!(v * step / run)] = column;
             }
             None => {
-                let cell = layout.cell_offset(split, &line, W::value(), v);
+                let cell = layout.cell_offset(&line, W::value(), v);
                 d[cell / run] = column;
             }
         }
@@ -248,7 +247,6 @@ fn fetch_blocks<T: Numeric, W: Size>(
 fn store_blocks<T: Numeric, R: Size, W: Size>(
     d: &mut [Vector<T, R>],
     layout: &BufferLayout,
-    split: &PieceSplit,
     #[comptime] blocks: RunBlocks,
     #[comptime] fill: &Level,
     rows: &Array<Vector<T, W>>,
@@ -263,7 +261,6 @@ fn store_blocks<T: Numeric, R: Size, W: Size>(
             store_block::<T, R, W>(
                 d,
                 layout,
-                split,
                 blocks.clone(),
                 walk.copied_line(t),
                 rows,
@@ -307,7 +304,6 @@ impl Memory {
         let blocks = self.run_blocks(space, sw, bits);
         let fill = comptime!(self.access.copy.clone());
         let layout = self.layout.clone();
-        let split = self.coordinate_split();
         let s = src.edged(
             src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
             check,
@@ -326,14 +322,7 @@ impl Memory {
             Some(lines) => {
                 let mut rows = Array::<Vector<T, SW>>::new(lines);
                 fetch_blocks::<T, SW>(&s, &layout, comptime!(blocks.clone()), &fill, &mut rows);
-                store_blocks::<T, R, SW>(
-                    d,
-                    &layout,
-                    &split,
-                    comptime!(blocks.clone()),
-                    &fill,
-                    &rows,
-                );
+                store_blocks::<T, R, SW>(d, &layout, comptime!(blocks.clone()), &fill, &rows);
             }
             None => {
                 let mut rows = Array::<Vector<T, SW>>::new(comptime!(blocks.run));
@@ -350,7 +339,6 @@ impl Memory {
                     store_block::<T, R, SW>(
                         d,
                         &layout,
-                        &split,
                         comptime!(blocks.clone()),
                         block,
                         &rows,
@@ -435,10 +423,9 @@ impl Memory {
         let blocks = self.run_blocks(space, W::value(), comptime!(elem.size_bits()));
         let fill = comptime!(self.access.copy.clone());
         let layout = self.layout.clone();
-        let split = self.coordinate_split();
         let size!(R) = comptime!(blocks.run);
         let d = self.lines_storage_mut::<T, R>();
-        store_blocks::<T, R, W>(d, &layout, &split, blocks, &fill, fetched);
+        store_blocks::<T, R, W>(d, &layout, blocks, &fill, fetched);
     }
 }
 
