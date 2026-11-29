@@ -143,9 +143,11 @@ impl BufferLayout {
         lines.unravel(j.cast::<u32>()).to_dyn()
     }
 
-    /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits.
+    /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits, `split`
+    /// splitting a coordinate into the pieces this layout places ([`Memory::coordinate_split`]).
     pub(crate) fn cell_offset(
         &self,
+        split: &PieceSplit,
         line: &CoordsDyn,
         #[comptime] width: usize,
         #[comptime] v: usize,
@@ -164,7 +166,7 @@ impl BufferLayout {
                 cell.push(line[p]);
             }
         }
-        self.to_source_pos(cell)
+        self.to_source_pos(split.to_source_pos(cell))
     }
 
     /// The cells from one value of a `width`-wide line along this buffer's last logical dimension
