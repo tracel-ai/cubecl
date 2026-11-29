@@ -94,15 +94,42 @@ impl Memory {
         });
     }
 
-    /// Zero this window; a checked window skips cells past the logical bound.
-    pub(crate) fn zero<T: Numeric>(&mut self) {
-        self.init::<T>(T::from_int(0));
+    /// Zero this window over `space`; a checked window skips cells past the logical bound.
+    pub(crate) fn zero<T: Numeric>(&mut self, #[comptime] space: &Space) {
+        self.init::<T>(T::from_int(0), space);
     }
 
-    /// Initialize this window with `val`; a checked window skips cells past the logical bound.
-    pub(crate) fn init<T: Numeric>(&mut self, val: T) {
+    /// Initialize this window over `space` with `val`; a checked window skips cells past the
+    /// logical bound. A spread window spans its whole spread dimension, which other windows share,
+    /// so it is written over its logical box, through its projection.
+    pub(crate) fn init<T: Numeric>(&mut self, val: T, #[comptime] space: &Space) {
+        if comptime!(self.projection.spread().is_some()) {
+            self.init_logical_box::<T>(val, space);
+        } else {
+            self.init_window::<T>(val);
+        }
+    }
+
+    /// [`init`](Memory::init) of every line of the window, as it lies.
+    fn init_window<T: Numeric>(&mut self, val: T) {
         let size!(W) = comptime!(self.store.vector_size);
         let mut d = self.flat_mut::<T, W>();
+        let total = d.shape();
+        for i in 0..total {
+            d.write(i, Vector::<T, W>::cast_from(val));
+        }
+    }
+
+    /// [`init`](Memory::init) of every line of the logical box over `space`, through the
+    /// projection.
+    fn init_logical_box<T: Numeric>(&mut self, val: T, #[comptime] space: &Space) {
+        let size!(W) = comptime!(self.store.vector_size);
+        let load = self.vector_tile(space);
+        let layout = Projected::new(
+            FlatLayout::new(Coords::constant(comptime!(load.counts(space)))),
+            self.dimension_projection(space),
+        );
+        let mut d = self.masked_mut::<T, W, Coords1d, Projected<FlatLayout>>(layout);
         let total = d.shape();
         for i in 0..total {
             d.write(i, Vector::<T, W>::cast_from(val));
@@ -272,6 +299,22 @@ impl Memory {
                 comptime!(PastEdge::Clamp),
             )
             .view(),
+        }
+    }
+
+    /// [`window_view_storage`](Memory::window_view_storage) at the logical coordinates of
+    /// `space`: through the projection where it spreads a dimension, which lays the window's lines
+    /// out of their logical order, and as it lies otherwise.
+    pub(crate) fn logical_view_storage<I: Numeric, WP: Size>(
+        &self,
+        #[comptime] space: &Space,
+        #[comptime] guard: Guard,
+    ) -> View<'_, Vector<I, WP>, CoordsDyn> {
+        if comptime!(self.projection.spread().is_some()) {
+            self.window_view_storage::<I, WP>(guard)
+                .view(self.dimension_projection(space))
+        } else {
+            self.window_view_storage::<I, WP>(guard)
         }
     }
 

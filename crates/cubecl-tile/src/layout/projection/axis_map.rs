@@ -412,8 +412,11 @@ impl PhysicalAxisMap {
         self
     }
 
-    /// What this physical axis is addressed by.
+    /// What this physical axis is addressed by. A spread axis is its own dimension's, permuted.
     pub(crate) fn addressed(&self) -> Addressed {
+        if let Composition::Spread(spread) = self.composition {
+            return Addressed::By(spread.dimension);
+        }
         if self.digit_dimension().is_some() {
             return Addressed::ByDigit;
         }

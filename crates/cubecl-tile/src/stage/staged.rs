@@ -197,9 +197,10 @@ impl Memory {
                 let delivery = operand.delivery();
                 let alignment = comptime!(delivery.engine().stage_alignment);
                 // A decoded stage is dense over the values' dimensions whatever the source's map,
-                // and so is a tiled one, which an instruction reads as one matrix.
+                // and so is a tiled one, which an instruction reads as one matrix, and one whose
+                // source moves whole lines to the logical box (a spread dimension's).
                 let tiled = comptime!(matches!(storage, StageStorage::Tiled { .. }));
-                if comptime!(projection.is_direct() || decodes || tiled) {
+                if comptime!(projection.maps_whole_lines() || decodes || tiled) {
                     Memory::smem_owned::<S>(&space, vector_size, storage, units, alignment, owner)
                 } else {
                     owner.refuse_for_a_plane("gathered");

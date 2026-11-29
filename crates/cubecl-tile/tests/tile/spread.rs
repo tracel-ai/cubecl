@@ -1,37 +1,68 @@
 //! A matmul whose rhs and output lay their columns out under one [`DimensionSpread`]: each cube's
 //! box of `N` reads short runs one pitch apart, and the product still lands on the cells the
-//! spread names.
+//! spread names, through the stage ring that fills its slots ahead and through the one that
+//! prefetches its lines into registers.
 
 use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, std::tensor::TensorHandle, zspace::shape};
 
+use cubecl_tile::launch::Grid;
 use cubecl_tile::layout::DimensionSpread;
+use cubecl_tile::stage::Prefetch;
 use cubecl_tile::*;
 
-use super::matmul::matmul_smem_ring;
+use super::matmul::{matmul_smem_ring, matmul_smem_ring_scheduled};
 use super::{Form, implied};
 
 const M: Dimension = Dimension(0);
 const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
+/// The stage ring a spread matmul is staged through.
+#[derive(Clone, Copy, Debug)]
+enum Ring {
+    /// Each cube's box of `N` walked in leaves, every slot filled ahead of its contraction.
+    Slots,
+    /// Each cube's box of `N` one leaf, two slots deep, prefetched into the registers of
+    /// `units` units.
+    Registers { units: u32 },
+}
+
 /// `C = A·B` over row-major `m × k` and `k × n` operands, B's and C's columns laid out under
-/// `spread`, read in lines `width` wide, each cube's box `spread.box_coordinates()` columns.
-fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize) {
+/// `spread`, read in lines `width` wide, each cube's box `spread.box_coordinates()` columns,
+/// staged through `ring`.
+fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize, ring: Ring) {
     let n = spread.extent_coordinates;
     let client = cubecl::test_device().client();
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(M, m), (N, n), (K, k)]),
-            Levels::leaf(&[(M, 4), (N, spread.run_coordinates), (K, 4)])
-                .walk_every(&[M, K])
-                .walk(&[(N, spread.run_count)])
-                .cubes(&[N])
-                .build(),
+    let space = Space::new(&[(M, m), (N, n), (K, k)]);
+    let launcher = match ring {
+        Ring::Slots => implied(
+            &client,
+            Partitioning::new(
+                space,
+                Levels::leaf(&[(M, 4), (N, spread.run_coordinates), (K, 4)])
+                    .walk_every(&[M, K])
+                    .walk(&[(N, spread.run_count)])
+                    .cubes(&[N])
+                    .build(),
+            ),
+            Form::Static,
         ),
-        Form::Static,
-    );
+        Ring::Registers { units } => {
+            let partitioning = Partitioning::new(
+                space.clone(),
+                Levels::leaf(&[(M, m), (N, spread.box_coordinates()), (K, 4)])
+                    .walk_every(&[K])
+                    .cubes(&[M, N])
+                    .build(),
+            );
+            let grid = Grid::Stated {
+                cube_count: partitioning.cube_count(),
+                cube_dim: CubeDim::new_1d(units),
+            };
+            Launcher::new(&client, partitioning, &space, grid).unwrap()
+        }
+    };
     let lhs: Vec<f32> = (0..m * k).map(|i| (i % 13) as f32).collect();
     let rhs: Vec<f32> = (0..k * n).map(|i| (i % 7) as f32).collect();
     let mut spread_rhs = vec![0.0f32; k * n];
@@ -55,36 +86,58 @@ fn check_spread_matmul(m: usize, k: usize, spread: DimensionSpread, width: usize
             .unwrap_or_else(|decline| panic!("spread matmul: {decline}"))
             .arg()
     };
-    let (runs, steps) = match launcher.partitioning().levels().len() {
-        2 => (None, launcher.partitioning().level(1)),
-        depth => panic!("check_spread_matmul: the kernel walks two levels, not {depth}"),
-    };
-    matmul_smem_ring::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        bound(&a, &[M, K], false),
-        bound(&b, &[K, N], true),
-        bound(&c, &[M, N], true),
-        launcher.partitioning_arg(),
-        launcher.partitioning().level(0),
-        runs,
-        steps,
-        1,
-    );
+    let levels = launcher.partitioning().levels().len();
+    match ring {
+        Ring::Slots => matmul_smem_ring::launch(
+            &client,
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            bound(&a, &[M, K], false),
+            bound(&b, &[K, N], true),
+            bound(&c, &[M, N], true),
+            launcher.partitioning_arg(),
+            launcher.partitioning().level(0),
+            (levels == 3).then(|| launcher.partitioning().level(1)),
+            launcher.partitioning().level(levels - 1),
+            1,
+        ),
+        // The kernel asserts the pair is prefetched into registers where the walk streams.
+        Ring::Registers { .. } => matmul_smem_ring_scheduled::launch(
+            &client,
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            bound(&a, &[M, K], false),
+            bound(&b, &[K, N], true),
+            bound(&c, &[M, N], true),
+            launcher.partitioning_arg(),
+            launcher.partitioning().level(0),
+            launcher.partitioning().level(1),
+            2,
+            Prefetch::InRegisters,
+            false,
+            k > 4,
+        ),
+    }
 
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
+    let mut wrong = Vec::new();
     for i in 0..m {
         for j in 0..n {
             let want: f32 = (0..k).map(|p| lhs[i * k + p] * rhs[p * n + j]).sum();
             let at = [i, spread.physical_of_coordinate(j)];
-            assert_eq!(
-                got.get_f32(&at),
-                want,
-                "{spread:?} at width {width}: column {j} of row {i}, stored at {at:?}"
-            );
+            if got.get_f32(&at) != want {
+                wrong.push((i, j, at[1], got.get_f32(&at), want));
+            }
         }
     }
+    assert!(
+        wrong.is_empty(),
+        "{spread:?} at width {width} through {ring:?}: {} of {} cells wrong, first (row, column, \
+         stored at, got, want): {:?}",
+        wrong.len(),
+        m * n,
+        &wrong[..wrong.len().min(12)]
+    );
 }
 
 fn upload(client: &Client, shape: cubecl::zspace::Shape, data: Vec<f32>) -> TensorHandle {
@@ -108,10 +161,21 @@ fn f32_on_a_256_byte_granule(n: usize) -> DimensionSpread {
 
 #[test]
 fn a_spread_matmul_matches_the_reference_in_scalars() {
-    check_spread_matmul(8, 8, f32_on_a_256_byte_granule(1024), 1);
+    check_spread_matmul(8, 8, f32_on_a_256_byte_granule(1024), 1, Ring::Slots);
 }
 
 #[test]
 fn a_spread_matmul_matches_the_reference_in_lines() {
-    check_spread_matmul(8, 8, f32_on_a_256_byte_granule(1024), 4);
+    check_spread_matmul(8, 8, f32_on_a_256_byte_granule(1024), 4, Ring::Slots);
+}
+
+#[test]
+fn a_spread_stage_prefetched_into_registers_matches_the_reference() {
+    check_spread_matmul(
+        8,
+        16,
+        f32_on_a_256_byte_granule(1024),
+        4,
+        Ring::Registers { units: 64 },
+    );
 }

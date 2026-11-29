@@ -793,8 +793,9 @@ impl Tile {
     /// Zero this whole tile.
     pub fn zero(&mut self) {
         let define!(Served) = self.element;
+        let space = comptime!(self.place.space.clone());
         match &mut self.kind {
-            TileKind::Memory(d) => d.zero::<Served>(),
+            TileKind::Memory(d) => d.zero::<Served>(&space),
             TileKind::PlaneTile(t) => t.zero::<Served>(),
             TileKind::PlanePartition(p) => p.zero::<Served>(),
             TileKind::TmaGmem(_) => panic!("Tile::zero: a tma source is not writable"),
@@ -867,8 +868,9 @@ impl Tile {
     pub fn init<E: Numeric>(&mut self, val: E) {
         let define!(Served) = self.element;
         let val = Served::cast_from(val);
+        let space = comptime!(self.place.space.clone());
         match &mut self.kind {
-            TileKind::Memory(d) => d.init::<Served>(val),
+            TileKind::Memory(d) => d.init::<Served>(val, &space),
             TileKind::PlaneTile(t) => t.init::<Served>(val),
             TileKind::PlanePartition(p) => p.init::<Served>(val),
             TileKind::TmaGmem(_) => panic!("Tile::init: a tma source is not writable"),

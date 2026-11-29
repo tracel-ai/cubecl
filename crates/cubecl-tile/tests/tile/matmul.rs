@@ -232,7 +232,7 @@ fn contract_staged(
 
 /// [`matmul_smem_ring`] under either of the ring's schedules ([`Prefetch`]).
 #[cube(launch)]
-fn matmul_smem_ring_scheduled(
+pub(crate) fn matmul_smem_ring_scheduled(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
     c: &mut TileTensor<'_>,

@@ -77,11 +77,14 @@ impl Memory {
             // A partition no compaction stands in for, several of whose dimensions share one of its
             // physical axes, is a source of fewer physical axes than the stage's logical ones:
             // the stage's coordinates name its dimensions, not the source's physical ones.
+            // So is a spread source, whose lines lie where its spread lays its dimension out.
             let through_projection = comptime!(
                 compaction.is_none()
                     && !src.projection.is_direct()
                     && !src.projection.is_rational()
-                    && (src_rank != plen || src.projection.composition() != Composition::Disjoint)
+                    && (src_rank != plen
+                        || src.projection.composition() != Composition::Disjoint
+                        || src.projection.spread().is_some())
             );
             let s = if steps.is_empty() && !through_projection {
                 src.edged(

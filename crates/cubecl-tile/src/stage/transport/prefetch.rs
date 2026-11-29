@@ -55,7 +55,7 @@ impl Memory {
                 && self.access.write == Write::Replace
                 && self.store.vector_size == src.store.vector_size
                 && self.projection.is_direct()
-                && src.projection.is_direct()
+                && src.projection.maps_whole_lines()
         )
     }
 
@@ -96,7 +96,7 @@ impl Memory {
         let turns = self.turns();
         let lines = Walk::copy(&comptime!(self.access.copy.clone()), self.stage_lines());
         let s = src.edged(
-            src.window_view_storage::<T, W>(comptime!(Guard::Checked)),
+            src.logical_view_storage::<T, W>(space, comptime!(Guard::Checked)),
             check,
         );
         // Each turn's line is held in a register of its own, so every turn is written out.

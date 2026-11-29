@@ -305,7 +305,7 @@ impl Memory {
         let fill = comptime!(self.access.copy.clone());
         let layout = self.layout.clone();
         let s = src.edged(
-            src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
+            src.logical_view_storage::<T, SW>(space, comptime!(Guard::Checked)),
             check,
         );
         let size!(R) = comptime!(blocks.run);
@@ -372,7 +372,7 @@ impl Memory {
                 && self.access.write == Write::Replace
                 && self.store.vector_size == 1
                 && self.projection.is_direct()
-                && src.projection.is_direct()
+                && src.projection.maps_whole_lines()
                 && src.access.delivery == Delivery::SyncPerUnit
                 && RunBlocks::new(space, order, width, elem_bits, &fill)
                     .turns(&fill)
@@ -404,7 +404,7 @@ impl Memory {
         let blocks = self.run_blocks(space, w, bits);
         let fill = comptime!(self.access.copy.clone());
         let s = src.edged(
-            src.window_view_storage::<T, W>(comptime!(Guard::Checked)),
+            src.logical_view_storage::<T, W>(space, comptime!(Guard::Checked)),
             check,
         );
         let layout = self.layout.clone();
