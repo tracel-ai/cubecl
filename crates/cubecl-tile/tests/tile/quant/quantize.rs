@@ -442,3 +442,10 @@ fn nvfp4_quantizes_under_its_per_tensor_scale() {
         Some(0.01),
     );
 }
+
+/// `e4m3` under one `f32` scale a block of 512 values, more lines than a block's scan unrolls, as
+/// one scale a row of a wide row is: the scan runs as a loop and calibrates as burn does.
+#[test]
+fn e4m3_quantizes_a_block_of_many_lines() {
+    check_quantize(QuantValue::E4M3, 512, Scales::Plain, None);
+}
