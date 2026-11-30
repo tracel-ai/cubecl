@@ -105,14 +105,7 @@ pub enum PairAxis {
 /// most one `ldmatrix` reads. Units past the pair's matrices wrap onto them, as in
 /// [`load_ldmatrix`], since every unit hands the instruction an address it may read.
 #[cube]
-pub fn load_ldmatrix_pair<
-    T: Numeric,
-    W: Size,
-    N: Size,
-    A: Numeric,
-    B: Numeric,
-    CD: Numeric,
->(
+pub fn load_ldmatrix_pair<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     first: &mut Array<Vector<T, N>>,
     second: &mut Array<Vector<T, N>>,
@@ -198,14 +191,7 @@ pub fn load_ldmatrix_pair<
 /// register holds the first fragment's columns and the second the second's, and the matrices are
 /// the fragments' two halves of `k`.
 #[cube]
-pub fn load_ldmatrix_b8_pair<
-    T: Numeric,
-    W: Size,
-    N: Size,
-    A: Numeric,
-    B: Numeric,
-    CD: Numeric,
->(
+pub fn load_ldmatrix_b8_pair<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     first: &mut Array<Vector<T, N>>,
     second: &mut Array<Vector<T, N>>,

@@ -61,29 +61,6 @@ impl CmmaData {
         }
     }
 
-    /// Store this tile row-major into `scratch`, one tile's cells from its start.
-    pub fn store_scratch<T: Numeric>(&self, scratch: &Shared<[T]>) {
-        let n = comptime!(self.shape.1 as u32);
-        let mut window = scratch.clone();
-        cmma::store(
-            &mut window,
-            &self.fragment.downcast::<T>(),
-            n,
-            MatrixLayout::RowMajor,
-        )
-    }
-
-    /// Load this tile back from `scratch`.
-    pub fn load_scratch<T: Numeric>(&mut self, scratch: &Shared<[T]>) {
-        let n = comptime!(self.shape.1 as u32);
-        cmma::load_with_layout(
-            &mut self.fragment.downcast::<T>(),
-            scratch,
-            n,
-            MatrixLayout::RowMajor,
-        )
-    }
-
     /// Zero the fragment.
     pub fn zero<T: Numeric>(&mut self) {
         cmma::fill(&mut self.fragment.downcast::<T>(), T::from_int(0));
@@ -144,35 +121,8 @@ impl CmmaData {
     /// This fragment, whose first cell lies at `origin` of the sum's window, with each cell under
     /// its `scales`, bounced through the fragment's slot of the plane's scratch as
     /// [`mul_along`](Self::mul_along) bounces it: a cmma fragment is not read cell by cell.
-    pub fn scale<T: Numeric>(
-        &self,
-        scales: &mut CellScales,
-        #[comptime] origin: (usize, usize),
-    ) {
+    pub fn scale<T: Numeric>(&self, scales: &mut CellScales, #[comptime] origin: (usize, usize)) {
         self.bounced::<T>(|| self.scale_spilled::<T>(scales, origin));
-    }
-
-    /// Each of this fragment's spilled cells under its `scales`, the fragment's first cell at
-    /// `origin` of the sum's window, the plane's units taking them in turns. The caller owns the
-    /// barriers.
-    fn scale_spilled<T: Numeric>(
-        &self,
-        scales: &mut CellScales,
-        #[comptime] origin: (usize, usize),
-    ) {
-        let mut scratch = self.scratch_slot::<T>();
-        let (m, n) = self.shape;
-        let (first, stride) = plane_turns();
-        for nth in range_stepped(first, m * n, stride) {
-            let mut cells = Sequence::<HeldCell>::new();
-            cells.push(HeldCell {
-                row: (nth / n) as u32 + comptime!(origin.0 as u32),
-                col: (nth % n) as u32 + comptime!(origin.1 as u32),
-                first_unit: comptime!(None),
-            });
-            let cell = Vector::<T, Const<1>>::cast_from(scratch[nth]);
-            scratch[nth] = scales.applied::<T, Const<1>>(cell, &cells).extract(0usize);
-        }
     }
 
     /// `self[i, :] *= factors[first + i]` for every slice `i` along the fragment's columns,
@@ -304,19 +254,6 @@ impl CmmaData {
         sync_plane();
     }
 
-    /// This fragment's slot of the plane's scratch, or the reason there is none.
-    fn scratch_slot<T: Numeric>(&self) -> Shared<[T]> {
-        #[comptime]
-        match &self.scratch {
-            ComptimeOption::Some(scratch) => scratch.at::<T>().clone(),
-            ComptimeOption::None => panic!(
-                "CmmaData: a fragment bounces through a scratch, to scale its slices, to reach a \
-                 store that sums, or a window the problem's edge cuts short; open the \
-                 accumulator with `with_scratch`"
-            ),
-        }
-    }
-
     /// Drain this fragment into `mem`'s window, casting `T` down to the sink's element type.
     pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
@@ -332,6 +269,115 @@ impl CmmaData {
             comptime!(self.layout),
         )
     }
+
+    /// Drain this fragment into `mem`, whose window lies over `space`, the way
+    /// [`FragmentDrain::of`] picks for the destination.
+    pub fn drain_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] space: &Space) {
+        let addressed = mem.store.addressed();
+        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size));
+        let from_registers = comptime!(lines.is_some());
+        match comptime!(FragmentDrain::of(
+            &mem.access,
+            addressed,
+            true,
+            from_registers
+        )) {
+            FragmentDrain::Intrinsic => {
+                self.store_window::<T>(mem, comptime!(MatrixDimensions::edges(space).row_split))
+            }
+            FragmentDrain::Cells => self.store_cells::<T, T>(mem, space),
+            FragmentDrain::Bounce => self.bounce_cast_window::<T, T>(mem, space),
+        }
+    }
+
+    /// [`drain_window`](Self::drain_window), each cell cast to `Out`: in place where the device
+    /// holds the cast fragment ([`casts_in_place`]).
+    pub fn drain_cast_window<T: Numeric, Out: Numeric>(
+        &self,
+        mem: &mut Memory,
+        #[comptime] space: &Space,
+    ) {
+        let addressed = mem.store.addressed();
+        let (m, n) = comptime!(self.shape);
+        let in_place = casts_in_place::<T, Out>(m, n);
+        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size));
+        let from_registers = comptime!(lines.is_some());
+        match comptime!(FragmentDrain::of(
+            &mem.access,
+            addressed,
+            in_place,
+            from_registers
+        )) {
+            FragmentDrain::Intrinsic => self.store_cast_window::<T, Out>(
+                mem,
+                comptime!(MatrixDimensions::edges(space).row_split),
+            ),
+            FragmentDrain::Cells => self.store_cells::<T, Out>(mem, space),
+            FragmentDrain::Bounce => self.bounce_cast_window::<T, Out>(mem, space),
+        }
+    }
+}
+
+#[cube]
+impl CmmaData {
+    /// Store this tile row-major into `scratch`, one tile's cells from its start.
+    fn store_scratch<T: Numeric>(&self, scratch: &Shared<[T]>) {
+        let n = comptime!(self.shape.1 as u32);
+        let mut window = scratch.clone();
+        cmma::store(
+            &mut window,
+            &self.fragment.downcast::<T>(),
+            n,
+            MatrixLayout::RowMajor,
+        )
+    }
+
+    /// Load this tile back from `scratch`.
+    fn load_scratch<T: Numeric>(&mut self, scratch: &Shared<[T]>) {
+        let n = comptime!(self.shape.1 as u32);
+        cmma::load_with_layout(
+            &mut self.fragment.downcast::<T>(),
+            scratch,
+            n,
+            MatrixLayout::RowMajor,
+        )
+    }
+
+    /// Each of this fragment's spilled cells under its `scales`, the fragment's first cell at
+    /// `origin` of the sum's window, the plane's units taking them in turns. The caller owns the
+    /// barriers.
+    fn scale_spilled<T: Numeric>(
+        &self,
+        scales: &mut CellScales,
+        #[comptime] origin: (usize, usize),
+    ) {
+        let mut scratch = self.scratch_slot::<T>();
+        let (m, n) = self.shape;
+        let (first, stride) = plane_turns();
+        for nth in range_stepped(first, m * n, stride) {
+            let mut cells = Sequence::<HeldCell>::new();
+            cells.push(HeldCell {
+                row: (nth / n) as u32 + comptime!(origin.0 as u32),
+                col: (nth % n) as u32 + comptime!(origin.1 as u32),
+                first_unit: comptime!(None),
+            });
+            let cell = Vector::<T, Const<1>>::cast_from(scratch[nth]);
+            scratch[nth] = scales.applied::<T, Const<1>>(cell, &cells).extract(0usize);
+        }
+    }
+
+    /// This fragment's slot of the plane's scratch, or the reason there is none.
+    fn scratch_slot<T: Numeric>(&self) -> Shared<[T]> {
+        #[comptime]
+        match &self.scratch {
+            ComptimeOption::Some(scratch) => scratch.at::<T>().clone(),
+            ComptimeOption::None => panic!(
+                "CmmaData: a fragment bounces through a scratch, to scale its slices, to reach a \
+                 store that sums, or a window the problem's edge cuts short; open the \
+                 accumulator with `with_scratch`"
+            ),
+        }
+    }
 }
 
 impl CmmaData {
@@ -340,17 +386,13 @@ impl CmmaData {
     /// waits, and every unit of the plane calls it.
     // `T` is read by the expansion, which spills and reloads the fragment at it.
     #[allow(clippy::extra_unused_type_parameters)]
-    pub fn bounced<T: Numeric>(&self, _work: impl FnOnce()) {
+    fn bounced<T: Numeric>(&self, _work: impl FnOnce()) {
         unexpanded!()
     }
 }
 
 impl CmmaDataExpand {
-    pub fn __expand_bounced_method<T: Numeric>(
-        &self,
-        scope: &Scope,
-        work: impl FnOnce(&Scope),
-    ) {
+    fn __expand_bounced_method<T: Numeric>(&self, scope: &Scope, work: impl FnOnce(&Scope)) {
         self.__expand_spill_to_scratch_method::<T>(scope);
         sync_plane::expand(scope);
         work(scope);

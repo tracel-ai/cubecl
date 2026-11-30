@@ -644,11 +644,7 @@ impl MmaData {
     /// [`mul_along`](Self::mul_along) reads them, from `factors` holding every row of the
     /// fragment. Each row is picked among the fragment's rows by comparison rather than read at
     /// an index the unit computes, so `factors` stays in registers.
-    pub fn held_rows<E: Numeric>(
-        &self,
-        factors: &Array<E>,
-        #[comptime] first: usize,
-    ) -> Array<E> {
+    pub fn held_rows<E: Numeric>(&self, factors: &Array<E>, #[comptime] first: usize) -> Array<E> {
         let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let rows = self.rows_per_unit::<E>();

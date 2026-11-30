@@ -71,11 +71,7 @@ impl Lines {
 #[cube]
 impl Lines {
     /// The empty box one region of `level` over `operand` fills, one line per unit.
-    pub fn new(
-        operand: &Tile,
-        #[comptime] level: &Level,
-        #[comptime] read: UnitRead,
-    ) -> Lines {
+    pub fn new(operand: &Tile, #[comptime] level: &Level, #[comptime] read: UnitRead) -> Lines {
         let loaded = comptime!(level.child(&operand.placement().space));
         let rank = loaded.rank();
         let line = loaded.extent_at(rank - 1);
