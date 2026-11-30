@@ -19,7 +19,7 @@ use crate::{
     analyses::dataflow_solver::{
         ChangeResult, DataflowSolver, ProgramPoint, ReadRef, WriteRef,
         dense::{DenseBackward, DenseBackwardDataflowAnalysis, DenseLattice, LatticeValue},
-        pre::Computes,
+        pre::values_computed_by,
         value_numbering::ValueNumberLattice,
     },
 };
@@ -89,10 +89,7 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
         after: &ReadRef<DenseLattice<Self::LatticeValue>>,
         before: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()> {
-        let before_point = ProgramPoint::before_op(ctx, op);
-        let after_point = ProgramPoint::after_op(ctx, op);
-        let computes =
-            solver.get_or_create_for::<DenseBackward<Self>, Computes>(before_point, after_point);
+        let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
 
         if after == before {
             Self::set_to_exit_state(this, solver, ctx, before);
@@ -108,13 +105,10 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
         let is_speculatable = !has_side_effects && is_speculatable(ctx, op);
 
         let before_set = if is_speculatable {
-            after.difference(&computes.deref().value().0).into()
+            after.difference(&computes).into()
         } else {
             let dependents = this.expression_kill_set(solver, op.deref(ctx).results());
-            after
-                .union(&computes.deref().value().0)
-                .union(&dependents)
-                .into()
+            after.union(&computes).union(&dependents).into()
         };
         solver.update_state(ctx, before, |before| {
             before.meet(&NotSpeculatableSet(before_set))

@@ -37,7 +37,7 @@ use crate::{
         dead_code::{CFGEdge, ControlFlowAnchor, Executable},
         pre::{
             AnticipatedMode, Available, InsertMode, compute_lcm_analyses,
-            compute_pruned_insertion_points,
+            compute_pruned_insertion_points, release_insertion,
         },
         value_numbering::ValueNumberLattice,
     },
@@ -85,6 +85,7 @@ pub fn run_pre(
 
     let mut solver = compute_lcm_analyses(ctx, op, antic_mode)?;
     let insertions = compute_pruned_insertion_points(ctx, op, &mut solver, insert_mode)?;
+    release_insertion(&mut solver);
 
     let mut status = IRStatus::Unchanged;
     let antileaders = collect_antileaders(ctx, op, &solver, &insertions);
