@@ -159,3 +159,55 @@ fn restated_edges_name_every_coordinate_dimension() {
         .expect("an unchecked operand should bind");
     let _ = bound.with_boundaries(&[Some(Boundary::Zero)]);
 }
+
+/// An operand over `8 × 12` in lines of 4 whose leaves overhang `k`: the launch masks the
+/// innermost dimension with zero, which whole lines check.
+fn lines_masked_along_k(client: &Client) -> super::Bound {
+    let launch = overhanging_launch(client, 8, 12);
+    let bound = launch
+        .arg(binding(client, &[8, 12]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .vectorize(4)
+        .build()
+        .expect("an operand whose lines lie wholly on either side of the edge should bind");
+    assert_eq!(bound.spec().boundary_modes(), &[None, Some(Boundary::Zero)]);
+    bound
+}
+
+/// A clamp moves each value of a line onto the edge, so turning the innermost mask of an operand
+/// served in lines into one could cut a line: it declines.
+#[test]
+fn a_mask_turned_into_a_clamp_across_lines_declines() {
+    let client = test_cubecl::test_device().client();
+    let declined = lines_masked_along_k(&client)
+        .with_boundaries(&[None, Some(Boundary::Clamp)])
+        .err();
+    assert_eq!(declined, Some(Decline::UncheckableVectorEdge));
+}
+
+/// A mask replaced by another mask still checks whole lines.
+#[test]
+fn a_mask_replaced_by_a_mask_across_lines_binds() {
+    let client = test_cubecl::test_device().client();
+    let max = Some(Boundary::Identity(crate::Monoid::Max));
+    let bound = lines_masked_along_k(&client)
+        .with_boundaries(&[None, max])
+        .expect("a mask in place of a mask should bind");
+    assert_eq!(bound.spec().boundary_modes(), &[None, max]);
+}
+
+/// An identity stated beside the zero the launch put on another dimension would read two values
+/// past the edges, which one masked read cannot: it declines.
+#[test]
+fn a_restated_edge_that_fills_otherwise_declines() {
+    let client = test_cubecl::test_device().client();
+    let launch = overhanging_launch(&client, 12, 8);
+    let bound = launch
+        .arg(binding(&client, &[12, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .build()
+        .expect("an overhanging operand should bind checked");
+    let max = Some(Boundary::Identity(crate::Monoid::Max));
+    let declined = bound.with_boundaries(&[None, max]).err();
+    assert_eq!(declined, Some(Decline::MixedEdgeFills));
+}

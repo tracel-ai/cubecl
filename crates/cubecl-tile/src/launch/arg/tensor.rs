@@ -50,8 +50,9 @@ use crate::*;
 ///
 /// A kernel writes its operand only through its `&mut self` methods
 /// ([`tile_mut`](TileTensor::tile_mut), [`last_arrival`](TileTensor::last_arrival),
-/// [`relay`](TileTensor::relay)); a tile served by [`tile`](TileTensor::tile) is read-only, and a
-/// write into it is refused as the kernel expands. The launch declares a parameter taken
+/// [`relay`](TileTensor::relay)), and through [`lines`](TileTensor::lines) under its Assumption;
+/// a tile served by [`tile`](TileTensor::tile) is read-only, and a write into it is refused as
+/// the kernel expands. The launch declares a parameter taken
 /// by `&` read-only, and a launch that fails before it runs, a kernel refused as it expands above
 /// all, fails the reads of only the buffers it declares written: an output written through `&`
 /// would be read back as whatever its allocation held. The tables an operand is read through,
@@ -88,7 +89,8 @@ impl TileTensor<'_> {
     ///
     /// # Assumptions
     ///
-    /// The operand is a tensor, not a tensor map, bound at the element `E` and the width `V`.
+    /// The operand is a tensor, not a tensor map, bound at the element `E` and the width `V`, and
+    /// the kernel writes through these lines only where it takes the operand by `&mut`.
     ///
     /// # Panics
     ///

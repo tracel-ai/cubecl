@@ -537,8 +537,9 @@ impl Tile {
     ///
     /// `src` carries no scales or table but ones a stage keeping them beside its values takes, and
     /// the pairing is one of: a plane's fragments or registers into memory; memory into a plane's
-    /// lines, fragments or registers; memory, a tensor map's box or a recipe into memory; memory
-    /// into a tensor map's box.
+    /// lines, fragments or registers; memory or a recipe into memory; a tensor map's box into
+    /// shared memory; shared memory, its rows in order, into a tensor map's box the kernel
+    /// writes.
     ///
     /// # Panics
     ///
@@ -596,7 +597,9 @@ impl Tile {
     ///
     /// # Assumptions
     ///
-    /// The pairing is one [`copy_from`](Tile::copy_from) takes.
+    /// `src` carries no scales or table, and the pairing is one of: a plane's fragments or
+    /// registers into memory; memory into memory; memory into a plane's fragments or registers; a
+    /// shared-memory box into a tensor map's box the kernel writes, uncast.
     ///
     /// # Panics
     ///

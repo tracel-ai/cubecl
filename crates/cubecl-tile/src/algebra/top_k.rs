@@ -20,9 +20,8 @@ pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 ///
 /// Best is [`Indexed`]'s order: the larger value under `Max` (smaller under `Min`), then the lower
 /// index, a NaN ahead of every number. Combining two lists keeps the `K` best of both, which is
-/// associative and commutative, and the identity is `K` of [`Indexed`]'s identity. A list holds
-/// each index once, as a reduction reads each index once; the plane step finds the unit that
-/// held a winner by its index.
+/// associative and commutative, and the identity is `K` of [`Indexed`]'s identity. The plane step
+/// finds the unit that held a winner by its index.
 ///
 /// # Assumptions
 ///

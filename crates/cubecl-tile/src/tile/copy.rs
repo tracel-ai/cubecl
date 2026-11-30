@@ -121,6 +121,12 @@ pub fn copy_unscaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
 
 #[cube]
 pub fn copy_cast_from(this: &mut Tile, src: &Tile) {
+    let (decodes, beside) = (src.decodes(), src.scales_beside());
+    comptime!(assert!(
+        !decodes && !beside,
+        "Tile::copy_cast_from: this source carries scales or a table, which a cast copy would \
+         drop; write it with them applied (`Tile::dequantize_from`)"
+    ));
     let define!(Served) = this.element();
     let define!(Source) = src.element();
     let space = comptime!(this.placement().space.clone());

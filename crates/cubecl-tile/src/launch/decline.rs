@@ -92,9 +92,9 @@ pub enum Decline {
     /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::Boundary)),
     /// moved by a delivery whose engine moves memory to memory and fills past the edge with zero.
     IdentityEdgePastDelivery(Delivery),
-    /// An operand whose masked edges read different values ([`Boundary::Zero`](crate::Boundary)
-    /// on one dimension, a monoid's identity on another): a masked read fills every position past
-    /// an edge with one value.
+    /// An operand with two masking modes that fill differently ([`Boundary::Zero`](crate::Boundary)
+    /// and another monoid's identity than the sum's, or two monoids' identities): a masked read
+    /// fills every position past an edge with one value.
     MixedEdgeFills,
     /// A tensor stated moved by a delivery that moves a tensor map's box, not a tensor's lines
     /// ([`Delivery::Tma`](crate::launch::Delivery::Tma)).

@@ -6,7 +6,7 @@ use crate::{
     Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Space,
     Storage,
 };
-use crate::{Delivery, Issuer};
+use crate::{Delivery, Issuer, Monoid};
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
 /// how its values sit in words, how its buffer is stored and who moves it into a stage.
@@ -291,12 +291,16 @@ fn servability(spec: &TileSpec) -> Result<(), Decline> {
     {
         return Err(Decline::IdentityEdgeOfPackedValues);
     }
-    // A masked read fills every position past an edge with one value.
+    // A masked read fills every position past an edge with one value: zero is the sum's identity.
     let mut fills = spec
         .boundaries
         .iter()
         .flatten()
-        .filter(|boundary| boundary.masks());
+        .filter_map(|boundary| match boundary {
+            Boundary::Zero => Some(Monoid::Sum),
+            Boundary::Identity(monoid) => Some(*monoid),
+            Boundary::Clamp => None,
+        });
     if let Some(first) = fills.next()
         && fills.any(|other| other != first)
     {
@@ -372,13 +376,26 @@ mod tests {
     }
 
     /// A masked read fills every position past an edge with one value, so two masking modes that
-    /// fill differently are refused, and a clamp beside a mask is not.
+    /// fill differently are refused.
     #[test]
     fn masked_edges_reading_different_values_are_not_servable() {
         let mixed = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), MAX_EDGE[1]]);
         assert_eq!(mixed.servable(), Err(Decline::MixedEdgeFills));
+    }
+
+    /// A clamp fills nothing, so it sits beside any mask.
+    #[test]
+    fn a_clamp_beside_a_mask_is_servable() {
         let clamped = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Clamp), MAX_EDGE[1]]);
         assert_eq!(clamped.servable(), Ok(()));
+    }
+
+    /// Zero is the sum's identity, so the two fill alike.
+    #[test]
+    fn zero_beside_the_sums_identity_is_servable() {
+        let sum = Some(Boundary::Identity(Monoid::Sum));
+        let spec = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), sum]);
+        assert_eq!(spec.servable(), Ok(()));
     }
 
     /// A checked operand read inside its storage tile cannot be masked window by window.

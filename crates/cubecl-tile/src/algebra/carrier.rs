@@ -7,17 +7,26 @@ use crate::Monoid;
 use crate::space::UnitShare;
 
 /// A value a [`Monoid`] combines, and how each monoid combines it. A monoid is a carrier, an
-/// operation and an identity, so the carrier says what each monoid it has does on it; a carrier
-/// without one refuses it when the kernel expands.
+/// operation and an identity, so the carrier says what each monoid it has does on it.
 ///
-/// Numbers and their vectors have all four monoids. [`Indexed`](crate::Indexed) and
-/// [`TopK`](crate::TopK) have `Max` and `Min`.
+/// Numbers and their vectors have all four monoids. [`Indexed`](crate::Indexed),
+/// [`TopK`](crate::TopK) and [`TopValues`](crate::TopValues) have `Max` and `Min`.
 #[cube]
 pub trait Carrier: CubeType + Sized {
     /// `lhs ∗ rhs` under `monoid`.
+    ///
+    /// # Panics
+    ///
+    /// An implementation may panic, as the kernel expands, for a monoid its carrier does not
+    /// combine under.
     fn combine(lhs: Self, rhs: Self, #[comptime] monoid: Monoid) -> Self;
 
     /// The value `monoid` leaves every other value unchanged with.
+    ///
+    /// # Panics
+    ///
+    /// An implementation may panic, as the kernel expands, for a monoid its carrier does not
+    /// combine under.
     fn identity(#[comptime] monoid: Monoid) -> Self;
 
     /// The partials of one cell, held as `share` says, combined under `monoid`, the total left on
