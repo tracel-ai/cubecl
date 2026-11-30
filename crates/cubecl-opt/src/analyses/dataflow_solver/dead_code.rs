@@ -137,6 +137,13 @@ pub fn is_block_live<A: 'static>(solver: &DataflowSolver, point: ProgramPoint) -
     let Some(block) = point.block() else {
         return true;
     };
+    // A live block never turns dead, so only a dead one needs to wake `A` when it turns live.
+    if solver
+        .lookup_state::<Executable>(block.into())
+        .is_some_and(|executable| executable.deref().is_live())
+    {
+        return true;
+    }
     let executable = solver.get_or_create_for::<A, Executable>(point, block.into());
     executable.deref().is_live()
 }
