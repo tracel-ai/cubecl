@@ -59,7 +59,7 @@ pub fn resolve_nd_coords(
 /// [`reduce_coord`].
 #[cube]
 #[allow(clippy::ptr_arg)]
-fn coord_along(
+pub fn coord_along(
     #[comptime] acc: &Space,
     #[comptime] reduce: &Vec<Dimension>,
     acc_coords: &Coords<u32>,
