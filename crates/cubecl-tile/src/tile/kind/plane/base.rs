@@ -290,7 +290,7 @@ impl PlaneTile {
         #[comptime] trailing: MatrixDimensions,
     ) -> comptime_type!(MatrixDimensions) {
         match self {
-            PlaneTile::Registers(block) => comptime!(block.dimensions),
+            PlaneTile::Registers(block) => block.dimensions(),
             PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => comptime!(trailing),
         }
     }

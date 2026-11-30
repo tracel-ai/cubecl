@@ -18,12 +18,12 @@ use crate::*;
 pub struct WgmmaData {
     /// The accumulator handed to its MMAs, kept at [`Held`] and named at the element it holds
     /// where it is used.
-    pub acc: Pending<Accumulator<Held>>,
+    acc: Pending<Accumulator<Held>>,
     #[cube(comptime)]
-    pub n: usize,
+    n: usize,
     /// The dimensions the tile's rows and columns lie along, which its cells drain through.
     #[cube(comptime)]
-    pub dimensions: MatrixDimensions,
+    dimensions: MatrixDimensions,
 }
 
 #[cube]

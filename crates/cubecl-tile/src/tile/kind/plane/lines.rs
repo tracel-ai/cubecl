@@ -51,23 +51,6 @@ pub struct Lines {
     read: UnitRead,
 }
 
-impl Lines {
-    /// Each dimension of `loaded` counted in lines, and the total line count.
-    fn line_strides(loaded: &Space, projection: &Projection) -> (Vec<usize>, usize) {
-        let rank = loaded.rank();
-        let mut strides = vec![0; rank];
-        let mut lines = 1;
-        #[allow(clippy::needless_range_loop)]
-        for p in (0..rank - 1).rev() {
-            if projection.addresses(loaded.dimension_at(p)) {
-                strides[p] = lines;
-                lines *= loaded.extent_at(p);
-            }
-        }
-        (strides, lines)
-    }
-}
-
 #[cube]
 impl Lines {
     /// The empty box one region of `level` over `operand` fills, one line per unit.
@@ -102,18 +85,7 @@ impl Lines {
         register_line_words(words);
         let window = match read {
             UnitRead::Shuffle => ComptimeOption::new_None(),
-            UnitRead::PlaneShared => {
-                let planes = comptime!(plane_windows(
-                    &operand.placement().space,
-                    &operand.placement().levels
-                ));
-                let cells = lines * words;
-                let start = PLANE_POS.cast::<usize>() * cells;
-                let end = start + cells;
-                ComptimeOption::new_Some(
-                    Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[start..end]),
-                )
-            }
+            UnitRead::PlaneShared => plane_window(operand, lines, words),
         };
         let mut origin = Coords::<u32>::new();
         #[unroll]
@@ -134,11 +106,6 @@ impl Lines {
         }
     }
 
-    /// Lines the box holds.
-    pub fn lines(&self) -> comptime_type!(usize) {
-        comptime!(self.lines)
-    }
-
     /// Values one line holds: what a read of the operand these lines stage serves.
     pub fn line(&self) -> comptime_type!(usize) {
         let rank = comptime!(self.loaded.rank());
@@ -157,7 +124,6 @@ impl Lines {
 
     /// Load from `src`, the box's memory window: unit `t` reads line `t`.
     pub fn load<S: Numeric>(&mut self, src: &Tile) {
-        let rank = comptime!(self.loaded.rank());
         let line = self.line();
         let lines = self.lines();
         let served = src.vector_size();
@@ -170,48 +136,10 @@ impl Lines {
         let words = comptime!(self.words);
         let per_read = words / reads;
         let size!(WR) = per_read;
-        let packing = src.packing();
         let unit = UNIT_POS_PLANE;
         let mut held = Vector::<u32, LW>::empty();
         if unit < comptime!(lines as u32) {
-            #[unroll]
-            for r in 0..reads {
-                // Coordinates along addressed dimensions, zero elsewhere, the read `r` along the
-                // line.
-                let mut at = CoordsDyn::new();
-                #[unroll]
-                for p in 0..rank - 1 {
-                    let stride = comptime!(self.strides[p]);
-                    if stride > 0 {
-                        at.push(
-                            unit.divided_by(comptime!(stride as u32))
-                                .remainder(comptime!(self.loaded.extent_at(p) as u32)),
-                        );
-                    } else {
-                        at.push(0u32.runtime());
-                    }
-                }
-                at.push(comptime!(r as u32).runtime());
-                let got = match comptime!(packing) {
-                    Packing::Packed { field: _ } => {
-                        src.nd_words::<WR>(comptime!(Guard::Checked)).read(at)
-                    }
-                    Packing::Plain | Packing::Words { .. } => {
-                        let size!(SV) = served;
-                        let values = src.nd_packed::<S, SV>(comptime!(Guard::Checked)).read(at);
-                        let mut bits = Vector::<u32, WR>::empty();
-                        #[unroll]
-                        for j in 0..per_read {
-                            bits.insert(j, u32::reinterpret(values.extract(j)));
-                        }
-                        bits
-                    }
-                };
-                #[unroll]
-                for j in 0..per_read {
-                    held.insert(r * per_read + j, got.extract(j));
-                }
-            }
+            self.gather_line::<S, WR>(src, unit, &mut held, reads, served, per_read);
         }
         match comptime!(self.read) {
             UnitRead::Shuffle => self.line[0usize] = held,
@@ -219,16 +147,7 @@ impl Lines {
             {
                 #[comptime]
                 match &mut self.window {
-                    ComptimeOption::Some(window) => {
-                        if unit < comptime!(lines as u32) {
-                            let base = (unit * comptime!(words as u32)) as usize;
-                            #[unroll]
-                            for j in 0..words {
-                                window[base + j] = held.extract(j);
-                            }
-                        }
-                        sync_plane();
-                    }
+                    ComptimeOption::Some(window) => share_line(window, held, unit, lines, words),
                     ComptimeOption::None => {}
                 }
             }
@@ -282,20 +201,7 @@ impl Lines {
         let word = byte.divided_by(comptime!(per_word as u32));
         let field = byte.remainder(comptime!(per_word as u32));
         let held = match comptime!(self.read) {
-            UnitRead::Shuffle => {
-                // `word` is runtime, so every word is shuffled and one kept.
-                let mine = self.line[0usize];
-                let mut got = Vector::<u32, LW>::empty();
-                #[unroll]
-                for j in 0..words {
-                    got.insert(j, plane_shuffle(mine.extract(j), line));
-                }
-                if words > 1 {
-                    got.extract_dynamic(word.cast::<usize>())
-                } else {
-                    got.extract(0usize)
-                }
-            }
+            UnitRead::Shuffle => self.shuffled_word(line, word),
             UnitRead::PlaneShared =>
             {
                 #[comptime]
@@ -318,5 +224,162 @@ impl Lines {
             comptime!(self.field),
         )
         .extract(0usize)
+    }
+}
+
+#[cube]
+impl Lines {
+    /// Lines the box holds.
+    fn lines(&self) -> comptime_type!(usize) {
+        comptime!(self.lines)
+    }
+
+    /// Read line `unit` of the box out of `src` into `held`, in `reads` reads of `served` values,
+    /// `per_read` words each.
+    #[allow(clippy::too_many_arguments)]
+    fn gather_line<S: Numeric, WR: Size>(
+        &self,
+        src: &Tile,
+        unit: u32,
+        held: &mut Vector<u32, LW>,
+        #[comptime] reads: usize,
+        #[comptime] served: usize,
+        #[comptime] per_read: usize,
+    ) {
+        let rank = comptime!(self.loaded.rank());
+        let packing = src.packing();
+        #[unroll]
+        for r in 0..reads {
+            // Coordinates along addressed dimensions, zero elsewhere, the read `r` along the
+            // line.
+            let mut at = CoordsDyn::new();
+            #[unroll]
+            for p in 0..rank - 1 {
+                let stride = comptime!(self.strides[p]);
+                if stride > 0 {
+                    at.push(
+                        unit.divided_by(comptime!(stride as u32))
+                            .remainder(comptime!(self.loaded.extent_at(p) as u32)),
+                    );
+                } else {
+                    at.push(0u32.runtime());
+                }
+            }
+            at.push(comptime!(r as u32).runtime());
+            let got = match comptime!(packing) {
+                Packing::Packed { field: _ } => {
+                    src.nd_words::<WR>(comptime!(Guard::Checked)).read(at)
+                }
+                Packing::Plain | Packing::Words { .. } => {
+                    plain_words::<S, WR>(src, at, served, per_read)
+                }
+            };
+            #[unroll]
+            for j in 0..per_read {
+                held.insert(r * per_read + j, got.extract(j));
+            }
+        }
+    }
+
+    /// The word `word` of the line unit `line` holds, shuffled across the plane: `word` is
+    /// runtime, so every word is shuffled and one kept.
+    fn shuffled_word(&self, line: u32, word: u32) -> u32 {
+        let words = comptime!(self.words);
+        let mine = self.line[0usize];
+        let mut got = Vector::<u32, LW>::empty();
+        #[unroll]
+        for j in 0..words {
+            got.insert(j, plane_shuffle(mine.extract(j), line));
+        }
+        if words > 1 {
+            got.extract_dynamic(word.cast::<usize>())
+        } else {
+            got.extract(0usize)
+        }
+    }
+}
+
+impl Lines {
+    /// Each dimension of `loaded` counted in lines, and the total line count.
+    fn line_strides(loaded: &Space, projection: &Projection) -> (Vec<usize>, usize) {
+        let rank = loaded.rank();
+        let mut strides = vec![0; rank];
+        let mut lines = 1;
+        #[allow(clippy::needless_range_loop)]
+        for p in (0..rank - 1)
+            .rev()
+            .filter(|&p| projection.addresses(loaded.dimension_at(p)))
+        {
+            strides[p] = lines;
+            lines *= loaded.extent_at(p);
+        }
+        (strides, lines)
+    }
+}
+
+/// This plane's window of the shared memory every plane's `lines` lines of `words` words lie in.
+#[cube]
+fn plane_window(
+    operand: &Tile,
+    #[comptime] lines: usize,
+    #[comptime] words: usize,
+) -> ComptimeOption<Shared<[u32]>> {
+    let planes = comptime!(plane_windows(
+        &operand.placement().space,
+        &operand.placement().levels
+    ));
+    let cells = lines * words;
+    let start = PLANE_POS.cast::<usize>() * cells;
+    let end = start + cells;
+    ComptimeOption::new_Some(Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[start..end]))
+}
+
+/// One read of `served` plain values at `at` of `src`, as the `per_read` words that hold their
+/// bits.
+#[cube]
+fn plain_words<S: Numeric, WR: Size>(
+    src: &Tile,
+    at: CoordsDyn,
+    #[comptime] served: usize,
+    #[comptime] per_read: usize,
+) -> Vector<u32, WR> {
+    let size!(SV) = served;
+    let values = src.nd_packed::<S, SV>(comptime!(Guard::Checked)).read(at);
+    let mut bits = Vector::<u32, WR>::empty();
+    #[unroll]
+    for j in 0..per_read {
+        bits.insert(j, u32::reinterpret(values.extract(j)));
+    }
+    bits
+}
+
+/// `held`, the line unit `unit` loaded, written into the plane's `window` where the box holds
+/// that line, the plane then met so every unit reads every line.
+#[cube]
+fn share_line(
+    window: &mut Shared<[u32]>,
+    held: Vector<u32, LW>,
+    unit: u32,
+    #[comptime] lines: usize,
+    #[comptime] words: usize,
+) {
+    if unit < comptime!(lines as u32) {
+        store_line(window, held, unit, words);
+    }
+    sync_plane();
+}
+
+/// `held`, the line unit `unit` loaded, written at its place in `window`.
+#[cube]
+fn store_line(
+    window: &mut Shared<[u32]>,
+    held: Vector<u32, LW>,
+    unit: u32,
+    #[comptime] words: usize,
+) {
+    let base = (unit * comptime!(words as u32)) as usize;
+    #[unroll]
+    for j in 0..words {
+        window[base + j] = held.extract(j);
     }
 }

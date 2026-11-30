@@ -59,9 +59,8 @@ pub struct RegisterData {
     /// Lines per row: `n / vector_size`, or `n` where a line holds one cell's partials.
     #[cube(comptime)]
     pub nr: usize,
-    /// The sink's matrix this block was sized against.
     #[cube(comptime)]
-    pub dimensions: MatrixDimensions,
+    dimensions: MatrixDimensions,
     /// Execution configuration for this register leaf.
     #[cube(comptime)]
     pub config: SoftwareMatmul,
@@ -144,6 +143,11 @@ impl RegisterData {
         }
     }
 
+    /// The sink's matrix this block was sized against.
+    pub fn dimensions(&self) -> comptime_type!(MatrixDimensions) {
+        comptime!(self.dimensions)
+    }
+
     pub fn zero<T: Numeric>(&mut self) {
         self.init::<T>(T::from_int(0));
     }
@@ -156,10 +160,7 @@ impl RegisterData {
         let count = comptime!(self.mr * self.nr);
         let mut line = Vector::<T, RA>::cast_from(val);
         if comptime!(holds_partials(self.contracted_per_step, self.vector_size)) {
-            line = Vector::<T, RA>::cast_from(Monoid::identity::<T>(comptime!(
-                self.accumulation.monoid()
-            )));
-            line.insert(0usize, val);
+            line = partials_line::<T>(val, comptime!(self.accumulation.monoid()));
         }
         #[allow(clippy::needless_range_loop)]
         #[unroll]
@@ -226,88 +227,6 @@ impl RegisterData {
         register_line_width(self.vector_size);
         let size!(A) = comptime!(cells_per_line(self.contracted_per_step, self.vector_size));
         self.drain::<T, Out, A>(mem, space);
-    }
-
-    /// The cell a line drains to: the line, or the sum of its partials.
-    fn drained<T: Numeric, Out: Numeric, A: Size>(&self, line: Vector<T, RA>) -> Vector<Out, A> {
-        if comptime!(holds_partials(self.contracted_per_step, self.vector_size)) {
-            let monoid = comptime!(self.accumulation.monoid());
-            Vector::<Out, A>::cast_from(Monoid::reduce::<T, RA>(line, self.vector_size, monoid))
-        } else {
-            Vector::<Out, A>::cast_from(line)
-        }
-    }
-
-    /// [`store_cast_window`](Self::store_cast_window) into a sink of `A`-wide cells.
-    fn drain<T: Numeric, Out: Numeric, A: Size>(
-        &self,
-        mem: &mut Memory,
-        #[comptime] space: &Space,
-    ) {
-        let data = self.data.at::<T>();
-        let mem_write = comptime!(mem.access.write);
-        let unit_share = comptime!(mem.unit_share);
-        let monoid = comptime!(self.accumulation.monoid());
-        let mut sink = mem.matrix_mut::<Out, A>(0usize, comptime!(self.dimensions), space);
-
-        // Split at comptime: a per-line `match` plus a unit guard breaks the CPU backend.
-        match comptime!(Drain::of(unit_share, mem_write)) {
-            Drain::EachUnit =>
-            {
-                #[unroll]
-                for i in 0..comptime!(self.mr) {
-                    #[unroll]
-                    for n in 0..comptime!(self.nr) {
-                        let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
-                        sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
-                    }
-                }
-            }
-            Drain::UnitZero =>
-            {
-                #[unroll]
-                for i in 0..comptime!(self.mr) {
-                    #[unroll]
-                    for n in 0..comptime!(self.nr) {
-                        let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
-                        if UNIT_POS_X == 0 {
-                            sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
-                        }
-                    }
-                }
-            }
-            Drain::PlaneReduce =>
-            {
-                #[unroll]
-                for i in 0..comptime!(self.mr) {
-                    #[unroll]
-                    for n in 0..comptime!(self.nr) {
-                        let combined = UnitShare::Plane
-                            .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
-                        let cell = self.drained::<T, Out, A>(combined);
-                        if UNIT_POS_X == 0 {
-                            sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
-                        }
-                    }
-                }
-            }
-            Drain::GroupReduce { unit_bits } =>
-            {
-                #[unroll]
-                for i in 0..comptime!(self.mr) {
-                    #[unroll]
-                    for n in 0..comptime!(self.nr) {
-                        let combined = comptime!(UnitShare::Group { unit_bits })
-                            .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
-                        let cell = self.drained::<T, Out, A>(combined);
-                        let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
-                        if unit_in_group == 0 {
-                            sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -503,4 +422,132 @@ impl RegisterData {
         }
         sums
     }
+}
+
+#[cube]
+impl RegisterData {
+    /// The cell a line drains to: the line, or the sum of its partials.
+    fn drained<T: Numeric, Out: Numeric, A: Size>(&self, line: Vector<T, RA>) -> Vector<Out, A> {
+        if comptime!(holds_partials(self.contracted_per_step, self.vector_size)) {
+            Vector::<Out, A>::cast_from(Monoid::reduce::<T, RA>(
+                line,
+                self.vector_size,
+                comptime!(self.accumulation.monoid()),
+            ))
+        } else {
+            Vector::<Out, A>::cast_from(line)
+        }
+    }
+
+    /// [`store_cast_window`](Self::store_cast_window) into a sink of `A`-wide cells.
+    fn drain<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        mem: &mut Memory,
+        #[comptime] space: &Space,
+    ) {
+        let data = self.data.at::<T>();
+        let mem_write = comptime!(mem.access.write);
+        let unit_share = comptime!(mem.unit_share);
+        let monoid = comptime!(self.accumulation.monoid());
+        let mut sink = mem.matrix_mut::<Out, A>(0usize, comptime!(self.dimensions), space);
+
+        // Split at comptime: a per-line `match` plus a unit guard breaks the CPU backend.
+        match comptime!(Drain::of(unit_share, mem_write)) {
+            Drain::EachUnit => self.drain_each_unit::<T, Out, A>(data, &mut sink),
+            Drain::UnitZero => self.drain_from_unit_zero::<T, Out, A>(data, &mut sink),
+            Drain::PlaneReduce => self.drain_plane_reduced::<T, Out, A>(data, &mut sink, monoid),
+            Drain::GroupReduce { unit_bits } => {
+                self.drain_group_reduced::<T, Out, A>(data, &mut sink, monoid, unit_bits)
+            }
+        }
+    }
+
+    /// [`drain`](Self::drain) where every unit writes its own block.
+    fn drain_each_unit<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
+                sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
+            }
+        }
+    }
+
+    /// [`drain`](Self::drain) where the units hold the same block and the first one writes it.
+    fn drain_from_unit_zero<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
+                if UNIT_POS_X == 0 {
+                    sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
+                }
+            }
+        }
+    }
+
+    /// [`drain`](Self::drain) where the plane's units hold parts of one block, combined under
+    /// `monoid` and written by the first unit.
+    fn drain_plane_reduced<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
+        #[comptime] monoid: Monoid,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let combined = UnitShare::Plane
+                    .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
+                let cell = self.drained::<T, Out, A>(combined);
+                if UNIT_POS_X == 0 {
+                    sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
+                }
+            }
+        }
+    }
+
+    /// [`drain`](Self::drain) where each group of units `unit_bits` spans holds parts of one
+    /// block, combined under `monoid` and written by the group's first unit.
+    fn drain_group_reduced<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
+        #[comptime] monoid: Monoid,
+        #[comptime] unit_bits: usize,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let combined = comptime!(UnitShare::Group { unit_bits })
+                    .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
+                let cell = self.drained::<T, Out, A>(combined);
+                let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
+                if unit_in_group == 0 {
+                    sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
+                }
+            }
+        }
+    }
+}
+
+/// A line holding a cell's partials, `val` in its first lane and the identity of `monoid` in the
+/// rest, so its lanes sum to `val`.
+#[cube]
+fn partials_line<T: Numeric>(val: T, #[comptime] monoid: Monoid) -> Vector<T, RA> {
+    let mut line = Vector::<T, RA>::cast_from(Monoid::identity::<T>(monoid));
+    line.insert(0usize, val);
+    line
 }

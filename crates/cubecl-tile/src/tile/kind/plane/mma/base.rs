@@ -26,7 +26,7 @@ pub struct MmaData {
     #[cube(comptime)]
     pub k: usize,
     #[cube(comptime)]
-    pub layout: MatrixLayout,
+    layout: MatrixLayout,
     #[cube(comptime)]
     pub io: MmaIo,
     /// What the instruction's operands are ([`MmaOperands`]).
