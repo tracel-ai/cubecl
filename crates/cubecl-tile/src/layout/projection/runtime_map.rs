@@ -39,11 +39,4 @@ impl RuntimeMap {
             digit_starts: self.digit_starts.stored(),
         }
     }
-
-    /// Store a source window's complete runtime addressing state in this slot.
-    pub fn store_from(&mut self, src: &RuntimeMap) {
-        self.coefficients.store_from(&src.coefficients);
-        self.residues.store_from(&src.residues);
-        self.digit_starts.store_from(&src.digit_starts);
-    }
 }

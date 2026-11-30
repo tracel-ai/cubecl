@@ -137,7 +137,7 @@ fn padding(w: usize, extent: Option<usize>, src_rank: usize, plen: usize) -> Pad
 #[cube]
 fn carry_source_map(this: &mut Memory, src: &Memory) {
     if comptime!(this.projection().is_rational() || this.projection().has_dynamic_scales()) {
-        this.map_mut().store_from(src.map());
+        store_map_from(this.map_mut(), src.map());
     }
 }
 
@@ -291,4 +291,12 @@ fn dynamic_fill_extent(sw: usize, w: usize, check: bool) -> Option<usize> {
          as zero"
     );
     None
+}
+
+/// Stores a source window's complete runtime addressing state in `slot`.
+#[cube]
+fn store_map_from(slot: &mut RuntimeMap, src: &RuntimeMap) {
+    slot.coefficients.store_from(&src.coefficients);
+    slot.residues.store_from(&src.residues);
+    slot.digit_starts.store_from(&src.digit_starts);
 }
