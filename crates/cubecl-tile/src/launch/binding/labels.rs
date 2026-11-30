@@ -124,6 +124,12 @@ impl Labels {
     }
 }
 
+/// Each kept axis's piece: the dimension it is a piece of, and which.
+type KeptPieces = SmallVec<[(Dimension, usize); MAX_RANK]>;
+
+/// Each kept axis's extent and stride.
+type AxisSteps = SmallVec<[(usize, usize); MAX_RANK]>;
+
 /// A buffer's axes each `addressed` as the piece of the dimension it is, less the batch axes of
 /// one element no label names: each kept piece, and its axis's extent and stride.
 fn kept_axes(
@@ -131,12 +137,9 @@ fn kept_axes(
     addressed: &[(Dimension, usize)],
     dimensions: &[Dimension],
     batches: &[Dimension],
-) -> (
-    SmallVec<[(Dimension, usize); MAX_RANK]>,
-    SmallVec<[(usize, usize); MAX_RANK]>,
-) {
-    let mut kept: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
-    let mut axes: SmallVec<[(usize, usize); MAX_RANK]> = SmallVec::new();
+) -> (KeptPieces, AxisSteps) {
+    let mut kept = KeptPieces::new();
+    let mut axes = AxisSteps::new();
     for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.axes()) {
         // A labelled dimension never drops out: the tile is shaped over it.
         if batches.contains(&dimension) && extent == 1 && !dimensions.contains(&dimension) {
@@ -153,10 +156,7 @@ fn kept_axes(
 fn in_innermost_axis_order(
     kept: &[(Dimension, usize)],
     axes: &[(usize, usize)],
-) -> (
-    SmallVec<[(Dimension, usize); MAX_RANK]>,
-    SmallVec<[(usize, usize); MAX_RANK]>,
-) {
+) -> (KeptPieces, AxisSteps) {
     let order = innermost_axis_order(kept);
     (
         order.iter().map(|&axis| kept[axis]).collect(),
