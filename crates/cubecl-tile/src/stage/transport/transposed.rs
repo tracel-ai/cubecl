@@ -447,7 +447,7 @@ mod tests {
         (Space::new(&[(K, 16), (N, 16)]), order)
     }
 
-    fn blocks(units: usize) -> RunBlocks {
+    fn blocks_for_units(units: usize) -> RunBlocks {
         let (space, order) = along_k();
         RunBlocks::new(&space, order, 8, 16, &Level::copied_by_cube(units))
     }
@@ -456,7 +456,7 @@ mod tests {
     /// `k` before the next source line of a row.
     #[test]
     fn a_balanced_fill_stores_eight_bytes_first() {
-        let blocks = blocks(2);
+        let blocks = blocks_for_units(2);
         assert_eq!((blocks.run, blocks.count, blocks.across), (4, 8, 4));
         assert_eq!(blocks.inner, 2);
     }
@@ -465,16 +465,19 @@ mod tests {
     /// bytes: sixteen units.
     #[test]
     fn the_run_narrows_until_every_unit_takes_as_many_blocks() {
-        assert_eq!((blocks(8).run, blocks(8).count), (4, 8));
-        assert_eq!((blocks(16).run, blocks(16).count), (2, 16));
-        assert!(blocks(16).balanced(&Level::copied_by_cube(16)));
+        assert_eq!((blocks_for_units(8).run, blocks_for_units(8).count), (4, 8));
+        assert_eq!(
+            (blocks_for_units(16).run, blocks_for_units(16).count),
+            (2, 16)
+        );
+        assert!(blocks_for_units(16).balanced(&Level::copied_by_cube(16)));
     }
 
     /// Where no run balances the units, the fill stores the narrowest run, which leaves the
     /// fewest of them idle.
     #[test]
     fn unbalanced_units_take_the_narrowest_run() {
-        let blocks = blocks(64);
+        let blocks = blocks_for_units(64);
         assert_eq!(blocks.run, 2);
         assert!(!blocks.balanced(&Level::copied_by_cube(64)));
     }
@@ -483,7 +486,7 @@ mod tests {
     #[test]
     fn a_unit_holds_a_run_of_lines_a_turn() {
         let fill = Level::copied_by_cube(4);
-        let blocks = blocks(4);
+        let blocks = blocks_for_units(4);
         assert_eq!(blocks.fetched_lines(&fill), Some(8));
     }
 }

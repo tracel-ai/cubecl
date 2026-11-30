@@ -87,12 +87,12 @@ pub fn init<T: Numeric>(this: &mut Memory, val: T) {
 pub fn stage_element(this: &Memory) -> comptime_type!(StageElement) {
     comptime!(match this.store().packing() {
         Packing::Plain | Packing::Words { .. } => StageElement::Served,
-        Packing::Packed { field } => packed_stage_element(field.per_word()),
+        Packing::Packed { field } => stage_element_per_word(field.per_word()),
     })
 }
 
 /// What a stage of a packed store holds, `per_word` fields a word.
-fn packed_stage_element(per_word: usize) -> StageElement {
+fn stage_element_per_word(per_word: usize) -> StageElement {
     if per_word == 1 {
         StageElement::Decoded
     } else {

@@ -221,7 +221,7 @@ struct ScaledDecode {
 impl ScaledDecode {
     fn under<O: Numeric>(scale: f32, #[comptime] through_products: bool) -> ScaledDecode {
         let (products_low, products_high) = if through_products {
-            e2m1_products::<O>(scale)
+            e2m1_products_scaled_by::<O>(scale)
         } else {
             (0u32.runtime(), 0u32.runtime())
         };
@@ -675,14 +675,14 @@ const INTERLEAVED_HIGH: u32 = 0x0703_0602;
 /// The products of the eight magnitudes of an `e2m1` code with `scale`, as `O`, 8 bits each: those
 /// of codes 0 to 3 in the first word, 4 to 7 in the second.
 #[cube(harness)]
-fn e2m1_products<O: Numeric>(scale: f32) -> (u32, u32) {
+fn e2m1_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32) {
     (
         e2m1_products_from::<O>(scale, 0usize),
         e2m1_products_from::<O>(scale, FP8_PER_WORD),
     )
 }
 
-/// [`e2m1_products`] of the four codes from `first` on.
+/// [`e2m1_products_scaled_by`] of the four codes from `first` on.
 #[cube]
 fn e2m1_products_from<O: Numeric>(scale: f32, #[comptime] first: usize) -> u32 {
     let size!(W) = FP8_PER_WORD;

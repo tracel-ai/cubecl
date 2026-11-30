@@ -311,7 +311,7 @@ mod tests {
         }
     }
 
-    fn plain(vector_size: usize) -> StoreForm {
+    fn plain_at_width(vector_size: usize) -> StoreForm {
         StoreForm {
             packing: Packing::Plain,
             vector_size,
@@ -331,7 +331,7 @@ mod tests {
                 dimension: K,
                 run: 8,
             },
-            ..plain(1)
+            ..plain_at_width(1)
         }
     }
 
@@ -342,12 +342,12 @@ mod tests {
         }
     }
 
-    fn words(vector_size: usize) -> StoreForm {
+    fn words_at_width(vector_size: usize) -> StoreForm {
         StoreForm {
             packing: Packing::Packed {
                 field: Field::Quant(QuantValue::Q4F),
             },
-            ..plain(vector_size)
+            ..plain_at_width(vector_size)
         }
     }
 
@@ -357,12 +357,18 @@ mod tests {
 
     #[test]
     fn a_whole_plain_stage_is_filled_straight() {
-        assert_eq!(kind(plain(4), plain(4), &access()), TransportKind::Straight);
+        assert_eq!(
+            kind(plain_at_width(4), plain_at_width(4), &access()),
+            TransportKind::Straight
+        );
     }
 
     #[test]
     fn a_padded_stage_is_still_straight() {
-        assert_eq!(kind(plain(4), plain(1), &access()), TransportKind::Straight);
+        assert_eq!(
+            kind(plain_at_width(4), plain_at_width(1), &access()),
+            TransportKind::Straight
+        );
     }
 
     #[test]
@@ -385,7 +391,7 @@ mod tests {
         };
         for access in [windowed, masked, summing, relayed] {
             assert_eq!(
-                kind(plain(4), plain(4), &access),
+                kind(plain_at_width(4), plain_at_width(4), &access),
                 TransportKind::Scanned(Scan::Element),
                 "{access:?}"
             );
@@ -396,17 +402,20 @@ mod tests {
     fn a_whole_sink_scans() {
         let sink = StoreForm {
             addressed: false,
-            ..plain(4)
+            ..plain_at_width(4)
         };
         assert_eq!(
-            kind(sink, plain(4), &access()),
+            kind(sink, plain_at_width(4), &access()),
             TransportKind::Scanned(Scan::Element)
         );
     }
 
     #[test]
     fn a_packed_stage_moves_words_and_nothing_else() {
-        assert_eq!(kind(words(8), words(8), &access()), TransportKind::Packed);
+        assert_eq!(
+            kind(words_at_width(8), words_at_width(8), &access()),
+            TransportKind::Packed
+        );
     }
 
     #[test]
@@ -415,9 +424,12 @@ mod tests {
             whole: false,
             ..access()
         };
-        for (src, scan) in [(plain(4), Scan::Element), (words(4), Scan::Words)] {
+        for (src, scan) in [
+            (plain_at_width(4), Scan::Element),
+            (words_at_width(4), Scan::Words),
+        ] {
             assert_eq!(
-                kind(plain(4), src, &scanned),
+                kind(plain_at_width(4), src, &scanned),
                 TransportKind::Scanned(scan),
                 "{src:?}"
             );
@@ -429,11 +441,19 @@ mod tests {
     #[test]
     fn an_async_copy_rides_a_straight_or_packed_fill() {
         assert_eq!(
-            kind(plain(4), asynchronous(plain(4)), &access()),
+            kind(
+                plain_at_width(4),
+                asynchronous(plain_at_width(4)),
+                &access()
+            ),
             TransportKind::Straight
         );
         assert_eq!(
-            kind(words(8), asynchronous(words(8)), &access()),
+            kind(
+                words_at_width(8),
+                asynchronous(words_at_width(8)),
+                &access()
+            ),
             TransportKind::Packed
         );
     }
@@ -445,7 +465,7 @@ mod tests {
             overhang: Overhang::Masked,
             ..access()
         };
-        kind(plain(4), asynchronous(plain(4)), &masked);
+        kind(plain_at_width(4), asynchronous(plain_at_width(4)), &masked);
     }
 
     /// A stage laid along its run is filled by transposing its source's lines, whatever its
@@ -453,7 +473,7 @@ mod tests {
     #[test]
     fn a_stage_laid_along_a_run_is_filled_transposed() {
         assert_eq!(
-            kind(along_run(), plain(8), &access()),
+            kind(along_run(), plain_at_width(8), &access()),
             TransportKind::Transposed
         );
     }
@@ -462,14 +482,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "lays each one's values apart")]
     fn an_async_copy_refuses_a_stage_laid_along_a_run() {
-        kind(along_run(), asynchronous(plain(8)), &access());
+        kind(along_run(), asynchronous(plain_at_width(8)), &access());
     }
 
     /// A padded stage assembles each line out of scalar cells, which no single copy moves.
     #[test]
     #[should_panic(expected = "memory to memory moves whole source lines")]
     fn an_async_copy_refuses_a_padded_stage() {
-        kind(plain(4), asynchronous(plain(1)), &access());
+        kind(
+            plain_at_width(4),
+            asynchronous(plain_at_width(1)),
+            &access(),
+        );
     }
 
     /// A destination whose gather partitions its buffer, as a block-split output's does, is
@@ -482,10 +506,10 @@ mod tests {
         };
         let partitioned = StoreForm {
             gathered: true,
-            ..plain(4)
+            ..plain_at_width(4)
         };
         assert_eq!(
-            kind(partitioned, plain(4), &windowed),
+            kind(partitioned, plain_at_width(4), &windowed),
             TransportKind::Scanned(Scan::Element)
         );
     }
@@ -501,9 +525,9 @@ mod tests {
         let overlapping = StoreForm {
             gathered: true,
             overlaps: true,
-            ..plain(4)
+            ..plain_at_width(4)
         };
-        kind(overlapping, plain(4), &windowed);
+        kind(overlapping, plain_at_width(4), &windowed);
     }
 
     #[test]
@@ -515,8 +539,8 @@ mod tests {
         };
         let gathered = StoreForm {
             gathered: true,
-            ..plain(4)
+            ..plain_at_width(4)
         };
-        kind(plain(4), gathered, &windowed);
+        kind(plain_at_width(4), gathered, &windowed);
     }
 }

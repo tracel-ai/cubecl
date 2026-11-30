@@ -215,10 +215,10 @@ impl IndexTable {
     /// The run whose end is the entry at `at`, `(start, end)`: its start the entry before it
     /// along the one key, or `0` for the first.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub fn run(&self, at: u32) -> (u32, u32) {
+    pub fn run_ending_at(&self, at: u32) -> (u32, u32) {
         let stride = self.strides.at(0usize);
-        let previous = self.entry(at.max_with(stride).minus(stride));
-        (select(at == 0u32, 0u32, previous), self.entry(at))
+        let previous = self.entry_at(at.max_with(stride).minus(stride));
+        (select(at == 0u32, 0u32, previous), self.entry_at(at))
     }
 
     /// Where the entry of `step`'s tile of the keys lies in the table.
@@ -236,7 +236,7 @@ impl IndexTable {
     /// The entry at `at`, or the table's last past it: the table is device data a launch sized,
     /// and a read past it would land outside the buffer.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub fn entry(&self, at: u32) -> u32 {
+    pub fn entry_at(&self, at: u32) -> u32 {
         let last = (self.entries.len() as u32).max_with(1u32).minus(1u32);
         self.entries[at.min_with(last).cast::<usize>()]
     }
@@ -244,7 +244,7 @@ impl IndexTable {
     /// This table with its entry read and placed, `in_range` saying whether the entry named a
     /// coordinate of the dimension, or a run of at least one.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub fn read(&self, in_range: bool) -> IndexTable {
+    pub fn read_in_range(&self, in_range: bool) -> IndexTable {
         IndexTable {
             entries: self.entries.clone(),
             strides: self.strides.clone(),
@@ -314,7 +314,7 @@ fn read_index(this: TileExpand, scope: &Scope, at: NativeExpand<u32>) -> TileExp
         Indexing::Coordinate(dimension) => placed_at_entry(&this, scope, &table, at, dimension),
         Indexing::Run(dimension) => placed_within_run(&this, scope, &table, at, dimension),
     };
-    let read = table.__expand_read_method(scope, in_range);
+    let read = table.__expand_read_in_range_method(scope, in_range);
     placed.__expand_with_index_method(scope, read)
 }
 
@@ -327,7 +327,7 @@ fn placed_at_entry(
     at: NativeExpand<u32>,
     dimension: Dimension,
 ) -> (TileExpand, NativeExpand<bool>) {
-    let entry = table.__expand_entry_method(scope, at);
+    let entry = table.__expand_entry_at_method(scope, at);
     let in_range = names_coordinate::expand(scope, this, dimension, entry);
     let entry = clamped::expand(scope, this, dimension, entry);
     (
@@ -345,7 +345,7 @@ fn placed_within_run(
     at: NativeExpand<u32>,
     dimension: Dimension,
 ) -> (TileExpand, NativeExpand<bool>) {
-    let (start, end) = table.__expand_run_method(scope, at);
+    let (start, end) = table.__expand_run_ending_at_method(scope, at);
     (
         this.__expand_run_within_method(scope, dimension, start, end),
         nonempty::expand(scope, start, end),
@@ -568,13 +568,13 @@ mod tests {
     const K: Dimension = Dimension(2);
     const EXPERT: Dimension = Dimension(3);
 
-    fn rows(tile: usize) -> Level {
+    fn rows_per_tile(tile: usize) -> Level {
         Level::every(&[(M, tile)])
     }
 
     #[test]
     fn a_table_is_read_at_the_first_level_cutting_its_keys() {
-        let levels = [Level::every(&[(N, 4)]), rows(2), rows(1)];
+        let levels = [Level::every(&[(N, 4)]), rows_per_tile(2), rows_per_tile(1)];
         let read = Indexing::Coordinate(EXPERT).read_at(&[M], &levels);
         assert_eq!(read, Ok(Some(1)));
     }
@@ -592,14 +592,14 @@ mod tests {
 
     #[test]
     fn keys_cut_at_two_levels_are_refused() {
-        let levels = [rows(1), Level::every(&[(N, 1)])];
+        let levels = [rows_per_tile(1), Level::every(&[(N, 1)])];
         let read = Indexing::Coordinate(EXPERT).read_at(&[M, N], &levels);
         assert_eq!(read, Err(Decline::IndexKeysCutApart(vec![M, N])));
     }
 
     #[test]
     fn a_coordinate_a_level_cuts_is_refused() {
-        let levels = [rows(1), Level::every(&[(EXPERT, 1)])];
+        let levels = [rows_per_tile(1), Level::every(&[(EXPERT, 1)])];
         let read = Indexing::Coordinate(EXPERT).read_at(&[M], &levels);
         assert_eq!(read, Err(Decline::IndexedDimensionCut(EXPERT)));
     }
@@ -609,8 +609,8 @@ mod tests {
     #[test]
     fn a_run_cut_before_it_is_placed_is_refused() {
         let group = Level::every(&[(EXPERT, 1)]);
-        let above = [rows(2), group.clone()];
-        let below = [group, rows(2)];
+        let above = [rows_per_tile(2), group.clone()];
+        let below = [group, rows_per_tile(2)];
         let run = Indexing::Run(M);
         assert_eq!(
             run.read_at(&[EXPERT], &above),
