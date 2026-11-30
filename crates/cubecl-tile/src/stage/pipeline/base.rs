@@ -9,7 +9,9 @@ use cubecl::unexpanded;
 use super::payload::base::{Payload, PayloadExpand, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
-use super::schedule::Prefetch;
+use super::schedule::{Prefetch, StagesFill};
+use crate::stage::pipeline::async_stage;
+use crate::stage::pipeline::schedule;
 use crate::stage::transport::transposed::RunBlocks;
 use crate::*;
 
@@ -642,6 +644,33 @@ impl Stages<OperandPair> {
     }
 }
 
+impl<T: CubeType> StagesExpand<T>
+where
+    StagesExpand<T>: StagesFill,
+{
+    pub fn __expand_pipelined_method<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
+    where
+        F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
+    {
+        schedule::expand_pipelined::<T, F>(self, scope, walk, compute)
+    }
+}
+
+impl<T: CubeType> StagesExpand<T>
+where
+    StagesExpand<T>: StagesFill,
+{
+    /// Slot `slot` as it is read for `region`.
+    pub(crate) fn placed_slot(
+        &mut self,
+        scope: &Scope,
+        slot: usize,
+        region: &RegionExpand,
+    ) -> &mut SlotExpand<T> {
+        schedule::placed_slot::<T>(self, scope, slot, region)
+    }
+}
+
 impl StagesExpand<OperandPair> {
     pub fn __expand_consume_method<F>(
         &mut self,
@@ -661,6 +690,70 @@ impl Stages<Tile> {
     /// [`consume`](Stages::consume) for the sole operand.
     pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile)) {
         unexpanded!()
+    }
+}
+
+#[cube]
+impl Stages<OperandPair> {
+    /// A compute plane's side of `walk`, whose stages the filling planes fill by TMA: each stage
+    /// issued through `stage`, and its slot freed only once what it issued completes. That is a
+    /// stage later, so the reads of the previous stage run on beside the ones just issued, where
+    /// the ring holds more than one slot; a ring of one waits for them at once.
+    pub fn consume_async<S: AsyncStage>(&mut self, walk: &Walk, stage: &S) {
+        async_stage::consume_async::<S>(self, walk, stage)
+    }
+}
+
+impl<T: CubeType> Stages<T> {
+    /// Walk `walk`'s regions, filling slots from the stages' sources and `compute` consuming each
+    /// through [`consume`](Slot::consume).
+    pub fn pipelined<F>(&mut self, _walk: Walk, _compute: F)
+    where
+        F: FnMut(&mut Slot<T>, &Region),
+    {
+        unexpanded!()
+    }
+}
+
+impl Stages<OperandPair> {
+    /// Walk `walk`'s stages with the schedule `prefetch` selects.
+    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
+    where
+        F: FnMut(&mut Slot<OperandPair>, &Region),
+    {
+        unexpanded!()
+    }
+}
+
+impl StagesExpand<OperandPair> {
+    pub fn __expand_walk_method<F>(
+        &mut self,
+        scope: &Scope,
+        walk: WalkExpand,
+        prefetch: Prefetch,
+        compute: F,
+    ) where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        schedule::expand_walk::<F>(self, scope, walk, prefetch, compute)
+    }
+}
+
+impl StagesExpand<OperandPair> {
+    /// [`pipelined`](Stages::pipelined) with the next region's loads held in registers across the
+    /// current contraction: [`Prefetch::InRegisters`].
+    ///
+    /// Falls back to [`pipelined`](Stages::pipelined) in the cases
+    /// [`Prefetch::InRegisters`] lists.
+    pub(crate) fn __expand_prefetched_method<F>(
+        &mut self,
+        scope: &Scope,
+        walk: WalkExpand,
+        compute: F,
+    ) where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        schedule::expand_prefetched::<F>(self, scope, walk, compute)
     }
 }
 

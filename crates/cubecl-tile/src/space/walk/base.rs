@@ -15,6 +15,7 @@ use super::swizzled::{in_plane_dimensions, swizzled_positions};
 use crate::Count;
 use crate::Spread;
 use crate::space::partition::GridCount;
+use crate::space::walk::portion::{self, Portion};
 
 /// The runtime odometer over a [`Space`]'s tiles under one [`Level`].
 #[derive(CubeType)]
@@ -631,6 +632,22 @@ impl Walk {
     /// The depth of the regions this walk hands out.
     pub(crate) fn depth(&self) -> usize {
         self.parent.path.depth() + 1
+    }
+}
+
+#[cube]
+impl Walk {
+    /// This instance's portion of the level's flat index, counted in steps of `below`.
+    pub fn portion(self, #[comptime] below: Level) -> Portion {
+        portion::portion(self, below)
+    }
+
+    /// [`portion`](Self::portion) of the first `steps` steps of every region, counted in the
+    /// level below's, the rest left out of every run: where a region's steps are a prefix only the
+    /// launch reads, as the attended keys of a longer cache are, the runs share that prefix evenly
+    /// rather than every step the space states.
+    pub fn portion_of(self, steps: usize) -> Portion {
+        portion::portion_of(self, steps)
     }
 }
 

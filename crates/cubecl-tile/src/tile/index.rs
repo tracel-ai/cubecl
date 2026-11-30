@@ -373,44 +373,29 @@ pub fn run_within(this: &Tile, #[comptime] dimension: Dimension, from: u32, unti
     )
 }
 
-impl Region {
-    /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
-    /// an index placed a run of `tile` along ([`Indexing::Run`]), the run's tiles alone; along
-    /// every other, this region's box. A tile whose entry names nothing, a coordinate past its
-    /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
-    /// group's rows by, every operand it holds windowed by the same regions, and what a routine
-    /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
-    pub fn walk_within(&self, _tile: &Tile) -> Walk {
-        cubecl::unexpanded!()
-    }
-}
-
-impl RegionExpand {
-    pub fn __expand_walk_within_method(&self, scope: &Scope, tile: &TileExpand) -> WalkExpand {
-        let child = self.__expand_child_method(scope);
-        let box_space = SpaceExpand::comptime(&child);
-        let run = tile
-            .run_dimension()
-            .filter(|&dimension| box_space.contains(dimension) && box_space.is_dynamic(dimension));
-        let sized = match run {
-            Some(dimension) => {
-                let extent = tile
-                    .clone()
-                    .__expand_runtime_extent_method(scope, dimension);
-                with_extent::expand(scope, &child, box_space.position(dimension), extent)
-            }
-            None => child,
-        };
-        let level = self.path.next();
-        let mut walk = Walk::__expand_of(scope, &sized, level.clone(), self.clone());
-        walk.run = run.filter(|&dimension| {
-            level.dimensions() == [dimension] && !level.is_reversed(dimension)
-        });
-        // A walk stepping the run itself is as long as the run, empty for an empty one.
-        match (read_entry_in_range(tile), walk.run) {
-            (Some(in_range), None) => over_what_is_held::expand(scope, walk, in_range),
-            _ => walk,
+pub fn expand_walk_within(this: &RegionExpand, scope: &Scope, tile: &TileExpand) -> WalkExpand {
+    let child = this.__expand_child_method(scope);
+    let box_space = SpaceExpand::comptime(&child);
+    let run = tile
+        .run_dimension()
+        .filter(|&dimension| box_space.contains(dimension) && box_space.is_dynamic(dimension));
+    let sized = match run {
+        Some(dimension) => {
+            let extent = tile
+                .clone()
+                .__expand_runtime_extent_method(scope, dimension);
+            with_extent::expand(scope, &child, box_space.position(dimension), extent)
         }
+        None => child,
+    };
+    let level = this.path.next();
+    let mut walk = Walk::__expand_of(scope, &sized, level.clone(), this.clone());
+    walk.run =
+        run.filter(|&dimension| level.dimensions() == [dimension] && !level.is_reversed(dimension));
+    // A walk stepping the run itself is as long as the run, empty for an empty one.
+    match (read_entry_in_range(tile), walk.run) {
+        (Some(in_range), None) => over_what_is_held::expand(scope, walk, in_range),
+        _ => walk,
     }
 }
 

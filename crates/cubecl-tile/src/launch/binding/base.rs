@@ -9,6 +9,7 @@ use cubecl::prelude::*;
 
 use super::{boundaries::Boundaries, derivation::Derivation, labels::Labels};
 use crate::BoundaryPolicy;
+use crate::launch::arg::output::{self, OutputArgs};
 use crate::{
     Boundary, Decline, Delivery, Dimension, Extent, Field, Geometry, Indexing, Launcher,
     LineMisfit, Packing, Projection, Space, Storage, StoragePartitioning, TileSpec,
@@ -468,6 +469,23 @@ impl Bound {
             "Bound::arg: the spec should not change once a table places the operand"
         );
         launch
+    }
+}
+
+impl Bound {
+    /// This operand as an [`Output::Tensor`]: read and replaced.
+    pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
+        output::output::<E>(self)
+    }
+
+    /// This operand as an [`Output::Atomic`]; the buffer must arrive holding zero, since it only
+    /// ever adds.
+    ///
+    /// # Panics
+    ///
+    /// For an operand a table places, as [`Bound::tensor`].
+    pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
+        output::atomic::<E>(self)
     }
 }
 

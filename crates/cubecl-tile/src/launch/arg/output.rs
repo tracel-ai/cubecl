@@ -23,20 +23,11 @@ impl<'a, E: Numeric> Output<'a, E> {
     }
 }
 
-impl Bound {
-    /// This operand as an [`Output::Tensor`]: read and replaced.
-    pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
-        OutputArgs::Tensor(self.arg())
-    }
+pub fn output<E: Numeric>(this: Bound) -> OutputArgs<'static, E> {
+    OutputArgs::Tensor(this.arg())
+}
 
-    /// This operand as an [`Output::Atomic`]; the buffer must arrive holding zero, since it only
-    /// ever adds.
-    ///
-    /// # Panics
-    ///
-    /// For an operand a table places, as [`Bound::tensor`].
-    pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
-        let (spec, width) = (self.spec.clone(), self.vector_size);
-        OutputArgs::Atomic(AccumulateArgLaunch::new(self.tensor(), width, spec))
-    }
+pub fn atomic<E: Numeric>(this: Bound) -> OutputArgs<'static, E> {
+    let (spec, width) = (this.spec.clone(), this.vector_size);
+    OutputArgs::Atomic(AccumulateArgLaunch::new(this.tensor(), width, spec))
 }

@@ -2,10 +2,12 @@
 //! it.
 
 use super::{Level, Partitioning, Space};
+use crate::tile::index;
 use crate::{
     ComputeScope, Coords, Coverage, Dimension, Integer, IntegerExpand, MatrixDimensions, Path,
     Step, Walk,
 };
+use crate::{Tile, TileExpand, WalkExpand};
 use cubecl::{prelude::*, unexpanded};
 
 /// The path a kernel's loops took to a box, with the coordinates each loop handed out.
@@ -193,6 +195,24 @@ impl Region {
     /// The regions of `level` over this region's own box.
     pub fn over(&self, #[comptime] level: &Level) -> Walk {
         Walk::of(&self.child(), level.clone(), self.clone())
+    }
+}
+
+impl Region {
+    /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
+    /// an index placed a run of `tile` along ([`Indexing::Run`]), the run's tiles alone; along
+    /// every other, this region's box. A tile whose entry names nothing, a coordinate past its
+    /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
+    /// group's rows by, every operand it holds windowed by the same regions, and what a routine
+    /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
+    pub fn walk_within(&self, _tile: &Tile) -> Walk {
+        unexpanded!()
+    }
+}
+
+impl RegionExpand {
+    pub fn __expand_walk_within_method(&self, scope: &Scope, tile: &TileExpand) -> WalkExpand {
+        index::expand_walk_within(self, scope, tile)
     }
 }
 

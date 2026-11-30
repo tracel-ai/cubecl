@@ -19,6 +19,9 @@ use cubecl_std::tensor::{
     view::launch::{VirtualViewLayoutCompilationArg, VirtualViewLayoutLaunch},
 };
 
+use crate::launch::arg::last_arrival;
+use crate::launch::arg::relay;
+use crate::launch::arg::tma;
 use crate::tile::packing::base::Packing;
 use crate::*;
 
@@ -76,6 +79,33 @@ impl TileTensor<'_> {
     /// the buffer at another element is refused as the kernel expands.
     pub fn lines<E: Numeric, V: Size>(&self) -> &Tensor<Vector<E, V>> {
         unexpanded!()
+    }
+}
+
+#[cube]
+impl<'a> TileTensor<'a> {
+    /// This operand as the slots of a [`LastArrival`] at the `i`-th box `portion` touches, under
+    /// `partitioning`, whose cube level shares its steps ([`shared_by`](Levels::shared_by)). The
+    /// operand is laid out as [`Partitioning::arrival_slots`] says for its dimensions.
+    pub fn last_arrival<'t, V: Size>(
+        &mut self,
+        partitioning: &Partitioning,
+        portion: &Portion,
+        i: usize,
+        arrivals: &'t [Atomic<u32>],
+    ) -> LastArrival<'t> {
+        last_arrival::last_arrival::<V>(self, partitioning, portion, i, arrivals)
+    }
+
+    /// This operand as the carry of a [`Relay`]: the box the cubes splitting the contraction along
+    /// its [`across`](Levels::across) dimension take their turns at, under `partitioning`, whose
+    /// first level is the cube level. `turns` arrives holding zero and is left holding zero.
+    pub fn relay<'t, V: Size>(
+        &mut self,
+        partitioning: &Partitioning,
+        turns: &'t [Atomic<u32>],
+    ) -> Relay<'t> {
+        relay::relay::<V>(self, partitioning, turns)
     }
 }
 
@@ -738,6 +768,53 @@ impl TileTensorLaunch {
             ValuesLaunch::TensorMap { .. } => Err(Decline::IndexOfAStatedLayout),
             ValuesLaunch::One => Ok(1),
         }
+    }
+}
+
+impl TileTensorLaunch {
+    /// A TMA tensor map as a tile tensor over `dimensions`: two, or three with `shape.batch` set.
+    pub fn tensor_map(
+        tensor_map: TensorMapArg<Tiled>,
+        dimensions: &[Dimension],
+        shape: TmaBox,
+    ) -> Self {
+        tma::tensor_map(tensor_map, dimensions, shape)
+    }
+
+    /// A TMA tensor map as a tile tensor over `dimensions`, `extents` along each, whose descriptor
+    /// axes are not the tile's own dimensions: each descriptor coordinate is read off a position
+    /// over `dimensions` as `coordinates` says, as a block-split operand lands in a descriptor over
+    /// the matrix it splits (its `KB` and `KI` one column).
+    ///
+    /// # Panics
+    ///
+    /// Where `extents` does not give one extent a dimension, or a term reads past `dimensions`.
+    pub fn tensor_map_folded(
+        tensor_map: TensorMapArg<Tiled>,
+        dimensions: &[Dimension],
+        extents: &[u32],
+        coordinates: TmaCoordinates,
+    ) -> Self {
+        tma::tensor_map_folded(tensor_map, dimensions, extents, coordinates)
+    }
+
+    /// [`tensor_map_folded`](Self::tensor_map_folded) over an operand read through `projection`,
+    /// its dimensions the tile's, `extents` along each: what a gather of the same buffer reads,
+    /// stated for a descriptor. A stage of it is the compacted window the projection reads (a
+    /// word of scales every few blocks, say), which the engine lands as it lies: the box must be
+    /// that window, row-major.
+    ///
+    /// # Panics
+    ///
+    /// As [`tensor_map_folded`](Self::tensor_map_folded), and for a folded projection
+    /// ([`Projection::folded`]), whose windows are not boxes.
+    pub fn tensor_map_with_coordinates_through(
+        tensor_map: TensorMapArg<Tiled>,
+        projection: Projection,
+        extents: &[u32],
+        coordinates: TmaCoordinates,
+    ) -> Self {
+        tma::tensor_map_with_coordinates_through(tensor_map, projection, extents, coordinates)
     }
 }
 
