@@ -106,7 +106,9 @@ impl DerivationView<'_> {
         kept.insert(self.owned(), derived.clone());
         derived
     }
+}
 
+impl DerivationView<'_> {
     fn owned(self) -> Derivation {
         Derivation {
             geometry: self.geometry.clone(),

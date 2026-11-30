@@ -420,12 +420,17 @@ pub fn register_fetch(this: &Tile, src: &Tile) -> comptime_type!(Option<FetchedF
     let staged = this.packing();
     let decodes = src.decodes_into(staged);
     let turns = this.decoded_fetch_turns(src);
-    comptime!(match (straight, transposed, decodes && turns.is_some()) {
-        (true, _, _) => Some(FetchedFill::Straight),
-        (false, true, _) => Some(FetchedFill::Transposed),
-        (false, false, true) => Some(FetchedFill::Decoded),
-        (false, false, false) => None,
-    })
+    // The first fill that applies, in order of preference.
+    comptime!(
+        [
+            (straight, FetchedFill::Straight),
+            (transposed, FetchedFill::Transposed),
+            (decodes && turns.is_some(), FetchedFill::Decoded),
+        ]
+        .into_iter()
+        .find(|(fills, _)| *fills)
+        .map(|(_, fill)| fill)
+    )
 }
 
 /// Whether this stage, laid along a run, is filled from `src` by blocks of its lines as they

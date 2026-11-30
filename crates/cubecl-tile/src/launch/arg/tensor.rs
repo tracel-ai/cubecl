@@ -354,9 +354,20 @@ impl<'a> TileTensorExpand<'a> {
             meta,
             tensor.expand.into(),
         ));
-        if let (Some(_), Some((table, _))) = (&self.spec.paging(), &self.index) {
-            return self.paged_tile(scope, tensor, table, partitioning);
+        match (&self.spec.paging(), &self.index) {
+            (Some(_), Some((table, _))) => self.paged_tile(scope, tensor, table, partitioning),
+            _ => self.lying_tile(scope, tensor, partitioning, writable),
         }
+    }
+
+    /// The values of `tensor` where they lie, through the runtime map.
+    fn lying_tile(
+        &self,
+        scope: &Scope,
+        tensor: &TensorExpand<Held>,
+        partitioning: &PartitioningExpand,
+        writable: bool,
+    ) -> TileExpand {
         let (coefficients, offsets) = self.runtime_map.clone();
         buffer_tile::expand::<Held>(
             scope,
@@ -769,7 +780,7 @@ impl TileTensorLaunch {
 
     /// [`indexed`](Self::indexed), a pool's table stated to cover the launch where `covering`.
     fn placed_by(
-        mut self,
+        self,
         table: TileTensorLaunch,
         indexing: Indexing,
         covering: bool,
@@ -798,12 +809,17 @@ impl TileTensorLaunch {
                 rank,
             });
         }
-        if let (Indexing::Coordinate(sequence), &[first, position]) = (&indexing, keys)
-            && first == *sequence
-        {
-            return self.paged_by(table, indexing, first, position, covering);
+        match pool_keys(&indexing, keys) {
+            Some((sequence, position)) => {
+                self.paged_by(table, indexing, sequence, position, covering)
+            }
+            None => self.indexed_by(table, indexing),
         }
-        indexing.validate(&self.spec, self.indexed_width()?, keys)?;
+    }
+
+    /// [`indexed`](Self::indexed) by a `table` that places windows rather than pages.
+    fn indexed_by(mut self, table: TileTensorLaunch, indexing: Indexing) -> Result<Self, Decline> {
+        indexing.validate(&self.spec, self.indexed_width()?, table.spec.dimensions())?;
         for scale in self.every_scale() {
             if scale.spec.dimensions().contains(&indexing.dimension()) {
                 indexing.places(&scale.spec, scale.indexed_width()?)?;
@@ -882,6 +898,15 @@ impl TileTensorLaunch {
 
 /// `spec` with the two dimensions `paging` resolves checked on every read, as its first checked
 /// edge reads or with [`Boundary::Zero`], their extents being the table's.
+/// The `[sequence, position]` keys of a table that reads a pool of pages: one keyed first by the
+/// coordinate `indexing` places, then by one more.
+fn pool_keys(indexing: &Indexing, keys: &[Dimension]) -> Option<(Dimension, Dimension)> {
+    let (Indexing::Coordinate(sequence), &[first, position]) = (indexing, keys) else {
+        return None;
+    };
+    Some((first, position)).filter(|_| first == *sequence)
+}
+
 fn check_paged_axes(spec: &mut TileSpec, paging: &Paging) -> Result<(), Decline> {
     let boundary = spec.boundary_modes().iter().flatten().next().copied();
     if spec.boundary_modes().is_empty() {

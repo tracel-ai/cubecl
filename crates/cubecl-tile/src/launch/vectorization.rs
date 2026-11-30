@@ -56,9 +56,10 @@ impl<O: Copy + Eq> VectorRequirement<O> {
     /// extent where the space states it, at an [`Unknown`](MaskedExtent::Unknown) edge where it is
     /// dynamic.
     pub fn masked(operand: O, space: &Space, dimension: Dimension) -> Self {
-        let extent = match space.is_dynamic(dimension) {
-            true => MaskedExtent::Unknown,
-            false => MaskedExtent::Known(space.extent(dimension)),
+        let extent = if space.is_dynamic(dimension) {
+            MaskedExtent::Unknown
+        } else {
+            MaskedExtent::Known(space.extent(dimension))
         };
         VectorRequirement::Masked { operand, extent }
     }
@@ -173,13 +174,8 @@ impl<O: Copy + Eq> Vectorization<O> {
         let mut next = 0;
         while let Some(&at) = lined.get(next) {
             for requirement in &self.requirements {
-                let VectorRequirement::Together { operand, with } = *requirement else {
+                let Some(other) = lined_partner(requirement, at) else {
                     continue;
-                };
-                let other = match (operand == at, with == at) {
-                    (true, _) => with,
-                    (_, true) => operand,
-                    (false, false) => continue,
                 };
                 if !lined.contains(&other) {
                     lined.push(other);
@@ -193,7 +189,9 @@ impl<O: Copy + Eq> Vectorization<O> {
             .min()
             .unwrap_or(1)
     }
+}
 
+impl<O: Copy + Eq> Vectorization<O> {
     /// The widest power of two, at most `widest`, every requirement on `operand` admits.
     fn alone(&self, operand: O, widest: usize) -> usize {
         let admitted = |width: usize| {
@@ -208,6 +206,18 @@ impl<O: Copy + Eq> Vectorization<O> {
         }
         width
     }
+}
+
+/// The operand `requirement` lines `at` together with, when it is a
+/// [`Together`](VectorRequirement::Together) pair holding `at`.
+fn lined_partner<O: Copy + Eq>(requirement: &VectorRequirement<O>, at: O) -> Option<O> {
+    let VectorRequirement::Together { operand, with } = *requirement else {
+        return None;
+    };
+    [(operand, with), (with, operand)]
+        .into_iter()
+        .find(|(member, _)| *member == at)
+        .map(|(_, partner)| partner)
 }
 
 impl<O: Copy + Eq> Default for Vectorization<O> {

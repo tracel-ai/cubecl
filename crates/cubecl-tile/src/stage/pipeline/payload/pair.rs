@@ -87,8 +87,8 @@ impl Payload<OperandPair> for OperandPair {
         let rhs_scales = self.rhs.scale_operands();
         comptime!({
             let values = [
-                self.staged.lhs().then_some(lhs),
-                self.staged.rhs().then_some(rhs),
+                Some(lhs).filter(|_| self.staged.lhs()),
+                Some(rhs).filter(|_| self.staged.rhs()),
             ];
             let lhs_scales = lhs_scales.into_iter().filter(|_| self.staged.lhs());
             let rhs_scales = rhs_scales.into_iter().filter(|_| self.staged.rhs());

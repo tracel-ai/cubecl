@@ -122,15 +122,10 @@ impl Delivery {
     ///
     /// [`Decline::DeliveryNotOnDevice`] where `device` lacks either.
     pub fn runs_on(self, device: &DeviceProperties) -> Result<(), Decline> {
-        let barriers = match self.landing() {
-            Landing::OnReturn => true,
-            Landing::Arrivals | Landing::Bytes => {
-                device.features.types.opaque.contains(&OpaqueType::Barrier)
-            }
-        };
-        match (self.engine().present)(device) && barriers {
-            true => Ok(()),
-            false => Err(Decline::DeliveryNotOnDevice(self)),
+        if (self.engine().present)(device) && self.lands_on(device) {
+            Ok(())
+        } else {
+            Err(Decline::DeliveryNotOnDevice(self))
         }
     }
 
@@ -207,6 +202,17 @@ impl Delivery {
         match self.landing() {
             Landing::OnReturn => Rendezvous::Cube,
             Landing::Arrivals | Landing::Bytes => Rendezvous::Barrier,
+        }
+    }
+
+    /// Whether `device` has what this delivery's landing waits on: a barrier, unless the copy has
+    /// landed when it returns.
+    fn lands_on(self, device: &DeviceProperties) -> bool {
+        match self.landing() {
+            Landing::OnReturn => true,
+            Landing::Arrivals | Landing::Bytes => {
+                device.features.types.opaque.contains(&OpaqueType::Barrier)
+            }
         }
     }
 }

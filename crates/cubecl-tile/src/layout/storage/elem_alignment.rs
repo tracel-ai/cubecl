@@ -83,9 +83,10 @@ impl ElemAlignment {
     /// at no whole element is aligned to one; a view at its buffer's start, to any width.
     pub fn at_start(start_bytes: u64, element_bytes: usize) -> Self {
         let element_bytes = element_bytes.max(1) as u64;
-        let divides = match start_bytes.is_multiple_of(element_bytes) {
-            true => (start_bytes / element_bytes) as usize,
-            false => 1,
+        let divides = if start_bytes.is_multiple_of(element_bytes) {
+            (start_bytes / element_bytes) as usize
+        } else {
+            1
         };
         Self(Widths::Dividing(divides))
     }

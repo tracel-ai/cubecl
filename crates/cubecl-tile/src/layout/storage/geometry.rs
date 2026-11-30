@@ -174,12 +174,13 @@ impl Geometry {
     /// For each of its trailing axes, which `labels` name, how many of the named dimension's pieces
     /// are coarser.
     pub(crate) fn pieces_of_axes(&self, labels: &[Dimension]) -> SmallVec<[usize; MAX_RANK]> {
-        match self.tiling.is_tiled() {
-            true => self.pieces_of_tiled_axes(labels.len()),
-            false => pieces_named(labels)
+        if self.tiling.is_tiled() {
+            self.pieces_of_tiled_axes(labels.len())
+        } else {
+            pieces_named(labels)
                 .into_iter()
                 .map(|(_, piece)| piece)
-                .collect(),
+                .collect()
         }
     }
 
@@ -338,9 +339,11 @@ fn plain_line_dimension(tiling: Tiling, tile: &[(Dimension, usize)]) -> Option<D
         .filter(|(_, count)| *count != 1)
         .map(|&(dim, _)| dim);
     let dimension = dimensions.next()?;
-    dimensions
-        .all(|other| other == dimension)
-        .then_some(dimension)
+    if dimensions.all(|other| other == dimension) {
+        Some(dimension)
+    } else {
+        None
+    }
 }
 
 fn plain_line_axes(
@@ -353,7 +356,8 @@ fn plain_line_axes(
         .iter()
         .rev()
         .zip((0..geometry.rank()).rev())
-        .find_map(|(&label, axis)| (label == dimension).then_some(axis))
+        .find(|&(&label, _)| label == dimension)
+        .map(|(_, axis)| axis)
         .ok_or(LineMisfit::Tile(TileMisfit::RunsOut { wanted: dimension }))?;
     let stride = geometry.strides()[axis];
     if stride != 1 {

@@ -46,42 +46,22 @@ impl Labels {
             .chain(block.iter().copied())
             .collect();
 
-        let (mut kept, mut axes) = kept_axes(geometry, &addressed, dimensions, batches);
-        if !geometry.tiling().is_tiled() {
-            (kept, axes) = in_innermost_axis_order(&kept, &axes);
-        }
+        let (kept, axes) = kept_axes(geometry, &addressed, dimensions, batches);
+        let (kept, axes, tiling) = if geometry.tiling().is_tiled() {
+            tiled_axes(kept, axes, dimensions, block.len())
+        } else {
+            untiled_axes(&kept, &axes)
+        };
         let maps: SmallVec<[PhysicalAxisMap; MAX_RANK]> = kept
             .iter()
             .map(|&(dimension, piece)| PhysicalAxisMap::piece_of(dimension, piece))
             .collect();
         let logical = logical_dimensions(&kept);
-        let tiling = match geometry.tiling().is_tiled() {
-            true => Labels::tiling_of(&kept, dimensions, axes.len() - block.len()),
-            false => Tiling::UNTILED,
-        };
         Ok(Labels {
             geometry: Geometry::new(&axes).with_tiling(tiling),
             projection: Projection::of_maps(&logical, maps),
             addressed: names_of_pieces(addressed),
         })
-    }
-
-    /// The tiling of the axes `kept` of a tiled buffer, each the dimension it is a piece of and
-    /// which: `batches` batch axes, one each, then `dimensions`.
-    fn tiling_of(kept: &[(Dimension, usize)], dimensions: &[Dimension], batches: usize) -> Tiling {
-        let axes_of = |dimension: Dimension| {
-            let mut axes: Vec<usize> = (batches..kept.len())
-                .filter(|&axis| kept[axis].0 == dimension)
-                .collect();
-            axes.sort_by_key(|&axis| kept[axis].1);
-            axes
-        };
-        let dims: Vec<Vec<usize>> = (0..batches)
-            .map(|axis| vec![axis])
-            .chain(dimensions.iter().copied().map(axes_of))
-            .collect();
-        Tiling::from_physical_dims(&dims)
-            .expect("the binding's own tiling, less plain axes, should be a tiling")
     }
 
     /// A stated gathered mapping, checked against the binding and the launch.
@@ -124,6 +104,26 @@ impl Labels {
     }
 }
 
+impl Labels {
+    /// The tiling of the axes `kept` of a tiled buffer, each the dimension it is a piece of and
+    /// which: `batches` batch axes, one each, then `dimensions`.
+    fn tiling_of(kept: &[(Dimension, usize)], dimensions: &[Dimension], batches: usize) -> Tiling {
+        let axes_of = |dimension: Dimension| {
+            let mut axes: Vec<usize> = (batches..kept.len())
+                .filter(|&axis| kept[axis].0 == dimension)
+                .collect();
+            axes.sort_by_key(|&axis| kept[axis].1);
+            axes
+        };
+        let dims: Vec<Vec<usize>> = (0..batches)
+            .map(|axis| vec![axis])
+            .chain(dimensions.iter().copied().map(axes_of))
+            .collect();
+        Tiling::from_physical_dims(&dims)
+            .expect("the binding's own tiling, less plain axes, should be a tiling")
+    }
+}
+
 /// Each kept axis's piece: the dimension it is a piece of, and which.
 type KeptPieces = SmallVec<[(Dimension, usize); MAX_RANK]>;
 
@@ -162,6 +162,25 @@ fn in_innermost_axis_order(
         order.iter().map(|&axis| kept[axis]).collect(),
         order.iter().map(|&axis| axes[axis]).collect(),
     )
+}
+
+/// The `kept` pieces of a tiled buffer and their `axes` as they lie, with their tiling, `blocks`
+/// of the axes being the labelled dimensions' pieces.
+fn tiled_axes(
+    kept: KeptPieces,
+    axes: AxisSteps,
+    dimensions: &[Dimension],
+    blocks: usize,
+) -> (KeptPieces, AxisSteps, Tiling) {
+    let tiling = Labels::tiling_of(&kept, dimensions, axes.len() - blocks);
+    (kept, axes, tiling)
+}
+
+/// The `kept` pieces of a plain buffer and their `axes`, reordered as its axes are bound
+/// ([`in_innermost_axis_order`]), untiled.
+fn untiled_axes(kept: &KeptPieces, axes: &AxisSteps) -> (KeptPieces, AxisSteps, Tiling) {
+    let (kept, axes) = in_innermost_axis_order(kept, axes);
+    (kept, axes, Tiling::UNTILED)
 }
 
 /// The dimensions `kept` names, each once, in the order they first appear.

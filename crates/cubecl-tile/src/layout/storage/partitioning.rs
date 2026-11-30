@@ -210,12 +210,13 @@ impl StoragePartitioning {
                         && !is_stated(other)
                         && geometry.shape()[other] > 1
                 });
-                folded.then_some(extent)
+                Some(extent).filter(|_| folded)
             })
             .collect();
-        let rest_counts = match rest_counts.iter().any(Option::is_some) {
-            true => rest_counts,
-            false => SmallVec::new(),
+        let rest_counts = if rest_counts.iter().any(Option::is_some) {
+            rest_counts
+        } else {
+            SmallVec::new()
         };
         Some(Self {
             tiles: stated

@@ -252,9 +252,10 @@ impl TileSpec {
              dimensions",
             boundaries.len()
         );
-        self.boundaries = match boundaries.iter().any(Option::is_some) {
-            true => SmallVec::from_slice(boundaries),
-            false => SmallVec::new(),
+        self.boundaries = if boundaries.iter().any(Option::is_some) {
+            SmallVec::from_slice(boundaries)
+        } else {
+            SmallVec::new()
         };
         self
     }

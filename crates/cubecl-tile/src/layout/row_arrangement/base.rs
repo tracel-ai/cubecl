@@ -24,18 +24,12 @@ impl RowArrangement {
     /// swizzled rows span the block's innermost axis and those [`ChunkSwizzle`] merges beside it,
     /// padded ones its innermost axis.
     pub fn new(chunks: RowChunks, extents: &[usize], line: LineBytes, block_axes: usize) -> Self {
-        let row_bytes = extents.last().copied().unwrap_or(0) * line.0;
-        let one_chunk = row_bytes <= RowChunks::CHUNK_BYTES.max(line.0);
-        match (chunks, one_chunk) {
-            (RowChunks::InOrder, _) => Self::InOrder,
-            (RowChunks::Swizzled, _) => match ChunkSwizzle::new(extents, line, block_axes) {
-                Some(swizzle) => Self::Swizzled(swizzle),
-                None => Self::InOrder,
-            },
-            (RowChunks::Padded, true) => Self::InOrder,
-            (RowChunks::Padded, false) => Self::Padded {
-                lines: RowChunks::CHUNK_BYTES.div_ceil(line.0),
-            },
+        match chunks {
+            RowChunks::InOrder => Self::InOrder,
+            RowChunks::Swizzled => {
+                ChunkSwizzle::new(extents, line, block_axes).map_or(Self::InOrder, Self::Swizzled)
+            }
+            RowChunks::Padded => padded_rows(extents, line),
         }
     }
 
@@ -103,6 +97,19 @@ impl RowArrangement {
         match self {
             Self::Swizzled(swizzle) => Some(*swizzle),
             Self::InOrder | Self::Padded { .. } => None,
+        }
+    }
+}
+
+/// Padded rows for a stage of line `extents`: in order where a row is one chunk, which no padding
+/// moves round the banks.
+fn padded_rows(extents: &[usize], line: LineBytes) -> RowArrangement {
+    let row_bytes = extents.last().copied().unwrap_or(0) * line.0;
+    if row_bytes <= RowChunks::CHUNK_BYTES.max(line.0) {
+        RowArrangement::InOrder
+    } else {
+        RowArrangement::Padded {
+            lines: RowChunks::CHUNK_BYTES.div_ceil(line.0),
         }
     }
 }

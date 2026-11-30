@@ -651,10 +651,7 @@ mod shared {
                 let ahead = region_idx.__expand_plus_method(scope, (depth - 1).into_expand(scope));
                 let prefetch = walk.__expand_region_method(scope, ahead);
                 fill(scope, stages, (j + depth - 1) % depth, &prefetch);
-                // One slot: the fill is the region contracted next, published before it is read.
-                if depth == 1 {
-                    stages.publish(scope, FIRST_SLOT);
-                }
+                publish_lone_slot(scope, stages, depth);
                 let region = walk.__expand_region_method(scope, region_idx);
                 let slot = stages.placed_slot(scope, j, &region);
                 compute(scope, slot, &region);
@@ -668,6 +665,17 @@ mod shared {
             &mut steady_body,
         );
         steady
+    }
+
+    /// Publish the fill of a ring of `depth` slots where it is one slot: the fill is then the
+    /// region contracted next, published before it is read.
+    fn publish_lone_slot<T: CubeType>(scope: &Scope, stages: &mut StagesExpand<T>, depth: usize)
+    where
+        StagesExpand<T>: StagesFill,
+    {
+        if depth == 1 {
+            stages.publish(scope, FIRST_SLOT);
+        }
     }
 }
 

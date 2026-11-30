@@ -298,9 +298,10 @@ impl StageStorage {
             _ => ChunkSwizzle::ROWS_PER_PERIOD,
         };
         for block in self.nesting(space).iter() {
-            let rows = match rank > span {
-                true => block.extent_at(rank - 1 - span),
-                false => 1,
+            let rows = if rank > span {
+                block.extent_at(rank - 1 - span)
+            } else {
+                1
             };
             let splits_row = (rank - span..rank).any(|p| block.extent_at(p) < space.extent_at(p));
             if splits_row || !rows.is_multiple_of(period) {
@@ -453,7 +454,7 @@ fn block_space(block: &[(Dimension, usize)], space: &Space) -> Option<Space> {
             })
             .collect::<Vec<_>>(),
     );
-    (&nested != space).then_some(nested)
+    if &nested != space { Some(nested) } else { None }
 }
 
 #[cfg(test)]
