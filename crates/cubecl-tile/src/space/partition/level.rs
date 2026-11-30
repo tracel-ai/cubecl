@@ -315,18 +315,18 @@ impl Level {
         self.launch_span.is_some()
     }
 
-    /// One tile of each of `dimensions` per cube, on the grid's `Z` dimension.
-    pub(crate) fn batching(mut self, dimensions: &[Dimension]) -> Level {
+    /// One tile of each of `dimensions`, at its size, per cube, on the grid's `Z` dimension.
+    pub(crate) fn batching(mut self, dimensions: &[(Dimension, usize)]) -> Level {
         assert!(
             self.coverage == Coverage::Distribute(ComputeScope::Cube),
             "Level::batching: batches ride cubes; this level's tiles are taken by {:?}",
             self.coverage
         );
-        for &dimension in dimensions {
+        for &(dimension, tile) in dimensions {
             self.push(
                 dimension,
                 Cut {
-                    tile: 1,
+                    tile,
                     count: Count::All,
                     spread: Spread::Contiguous,
                 },

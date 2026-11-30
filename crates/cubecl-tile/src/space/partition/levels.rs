@@ -29,7 +29,9 @@ struct StatedLevel {
     across: Option<(Dimension, usize)>,
     shared_by: Option<usize>,
     fillers: usize,
-    batches: Vec<Dimension>,
+    /// Batch dimensions this cube level hands out one tile of, each with the size the levels
+    /// below give it.
+    batches: Vec<(Dimension, usize)>,
     interleaved: Vec<Dimension>,
     reversed: Vec<Dimension>,
     /// Closed dimensions this cube or plane level names again, to distribute in runs.
@@ -148,7 +150,7 @@ impl Levels {
              holds"
         );
         let mut stated = StatedLevel::new(below, Vec::new(), Takes::Every);
-        stated.batches = dimensions.to_vec();
+        stated.batches = self.sized(dimensions);
         self.stated.push(stated);
         self.closed.extend_from_slice(dimensions);
         self
@@ -229,7 +231,8 @@ impl Levels {
 
     /// Batch dimensions this cube level hands out one of.
     pub fn batches(mut self, dimensions: &[Dimension]) -> Self {
-        self.last("batches").batches.extend_from_slice(dimensions);
+        let sized = self.sized(dimensions);
+        self.last("batches").batches.extend(sized);
         self
     }
 
@@ -326,6 +329,14 @@ impl Levels {
         self.stated.push(stated);
         self.closed.extend_from_slice(dimensions);
         self
+    }
+
+    /// Each of `dimensions` with what one tile of it covers so far.
+    fn sized(&self, dimensions: &[Dimension]) -> Vec<(Dimension, usize)> {
+        dimensions
+            .iter()
+            .map(|&dimension| (dimension, self.size(dimension)))
+            .collect()
     }
 
     /// What one tile of `dimension` covers so far; `1` if unbuilt.
@@ -582,6 +593,33 @@ mod tests {
             partitioning.box_of(ComputeScope::Cube).extents(),
             vec![(B, 1), (M, 16), (N, 16), (K, 8)]
         );
+    }
+
+    /// A cube level stated above another cuts its dimensions at the size the levels below give
+    /// them, as one cube level naming both would.
+    #[test]
+    fn a_cube_level_above_another_cuts_at_the_size_below() {
+        const E: Dimension = Dimension(4);
+        let space = Space::new(&[(M, 32), (E, 8)]);
+        let stacked = Partitioning::new(
+            space.clone(),
+            Levels::leaf(&[(M, 16), (E, 4)]).cubes(&[M]).cubes(&[E]).build(),
+        );
+        let cubecl::prelude::CubeCount::Static(x, y, z) = stacked.cube_count() else {
+            panic!("a partitioning's grid is static")
+        };
+        assert_eq!((x, y, z), (2, 1, 2));
+        assert_eq!(
+            stacked.box_of(ComputeScope::Cube).extents(),
+            vec![(M, 16), (E, 4)]
+        );
+    }
+
+    /// A batch dimension a level below already cut is handed out a tile at a time.
+    #[test]
+    fn a_batch_is_cut_at_the_size_below() {
+        let levels = Levels::leaf(&[(M, 16), (B, 2)]).cubes(&[M]).batches(&[B]).build();
+        assert_eq!(levels[0].tile(B), Some(2));
     }
 
     /// A plane group's level counts its groups, and the cube holds each group's planes.
