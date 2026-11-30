@@ -47,11 +47,16 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
         let projection = lhs.projection();
         let rank = comptime!(projection.physical_rank());
         let vectors = problem.row_vector_count();
+        let (anchors, runs) = comptime!(if anchored {
+            (vectors * rank, vectors)
+        } else {
+            (1, 1)
+        });
         RowVectors::<'a, EL, L> {
             lhs,
             vectors: Array::new(vectors),
-            anchors: Array::new(comptime!(if anchored { vectors * rank } else { 1 })),
-            run_in_bounds: Array::new(comptime!(if anchored { vectors } else { 1 })),
+            anchors: Array::new(anchors),
+            run_in_bounds: Array::new(runs),
             reads,
         }
     }
@@ -72,40 +77,7 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
         #[comptime] unroll: bool,
     ) {
         if comptime!(self.reads == RowReads::Anchored) {
-            let split = self.lhs.nd_split::<EL, L>();
-            let rank = comptime!(split.rank);
-            let rows_per_vector = problem.rows_per_vector();
-            let fastest = problem.block.fastest_dimension();
-            let run = problem.block.fastest_extent();
-            let first_step = step_coords(tap_coords, 0u32);
-            let last_step = step_coords(tap_coords, comptime!((run - 1) as u32));
-            #[unroll(unroll)]
-            for row_vector in 0..problem.row_vector_count() {
-                let row = (row_vector * rows_per_vector) as u32;
-                let first = cell_position(
-                    batch,
-                    row,
-                    0u32,
-                    &first_step,
-                    comptime!(Side::Lhs),
-                    problem.clone(),
-                );
-                let last = cell_position(
-                    batch,
-                    row,
-                    0u32,
-                    &last_step,
-                    comptime!(Side::Lhs),
-                    problem.clone(),
-                );
-                let whole = lhs_view.is_in_bounds(first.clone()) && lhs_view.is_in_bounds(last);
-                self.run_in_bounds[row_vector] = if whole { 1u32 } else { 0u32 };
-                let anchor = split.map.anchor(first, comptime!(vec![fastest]));
-                #[unroll]
-                for pa in 0..rank {
-                    self.anchors[row_vector * comptime!(rank) + pa] = anchor[pa];
-                }
-            }
+            self.anchor_runs(lhs_view, batch, tap_coords, problem, unroll);
         }
     }
 
@@ -119,45 +91,114 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
         #[comptime] problem: GatherProblem,
         #[comptime] unroll: bool,
     ) {
-        let rows_per_vector = problem.rows_per_vector();
         match comptime!(self.reads) {
             RowReads::PerCell => {}
-            RowReads::Checked =>
-            {
-                #[unroll(unroll)]
-                for row_vector in 0..problem.row_vector_count() {
-                    let row = (row_vector * rows_per_vector) as u32;
-                    let pos = cell_position(
-                        batch,
-                        row,
-                        0u32,
-                        reduce_coords,
-                        comptime!(Side::Lhs),
-                        problem.clone(),
-                    );
-                    self.vectors[row_vector] = lhs_view.read(pos);
-                }
+            RowReads::Checked => self.read_checked(lhs_view, batch, reduce_coords, problem, unroll),
+            RowReads::Anchored => {
+                self.read_anchored(lhs_view, batch, reduce_coords, problem, unroll)
             }
-            RowReads::Anchored =>
-            {
-                #[unroll(unroll)]
-                for row_vector in 0..problem.row_vector_count() {
-                    let row = (row_vector * rows_per_vector) as u32;
-                    let pos = cell_position(
-                        batch,
-                        row,
-                        0u32,
-                        reduce_coords,
-                        comptime!(Side::Lhs),
-                        problem.clone(),
-                    );
-                    self.vectors[row_vector] = if self.run_in_bounds[row_vector] == 1u32 {
-                        self.advanced(row_vector, pos.clone(), problem.clone())
-                    } else {
-                        lhs_view.read(pos)
-                    };
-                }
+        }
+    }
+}
+
+#[cube]
+impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
+    /// [`anchor`](RowVectors::anchor) of vectors that advance by an add.
+    fn anchor_runs(
+        &mut self,
+        lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+        batch: &Coords<u32>,
+        tap_coords: &Coords<u32>,
+        #[comptime] problem: GatherProblem,
+        #[comptime] unroll: bool,
+    ) {
+        let split = self.lhs.nd_split::<EL, L>();
+        let rank = comptime!(split.rank);
+        let rows_per_vector = problem.rows_per_vector();
+        let fastest = problem.block.fastest_dimension();
+        let run = problem.block.fastest_extent();
+        let first_step = step_coords(tap_coords, 0u32);
+        let last_step = step_coords(tap_coords, comptime!((run - 1) as u32));
+        #[unroll(unroll)]
+        for row_vector in 0..problem.row_vector_count() {
+            let row = (row_vector * rows_per_vector) as u32;
+            let first = cell_position(
+                batch,
+                row,
+                0u32,
+                &first_step,
+                comptime!(Side::Lhs),
+                problem.clone(),
+            );
+            let last = cell_position(
+                batch,
+                row,
+                0u32,
+                &last_step,
+                comptime!(Side::Lhs),
+                problem.clone(),
+            );
+            let whole = lhs_view.is_in_bounds(first.clone()) && lhs_view.is_in_bounds(last);
+            self.run_in_bounds[row_vector] = if whole { 1u32 } else { 0u32 };
+            let anchor = split.map.anchor(first, comptime!(vec![fastest]));
+            #[unroll]
+            for pa in 0..rank {
+                self.anchors[row_vector * comptime!(rank) + pa] = anchor[pa];
             }
+        }
+    }
+
+    /// [`read`](RowVectors::read) through the masked view.
+    fn read_checked(
+        &mut self,
+        lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+        batch: &Coords<u32>,
+        reduce_coords: &Coords<u32>,
+        #[comptime] problem: GatherProblem,
+        #[comptime] unroll: bool,
+    ) {
+        let rows_per_vector = problem.rows_per_vector();
+        #[unroll(unroll)]
+        for row_vector in 0..problem.row_vector_count() {
+            let row = (row_vector * rows_per_vector) as u32;
+            let pos = cell_position(
+                batch,
+                row,
+                0u32,
+                reduce_coords,
+                comptime!(Side::Lhs),
+                problem.clone(),
+            );
+            self.vectors[row_vector] = lhs_view.read(pos);
+        }
+    }
+
+    /// [`read`](RowVectors::read) advanced from the anchors where a run is in bounds.
+    fn read_anchored(
+        &mut self,
+        lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+        batch: &Coords<u32>,
+        reduce_coords: &Coords<u32>,
+        #[comptime] problem: GatherProblem,
+        #[comptime] unroll: bool,
+    ) {
+        let rows_per_vector = problem.rows_per_vector();
+        #[unroll(unroll)]
+        for row_vector in 0..problem.row_vector_count() {
+            let row = (row_vector * rows_per_vector) as u32;
+            let pos = cell_position(
+                batch,
+                row,
+                0u32,
+                reduce_coords,
+                comptime!(Side::Lhs),
+                problem.clone(),
+            );
+            self.vectors[row_vector] = if self.run_in_bounds[row_vector] == 1u32 {
+                self.advanced(row_vector, pos.clone(), problem.clone())
+            } else {
+                lhs_view.read(pos)
+            };
         }
     }
 

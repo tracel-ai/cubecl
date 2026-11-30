@@ -43,12 +43,8 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     ));
     let split_operands =
         config.split_edge && eligible && provable && !spread_overhang && (lhs_check || rhs_check);
-    let operands_inside = if split_operands {
-        box_in_bounds::<EL, L>(&lhs_view, &problem.lhs_space, problem.block.lw)
-            && box_in_bounds::<ER, V>(&rhs_view, &problem.rhs_space, problem.block.vw)
-    } else {
-        comptime!(false).runtime()
-    };
+    let operands_inside =
+        operands_inside::<EL, L, ER, V>(&lhs_view, &rhs_view, split_operands, problem.clone());
 
     for mat in 0..matrices {
         let batch = Coords::constant(batch_extents.clone()).unravel(mat.cast::<u32>());
@@ -66,33 +62,18 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
         // Interior instances prove the operand box once and read unguarded. The accumulator stays
         // guarded on both sides: it must never write outside the output.
         if split_operands {
-            // `split_operands` implies `eligible`, and a proved walk reads no operand check, so
-            // only the checked fallback stays rolled.
-            if operands_inside {
-                walk::<E, EL, L, ER, V, A>(
-                    lhs,
-                    &lhs.nd_packed::<EL, L>(comptime!(Guard::Proved)),
-                    &rhs.nd_packed::<ER, V>(comptime!(Guard::Proved)),
-                    &mut acc,
-                    &batch,
-                    problem.clone(),
-                    config,
-                    comptime!(true),
-                    semiring,
-                );
-            } else {
-                walk::<E, EL, L, ER, V, A>(
-                    lhs,
-                    &lhs_view,
-                    &rhs_view,
-                    &mut acc,
-                    &batch,
-                    problem.clone(),
-                    config,
-                    comptime!(false),
-                    semiring,
-                );
-            }
+            walk_split_at_box::<E, EL, L, ER, V, A>(
+                lhs,
+                rhs,
+                &lhs_view,
+                &rhs_view,
+                &mut acc,
+                &batch,
+                operands_inside,
+                problem.clone(),
+                config,
+                semiring,
+            );
         } else {
             walk::<E, EL, L, ER, V, A>(
                 lhs,
@@ -106,6 +87,68 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
                 semiring,
             );
         }
+    }
+}
+
+/// Whether every read of both operands lands inside them, where the walk is `split` at their box;
+/// `false` otherwise.
+#[cube]
+fn operands_inside<EL: Numeric, L: Size, ER: Numeric, V: Size>(
+    lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    #[comptime] split: bool,
+    #[comptime] problem: GatherProblem,
+) -> bool {
+    if split {
+        box_in_bounds::<EL, L>(lhs_view, &problem.lhs_space, problem.block.lw)
+            && box_in_bounds::<ER, V>(rhs_view, &problem.rhs_space, problem.block.vw)
+    } else {
+        comptime!(false).runtime()
+    }
+}
+
+/// [`walk`] split at the operands' box: unguarded where they lie `inside` it, checked otherwise.
+///
+/// The split implies the block is in budget, and a proved walk reads no operand check, so only
+/// the checked fallback stays rolled.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn walk_split_at_box<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
+    lhs: &Tile,
+    rhs: &Tile,
+    lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    acc: &mut AccumulateView<'_, E, A>,
+    batch: &Coords<u32>,
+    inside: bool,
+    #[comptime] problem: GatherProblem,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    if inside {
+        walk::<E, EL, L, ER, V, A>(
+            lhs,
+            &lhs.nd_packed::<EL, L>(comptime!(Guard::Proved)),
+            &rhs.nd_packed::<ER, V>(comptime!(Guard::Proved)),
+            acc,
+            batch,
+            problem.clone(),
+            config,
+            comptime!(true),
+            semiring,
+        );
+    } else {
+        walk::<E, EL, L, ER, V, A>(
+            lhs,
+            lhs_view,
+            rhs_view,
+            acc,
+            batch,
+            problem.clone(),
+            config,
+            comptime!(false),
+            semiring,
+        );
     }
 }
 
@@ -301,6 +344,7 @@ fn read_steps<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
 /// One gathered rank-1 update over the row vectors already read, each other read hoisted to the
 /// coarsest cell its operand is invariant over.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
@@ -314,98 +358,241 @@ fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     #[comptime] problem: GatherProblem,
     #[comptime] semiring: Semiring,
 ) {
-    let nr = problem.block.nr;
-    let lw = problem.block.lw;
     let rows_per_vector = problem.rows_per_vector();
-
-    let k_dimension_idx = problem.block.reduce.len() - 1;
-    if comptime!(problem.rhs == RhsRole::FreeOfRow) {
-        #[unroll(unroll)]
-        for n in 0..nr {
-            b[n] = Vector::<E, V>::cast_from(cell_read::<ER, V>(
-                rhs_view,
-                batch,
-                0u32,
-                n as u32,
-                reduce_coords,
-                comptime!(Side::Rhs),
-                problem.clone(),
-            ));
-        }
-    }
+    read_shared_rhs::<E, ER, V>(rhs_view, b, batch, reduce_coords, unroll, problem.clone());
     #[unroll(unroll)]
     for row_vector in 0..problem.row_vector_count() {
         #[unroll]
         for component in 0..rows_per_vector {
-            let i = row_vector * rows_per_vector + component;
-            // Row-invariant reads, taken once; zero and evaluated away when the cell loop reads
-            // them.
-            let mut a_row = Vector::<E, V>::cast_from(E::from_int(0));
-            if comptime!(problem.lhs == LhsRole::FreeOfColumn) {
-                a_row = vector_component::<E, EL, L, V>(
-                    row_vectors.vector(row_vector),
-                    reduce_coords,
-                    source,
-                    component,
-                    lw,
-                    k_dimension_idx,
-                );
-            }
-            let mut b_row = Vector::<E, V>::cast_from(E::from_int(0));
-            if comptime!(problem.rhs == RhsRole::PerRow) {
-                b_row = Vector::<E, V>::cast_from(cell_read::<ER, V>(
-                    rhs_view,
-                    batch,
-                    i as u32,
-                    0u32,
-                    reduce_coords,
-                    comptime!(Side::Rhs),
-                    problem.clone(),
-                ));
-            }
-            #[unroll(unroll)]
-            for n in 0..nr {
-                let a = if comptime!(problem.lhs == LhsRole::PerCell) {
-                    // Each column is a different value.
-                    let vector = cell_read::<EL, L>(
-                        lhs_view,
-                        batch,
-                        i as u32,
-                        n as u32,
-                        reduce_coords,
-                        comptime!(Side::Lhs),
-                        problem.clone(),
-                    );
-                    vector_component::<E, EL, L, V>(
-                        vector,
-                        reduce_coords,
-                        source,
-                        component,
-                        lw,
-                        k_dimension_idx,
-                    )
-                } else {
-                    a_row
-                };
-                let v = if comptime!(problem.rhs == RhsRole::FreeOfRow) {
-                    b[n]
-                } else if comptime!(problem.rhs == RhsRole::PerRow) {
-                    b_row
-                } else {
-                    Vector::<E, V>::cast_from(cell_read::<ER, V>(
-                        rhs_view,
-                        batch,
-                        i as u32,
-                        n as u32,
-                        reduce_coords,
-                        comptime!(Side::Rhs),
-                        problem.clone(),
-                    ))
-                };
-                // One semiring step, for the reason [`registers::rank1_update`] gives.
-                c[i * nr + n] = semiring.step::<Vector<E, V>>(a, v, c[i * nr + n]);
-            }
+            row_update::<E, EL, L, ER, V>(
+                lhs_view,
+                rhs_view,
+                &*row_vectors,
+                c,
+                &*b,
+                batch,
+                reduce_coords,
+                row_vector,
+                component,
+                source,
+                unroll,
+                problem.clone(),
+                semiring,
+            );
         }
+    }
+}
+
+/// The rhs vectors every row reuses into `b`, where the rhs is free of the rows.
+#[cube]
+fn read_shared_rhs<E: Numeric, ER: Numeric, V: Size>(
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    b: &mut Array<Vector<E, V>>,
+    batch: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    #[comptime] unroll: bool,
+    #[comptime] problem: GatherProblem,
+) {
+    if comptime!(problem.rhs == RhsRole::FreeOfRow) {
+        read_rhs_row::<E, ER, V>(rhs_view, b, batch, reduce_coords, unroll, problem);
+    }
+}
+
+/// The rhs vector of each column at the first row, into `b`.
+#[cube]
+fn read_rhs_row<E: Numeric, ER: Numeric, V: Size>(
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    b: &mut Array<Vector<E, V>>,
+    batch: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    #[comptime] unroll: bool,
+    #[comptime] problem: GatherProblem,
+) {
+    #[unroll(unroll)]
+    for n in 0..problem.block.nr {
+        b[n] = Vector::<E, V>::cast_from(cell_read::<ER, V>(
+            rhs_view,
+            batch,
+            0u32,
+            n as u32,
+            reduce_coords,
+            comptime!(Side::Rhs),
+            problem.clone(),
+        ));
+    }
+}
+
+/// [`rank1_update`] of the block row the `component`-th row of row vector `row_vector` is, its
+/// row-invariant reads taken once.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn row_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
+    lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    row_vectors: &RowVectors<'_, EL, L>,
+    c: &mut Array<Vector<E, V>>,
+    b: &Array<Vector<E, V>>,
+    batch: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    row_vector: usize,
+    #[comptime] component: usize,
+    #[comptime] source: ComponentSource,
+    #[comptime] unroll: bool,
+    #[comptime] problem: GatherProblem,
+    #[comptime] semiring: Semiring,
+) {
+    let nr = problem.block.nr;
+    let i = row_vector * comptime!(problem.rows_per_vector()) + component;
+    let a_row = row_lhs::<E, EL, L, V>(
+        row_vectors,
+        reduce_coords,
+        row_vector,
+        component,
+        source,
+        problem.clone(),
+    );
+    let b_row = row_rhs::<E, ER, V>(rhs_view, batch, reduce_coords, i, problem.clone());
+    #[unroll(unroll)]
+    for n in 0..nr {
+        let a = cell_lhs::<E, EL, L, V>(
+            lhs_view,
+            batch,
+            reduce_coords,
+            a_row,
+            i,
+            n,
+            component,
+            source,
+            problem.clone(),
+        );
+        let v = cell_rhs::<E, ER, V>(
+            rhs_view,
+            b,
+            batch,
+            reduce_coords,
+            b_row,
+            i,
+            n,
+            problem.clone(),
+        );
+        // One semiring step, for the reason [`registers::rank1_update`] gives.
+        c[i * nr + n] = semiring.step::<Vector<E, V>>(a, v, c[i * nr + n]);
+    }
+}
+
+/// The lhs value of a row free of the columns, read once for the row; zero, evaluated away,
+/// where the cell loop reads it.
+#[cube]
+fn row_lhs<E: Numeric, EL: Numeric, L: Size, V: Size>(
+    row_vectors: &RowVectors<'_, EL, L>,
+    reduce_coords: &Coords<u32>,
+    row_vector: usize,
+    #[comptime] component: usize,
+    #[comptime] source: ComponentSource,
+    #[comptime] problem: GatherProblem,
+) -> Vector<E, V> {
+    if comptime!(problem.lhs == LhsRole::FreeOfColumn) {
+        vector_component::<E, EL, L, V>(
+            row_vectors.vector(row_vector),
+            reduce_coords,
+            source,
+            component,
+            problem.block.lw,
+            problem.block.reduce.len() - 1,
+        )
+    } else {
+        Vector::<E, V>::cast_from(E::from_int(0))
+    }
+}
+
+/// The rhs value of a row it holds for the whole of, read once for the row; zero, evaluated
+/// away, where it is read otherwise.
+#[cube]
+fn row_rhs<E: Numeric, ER: Numeric, V: Size>(
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    batch: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    i: usize,
+    #[comptime] problem: GatherProblem,
+) -> Vector<E, V> {
+    if comptime!(problem.rhs == RhsRole::PerRow) {
+        Vector::<E, V>::cast_from(cell_read::<ER, V>(
+            rhs_view,
+            batch,
+            i as u32,
+            0u32,
+            reduce_coords,
+            comptime!(Side::Rhs),
+            problem.clone(),
+        ))
+    } else {
+        Vector::<E, V>::cast_from(E::from_int(0))
+    }
+}
+
+/// The lhs value of the cell at row `i`, column `n`: read for the cell where each column is a
+/// different value, the row's `a_row` otherwise.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn cell_lhs<E: Numeric, EL: Numeric, L: Size, V: Size>(
+    lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
+    batch: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    a_row: Vector<E, V>,
+    i: usize,
+    n: usize,
+    #[comptime] component: usize,
+    #[comptime] source: ComponentSource,
+    #[comptime] problem: GatherProblem,
+) -> Vector<E, V> {
+    if comptime!(problem.lhs == LhsRole::PerCell) {
+        vector_component::<E, EL, L, V>(
+            cell_read::<EL, L>(
+                lhs_view,
+                batch,
+                i as u32,
+                n as u32,
+                reduce_coords,
+                comptime!(Side::Lhs),
+                problem.clone(),
+            ),
+            reduce_coords,
+            source,
+            component,
+            problem.block.lw,
+            problem.block.reduce.len() - 1,
+        )
+    } else {
+        a_row
+    }
+}
+
+/// The rhs value of the cell at row `i`, column `n`, from where the rhs varies: the column's
+/// shared `b`, the row's `b_row`, or read for the cell.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn cell_rhs<E: Numeric, ER: Numeric, V: Size>(
+    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
+    b: &Array<Vector<E, V>>,
+    batch: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    b_row: Vector<E, V>,
+    i: usize,
+    n: usize,
+    #[comptime] problem: GatherProblem,
+) -> Vector<E, V> {
+    match comptime!(problem.rhs) {
+        RhsRole::FreeOfRow => b[n],
+        RhsRole::PerRow => b_row,
+        RhsRole::PerCell => Vector::<E, V>::cast_from(cell_read::<ER, V>(
+            rhs_view,
+            batch,
+            i as u32,
+            n as u32,
+            reduce_coords,
+            comptime!(Side::Rhs),
+            problem.clone(),
+        )),
     }
 }
 
@@ -499,10 +686,20 @@ fn vector_component<E: Numeric, EL: Numeric, L: Size, V: Size>(
             Vector::<E, V>::cast_from(vector.extract(comptime!(position)))
         }
         ComponentSource::FromCoords => {
-            let last_k = reduce_coords.at(comptime!(k_dimension_idx));
-            Vector::<E, V>::cast_from(
-                vector.extract_dynamic((last_k % comptime!(lw as u32)).cast::<usize>()),
-            )
+            coords_component::<E, EL, L, V>(vector, reduce_coords, lw, k_dimension_idx)
         }
     }
+}
+/// The component of `vector` the fastest contracted coordinate lands on, taken at run time.
+#[cube]
+fn coords_component<E: Numeric, EL: Numeric, L: Size, V: Size>(
+    vector: Vector<EL, L>,
+    reduce_coords: &Coords<u32>,
+    #[comptime] lw: usize,
+    #[comptime] k_dimension_idx: usize,
+) -> Vector<E, V> {
+    let last_k = reduce_coords.at(comptime!(k_dimension_idx));
+    Vector::<E, V>::cast_from(
+        vector.extract_dynamic((last_k % comptime!(lw as u32)).cast::<usize>()),
+    )
 }
