@@ -144,7 +144,7 @@ pub struct FactorStage {
 }
 
 /// What a stage's fill does with its operand's values: the facts that decide whether it copies
-/// them as they lie ([`copied_as_it_lies`](Self::copied_as_it_lies)).
+/// them as they lie.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct StageSource {
     /// The stage holds the values the operand serves, neither decoded by its fill nor kept as

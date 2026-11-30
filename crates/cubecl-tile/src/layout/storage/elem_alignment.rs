@@ -40,7 +40,7 @@ impl ElemAlignment {
     ///
     /// Using this alignment to choose a binding's width assumes every axis can be reordered
     /// independently. For an untiled binding with folded dimensions or fixed leading batch axes,
-    /// pass only the trailing axis labels to [`Geometry::in_stride_order`]. Check the width with
+    /// pass only the trailing axis labels to the binding's stride ordering. Check the width with
     /// [`Geometry::serves`] on the returned geometry using the returned labels.
     /// For storage-tiled buffers, check the original geometry with its physical-axis labels.
     pub fn in_stride_order(shape: &[usize], strides: &[usize]) -> Self {

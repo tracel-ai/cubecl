@@ -147,7 +147,7 @@ impl Projection {
     ///
     /// # Panics
     ///
-    /// Where the axes a dimension is stored as ([`PhysicalAxisMap::piece_of`]) do not state each
+    /// Where the axes a dimension is stored as do not state each
     /// of its pieces once.
     pub fn new(dimensions: &[Dimension], physical: &[PhysicalAxisMap]) -> Self {
         Projection::of_maps(dimensions, physical.iter().cloned().collect())

@@ -436,7 +436,7 @@ impl StorageLevels {
     }
 }
 
-/// Where a tile stops being held by a [`StoragePartitioning`] ([`StoragePartitioning::holds`]).
+/// Where a tile stops being held by a [`StoragePartitioning`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileMisfit {
     /// A piece of another dimension sits inside a wanted piece: the wanted tile is not one run.
