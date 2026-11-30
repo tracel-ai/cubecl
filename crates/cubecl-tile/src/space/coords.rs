@@ -167,7 +167,7 @@ impl Coords<u32> {
 
         #[unroll]
         for p in 0..self.len() {
-            valid = valid && pos[p] < self.at(p);
+            valid = valid & (pos[p] < self.at(p));
         }
 
         valid

@@ -132,7 +132,7 @@ impl Layout for TiledLayout {
         let mut is_valid = true;
         #[unroll]
         for i in 0..bounds.len() {
-            is_valid = is_valid && pos[i] < bounds[i];
+            is_valid = is_valid & (pos[i] < bounds[i]);
         }
         is_valid
     }
@@ -196,7 +196,7 @@ impl Layout for TiledViewLayout {
         let mut is_valid = true;
         #[unroll]
         for i in 0..bounds.len() {
-            is_valid = is_valid && pos[i] < bounds[i];
+            is_valid = is_valid & (pos[i] < bounds[i]);
         }
         is_valid
     }
