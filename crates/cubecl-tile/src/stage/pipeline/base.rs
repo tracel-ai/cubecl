@@ -257,7 +257,7 @@ impl Stages<OperandPair> {
 #[cube]
 impl<T: CubeType> Stages<T> {
     /// Wrap already-built slots over the operands they stage.
-    pub(crate) fn wrap(
+    fn wrap(
         slots: Sequence<Slot<T>>,
         sources: T,
         #[comptime] depth: usize,
@@ -285,7 +285,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// `contracted` is the Dimension a contraction sums the staged operands along, where the
     /// caller states one.
     #[allow(dead_code)]
-    pub(crate) fn new(
+    fn new(
         walk: &Walk,
         sources: &P,
         #[comptime] storage: StageStorage,

@@ -42,7 +42,7 @@ impl Scale {
 }
 
 impl Scale {
-    pub(crate) fn is_negative(self) -> bool {
+    fn is_negative(self) -> bool {
         matches!(self, Scale::Static(n) if n < 0)
     }
 }

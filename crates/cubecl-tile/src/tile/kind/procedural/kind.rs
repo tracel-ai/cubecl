@@ -33,7 +33,7 @@ pub struct Procedural {
 #[cube]
 impl Procedural {
     #[allow(dead_code)] // Reached through its expand, from `new` and `separable`.
-    pub(crate) fn erased(#[comptime] space: Space, recipe: ErasedRecipe) -> Self {
+    fn erased(#[comptime] space: Space, recipe: ErasedRecipe) -> Self {
         let mut origin = Coords::<u32>::new();
         let mut bound = Coords::<u32>::new();
         #[unroll]
@@ -147,7 +147,7 @@ impl Procedural {
 
     /// The identity this source is everywhere, where it is one ([`zero`](Self::zero),
     /// [`one`](Self::one)).
-    pub(crate) fn identity(&self) -> comptime_type!(Option<Identity>) {
+    fn identity(&self) -> comptime_type!(Option<Identity>) {
         self.recipe.identity()
     }
 
@@ -209,7 +209,7 @@ impl Procedural {
     }
 
     #[allow(dead_code)] // Reached through its expand, from the `ViewOperationsExpand` impl below.
-    pub(crate) fn read_at<T: Numeric>(&self, pos: &CoordsDyn, #[comptime] space: &Space) -> T {
+    fn read_at<T: Numeric>(&self, pos: &CoordsDyn, #[comptime] space: &Space) -> T {
         let mut coords = Coords::<u32>::new();
         #[unroll]
         for p in 0..space.rank() {

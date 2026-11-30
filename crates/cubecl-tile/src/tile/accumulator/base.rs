@@ -72,7 +72,7 @@ impl Scratch {
     }
 
     /// The slot tile `i` of a grid of `tiles` spills into.
-    pub(crate) fn slot_of(self, i: usize, _tiles: usize) -> usize {
+    fn slot_of(self, i: usize, _tiles: usize) -> usize {
         match self {
             Scratch::WholeGrid => i,
             Scratch::None | Scratch::OneTile => 0,

@@ -100,7 +100,7 @@ impl Region {
 
 #[cube]
 impl Region {
-    pub(crate) fn new(
+    fn new(
         step_coords: Sequence<Coords<u32>>,
         sizes: Sequence<usize>,
         #[comptime] path: Path,

@@ -242,7 +242,7 @@ impl Field {
 
     /// This field read placed ([`Tile::placed`](crate::Tile::placed)): a float code decoded
     /// from its bits, its lift left to the reader's factor; every other field as it is.
-    pub(crate) fn placed(self) -> Field {
+    fn placed(self) -> Field {
         match self {
             Field::Placed { value, .. } => Field::Placed {
                 value,
@@ -254,7 +254,7 @@ impl Field {
 
     /// What a value read this way is short of: [`E2M1_F16_LIFT`] for an `e2m1` code placed, the
     /// format's [`fp8_f16_lift`] for an `e4m3` or `e5m2` one, one for every value read as itself.
-    pub(crate) fn lift(self) -> f64 {
+    fn lift(self) -> f64 {
         match self.decode() {
             FieldDecode::Placed { lifted: false } => E2M1_F16_LIFT,
             FieldDecode::PlacedByte {
@@ -290,7 +290,7 @@ impl Field {
     /// # Panics
     ///
     /// For a field no value is quantized to: an index, a whole float, an 8-bit float.
-    pub(crate) fn quantized_value(self) -> QuantValue {
+    fn quantized_value(self) -> QuantValue {
         match self {
             Field::Quant(value) | Field::Placed { value, .. } => value,
             Field::ConvertedE2M1 => QuantValue::E2M1,
@@ -314,7 +314,7 @@ impl Field {
     /// # Panics
     ///
     /// For a field no scale is stored as.
-    pub(crate) fn scale_dtype(self) -> ScaleDtype {
+    fn scale_dtype(self) -> ScaleDtype {
         match self {
             Field::Fp8(Fp8Format::E4M3) | Field::ConvertedFp8(Fp8Format::E4M3) => ScaleDtype::UE4M3,
             Field::Fp8(Fp8Format::UE8M0) => ScaleDtype::UE8M0,

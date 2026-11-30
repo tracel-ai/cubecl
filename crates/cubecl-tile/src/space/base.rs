@@ -336,7 +336,7 @@ impl Space {
     }
 
     /// A host space of `shape`, with no runtime sizes.
-    pub(crate) fn from_shape(shape: Shape) -> Self {
+    fn from_shape(shape: Shape) -> Self {
         Space {
             shape,
             sizes: Sequence::new(),

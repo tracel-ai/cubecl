@@ -490,7 +490,7 @@ impl Walk {
     /// Whether this instance takes step `i` of a bounded walk ([`bounds`](Walk::bounds)): whether
     /// the tile it reaches along the dimension its units take in turns lies inside the dimension's
     /// tiles.
-    pub(crate) fn takes_step(&self, i: usize) -> bool {
+    fn takes_step(&self, i: usize) -> bool {
         let p = comptime!(Walk::turns_at(&self.space, &self.level));
         self.tile_coord(self.step_coord(i, p), p) < self.tiles.at(p)
     }
@@ -498,7 +498,7 @@ impl Walk {
     /// A walk whose units take its one dimension in turns, as a stride: this unit's first tile, the
     /// dimension's tiles, and how many units take them.
     #[allow(dead_code)] // Reached through its expand, from iterating a striding walk.
-    pub(crate) fn stride(&self) -> (usize, usize, usize) {
+    fn stride(&self) -> (usize, usize, usize) {
         (self.positions.at(0), self.tiles.at(0), self.scales.at(0))
     }
 
