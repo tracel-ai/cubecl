@@ -31,12 +31,27 @@ pub struct PortionBounds {
     pub start: usize,
     /// The step past the run's last.
     pub end: usize,
-    /// Steps of the level below per region.
-    pub stride: usize,
-    /// Steps every run holds but the last that holds any.
-    pub run_length: usize,
-    /// How many regions the run touches: none for an empty run.
-    pub touched: usize,
+    /// Steps of the level below per region, in steps.
+    pub stride_steps: usize,
+    /// Steps every run holds but the last that holds any, in steps.
+    pub run_length_steps: usize,
+    /// How many regions the run touches, in regions: none for an empty run.
+    pub touched_count: usize,
+}
+
+/// How region `bounds.first + i` of a level is shared among the runs of its steps.
+#[derive(CubeType, Clone, Copy)]
+pub struct RegionShare {
+    /// The region's first step, among the level's steps.
+    pub region_start: usize,
+    /// The run's first step within the region, counted from the region's first.
+    pub start: usize,
+    /// How many of the region's steps the run holds, in steps.
+    pub step_count: usize,
+    /// The first run holding steps of the region.
+    pub first_holder: usize,
+    /// How many runs hold steps of the region, in runs.
+    pub holder_count: usize,
 }
 
 #[cube]
@@ -65,13 +80,15 @@ impl Portion {
 
     /// Start and length of this portion's steps within the `i`-th region's walk below.
     pub fn nth_steps(&self, i: usize) -> (usize, usize) {
-        steps_in_region(&self.bounds, i)
+        let share = region_share(&self.bounds, i);
+        (share.start, share.step_count)
     }
 
     /// The first run holding steps of the `i`-th region the portion touches, and how many runs
     /// hold them. This run is one of them.
     pub fn nth_holders(&self, i: usize) -> (usize, usize) {
-        holders_of_region(&self.bounds, i)
+        let share = region_share(&self.bounds, i);
+        (share.first_holder, share.holder_count)
     }
 
     /// This instance's run, counted from the first.
@@ -85,42 +102,34 @@ impl Portion {
     /// Whether `run`, one of the [`nth_holders`](Portion::nth_holders) of the `i`-th region the
     /// portion touches, starts there rather than in a region before it.
     pub(crate) fn starts_in(&self, i: usize, run: usize) -> bool {
-        run_starts_in(&self.bounds, i, run)
+        run * self.bounds.run_length_steps >= region_share(&self.bounds, i).region_start
     }
 }
 
-/// The first step of region `first + i`, `bounds.first` being the first region a run touches.
+/// How region `bounds.first + i` is shared among the runs, `bounds.first` being the first region
+/// a run touches.
 #[cube]
-fn region_start(bounds: &PortionBounds, i: usize) -> usize {
-    (bounds.first + i) * bounds.stride
-}
-
-/// Start and length of the run's steps within region `bounds.first + i`.
-#[cube]
-fn steps_in_region(bounds: &PortionBounds, i: usize) -> (usize, usize) {
-    let base = region_start(bounds, i);
-    let from = select(base < bounds.start, bounds.start - base, 0);
-    let to = select(
-        bounds.end < base + bounds.stride,
-        bounds.end - base,
-        bounds.stride,
-    );
-    (from, to - from)
-}
-
-/// The first run holding steps of region `bounds.first + i`, and how many runs hold them.
-#[cube]
-fn holders_of_region(bounds: &PortionBounds, i: usize) -> (usize, usize) {
-    let base = region_start(bounds, i);
-    let first_run = base / bounds.run_length;
-    let last_run = (base + bounds.stride - 1) / bounds.run_length;
-    (first_run, last_run + 1 - first_run)
-}
-
-/// Whether run `run` starts in region `bounds.first + i` rather than in a region before it.
-#[cube]
-fn run_starts_in(bounds: &PortionBounds, i: usize, run: usize) -> bool {
-    run * bounds.run_length >= region_start(bounds, i)
+fn region_share(bounds: &PortionBounds, i: usize) -> RegionShare {
+    let PortionBounds {
+        first,
+        start,
+        end,
+        stride_steps: stride,
+        run_length_steps: run_length,
+        ..
+    } = *bounds;
+    let base = (first + i) * stride;
+    let from = select(base < start, start - base, 0);
+    let to = select(end < base + stride, end - base, stride);
+    let first_run = base / run_length;
+    let last_run = (base + stride - 1) / run_length;
+    RegionShare {
+        region_start: base,
+        start: from,
+        step_count: to - from,
+        first_holder: first_run,
+        holder_count: last_run + 1 - first_run,
+    }
 }
 
 /// Where run `run` lies among the steps of `regions` regions of `stride` steps each, cut into one
@@ -143,9 +152,9 @@ fn portion_bounds(
         first,
         start,
         end,
-        stride,
-        run_length,
-        touched,
+        stride_steps: stride,
+        run_length_steps: run_length,
+        touched_count: touched,
     }
 }
 
@@ -174,7 +183,7 @@ pub fn portion_of(this: Walk, steps: usize) -> Portion {
     };
     let bounds = portion_bounds(this.total(), steps, run, instances);
     Portion {
-        regions: this.range(bounds.first, bounds.touched),
+        regions: this.range(bounds.first, bounds.touched_count),
         bounds,
         run,
     }

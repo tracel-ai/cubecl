@@ -16,12 +16,13 @@ pub struct StageOperand {
     pub keys: Vec<Dimension>,
 }
 
-/// What a caller asks of an operand's stage, whatever level it stages: the storage it is laid
-/// out as, and the line width it is served at where stated.
+/// What a caller asks of an operand's stage, whatever level it stages.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct StageRequest {
+    /// The storage the stage is laid out as.
     pub storage: StageStorage,
-    pub width: Option<usize>,
+    /// The line width the stage is served at, in cells; `None` for the stage's own.
+    pub width_cells: Option<usize>,
     /// The Dimension a contraction sums the staged operands along, where the caller states one.
     pub contracted: Option<Dimension>,
     /// The element a stage that decodes its operand holds; `f32` where `None`.

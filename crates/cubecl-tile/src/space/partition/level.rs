@@ -17,8 +17,8 @@ pub struct Level {
     coverage: Coverage,
     cuts: DimensionMap<Cut>,
     /// Dimensions a cube level hands one tile of, riding the grid's `Z`
-    /// ([`batching`](Level::batching)): asked whether it holds a dimension (Membership Usage), and
-    /// read in the order the dimensions were added (Arrival Usage).
+    /// ([`batching`](Level::batching)): asked whether it holds a dimension, and
+    /// read in the order the dimensions were added.
     batches: Vec<Dimension>,
     shared_by: Option<usize>,
     fillers: usize,
@@ -27,7 +27,7 @@ pub struct Level {
     /// one cube.
     launch_span: Option<LaunchSpan>,
     /// Dimensions whose tiles go out last first ([`Levels::reversed`](crate::Levels::reversed)):
-    /// asked whether it holds a dimension (Membership Usage).
+    /// asked whether it holds a dimension.
     reversed: Vec<Dimension>,
 }
 

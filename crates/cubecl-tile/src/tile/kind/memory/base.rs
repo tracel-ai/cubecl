@@ -820,7 +820,7 @@ impl Memory {
     }
 
     /// Allocate a tile staging one `divide()` sub-tile of `operand`, laid out as `request.storage`
-    /// and served `request.width` wide where stated, for `owner`: the cube, or each plane a copy
+    /// and served `request.width_cells` wide where stated, for `owner`: the cube, or each plane a copy
     /// of its own, which only a plain stage of served values is. A reader that names the element
     /// it decodes into, `request.decoded`, is staged values where it could be staged words
     /// ([`stage_element_for`](Tile::stage_element_for)). A plain operand staged as it lies is laid

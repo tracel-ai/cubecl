@@ -22,6 +22,15 @@ impl Destination for Buffered {
 impl DestinationLaunch for Buffered {
     type Operand = (Bound, Write);
 
+    /// # Assumptions
+    ///
+    /// The write is not [`Write::Exclusive`], and the operand meets the Assumptions of
+    /// [`Bound::output`] for [`Write::Replace`] and of [`Bound::atomic`] for
+    /// [`Write::Accumulate`].
+    ///
+    /// # Panics
+    ///
+    /// Where one of its Assumptions is broken.
     fn arg<E: Numeric>((bound, write): (Bound, Write)) -> OutputArgs<'static, E> {
         match write {
             Write::Replace => bound.output(),

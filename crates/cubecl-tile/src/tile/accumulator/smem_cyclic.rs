@@ -34,7 +34,7 @@ use crate::*;
 /// [`source`]: SmemCyclicAccumulation::source
 #[derive(CubeType)]
 pub struct SmemCyclicAccumulation<A: Numeric> {
-    /// The box's cells, each read and written by its index (Position).
+    /// The box's cells, each read and written by its index.
     values: Shared<[A]>,
     /// The box the accumulator was opened over, which every round's sink is shaped like.
     like: Tile,

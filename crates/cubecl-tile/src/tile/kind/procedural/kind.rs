@@ -61,17 +61,15 @@ impl<T: Numeric, W: Size> ViewOperations<Vector<T, W>, CoordsDyn> for Procedural
         self.read_vector::<T, W>(&pos)
     }
 
-    #[allow(unused_variables)]
-    fn as_linear_slice(&self, pos: CoordsDyn, size: CoordsDyn) -> &[Vector<T, W>] {
+    fn as_linear_slice(&self, _pos: CoordsDyn, _size: CoordsDyn) -> &[Vector<T, W>] {
         intrinsic!(|_| panic!("Procedural: procedural sources have no backing slice"))
     }
 
-    #[allow(unused_variables)]
     fn tensor_map_load(
         &self,
-        barrier: &Barrier,
-        shared_memory: &mut [Vector<T, W>],
-        pos: CoordsDyn,
+        _barrier: &Barrier,
+        _shared_memory: &mut [Vector<T, W>],
+        _pos: CoordsDyn,
     ) {
         intrinsic!(|_| panic!("Procedural: procedural sources cannot issue TMA loads"))
     }
@@ -97,6 +95,17 @@ fn refuse_vectorized_read<W: Size>() {
         "Procedural: a procedural read is scalar; a vectorized read would broadcast \
          the first unit's value instead of ramping the innermost coordinate"
     ))
+}
+
+/// The first `rank` coordinates of `pos`.
+#[cube]
+fn coords_of(pos: &CoordsDyn, #[comptime] rank: usize) -> Coords<u32> {
+    let mut coords = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        coords.push(pos[p]);
+    }
+    coords
 }
 
 #[cube]
@@ -306,11 +315,7 @@ impl Procedural {
         #[comptime] factor: usize,
         #[comptime] space: &Space,
     ) -> T {
-        let mut coords = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..space.rank() {
-            coords.push(pos[p]);
-        }
+        let coords = coords_of(pos, space.rank());
         let absolute = RecipeCoords::new(&self.origin, &coords, space.clone());
         self.recipe.factor::<T>(&absolute, factor)
     }
@@ -321,11 +326,10 @@ impl Procedural {
         pos: &CoordsDyn,
         #[comptime] dimension: Dimension,
     ) -> bool {
-        if comptime!(self.bounded_dimensions.contains(&dimension) && self.space.contains(dimension))
-        {
-            self.lands_at(pos, comptime!(self.space.position(dimension)))
-        } else {
-            true.runtime()
+        let bounded = comptime!(self.bounded_dimensions.contains(&dimension));
+        match comptime!(position_in(&self.space, dimension).filter(|_| bounded)) {
+            Some(p) => self.lands(pos[p], p),
+            None => true.runtime(),
         }
     }
 
@@ -344,17 +348,13 @@ impl Procedural {
 
     #[allow(dead_code)] // Reached through its expand, from `read_vector`.
     fn read_at<T: Numeric>(&self, pos: &CoordsDyn, #[comptime] space: &Space) -> T {
-        let mut coords = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..space.rank() {
-            coords.push(pos[p]);
-        }
-        self.evaluate::<T>(&coords, space)
+        self.evaluate::<T>(&coords_of(pos, space.rank()), space)
     }
 
-    /// Whether `pos` remains inside the original procedural box at position `p` of its space.
-    fn lands_at(&self, pos: &CoordsDyn, #[comptime] p: usize) -> bool {
-        self.origin.at(p) + pos[p] < self.bound.at(p)
+    /// Whether `coordinate`, at position `p` of the space, remains inside the original procedural
+    /// box.
+    fn lands(&self, coordinate: u32, #[comptime] p: usize) -> bool {
+        self.origin.at(p) + coordinate < self.bound.at(p)
     }
 
     /// The value at `pos`, read as a vector of one value.
@@ -363,24 +363,20 @@ impl Procedural {
         Vector::<T, W>::cast_from(self.read_at::<T>(pos, &self.space))
     }
 
-    /// Whether `pos` lies inside the original procedural box along every dimension.
+    /// [`holds`](Self::holds) for a view's position.
     fn in_box(&self, pos: &CoordsDyn) -> bool {
-        let mut in_bounds = true;
-        #[unroll]
-        for p in 0..comptime!(self.space.rank()) {
-            // Bound first: `&&` over a call would branch on every dimension.
-            let lands = self.lands_at(pos, p);
-            in_bounds = in_bounds && lands;
-        }
-        in_bounds
+        self.holds(&coords_of(pos, comptime!(self.space.rank())))
     }
 
-    /// Whether `pos` lies inside the original procedural box along every dimension.
+    /// Whether `pos` lies inside the original procedural box along every dimension, every
+    /// dimension tested without a branch.
     fn holds(&self, pos: &Coords<u32>) -> bool {
         let mut in_bounds = true;
         #[unroll]
         for p in 0..comptime!(self.space.rank()) {
-            in_bounds = in_bounds && self.origin.at(p) + pos.at(p) < self.bound.at(p);
+            // Bound first: `&&` over a call would branch on every dimension.
+            let lands = self.lands(pos.at(p), p);
+            in_bounds = in_bounds && lands;
         }
         in_bounds
     }

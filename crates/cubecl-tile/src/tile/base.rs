@@ -494,8 +494,8 @@ impl Tile {
             space: place.space.clone(),
             vector_cells: vector_size,
             storage,
-            unit_count: 0,
-            alignment_bytes: 0,
+            unit_count: None,
+            alignment_bytes: None,
             owner,
         });
         let tile = Memory::smem_owned::<T>(&stage);

@@ -29,8 +29,7 @@ use crate::*;
 /// [`source`]: SmemSlotsAccumulation::source
 #[derive(CubeType)]
 pub struct SmemSlotsAccumulation<A: Numeric> {
-    /// Every writer's slot, one after the other, each cell read and written by its index
-    /// (Position).
+    /// Every writer's slot, one after the other, each cell read and written by its index.
     values: Shared<[A]>,
     /// The box the accumulator was opened over, which every writer's sink is shaped like.
     like: Tile,

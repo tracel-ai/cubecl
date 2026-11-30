@@ -28,12 +28,11 @@ pub struct StoragePartitioning {
     /// Stated tiles, finest first: each `(dimension, count)` holds `count` of the piece below it.
     tiles: PieceList<(Dimension, usize)>,
     /// The rest of each dimension, finest first; its counts are what the extents leave. Read in
-    /// that order (Arrival Usage), and searched for how often it names a dimension (Membership
-    /// Usage).
+    /// that order, and searched for how often it names a dimension.
     order: SmallVec<[Dimension; MAX_RANK]>,
     /// The count of each piece of `order` read off a buffer where its dimension spans several
     /// axes, each piece its own axis's extent; `None` where the extents leave it. Read by the
-    /// piece's place in `order` (Position Usage).
+    /// piece's place in `order`.
     rest_counts: SmallVec<[Option<usize>; MAX_RANK]>,
     /// How far apart the coarsest pieces start: back to back where `None`.
     stagger: Option<Stagger>,

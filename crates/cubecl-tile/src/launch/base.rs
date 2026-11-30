@@ -235,7 +235,7 @@ impl Launcher {
         widest_vector_size(
             &self.client,
             self.overhangs(),
-            self.leaf_edge(dimension),
+            || self.leaf_edge(dimension),
             dimension,
             operands,
             type_size,
@@ -333,12 +333,13 @@ fn shared_memory_held(hardware: &HardwareProperties, bytes: usize) -> Result<(),
 }
 
 /// The widest line `client`'s device moves `type_size`-byte values in that every operand serves
-/// along `dimension` and that divides the `leaf` edge along it; one where an operand spans a
+/// along `dimension` and that divides the leaf edge along it; one where an operand spans a
 /// dimension of `overhangs`, since a masked access counts in lines and would clip wrongly.
+/// `leaf_edge` is called only once every operand is checked and none is masked.
 fn widest_vector_size(
     client: &Client,
     overhangs: &[Dimension],
-    leaf: usize,
+    leaf_edge: impl FnOnce() -> usize,
     dimension: Dimension,
     operands: &[(&Geometry, &[Dimension])],
     type_size: usize,
@@ -356,6 +357,7 @@ fn widest_vector_size(
     if masked {
         return 1;
     }
+    let leaf = leaf_edge();
     client
         .io_optimized_vector_sizes(type_size)
         .filter(|&v| {

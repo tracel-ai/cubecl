@@ -25,14 +25,16 @@ pub struct MmaData {
     spec: MmaFragmentSpec,
 }
 
-/// What a manual-mma fragment is beside its role and its registers: the `shape` it covers, the
-/// `layout` its window lies in, the transports its cells travel by (`io`) and the form of the
-/// instruction's `operands`.
+/// What a manual-mma fragment is beside its role and its registers.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub struct MmaFragmentSpec {
+    /// The shape the fragment covers.
     pub shape: MmaShape,
+    /// The layout the fragment's window lies in.
     pub layout: MatrixLayout,
+    /// The transports the fragment's cells travel by.
     pub io: MmaIo,
+    /// The form of the instruction's operands.
     pub operands: MmaOperands,
 }
 
@@ -973,27 +975,32 @@ fn fill_registers<E: Numeric, N: Size>(fragment: &mut Array<Vector<E, N>>, value
     }
 }
 
-/// The window one fragment load reads: the fragment's role (`ident`), the `layout` the window
-/// lies in, the fragment's `rows × cols` (`edges`), and how far along `k` into a window deeper
-/// than one instruction the load starts.
+/// The window one fragment load reads.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub struct FragmentWindow {
+    /// The fragment's role.
     pub ident: MatrixIdent,
+    /// The layout the window lies in.
     pub layout: MatrixLayout,
+    /// The fragment's `rows × cols`, in cells.
     pub edges: (usize, usize),
+    /// How far along `k` into a window deeper than one instruction the load starts, in cells.
     pub k_offset_cells: usize,
 }
 
-/// How [`load_manual`] reads its window's cells: zero past a `short` window's rows or columns,
-/// in the window's own order where it lies `transposed`, sliced out of lines that hold them
-/// `as_stored` or picked out of them otherwise, a `B`'s rows in the order `keys` reads them, out
-/// of lines of `line_cells`.
+/// How [`load_manual`] reads its window's cells.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 struct ManualRead {
+    /// Whether the window is short of the fragment, read as zero past its rows or columns.
     pub short: bool,
+    /// Whether the window lies transposed, read in its own order.
     pub transposed: bool,
+    /// Whether the window's lines hold its cells as stored, sliced out of them rather than
+    /// picked out.
     pub as_stored: bool,
+    /// The order a `B`'s rows are read in.
     pub keys: KeyOrder,
+    /// The cells each of the window's lines holds, in cells.
     pub line_cells: usize,
 }
 

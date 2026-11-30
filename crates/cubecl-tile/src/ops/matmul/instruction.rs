@@ -597,8 +597,11 @@ impl ShapedInstruction {
 /// walks it in steps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct MmaShape {
+    /// The rows of `A` and of the accumulator, in cells.
     pub m_cells: usize,
+    /// The columns of `B` and of the accumulator, in cells.
     pub n_cells: usize,
+    /// The contraction depth, the columns of `A` and the rows of `B`, in cells.
     pub k_cells: usize,
 }
 

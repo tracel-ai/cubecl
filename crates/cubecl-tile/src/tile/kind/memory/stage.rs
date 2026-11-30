@@ -56,12 +56,12 @@ impl StageOwner {
         );
     }
 
-    /// The units that fill one copy of the stage, where the cube holds `cube_units` (`0` when
+    /// The units that fill one copy of the stage, where the cube holds `cube_units` (`None` when
     /// unknown): all of them, the filling planes', or one plane's share. A share that is not a
     /// whole count is unknown, which a fill walks rolled.
-    pub fn fill(self, cube_units: usize) -> Level {
+    pub fn fill(self, cube_units: Option<usize>) -> Level {
         match self {
-            StageOwner::Cube { fillers: 0 } => Level::copied_by_cube(cube_units),
+            StageOwner::Cube { fillers: 0 } => Level::copied_by(ComputeScope::Cube, cube_units),
             StageOwner::Cube { fillers: planes } => Level::copied_by_fillers(planes),
             StageOwner::Plane { planes } => {
                 Level::copied_by(ComputeScope::Plane, plane_share(cube_units, planes))
@@ -72,40 +72,54 @@ impl StageOwner {
 
 /// The units each of `planes` planes takes of a cube of `cube_units`, where that is a whole,
 /// known count.
-fn plane_share(cube_units: usize, planes: usize) -> Option<usize> {
-    if cube_units > 0 && cube_units.is_multiple_of(planes) {
-        Some(cube_units / planes)
-    } else {
-        None
-    }
+fn plane_share(cube_units: Option<usize>, planes: usize) -> Option<usize> {
+    cube_units
+        .filter(|units| units.is_multiple_of(planes))
+        .map(|units| units / planes)
 }
 
-/// A shared-memory stage to allocate: the box it spans (`space`), the cells each of its lines
-/// holds, the storage it is laid out as, the launch's units per cube (`0` when unknown), the
-/// least byte alignment of its buffer (`0` the element's own), and who holds it.
+/// A shared-memory stage to allocate.
 #[derive(Clone, Debug)]
 pub struct SmemStage {
+    /// The box the stage spans.
     pub space: Space,
+    /// The cells each line of the stage holds.
     pub vector_cells: usize,
+    /// The storage the stage is laid out as.
     pub storage: StageStorage,
-    pub unit_count: usize,
-    pub alignment_bytes: usize,
+    /// The launch's units per cube, in units; `None` when unknown.
+    pub unit_count: Option<usize>,
+    /// The least byte alignment of the stage's buffer, in bytes; `None` for the element's own.
+    pub alignment_bytes: Option<usize>,
+    /// Who holds the stage.
     pub owner: StageOwner,
 }
 
+impl SmemStage {
+    /// The byte alignment a stage laid out for matrix loads starts on: the stated one, never below
+    /// [`RowChunks::STAGE_ALIGNMENT_BYTES`].
+    pub fn matrix_alignment_bytes(&self) -> usize {
+        self.alignment_bytes
+            .map_or(RowChunks::STAGE_ALIGNMENT_BYTES, |bytes| {
+                bytes.max(RowChunks::STAGE_ALIGNMENT_BYTES)
+            })
+    }
+}
+
+/// `unit_count` is the launch's cube size, `0` when unknown.
 #[cube]
 pub fn smem<T: Numeric>(
     #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
+    #[comptime] vector_cells: usize,
     #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
+    #[comptime] unit_count: usize,
 ) -> Tile {
     let stage = comptime!(SmemStage {
         space: space.clone(),
-        vector_cells: vector_size,
+        vector_cells,
         storage,
-        unit_count: units,
-        alignment_bytes: 0,
+        unit_count: (unit_count > 0).then_some(unit_count),
+        alignment_bytes: None,
         owner: StageOwner::CUBE,
     });
     Memory::smem_owned::<T>(&stage)
@@ -114,7 +128,7 @@ pub fn smem<T: Numeric>(
 #[cube]
 pub fn smem_owned<T: Numeric>(#[comptime] stage: &SmemStage) -> Tile {
     let stage = comptime!(SmemStage {
-        alignment_bytes: stage.alignment_bytes.max(RowChunks::STAGE_ALIGNMENT_BYTES),
+        alignment_bytes: Some(stage.matrix_alignment_bytes()),
         ..stage.clone()
     });
     let elem_bytes = T::size().comptime();
@@ -203,15 +217,15 @@ pub fn smem_packed<T: Numeric>(
     #[comptime] stage: &SmemStage,
     #[comptime] packing: Packing,
 ) -> Tile {
+    let alignment = comptime!(stage.matrix_alignment_bytes());
     let SmemStage {
         space,
         vector_cells: vector_size,
         storage,
         unit_count: units,
-        alignment_bytes: alignment,
         owner,
+        ..
     } = comptime!(stage.clone());
-    let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
     let word_bytes = u32::size().comptime();
     let form = comptime!(StageForm::dense(
         &space,
@@ -332,8 +346,7 @@ pub fn landing<T: Numeric>(
             .product::<usize>()
     );
     let span = plane_span(PLANE_POS, cells, cells);
-    let (start, end) = (span.start, span.end);
-    let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[start..end]);
+    let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[span.start..span.end]);
     let elem_bytes = T::size().comptime();
     let form = comptime!(StageForm::dense(
         space,
@@ -380,16 +393,16 @@ fn pending_source_window(
     }
 }
 
-/// A stage of `cells` lines in shared memory, aligned to `alignment` bytes (`0` the element's own).
+/// A stage of `cells` lines in shared memory, aligned to `alignment` bytes (`None` the element's
+/// own).
 #[cube]
 fn shared_lines<T: Numeric, W: Size>(
     #[comptime] cells: usize,
-    #[comptime] alignment: usize,
+    #[comptime] alignment: Option<usize>,
 ) -> Shared<[Vector<T, W>]> {
-    if alignment > 0 {
-        Shared::<[Vector<T, W>]>::new_aligned_slice(cells, alignment)
-    } else {
-        Shared::<[Vector<T, W>]>::new_slice(cells)
+    match comptime!(alignment) {
+        Some(bytes) => Shared::<[Vector<T, W>]>::new_aligned_slice(cells, bytes),
+        None => Shared::<[Vector<T, W>]>::new_slice(cells),
     }
 }
 
@@ -400,14 +413,13 @@ fn shared_lines<T: Numeric, W: Size>(
 fn plane_copy<T: Numeric, W: Size>(
     #[comptime] cells: usize,
     #[comptime] vector_size: usize,
-    #[comptime] alignment: usize,
+    #[comptime] alignment: Option<usize>,
     #[comptime] planes: usize,
 ) -> Shared<[Vector<T, W>]> {
     let line_bytes = comptime!(vector_size * T::size().comptime());
     let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
     let span = plane_span(UNIT_POS_Y, copy, cells);
-    let (start, end) = (span.start, span.end);
-    shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[start..end])
+    shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[span.start..span.end])
 }
 
 /// The whole-buffer window of a stage: zero origin, its extents along the dimensions its buffer is
@@ -727,13 +739,14 @@ fn storage_layout(#[comptime] form: StageForm) -> (Coords<u32>, Coords<u32>) {
 }
 
 /// Lines one plane's copy of a stage of `cells` lines, each `line_bytes` long, spans in a buffer
-/// of one copy per plane: rounded up so the next copy starts on `alignment` bytes (`0` = the
+/// of one copy per plane: rounded up so the next copy starts on `alignment` bytes (`None` = the
 /// element's own, which every line already keeps).
-fn aligned_cells(cells: usize, line_bytes: usize, alignment: usize) -> usize {
-    if alignment > line_bytes && alignment.is_multiple_of(line_bytes) {
-        cells.next_multiple_of(alignment / line_bytes)
-    } else {
-        cells
+fn aligned_cells(cells: usize, line_bytes: usize, alignment: Option<usize>) -> usize {
+    match alignment {
+        Some(bytes) if bytes > line_bytes && bytes.is_multiple_of(line_bytes) => {
+            cells.next_multiple_of(bytes / line_bytes)
+        }
+        _ => cells,
     }
 }
 
@@ -1066,13 +1079,19 @@ mod tests {
     fn a_plane_fills_with_its_share_of_the_units() {
         let plane = StageOwner::Plane { planes: 4 };
         assert_eq!(
-            plane.fill(128),
+            plane.fill(Some(128)),
             Level::copied_by(ComputeScope::Plane, Some(32))
         );
-        assert_eq!(plane.fill(0), Level::copied_by(ComputeScope::Plane, None));
-        assert_eq!(plane.fill(130), Level::copied_by(ComputeScope::Plane, None));
         assert_eq!(
-            StageOwner::CUBE.fill(128),
+            plane.fill(None),
+            Level::copied_by(ComputeScope::Plane, None)
+        );
+        assert_eq!(
+            plane.fill(Some(130)),
+            Level::copied_by(ComputeScope::Plane, None)
+        );
+        assert_eq!(
+            StageOwner::CUBE.fill(Some(128)),
             Level::copied_by(ComputeScope::Cube, Some(128))
         );
     }
@@ -1081,7 +1100,7 @@ mod tests {
     /// end of the cube, so the planes contracting never take a share of its fill.
     #[test]
     fn a_cube_setting_planes_aside_fills_with_their_units() {
-        let fill = StageOwner::Cube { fillers: 1 }.fill(160);
+        let fill = StageOwner::Cube { fillers: 1 }.fill(Some(160));
         assert_eq!(fill, Level::copied_by_fillers(1));
         assert_eq!(fill.copied_units().1, None);
     }
@@ -1090,10 +1109,10 @@ mod tests {
     /// rounded up to whole alignments, and a line already as long keeps its count.
     #[test]
     fn every_planes_copy_starts_aligned() {
-        assert_eq!(aligned_cells(5, 4, 16), 8);
-        assert_eq!(aligned_cells(8, 4, 16), 8);
-        assert_eq!(aligned_cells(5, 16, 16), 5);
-        assert_eq!(aligned_cells(5, 32, 16), 5);
-        assert_eq!(aligned_cells(5, 4, 0), 5);
+        assert_eq!(aligned_cells(5, 4, Some(16)), 8);
+        assert_eq!(aligned_cells(8, 4, Some(16)), 8);
+        assert_eq!(aligned_cells(5, 16, Some(16)), 5);
+        assert_eq!(aligned_cells(5, 32, Some(16)), 5);
+        assert_eq!(aligned_cells(5, 4, None), 5);
     }
 }

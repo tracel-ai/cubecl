@@ -199,8 +199,10 @@ pub fn block_reducer<EA: Numeric>(
     let place = comptime!(this.placement().clone());
     let spec = comptime!(AccumulatorSpec {
         form: Instruction::Registers { config },
-        vector_cells: vector_size,
-        contracted_per_step_count: 1,
+        register_cells: Some(RegisterCellShape {
+            vector_cells: vector_size,
+            contracted_per_step_count: 1,
+        }),
         accumulation: Accumulation::Reduction(monoid),
     });
     accumulator_in::<EA>(&place, input, spec)
@@ -463,8 +465,7 @@ fn kept_accumulator<EA: Numeric>(
         grid,
         comptime!(AccumulatorSpec {
             form: call.instruction,
-            vector_cells: 1,
-            contracted_per_step_count: 1,
+            register_cells: None,
             accumulation,
         }),
     );
@@ -532,8 +533,10 @@ pub fn register_accumulator<EA: Numeric>(
     let place = comptime!(out.placement().clone());
     let spec = comptime!(AccumulatorSpec {
         form: Instruction::Registers { config },
-        vector_cells: width,
-        contracted_per_step_count: contracted_per_step,
+        register_cells: Some(RegisterCellShape {
+            vector_cells: width,
+            contracted_per_step_count: contracted_per_step,
+        }),
         accumulation: Accumulation::Contraction(semiring),
     });
     accumulator_in::<EA>(&place, lhs, spec)
@@ -956,11 +959,9 @@ fn opened_accumulator<EA: Numeric>(
     if comptime!(instruction == Instruction::Wgmma) {
         comptime!(assert_groups_own_their_box(&this.placement()));
     }
-    let vector_size = this.vector_size();
     let spec = comptime!(AccumulatorSpec {
         form: instruction,
-        vector_cells: vector_size,
-        contracted_per_step_count: 1,
+        register_cells: None,
         accumulation: Accumulation::Contraction(semiring),
     });
     accumulator_in::<EA>(&place, lhs, spec)
@@ -1036,7 +1037,7 @@ const ROOT_PLACE: usize = 0;
 /// at every leaf, and the chunks its fragments are dealt into, a whole drain one.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct DrainDescent {
-    /// The levels below the sum, outermost first, each read at its depth (Position).
+    /// The levels below the sum, outermost first, each read at its depth.
     pub levels: Vec<Level>,
     pub pass: DrainPass,
     pub chunk_count: usize,

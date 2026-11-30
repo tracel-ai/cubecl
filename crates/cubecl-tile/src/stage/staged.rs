@@ -93,7 +93,13 @@ fn stage_memory<S: Numeric>(
     let decodes = comptime!(element == StageElement::Decoded);
     let packing = operand.packing();
     let space = comptime!(level.child(&operand.placement().space));
-    let factor = factor_stage::<S>(operand, &space, request.width, element, request.contracted);
+    let factor = factor_stage::<S>(
+        operand,
+        &space,
+        request.width_cells,
+        element,
+        request.contracted,
+    );
     let target = comptime::target_properties().comptime();
     let ordered = comptime!(StageRequest {
         storage: request.storage.ordered_for_fragments(&factor, &target.mma),
@@ -170,7 +176,11 @@ fn stage_values<S: Numeric>(
     #[comptime] owner: StageOwner,
     #[comptime] decodes: bool,
 ) -> Tile {
-    let StageRequest { storage, width, .. } = request;
+    let StageRequest {
+        storage,
+        width_cells: width,
+        ..
+    } = request;
     let space = comptime!(level.child(&operand.placement().space));
     let projection = operand.projection();
     let units = operand.units();
@@ -196,8 +206,8 @@ fn stage_values<S: Numeric>(
         space,
         vector_cells: vector_size,
         storage,
-        unit_count: units,
-        alignment_bytes: alignment,
+        unit_count: (units > 0).then_some(units),
+        alignment_bytes: (alignment > 0).then_some(alignment),
         owner,
     });
     if comptime!(projection.is_direct() || decodes || tiled) {
@@ -239,8 +249,8 @@ fn smem_stored<S: Numeric>(
     let units = operand.units();
     // A box lands where the descriptor's swizzle span starts.
     let (packing, alignment) = match &operand.kind() {
-        TileKind::Memory(g) => comptime!((g.store().packing(), 0usize)),
-        TileKind::TmaGmem(t) => comptime!((t.packing(), Delivery::TMA_STAGE_ALIGNMENT)),
+        TileKind::Memory(g) => comptime!((g.store().packing(), None)),
+        TileKind::TmaGmem(t) => comptime!((t.packing(), Some(Delivery::TMA_STAGE_ALIGNMENT))),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Memory::smem_stored: a fragment is not a stage source")
         }
@@ -254,7 +264,7 @@ fn smem_stored<S: Numeric>(
         space,
         vector_cells: vector_size,
         storage,
-        unit_count: units,
+        unit_count: (units > 0).then_some(units),
         alignment_bytes: alignment,
         owner,
     });
@@ -263,7 +273,7 @@ fn smem_stored<S: Numeric>(
             // The values the bulk engine lands come packed; a plain stored stage keeps the
             // copy's alignment.
             let copied = comptime!(SmemStage {
-                alignment_bytes: 0,
+                alignment_bytes: None,
                 ..stage.clone()
             });
             Memory::smem_owned::<S>(&copied)

@@ -8,7 +8,7 @@ use crate::{Dimension, StoragePartitioning};
 /// A [`StoragePartitioning`] being stated leaf-up, until [`grid`](Self::grid).
 #[derive(Clone, Debug)]
 pub struct StorageLevels {
-    /// The tiles stated so far, finest first, each grown onto the last (Arrival Usage).
+    /// The tiles stated so far, finest first, each grown onto the last, read in the order pushed.
     tiles: PieceList<(Dimension, usize)>,
 }
 

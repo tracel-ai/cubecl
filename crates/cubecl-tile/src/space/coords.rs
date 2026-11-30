@@ -175,7 +175,7 @@ impl Coords<u32> {
 }
 
 pub struct CoordsExpand<C: Int> {
-    /// The entries, appended in order (Arrival) and read by their comptime index (Position).
+    /// The entries, appended in order and read by their comptime index.
     values: Vec<NativeExpand<C>>,
 }
 

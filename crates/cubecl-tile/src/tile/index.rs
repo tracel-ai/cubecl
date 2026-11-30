@@ -172,14 +172,13 @@ pub fn placed_axis(projection: &Projection, dimension: Dimension) -> Option<usiz
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct IndexTable {
-    /// The table's entries, read at a position (Position).
+    /// The table's entries, read by position.
     entries: Box<[u32]>,
-    /// The table's stride along each key, in entries, by the key's position (Position).
+    /// The table's stride along each key, in entries, read by the key's position.
     strides: Coords<u32>,
     #[cube(comptime)]
     indexing: Indexing,
-    /// The table's axes, in order: read by position (Position) and searched for a cut key
-    /// (Membership).
+    /// The table's axes, in order: read by position and searched for a cut key.
     #[cube(comptime)]
     keys: Vec<Dimension>,
     /// Whether the entry is read and the window placed: a placed table is never read again.
@@ -709,18 +708,21 @@ mod tests {
     }
 
     /// A run is placed whole: a level cutting its dimension at or above the key's would have cut a
-    /// window the run has not placed yet. Below it, the run is what that level walks.
+    /// window the run has not placed yet.
     #[test]
     fn a_run_cut_before_it_is_placed_is_refused() {
-        let group = Level::every(&[(EXPERT, 1)]);
-        let above = [rows_per_tile(2), group.clone()];
-        let below = [group, rows_per_tile(2)];
-        let run = Indexing::Run(M);
+        let above = [rows_per_tile(2), Level::every(&[(EXPERT, 1)])];
         assert_eq!(
-            run.read_at(&[EXPERT], &above),
+            Indexing::Run(M).read_at(&[EXPERT], &above),
             Err(Decline::IndexedDimensionCut(M))
         );
-        assert_eq!(run.read_at(&[EXPERT], &below), Ok(Some(0)));
+    }
+
+    /// Below the key's level, the run is what a level cutting its dimension walks.
+    #[test]
+    fn a_run_cut_after_it_is_placed_is_read() {
+        let below = [Level::every(&[(EXPERT, 1)]), rows_per_tile(2)];
+        assert_eq!(Indexing::Run(M).read_at(&[EXPERT], &below), Ok(Some(0)));
     }
 
     #[test]
@@ -745,49 +747,75 @@ mod tests {
     }
 
     /// The innermost axis may be placed where the operand reads it one value a line: a run along
-    /// the rows of a transposed operand. Read in wider lines, or packed, a line would straddle two
-    /// entries.
+    /// the rows of a transposed operand.
     #[test]
-    fn the_innermost_axis_is_placed_only_one_value_a_line() {
+    fn the_innermost_axis_is_placed_one_value_a_line() {
         let spec = TileSpec::direct(&[N, K]);
-        let run = Indexing::Run(K);
-        assert_eq!(run.validate(&spec, 1, &[M]), Ok(()));
+        assert_eq!(Indexing::Run(K).validate(&spec, 1, &[M]), Ok(()));
+    }
+
+    /// Read in wider lines, a line along the innermost axis would straddle two entries.
+    #[test]
+    fn the_innermost_axis_read_in_wide_lines_is_refused() {
+        let spec = TileSpec::direct(&[N, K]);
         assert_eq!(
-            run.validate(&spec, 4, &[M]),
-            Err(Decline::IndexAlongALine(K))
-        );
-        let packed =
-            TileSpec::direct(&[N, K]).packed(Field::from(cubecl::quant::scheme::QuantValue::Q8S));
-        assert_eq!(
-            run.validate(&packed, 1, &[M]),
+            Indexing::Run(K).validate(&spec, 4, &[M]),
             Err(Decline::IndexAlongALine(K))
         );
     }
 
-    /// A stack of matrices stored in tiles, each slab one axis of its own the tiling leaves whole:
-    /// a coordinate moves that axis by its stride, so it places one slab. A tiling that splits the
-    /// placed axis, a stored tile spanning it, or a run over the tiled buffer is refused.
+    /// Packed, a word along the innermost axis would straddle two entries.
+    #[test]
+    fn the_innermost_axis_of_a_packed_operand_is_refused() {
+        let packed =
+            TileSpec::direct(&[N, K]).packed(Field::from(cubecl::quant::scheme::QuantValue::Q8S));
+        assert_eq!(
+            Indexing::Run(K).validate(&packed, 1, &[M]),
+            Err(Decline::IndexAlongALine(K))
+        );
+    }
+
+    /// A stack of matrices stored in tiles, each slab one axis of its own the tiling leaves whole.
+    fn tiled_stack(pieces: &[(Dimension, usize)]) -> TileSpec {
+        TileSpec::new(Projection::tiled(&[EXPERT, N, K], pieces))
+    }
+
+    /// Slabs the tiling leaves whole, each stored tile within one slab.
+    fn whole_slabs() -> TileSpec {
+        let mut slabs = tiled_stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
+        *slabs.stored_tiles_mut() = vec![(K, 8), (N, 8)];
+        slabs
+    }
+
+    /// A coordinate moves a slab's axis by its stride, so it places one slab.
     #[test]
     fn a_coordinate_places_a_dim_the_storage_tiling_leaves_whole() {
-        let stack = |pieces: &[(Dimension, usize)]| {
-            TileSpec::new(Projection::tiled(&[EXPERT, N, K], pieces))
-        };
-        let mut slabs = stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
-        *slabs.stored_tiles_mut() = vec![(K, 8), (N, 8)];
         assert_eq!(
-            Indexing::Coordinate(EXPERT).validate(&slabs, 1, &[M]),
+            Indexing::Coordinate(EXPERT).validate(&whole_slabs(), 1, &[M]),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_run_over_a_tiled_buffer_is_refused() {
         assert_eq!(
-            Indexing::Run(EXPERT).validate(&slabs, 1, &[M]),
+            Indexing::Run(EXPERT).validate(&whole_slabs(), 1, &[M]),
             Err(Decline::IndexOfAStatedLayout)
         );
-        let split = stack(&[(EXPERT, 0), (N, 0), (K, 0), (EXPERT, 1), (N, 1), (K, 1)]);
+    }
+
+    #[test]
+    fn a_coordinate_the_storage_tiling_splits_is_refused() {
+        let split = tiled_stack(&[(EXPERT, 0), (N, 0), (K, 0), (EXPERT, 1), (N, 1), (K, 1)]);
         assert_eq!(
             Indexing::Coordinate(EXPERT).validate(&split, 1, &[M]),
             Err(Decline::IndexOfAStatedLayout)
         );
-        let mut spanned = stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
+    }
+
+    #[test]
+    fn a_coordinate_a_stored_tile_spans_is_refused() {
+        let mut spanned = tiled_stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
         *spanned.stored_tiles_mut() = vec![(EXPERT, 2)];
         assert_eq!(
             Indexing::Coordinate(EXPERT).validate(&spanned, 1, &[M]),

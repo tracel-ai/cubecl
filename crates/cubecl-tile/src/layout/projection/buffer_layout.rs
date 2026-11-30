@@ -391,7 +391,7 @@ impl BufferLayout {
 }
 
 /// The offset of the cell at the physical coordinates `physical` in a buffer of strides `strides`,
-/// one of each per physical axis: their dot product, a constant where every term is one.
+/// one of each per physical axis: their dot product, a constant where every term is constant.
 #[cube]
 fn dotted(physical: &Coords<u32>, strides: &Coords<u32>) -> u32 {
     let rank = physical.len();

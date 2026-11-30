@@ -75,14 +75,13 @@ enum Takes {
 /// what was stated below it.
 #[derive(Clone, Debug)]
 pub struct Levels {
-    /// What one tile of each dimension covers so far, leaf up: read and grown by dimension (Keyed
-    /// Usage).
+    /// What one tile of each dimension covers so far, leaf up: looked up and grown by dimension.
     sizes: Vec<(Dimension, usize)>,
-    /// Dimensions an `every` level closed: asked whether it holds a dimension (Membership Usage).
+    /// Dimensions an `every` level closed: asked whether it holds a dimension.
     closed: Vec<Dimension>,
     /// The levels stated so far, innermost first: read in the order they were stated and from
-    /// the last, which a modifier changes (Arrival Usage), and searched for the level of a
-    /// coverage (Keyed Usage). [`build`](Self::build) reverses.
+    /// the last, which a modifier changes, and searched for the level of a coverage.
+    /// [`build`](Self::build) reverses.
     stated: Vec<StatedLevel>,
 }
 
@@ -988,10 +987,10 @@ mod tests {
         assert_eq!(Partitioning::new(space.clone(), levels).leaf(), level2);
     }
 
-    /// The tiles of several dimensions distributed as one index: the shares ride the cubes even
-    /// though no dimension does, so the launch grid is their count.
+    /// `shared_by` marks the cube level as dealing its tiles of several dimensions as one index,
+    /// adding no level of its own.
     #[test]
-    fn shared_tiles_launch_their_instances() {
+    fn shared_by_shares_the_cube_level() {
         let levels = Levels::leaf(&[(M, 16), (N, 32), (K, 4)])
             .walk(&[(K, 4)])
             .cubes(&[M, N, K])

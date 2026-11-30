@@ -622,21 +622,27 @@ mod tests {
         )
     }
 
+    /// Every level divides: cube tiles 16×32, leaves 8×8×4.
     #[test]
-    fn overhangs_matches_cpu_matmul_checks() {
-        // Every level divides: cube tiles 16×32, leaves 8×8×4.
+    fn overhangs_nothing_where_every_level_divides() {
         let partitioning = cpu_matmul_nest(64, 64, 16);
         assert!(!partitioning.overhangs(M));
         assert!(!partitioning.overhangs(N));
         assert!(!partitioning.overhangs(K));
+    }
 
-        // m = 40 is not a multiple of the cube tile (16): M overhangs (the CPU matmul's check_m).
-        // Within a cube the plane split is exact by construction, so the leaf level adds nothing.
+    /// m = 40 is not a multiple of the cube tile (16): M overhangs (the CPU matmul's `check_m`).
+    /// Within a cube the plane split is exact by construction, so the leaf level adds nothing.
+    #[test]
+    fn overhangs_where_the_cube_tile_misdivides() {
         assert!(cpu_matmul_nest(40, 64, 16).overhangs(M));
+    }
 
-        // K is handed to the cube whole (nothing to overhang); k = 18 fails only at the leaf
-        // (leaf_k = 4): the deeper every-level alone drives the overhang (the CPU matmul's
-        // check_k).
+    /// K is handed to the cube whole (nothing to overhang); k = 18 fails only at the leaf
+    /// (`leaf_k` = 4): the deeper every-level alone drives the overhang (the CPU matmul's
+    /// `check_k`).
+    #[test]
+    fn overhangs_where_only_the_leaf_misdivides() {
         let partitioning = cpu_matmul_nest(64, 64, 18);
         assert!(partitioning.overhangs(K));
         assert!(!partitioning.overhangs(M));

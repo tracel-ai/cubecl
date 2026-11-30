@@ -344,17 +344,20 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     load_block_scales::<NS>(src, scales, &def, unit, form, ident, &space, dimensions, k);
 }
 
-/// The window a block-scaled operand's codes load from: the instruction's `form`, the operand's
-/// role (`ident`), the window's rows and `k` as `dimensions` place them, whether it lies
-/// `transposed` to the matrix, the stored words one of its lines holds, and the codes one word
-/// holds.
+/// The window a block-scaled operand's codes load from.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 struct CodesWindow {
+    /// The instruction's form.
     pub form: BlockScaledOperands,
+    /// The operand's role.
     pub ident: MatrixIdent,
+    /// Where the window's rows and `k` lie.
     pub dimensions: MatrixDimensions,
+    /// Whether the window lies transposed to the matrix.
     pub transposed: bool,
+    /// The stored words one of the window's lines holds, in words.
     pub line_words: usize,
+    /// The codes one word holds, in codes.
     pub word_codes: usize,
 }
 

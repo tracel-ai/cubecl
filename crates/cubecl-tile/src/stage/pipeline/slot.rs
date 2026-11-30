@@ -11,11 +11,19 @@ use crate::*;
 pub const FIRST_SLOT: usize = 0;
 
 /// The slot after `slot` in a ring of `depth` slots: the first after the last.
+///
+/// # Assumptions
+///
+/// `depth` is at least one.
 pub fn slot_after(slot: usize, depth: usize) -> usize {
     (slot + 1) % depth
 }
 
 /// The slot before `slot` in a ring of `depth` slots: the last before the first.
+///
+/// # Assumptions
+///
+/// `depth` is at least one.
 pub fn slot_before(slot: usize, depth: usize) -> usize {
     (slot + depth - 1) % depth
 }

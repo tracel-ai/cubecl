@@ -314,7 +314,11 @@ impl<E: Float> OnlineSoftmax<E> {
         for i in 0..self.slices {
             self.l[i] += sum[i];
         }
-        Rescale::<E>::new(factors, moved, lazy)
+        Rescale::<E> {
+            factors,
+            moved,
+            lazy,
+        }
     }
 
     /// The state of `slices` slices before any block is taken in, its slots keeping `slots`.

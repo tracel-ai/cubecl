@@ -290,7 +290,7 @@ pub fn calibrate<F: Float>(
     for turn in 0..shares.div_ceil(width) {
         let calibrated = calibrated_block(turn, width, unit, shares, per, comptime!(n as u32));
         let start = load.start(calibrated.load, &space);
-        let c = calibrated.offset;
+        let c = calibrated.offset_scales;
         let held = calibrated.held;
         let mut scales = Vector::<f32, N>::empty();
         calibrate_word::<F, N, LW>(
@@ -318,8 +318,8 @@ pub fn calibrate<F: Float>(
 pub struct CalibratedBlock {
     /// The load of scales the block's scale lies in.
     pub load: u32,
-    /// The scale's place in its load.
-    pub offset: u32,
+    /// The scale's place in its load, in scales.
+    pub offset_scales: u32,
     /// Whether the unit holds a block at this turn: a unit past the scales calibrates the first
     /// blocks again, and writes nothing.
     pub held: bool,
@@ -342,7 +342,7 @@ fn calibrated_block(
     let block = at * per;
     CalibratedBlock {
         load: block / n,
-        offset: block % n,
+        offset_scales: block % n,
         held,
     }
 }
@@ -416,14 +416,18 @@ fn gather_lane_scales<N: Size>(scales: &mut Vector<f32, N>, c: u32) {
     }
 }
 
-/// The blocks one scale each covers of a source spanning `from` in `line`s: the dimension they
-/// step along (`along`), the space the scales span, and the space of one `block`.
+/// The blocks one scale each covers of a source.
 #[derive(Clone, Debug)]
 struct ScaleBlocks {
+    /// The dimension the blocks step along.
     pub along: Dimension,
+    /// The space the scales span.
     pub space: Space,
+    /// The space the source spans.
     pub from: Space,
+    /// The space of one block.
     pub block: Space,
+    /// The lines the source is read in.
     pub line: VectorTile,
 }
 

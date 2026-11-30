@@ -5,14 +5,16 @@ use cubecl_std::tensor::layout::Coords2d;
 
 use crate::*;
 
-/// The `mr × nr` register block a unit contracts into: its rows (`mr`), its columns counted in
-/// cells (`nr`), the contracted values of a cell one step of the rhs brings, and whether its
-/// loops unroll.
+/// The `mr × nr` register block a unit contracts into.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RegisterBlock {
+    /// The block's rows (`mr`), in rows.
     pub row_count: usize,
+    /// The block's columns (`nr`), in cells.
     pub col_count: usize,
+    /// The contracted values of a cell one step of the rhs brings, in values.
     pub contracted_per_step_count: usize,
+    /// Whether the block's loops unroll.
     pub unroll: bool,
 }
 

@@ -10,15 +10,25 @@ use crate::tile::kind::plane::load_matrix::PairAxis;
 use crate::tile::slices::DimensionSlicesKind;
 use crate::*;
 
-/// How a plane-resident accumulator holds its sum: the instruction it contracts through
-/// (`form`) and, for a register block alone, the cells of each of its lines, the values of a cell
-/// one step of its rhs brings, and what it accumulates under.
+/// How a plane-resident accumulator holds its sum.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct AccumulatorSpec {
+    /// The instruction the sum contracts through.
     pub form: Instruction,
-    pub vector_cells: usize,
-    pub contracted_per_step_count: usize,
+    /// How a register block's cells are shaped; `Some` exactly where `form` is
+    /// [`Instruction::Registers`].
+    pub register_cells: Option<RegisterCellShape>,
+    /// What the sum accumulates under.
     pub accumulation: Accumulation,
+}
+
+/// How the cells of a register block accumulator are shaped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegisterCellShape {
+    /// The cells each of the block's lines holds, in cells.
+    pub vector_cells: usize,
+    /// The values of a cell one step of the rhs brings, in values.
+    pub contracted_per_step_count: usize,
 }
 
 /// One plane-level tile, by encoding ([`Instruction`]). A plane group MMA's is a plane group's
@@ -128,12 +138,15 @@ impl PlaneTile {
                 })))
             }
             Instruction::Registers { config } => {
+                let cells = comptime!(spec.register_cells.expect(
+                    "PlaneTile::acc: a register block's spec should state its cells' shape"
+                ));
                 PlaneTile::new_Registers(RegisterData::alloc::<T>(
                     m,
                     n,
                     dimensions,
-                    spec.vector_cells,
-                    spec.contracted_per_step_count,
+                    cells.vector_cells,
+                    cells.contracted_per_step_count,
                     config,
                     spec.accumulation,
                 ))

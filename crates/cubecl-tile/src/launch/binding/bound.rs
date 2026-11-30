@@ -121,6 +121,14 @@ impl Bound {
     }
 
     /// This operand as an [`Output::Tensor`](crate::launch::Output::Tensor): read and replaced.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
     pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
         output::output::<E>(self)
     }

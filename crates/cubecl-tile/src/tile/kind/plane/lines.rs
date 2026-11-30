@@ -384,8 +384,9 @@ fn plane_window(
     ));
     let cells = lines * words;
     let span = plane_span(PLANE_POS, cells, cells);
-    let (start, end) = (span.start, span.end);
-    ComptimeOption::new_Some(Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[start..end]))
+    ComptimeOption::new_Some(
+        Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[span.start..span.end]),
+    )
 }
 
 /// One read of `served` plain values at `at` of `src`, as the `per_read` words that hold their

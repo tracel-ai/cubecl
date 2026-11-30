@@ -31,9 +31,9 @@ pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopK<E: Numeric, N: Size, K: Size> {
-    /// The kept values, best first, by their slot (Position).
+    /// The kept values, best first, read by their slot.
     values: Array<Vector<E, N>>,
-    /// The index each kept value was read at, by the value's slot (Position).
+    /// The index each kept value was read at, read by the value's slot.
     indices: Array<Vector<u32, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,

@@ -31,12 +31,12 @@ type Broadcasting = (Option<usize>, Option<usize>);
 
 #[derive(Clone)]
 pub struct CellScalesExpand {
-    /// Each scale, read alone, by its index (Position).
+    /// Each scale, read alone by its index.
     scales: Vec<TileExpand>,
     /// The sum's window and the dimensions its rows and columns lie along.
     sum: Space,
     dimensions: MatrixDimensions,
-    /// What was read of each scale, by the scale and the cells it Broadcasts to (Keyed).
+    /// What was read of each scale, looked up by the scale and the cells it broadcasts to.
     read: HashMap<(usize, Broadcasting), NativeExpand<f32>>,
 }
 

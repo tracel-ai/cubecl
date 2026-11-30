@@ -22,7 +22,7 @@ pub struct Factor;
 #[derive(Clone, Default)]
 pub struct FactorExpand {
     /// The right side of each pair, the innermost first: multiplied in and taken back at the
-    /// outermost end, and read innermost first (Arrival).
+    /// outermost end, and read innermost first.
     scales: Vec<TileExpand>,
     /// Whether a stage keeps these scales beside the values though they are not words of block
     /// scales ([`Tile::scales_kept_beside`](crate::Tile::scales_kept_beside)).
@@ -313,7 +313,7 @@ impl FactorExpand {
         let spec = StageSpec {
             request: StageRequest {
                 storage: StageStorage::STRIDED,
-                width: None,
+                width_cells: None,
                 contracted: None,
                 decoded: spec.request.decoded,
             },
