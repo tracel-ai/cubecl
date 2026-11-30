@@ -508,74 +508,113 @@ impl StatedLevel {
 
     /// How the level's workers take `dimension`'s tiles.
     fn spread(&self, dimension: Dimension) -> Spread {
-        match self.interleaved.contains(&dimension) {
-            true => Spread::Interleaved,
-            false => Spread::Contiguous,
+        if self.interleaved.contains(&dimension) {
+            Spread::Interleaved
+        } else {
+            Spread::Contiguous
         }
     }
 
     /// The [`Level`] this states.
     fn level(&self) -> Level {
-        let tile = || -> Vec<_> {
-            self.tiles
-                .iter()
-                .map(|&(dimension, tile, _)| (dimension, tile))
-                .collect()
-        };
-        if let Some(span) = &self.launch_span {
-            assert!(
-                self.interleaved.is_empty()
-                    && self.shared_by.is_none()
-                    && self.fillers == 0
-                    && self.batches.is_empty(),
-                "Levels: a level spanning the launch deals its tiles in its own order, so it is not \
-                 interleaved, shared, filled or batched"
-            );
-            let level = match span {
-                LaunchSpan::Planes(order) => Level::spanning_launch(&tile(), order.clone()),
-                LaunchSpan::Units(cube) => Level::units_spanning_launch(&tile(), *cube),
-            };
-            return level.reversed(&self.reversed);
+        match &self.launch_span {
+            Some(span) => self.spanning_launch(span),
+            None => self.dealt(),
         }
+    }
+
+    /// The [`Level`] this states, spanning the launch as `span` says.
+    fn spanning_launch(&self, span: &LaunchSpan) -> Level {
+        assert!(
+            self.interleaved.is_empty()
+                && self.shared_by.is_none()
+                && self.fillers == 0
+                && self.batches.is_empty(),
+            "Levels: a level spanning the launch deals its tiles in its own order, so it is not \
+             interleaved, shared, filled or batched"
+        );
+        let tile = self.tile();
+        let level = match span {
+            LaunchSpan::Planes(order) => Level::spanning_launch(&tile, order.clone()),
+            LaunchSpan::Units(cube) => Level::units_spanning_launch(&tile, *cube),
+        };
+        level.reversed(&self.reversed)
+    }
+
+    /// The [`Level`] this states, dealt to its workers or walked.
+    fn dealt(&self) -> Level {
         let cuts: Vec<(Dimension, usize, Count, Spread)> = self
             .tiles
             .iter()
             .map(|&(dimension, tile, count)| {
-                let count = match (self.takes, self.across) {
-                    (Takes::Every, Some((across, cubes))) if across == dimension => {
-                        Count::AllAcross(cubes)
-                    }
-                    (Takes::Every, _) => Count::All,
-                    (Takes::Stated, _) => Count::Stated(count),
-                    (Takes::DistributedToUnits, _) => Count::InTurns {
-                        tiles: Some(count),
-                        within: ComputeScope::Plane,
-                        units: None,
-                    },
-                };
-                (dimension, tile, count, self.spread(dimension))
+                (
+                    dimension,
+                    tile,
+                    self.count(dimension, count),
+                    self.spread(dimension),
+                )
             })
             .collect();
         let level = Level::new(self.coverage, &cuts);
-        let level = match self.batches.is_empty() {
-            true => level,
-            false => level.batching(&self.batches),
-        };
+        let level = self.batching(level);
         let level = match self.fillers {
             0 => level,
             n => level.filling(n),
         };
-        let level = match self.order.swizzles() {
-            false => level,
-            true => level.distributed_in(self.order),
-        };
+        let level = self.ordering(level);
         let level = match self.shared_by {
             None => level,
             Some(cubes) => level.sharing(cubes),
         };
-        match self.reversed.is_empty() {
-            true => level,
-            false => level.reversed(&self.reversed),
+        self.reversing(level)
+    }
+
+    /// The tile of the level: each dimension with what one tile of it covers.
+    fn tile(&self) -> Vec<(Dimension, usize)> {
+        self.tiles
+            .iter()
+            .map(|&(dimension, tile, _)| (dimension, tile))
+            .collect()
+    }
+
+    /// How the level takes `dimension`'s tiles, `stated` of them where it states its counts.
+    fn count(&self, dimension: Dimension, stated: usize) -> Count {
+        match (self.takes, self.across) {
+            (Takes::Every, Some((across, cubes))) if across == dimension => Count::AllAcross(cubes),
+            (Takes::Every, _) => Count::All,
+            (Takes::Stated, _) => Count::Stated(stated),
+            (Takes::DistributedToUnits, _) => Count::InTurns {
+                tiles: Some(stated),
+                within: ComputeScope::Plane,
+                units: None,
+            },
+        }
+    }
+
+    /// `level` batching this level's batched dimensions, where it has any.
+    fn batching(&self, level: Level) -> Level {
+        if self.batches.is_empty() {
+            level
+        } else {
+            level.batching(&self.batches)
+        }
+    }
+
+    /// `level` distributed in this level's cube order, where that order swizzles.
+    fn ordering(&self, level: Level) -> Level {
+        if self.order.swizzles() {
+            level.distributed_in(self.order)
+        } else {
+            level
+        }
+    }
+
+    /// `level` reversing this level's reversed dimensions, where it has any.
+    fn reversing(&self, level: Level) -> Level {
+        if self.reversed.is_empty() {
+            level
+        } else {
+            level.reversed(&self.reversed)
         }
     }
 }
