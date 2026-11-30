@@ -121,16 +121,23 @@ impl Coords<u32> {
             if comptime!(p + 1 < n && earlier == Some(1) && own == Some(1)) {
                 out.push(0u32);
             } else {
-                let quot = i.divided_by(self.product(comptime!(((p + 1)..n).collect::<Vec<_>>())));
-                if comptime!(earlier == Some(1)) {
-                    out.push(quot);
-                } else {
-                    out.push(quot.remainder(self.at(p)));
-                }
+                out.push(self.unravelled(i, p, comptime!(earlier == Some(1))));
             }
         }
 
         out
+    }
+
+    /// Coordinate `p` of the flat row-major index `i`: the quotient as is where no more
+    /// significant coordinate holds anything (`outermost`), its remainder by the extent otherwise.
+    fn unravelled(&self, i: u32, #[comptime] p: usize, #[comptime] outermost: bool) -> u32 {
+        let n = self.len();
+        let quot = i.divided_by(self.product(comptime!(((p + 1)..n).collect::<Vec<_>>())));
+        if outermost {
+            quot
+        } else {
+            quot.remainder(self.at(p))
+        }
     }
 
     /// Append `other`'s coordinates after these.

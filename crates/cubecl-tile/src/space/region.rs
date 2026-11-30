@@ -153,12 +153,10 @@ impl Region {
         #[unroll]
         for p in 0..rank {
             // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
-            let c = if p == edges.row_split {
-                c0.cast::<u32>()
-            } else if p == edges.col_split {
-                c1.cast::<u32>()
-            } else {
-                0u32.runtime()
+            let c = match comptime!((p == edges.row_split, p == edges.col_split)) {
+                (true, _) => c0.cast::<u32>(),
+                (false, true) => c1.cast::<u32>(),
+                (false, false) => 0u32.runtime(),
             };
             coords.push(c);
         }
@@ -336,16 +334,8 @@ impl RegionExpand {
     /// walk, so each walk between is read at its first step.
     fn each_plane(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
         match self.path.next().coverage() {
-            Coverage::Distribute(ComputeScope::Plane) => match unroll {
-                true => self.expand_unroll(scope, body),
-                false => self.expand(scope, body),
-            },
-            Coverage::Walk => {
-                let first = self
-                    .__expand_walk_method(scope)
-                    .__expand_region_method(scope, 0usize.into_expand(scope));
-                first.each_plane(scope, body, unroll)
-            }
+            Coverage::Distribute(ComputeScope::Plane) => self.each_below(scope, body, unroll),
+            Coverage::Walk => self.first_below(scope).each_plane(scope, body, unroll),
             Coverage::Distribute(other) => panic!(
                 "Region::planes: a level dealt to each {other:?} lies below this region before any \
                  plane level, so this region has no planes of its own"
@@ -360,10 +350,21 @@ impl RegionExpand {
             return;
         }
         let mut below = |scope: &Scope, child: RegionExpand| child.each_leaf(scope, body, unroll);
+        self.each_below(scope, &mut below, unroll)
+    }
+
+    /// `body` over the regions of the level below this region, unrolled where `unroll` says.
+    fn each_below(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
         match unroll {
-            true => self.expand_unroll(scope, &mut below),
-            false => self.expand(scope, &mut below),
+            true => self.expand_unroll(scope, body),
+            false => self.expand(scope, body),
         }
+    }
+
+    /// The first region of the level below this one.
+    fn first_below(self, scope: &Scope) -> RegionExpand {
+        self.__expand_walk_method(scope)
+            .__expand_region_method(scope, 0usize.into_expand(scope))
     }
 }
 

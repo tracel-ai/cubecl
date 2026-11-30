@@ -5,14 +5,14 @@ use crate::{Dimension, DimensionMap};
 /// One dimension's size: `Static` is comptime, `Dynamic` is resolved in-kernel from the tensor
 /// shape.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Extent {
+pub enum Extent {
     Static(usize),
     Dynamic,
 }
 
 impl Extent {
     /// The comptime size; panics on `Dynamic`.
-    pub(crate) fn get(self) -> usize {
+    pub fn get(self) -> usize {
         match self {
             Extent::Static(n) => n,
             Extent::Dynamic => {
@@ -21,13 +21,13 @@ impl Extent {
         }
     }
 
-    pub(crate) fn is_dynamic(self) -> bool {
+    pub fn is_dynamic(self) -> bool {
         matches!(self, Extent::Dynamic)
     }
 
     /// The extent two spaces sharing a dimension broadcast to when they are
     /// [`merge`](crate::Space::merge)d.
-    pub(crate) fn broadcast(self, other: Extent) -> Extent {
+    pub fn broadcast(self, other: Extent) -> Extent {
         match (self, other) {
             (Extent::Static(1), b) => b,
             (a, Extent::Static(1)) => a,

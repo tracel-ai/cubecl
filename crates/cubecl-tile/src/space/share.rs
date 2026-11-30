@@ -28,33 +28,9 @@ impl UnitShare {
         if level.unit_cube().is_some() {
             return UnitShare::Whole;
         }
-        // Innermost first, so `weight` is the dimension's stride in the unit index.
-        let (mut weight, mut unit_bits) = (1usize, 0usize);
-        for dimension in level.dimensions().into_iter().rev() {
-            if let Count::InTurns { .. } = level.cut(dimension).count {
-                match spanned.contains(dimension) {
-                    true => continue,
-                    false => return UnitShare::Plane,
-                }
-            }
-            let plane_units = level
-                .cut(dimension)
-                .count
-                .stated()
-                .expect("Level::new: a units level carries stated counts");
-            if plane_units == 1 {
-                continue;
-            }
-            assert!(
-                plane_units.is_power_of_two(),
-                "UnitShare: {dimension:?} rides {plane_units} units, which is not a power of two, so its \
-                 partials are not a bit range"
-            );
-            if !spanned.contains(dimension) {
-                unit_bits |= (plane_units - 1) * weight;
-            }
-            weight *= plane_units;
-        }
+        let Some((weight, unit_bits)) = UnitShare::unit_bits(level, spanned) else {
+            return UnitShare::Plane;
+        };
         match unit_bits {
             0 if weight == 1 => UnitShare::Repeated,
             0 => UnitShare::Whole,
@@ -81,6 +57,41 @@ impl UnitShare {
     pub(crate) fn reduces(self) -> bool {
         matches!(self, UnitShare::Plane | UnitShare::Group { .. })
     }
+
+    /// The units `level` deals across, innermost first, and the bits of the unit index that tell
+    /// apart the units holding partials of one cell of an operand spanning `spanned`; `None` where
+    /// the units take a dimension it lacks in turns, so the whole plane holds partials of it.
+    fn unit_bits(level: &Level, spanned: &Space) -> Option<(usize, usize)> {
+        // Innermost first, so `weight` is the dimension's stride in the unit index.
+        let (mut weight, mut unit_bits) = (1usize, 0usize);
+        for dimension in level.dimensions().into_iter().rev() {
+            let plane_units = UnitShare::plane_units(level, spanned, dimension)?;
+            if !spanned.contains(dimension) {
+                unit_bits |= (plane_units - 1) * weight;
+            }
+            weight *= plane_units;
+        }
+        Some((weight, unit_bits))
+    }
+
+    /// The units `level` deals `dimension` across: one where they take a dimension an operand
+    /// spanning `spanned` holds in turns, `None` where they take one it lacks in turns.
+    fn plane_units(level: &Level, spanned: &Space, dimension: Dimension) -> Option<usize> {
+        if let Count::InTurns { .. } = level.cut(dimension).count {
+            return spanned.contains(dimension).then_some(1);
+        }
+        let plane_units = level
+            .cut(dimension)
+            .count
+            .stated()
+            .expect("Level::new: a units level carries stated counts");
+        assert!(
+            plane_units.is_power_of_two(),
+            "UnitShare: {dimension:?} rides {plane_units} units, which is not a power of two, so its \
+             partials are not a bit range"
+        );
+        Some(plane_units)
+    }
 }
 
 impl UnitShare {
@@ -103,7 +114,7 @@ impl UnitShare {
 /// What one plane or cube instance holds of a tile's cells, and across which instances the
 /// partials of one cell lie: what a destination that adds has to serialize.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum SplitShare {
+pub enum SplitShare {
     /// Every cell this instance writes is its own.
     Whole,
     /// Several cubes hold partials of the same cell, each writing it whole from its planes.
@@ -116,7 +127,7 @@ pub(crate) enum SplitShare {
 impl SplitShare {
     /// What one instance of an operand spanning `spanned` holds after `level` is distributed over
     /// `space`. `space` must be the level's whole space, not the operand's projection.
-    pub(crate) fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
+    pub fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
         match level.coverage() {
             Coverage::Walk => return SplitShare::Whole,
             // The plane's units combine their partials in registers ([`UnitShare`]).
@@ -153,7 +164,7 @@ impl SplitShare {
 
     /// This share under `parent`'s: partial stays partial, and a split across planes, which
     /// writes a cell from several places at once, outranks one across cubes.
-    pub(crate) fn under(self, parent: SplitShare) -> SplitShare {
+    pub fn under(self, parent: SplitShare) -> SplitShare {
         match (parent, self) {
             (SplitShare::PartialAcrossPlanes, _) | (_, SplitShare::PartialAcrossPlanes) => {
                 SplitShare::PartialAcrossPlanes

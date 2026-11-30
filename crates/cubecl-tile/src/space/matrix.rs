@@ -7,7 +7,7 @@ use crate::{Extent, Space};
 /// Which of a tile's dimensions form a 2-D matrix: a batch prefix, then the row group, then the
 /// column group.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct MatrixDimensions {
+pub struct MatrixDimensions {
     /// Where the row group starts; everything before it is batch.
     pub row_split: usize,
     /// Where the column group starts.
@@ -16,7 +16,7 @@ pub(crate) struct MatrixDimensions {
 
 impl MatrixDimensions {
     /// The trailing pair: leading dimensions batch, the last two the matrix.
-    pub(crate) fn trailing(space: &Space) -> Self {
+    pub fn trailing(space: &Space) -> Self {
         let rank = space.rank();
         MatrixDimensions {
             row_split: rank - 2,
@@ -26,7 +26,7 @@ impl MatrixDimensions {
 
     /// The innermost dimension as columns and the last dimension above it of extent past one as
     /// rows.
-    pub(crate) fn edges(space: &Space) -> Self {
+    pub fn edges(space: &Space) -> Self {
         let rank = space.rank();
         let col_split = rank - 1;
         // A dynamic dimension is not a number one.
@@ -44,7 +44,7 @@ impl MatrixDimensions {
     /// as one edge, however many dimensions make up the contraction, and the free dimension beside
     /// them as the other. The contraction is the window's trailing run of dimensions `out` lacks,
     /// or the run below its free trailing dimension.
-    pub(crate) fn operand(window: &Space, out: &Space) -> Self {
+    pub fn operand(window: &Space, out: &Space) -> Self {
         let rank = window.rank();
         let contracted = |p: usize| !out.contains(window.dimension_at(p));
         // The run of contracted dimensions ending at `end`, exclusive: its first position.
@@ -57,13 +57,7 @@ impl MatrixDimensions {
         };
         match contracted(rank - 1) {
             // `{.., free, k..}`: the contraction the columns, the free dimension above it the rows.
-            true => {
-                let col_split = run_start(rank);
-                MatrixDimensions {
-                    row_split: col_split.saturating_sub(1),
-                    col_split,
-                }
-            }
+            true => MatrixDimensions::rows_above(run_start(rank)),
             // `{.., k.., free}`: the free dimension the columns, the contraction above it the rows.
             false => MatrixDimensions {
                 row_split: run_start(rank - 1),
@@ -73,7 +67,7 @@ impl MatrixDimensions {
     }
 
     /// An accumulator's matrix, against the lhs it is contracted with.
-    pub(crate) fn accumulator(acc: &Space, lhs: &Space) -> Self {
+    pub fn accumulator(acc: &Space, lhs: &Space) -> Self {
         let mut col_split = acc.rank() - 1;
         while col_split > 1 && !lhs.contains(acc.dimension_at(col_split - 1)) {
             col_split -= 1;
@@ -86,7 +80,7 @@ impl MatrixDimensions {
 
     /// The position a matrix's rows step along: the innermost dimension of the row group longer
     /// than one, as a dimension of one in a window may carry any stride.
-    pub(crate) fn row_dimension(&self, space: &Space) -> usize {
+    pub fn row_dimension(&self, space: &Space) -> usize {
         (self.row_split..self.col_split)
             .rev()
             .find(|&p| !matches!(space.extent_raw(space.dimension_at(p)), Extent::Static(1)))
@@ -94,14 +88,14 @@ impl MatrixDimensions {
     }
 
     /// The row edge these dimensions give in `space`.
-    pub(crate) fn rows(&self, space: &Space) -> usize {
+    pub fn rows(&self, space: &Space) -> usize {
         (self.row_split..self.col_split)
             .map(|p| space.extent_at(p))
             .product()
     }
 
     /// The column edge, in scalars.
-    pub(crate) fn cols(&self, space: &Space) -> usize {
+    pub fn cols(&self, space: &Space) -> usize {
         (self.col_split..space.rank())
             .map(|p| space.extent_at(p))
             .product()
@@ -115,7 +109,7 @@ impl MatrixDimensions {
     /// # Panics
     ///
     /// Where the column dimensions cover no run of `values` whole.
-    pub(crate) fn col_run(&self, space: &Space, values: usize) -> Vec<usize> {
+    pub fn col_run(&self, space: &Space, values: usize) -> Vec<usize> {
         let mut run = vec![1; space.rank()];
         let mut left = values;
         for p in (self.col_split..space.rank()).rev() {
@@ -133,7 +127,7 @@ impl MatrixDimensions {
 
     /// The dimensions giving a `rows x cols` matrix, both scalar, found from the innermost
     /// dimension outwards.
-    pub(crate) fn new(space: &Space, rows: usize, cols: usize) -> Result<Self, NoMatrix> {
+    pub fn new(space: &Space, rows: usize, cols: usize) -> Result<Self, NoMatrix> {
         let rank = space.rank();
         let mut col_split = rank;
         let mut trailing = 1;
@@ -165,7 +159,7 @@ impl MatrixDimensions {
 
     /// [`new`](Self::new) over a tile's whole box, the innermost (vectorized) dimension in the
     /// columns.
-    pub(crate) fn whole(space: &Space, rows: usize, cols: usize, vector_size: usize) -> Self {
+    pub fn whole(space: &Space, rows: usize, cols: usize, vector_size: usize) -> Self {
         let rank = space.rank();
         let dimensions = MatrixDimensions::new(space, rows, cols).unwrap_or_else(|e| panic!("{e}"));
         assert!(
@@ -188,9 +182,19 @@ impl MatrixDimensions {
     }
 }
 
+impl MatrixDimensions {
+    /// The columns from position `col_split` on, the one position above them the rows.
+    fn rows_above(col_split: usize) -> Self {
+        MatrixDimensions {
+            row_split: col_split.saturating_sub(1),
+            col_split,
+        }
+    }
+}
+
 /// No grouping of a space's dimensions multiplies out to `rows x cols`.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct NoMatrix {
+pub struct NoMatrix {
     rows: usize,
     cols: usize,
     extents: Vec<usize>,
