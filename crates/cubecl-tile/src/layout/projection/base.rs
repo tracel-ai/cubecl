@@ -40,47 +40,47 @@ impl Projection {
         Projection::of_maps(dimensions, physical)
     }
 
-    /// Merges the dimensions in `fold`, outermost first, each with its extent, into one dimension
-    /// `into`: `folded(P, &[(OH, oh), (OW, ow)])` gives `P = oh_index * ow + ow_index`. On an
-    /// operand whose axes are each one dimension, each folded axis becomes a stored piece of
-    /// `into`, sized by the buffer, whose shape must match `fold`. On a gathered operand each term
-    /// on a folded dimension reads that
-    /// dimension's digit of `into`. Call it with the same `fold` on every operand that has the
-    /// folded dimensions.
-    pub fn folded(&self, into: Dimension, fold: &[(Dimension, usize)]) -> Projection {
+    /// Merges the dimensions in `merged`, outermost first, each with its extent, into one dimension
+    /// `into`: `flattened(P, &[(OH, oh), (OW, ow)])` gives `P = oh_index * ow + ow_index`. On an
+    /// operand whose axes are each one dimension, each flattened axis becomes a stored piece of
+    /// `into`, sized by the buffer, whose shape must match `merged`. On a gathered operand each term
+    /// on a flattened dimension reads that
+    /// dimension's digit of `into`. Call it with the same `merged` on every operand that has the
+    /// flattened dimensions.
+    pub fn flattened(&self, into: Dimension, merged: &[(Dimension, usize)]) -> Projection {
         assert!(
-            fold.iter().all(|&(d, _)| self.dimensions.contains(&d)),
-            "Projection::folded: {fold:?} names a dimension this operand does not have, {:?}",
+            merged.iter().all(|&(d, _)| self.dimensions.contains(&d)),
+            "Projection::flattened: {merged:?} names a dimension this operand does not have, {:?}",
             self.dimensions
         );
-        let positions: Vec<usize> = fold.iter().map(|&(d, _)| self.position(d)).collect();
+        let positions: Vec<usize> = merged.iter().map(|&(d, _)| self.position(d)).collect();
         assert!(
-            fold.len() > 1 && positions.windows(2).all(|pair| pair[1] == pair[0] + 1),
-            "Projection::folded: fold two or more adjacent dimensions of this operand, each once, \
-             outermost first; got {fold:?} of {:?}",
+            merged.len() > 1 && positions.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "Projection::flattened: flatten two or more adjacent dimensions of this operand, each once, \
+             outermost first; got {merged:?} of {:?}",
             self.dimensions
         );
         assert!(
             !self.dimensions.contains(&into),
-            "Projection::folded: {into:?} is already one of this operand's dimensions"
+            "Projection::flattened: {into:?} is already one of this operand's dimensions"
         );
         assert!(
             self.is_invertible() || !self.is_tiled(),
-            "Projection::folded: a storage-tiled operand is not folded; its pieces would read as \
+            "Projection::flattened: a storage-tiled operand is not flattened; its pieces would read as \
              separate digits"
         );
-        // The folded dimensions are the adjacent ones from `first`: `into` stands in their place.
+        // The flattened dimensions are the adjacent ones from `first`: `into` stands in their place.
         let first = positions[0];
         let dimensions: Vec<Dimension> = self.dimensions[..first]
             .iter()
             .copied()
             .chain([into])
-            .chain(self.dimensions[first + fold.len()..].iter().copied())
+            .chain(self.dimensions[first + merged.len()..].iter().copied())
             .collect();
         let physical: Vec<PhysicalAxisMap> = if self.is_invertible() {
-            self.folded_pieces(into, fold)
+            self.flattened_pieces(into, merged)
         } else {
-            self.folded_terms(into, fold)
+            self.flattened_terms(into, merged)
         };
         Projection::new(&dimensions, &physical)
     }
@@ -182,10 +182,14 @@ impl Projection {
 }
 
 impl Projection {
-    /// The axes of a direct operand whose `fold` dimensions merge `into` one: each folded axis a
+    /// The axes of a direct operand whose `merged` dimensions merge `into` one: each flattened axis a
     /// stored piece of `into`.
-    fn folded_pieces(&self, into: Dimension, fold: &[(Dimension, usize)]) -> Vec<PhysicalAxisMap> {
-        let piece = |d: Dimension| fold.iter().position(|&(f, _)| f == d);
+    fn flattened_pieces(
+        &self,
+        into: Dimension,
+        merged: &[(Dimension, usize)],
+    ) -> Vec<PhysicalAxisMap> {
+        let piece = |d: Dimension| merged.iter().position(|&(f, _)| f == d);
         self.physical
             .iter()
             .map(|map| match map.identity_dimension().and_then(piece) {
@@ -195,12 +199,16 @@ impl Projection {
             .collect()
     }
 
-    /// The axes of a gathered operand whose `fold` dimensions merge `into` one: each term on a
-    /// folded dimension reads its digit of `into`.
-    fn folded_terms(&self, into: Dimension, fold: &[(Dimension, usize)]) -> Vec<PhysicalAxisMap> {
+    /// The axes of a gathered operand whose `merged` dimensions merge `into` one: each term on a
+    /// flattened dimension reads its digit of `into`.
+    fn flattened_terms(
+        &self,
+        into: Dimension,
+        merged: &[(Dimension, usize)],
+    ) -> Vec<PhysicalAxisMap> {
         self.physical
             .iter()
-            .map(|map| map.clone().folded(into, fold))
+            .map(|map| map.clone().flattened(into, merged))
             .collect()
     }
 
@@ -292,7 +300,7 @@ impl Projection {
         }
     }
 
-    /// Whether some physical axis reads a digit of `dimension` ([`folded`](Projection::folded)).
+    /// Whether some physical axis reads a digit of `dimension` ([`flattened`](Projection::flattened)).
     fn reads_digits_of(&self, dimension: Dimension) -> bool {
         self.digit_dimensions().contains(&dimension)
     }
@@ -578,7 +586,7 @@ impl Projection {
     ) -> Projection {
         assert!(
             self.digit_dimensions().is_empty(),
-            "Projection::pieces_as_digits: the untiled map should read no digit; a folded operand is \
+            "Projection::pieces_as_digits: the untiled map should read no digit; a flattened operand is \
              never storage-tiled, so its pieces cannot be read as digits too"
         );
         assert!(
@@ -989,11 +997,11 @@ mod tests {
         )
     }
 
-    /// Folded into `A = oh * 7 + ow`, the rows and columns stay coordinates of their own and
+    /// Flattened into `A = oh * 7 + ow`, the rows and columns stay coordinates of their own and
     /// nothing is storage-tiled.
     #[test]
-    fn a_folded_gather_reads_its_digits_on_their_own_axes() {
-        let p = input().folded(A, &[(OH, 5), (OW, 7)]);
+    fn a_flattened_gather_reads_its_digits_on_their_own_axes() {
+        let p = input().flattened(A, &[(OH, 5), (OW, 7)]);
         assert_eq!(p.dimensions(), &[A, R, RW, B]);
         assert_eq!(p.validate(4), Ok(()));
         assert!(!p.is_tiled());
@@ -1003,10 +1011,10 @@ mod tests {
         assert_eq!(p.span(0, |d| if d == A { 16 } else { 3 }), 11);
     }
 
-    /// A direct operand's fold is pieces of the one dimension, its radices the buffer's.
+    /// A flattened direct operand stores pieces of the one dimension, its radices the buffer's.
     #[test]
-    fn a_folded_direct_operand_stores_pieces() {
-        let p = Projection::direct(&[OH, OW, B]).folded(A, &[(OH, 5), (OW, 7)]);
+    fn a_flattened_direct_operand_stores_pieces() {
+        let p = Projection::direct(&[OH, OW, B]).flattened(A, &[(OH, 5), (OW, 7)]);
         assert_eq!(p, Projection::tiled(&[A, B], &[(A, 0), (A, 1), (B, 0)]));
     }
 
@@ -1333,9 +1341,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "should read no digit")]
     fn pieces_as_digits_refuses_a_projection_read_as_digits() {
-        let folded = input().folded(A, &[(OH, 5), (OW, 7)]);
+        let flattened = input().flattened(A, &[(OH, 5), (OW, 7)]);
         let positional = Projection::direct(&[A, B]);
-        folded.pieces_as_digits(&positional, &[(Radix::Static(1), Radix::Static(1)); 2]);
+        flattened.pieces_as_digits(&positional, &[(Radix::Static(1), Radix::Static(1)); 2]);
     }
 
     /// Walked a row at a time, the row inside a tile is evaluated again, which wraps.

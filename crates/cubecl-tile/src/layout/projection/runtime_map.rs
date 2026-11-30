@@ -25,7 +25,7 @@ pub struct RuntimeMap {
 
 #[cube]
 impl RuntimeMap {
-    /// The runtime map of an integer mapping: no coefficients, zero phases, no folded dimension.
+    /// The runtime map of an integer mapping: no coefficients, zero phases, no flattened dimension.
     pub fn integral(#[comptime] physical_rank: usize) -> RuntimeMap {
         RuntimeMap {
             coefficients: Coords::<u32>::new(),

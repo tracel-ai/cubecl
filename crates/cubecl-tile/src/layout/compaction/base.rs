@@ -25,7 +25,7 @@ impl Compaction {
         projection.refuse_backward("Compaction");
         assert!(
             projection.digit_dimensions().is_empty(),
-            "Compaction: a folded operand's window covers every value of each digit, not the cells a tile \
+            "Compaction: a flattened operand's window covers every value of each digit, not the cells a tile \
              reads, so it is staged dense (`StageStorage::Tiled`)"
         );
         let rank = projection.physical_rank();

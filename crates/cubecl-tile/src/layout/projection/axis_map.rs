@@ -113,8 +113,8 @@ impl From<usize> for Divisor {
 
 /// One digit of a coordinate: `(coordinate / place_value) % extent`, or the whole quotient for
 /// the coarsest digit ([`Quotient::Whole`]), so a position past the coordinate's extent never wraps
-/// onto another position's data; the operand bounding it masks it. A coordinate folded from
-/// several dimensions ([`Projection::folded`](crate::Projection::folded)) is read as its digits,
+/// onto another position's data; the operand bounding it masks it. A coordinate flattened from
+/// several dimensions ([`Projection::flattened`](crate::Projection::flattened)) is read as its digits,
 /// and so is a coordinate a buffer stores as several pieces
 /// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -191,9 +191,9 @@ impl Radix {
 /// What a [`Digit`] keeps of `coordinate / place_value`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Quotient {
-    /// Its remainder by the digit's extent: a dimension folded inside another.
+    /// Its remainder by the digit's extent: a dimension flattened inside another.
     Modulo,
-    /// All of it: the outermost dimension of the fold.
+    /// All of it: the outermost of the flattened dimensions.
     Whole,
 }
 
@@ -264,7 +264,7 @@ pub struct PhysicalAxisMap {
 pub enum Addressed {
     /// The leading dimension of this map's terms, naming its coordinate group.
     By(Dimension),
-    /// A digit of a folded dimension: a coordinate of its own, never grouped with another axis.
+    /// A digit of a flattened dimension: a coordinate of its own, never grouped with another axis.
     ByDigit,
     /// Nothing: every position resolves to the same element.
     Broadcast,
@@ -440,22 +440,22 @@ impl PhysicalAxisMap {
 }
 
 impl PhysicalAxisMap {
-    /// The same map with each term on a dimension of `fold` read as its digit of `into`
-    /// ([`Projection::folded`](crate::Projection::folded)), `fold` outermost first.
-    pub(crate) fn folded(mut self, into: Dimension, fold: &[(Dimension, usize)]) -> Self {
+    /// The same map with each term on a dimension of `merged` read as its digit of `into`
+    /// ([`Projection::flattened`](crate::Projection::flattened)), `merged` outermost first.
+    pub(crate) fn flattened(mut self, into: Dimension, merged: &[(Dimension, usize)]) -> Self {
         let mut read = false;
         for term in self.terms.iter_mut() {
-            let Some(at) = fold.iter().position(|&(d, _)| d == term.dimension) else {
+            let Some(at) = merged.iter().position(|&(d, _)| d == term.dimension) else {
                 continue;
             };
             assert!(
                 !read,
-                "PhysicalAxisMap::folded: this axis reads two dimensions of the fold; one digit an \
+                "PhysicalAxisMap::flattened: this axis reads two of the flattened dimensions; one digit an \
                  axis"
             );
             assert!(
                 matches!(term.scale, Scale::Static(s) if s > 0),
-                "PhysicalAxisMap::folded: {:?} steps by {:?}; a digit takes a static forward \
+                "PhysicalAxisMap::flattened: {:?} steps by {:?}; a digit takes a static forward \
                  coefficient",
                 term.dimension,
                 term.scale
@@ -465,8 +465,8 @@ impl PhysicalAxisMap {
                 dimension: into,
                 scale: term.scale,
                 digit: Some(Digit {
-                    place_value: Radix::Static(fold[at + 1..].iter().map(|&(_, e)| e).product()),
-                    extent: Radix::Static(fold[at].1),
+                    place_value: Radix::Static(merged[at + 1..].iter().map(|&(_, e)| e).product()),
+                    extent: Radix::Static(merged[at].1),
                     quotient: match at {
                         0 => Quotient::Whole,
                         _ => Quotient::Modulo,
@@ -481,7 +481,7 @@ impl PhysicalAxisMap {
     fn reading_a_digit(mut self) -> Self {
         assert!(
             self.divisor.is_unit(),
-            "PhysicalAxisMap::folded: a digit under a division is refused"
+            "PhysicalAxisMap::flattened: a digit under a division is refused"
         );
         self.composition = Composition::Overlapping;
         self
@@ -1218,15 +1218,15 @@ mod tests {
     const C: Dimension = Dimension(2);
     const P: Dimension = Dimension(3);
     /// `P = a * 7 + b`, `a` under 5.
-    const FOLD: [(Dimension, usize); 2] = [(A, 5), (B, 7)];
+    const MERGED: [(Dimension, usize); 2] = [(A, 5), (B, 7)];
 
-    /// `h = a * 2 + tap - 1` folded: `a`'s term becomes the outermost digit of `P`, in place, and
+    /// `h = a * 2 + tap - 1` flattened: `a`'s term becomes the outermost digit of `P`, in place, and
     /// the axis is a coordinate of its own.
     #[test]
-    fn a_folded_term_reads_its_digit_in_place() {
+    fn a_flattened_term_reads_its_digit_in_place() {
         let map = PhysicalAxisMap::affine(&[(A, 2), (C, 1)])
             .shifted(-1)
-            .folded(P, &FOLD);
+            .flattened(P, &MERGED);
         assert_eq!(map.digit_dimension(), Some(P));
         assert_eq!(map.addressed(), Addressed::ByDigit);
         assert_eq!(
@@ -1245,7 +1245,7 @@ mod tests {
         assert_eq!(map.terms()[0].largest_coordinate(64), 4);
         assert_eq!(map.terms()[1].largest_coordinate(3), 2);
 
-        let columns = PhysicalAxisMap::affine(&[(C, 1), (B, 1)]).folded(P, &FOLD);
+        let columns = PhysicalAxisMap::affine(&[(C, 1), (B, 1)]).flattened(P, &MERGED);
         assert_eq!(
             columns.terms()[1].digit,
             Some(Digit {

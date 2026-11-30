@@ -1403,7 +1403,7 @@ impl Tile {
     }
 
     /// Whether [`Guard::Proved`] is sound here: false on a [`Boundary::Clamp`] dimension, and where
-    /// a backward coefficient or a folded dimension's digits, which wrap inside the box, put its
+    /// a backward coefficient or a flattened dimension's digits, which wrap inside the box, put its
     /// extremes off its two logical corners.
     pub(crate) fn guard_provable(&self) -> comptime_type!(bool) {
         projected::guard_provable(self)
