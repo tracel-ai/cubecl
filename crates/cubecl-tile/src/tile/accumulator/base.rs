@@ -72,13 +72,10 @@ impl Scratch {
     }
 
     /// The slot tile `i` of a grid of `tiles` spills into.
-    pub(crate) fn slot_of(self, i: usize, tiles: usize) -> usize {
+    pub(crate) fn slot_of(self, i: usize, _tiles: usize) -> usize {
         match self {
             Scratch::WholeGrid => i,
-            Scratch::None | Scratch::OneTile => {
-                let _ = (i, tiles);
-                0
-            }
+            Scratch::None | Scratch::OneTile => 0,
         }
     }
 
@@ -100,28 +97,44 @@ pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
     let mut handed = space.clone();
     let mut planes = 1;
     for level in levels {
-        if let Some(order) = level.plane_order() {
-            planes *= order.planes_per_cube();
-        } else if let Some(cube) = level.unit_cube() {
-            planes *= cube.planes;
-        } else if let Some(per_instance) = level.coverage().scope().and_then(ComputeScope::planes) {
-            let mut instances = 1;
-            for dimension in level.dimensions() {
-                if level.distributes(dimension) {
-                    instances *= level.instances_along(&handed, dimension).unwrap_or_else(|| {
-                        panic!(
-                            "Tile::with_scratch: {dimension:?} is distributed across the cube's planes \
-                             at a count only the launch knows, so the plane's windows cannot be \
-                             sized"
-                        )
-                    });
-                }
-            }
-            planes *= instances * per_instance;
-        }
+        planes *= level_planes(level, &handed);
         handed = level.child(&handed);
     }
     planes
+}
+
+/// The planes `level` multiplies the cube's by, cutting `handed`: a plane order's planes, a unit
+/// cube's, or the instances it distributes times the planes each holds; one for any other level.
+fn level_planes(level: &Level, handed: &Space) -> usize {
+    if let Some(order) = level.plane_order() {
+        return order.planes_per_cube();
+    }
+    if let Some(cube) = level.unit_cube() {
+        return cube.planes;
+    }
+    level
+        .coverage()
+        .scope()
+        .and_then(ComputeScope::planes)
+        .map_or(1, |per_instance| distributed_instances(level, handed) * per_instance)
+}
+
+/// The instances `level` distributes `handed` across, along every dimension it distributes.
+fn distributed_instances(level: &Level, handed: &Space) -> usize {
+    level
+        .dimensions()
+        .into_iter()
+        .filter(|&dimension| level.distributes(dimension))
+        .map(|dimension| {
+            level.instances_along(handed, dimension).unwrap_or_else(|| {
+                panic!(
+                    "Tile::with_scratch: {dimension:?} is distributed across the cube's planes \
+                     at a count only the launch knows, so the plane's windows cannot be \
+                     sized"
+                )
+            })
+        })
+        .product()
 }
 
 /// What an output does with the sum contracted into it: open, scratch and drain an accumulator.
@@ -184,44 +197,7 @@ pub fn with_scratch(this: Tile, #[comptime] scratch: Scratch) -> Tile {
     match scratch {
         Scratch::None => this,
         _ => match &this.kind() {
-            TileKind::PlanePartition(p) => {
-                let (m, n) = p.at(0usize, 0usize).shape();
-                let cells = comptime!(m * n);
-                let tiles = comptime!(p.m_tiles * p.n_tiles);
-                let slots = scratch.slots(tiles);
-                // Indexed by hardware plane position, not level position: the launch decides
-                // the cube's shape.
-                let planes = comptime!(plane_windows(
-                    &this.placement().space,
-                    &this.placement().levels
-                ));
-                let plane = PLANE_POS.cast::<usize>() * (cells * slots);
-                let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
-                // Each fragment carries its own slot, so drain order doesn't matter.
-                let mut frags = Sequence::<PlaneTile>::new();
-                #[unroll]
-                for i in 0..tiles {
-                    let start = plane + (cells * scratch.slot_of(i, tiles));
-                    let slot = shared.clone().map(|s| &s[start..start + cells]);
-                    frags.push(p.frags.index(i).clone().with_scratch(slot));
-                }
-                Tile::from_parts(
-                    TileKind::new_PlanePartition(PlanePartition {
-                        frags,
-                        m_tiles: comptime!(p.m_tiles),
-                        n_tiles: comptime!(p.n_tiles),
-                        rows: comptime!(p.rows),
-                        cols: comptime!(p.cols),
-                        scratch: ComptimeOption::new_Some(Raw::<SharedSlice>::of::<Served>(
-                            shared.clone().map(|s| &s[plane..plane + cells]),
-                        )),
-                        held: comptime!(scratch),
-                    }),
-                    this.carried_scales().clone(),
-                    comptime!(this.placement().clone()),
-                    comptime!(this.element()),
-                )
-            }
+            TileKind::PlanePartition(p) => partition_with_scratch::<Served>(&this, p, scratch),
             TileKind::Memory(_)
             | TileKind::PlaneTile(_)
             | TileKind::TmaGmem(_)
@@ -231,6 +207,52 @@ pub fn with_scratch(this: Tile, #[comptime] scratch: Scratch) -> Tile {
             }
         },
     }
+}
+
+/// [`with_scratch`] of a plane's grid of fragments `p`: each fragment its slot of a shared
+/// scratch, laid out per hardware plane.
+#[cube]
+fn partition_with_scratch<Served: Numeric>(
+    this: &Tile,
+    p: &PlanePartition,
+    #[comptime] scratch: Scratch,
+) -> Tile {
+    let (m, n) = p.at(0usize, 0usize).shape();
+    let cells = comptime!(m * n);
+    let tiles = comptime!(p.m_tiles * p.n_tiles);
+    let slots = scratch.slots(tiles);
+    // Indexed by hardware plane position, not level position: the launch decides
+    // the cube's shape.
+    let planes = comptime!(plane_windows(
+        &this.placement().space,
+        &this.placement().levels
+    ));
+    let plane = PLANE_POS.cast::<usize>() * (cells * slots);
+    let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
+    // Each fragment carries its own slot, so drain order doesn't matter.
+    let mut frags = Sequence::<PlaneTile>::new();
+    #[unroll]
+    for i in 0..tiles {
+        let start = plane + (cells * scratch.slot_of(i, tiles));
+        let slot = shared.clone().map(|s| &s[start..start + cells]);
+        frags.push(p.frags.index(i).clone().with_scratch(slot));
+    }
+    Tile::from_parts(
+        TileKind::new_PlanePartition(PlanePartition {
+            frags,
+            m_tiles: comptime!(p.m_tiles),
+            n_tiles: comptime!(p.n_tiles),
+            rows: comptime!(p.rows),
+            cols: comptime!(p.cols),
+            scratch: ComptimeOption::new_Some(Raw::<SharedSlice>::of::<Served>(
+                shared.clone().map(|s| &s[plane..plane + cells]),
+            )),
+            held: comptime!(scratch),
+        }),
+        this.carried_scales().clone(),
+        comptime!(this.placement().clone()),
+        comptime!(this.element()),
+    )
 }
 
 #[cube]
@@ -694,19 +716,9 @@ fn casts_in_place_to<A: Numeric, Out: Numeric>(this: &Tile) -> comptime_type!(bo
     // would ask the extent of a dimension that may be dynamic.
     match &this.kind() {
         // The fragment's own edges: the placement's space spans every plane's grid.
-        TileKind::PlanePartition(p) => {
-            let cmma = p.takes_scratch();
-            if comptime!(cmma) {
-                casts_in_place::<A, Out>(comptime!(p.rows), comptime!(p.cols))
-            } else {
-                comptime!(true)
-            }
-        }
+        TileKind::PlanePartition(p) => partition_casts_in_place::<A, Out>(p),
         TileKind::PlaneTile(t) => match t {
-            PlaneTile::Cmma(_) => {
-                let (_, m, n) = this.fragment_grid();
-                casts_in_place::<A, Out>(m, n)
-            }
+            PlaneTile::Cmma(_) => fragment_casts_in_place::<A, Out>(this),
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
                 comptime!(true)
             }
@@ -716,6 +728,25 @@ fn casts_in_place_to<A: Numeric, Out: Numeric>(this: &Tile) -> comptime_type!(bo
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(true),
     }
+}
+
+/// [`casts_in_place_to`] of a plane's grid of fragments, cast in place unless they are cmma
+/// fragments the device lacks the cast of.
+#[cube]
+fn partition_casts_in_place<A: Numeric, Out: Numeric>(p: &PlanePartition) -> comptime_type!(bool) {
+    let cmma = p.takes_scratch();
+    if comptime!(cmma) {
+        casts_in_place::<A, Out>(comptime!(p.rows), comptime!(p.cols))
+    } else {
+        comptime!(true)
+    }
+}
+
+/// [`casts_in_place_to`] of one cmma fragment, at its grid's edges.
+#[cube]
+fn fragment_casts_in_place<A: Numeric, Out: Numeric>(this: &Tile) -> comptime_type!(bool) {
+    let (_, m, n) = this.fragment_grid();
+    casts_in_place::<A, Out>(m, n)
 }
 
 /// Waits for the units that share the scratch this accumulator bounces through: its holder's.
@@ -733,10 +764,7 @@ fn sync_scratch(this: &Tile) {
 #[cube]
 fn scratch_unopened(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::PlanePartition(p) => {
-            let cmma = p.takes_scratch();
-            comptime!(cmma && p.held == Scratch::None)
-        }
+        TileKind::PlanePartition(p) => partition_scratch_unopened(p),
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
         | TileKind::TmaGmem(_)
@@ -745,16 +773,19 @@ fn scratch_unopened(this: &Tile) -> comptime_type!(bool) {
     }
 }
 
+/// [`scratch_unopened`] of a plane's grid of fragments.
+#[cube]
+fn partition_scratch_unopened(p: &PlanePartition) -> comptime_type!(bool) {
+    let cmma = p.takes_scratch();
+    comptime!(cmma && p.held == Scratch::None)
+}
+
 #[cube]
 pub fn with_scales_applied(this: &Tile) -> Tile {
     let levels = this.factor_levels();
     let unopened = scratch_unopened(this);
     let scaled = comptime!(levels > 0);
-    let scratch = comptime!(if unopened && scaled {
-        Scratch::OneTile
-    } else {
-        Scratch::None
-    });
+    let scratch = comptime!(Scratch::None.at_least_bouncing(unopened && scaled));
     let sum = this.clone().with_scratch(scratch);
     if scaled {
         scale_held_below(&sum, comptime!(this.placement().below().to_vec()), 0usize);
@@ -801,19 +832,20 @@ fn bounces_into<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_type!(bool) {
     let width = dest.store_vector_size();
     match &this.kind() {
-        TileKind::PlanePartition(p) => {
-            let lines = p.at(0usize, 0usize).cell_lines::<A>(width);
-            comptime!(lines.is_some())
-        }
-        TileKind::PlaneTile(t) => {
-            let lines = t.cell_lines::<A>(width);
-            comptime!(lines.is_some())
-        }
+        TileKind::PlanePartition(p) => writes_cell_lines::<A>(&p.at(0usize, 0usize), width),
+        TileKind::PlaneTile(t) => writes_cell_lines::<A>(t, width),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// Whether the units holding `t` at `A` write lines of `width` cells out of their registers.
+#[cube]
+fn writes_cell_lines<A: Numeric>(t: &PlaneTile, #[comptime] width: usize) -> comptime_type!(bool) {
+    let lines = t.cell_lines::<A>(width);
+    comptime!(lines.is_some())
 }
 
 /// Whether this plane-resident sum is backed by a scratch ([`Instruction::takes_scratch`]); a
