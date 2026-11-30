@@ -12,11 +12,14 @@ impl Memory {
     pub fn fill_scanned<T: Numeric, W: Size>(&mut self, src: &Memory, #[comptime] scan: Scan) {
         match scan {
             Scan::Element => self.scan_unpacked::<T, W, W>(src),
-            Scan::Words => {
-                let size!(WP) = comptime!(src.store.packing.physical(src.store.vector_size));
-                self.scan_unpacked::<T, WP, W>(src)
-            }
+            Scan::Words => self.scan_words::<T, W>(src),
         }
+    }
+
+    /// [`fill_scanned`](Memory::fill_scanned) of a packed source, read as words and unpacked.
+    fn scan_words<T: Numeric, W: Size>(&mut self, src: &Memory) {
+        let size!(WP) = comptime!(src.store.packing.physical(src.store.vector_size));
+        self.scan_unpacked::<T, WP, W>(src)
     }
 
     /// Cooperative cyclic flat scan across the units this fill's level names

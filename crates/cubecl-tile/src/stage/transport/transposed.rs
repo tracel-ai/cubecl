@@ -198,8 +198,7 @@ fn store_block<T: Numeric, R: Size, W: Size>(
                 d[base + comptime!(v * step / run)] = column;
             }
             None => {
-                let cell = layout.cell_offset(&line, W::value(), v);
-                d[cell / run] = column;
+                d[layout.cell_offset(&line, W::value(), v) / run] = column;
             }
         }
     }
@@ -270,6 +269,46 @@ fn store_blocks<T: Numeric, R: Size, W: Size>(
     }
 }
 
+/// Fill the stage `d` from `s` holding all `lines` of a unit's blocks in registers: every block
+/// read before any is stored.
+#[cube]
+fn fill_held_blocks<T: Numeric, R: Size, SW: Size>(
+    d: &mut [Vector<T, R>],
+    s: &Masked<'_, Vector<T, SW>, CoordsDyn>,
+    layout: &BufferLayout,
+    #[comptime] blocks: RunBlocks,
+    #[comptime] fill: &Level,
+    #[comptime] lines: usize,
+) {
+    let mut rows = Array::<Vector<T, SW>>::new(lines);
+    fetch_blocks::<T, SW>(s, layout, comptime!(blocks.clone()), fill, &mut rows);
+    store_blocks::<T, R, SW>(d, layout, blocks, fill, &rows);
+}
+
+/// Fill the stage `d` from `s` one block at a time, each stored once it is read.
+#[cube]
+fn fill_block_by_block<T: Numeric, R: Size, SW: Size>(
+    d: &mut [Vector<T, R>],
+    s: &Masked<'_, Vector<T, SW>, CoordsDyn>,
+    layout: &BufferLayout,
+    #[comptime] blocks: RunBlocks,
+    #[comptime] fill: &Level,
+) {
+    let mut rows = Array::<Vector<T, SW>>::new(comptime!(blocks.run));
+    for step in Walk::copy(fill, comptime!(blocks.count).runtime()) {
+        let block = step.copied_line();
+        fetch_block::<T, SW>(
+            s,
+            layout,
+            comptime!(blocks.clone()),
+            block,
+            &mut rows,
+            0usize,
+        );
+        store_block::<T, R, SW>(d, layout, comptime!(blocks.clone()), block, &rows, 0usize);
+    }
+}
+
 #[cube]
 impl Memory {
     /// The blocks this stage over `space`, laid along a run, deals its fill's units, filled from
@@ -319,33 +358,21 @@ impl Memory {
         }));
         #[comptime]
         match held {
-            Some(lines) => {
-                let mut rows = Array::<Vector<T, SW>>::new(lines);
-                fetch_blocks::<T, SW>(&s, &layout, comptime!(blocks.clone()), &fill, &mut rows);
-                store_blocks::<T, R, SW>(d, &layout, comptime!(blocks.clone()), &fill, &rows);
-            }
-            None => {
-                let mut rows = Array::<Vector<T, SW>>::new(comptime!(blocks.run));
-                for step in Walk::copy(&fill, comptime!(blocks.count).runtime()) {
-                    let block = step.copied_line();
-                    fetch_block::<T, SW>(
-                        &s,
-                        &layout,
-                        comptime!(blocks.clone()),
-                        block,
-                        &mut rows,
-                        0usize,
-                    );
-                    store_block::<T, R, SW>(
-                        d,
-                        &layout,
-                        comptime!(blocks.clone()),
-                        block,
-                        &rows,
-                        0usize,
-                    );
-                }
-            }
+            Some(lines) => fill_held_blocks::<T, R, SW>(
+                d,
+                &s,
+                &layout,
+                comptime!(blocks.clone()),
+                &fill,
+                lines,
+            ),
+            None => fill_block_by_block::<T, R, SW>(
+                d,
+                &s,
+                &layout,
+                comptime!(blocks.clone()),
+                &fill,
+            ),
         }
     }
 

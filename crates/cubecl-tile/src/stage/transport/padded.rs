@@ -61,11 +61,7 @@ fn widen_line<T: Numeric, W: Size, SW: Size>(
         let cell = line
             .times(comptime!(width as u32))
             .plus(comptime!(l as u32));
-        let valid = if guarded {
-            cell < comptime!(padding.extent.unwrap() as u32)
-        } else {
-            true.runtime()
-        };
+        let valid = cell_in_extent(cell, guarded, padding.extent);
         if valid {
             out.insert(
                 l,
@@ -75,6 +71,17 @@ fn widen_line<T: Numeric, W: Size, SW: Size>(
         }
     }
     out
+}
+
+/// Whether source cell `cell` lies inside the innermost `extent`: every cell does where the
+/// extent is not `guarded`, a whole number of lines.
+#[cube]
+fn cell_in_extent(cell: u32, #[comptime] guarded: bool, #[comptime] extent: Option<usize>) -> bool {
+    if guarded {
+        cell < comptime!(extent.unwrap() as u32)
+    } else {
+        true.runtime()
+    }
 }
 
 /// Replace the destination line coordinate with its scalar source-cell coordinate.

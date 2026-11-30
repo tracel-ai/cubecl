@@ -103,8 +103,11 @@ impl Memory {
         #[unroll]
         for t in 0..turns {
             if lines.takes_turn(t) {
-                let coords = layout.line_coords(lines.copied_line(t));
-                fetched[t] = read_stage_line::<T, W, W>(&s, &coords, comptime!(None));
+                fetched[t] = read_stage_line::<T, W, W>(
+                    &s,
+                    &layout.line_coords(lines.copied_line(t)),
+                    comptime!(None),
+                );
             }
         }
     }
