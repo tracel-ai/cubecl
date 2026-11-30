@@ -42,7 +42,8 @@ pub struct Memory {
     projection: Projection,
     /// The runtime half of [`projection`](Self::projection): its coefficients and window phase.
     map: RuntimeMap,
-    /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension.
+    /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension,
+    /// read by position.
     offsets: Coords<i32>,
     /// The window origin's line offset, accumulated across [`at`](Tile::at)s.
     window_start: u32,
@@ -126,7 +127,7 @@ pub struct Store {
     packing: Packing,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
-    /// covers follows from these and the width ([`Tile::vector_tile`]).
+    /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
     #[cube(comptime)]
     stored_tiles: Vec<(Dimension, usize)>,
 }
@@ -244,7 +245,8 @@ impl Memory {
         &mut self.map
     }
 
-    /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension.
+    /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension,
+    /// read by position.
     pub fn offsets(&self) -> &Coords<i32> {
         &self.offsets
     }
@@ -969,18 +971,15 @@ impl Memory {
     }
 }
 
+#[cube]
 impl Memory {
     /// Whether an index placed a run along axis `p` of this window.
-    pub fn runs_along(&self, _p: usize) -> comptime_type!(bool) {
-        cubecl::unexpanded!()
+    pub fn runs_along(&self, #[comptime] p: usize) -> comptime_type!(bool) {
+        intrinsic!(|_| index::expand_runs_along(self, p))
     }
 }
 
 impl MemoryExpand {
-    pub fn __expand_runs_along_method(&self, _scope: &Scope, p: usize) -> bool {
-        index::expand_runs_along(self, p)
-    }
-
     /// Which memory the bytes sit in, readable as the kernel expands.
     pub fn address(&self) -> AddressSpace {
         self.address

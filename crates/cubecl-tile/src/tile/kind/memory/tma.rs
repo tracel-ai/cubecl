@@ -1,6 +1,6 @@
 //! The TMA backing store ([`TmaData`]): a tensor-map source bulk-copied into shared memory.
 
-use cubecl::{ir::Scope, prelude::barrier::Barrier, prelude::*, unexpanded};
+use cubecl::{prelude::barrier::Barrier, prelude::*};
 
 use cubecl_std::tensor::{
     ViewMut, ViewMutExpand, VirtualViewMutExpand,
@@ -22,7 +22,9 @@ pub struct TmaData {
     map: Raw<TiledMap>,
     /// Where a position in the operand's space lands in the map.
     layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
+    /// Where the box starts in the map, one coordinate per dimension, read by position.
     pos: CoordsDyn,
+    /// The operand's logical extent, one per dimension, read by position.
     bound: CoordsDyn,
     /// The launch's cube size, `0` when unknown ([`TileSpec::units`](crate::TileSpec)).
     #[cube(comptime)]
@@ -211,10 +213,19 @@ impl TmaData {
     }
 }
 
+#[cube]
 impl TmaData {
     /// The view a box is moved through, the map named at `T`, the element it holds.
     fn view<T: Numeric>(&self) -> ViewMut<'static, T, CoordsDyn> {
-        unexpanded!()
+        intrinsic!(|scope| {
+            let map = *self.map.__expand_at_method::<T>(scope);
+            let view =
+                VirtualViewMutExpand::<T, CoordsDyn, Sequence<i32>, TensorMap<T, Tiled>>::new(
+                    map,
+                    self.layout.clone(),
+                );
+            ViewMutExpand::new(scope, view)
+        })
     }
 }
 
@@ -238,19 +249,5 @@ impl TmaDataExpand {
     /// expands.
     pub fn projection(&self) -> &Projection {
         &self.projection
-    }
-}
-
-impl TmaDataExpand {
-    fn __expand_view_method<T: Numeric>(
-        &self,
-        scope: &Scope,
-    ) -> ViewMutExpand<'static, T, CoordsDyn> {
-        let map = *self.map.__expand_at_method::<T>(scope);
-        let view = VirtualViewMutExpand::<T, CoordsDyn, Sequence<i32>, TensorMap<T, Tiled>>::new(
-            map,
-            self.layout.clone(),
-        );
-        ViewMutExpand::new(scope, view)
     }
 }

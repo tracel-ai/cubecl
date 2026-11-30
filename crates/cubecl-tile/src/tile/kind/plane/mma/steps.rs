@@ -191,7 +191,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     // The unit's column, and its byte of every word as a shift: a runtime index into a vector of
     // registers lowers to local memory, a shift stays in registers.
     let (first, column) = def.position_of_nth(UNIT_POS_PLANE, 0u32, MatrixIdent::B);
-    let shift = first / 2u32 * 8u32;
+    let shift = e2m1_pair_shift(first);
 
     let mut codes = Array::<Vector<u32, WP>>::new(k / values);
     #[unroll]
@@ -239,5 +239,33 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
             cells.insert(1usize, decoded.extract(1usize));
             fragment[2 * s + i] = cells;
         }
+    }
+}
+
+/// The shift that brings down the byte of a word of `e2m1` codes holding the pair at `k` of a
+/// column: a byte holds two codes, so `k` and `k + 1` share it.
+#[cube(harness)]
+fn e2m1_pair_shift(k: u32) -> u32 {
+    k / 2u32 * 8u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Both codes of a pair sit in one byte, the word's lowest for the first pair.
+    #[test]
+    fn a_pair_of_codes_shares_its_byte() {
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(0), 0);
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(1), 0);
+    }
+
+    /// Each later pair sits one byte up, to the word's highest.
+    #[test]
+    fn each_later_pair_sits_one_byte_up() {
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(2), 8);
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(7), 24);
     }
 }
