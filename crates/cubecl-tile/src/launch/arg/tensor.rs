@@ -783,6 +783,7 @@ impl TileTensorLaunch {
             }
         }
         *spec.paging_mut() = Some(paging);
+        spec.servable()?;
         Ok(spec)
     }
 
