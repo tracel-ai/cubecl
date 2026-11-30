@@ -20,7 +20,7 @@ impl Paging {
     /// # Errors
     ///
     /// What [`validate`](Self::validate) refuses, and a pool of no pages.
-    pub(crate) fn of_pool(
+    pub fn of_pool(
         sequence: Dimension,
         position: Dimension,
         shape: &[usize],
@@ -55,7 +55,7 @@ impl Paging {
     ///
     /// Either dimension not one axis's identity, or both on one axis: a page is resolved coordinate
     /// by coordinate.
-    pub(crate) fn axes(&self, projection: &Projection) -> Result<(usize, usize), Decline> {
+    pub fn axes(&self, projection: &Projection) -> Result<(usize, usize), Decline> {
         let axis = |dimension: Dimension| {
             (0..projection.physical_rank())
                 .find(|&pa| projection.physical_axis(pa).is_identity(dimension))
@@ -77,7 +77,7 @@ impl Paging {
     /// # Errors
     ///
     /// The [`Decline`] naming the first thing the table cannot resolve.
-    pub(crate) fn validate(
+    pub fn validate(
         &self,
         projection: &Projection,
         stored_tiles: &[(Dimension, usize)],

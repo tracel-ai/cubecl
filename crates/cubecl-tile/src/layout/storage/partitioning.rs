@@ -274,41 +274,64 @@ impl StoragePartitioning {
                     tile: count,
                 });
             }
-            let mut run = 1;
-            while run < count {
-                let mut piece = pieces.pop().ok_or(
-                    self.unnested
-                        .map_or(TileMisfit::RunsOut { wanted: dimension }, |dimension| {
-                            TileMisfit::Unnested { dimension }
-                        }),
-                )?;
-                if piece.count == 1 {
-                    continue;
-                }
-                if piece.dimension != dimension {
-                    return Err(TileMisfit::Interleaved {
-                        wanted: dimension,
-                        found: piece.dimension,
-                    });
-                }
-                let missing = count / run;
-                if missing.is_multiple_of(piece.count) {
-                    run *= piece.count;
-                    continue;
-                }
-                if piece.stated || !piece.count.is_multiple_of(missing) {
-                    return Err(TileMisfit::Overshoots {
-                        dimension,
-                        wanted: count,
-                        piece: piece.count,
-                    });
-                }
-                piece.count /= missing;
-                pieces.push(piece);
-                run = count;
-            }
+            self.take_tile(&mut pieces, dimension, count)?;
         }
         Ok(())
+    }
+
+    /// Takes `count` values along `dimension` off `pieces`, finest last, dividing the piece that
+    /// finishes the run where the rest of a dimension may be divided.
+    fn take_tile(
+        &self,
+        pieces: &mut PieceList<Piece>,
+        dimension: Dimension,
+        count: usize,
+    ) -> Result<(), TileMisfit> {
+        let mut run = 1;
+        while run < count {
+            let piece = pieces.pop().ok_or(
+                self.unnested
+                    .map_or(TileMisfit::RunsOut { wanted: dimension }, |dimension| {
+                        TileMisfit::Unnested { dimension }
+                    }),
+            )?;
+            run = Self::run_past(pieces, piece, dimension, count, run)?;
+        }
+        Ok(())
+    }
+
+    /// The run of `count` values along `dimension` once `piece` is taken past the `run` already
+    /// taken, the piece's remainder put back on `pieces` where it is divided.
+    fn run_past(
+        pieces: &mut PieceList<Piece>,
+        mut piece: Piece,
+        dimension: Dimension,
+        count: usize,
+        run: usize,
+    ) -> Result<usize, TileMisfit> {
+        if piece.count == 1 {
+            return Ok(run);
+        }
+        if piece.dimension != dimension {
+            return Err(TileMisfit::Interleaved {
+                wanted: dimension,
+                found: piece.dimension,
+            });
+        }
+        let missing = count / run;
+        if missing.is_multiple_of(piece.count) {
+            return Ok(run * piece.count);
+        }
+        if piece.stated || !piece.count.is_multiple_of(missing) {
+            return Err(TileMisfit::Overshoots {
+                dimension,
+                wanted: count,
+                piece: piece.count,
+            });
+        }
+        piece.count /= missing;
+        pieces.push(piece);
+        Ok(count)
     }
 
     /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
@@ -368,35 +391,46 @@ impl StoragePartitioning {
             })
             .collect();
         for (piece, &dimension) in self.order.iter().enumerate() {
-            if let Some(count) = observed_counts.get(piece).copied().flatten() {
-                pieces.push(Piece {
-                    dimension,
-                    count,
-                    stated: false,
-                });
-                continue;
-            }
-            let extent = dimension_extent(extents, dimension);
-            let tile: usize = self
-                .tiles
-                .iter()
-                .filter(|&&(a, _)| a == dimension)
-                .map(|&(_, count)| count)
-                .product();
-            if !extent.is_multiple_of(tile) {
-                return Err(TileMisfit::Unwhole {
-                    dimension,
-                    extent,
-                    tile,
-                });
-            }
-            pieces.push(Piece {
+            let observed = observed_counts.get(piece).copied().flatten();
+            pieces.push(self.rest_piece(dimension, observed, extents)?);
+        }
+        Ok(pieces)
+    }
+
+    /// The rest of `dimension`: `observed` pieces where its source axis gives a count, else
+    /// what its stated tiles leave of its extent in `extents`.
+    fn rest_piece(
+        &self,
+        dimension: Dimension,
+        observed: Option<usize>,
+        extents: &[(Dimension, usize)],
+    ) -> Result<Piece, TileMisfit> {
+        if let Some(count) = observed {
+            return Ok(Piece {
                 dimension,
-                count: extent / tile,
+                count,
                 stated: false,
             });
         }
-        Ok(pieces)
+        let extent = dimension_extent(extents, dimension);
+        let tile: usize = self
+            .tiles
+            .iter()
+            .filter(|&&(a, _)| a == dimension)
+            .map(|&(_, count)| count)
+            .product();
+        if !extent.is_multiple_of(tile) {
+            return Err(TileMisfit::Unwhole {
+                dimension,
+                extent,
+                tile,
+            });
+        }
+        Ok(Piece {
+            dimension,
+            count: extent / tile,
+            stated: false,
+        })
     }
 }
 

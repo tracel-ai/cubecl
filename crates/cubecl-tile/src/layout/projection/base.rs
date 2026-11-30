@@ -254,17 +254,18 @@ impl Projection {
             match map.addressed() {
                 // Still a buffer axis, or a digit's, so it is its own group.
                 Addressed::Broadcast | Addressed::ByDigit => carried.push(pa),
-                addressed => {
-                    if !carried
-                        .iter()
-                        .any(|&q| self.physical[q].addressed() == addressed)
-                    {
-                        carried.push(pa);
-                    }
-                }
+                addressed if !self.is_grouped_in(&carried, addressed) => carried.push(pa),
+                _ => {}
             }
         }
         carried
+    }
+
+    /// Whether one of the `carried` groups is the axes `addressed` addresses.
+    fn is_grouped_in(&self, carried: &[usize], addressed: Addressed) -> bool {
+        carried
+            .iter()
+            .any(|&q| self.physical[q].addressed() == addressed)
     }
 
     /// Whether some dimension is split across several physical fragments.
@@ -524,10 +525,10 @@ impl Projection {
                     "Projection: physical axis {pa} claims its dimensions partition it, so {dimension:?} \
                      must step by {expected} (the extents below it); it steps by {coefficient}"
                 );
-                if i == 0 {
-                    break;
-                }
-                expected *= extent_of(*dimension);
+                expected *= match i {
+                    0 => 1,
+                    _ => extent_of(*dimension),
+                };
             }
         }
     }
@@ -579,22 +580,27 @@ impl Projection {
         }
         // The innermost physical axis is addressed in lines, so it must step by one element.
         if vector_size > 1 {
-            let innermost = self.dimensions[self.dimensions.len() - 1];
-            let last = &self.physical[self.physical.len() - 1];
-            let steps_by_lines = match last.composition() {
-                Composition::Disjoint => {
-                    last.terms().last().map(|t| t.dimension) == Some(innermost)
-                }
-                Composition::Overlapping | Composition::Translated => last.is_identity(innermost),
-            };
-            if !steps_by_lines {
-                return Err(Decline::GatherInnermostNotInLines);
-            }
+            self.validate_innermost_in_lines()?;
         }
         for &dimension in self.dimensions.iter() {
             self.validate_gathered_dimension(dimension)?;
         }
         Ok(())
+    }
+
+    /// Why a gathered projection's innermost physical axis cannot be addressed in lines, if it
+    /// cannot: it must step by one element along the innermost dimension.
+    fn validate_innermost_in_lines(&self) -> Result<(), Decline> {
+        let innermost = self.dimensions[self.dimensions.len() - 1];
+        let last = &self.physical[self.physical.len() - 1];
+        let steps_by_lines = match last.composition() {
+            Composition::Disjoint => last.terms().last().map(|t| t.dimension) == Some(innermost),
+            Composition::Overlapping | Composition::Translated => last.is_identity(innermost),
+        };
+        match steps_by_lines {
+            true => Ok(()),
+            false => Err(Decline::GatherInnermostNotInLines),
+        }
     }
 
     /// A gathered operand must be untiled: each addressed dimension maps to one physical axis,

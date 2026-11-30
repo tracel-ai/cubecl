@@ -2,16 +2,16 @@
 
 use cubecl::prelude::*;
 
-use super::window::{PagedWindow, Pin, Spans};
+use super::window::{PagedAxis, PagedWindow, Pin, Spans};
 use crate::*;
 
 /// A page table as a kernel reads it, pinned for the window it was last cut for: the [`PageList`]
 /// every window shares and the pin of this one.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct PageTable {
+pub struct PageTable {
     /// The table's entries and shape, fixed for every window cut over it.
-    pub(crate) list: PageList,
+    list: PageList,
     /// The entry this window was cut with, resolved once at the cut
     /// ([`pinned_at`](Self::pinned_at)): a line in the same sequence and column reads its page from
     /// here without loading the table. Replaced at each cut that resolves a new page.
@@ -40,7 +40,7 @@ pub(crate) struct PageTable {
 /// a column. It holds at least one entry, which [`lookup`](Self::lookup) reads for every window.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct PageList {
+pub struct PageList {
     entries: Box<[u32]>,
     sequence_stride: u32,
     page_stride: u32,
@@ -58,10 +58,10 @@ pub(crate) struct PageList {
     page_size: usize,
     /// The buffer axis the pages lie along.
     #[cube(comptime)]
-    pub(crate) sequence_axis: usize,
+    sequence_axis: usize,
     /// The buffer axis a page's positions lie along.
     #[cube(comptime)]
-    pub(crate) position_axis: usize,
+    position_axis: usize,
     /// Positions one step of the position axis's coordinate covers: a line's width where the
     /// positions run along the innermost axis, which is addressed in lines; one elsewhere.
     #[cube(comptime)]
@@ -72,7 +72,7 @@ pub(crate) struct PageList {
 impl PageTable {
     /// `table` resolving `paging`'s dimensions, which `projection` carries, over a pool of
     /// `pool_pages` pages, an operand read `width` values a line along its innermost axis.
-    pub(crate) fn new(
+    pub fn new(
         table: &Tensor<u32>,
         pool_pages: u32,
         #[comptime] paging: Paging,
@@ -147,14 +147,15 @@ impl PageTable {
 
     /// This table for the window whose origin is `origin`, cut from the one this table was pinned
     /// for as `cut` says. A window inside the one page of the window it was cut from keeps that
-    /// page; any other resolves its own.
-    pub(crate) fn pinned_at(
+    /// page; any other resolves its own, its bases taken over the buffer's `strides`.
+    pub fn pinned_at(
         &self,
         origin: &Coords<i32>,
         #[comptime] cut: WindowCut,
-        sequence_stride: u32,
-        position_stride: u32,
+        strides: &Coords<u32>,
     ) -> PageTable {
+        let sequence_stride = strides.at(comptime!(self.list.sequence_axis));
+        let position_stride = strides.at(comptime!(self.list.position_axis));
         let origin_alignment = comptime!(match &cut {
             WindowCut::Unmoved => self.origin_alignment,
             WindowCut::Shifted => 1,
@@ -188,6 +189,58 @@ impl PageTable {
         }
     }
 
+    /// The entry this table's window was cut with.
+    pub fn pinned_entry(&self) -> PageEntry {
+        self.pin.clone()
+    }
+
+    /// This table taking its pages from `entry` where a cut names its cell.
+    pub fn with_page_entry(&self, entry: &PageEntry) -> PageTable {
+        self.with_alignment_and_entry(
+            comptime!(self.origin_alignment),
+            ComptimeOption::new_Some(entry.clone()),
+        )
+    }
+
+    /// Where line `physical` lies, as physical coordinates and a base its offset adds past them: a
+    /// window over pinned pages keeps one sequence's coordinates, so its lines' offsets stay
+    /// affine, and adds its page's base; any other is resolved line by line.
+    pub fn located(&self, physical: &Coords<u32>) -> (Coords<u32>, u32) {
+        match comptime!(self.spans) {
+            Spans::Pages { .. } => {
+                let pinned = self.pinned_coords(physical);
+                let base = self.pinned_base(&pinned);
+                (pinned, base)
+            }
+            Spans::Any => (self.resolve(physical), 0u32),
+        }
+    }
+
+    /// `pool`, the geometry of the pool as it lies, as the sequences this table lists: the table's
+    /// rows along the sequence axis and their positions along the position axis, over the pool's
+    /// strides.
+    pub fn sequences_over(&self, pool: &RuntimeGeometry) -> RuntimeGeometry {
+        let page_size = comptime!(self.list.page_size as u32);
+        let mut sequences = RuntimeGeometry::new();
+        #[unroll]
+        for pa in 0..pool.shape().len() {
+            let extent = match comptime!(PagedAxis::of(
+                pa,
+                self.list.sequence_axis,
+                self.list.position_axis
+            )) {
+                PagedAxis::Sequence => self.list.sequences,
+                PagedAxis::Position => self.list.pages_per_sequence.times(page_size),
+                PagedAxis::Unpaged => pool.shape().at(pa),
+            };
+            sequences.push(extent, pool.strides().at(pa));
+        }
+        sequences
+    }
+}
+
+#[cube]
+impl PageTable {
     /// This table pinned at the page `origin` lies in, for a window spanning pages as `spans` says.
     fn repinned(
         &self,
@@ -275,19 +328,6 @@ impl PageTable {
         page
     }
 
-    /// The entry this table's window was cut with.
-    pub(crate) fn pinned_entry(&self) -> PageEntry {
-        self.pin.clone()
-    }
-
-    /// This table taking its pages from `entry` where a cut names its cell.
-    pub(crate) fn with_page_entry(&self, entry: &PageEntry) -> PageTable {
-        self.with_alignment_and_entry(
-            comptime!(self.origin_alignment),
-            ComptimeOption::new_Some(entry.clone()),
-        )
-    }
-
     /// This table, its window unchanged, with the origin alignment and the handed entry given.
     fn with_alignment_and_entry(
         &self,
@@ -305,36 +345,35 @@ impl PageTable {
         }
     }
 
-    /// Where line `physical` lies, as physical coordinates and a base its offset adds past them: a
-    /// window over pinned pages keeps one sequence's coordinates, so its lines' offsets stay
-    /// affine, and adds its page's base; any other is resolved line by line.
-    pub(crate) fn located(&self, physical: &Coords<u32>) -> (Coords<u32>, u32) {
-        match comptime!(self.spans) {
-            Spans::Pages { .. } => {
-                let pinned = self.pinned_coords(physical);
-                let base = self.pinned_base(&pinned);
-                (pinned, base)
-            }
-            Spans::Any => (self.resolve(physical), 0u32),
-        }
-    }
-
     /// The base of the pinned page `physical` lies in, picked without a branch or an indexed read,
     /// so it stays in registers.
     fn pinned_base(&self, physical: &Coords<u32>) -> u32 {
         let mut base = self.bases.at(0);
         let pages = comptime!(self.spans.pages());
         if pages > 1 {
-            let unit = comptime!(self.list.unit as u32);
-            let offset = physical
-                .at(comptime!(self.list.position_axis))
-                .times(unit)
-                .minus(self.pin_start);
-            #[unroll]
-            for k in 1..pages {
-                let page_start = comptime!((k * self.list.page_size) as u32);
-                base = select(offset >= page_start, self.bases.at(k), base);
-            }
+            base = self.pinned_base_past_first(physical, base, pages);
+        }
+        base
+    }
+
+    /// `first`, the first pinned page's base, or the base of the later one of the `pages` pinned
+    /// pages `physical` lies in.
+    fn pinned_base_past_first(
+        &self,
+        physical: &Coords<u32>,
+        first: u32,
+        #[comptime] pages: usize,
+    ) -> u32 {
+        let mut base = first;
+        let unit = comptime!(self.list.unit as u32);
+        let offset = physical
+            .at(comptime!(self.list.position_axis))
+            .times(unit)
+            .minus(self.pin_start);
+        #[unroll]
+        for k in 1..pages {
+            let page_start = comptime!((k * self.list.page_size) as u32);
+            base = select(offset >= page_start, self.bases.at(k), base);
         }
         base
     }
@@ -348,35 +387,17 @@ impl PageTable {
         let mut pinned = Coords::<u32>::new();
         #[unroll]
         for pa in 0..physical.len() {
-            if comptime!(pa == self.list.sequence_axis) {
-                pinned.push(0u32);
-            } else if comptime!(pa == self.list.position_axis) {
-                pinned.push(physical.at(pa).max_with(first));
-            } else {
-                pinned.push(physical.at(pa));
+            match comptime!(PagedAxis::of(
+                pa,
+                self.list.sequence_axis,
+                self.list.position_axis
+            )) {
+                PagedAxis::Sequence => pinned.push(0u32),
+                PagedAxis::Position => pinned.push(physical.at(pa).max_with(first)),
+                PagedAxis::Unpaged => pinned.push(physical.at(pa)),
             }
         }
         pinned
-    }
-
-    /// `pool`, the geometry of the pool as it lies, as the sequences this table lists: the table's
-    /// rows along the sequence axis and their positions along the position axis, over the pool's
-    /// strides.
-    pub(crate) fn sequences_over(&self, pool: &RuntimeGeometry) -> RuntimeGeometry {
-        let page_size = comptime!(self.list.page_size as u32);
-        let mut sequences = RuntimeGeometry::new();
-        #[unroll]
-        for pa in 0..pool.shape().len() {
-            let extent = if comptime!(pa == self.list.sequence_axis) {
-                self.list.sequences
-            } else if comptime!(pa == self.list.position_axis) {
-                self.list.pages_per_sequence.times(page_size)
-            } else {
-                pool.shape().at(pa)
-            };
-            sequences.push(extent, pool.strides().at(pa));
-        }
-        sequences
     }
 
     /// `physical`, a logical coordinate along each buffer axis, with the sequence's coordinate
@@ -392,12 +413,16 @@ impl PageTable {
         let mut resolved = Coords::<u32>::new();
         #[unroll]
         for pa in 0..physical.len() {
-            if comptime!(pa == self.list.sequence_axis) {
-                resolved.push(page);
-            } else if comptime!(pa == self.list.position_axis) {
-                resolved.push(position.remainder(page_size).divided_by(unit));
-            } else {
-                resolved.push(physical.at(pa));
+            match comptime!(PagedAxis::of(
+                pa,
+                self.list.sequence_axis,
+                self.list.position_axis
+            )) {
+                PagedAxis::Sequence => resolved.push(page),
+                PagedAxis::Position => {
+                    resolved.push(position.remainder(page_size).divided_by(unit))
+                }
+                PagedAxis::Unpaged => resolved.push(physical.at(pa)),
             }
         }
         resolved
