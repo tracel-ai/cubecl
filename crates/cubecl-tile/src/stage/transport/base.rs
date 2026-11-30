@@ -176,10 +176,7 @@ pub fn fill_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space:
     // took the boundary value.
     #[comptime]
     match &mut dest.source_window {
-        ComptimeOption::Some(source) => {
-            source.origin = src.window.origin.clone();
-            source.bound = src.window.bound.clone();
-        }
+        ComptimeOption::Some(source) => record_source_window(source, &src.window),
         ComptimeOption::None => {}
     }
     let addressed = dest.store.addressed();
@@ -209,17 +206,37 @@ pub fn fill_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space:
         space
     ));
     match transport {
-        TransportKind::Packed => {
-            let size!(WP) = comptime!(dest.store.packing.physical(dest.store.vector_size));
-            dest.fill_straight::<u32, WP>(src, space);
-        }
+        TransportKind::Packed => fill_packed_words(dest, src, space),
         TransportKind::Straight => dest.fill_straight::<T, W>(src, space),
-        TransportKind::Transposed => {
-            let size!(SW) = comptime!(src.store.vector_size);
-            dest.fill_transposed::<T, SW>(src, space);
-        }
+        TransportKind::Transposed => fill_transposed_at_source_width::<T>(dest, src, space),
         TransportKind::Scanned(scan) => dest.fill_scanned::<T, W>(src, comptime!(scan)),
     }
+}
+
+/// Record in a gathered stage's `source` where its fill read from: the source `window`'s origin
+/// and bound.
+#[cube]
+fn record_source_window(source: &mut SourceWindow, window: &Window) {
+    source.origin = window.origin.clone();
+    source.bound = window.bound.clone();
+}
+
+/// [`fill_from`] of a packed stage: its words, straight, at their physical width.
+#[cube]
+fn fill_packed_words(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
+    let size!(WP) = comptime!(dest.store.packing.physical(dest.store.vector_size));
+    dest.fill_straight::<u32, WP>(src, space);
+}
+
+/// [`fill_from`] of a stage laid along a run: read at the source's width, transposed.
+#[cube]
+fn fill_transposed_at_source_width<T: Numeric>(
+    dest: &mut Memory,
+    src: &Memory,
+    #[comptime] space: &Space,
+) {
+    let size!(SW) = comptime!(src.store.vector_size);
+    dest.fill_transposed::<T, SW>(src, space);
 }
 
 impl Scan {

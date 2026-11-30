@@ -4,7 +4,7 @@ use cubecl::prelude::*;
 
 use crate::*;
 
-use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, stage_one};
+use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, bring_if_refilled, stage_one};
 
 /// Which operands of a contraction its slots stage. One not staged is read where it lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,11 +144,19 @@ impl Payload<OperandPair> for OperandPair {
         #[comptime] refills: Vec<Refill>,
         #[comptime] only: Refill,
     ) {
-        if comptime!(refills[0] == only) {
-            meeting.fill(&mut self.lhs, &src.lhs.at(region));
-        }
-        if comptime!(refills[1] == only) {
-            meeting.fill(&mut self.rhs, &src.rhs.at(region));
-        }
+        bring_if_refilled(
+            &mut self.lhs,
+            &src.lhs,
+            meeting,
+            region,
+            comptime!(refills[0] == only),
+        );
+        bring_if_refilled(
+            &mut self.rhs,
+            &src.rhs,
+            meeting,
+            region,
+            comptime!(refills[1] == only),
+        );
     }
 }

@@ -13,18 +13,18 @@ use crate::*;
 /// consecutive source lines along the run each, one `width`-wide source line apart from the next
 /// by `inner` lines, counted so that neighbouring units take neighbouring blocks along the run.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct RunBlocks {
+pub struct RunBlocks {
     /// The values of the run one store writes, and the source lines a block reads.
-    pub(crate) run: usize,
+    pub run: usize,
     /// The values one source line holds.
-    pub(crate) width: usize,
+    pub width: usize,
     /// The source lines from one value of the run to the next.
-    pub(crate) inner: usize,
+    pub inner: usize,
     /// The blocks along the run that neighbouring units take before the next source line of a
     /// row, so that their stores of one column land side by side in one row of the stage.
-    pub(crate) across: usize,
+    pub across: usize,
     /// The blocks the stage holds.
-    pub(crate) count: usize,
+    pub count: usize,
 }
 
 impl RunBlocks {
@@ -52,7 +52,7 @@ impl RunBlocks {
     /// - Where `order` does not lay the stage along a run of a Dimension of `space` other than
     ///   its last, or the last's extent is not whole source lines: the Lowering lays a stage along
     ///   a run only where it is ([`StageOrder::for_fragments`]).
-    pub(crate) fn new(
+    pub fn new(
         space: &Space,
         order: StageOrder,
         width: usize,
@@ -116,18 +116,18 @@ impl RunBlocks {
 
     /// The turns one unit takes over the blocks `fill` deals, where the count of its units is
     /// known.
-    pub(crate) fn turns(&self, fill: &Level) -> Option<usize> {
+    pub fn turns(&self, fill: &Level) -> Option<usize> {
         fill.copy_turns(self.count)
     }
 
     /// The source lines one unit holds in its registers where `fill` deals it the blocks: `run`
     /// for each of its turns.
-    pub(crate) fn fetched_lines(&self, fill: &Level) -> Option<usize> {
+    pub fn fetched_lines(&self, fill: &Level) -> Option<usize> {
         self.turns(fill).map(|turns| turns * self.run)
     }
 
     /// Whether every unit `fill` names takes as many blocks, each turn of each unit a block.
-    pub(crate) fn balanced(&self, fill: &Level) -> bool {
+    pub fn balanced(&self, fill: &Level) -> bool {
         fill.copied_units()
             .1
             .is_some_and(|units| self.count.is_multiple_of(units))
@@ -198,8 +198,7 @@ fn store_block<T: Numeric, R: Size, W: Size>(
                 d[base + comptime!(v * step / run)] = column;
             }
             None => {
-                let cell = layout.cell_offset(&line, W::value(), v);
-                d[cell / run] = column;
+                d[layout.cell_offset(&line, W::value(), v) / run] = column;
             }
         }
     }
@@ -270,11 +269,51 @@ fn store_blocks<T: Numeric, R: Size, W: Size>(
     }
 }
 
+/// Fill the stage `d` from `s` holding all `lines` of a unit's blocks in registers: every block
+/// read before any is stored.
+#[cube]
+fn fill_held_blocks<T: Numeric, R: Size, SW: Size>(
+    d: &mut [Vector<T, R>],
+    s: &Masked<'_, Vector<T, SW>, CoordsDyn>,
+    layout: &BufferLayout,
+    #[comptime] blocks: RunBlocks,
+    #[comptime] fill: &Level,
+    #[comptime] lines: usize,
+) {
+    let mut rows = Array::<Vector<T, SW>>::new(lines);
+    fetch_blocks::<T, SW>(s, layout, comptime!(blocks.clone()), fill, &mut rows);
+    store_blocks::<T, R, SW>(d, layout, blocks, fill, &rows);
+}
+
+/// Fill the stage `d` from `s` one block at a time, each stored once it is read.
+#[cube]
+fn fill_block_by_block<T: Numeric, R: Size, SW: Size>(
+    d: &mut [Vector<T, R>],
+    s: &Masked<'_, Vector<T, SW>, CoordsDyn>,
+    layout: &BufferLayout,
+    #[comptime] blocks: RunBlocks,
+    #[comptime] fill: &Level,
+) {
+    let mut rows = Array::<Vector<T, SW>>::new(comptime!(blocks.run));
+    for step in Walk::copy(fill, comptime!(blocks.count).runtime()) {
+        let block = step.copied_line();
+        fetch_block::<T, SW>(
+            s,
+            layout,
+            comptime!(blocks.clone()),
+            block,
+            &mut rows,
+            0usize,
+        );
+        store_block::<T, R, SW>(d, layout, comptime!(blocks.clone()), block, &rows, 0usize);
+    }
+}
+
 #[cube]
 impl Memory {
     /// The blocks this stage over `space`, laid along a run, deals its fill's units, filled from
     /// `width`-wide source lines of `elem_bits`-bit values ([`RunBlocks::new`]).
-    pub(crate) fn run_blocks(
+    pub fn run_blocks(
         &self,
         #[comptime] space: &Space,
         #[comptime] width: usize,
@@ -291,7 +330,7 @@ impl Memory {
     /// blocks before it stores any where each takes as many, its turns are written out and their
     /// lines fit the registers a prefetch may hold ([`Prefetch::fits_registers`](crate::stage::Prefetch::fits_registers)); block by block
     /// otherwise.
-    pub(crate) fn fill_transposed<T: Numeric, SW: Size>(
+    pub fn fill_transposed<T: Numeric, SW: Size>(
         &mut self,
         src: &Memory,
         #[comptime] space: &Space,
@@ -319,32 +358,16 @@ impl Memory {
         }));
         #[comptime]
         match held {
-            Some(lines) => {
-                let mut rows = Array::<Vector<T, SW>>::new(lines);
-                fetch_blocks::<T, SW>(&s, &layout, comptime!(blocks.clone()), &fill, &mut rows);
-                store_blocks::<T, R, SW>(d, &layout, comptime!(blocks.clone()), &fill, &rows);
-            }
+            Some(lines) => fill_held_blocks::<T, R, SW>(
+                d,
+                &s,
+                &layout,
+                comptime!(blocks.clone()),
+                &fill,
+                lines,
+            ),
             None => {
-                let mut rows = Array::<Vector<T, SW>>::new(comptime!(blocks.run));
-                for step in Walk::copy(&fill, comptime!(blocks.count).runtime()) {
-                    let block = step.copied_line();
-                    fetch_block::<T, SW>(
-                        &s,
-                        &layout,
-                        comptime!(blocks.clone()),
-                        block,
-                        &mut rows,
-                        0usize,
-                    );
-                    store_block::<T, R, SW>(
-                        d,
-                        &layout,
-                        comptime!(blocks.clone()),
-                        block,
-                        &rows,
-                        0usize,
-                    );
-                }
+                fill_block_by_block::<T, R, SW>(d, &s, &layout, comptime!(blocks.clone()), &fill)
             }
         }
     }
@@ -354,7 +377,7 @@ impl Memory {
     /// one value a line that replaces, filled by the units' own loads from a plain, direct source
     /// of `elem_bits`-bit values, each unit's share known.
     #[allow(dead_code)] // Reached through its expand, from `Tile::fetches_transposed_from`.
-    pub(crate) fn fetches_transposed(
+    pub fn fetches_transposed(
         &self,
         src: &Memory,
         #[comptime] space: &Space,
@@ -384,7 +407,7 @@ impl Memory {
     /// `space` laid along a run, its blocks transposed at the store
     /// ([`store_blocks`](Memory::store_blocks)).
     #[allow(dead_code)] // Reached through its expand, from `Tile::fetch_transposed_from`.
-    pub(crate) fn fetch_blocks<T: Numeric, W: Size>(
+    pub fn fetch_blocks<T: Numeric, W: Size>(
         &self,
         src: &Memory,
         #[comptime] space: &Space,
@@ -414,7 +437,7 @@ impl Memory {
     /// Transpose and store what [`fetch_blocks`](Memory::fetch_blocks) read into this stage over
     /// `space`. The caller synchronizes the stage's owner as around any register store.
     #[allow(dead_code)] // Reached through its expand, from `Tile::store_transposed`.
-    pub(crate) fn store_blocks<T: Numeric, W: Size>(
+    pub fn store_blocks<T: Numeric, W: Size>(
         &mut self,
         #[comptime] space: &Space,
         fetched: &Array<Vector<T, W>>,

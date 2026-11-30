@@ -9,18 +9,17 @@ use crate::*;
 #[cube]
 impl Memory {
     /// General path of [`fill_from`](Memory::fill_from); `scan` is what the source hands out.
-    pub(crate) fn fill_scanned<T: Numeric, W: Size>(
-        &mut self,
-        src: &Memory,
-        #[comptime] scan: Scan,
-    ) {
+    pub fn fill_scanned<T: Numeric, W: Size>(&mut self, src: &Memory, #[comptime] scan: Scan) {
         match scan {
             Scan::Element => self.scan_unpacked::<T, W, W>(src),
-            Scan::Words => {
-                let size!(WP) = comptime!(src.store.packing.physical(src.store.vector_size));
-                self.scan_unpacked::<T, WP, W>(src)
-            }
+            Scan::Words => self.scan_words::<T, W>(src),
         }
+    }
+
+    /// [`fill_scanned`](Memory::fill_scanned) of a packed source, read as words and unpacked.
+    fn scan_words<T: Numeric, W: Size>(&mut self, src: &Memory) {
+        let size!(WP) = comptime!(src.store.packing.physical(src.store.vector_size));
+        self.scan_unpacked::<T, WP, W>(src)
     }
 
     /// Cooperative cyclic flat scan across the units this fill's level names
@@ -44,7 +43,7 @@ impl Memory {
     /// line: what a sum held in a wider buffer becomes when it lands in its output. The two are
     /// the same box, plain, and served at one width; the same cyclic scan across the units that
     /// share the window as [`fill_scanned`](Memory::fill_scanned), each casting the lines it moves.
-    pub(crate) fn fill_cast_from<T: Numeric, S: Numeric>(
+    pub fn fill_cast_from<T: Numeric, S: Numeric>(
         &mut self,
         src: &Memory,
         #[comptime] space: &Space,
