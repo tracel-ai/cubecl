@@ -231,27 +231,38 @@ pub fn lane_runs_decline<T: Numeric>(
     // Packed as fields or read one apiece alike: what makes the product exact is the scales'
     // format.
     let exact_scales = comptime!(matches!(scales, Some(Fp8Format::E4M3 | Fp8Format::UE8M0)));
-    comptime!(if k <= depth {
-        Some("the fragment is one instruction deep, which keeps the instruction's own order")
-    } else if bytes != 2 || map.is_none() {
-        Some(
-            "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
-             element is not",
-        )
-    } else if !along_k {
-        Some("a window loads in lane runs along `k`: an A row-major, a B col-major")
-    } else if packing.as_stored() && levels == 0 {
-        None
-    } else if !e2m1 {
-        Some("a packed or scaled window loads in lane runs only as e2m1 codes")
-    } else if levels != 1 || !exact_scales {
-        Some(
-            "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, whose \
-             product with a code is exact in 16 bits",
-        )
-    } else {
-        None
-    })
+    // A plain window loads as it lies; a packed or scaled one is refused unless it decodes
+    // exactly.
+    let plain = comptime!(packing.as_stored() && levels == 0);
+    // Each refusal, in the order they are checked: the first that holds is the one named.
+    comptime!(
+        [
+            (
+                k <= depth,
+                "the fragment is one instruction deep, which keeps the instruction's own order",
+            ),
+            (
+                bytes != 2 || map.is_none(),
+                "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
+                 element is not",
+            ),
+            (
+                !along_k,
+                "a window loads in lane runs along `k`: an A row-major, a B col-major",
+            ),
+            (
+                !plain && !e2m1,
+                "a packed or scaled window loads in lane runs only as e2m1 codes",
+            ),
+            (
+                !plain && (levels != 1 || !exact_scales),
+                "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
+                 whose product with a code is exact in 16 bits",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(refused, why)| refused.then_some(why))
+    )
 }
 
 /// A unit's run of a lane-run window: how long it is, which window it reads, and the register
@@ -368,17 +379,25 @@ impl LaneRun {
     /// the block the contraction issues from. A row of the instruction meets only its own row of
     /// the accumulator, which lies past the product's rows too ([`LaneRun::rows`]).
     fn window_row(#[comptime] run: LaneRun, #[comptime] held_row: usize) -> u32 {
-        let row = UNIT_POS_PLANE / comptime!(run.map.units_per_row as u32);
-        let row = if run.map.duplicated() {
-            row % comptime!(run.map.rows_spanned as u32)
-        } else {
-            row
-        };
-        let at = row + comptime!((held_row * run.map.rows_spanned) as u32);
+        let at = LaneRun::unit_row(run) + comptime!((held_row * run.map.rows_spanned) as u32);
         if run.short() {
             at.min(comptime!(run.rows as u32 - 1))
         } else {
             at
+        }
+    }
+}
+
+#[cube]
+impl LaneRun {
+    /// The first row this unit holds: its group of units sharing a row, wrapped onto the rows the
+    /// units span where the plane's later units hold what its first ones do.
+    fn unit_row(#[comptime] run: LaneRun) -> u32 {
+        let row = UNIT_POS_PLANE / comptime!(run.map.units_per_row as u32);
+        if run.map.duplicated() {
+            row % comptime!(run.map.rows_spanned as u32)
+        } else {
+            row
         }
     }
 }
