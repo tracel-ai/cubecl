@@ -627,10 +627,15 @@ mod tests {
         assert_eq!(pool.view().report().unmapped_page_count, 1);
     }
 
-    /// A pool holding no page is not pinned, and has no guarded page.
+    /// A pool holding no page is not pinned.
     #[test_log::test]
     fn a_pool_without_pages_is_not_pinned() {
         assert!(!pool().view().is_pinned());
+    }
+
+    /// A pool holding no page has no guarded page.
+    #[test_log::test]
+    fn a_pool_without_pages_has_no_guarded_page() {
         assert!(!pool().view().has_guarded_page());
     }
 

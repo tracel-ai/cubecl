@@ -124,7 +124,7 @@ impl ArenaReserver {
         self.sizing.fit(size_bytes, self.current_page_size) == Fit::Fits
     }
 
-    /// Whether a graph guards a page of the current pool or of an outdated one.
+    /// Whether a graph guards any page the arena holds, outdated pools included.
     pub fn has_guarded_page(&self) -> bool {
         core::iter::once(self.current())
             .chain(self.outdated())

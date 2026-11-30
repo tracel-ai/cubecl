@@ -12,7 +12,7 @@ use crate::{
     logging::ServerLogger,
     memory_management::{
         AllocationKind, ErrorGraph, ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration,
-        MemoryManagement, MemoryManagementOptions, MemoryPoolKind, PageUpdate,
+        MemoryManagement, MemoryManagementOptions, MemoryPoolKind, MemoryPoolReport, PageUpdate,
         relocation::{
             HostRelocationCopier, RelocationCopier, RelocationNeed, RelocationReason, StorageCopy,
         },
@@ -69,21 +69,26 @@ struct Pool {
 /// outdated ones included — and how many of those are outdated.
 fn pool(memory: &MemoryManagement<BytesStorage>) -> Pool {
     let report = memory.memory_report().dynamic;
-    let current = report
-        .iter()
-        .find_map(|pool| match pool.kind {
-            MemoryPoolKind::Adaptive {
-                page_size,
-                outdated_pages,
-            } => Some((page_size, outdated_pages)),
-            _ => None,
-        })
-        .expect("the layer should carve allocations from adaptive pages");
+    let MemoryPoolKind::Adaptive {
+        page_size,
+        outdated_pages,
+    } = arena_report(&report).kind
+    else {
+        unreachable!("the arena's report is adaptive");
+    };
     Pool {
-        page_size: current.0,
+        page_size,
         pages: report.iter().map(|pool| pool.page_count).sum(),
-        outdated: current.1,
+        outdated: outdated_pages,
     }
+}
+
+/// The report of the arena's current pool, among the dynamic pools' `reports`.
+fn arena_report(reports: &[MemoryPoolReport]) -> &MemoryPoolReport {
+    reports
+        .iter()
+        .find(|pool| matches!(pool.kind, MemoryPoolKind::Adaptive { .. }))
+        .expect("the layer should carve allocations from adaptive pages")
 }
 
 fn reserve(memory: &mut MemoryManagement<BytesStorage>, size: u64) -> ManagedMemoryHandle {
@@ -356,17 +361,6 @@ fn small_eager_work_takes_no_kept_apart_room_while_the_small_pool_is_unpinned() 
     );
 }
 
-/// How many pages the arena's current pool holds.
-fn arena_pages(memory: &MemoryManagement<BytesStorage>) -> u64 {
-    memory
-        .memory_report()
-        .dynamic
-        .iter()
-        .find(|pool| matches!(pool.kind, MemoryPoolKind::Adaptive { .. }))
-        .expect("the layer should carve allocations from adaptive pages")
-        .page_count
-}
-
 /// A transient buffer outside a capture that no page of the separate arena fits opens an
 /// arena page once a graph guards one, but the next recording's kept input does not follow
 /// it there: the graph reading the input would pin that page for its life.
@@ -397,7 +391,7 @@ fn a_transient_eager_page_takes_no_kept_input() {
         graphs.push((input, input_graph, temporary_graph));
     }
 
-    let pages = arena_pages(&memory);
+    let pages = arena_report(&memory.memory_report().dynamic).page_count;
     assert!(
         pages <= 2,
         "eight recordings left {pages} arena pages, one per recording"
