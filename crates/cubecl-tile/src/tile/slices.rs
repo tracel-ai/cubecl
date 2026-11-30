@@ -418,7 +418,7 @@ impl DimensionSlices {
 /// one step for each position along the slice.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Broadcast {
-    /// The cell of the broadcast tile each slice's first position reads.
+    /// The cell of the broadcast tile each slice's first position reads, by the slice (Position).
     pub slice: Vec<usize>,
     /// Cells of the broadcast tile one position along a slice moves: zero where the slices run
     /// along an omitted dimension.

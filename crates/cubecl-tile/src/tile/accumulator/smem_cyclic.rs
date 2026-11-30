@@ -15,7 +15,6 @@ use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, ReadsLines, WriteOnly,
     WritesLines,
@@ -35,6 +34,7 @@ use crate::*;
 /// [`source`]: SmemCyclicAccumulation::source
 #[derive(CubeType)]
 pub struct SmemCyclicAccumulation<A: Numeric> {
+    /// The box's cells, each read and written by its index (Position).
     values: Shared<[A]>,
     /// The box the accumulator was opened over, which every round's sink is shaped like.
     like: Tile,
@@ -71,7 +71,7 @@ pub fn smem_cyclic_accumulation<A: Numeric>(
         width,
         comptime!(Level::copied_by_cube(units)),
         Backing::new_ReadCall(RawCall::of::<Served>(
-            ErasedTensor::<Served, ReadOnly>::of_smem_plain_load::<A, W>(&values),
+            smem_plain_load_source::<A, Served, W>(&values),
         )),
         comptime!(Packing::Plain),
         form.clone(),
@@ -139,9 +139,10 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
             &space,
             width,
             comptime!(Level::copied_by_cube(units)),
-            Backing::new_WriteCall(RawCall::of::<A>(
-                ErasedTensor::<A, WriteOnly>::of_smem_cyclic::<W>(&self.values, round == 0),
-            )),
+            Backing::new_WriteCall(RawCall::of::<A>(smem_cyclic_sink::<A, W>(
+                &self.values,
+                round == 0,
+            ))),
             comptime!(Packing::Plain),
             form.clone(),
             RuntimeMap::integral(form.physical_rank()),
@@ -153,48 +154,33 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     }
 }
 
-/// The erased tensors over a shared buffer of plain values.
-pub trait SmemCyclicSink<E: Numeric> {
-    /// The sink that writes into `values` in lines `W` scalars wide, replacing each cell where
-    /// `first` and adding into it otherwise.
-    fn of_smem_cyclic<W: Size>(_values: &Shared<[E]>, _first: bool) -> ErasedTensor<E, WriteOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_cyclic<W: Size>(
-        _scope: &Scope,
-        values: &<Shared<[E]> as CubeType>::ExpandType,
-        first: NativeExpand<bool>,
-    ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(SmemCyclic::<E, W> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            first,
-            _e: PhantomData,
-        })
-    }
+/// The sink that writes into `values`, a shared buffer of plain values, in lines `W` scalars wide,
+/// replacing each cell where `first` and adding into it otherwise.
+#[cube]
+#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
+fn smem_cyclic_sink<E: Numeric, W: Size>(
+    values: &Shared<[E]>,
+    first: bool,
+) -> ErasedTensor<E, WriteOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemCyclic::<E, W> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        first,
+        _e: PhantomData,
+    }))
 }
 
-impl<E: Numeric> SmemCyclicSink<E> for ErasedTensor<E, WriteOnly> {}
-
-/// The source that loads out of a shared buffer of plain `A`, served as `T`.
-pub trait SmemPlainLoadSource<T: Numeric> {
-    /// The source that loads `values`, cast to `T`, in lines `W` scalars wide.
-    fn of_smem_plain_load<A: Numeric, W: Size>(_values: &Shared<[A]>) -> ErasedTensor<T, ReadOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_plain_load<A: Numeric, W: Size>(
-        _scope: &Scope,
-        values: &<Shared<[A]> as CubeType>::ExpandType,
-    ) -> ErasedTensorExpand<T, ReadOnly> {
-        ErasedTensorExpand::new(SmemPlainLoad::<A, T, W> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            _t: PhantomData,
-        })
-    }
+/// The source that loads `values`, a shared buffer of plain `A`, cast to `T`, in lines `W`
+/// scalars wide.
+#[cube]
+#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
+fn smem_plain_load_source<A: Numeric, T: Numeric, W: Size>(
+    values: &Shared<[A]>,
+) -> ErasedTensor<T, ReadOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemPlainLoad::<A, T, W> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        _t: PhantomData,
+    }))
 }
-
-impl<T: Numeric> SmemPlainLoadSource<T> for ErasedTensor<T, ReadOnly> {}
 
 /// A backing that replaces each cell it is handed, or adds into it, in a shared buffer read in
 /// lines `W` scalars wide: a read and a write, not an atomic, so it declares [`WritesLines`]
@@ -266,7 +252,7 @@ fn cyclic_line<E: Numeric, W: Size>(
 ) {
     #[unroll]
     for j in 0..W::value() {
-        let cell = index * W::value() + j;
+        let cell = line_cell(index, W::value(), j);
         if first {
             values[cell] = value.extract(j);
         } else {
@@ -284,7 +270,7 @@ fn load_plain_line<A: Numeric, T: Numeric, W: Size>(
     let mut line = Vector::<T, W>::empty();
     #[unroll]
     for j in 0..W::value() {
-        line.insert(j, T::cast_from(values[index * W::value() + j]));
+        line.insert(j, T::cast_from(values[line_cell(index, W::value(), j)]));
     }
     line
 }

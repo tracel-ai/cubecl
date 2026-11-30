@@ -21,7 +21,7 @@ pub struct PlanesOutput<A: Numeric> {
     out: Tile,
     merged: ComptimeOption<SmemCyclicAccumulation<A>>,
     /// The dimensions the output lacks that the planes are split along, each with its count of
-    /// planes.
+    /// planes, read in order (Arrival).
     #[cube(comptime)]
     sharing: Vec<(Dimension, usize)>,
 }

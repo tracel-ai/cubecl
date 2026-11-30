@@ -18,13 +18,12 @@ use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
 use crate::{Field, FieldDecode, Packing};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,
 };
 
 /// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits.
-#[cube]
+#[cube(harness)]
 pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
     #[comptime] field: Field,
@@ -51,7 +50,7 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
 }
 
 /// The `NF` values starting at `offset` of one stored line, read as `packing` lays them.
-#[cube]
+#[cube(harness)]
 pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
@@ -108,7 +107,7 @@ fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
 /// field's grid, so a code reads back as the value it packs: an integer already rounded and in
 /// range, a float code already clamped to the format's range, a scale already rounded to its
 /// dtype. A placed float code is written as the value it stands for, as any float code is.
-#[cube]
+#[cube(harness)]
 pub fn pack_line<NQ: Size, NF: Size>(
     values: Vector<f32, NF>,
     #[comptime] field: Field,
@@ -135,7 +134,7 @@ pub fn pack_line<NQ: Size, NF: Size>(
 
 /// `line` with the `NF` values starting at its `offset` written as `packing` lays them, the
 /// mirror of [`values_at`]: a packed line's fields there are taken to be zero, and are set.
-#[cube]
+#[cube(harness)]
 pub fn place_at<I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     values: Vector<f32, NF>,
@@ -190,7 +189,7 @@ fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
 }
 
 /// Each of `values` as the code `field` stores it, in the low bits: what [`pack_line`] packs.
-#[cube]
+#[cube(harness)]
 fn codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] field: Field) -> Vector<u32, NF> {
     match field.decode() {
         // Two's complement; the field keeps the low bits.
@@ -466,7 +465,7 @@ fn unpack_placed_byte_line<F: Numeric, NQ: Size, NF: Size>(
 }
 
 /// One `f16` bit pattern decoded to `f32` in integer arithmetic; high bits are ignored.
-#[cube]
+#[cube(harness)]
 fn f16_bits_to_f32(bits: u32) -> f32 {
     let sign = (bits & 0x8000u32) << 16u32;
     let exponent = (bits >> 10u32) & 0x1fu32;
@@ -486,7 +485,7 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
 /// One finite `f32` on `f16`'s grid, given as its bits, as the `f16` bit pattern in integer
 /// arithmetic, the mirror of [`f16_bits_to_f32`]: a device without `f16` arithmetic has no
 /// `f16` to reinterpret, and casting to one there keeps the `f32`.
-#[cube]
+#[cube(harness)]
 fn f32_bits_to_f16(bits: u32) -> u32 {
     let sign = (bits >> 16u32) & 0x8000u32;
     let exponent = (bits >> 23u32) & 0xffu32;
@@ -552,17 +551,11 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a
     }
 }
 
+#[cube]
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
     /// This view as a plain [`View`] of served values.
     pub fn view(self) -> View<'a, Vector<F, NF>, C> {
-        unexpanded!()
-    }
-
-    pub fn __expand_view(
-        scope: &Scope,
-        this: PackedViewExpand<'a, NQ, F, NF, C>,
-    ) -> ViewExpand<'a, Vector<F, NF>, C> {
-        this.__expand_view_method(scope)
+        intrinsic!(|scope| ViewExpand::new(scope, self))
     }
 }
 
@@ -585,10 +578,6 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         words: NativeExpand<Vector<u32, NQ>>,
     ) -> NativeExpand<Vector<F, NF>> {
         unpack_line::expand::<F, NQ, NF>(scope, words, self.field)
-    }
-
-    pub fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, Vector<F, NF>, C> {
-        ViewExpand::new(scope, self)
     }
 }
 
@@ -692,5 +681,193 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         _pos: C::ExpandType,
     ) {
         panic!("PackedView: a tensor map cannot unpack on the fly")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    const Q8S: Field = Field::Quant(QuantValue::Q8S);
+    const Q4S: Field = Field::Quant(QuantValue::Q4S);
+    const INDEX4: Field = Field::Index { bits: 4 };
+
+    /// A normal `f16` of either sign, and one with bits above its own, which are ignored.
+    #[test]
+    fn a_normal_f16_widens_to_its_value() {
+        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0x3C00), 1.0);
+        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xC000), -2.0);
+        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xFFFF_3C00), 1.0);
+    }
+
+    #[test]
+    fn a_subnormal_f16_widens_to_its_value() {
+        assert_eq!(
+            f16_bits_to_f32::harness::<TestRuntime>(0x0001),
+            2f32.powi(-24)
+        );
+    }
+
+    #[test]
+    fn an_infinite_or_nan_f16_stays_one() {
+        assert_eq!(
+            f16_bits_to_f32::harness::<TestRuntime>(0x7C00),
+            f32::INFINITY
+        );
+        assert!(f16_bits_to_f32::harness::<TestRuntime>(0xFE00).is_nan());
+    }
+
+    /// A normal value of either sign, and the largest finite `f16`.
+    #[test]
+    fn a_normal_f32_narrows_to_its_f16_bits() {
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(1.0f32.to_bits()),
+            0x3C00
+        );
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>((-2.0f32).to_bits()),
+            0xC000
+        );
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(65504.0f32.to_bits()),
+            0x7BFF
+        );
+    }
+
+    /// Below `2^-14` an `f16` is a whole number of `2^-24`.
+    #[test]
+    fn a_value_below_the_normal_f16_range_narrows_to_a_subnormal() {
+        let smallest = 2f32.powi(-24).to_bits();
+        let three_of_2_20 = (-3.0 * 2f32.powi(-20)).to_bits();
+        assert_eq!(f32_bits_to_f16::harness::<TestRuntime>(smallest), 0x0001);
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(three_of_2_20),
+            0x8030
+        );
+    }
+
+    #[test]
+    fn a_signed_integer_code_is_its_twos_complement() {
+        let codes = codes_of::harness::<TestRuntime, Const<2>>(&[-1.0, 5.0], Q8S);
+        assert_eq!(codes, [u32::MAX, 5]);
+    }
+
+    #[test]
+    fn an_index_code_is_its_value() {
+        let codes = codes_of::harness::<TestRuntime, Const<2>>(&[3.0, 15.0], INDEX4);
+        assert_eq!(codes, [3, 15]);
+    }
+
+    #[test]
+    fn a_half_code_is_its_bits() {
+        let f16 = codes_of::harness::<TestRuntime, Const<1>>(&[1.0], Field::Float(FloatKind::F16));
+        let bf16 =
+            codes_of::harness::<TestRuntime, Const<1>>(&[1.0], Field::Float(FloatKind::BF16));
+        assert_eq!(f16, [0x3C00]);
+        assert_eq!(bf16, [0x3F80]);
+    }
+
+    /// Eight 4-bit codes to a word, the first in its low bits, a negative one its low bits alone.
+    #[test]
+    fn a_line_packs_its_first_value_into_the_low_bits() {
+        let words = pack_line::harness::<TestRuntime, Const<1>, Const<8>>(
+            &[1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0],
+            Q4S,
+        );
+        assert_eq!(words, [0x7000_82F1]);
+    }
+
+    /// A line of four 8-bit values over two words fills two fields of each.
+    #[test]
+    fn a_line_spread_over_words_fills_each_from_its_low_bits() {
+        let words =
+            pack_line::harness::<TestRuntime, Const<2>, Const<4>>(&[1.0, 2.0, 3.0, 4.0], Q8S);
+        assert_eq!(words, [0x0201, 0x0403]);
+    }
+
+    #[test]
+    fn a_signed_integer_field_unpacks_sign_extended() {
+        let values =
+            unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0x7000_82F1], Q4S);
+        assert_eq!(values, [1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0]);
+    }
+
+    #[test]
+    fn an_index_field_unpacks_unsigned() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0xF1], INDEX4);
+        assert_eq!(values, [1.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// `e2m1` codes `7` (`6.0`) and `0xA` (`-1.0`), decoded in software.
+    #[test]
+    fn an_e2m1_field_unpacks_to_its_values() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(
+            &[0xA7],
+            Field::Quant(QuantValue::E2M1),
+        );
+        assert_eq!(values, [6.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// `e4m3` codes `0x38` (`1.0`), `0x40` (`2.0`) and `0xB8` (`-1.0`), decoded from their bits.
+    #[test]
+    fn an_fp8_field_unpacks_to_its_values() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<4>>(
+            &[0x00B8_4038],
+            Field::Fp8(Fp8Format::E4M3),
+        );
+        assert_eq!(values, [1.0, 2.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_half_field_unpacks_to_its_values() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<2>>(
+            &[0xC000_3C00],
+            Field::Float(FloatKind::F16),
+        );
+        assert_eq!(values, [1.0, -2.0]);
+    }
+
+    #[test]
+    fn plain_values_are_read_from_their_offset() {
+        let values = values_at::harness::<TestRuntime, f32, u32, Const<4>, Const<2>>(
+            &[1, 2, 3, 4],
+            2,
+            Packing::Plain,
+        );
+        assert_eq!(values, [3.0, 4.0]);
+    }
+
+    #[test]
+    fn packed_values_are_read_from_the_fields_at_their_offset() {
+        let values = values_at::harness::<TestRuntime, f32, u32, Const<1>, Const<2>>(
+            &[0x0403_0201],
+            2,
+            Packing::Packed { field: Q8S },
+        );
+        assert_eq!(values, [3.0, 4.0]);
+    }
+
+    #[test]
+    fn plain_values_are_placed_at_their_offset() {
+        let line = place_at::harness::<TestRuntime, u32, Const<4>, Const<2>>(
+            &[0, 0, 0, 0],
+            &[5.0, 6.0],
+            1,
+            Packing::Plain,
+        );
+        assert_eq!(line, [0, 5, 6, 0]);
+    }
+
+    #[test]
+    fn packed_values_are_placed_into_the_fields_at_their_offset() {
+        let line = place_at::harness::<TestRuntime, u32, Const<1>, Const<2>>(
+            &[0x0201],
+            &[3.0, 4.0],
+            2,
+            Packing::Packed { field: Q8S },
+        );
+        assert_eq!(line, [0x0403_0201]);
     }
 }

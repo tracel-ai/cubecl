@@ -27,6 +27,7 @@ use crate::{Carrier, Monoid};
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopValues<E: Numeric, N: Size, K: Size> {
+    /// The kept values, best first, by their slot (Position).
     values: Array<Vector<E, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,

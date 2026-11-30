@@ -35,8 +35,9 @@ impl Semiring {
     }
 }
 
-/// `semiring.step(a, b, acc)`, the pair [`Monoid::combine`] documents.
+// Written by hand: a comptime-only type has no `{Name}Expand` for `#[cube]` to target.
 impl Semiring {
+    /// `acc + (lhs * rhs)` under this semiring, the pair [`Monoid::combine`] documents.
     pub fn step<T: Carrier + CubePrimitive>(self, lhs: T, rhs: T, acc: T) -> T {
         Semiring::step_of::<T>(lhs, rhs, acc, self)
     }

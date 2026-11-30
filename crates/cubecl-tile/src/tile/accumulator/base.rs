@@ -107,6 +107,33 @@ pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
     planes
 }
 
+/// The cells one plane holds of a shared buffer laid out as one window per plane, as `PLANE_POS`
+/// indexes them ([`plane_windows`]): `[start, end)`.
+#[derive(CubeType, Clone, Copy)]
+pub struct PlaneCells {
+    /// The plane's first cell.
+    pub start: usize,
+    /// The cell past the plane's last.
+    pub end: usize,
+}
+
+/// The cells plane `plane` holds of a shared buffer of windows `stride` cells apart: the first
+/// `cells` of its own window.
+#[cube]
+pub fn plane_cells(plane: u32, #[comptime] stride: usize, #[comptime] cells: usize) -> PlaneCells {
+    let start = plane.cast::<usize>() * stride;
+    PlaneCells {
+        start,
+        end: start + cells,
+    }
+}
+
+/// The cell lane `lane` of line `line` lies at, in a shared buffer of lines `width` cells wide.
+#[cube]
+pub fn line_cell(line: usize, #[comptime] width: usize, #[comptime] lane: usize) -> usize {
+    line * width + lane
+}
+
 /// The planes `level` multiplies the cube's by, cutting `handed`: a plane order's planes, a unit
 /// cube's, or the instances it distributes times the planes each holds; one for any other level.
 fn level_planes(level: &Level, handed: &Space) -> usize {
@@ -236,20 +263,20 @@ fn partition_with_scratch<Served: Numeric>(
         &this.placement().space,
         &this.placement().levels
     ));
-    let plane = PLANE_POS.cast::<usize>() * (cells * slots);
+    let plane = plane_cells(PLANE_POS, comptime!(cells * slots), cells);
     let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
     // Each fragment carries its own slot, so drain order doesn't matter.
     let mut frags = Sequence::<PlaneTile>::new();
     #[unroll]
     for i in 0..tiles {
-        let start = plane + (cells * scratch.slot_of(i, tiles));
+        let start = plane.start + (cells * scratch.slot_of(i, tiles));
         let slot = shared.clone().map(|s| &s[start..start + cells]);
         frags.push(p.fragments().index(i).clone().with_scratch(slot));
     }
     Tile::from_parts(
         TileKind::new_PlanePartition(p.with_scratch(
             frags,
-            Raw::<SharedSlice>::of::<Served>(shared.clone().map(|s| &s[plane..plane + cells])),
+            Raw::<SharedSlice>::of::<Served>(shared.clone().map(|s| &s[plane.start..plane.end])),
             scratch,
         )),
         this.carried_scales().clone(),
@@ -1030,6 +1057,7 @@ const ROOT_PLACE: usize = 0;
 /// at every leaf, and the chunks its fragments are dealt into, a whole drain one.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct DrainDescent {
+    /// The levels below the sum, outermost first, each read at its depth (Position).
     pub levels: Vec<Level>,
     pub pass: DrainPass,
     pub chunk_count: usize,

@@ -172,12 +172,14 @@ pub fn placed_axis(projection: &Projection, dimension: Dimension) -> Option<usiz
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct IndexTable {
+    /// The table's entries, read at a position (Position).
     entries: Box<[u32]>,
-    /// The table's stride along each key, in entries.
+    /// The table's stride along each key, in entries, by the key's position (Position).
     strides: Coords<u32>,
     #[cube(comptime)]
     indexing: Indexing,
-    /// The table's axes, in order.
+    /// The table's axes, in order: read by position (Position) and searched for a cut key
+    /// (Membership).
     #[cube(comptime)]
     keys: Vec<Dimension>,
     /// Whether the entry is read and the window placed: a placed table is never read again.
@@ -216,29 +218,25 @@ impl IndexTable {
     /// along the one key, or `0` for the first.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
     pub fn run_ending_at(&self, at: u32) -> (u32, u32) {
-        let stride = self.strides.at(0usize);
-        let previous = self.entry_at(at.max_with(stride).minus(stride));
-        (select(at == 0u32, 0u32, previous), self.entry_at(at))
+        let run = run_entries(at, self.strides.at(0usize), self.entries.len() as u32);
+        let start = self.entries[run.start.cast::<usize>()];
+        (
+            select(at == 0u32, 0u32, start),
+            self.entries[run.end.cast::<usize>()],
+        )
     }
 
     /// Where the entry of `step`'s tile of the keys lies in the table.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
     pub fn position(&self, step: &Step) -> u32 {
-        let mut at = 0u32;
-        #[unroll]
-        for i in 0..comptime!(self.keys.len()) {
-            let key = comptime!(self.keys[i]);
-            at = at.plus(step.coord(key).cast::<u32>().times(self.strides.at(i)));
-        }
-        at
+        entry_position(step, comptime!(self.keys.as_slice()), &self.strides)
     }
 
     /// The entry at `at`, or the table's last past it: the table is device data a launch sized,
     /// and a read past it would land outside the buffer.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
     pub fn entry_at(&self, at: u32) -> u32 {
-        let last = (self.entries.len() as u32).max_with(1u32).minus(1u32);
-        self.entries[at.min_with(last).cast::<usize>()]
+        self.entries[clamped_position(at, self.entries.len() as u32).cast::<usize>()]
     }
 
     /// This table with its entry read and placed, `in_range` saying whether the entry named a
@@ -268,29 +266,72 @@ fn first_entry() -> u32 {
     0u32
 }
 
-pub fn expand_indexed_at(this: TileExpand, scope: &Scope, step: &StepExpand) -> TileExpand {
-    let TileKindExpand::Memory(memory) = &this.kind() else {
-        return this;
-    };
-    let ComptimeOptionExpand::Some(table) = &memory.index() else {
-        return this;
-    };
-    let cuts = |key: &Dimension| step.level.count(*key).is_some();
-    if table.placed || !table.keys.iter().any(cuts) {
-        return this;
-    }
-    assert!(
-        table.keys.iter().all(cuts),
-        "{}",
-        Decline::IndexKeysCutApart(table.keys.clone())
-    );
-    let at = table.__expand_position_method(scope, step);
-    read_index(this, scope, at)
+/// `at` among `len` positions, or the last of them past their end: where a read of a table entry
+/// or a coordinate past what holds it lands. Zero positions read the first.
+#[cube(harness)]
+fn clamped_position(at: u32, len: u32) -> u32 {
+    at.min_with(len.max_with(1u32).minus(1u32))
 }
 
-pub fn expand_indexed_whole(this: TileExpand, scope: &Scope) -> TileExpand {
-    let at = first_entry::expand(scope);
-    read_index(this, scope, at)
+/// Where a table reads the entries bounding the run whose end is the entry at a position.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq)]
+#[cube(harness)]
+pub struct RunEntries {
+    /// The entry one `stride` before the end, where the run starts: the first entry for a run
+    /// at the first position, whose start is no entry at all.
+    pub start: u32,
+    /// The entry where the run ends.
+    pub end: u32,
+}
+
+/// The entries bounding the run whose end is the entry at `at` of a table of `entries` entries,
+/// `stride` apart along its one key.
+#[cube(harness)]
+fn run_entries(at: u32, stride: u32, entries: u32) -> RunEntries {
+    RunEntries {
+        start: clamped_position(at.max_with(stride).minus(stride), entries),
+        end: clamped_position(at, entries),
+    }
+}
+
+/// Where the entry of `step`'s tile of `keys` lies in a table `strides` apart along each of them.
+#[cube]
+#[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
+fn entry_position(step: &Step, #[comptime] keys: &[Dimension], strides: &Coords<u32>) -> u32 {
+    let mut at = 0u32;
+    #[unroll]
+    for i in 0..keys.len() {
+        let key = comptime!(keys[i]);
+        at = at.plus(step.coord(key).cast::<u32>().times(strides.at(i)));
+    }
+    at
+}
+
+/// [`Tile::indexed_at`].
+#[cube]
+pub fn indexed_at(this: Tile, step: &Step) -> Tile {
+    intrinsic!(|scope| {
+        let Some(table) = held_table(&this) else {
+            return this;
+        };
+        let cuts = |key: &Dimension| step.level.count(*key).is_some();
+        if table.placed || !table.keys.iter().any(cuts) {
+            return this;
+        }
+        assert!(
+            table.keys.iter().all(cuts),
+            "{}",
+            Decline::IndexKeysCutApart(table.keys.clone())
+        );
+        let at = table.__expand_position_method(scope, step);
+        read_index::expand(scope, this, at)
+    })
+}
+
+/// [`Tile::indexed_whole`].
+#[cube]
+pub fn indexed_whole(this: Tile) -> Tile {
+    read_index(this, first_entry())
 }
 
 /// The table `this` holds, where it is a memory window that holds one.
@@ -305,17 +346,20 @@ fn held_table(this: &TileExpand) -> Option<&IndexTableExpand> {
 }
 
 /// This tile placed by the entry at `at` of the table it holds, which is then read.
-fn read_index(this: TileExpand, scope: &Scope, at: NativeExpand<u32>) -> TileExpand {
-    let Some(table) = held_table(&this) else {
-        unreachable!("only a tile holding a table reads it")
-    };
-    let table = table.clone();
-    let (placed, in_range) = match table.indexing {
-        Indexing::Coordinate(dimension) => placed_at_entry(&this, scope, &table, at, dimension),
-        Indexing::Run(dimension) => placed_within_run(&this, scope, &table, at, dimension),
-    };
-    let read = table.__expand_read_in_range_method(scope, in_range);
-    placed.__expand_with_index_method(scope, read)
+#[cube]
+fn read_index(this: Tile, at: u32) -> Tile {
+    intrinsic!(|scope| {
+        let Some(table) = held_table(&this) else {
+            unreachable!("only a tile holding a table reads it")
+        };
+        let table = table.clone();
+        let (placed, in_range) = match table.indexing {
+            Indexing::Coordinate(dimension) => placed_at_entry(&this, scope, &table, at, dimension),
+            Indexing::Run(dimension) => placed_within_run(&this, scope, &table, at, dimension),
+        };
+        let read = table.__expand_read_in_range_method(scope, in_range);
+        placed.__expand_with_index_method(scope, read)
+    })
 }
 
 /// This tile placed at the coordinate the entry at `at` names along `dimension`, and whether it
@@ -352,16 +396,17 @@ fn placed_within_run(
     )
 }
 
-pub fn expand_with_index(
-    mut this: TileExpand,
-    _scope: &Scope,
-    table: IndexTableExpand,
-) -> TileExpand {
-    match this.kind_mut() {
-        TileKindExpand::Memory(memory) => memory.set_index(ComptimeOptionExpand::Some(table)),
-        _ => panic!("{}", Decline::IndexOfAStatedLayout),
-    }
-    this
+/// [`Tile::with_index`].
+#[cube]
+pub fn with_index(this: Tile, table: IndexTable) -> Tile {
+    intrinsic!(|_| {
+        let mut this = this;
+        match this.kind_mut() {
+            TileKindExpand::Memory(memory) => memory.set_index(ComptimeOptionExpand::Some(table)),
+            _ => panic!("{}", Decline::IndexOfAStatedLayout),
+        }
+        this
+    })
 }
 
 /// Whether `coord`, an entry naming a coordinate along `dimension`, lies within the dimension.
@@ -390,7 +435,7 @@ fn clamped(this: &Tile, #[comptime] dimension: Dimension, coord: u32) -> u32 {
     if zero {
         coord
     } else {
-        coord.min_with(memory.window().bound.at(p).max_with(1u32).minus(1u32))
+        clamped_position(coord, memory.window().bound.at(p))
     }
 }
 
@@ -486,14 +531,18 @@ pub fn run_dimension(this: &TileExpand) -> Option<Dimension> {
         .and_then(|table| table.indexing.run_dimension())
 }
 
-pub fn expand_inside_run(this: &TileExpand, _scope: &Scope) -> TileExpand {
-    let mut tile = this.clone();
-    if let TileKindExpand::Memory(memory) = tile.kind_mut()
-        && memory.access().overhang == Overhang::Run
-    {
-        memory.access_mut().overhang = Overhang::Fits;
-    }
-    tile
+/// [`Tile::inside_run`].
+#[cube]
+pub fn inside_run(this: &Tile) -> Tile {
+    intrinsic!(|_| {
+        let mut tile = this.clone();
+        if let TileKindExpand::Memory(memory) = tile.kind_mut()
+            && memory.access().overhang == Overhang::Run
+        {
+            memory.access_mut().overhang = Overhang::Fits;
+        }
+        tile
+    })
 }
 
 #[cube]
@@ -518,12 +567,14 @@ pub fn expand_runs_along(this: &MemoryExpand, p: usize) -> bool {
     }
 }
 
-pub fn expand_stage_operand(this: &TileExpand, scope: &Scope) -> StageOperand {
-    StageOperand {
+/// [`Tile::stage_operand`].
+#[cube]
+pub fn stage_operand(this: &Tile) -> comptime_type!(StageOperand) {
+    intrinsic!(|scope| StageOperand {
         delivery: this.clone().__expand_delivery_method(scope),
         space: this.placement().space.clone(),
         keys: this.pending_keys(),
-    }
+    })
 }
 
 pub fn pending_keys(this: &TileExpand) -> Vec<Dimension> {
@@ -533,17 +584,24 @@ pub fn pending_keys(this: &TileExpand) -> Vec<Dimension> {
         .unwrap_or_default()
 }
 
-pub fn expand_shaped_for(this: &TileExpand, _scope: &Scope, level: Level) -> TileExpand {
-    let Some(table) = held_table(this) else {
-        return this.clone();
-    };
+/// [`Tile::shaped_for`].
+#[cube]
+pub fn shaped_for(this: &Tile, #[comptime] level: Level) -> Tile {
+    intrinsic!(|_| match coordinate_placed_where_cut(this, &level) {
+        Some(dimension) => one_wide(this, dimension),
+        None => this.clone(),
+    })
+}
+
+/// The dimension the table `this` holds places a coordinate along, where `level` cuts the keys of
+/// that table and it is not read yet.
+fn coordinate_placed_where_cut(this: &TileExpand, level: &Level) -> Option<Dimension> {
+    let table = held_table(this)?;
     let Indexing::Coordinate(dimension) = table.indexing else {
-        return this.clone();
+        return None;
     };
-    if table.placed || !table.keys.iter().any(|key| level.count(*key).is_some()) {
-        return this.clone();
-    }
-    one_wide(this, dimension)
+    let cut = table.keys.iter().any(|key| level.count(*key).is_some());
+    (!table.placed && cut).then_some(dimension)
 }
 
 /// This tile's place, and its spanning scales', one wide along `dimension`; its window unmoved.
@@ -562,6 +620,45 @@ fn one_wide(this: &TileExpand, dimension: Dimension) -> TileExpand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_position_among_the_positions_is_kept() {
+        assert_eq!(clamped_position::harness::<TestRuntime>(0, 5), 0);
+        assert_eq!(clamped_position::harness::<TestRuntime>(4, 5), 4);
+    }
+
+    #[test]
+    fn a_position_past_the_positions_lands_on_the_last() {
+        assert_eq!(clamped_position::harness::<TestRuntime>(5, 5), 4);
+        assert_eq!(clamped_position::harness::<TestRuntime>(9, 5), 4);
+    }
+
+    #[test]
+    fn no_positions_land_on_the_first() {
+        assert_eq!(clamped_position::harness::<TestRuntime>(3, 0), 0);
+    }
+
+    #[test]
+    fn a_run_starts_at_the_entry_one_stride_before_its_end() {
+        let run = run_entries::harness::<TestRuntime>(6, 3, 9);
+        assert_eq!(run, RunEntries { start: 3, end: 6 });
+    }
+
+    /// The first run has no entry before it; it reads the first entry, which the table then
+    /// ignores for a start of zero.
+    #[test]
+    fn the_first_run_starts_at_the_first_entry() {
+        let run = run_entries::harness::<TestRuntime>(0, 3, 9);
+        assert_eq!(run, RunEntries { start: 0, end: 0 });
+    }
+
+    #[test]
+    fn a_run_past_the_table_reads_its_last_entry() {
+        let run = run_entries::harness::<TestRuntime>(12, 3, 9);
+        assert_eq!(run, RunEntries { start: 8, end: 8 });
+    }
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

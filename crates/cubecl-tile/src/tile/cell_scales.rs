@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use cubecl::frontend::{AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand};
 use cubecl::ir::Scope;
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 
 use crate::*;
 
@@ -79,22 +78,24 @@ impl CellScales {
             scale.insert(e, T::cast_from(self.at(s, cells.index(e))));
         }
     }
-}
 
-impl CellScales {
     /// How many scales a cell is under.
     fn len(&self) -> comptime_type!(usize) {
-        unexpanded!()
+        intrinsic!(|_| self.scales.len())
     }
 
     /// Whether scale `scale` has one value for all of `cells`.
-    fn broadcasts(&self, _scale: usize, _cells: &Sequence<HeldCell>) -> comptime_type!(bool) {
-        unexpanded!()
+    fn broadcasts(
+        &self,
+        #[comptime] scale: usize,
+        cells: &Sequence<HeldCell>,
+    ) -> comptime_type!(bool) {
+        intrinsic!(|scope| self.read_once_for(scope, scale, cells))
     }
 
     /// Scale `scale` of `cell`.
-    fn at(&mut self, _scale: usize, _cell: &HeldCell) -> f32 {
-        unexpanded!()
+    fn at(&mut self, #[comptime] scale: usize, cell: &HeldCell) -> f32 {
+        intrinsic!(|scope| self.read_scale(scope, scale, cell))
     }
 }
 
@@ -130,7 +131,7 @@ impl CellScalesExpand {
             col: 0u32.into_expand(scope),
             first_unit: Some((0, 0)),
         };
-        self.__expand_at_method(scope, scale, &first);
+        self.read_scale(scope, scale, &first);
     }
 
     /// Whether scale `scale` varies along the rows, and along the columns.
@@ -164,16 +165,8 @@ impl CellScalesExpand {
         }
     }
 
-    fn __expand_len_method(&self, _scope: &Scope) -> usize {
-        self.scales.len()
-    }
-
-    fn __expand_broadcasts_method(
-        &self,
-        scope: &Scope,
-        scale: usize,
-        cells: &SequenceExpand<HeldCell>,
-    ) -> bool {
+    /// Whether every one of `cells` reads one value of scale `scale`, which is then read once.
+    fn read_once_for(&self, scope: &Scope, scale: usize, cells: &SequenceExpand<HeldCell>) -> bool {
         let cells_read = (0..cells.__expand_len_method(scope)).map(|e| {
             let cell = cells.__expand_index_method(scope, e.into_expand(scope));
             self.broadcasting(scope, scale, cell)
@@ -186,7 +179,9 @@ impl CellScalesExpand {
         }
     }
 
-    fn __expand_at_method(
+    /// Scale `scale` of `cell`: read once for every cell it Broadcasts to whose place is known,
+    /// read anew for a cell whose place is not.
+    fn read_scale(
         &mut self,
         scope: &Scope,
         scale: usize,
