@@ -261,7 +261,7 @@ impl FragmentSource {
 /// Which accumulator constructor opened a plane-held sum: the one the kernel calls says what
 /// becomes of the sum, so the rule never needs telling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum OpenedBy {
+pub enum OpenedBy {
     /// [`Tile::accumulator`](crate::Tile::accumulator): a sum drained into an output.
     Accumulator,
     /// [`Tile::stage_accumulator`](crate::Tile::stage_accumulator) and its sibling: a sum
@@ -537,8 +537,8 @@ impl ShapedInstruction {
 /// One transport's call over a leaf: the cell it fills and the depth of the contraction it takes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Call {
-    cell: [usize; 2],
-    depth: usize,
+    pub cell: [usize; 2],
+    pub depth: usize,
 }
 
 impl Call {
@@ -555,8 +555,8 @@ impl Call {
 /// The calls the fragment API and the crate's own transport each offer over a leaf, `[cmma, mma]`:
 /// those that take its whole depth, and those the tile walks along `K` in steps of their own.
 struct Offered {
-    whole: [Option<Call>; 2],
-    walked: [Option<Call>; 2],
+    pub whole: [Option<Call>; 2],
+    pub walked: [Option<Call>; 2],
 }
 
 /// The calls of a product whose `A` is held in fragments of `held`, each an `m × n` cell of a sum
@@ -715,7 +715,7 @@ fn block_scaled(
 
 /// The code a register element of a block-scaled instruction holds: `e2m1x2` two `e2m1`. `None`
 /// for one no stored field holds.
-pub(crate) fn code_of(kind: FloatKind) -> Option<QuantValue> {
+pub fn code_of(kind: FloatKind) -> Option<QuantValue> {
     match kind {
         FloatKind::E2M1x2 | FloatKind::E2M1 => Some(QuantValue::E2M1),
         FloatKind::E4M3 => Some(QuantValue::E4M3),
@@ -815,11 +815,11 @@ pub(crate) mod tests {
     };
     use cubecl::profile::TimingMethod;
 
-    pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-    pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+    pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+    pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     /// A device of 32-unit planes offering no instruction.
-    pub(crate) fn plain() -> DeviceProperties {
+    pub fn plain() -> DeviceProperties {
         let hardware = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
@@ -854,7 +854,7 @@ pub(crate) mod tests {
         device
     }
 
-    pub(crate) fn shape(m: u32, n: u32, k: u32) -> MmaConfig {
+    pub fn shape(m: u32, n: u32, k: u32) -> MmaConfig {
         MmaConfig {
             a_type: F16,
             b_type: F16,
@@ -866,7 +866,7 @@ pub(crate) mod tests {
     }
 
     /// An M2-like device: `simdgroup_matrix` through both transports, `8 × 8 × 8`.
-    pub(crate) fn metal() -> DeviceProperties {
+    pub fn metal() -> DeviceProperties {
         let mut device = plain();
         device.features.matmul.cmma.insert(shape(8, 8, 8));
         device.features.matmul.mma.insert(shape(8, 8, 8));
@@ -874,7 +874,7 @@ pub(crate) mod tests {
     }
 
     /// An sm_80-like device: `wmma`'s three `f16` shapes and the manual `16 × 8 × 16`.
-    pub(crate) fn cuda() -> DeviceProperties {
+    pub fn cuda() -> DeviceProperties {
         let mut device = plain();
         for (m, n, k) in [(16, 16, 16), (32, 8, 16), (8, 32, 16)] {
             device.features.matmul.cmma.insert(shape(m, n, k));
@@ -884,7 +884,7 @@ pub(crate) mod tests {
     }
 
     /// An RDNA-like device: `wmma` and the manual mma both at `16 × 16 × 16`.
-    pub(crate) fn rdna() -> DeviceProperties {
+    pub fn rdna() -> DeviceProperties {
         let mut device = plain();
         device.features.matmul.cmma.insert(shape(16, 16, 16));
         device.features.matmul.mma.insert(shape(16, 16, 16));
@@ -892,7 +892,7 @@ pub(crate) mod tests {
     }
 
     /// A target whose `A` and accumulator lie alike, as on CUDA and Metal.
-    pub(crate) fn sum_is_next_a() -> TargetProperties {
+    pub fn sum_is_next_a() -> TargetProperties {
         let mut target = TargetProperties::default();
         target.mma.register_layout_a = target.mma.register_layout_acc;
         target.mma.register_copy_count_a = target.mma.register_copy_count_acc;
@@ -900,7 +900,7 @@ pub(crate) mod tests {
     }
 
     /// A target whose `A` lies otherwise than its accumulator, as on RDNA3.
-    pub(crate) fn sum_is_not_next_a() -> TargetProperties {
+    pub fn sum_is_not_next_a() -> TargetProperties {
         let mut target = sum_is_next_a();
         target.mma.register_layout_a = match target.mma.register_layout_acc {
             MatrixLayout::RowMajor => MatrixLayout::ColMajor,
@@ -919,14 +919,14 @@ pub(crate) mod tests {
         target
     }
 
-    pub(crate) fn mma() -> Instruction {
+    pub fn mma() -> Instruction {
         Instruction::Mma {
             io: MmaIo::default(),
             operands: MmaOperands::Plain,
         }
     }
 
-    pub(crate) const HALF: FragmentSource = FragmentSource::Values(F16);
+    pub const HALF: FragmentSource = FragmentSource::Values(F16);
 
     fn picked(
         device: &DeviceProperties,

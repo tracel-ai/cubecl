@@ -5,6 +5,7 @@ use cubecl::prelude::*;
 
 use super::registers;
 use super::scale::Side;
+use crate::ops::matmul::base::contracted_matrix;
 use crate::*;
 
 #[cube]
@@ -12,7 +13,7 @@ impl RegisterData {
     /// `self += lhs · rhs` over the block, one rank-1 update per `K` step, with scales multiplied
     /// in. The block must be opened against the rhs it contracts (width and values a step).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
+    pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
@@ -44,15 +45,10 @@ impl RegisterData {
                     .dimension_at(rhs.placement().space.rank() - 1)
             )
         );
-        comptime!(assert!(
-            contracted_per_step == if lined_along_k { vw } else { 1 },
-            "RegisterData::mma: the block's lines hold {contracted_per_step} partials of a cell but the rhs lines \
-             along {}; open the block against the operands it contracts",
-            if lined_along_k {
-                "the contraction"
-            } else {
-                "the accumulator"
-            }
+        comptime!(assert_partials_follow_rhs(
+            contracted_per_step,
+            vw,
+            lined_along_k
         ));
         comptime!(assert!(
             contracted_per_step == 1 || lw == contracted_per_step,
@@ -74,13 +70,10 @@ impl RegisterData {
         let lhs_dimensions = comptime!(
             MatrixDimensions::new(&lhs.placement().space, mr, kc).unwrap_or_else(|e| panic!("{e}"))
         );
-        let rhs_dimensions = comptime!(if lined_along_k {
-            MatrixDimensions::new(&rhs.placement().space, cols, kc)
+        let rhs_dimensions = comptime!(
+            contracted_matrix(&rhs.placement().space, kc, cols, !lined_along_k)
                 .unwrap_or_else(|e| panic!("{e}"))
-        } else {
-            MatrixDimensions::new(&rhs.placement().space, kc, cols)
-                .unwrap_or_else(|e| panic!("{e}"))
-        });
+        );
 
         let size!(RL) = comptime!(rhs_load.values());
 
@@ -141,7 +134,7 @@ impl RegisterData {
     /// contraction into its cells is one value wide. This block's lines are neighbours along the
     /// columns `rhs` is lined along. `rhs` is read as its values lie: values under scales are
     /// refused, since the contraction would read them without.
-    pub(crate) fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
+    pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         &mut self,
         lhs: &RegisterData,
         rhs: &Tile,
@@ -208,4 +201,19 @@ impl RegisterData {
             }
         }
     }
+}
+
+/// Asserts that a block's cells hold as many partials as the rhs serves along the contraction:
+/// a run where it lines along it, one where it lines along the accumulator.
+fn assert_partials_follow_rhs(contracted_per_step: usize, vw: usize, lined_along_k: bool) {
+    let (partials, along) = if lined_along_k {
+        (vw, "the contraction")
+    } else {
+        (1, "the accumulator")
+    };
+    assert!(
+        contracted_per_step == partials,
+        "RegisterData::mma: the block's lines hold {contracted_per_step} partials of a cell but the rhs lines \
+         along {along}; open the block against the operands it contracts"
+    );
 }

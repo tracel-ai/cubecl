@@ -3,7 +3,7 @@
 use crate::*;
 /// Which factor of a contraction an operand is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Side {
+pub enum Side {
     /// The left factor.
     Lhs,
     /// The right factor.
@@ -13,7 +13,7 @@ pub(crate) enum Side {
 impl Side {
     /// The side a factor spanning `own` takes in a contraction into `out`: the rhs is the one
     /// carrying the output's innermost dimension.
-    pub(crate) fn of(own: &Space, out: &Space) -> Side {
+    pub fn of(own: &Space, out: &Space) -> Side {
         match own.contains(out.dimension_at(out.rank() - 1)) {
             true => Side::Rhs,
             false => Side::Lhs,
@@ -26,7 +26,7 @@ impl Side {
     /// sides their dimensions give them ([`Side::of`]): the left one carrying the output's rows,
     /// the right one its innermost dimension. An instruction that takes its operands by position
     /// would contract each against the other's dimension and drain wrong numbers rather than fail.
-    pub(crate) fn refuse_misplaced(lhs: &Space, rhs: &Space, out: &Space) {
+    pub fn refuse_misplaced(lhs: &Space, rhs: &Space, out: &Space) {
         for (factor, space, side) in [("left", lhs, Side::Lhs), ("right", rhs, Side::Rhs)] {
             assert!(
                 Side::of(space, out) == side,
@@ -42,12 +42,7 @@ impl Side {
 }
 
 /// Refuse scales spanning dimensions only the other operand varies over.
-pub(crate) fn check_scales_ride(
-    side: Side,
-    scales: &Space,
-    output: &Space,
-    dimensions: MatrixDimensions,
-) {
+pub fn check_scales_ride(side: Side, scales: &Space, output: &Space, dimensions: MatrixDimensions) {
     let group = |range: core::ops::Range<usize>| {
         range
             .filter(|&p| scales.contains(output.dimension_at(p)))
@@ -69,7 +64,7 @@ pub(crate) fn check_scales_ride(
 }
 
 /// Refuse a scales operand that reaches its block granularity by dividing a dimension.
-pub(crate) fn check_scales_omit_rather_than_divide(scales: &Projection) {
+pub fn check_scales_omit_rather_than_divide(scales: &Projection) {
     for pa in 0..scales.physical_rank() {
         let divisor = scales.divisor(pa).bound();
         assert!(

@@ -4,11 +4,11 @@
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::ops::contraction::{AccCoords, resolve_nd_coords};
+use crate::ops::contraction::{AccCoords, coord_along, resolve_nd_coords};
 use crate::*;
 
 #[cube]
-pub(crate) fn register_data<Acc: Numeric, In: Numeric>(
+pub fn register_data<Acc: Numeric, In: Numeric>(
     acc: &mut RegisterData,
     input: &Tile,
     #[comptime] acc_space: &Space,
@@ -26,13 +26,30 @@ pub(crate) fn register_data<Acc: Numeric, In: Numeric>(
     // A sum reads its input placed: an `e2m1` value decoded without its lift, which the line's
     // scale carries, one multiply a line rather than one a value.
     if comptime!(monoid == Monoid::Sum) {
-        let placed = input.placed();
-        let packing = placed.packing();
-        let lift = f32::new(comptime!(packing.lift()));
-        register_data_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
+        register_data_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
         register_data_body::<Acc, In, V>(acc, input, acc_space, monoid, f32::new(1.0), false);
     }
+}
+
+/// [`register_data`] reading its input placed.
+#[cube]
+fn register_data_placed<Acc: Numeric, In: Numeric, V: Size>(
+    acc: &mut RegisterData,
+    input: &Tile,
+    #[comptime] acc_space: &Space,
+    #[comptime] monoid: Monoid,
+) {
+    let placed = input.placed();
+    let lift = placed_lift(&placed);
+    register_data_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
+}
+
+/// The lift a value of the `placed` tile is read without, which its line's scale carries.
+#[cube]
+fn placed_lift(placed: &Tile) -> f32 {
+    let packing = placed.packing();
+    f32::new(comptime!(packing.lift()))
 }
 
 #[cube]
@@ -86,7 +103,7 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
 }
 
 #[cube]
-pub(crate) fn memory<Acc: Numeric, In: Numeric>(
+pub fn memory<Acc: Numeric, In: Numeric>(
     acc: &mut Memory,
     input: &Tile,
     #[comptime] acc_space: &Space,
@@ -95,13 +112,23 @@ pub(crate) fn memory<Acc: Numeric, In: Numeric>(
     let size!(V) = input.vector_size();
     // Read placed under a sum, as [`register_data`] does.
     if comptime!(monoid == Monoid::Sum) {
-        let placed = input.placed();
-        let packing = placed.packing();
-        let lift = f32::new(comptime!(packing.lift()));
-        memory_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
+        memory_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
         memory_body::<Acc, In, V>(acc, input, acc_space, monoid, f32::new(1.0), false);
     }
+}
+
+/// [`memory`] reading its input placed.
+#[cube]
+fn memory_placed<Acc: Numeric, In: Numeric, V: Size>(
+    acc: &mut Memory,
+    input: &Tile,
+    #[comptime] acc_space: &Space,
+    #[comptime] monoid: Monoid,
+) {
+    let placed = input.placed();
+    let lift = placed_lift(&placed);
+    memory_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
 }
 
 #[cube]
@@ -216,14 +243,7 @@ fn value_coords(
     #[unroll]
     for p in 0..operand.rank() {
         let dimension = operand.dimension_at(p);
-        let coord = if acc.contains(dimension) {
-            acc_coords.at(acc.position(dimension))
-        } else {
-            match comptime!(reduce.iter().position(|&r| r == dimension)) {
-                Some(pos) => reduce_coords.at(comptime!(pos)),
-                None => 0u32,
-            }
-        };
+        let coord = coord_along(acc, reduce, acc_coords, reduce_coords, dimension);
         out.push(coord);
     }
     out
@@ -274,36 +294,114 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
         // A line lies under one scale (a scaled operand's lines never straddle one), read at
         // its first value; values the tile carries no scales for are read as they are.
         let scaled = comptime!(factor.scaled());
-        if scaled || placed {
-            let scale = if scaled {
-                let at = value_coords(
+        acc_vec = if scaled || placed {
+            scaled_line_step::<Acc, In, V>(
+                acc_vec,
+                in_vec,
+                in_view,
+                in_coords,
+                Vector::<Acc, V>::cast_from(value_scale(
+                    factor,
+                    lift,
                     in_space,
                     acc_space,
-                    &layout.reduce_dimensions,
+                    layout,
                     acc_coords,
                     &reduce_coords,
-                );
-                factor.at_coords(&at, in_space.clone(), comptime!(Guard::Checked)) * lift
-            } else {
-                lift
-            };
-            let scale = Vector::<Acc, V>::cast_from(scale);
-            acc_vec = if comptime!(monoid == Monoid::Sum) {
-                // One fused multiply-add a value; past the edge the value is zero, its identity.
-                Semiring::SumProd.step::<Vector<Acc, V>>(in_vec, scale, acc_vec)
-            } else {
-                let valid = in_view.is_in_bounds(in_coords);
-                let identity = Vector::<Acc, V>::new(Monoid::identity::<Acc>(monoid));
-                monoid.combine::<Vector<Acc, V>>(acc_vec, select(valid, in_vec * scale, identity))
-            };
+                    scaled,
+                )),
+                monoid,
+            )
         } else {
-            acc_vec = monoid.combine::<Vector<Acc, V>>(acc_vec, in_vec);
-        }
+            monoid.combine::<Vector<Acc, V>>(acc_vec, in_vec)
+        };
     }
     monoid.combine::<Acc>(
         seed,
         Monoid::reduce::<Acc, V>(acc_vec, contracted_per_step, monoid),
     )
+}
+
+/// The scale of the value `reduce_coords` brings to the cell at `acc_coords`: its scale times
+/// `lift` where `scaled`, `lift` alone otherwise.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn value_scale(
+    factor: &Factor,
+    lift: f32,
+    #[comptime] in_space: &Space,
+    #[comptime] acc_space: &Space,
+    #[comptime] layout: &ReduceLayout,
+    acc_coords: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    #[comptime] scaled: bool,
+) -> f32 {
+    if scaled {
+        scale_at(
+            factor,
+            in_space,
+            acc_space,
+            layout,
+            acc_coords,
+            reduce_coords,
+        ) * lift
+    } else {
+        lift
+    }
+}
+
+/// The scale `factor` holds for the value `reduce_coords` brings to the cell at `acc_coords`.
+#[cube]
+fn scale_at(
+    factor: &Factor,
+    #[comptime] in_space: &Space,
+    #[comptime] acc_space: &Space,
+    #[comptime] layout: &ReduceLayout,
+    acc_coords: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+) -> f32 {
+    let at = value_coords(
+        in_space,
+        acc_space,
+        &layout.reduce_dimensions,
+        acc_coords,
+        reduce_coords,
+    );
+    factor.at_coords(&at, in_space.clone(), comptime!(Guard::Checked))
+}
+
+/// `acc_vec` combined with the line `in_vec` under `scale`.
+#[cube]
+fn scaled_line_step<Acc: Numeric, In: Numeric, V: Size>(
+    acc_vec: Vector<Acc, V>,
+    in_vec: Vector<Acc, V>,
+    in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
+    in_coords: CoordsDyn,
+    scale: Vector<Acc, V>,
+    #[comptime] monoid: Monoid,
+) -> Vector<Acc, V> {
+    if comptime!(monoid == Monoid::Sum) {
+        // One fused multiply-add a value; past the edge the value is zero, its identity.
+        Semiring::SumProd.step::<Vector<Acc, V>>(in_vec, scale, acc_vec)
+    } else {
+        masked_line_step::<Acc, In, V>(acc_vec, in_vec, in_view, in_coords, scale, monoid)
+    }
+}
+
+/// [`scaled_line_step`] under a monoid whose identity is not zero: past the edge the line is the
+/// identity, whatever scale lies there.
+#[cube]
+fn masked_line_step<Acc: Numeric, In: Numeric, V: Size>(
+    acc_vec: Vector<Acc, V>,
+    in_vec: Vector<Acc, V>,
+    in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
+    in_coords: CoordsDyn,
+    scale: Vector<Acc, V>,
+    #[comptime] monoid: Monoid,
+) -> Vector<Acc, V> {
+    let valid = in_view.is_in_bounds(in_coords);
+    let identity = Vector::<Acc, V>::new(Monoid::identity::<Acc>(monoid));
+    monoid.combine::<Vector<Acc, V>>(acc_vec, select(valid, in_vec * scale, identity))
 }
 
 /// `in_view` at `in_coords`, reading `monoid`'s identity out of bounds. A masked read returns
@@ -316,14 +414,11 @@ fn read_or_identity<In: Numeric, V: Size>(
 ) -> Vector<In, V> {
     match monoid {
         Monoid::Sum => in_view.read(in_coords),
-        Monoid::Prod | Monoid::Max | Monoid::Min => {
-            let valid = in_view.is_in_bounds(in_coords.clone());
-            select(
-                valid,
-                in_view.read(in_coords),
-                Vector::<In, V>::cast_from(Monoid::identity::<In>(monoid)),
-            )
-        }
+        Monoid::Prod | Monoid::Max | Monoid::Min => select(
+            in_view.is_in_bounds(in_coords.clone()),
+            in_view.read(in_coords),
+            Vector::<In, V>::cast_from(Monoid::identity::<In>(monoid)),
+        ),
     }
 }
 
@@ -359,49 +454,120 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
         );
 
         let in_vec = read_or_identity::<In, V>(in_view, in_coords.clone(), monoid);
-        let in_val = if vw <= 1 {
-            in_vec.extract(0usize)
-        } else {
-            let in_component = resolve_reduce_component(
-                in_space,
-                acc_space,
-                &layout.reduce_dimensions,
-                acc_coords,
-                &reduce_coords,
-                vw,
-            );
-            in_vec.extract_dynamic(in_component)
-        };
+        let in_val = in_value::<In, V>(
+            in_vec,
+            in_space,
+            acc_space,
+            layout,
+            acc_coords,
+            &reduce_coords,
+            vw,
+        );
         let in_cast = Acc::cast_from(in_val);
-        let in_cast = if comptime!(factor.scaled()) {
-            let at = value_coords(
-                in_space,
-                acc_space,
-                &layout.reduce_dimensions,
-                acc_coords,
-                &reduce_coords,
-            );
-            in_cast
-                * Acc::cast_from(
-                    factor.at_coords(&at, in_space.clone(), comptime!(Guard::Checked)) * lift,
-                )
-        } else if placed {
-            in_cast * Acc::cast_from(lift)
-        } else {
-            in_cast
-        };
+        let scaled = comptime!(factor.scaled());
+        let in_cast = scaled_value::<Acc>(
+            in_cast,
+            factor,
+            lift,
+            in_space,
+            acc_space,
+            layout,
+            acc_coords,
+            &reduce_coords,
+            scaled,
+            placed,
+        );
         // Past the edge the value is the identity, whatever scale lies there.
-        let in_cast = if comptime!(monoid != Monoid::Sum && (factor.scaled() || placed)) {
-            let valid = in_view.is_in_bounds(in_coords);
-            select(valid, in_cast, Monoid::identity::<Acc>(monoid))
-        } else {
-            in_cast
-        };
+        let in_cast = identity_past_edge::<Acc, In, V>(
+            in_cast,
+            in_view,
+            in_coords,
+            comptime!(monoid != Monoid::Sum && (scaled || placed)),
+            monoid,
+        );
 
         curr_val = monoid.combine::<Acc>(curr_val, in_cast);
     }
 
     curr_val
+}
+
+/// The value of `in_vec` the cell at `acc_coords` reads at `reduce_coords`: its one component
+/// where it is one wide, the component the input's innermost coordinate lands on otherwise.
+#[cube]
+fn in_value<In: Numeric, V: Size>(
+    in_vec: Vector<In, V>,
+    #[comptime] in_space: &Space,
+    #[comptime] acc_space: &Space,
+    #[comptime] layout: &ReduceLayout,
+    acc_coords: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    #[comptime] vw: usize,
+) -> In {
+    if vw <= 1 {
+        in_vec.extract(0usize)
+    } else {
+        in_vec.extract_dynamic(resolve_reduce_component(
+            in_space,
+            acc_space,
+            &layout.reduce_dimensions,
+            acc_coords,
+            reduce_coords,
+            vw,
+        ))
+    }
+}
+
+/// `value` under its scale where it is `scaled` or read `placed`, as it is otherwise.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn scaled_value<Acc: Numeric>(
+    value: Acc,
+    factor: &Factor,
+    lift: f32,
+    #[comptime] in_space: &Space,
+    #[comptime] acc_space: &Space,
+    #[comptime] layout: &ReduceLayout,
+    acc_coords: &Coords<u32>,
+    reduce_coords: &Coords<u32>,
+    #[comptime] scaled: bool,
+    #[comptime] placed: bool,
+) -> Acc {
+    if scaled || placed {
+        value
+            * Acc::cast_from(value_scale(
+                factor,
+                lift,
+                in_space,
+                acc_space,
+                layout,
+                acc_coords,
+                reduce_coords,
+                scaled,
+            ))
+    } else {
+        value
+    }
+}
+
+/// `value`, or `monoid`'s identity where `masks` and `in_coords` lies past the edge.
+#[cube]
+fn identity_past_edge<Acc: Numeric, In: Numeric, V: Size>(
+    value: Acc,
+    in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
+    in_coords: CoordsDyn,
+    #[comptime] masks: bool,
+    #[comptime] monoid: Monoid,
+) -> Acc {
+    if masks {
+        select(
+            in_view.is_in_bounds(in_coords),
+            value,
+            Monoid::identity::<Acc>(monoid),
+        )
+    } else {
+        value
+    }
 }
 
 /// Every cell of a tile over `acc_space`, in order: the dot product of `lhs`'s and `rhs`'s runs
@@ -411,7 +577,7 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
 /// value axis, each line read is summed whole, its components in turn; otherwise each cell reads
 /// one component of each line it meets.
 #[cube]
-pub(crate) fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
+pub fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] acc_space: &Space,
@@ -427,66 +593,114 @@ pub(crate) fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     #[unroll]
     for a in 0..total_acc {
         let acc_coords = Coords::constant(layout.acc_extents.clone()).unravel(comptime!(a as u32));
-        let mut sum = E::from_int(0);
-        if whole_lines {
-            // The innermost run counted in lines: its coordinate is already the line's.
-            let line_extents = comptime!(layout.line_extents(vw));
-            for p in 0..comptime!(layout.kc / vw) {
-                let reduce_coords = Coords::constant(line_extents.clone()).unravel(p.cast::<u32>());
-                let coords = resolve_nd_coords(
-                    &in_space,
-                    acc_space,
-                    &layout.reduce_dimensions,
-                    &acc_coords,
-                    &reduce_coords,
-                    1usize,
-                    AccCoords::Cells,
-                );
-                let (left, right) = (lhs_view.read(coords.clone()), rhs_view.read(coords));
-                #[unroll]
-                for c in 0..vw {
-                    sum += E::cast_from(left.extract(c)) * E::cast_from(right.extract(c));
-                }
-            }
+        let sum = if whole_lines {
+            dot_whole_lines::<E, Lhs, Rhs, V>(
+                &lhs_view,
+                &rhs_view,
+                &in_space,
+                acc_space,
+                &layout,
+                &acc_coords,
+                vw,
+            )
         } else {
-            for p in 0..layout.kc {
-                let reduce_coords =
-                    Coords::constant(layout.reduce_extents.clone()).unravel(p.cast::<u32>());
-                let coords = resolve_nd_coords(
-                    &in_space,
-                    acc_space,
-                    &layout.reduce_dimensions,
-                    &acc_coords,
-                    &reduce_coords,
-                    vw,
-                    AccCoords::Cells,
-                );
-                let component = resolve_reduce_component(
-                    &in_space,
-                    acc_space,
-                    &layout.reduce_dimensions,
-                    &acc_coords,
-                    &reduce_coords,
-                    vw,
-                );
-                let left = E::cast_from(lhs_view.read(coords.clone()).extract_dynamic(component));
-                let right = E::cast_from(rhs_view.read(coords).extract_dynamic(component));
-                sum += left * right;
-            }
-        }
+            dot_components::<E, Lhs, Rhs, V>(
+                &lhs_view,
+                &rhs_view,
+                &in_space,
+                acc_space,
+                &layout,
+                &acc_coords,
+                vw,
+            )
+        };
         cells[a] = sum;
     }
     cells
 }
 
+/// [`dot_cells`]'s cell at `acc_coords` where the run spans the factors' innermost dimension in
+/// whole lines: each line read summed whole, its components in turn.
+#[cube]
+fn dot_whole_lines<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
+    lhs_view: &Masked<'_, Vector<Lhs, V>, CoordsDyn>,
+    rhs_view: &Masked<'_, Vector<Rhs, V>, CoordsDyn>,
+    #[comptime] in_space: &Space,
+    #[comptime] acc_space: &Space,
+    #[comptime] layout: &ReduceLayout,
+    acc_coords: &Coords<u32>,
+    #[comptime] vw: usize,
+) -> E {
+    let mut sum = E::from_int(0);
+    // The innermost run counted in lines: its coordinate is already the line's.
+    let line_extents = comptime!(layout.line_extents(vw));
+    for p in 0..comptime!(layout.kc / vw) {
+        let reduce_coords = Coords::constant(line_extents.clone()).unravel(p.cast::<u32>());
+        let coords = resolve_nd_coords(
+            in_space,
+            acc_space,
+            &layout.reduce_dimensions,
+            acc_coords,
+            &reduce_coords,
+            1usize,
+            AccCoords::Cells,
+        );
+        let (left, right) = (lhs_view.read(coords.clone()), rhs_view.read(coords));
+        #[unroll]
+        for c in 0..vw {
+            sum += E::cast_from(left.extract(c)) * E::cast_from(right.extract(c));
+        }
+    }
+    sum
+}
+
+/// [`dot_cells`]'s cell at `acc_coords` read a component of each line it meets at a time.
+#[cube]
+fn dot_components<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
+    lhs_view: &Masked<'_, Vector<Lhs, V>, CoordsDyn>,
+    rhs_view: &Masked<'_, Vector<Rhs, V>, CoordsDyn>,
+    #[comptime] in_space: &Space,
+    #[comptime] acc_space: &Space,
+    #[comptime] layout: &ReduceLayout,
+    acc_coords: &Coords<u32>,
+    #[comptime] vw: usize,
+) -> E {
+    let mut sum = E::from_int(0);
+    for p in 0..layout.kc {
+        let reduce_coords =
+            Coords::constant(layout.reduce_extents.clone()).unravel(p.cast::<u32>());
+        let coords = resolve_nd_coords(
+            in_space,
+            acc_space,
+            &layout.reduce_dimensions,
+            acc_coords,
+            &reduce_coords,
+            vw,
+            AccCoords::Cells,
+        );
+        let component = resolve_reduce_component(
+            in_space,
+            acc_space,
+            &layout.reduce_dimensions,
+            acc_coords,
+            &reduce_coords,
+            vw,
+        );
+        let left = E::cast_from(lhs_view.read(coords.clone()).extract_dynamic(component));
+        let right = E::cast_from(rhs_view.read(coords).extract_dynamic(component));
+        sum += left * right;
+    }
+    sum
+}
+
 /// Comptime bookkeeping: the dimensions of `in_space` contracted against `acc_space`, and extents.
 #[derive(Clone)]
 struct ReduceLayout {
-    reduce_dimensions: Vec<Dimension>,
-    reduce_extents: Vec<usize>,
-    kc: usize,
-    acc_extents: Vec<usize>,
-    total_acc: usize,
+    pub reduce_dimensions: Vec<Dimension>,
+    pub reduce_extents: Vec<usize>,
+    pub kc: usize,
+    pub acc_extents: Vec<usize>,
+    pub total_acc: usize,
 }
 
 impl ReduceLayout {
@@ -548,16 +762,14 @@ fn resolve_reduce_component(
     let in_rank = in_space.rank();
     let fastest_dimension = in_space.dimension_at(in_rank - 1);
     let raw_coord = if acc_space.contains(fastest_dimension) {
-        let pos = acc_space.position(fastest_dimension);
-        acc_coords.at(comptime!(pos))
+        acc_coords.at(comptime!(acc_space.position(fastest_dimension)))
     } else {
-        let pos = comptime!(
+        reduce_coords.at(comptime!(
             reduce_dimensions
                 .iter()
                 .position(|&r| r == fastest_dimension)
                 .unwrap()
-        );
-        reduce_coords.at(comptime!(pos))
+        ))
     };
     raw_coord.remainder(comptime!(width as u32)).cast::<usize>()
 }

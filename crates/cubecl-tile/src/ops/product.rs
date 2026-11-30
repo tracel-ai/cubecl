@@ -77,13 +77,13 @@ fn mul_from<D: Numeric, A: Numeric, B: Numeric>(this: &mut Tile, a: &Tile, b: &T
 #[derive(Clone, Debug)]
 struct GroupWalk {
     /// The dimension a read's values step: the one the broadcast operand's own lines run along.
-    dimension: Dimension,
+    pub dimension: Dimension,
     /// Its position in the destination's box.
-    at: usize,
+    pub at: usize,
     /// Values one read of that operand serves.
-    per_read: usize,
+    pub per_read: usize,
     /// The destination's box in lines, cut at [`at`](Self::at) into groups of one read.
-    groups: Vec<usize>,
+    pub groups: Vec<usize>,
 }
 
 impl GroupWalk {

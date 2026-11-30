@@ -77,19 +77,10 @@ fn reduce_leaf<Acc: Numeric, In: Numeric>(
 
     let space = comptime!(acc.placement().space.clone());
     match acc.kind_mut() {
-        TileKind::Memory(g) => {
-            reduce::memory::<Acc, In>(g, input, &space, monoid);
-        }
-        TileKind::PlaneTile(t) => {
-            reduce_plane_tile::<Acc, In>(t, input, &space, monoid);
-        }
+        TileKind::Memory(g) => reduce::memory::<Acc, In>(g, input, &space, monoid),
+        TileKind::PlaneTile(t) => reduce_plane_tile::<Acc, In>(t, input, &space, monoid),
         TileKind::PlanePartition(p) => {
-            comptime!(assert!(
-                p.m_tiles == 1 && p.n_tiles == 1,
-                "reduce_leaf: a multi-tile partition must be contracted at its partition level"
-            ));
-            let mut t = p.at(0usize, 0usize);
-            reduce_plane_tile::<Acc, In>(&mut t, input, &space, monoid);
+            reduce_one_tile_partition::<Acc, In>(&*p, input, &space, monoid)
         }
         TileKind::TmaGmem(_) => panic!("reduce: a tma source is not an accumulator sink"),
         TileKind::Procedural(_) | TileKind::Lines(_) => {
@@ -106,15 +97,27 @@ fn reduce_plane_tile<Acc: Numeric, In: Numeric>(
     #[comptime] monoid: Monoid,
 ) {
     match tile {
-        PlaneTile::Registers(d) => {
-            reduce::register_data::<Acc, In>(d, input, acc_space, monoid);
-        }
-        PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => {
-            panic!(
-                "reduce: a hardware mma fragment scatters its rows across units in a \
-                 layout the elementwise walk cannot address; reduce into a register, \
-                 Gmem or Smem accumulator instead"
-            );
-        }
+        PlaneTile::Registers(d) => reduce::register_data::<Acc, In>(d, input, acc_space, monoid),
+        PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => panic!(
+            "reduce: a hardware mma fragment scatters its rows across units in a \
+             layout the elementwise walk cannot address; reduce into a register, \
+             Gmem or Smem accumulator instead"
+        ),
     }
+}
+
+/// [`reduce_plane_tile`] into the one tile the partition `p` holds.
+#[cube]
+fn reduce_one_tile_partition<Acc: Numeric, In: Numeric>(
+    p: &PlanePartition,
+    input: &Tile,
+    #[comptime] acc_space: &Space,
+    #[comptime] monoid: Monoid,
+) {
+    comptime!(assert!(
+        p.m_tiles == 1 && p.n_tiles == 1,
+        "reduce_leaf: a multi-tile partition must be contracted at its partition level"
+    ));
+    let mut t = p.at(0usize, 0usize);
+    reduce_plane_tile::<Acc, In>(&mut t, input, acc_space, monoid);
 }
