@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use super::super::super::registers;
+use super::super::super::registers::{self, block_cell};
 use crate::*;
 
 use super::base::{FactorReuse, GatherProblem};
@@ -390,10 +390,10 @@ fn contract_row_by_cell<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
             let base = rhs_reader.map.advance_to(&anchor, &pos, &walk);
             let value = Vector::<E, V>::cast_from(rhs_reader.view.read(base));
             // One semiring step, for the reason [`registers::rank1_update`] gives.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(
+            c[block_cell(i, n, nr)] = semiring.step::<Vector<E, V>>(
                 Vector::<E, V>::cast_from(weight),
                 value,
-                c[i * nr + n],
+                c[block_cell(i, n, nr)],
             );
         }
     }
@@ -451,7 +451,8 @@ fn contract_row_by_tap<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
                 n as u32,
             )));
             // One semiring step, for the reason [`registers::rank1_update`] gives.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(weight, value, c[i * nr + n]);
+            c[block_cell(i, n, nr)] =
+                semiring.step::<Vector<E, V>>(weight, value, c[block_cell(i, n, nr)]);
         }
     }
 }

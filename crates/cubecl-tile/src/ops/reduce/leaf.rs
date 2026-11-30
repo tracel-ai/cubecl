@@ -79,8 +79,10 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     for a in 0..total_acc {
         let acc_coords = Coords::constant(layout.acc_extents.clone()).unravel(comptime!(a as u32));
 
-        let line_idx = a / vector_size;
-        let component_idx = a % vector_size;
+        let LinePosition {
+            line: line_idx,
+            component: component_idx,
+        } = comptime!(LinePosition::of(a, vector_size));
         let seed = data[line_idx].extract(comptime!(component_idx));
 
         let curr_val: Acc = element::<Acc, In, V>(

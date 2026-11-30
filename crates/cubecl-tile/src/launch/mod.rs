@@ -9,6 +9,8 @@ pub(crate) mod binding;
 mod bindings;
 pub(crate) mod decline;
 pub(crate) mod spec;
+#[cfg(test)]
+mod test_launches;
 pub(crate) mod vectorization;
 
 pub use crate::ops::matmul::leaf::memory::gather::LhsVectorMisfit;

@@ -16,6 +16,13 @@ pub struct RegisterBlock {
     pub unroll: bool,
 }
 
+/// The index of the cell at `row`, `col` of a block `col_count` cells wide, its rows laid one
+/// after the other.
+#[cube]
+pub fn block_cell(row: usize, col: usize, #[comptime] col_count: usize) -> usize {
+    row * col_count + col
+}
+
 /// `c += lhs · rhs` over the block, one line of the contraction at a time, each factor times its
 /// scales.
 #[cube]
@@ -46,8 +53,10 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     ));
     let mut b = Array::<Vector<E, V>>::new(nr);
     let width = comptime!(if along_k { contracted_per_step } else { lw });
-    let lines = kc / width;
-    let tail = kc % width;
+    let LinePosition {
+        line: lines,
+        component: tail,
+    } = comptime!(LinePosition::of(kc, width));
     // Constant units let the backend merge an `mr`-row fan-out's repeated line reads into one.
     let fixed = along_k || (component_fanout && lw > 1) || lw == 1;
 
@@ -298,7 +307,7 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
             let values = scaled_where::<E, L>(values, rhs_scales, pos, !scale_sum);
             #[unroll(unroll)]
             for i in 0..mr {
-                let at = i * nr + n;
+                let at = block_cell(i, n, nr);
                 c[at] = run_step::<E, L, V>(
                     c[at],
                     a[i],
@@ -428,7 +437,8 @@ fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size,
         #[unroll(unroll)]
         for n in 0..nr {
             // A single fma; `+= a * b` would lower to a mul and a dependent add.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(a, b[n], c[i * nr + n]);
+            c[block_cell(i, n, nr)] =
+                semiring.step::<Vector<E, V>>(a, b[n], c[block_cell(i, n, nr)]);
         }
     }
 }
@@ -486,7 +496,7 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
             } else {
                 cell_seed::<E, V, A>(acc, i, n, contracted_per_step, monoid)
             };
-            c[i * nr + n] = units;
+            c[block_cell(i, n, nr)] = units;
         }
     }
     c
@@ -494,7 +504,7 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
 
 /// Whether the sink column `col` is one to read or write: every column unless `guard`, then those
 /// inside the sink's `cols`.
-#[cube]
+#[cube(harness)]
 fn live_column(col: u32, #[comptime] guard: bool, #[comptime] cols: usize) -> bool {
     if guard {
         col < comptime!(cols as u32)
@@ -592,7 +602,7 @@ pub fn commit<E: Numeric, V: Size, A: Size>(
     for i in 0..mr {
         #[unroll(unroll)]
         for n in 0..nr {
-            let cell = c[i * nr + n];
+            let cell = c[block_cell(i, n, nr)];
             if spread > 1 {
                 spread_commit::<E, V, A>(acc, cell, i, n, spread, guard, cols);
             } else {
@@ -641,4 +651,26 @@ fn cell_commit<E: Numeric, V: Size, A: Size>(
         Vector::<E, A>::cast_from(cell)
     };
     acc.commit((i as u32, n as u32), value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn an_unguarded_column_is_live_past_the_sink() {
+        assert!(live_column::harness::<TestRuntime>(9, false, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_inside_the_sink_is_live() {
+        assert!(live_column::harness::<TestRuntime>(7, true, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_at_the_sink_edge_is_not_live() {
+        assert!(!live_column::harness::<TestRuntime>(8, true, 8));
+    }
 }
