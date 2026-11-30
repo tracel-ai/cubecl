@@ -603,7 +603,10 @@ mod tests {
         let space = Space::new(&[(M, 32), (E, 8)]);
         let stacked = Partitioning::new(
             space.clone(),
-            Levels::leaf(&[(M, 16), (E, 4)]).cubes(&[M]).cubes(&[E]).build(),
+            Levels::leaf(&[(M, 16), (E, 4)])
+                .cubes(&[M])
+                .cubes(&[E])
+                .build(),
         );
         let cubecl::prelude::CubeCount::Static(x, y, z) = stacked.cube_count() else {
             panic!("a partitioning's grid is static")
@@ -618,7 +621,10 @@ mod tests {
     /// A batch dimension a level below already cut is handed out a tile at a time.
     #[test]
     fn a_batch_is_cut_at_the_size_below() {
-        let levels = Levels::leaf(&[(M, 16), (B, 2)]).cubes(&[M]).batches(&[B]).build();
+        let levels = Levels::leaf(&[(M, 16), (B, 2)])
+            .cubes(&[M])
+            .batches(&[B])
+            .build();
         assert_eq!(levels[0].tile(B), Some(2));
     }
 

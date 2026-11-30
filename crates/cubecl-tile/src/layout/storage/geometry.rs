@@ -180,7 +180,22 @@ impl Geometry {
     /// Reorder an untiled buffer's trailing labelled axes by stride, keeping leading batch axes in place.
     /// A folded dimension is ordered by its innermost non-singleton axis. Its singleton
     /// pieces move outward, preserving the coordinate order of the remaining pieces.
+    ///
+    /// # Assumptions
+    ///
+    /// The buffer has at least as many axes as `labels` names.
+    ///
+    /// # Panics
+    ///
+    /// Where it has fewer.
     pub fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
+        assert!(
+            labels.len() <= self.rank(),
+            "Geometry::in_stride_order: the buffer should have an axis for each of {} labels, \
+             not {}",
+            labels.len(),
+            self.rank()
+        );
         let batch_axes = self.rank() - labels.len();
         let labelled_axes = || labels.iter().copied().zip(self.axes().skip(batch_axes));
         let mut ordered: Vec<_> = labelled_axes().collect();

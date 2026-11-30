@@ -36,7 +36,6 @@ impl SmemAccumulation {
     }
 }
 
-
 #[cube]
 pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
     let define!(Served) = this.element();

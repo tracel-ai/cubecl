@@ -150,7 +150,6 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     }
 }
 
-
 /// The erased tensors over a shared buffer of plain values.
 pub(crate) trait SmemCyclicSink<E: Numeric> {
     /// The sink that writes into `values` in lines `W` scalars wide, replacing each cell where

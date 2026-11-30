@@ -286,3 +286,61 @@ impl TileSpec {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Monoid;
+
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+
+    const MAX_EDGE: [Option<Boundary>; 2] = [None, Some(Boundary::Identity(Monoid::Max))];
+
+    /// An engine that moves memory to memory fills past the edge with zero, never a max's
+    /// identity.
+    #[test]
+    fn an_identity_edge_moved_memory_to_memory_is_not_servable() {
+        let spec = TileSpec::direct(&[M, K])
+            .delivery(Delivery::AsyncPerUnit)
+            .with_modes(&MAX_EDGE);
+        assert_eq!(
+            spec.servable(),
+            Err(Decline::IdentityEdgePastDelivery(Delivery::AsyncPerUnit))
+        );
+    }
+
+    /// A packed word is not one value, so no value's identity fills it.
+    #[test]
+    fn an_identity_edge_of_packed_values_is_not_servable() {
+        let spec = TileSpec::direct(&[M, K])
+            .packed(Field::Index { bits: 4 })
+            .with_modes(&MAX_EDGE);
+        assert_eq!(spec.servable(), Err(Decline::IdentityEdgeOfPackedValues));
+    }
+
+    /// The builders refuse what a launch could not serve, whatever order they are called in.
+    #[test]
+    #[should_panic(expected = "TileSpec::boundaries")]
+    fn the_builders_refuse_an_unservable_spec() {
+        let _ = TileSpec::direct(&[M, K])
+            .delivery(Delivery::AsyncPerUnit)
+            .boundaries(&MAX_EDGE);
+    }
+
+    /// A tensor map's delivery moves no tensor.
+    #[test]
+    #[should_panic(expected = "TileSpec::delivery")]
+    fn a_tensor_spec_is_not_moved_as_a_tensor_map() {
+        let _ = TileSpec::direct(&[M, K]).delivery(Delivery::Tma);
+    }
+
+    /// The edges that are servable are kept, and an all-unchecked statement stores none.
+    #[test]
+    fn servable_edges_are_kept() {
+        let spec = TileSpec::direct(&[M, K]).boundaries(&MAX_EDGE);
+        assert_eq!(spec.boundary_modes(), &MAX_EDGE);
+        let unchecked = TileSpec::direct(&[M, K]).boundaries(&[None, None]);
+        assert!(unchecked.boundary_modes().is_empty());
+    }
+}

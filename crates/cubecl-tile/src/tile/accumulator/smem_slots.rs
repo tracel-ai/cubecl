@@ -166,7 +166,6 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     }
 }
 
-
 /// The erased tensors over a shared buffer of slots.
 pub(crate) trait SmemSlotsSink<E: Numeric> {
     /// The sink that replaces cells of the slot `len` scalars long starting at `start` in

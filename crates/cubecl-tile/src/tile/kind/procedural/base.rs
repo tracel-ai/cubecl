@@ -63,7 +63,6 @@ impl RecipeCoordsExpand {
     }
 }
 
-
 /// An N-dimensional scalar field evaluated at absolute logical coordinates.
 #[cube(expand_base_traits = "ExpandTypeClone")]
 pub trait Recipe<T: Numeric> {

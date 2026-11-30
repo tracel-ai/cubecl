@@ -223,6 +223,12 @@ impl<'a> Arg<'a, Labelled> {
         let stated = data.projection.is_some() || stored.is_tiled();
         let (geometry, dimensions) = match data.in_stride_order {
             true if stated => return Err(Decline::StrideOrderOfAStatedLayout),
+            true if data.geometry.rank() < data.dimensions.len() => {
+                return Err(Decline::RankBelowLabels {
+                    rank: data.geometry.rank(),
+                    block: data.dimensions.len(),
+                });
+            }
             true => data.geometry.clone().in_stride_order(data.dimensions),
             false => (data.geometry.clone(), data.dimensions.to_vec()),
         };

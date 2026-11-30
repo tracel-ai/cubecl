@@ -7,3 +7,6 @@ pub(crate) mod derivation;
 pub(crate) mod labels;
 
 pub use base::{Arg, Bound, Labelled, Unbound, Unlabelled};
+
+#[cfg(test)]
+mod declines;
