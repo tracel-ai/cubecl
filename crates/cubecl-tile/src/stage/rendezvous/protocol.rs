@@ -33,7 +33,7 @@ impl Mbarrier {
         self.parity ^= 1;
     }
 
-    fn passes(&self, waited: u32) -> bool {
+    fn passes_waited_parity(&self, waited: u32) -> bool {
         self.parity != waited
     }
 }
@@ -62,7 +62,7 @@ impl Unit {
         }
     }
 
-    fn parity(&self, depth: usize) -> u32 {
+    fn parity_at_depth(&self, depth: usize) -> u32 {
         ((self.step / depth) % 2) as u32
     }
 }
@@ -185,7 +185,10 @@ impl State {
     /// Producer `u` passing `empty` on slot `slot`, `None` where it waits.
     fn producer_acquires(&self, shape: Shape, u: usize, slot: usize) -> Option<State> {
         let unit = &self.producers[u];
-        if !self.slots[slot].empty.passes(unit.parity(shape.depth) ^ 1) {
+        if !self.slots[slot]
+            .empty
+            .passes_waited_parity(unit.parity_at_depth(shape.depth) ^ 1)
+        {
             return None;
         }
         let mut after = self.clone();
@@ -234,7 +237,10 @@ impl State {
     /// Consumer `u` passing `full` on slot `slot` and reading it, `None` where it waits.
     fn consumer_acquires(&self, shape: Shape, u: usize, slot: usize) -> Option<State> {
         let unit = &self.consumers[u];
-        if !self.slots[slot].full.passes(unit.parity(shape.depth)) {
+        if !self.slots[slot]
+            .full
+            .passes_waited_parity(unit.parity_at_depth(shape.depth))
+        {
             return None;
         }
         let mut after = self.clone();

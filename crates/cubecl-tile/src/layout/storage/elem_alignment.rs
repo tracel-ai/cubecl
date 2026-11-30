@@ -119,18 +119,24 @@ impl From<&TensorBinding> for ElemAlignment {
     /// element wide where none does: no partitioning describes it, its batch axes are not ahead,
     /// or its tiles step down a column first, which the matmul kernels refuse before reading this.
     fn from(binding: &TensorBinding) -> Self {
-        if !binding.tiling.is_tiled() {
-            return Self::new(&binding.shape, &binding.strides);
+        if binding.tiling.is_tiled() {
+            storage_tiled_alignment(binding)
+        } else {
+            Self::new(&binding.shape, &binding.strides)
         }
-        const ROWS: Dimension = Dimension(0);
-        const COLS: Dimension = Dimension(1);
-        let geometry = Geometry::from(binding);
-        let labels = geometry.labels(&[ROWS, COLS]).ok();
-        let storage = labels.and_then(|labels| StoragePartitioning::new(&geometry, &labels));
-        match storage.as_ref().and_then(|storage| storage.tiles().first()) {
-            Some(&(COLS, read)) => Self::stored_piece(read),
-            _ => Self::stored_piece(1),
-        }
+    }
+}
+
+/// The alignment of a bound storage-tiled matrix operand ([`ElemAlignment::from`]).
+fn storage_tiled_alignment(binding: &TensorBinding) -> ElemAlignment {
+    const ROWS: Dimension = Dimension(0);
+    const COLS: Dimension = Dimension(1);
+    let geometry = Geometry::from(binding);
+    let labels = geometry.labels(&[ROWS, COLS]).ok();
+    let storage = labels.and_then(|labels| StoragePartitioning::new(&geometry, &labels));
+    match storage.as_ref().and_then(|storage| storage.tiles().first()) {
+        Some(&(COLS, read)) => ElemAlignment::stored_piece(read),
+        _ => ElemAlignment::stored_piece(1),
     }
 }
 

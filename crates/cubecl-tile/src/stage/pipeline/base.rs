@@ -56,19 +56,6 @@ impl<T: CubeType> Stages<T> {
 }
 
 #[cube]
-impl<T: CubeType> Stages<T> {
-    /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
-    /// that read the slots.
-    fn role_beside_fillers(&self) -> Role {
-        if UNIT_POS >= Meeting::consumers(comptime!(self.fillers)) {
-            Role::new_Fill()
-        } else {
-            Role::new_Compute()
-        }
-    }
-}
-
-#[cube]
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// Free the shared memory every slot holds, for what the kernel declares after it to take:
     /// once the walk is over, nothing reads a stage again. Every unit of the cube reaches it, and
@@ -256,6 +243,16 @@ impl Stages<OperandPair> {
 
 #[cube]
 impl<T: CubeType> Stages<T> {
+    /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
+    /// that read the slots.
+    fn role_beside_fillers(&self) -> Role {
+        if UNIT_POS >= Meeting::consumers(comptime!(self.fillers)) {
+            Role::new_Fill()
+        } else {
+            Role::new_Compute()
+        }
+    }
+
     /// Wrap already-built slots over the operands they stage.
     fn wrap(
         slots: Sequence<Slot<T>>,

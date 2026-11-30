@@ -145,9 +145,22 @@ fn pipelined_through_registers<F>(
 ) where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    if !this.__expand_fills_through_registers_method(scope) {
-        return this.__expand_pipelined_method(scope, walk, compute);
+    if this.__expand_fills_through_registers_method(scope) {
+        filled_through_registers(this, scope, walk, compute)
+    } else {
+        this.__expand_pipelined_method(scope, walk, compute)
     }
+}
+
+/// [`pipelined_through_registers`] of stages each of whose fills passes through registers.
+fn filled_through_registers<F>(
+    this: &mut StagesExpand<OperandPair>,
+    scope: &Scope,
+    walk: WalkExpand,
+    compute: F,
+) where
+    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+{
     define_scalar!(Lhs);
     define_scalar!(Rhs);
     let (lhs_element, rhs_element) = this.__expand_fetched_elements_method(scope);
@@ -177,9 +190,18 @@ pub fn expand_prefetched<F>(
 ) where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    if !this.__expand_prefetches_in_registers_method(scope) {
-        return this.__expand_pipelined_method(scope, walk, compute);
+    if this.__expand_prefetches_in_registers_method(scope) {
+        prefetched(this, scope, walk, compute)
+    } else {
+        this.__expand_pipelined_method(scope, walk, compute)
     }
+}
+
+/// [`expand_prefetched`] of stages whose next stage is prefetched into registers.
+fn prefetched<F>(this: &mut StagesExpand<OperandPair>, scope: &Scope, walk: WalkExpand, compute: F)
+where
+    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+{
     let total = walk.__expand_total_method(scope);
     prime(this, scope, &walk, &total);
     prefetching_laps(this, scope, walk, total, compute);

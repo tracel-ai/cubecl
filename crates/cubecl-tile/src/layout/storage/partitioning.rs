@@ -406,13 +406,22 @@ impl StoragePartitioning {
         observed: Option<usize>,
         extents: &[(Dimension, usize)],
     ) -> Result<Piece, TileMisfit> {
-        if let Some(count) = observed {
-            return Ok(Piece {
+        match observed {
+            Some(count) => Ok(Piece {
                 dimension,
                 count,
                 stated: false,
-            });
+            }),
+            None => self.stated_rest_piece(dimension, extents),
         }
+    }
+
+    /// [`rest_piece`](Self::rest_piece) of a dimension whose source axis gives no count.
+    fn stated_rest_piece(
+        &self,
+        dimension: Dimension,
+        extents: &[(Dimension, usize)],
+    ) -> Result<Piece, TileMisfit> {
         let extent = dimension_extent(extents, dimension);
         let tile: usize = self
             .tiles

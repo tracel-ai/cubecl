@@ -92,25 +92,11 @@ impl Geometry {
     ///
     /// When the tiling does not fit the rank.
     pub fn pieces(&self, dimensions: &[Dimension]) -> Result<Vec<(Dimension, usize)>, Decline> {
-        if !self.tiling.is_tiled() {
-            return Ok(pieces_named(dimensions));
+        if self.tiling.is_tiled() {
+            self.tiled_pieces(dimensions)
+        } else {
+            Ok(pieces_named(dimensions))
         }
-        let logical_rank = self.tiled_logical_rank();
-        let batches =
-            logical_rank
-                .checked_sub(dimensions.len())
-                .ok_or(Decline::RankBelowLabels {
-                    rank: logical_rank,
-                    block: dimensions.len(),
-                })?;
-        let axes = self.tiling.physical_dims(logical_rank);
-        let ahead = &axes[..batches];
-        if !ahead.iter().flatten().copied().eq(0..batches) {
-            return Err(Decline::BatchAxesInPieces(self.tiling));
-        }
-        let named_axes = &self.tiled_axes()[batches..];
-        let name = |&(logical, piece): &(usize, usize)| (dimensions[logical - batches], piece);
-        Ok(named_axes.iter().map(name).collect())
     }
 
     /// The extents, coarsest first.
@@ -299,6 +285,26 @@ impl Geometry {
 }
 
 impl Geometry {
+    /// [`pieces`](Self::pieces) of a tiled buffer.
+    fn tiled_pieces(&self, dimensions: &[Dimension]) -> Result<Vec<(Dimension, usize)>, Decline> {
+        let logical_rank = self.tiled_logical_rank();
+        let batches =
+            logical_rank
+                .checked_sub(dimensions.len())
+                .ok_or(Decline::RankBelowLabels {
+                    rank: logical_rank,
+                    block: dimensions.len(),
+                })?;
+        let axes = self.tiling.physical_dims(logical_rank);
+        let ahead = &axes[..batches];
+        if !ahead.iter().flatten().copied().eq(0..batches) {
+            return Err(Decline::BatchAxesInPieces(self.tiling));
+        }
+        let named_axes = &self.tiled_axes()[batches..];
+        let name = |&(logical, piece): &(usize, usize)| (dimensions[logical - batches], piece);
+        Ok(named_axes.iter().map(name).collect())
+    }
+
     fn stored_run_axes(
         &self,
         labelled: usize,

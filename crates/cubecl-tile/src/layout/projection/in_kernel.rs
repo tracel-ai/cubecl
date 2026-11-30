@@ -82,8 +82,15 @@ fn line_scale(
 ) -> u32 {
     let innermost = space.dimension_at(space.rank() - 1);
     if pa != projection.physical_rank() - 1 || width == 1 || dimension == innermost {
-        return scale as u32;
+        scale as u32
+    } else {
+        scale_in_lines(width, dimension, scale)
     }
+}
+
+/// `scale`, a coefficient of `dimension` on the innermost physical axis read `width` at a time,
+/// in lines.
+fn scale_in_lines(width: usize, dimension: Dimension, scale: isize) -> u32 {
     assert!(
         scale.unsigned_abs().is_multiple_of(width),
         "ProjectionInKernel: {dimension:?} steps {scale} values of a physical axis read {width} at a time, \
@@ -169,7 +176,7 @@ impl ProjectionInKernel {
     ) -> (Coords<u32>, Coords<u32>) {
         let axis_map = comptime!(self.projection.physical_axis(pa));
         let n = axis_map.terms().len();
-        let mut terms = self.seeded_terms(pa);
+        let mut terms = self.seeded_terms_of_axis(pa);
         let mut offsets = Coords::<u32>::new();
         #[unroll]
         for t in 0..n {
@@ -183,7 +190,7 @@ impl ProjectionInKernel {
 
     /// The numerator's first products of physical axis `pa`: under a division the sum starts at
     /// the residue.
-    fn seeded_terms(&self, #[comptime] pa: usize) -> Coords<u32> {
+    fn seeded_terms_of_axis(&self, #[comptime] pa: usize) -> Coords<u32> {
         let axis_map = comptime!(self.projection.physical_axis(pa));
         let mut terms = Coords::<u32>::new();
         if axis_map.is_rational() {

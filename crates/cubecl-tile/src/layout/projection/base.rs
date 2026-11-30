@@ -648,7 +648,7 @@ impl Projection {
             .iter()
             .filter(|term| term.scale.is_dynamic())
             .count();
-        Some(self.coefficient_base(pa) + within)
+        Some(self.coefficient_base_of_axis(pa) + within)
     }
 
     /// Physical axis `pa`'s divisor in the runtime coefficient array, `None` if static.
@@ -656,11 +656,11 @@ impl Projection {
         if !self.physical_axis(pa).divisor().is_dynamic() {
             return None;
         }
-        Some(self.coefficient_base(pa) + self.physical_axis(pa).dynamic_scale_count())
+        Some(self.coefficient_base_of_axis(pa) + self.physical_axis(pa).dynamic_scale_count())
     }
 
     /// Where physical axis `pa`'s entries start in the runtime coefficient array.
-    fn coefficient_base(&self, pa: usize) -> usize {
+    fn coefficient_base_of_axis(&self, pa: usize) -> usize {
         (0..pa)
             .map(|i| self.physical_axis(i))
             .map(|m| m.dynamic_scale_count() + m.divisor().is_dynamic() as usize)
@@ -669,7 +669,7 @@ impl Projection {
 
     /// The length of the runtime coefficient array.
     pub(crate) fn dynamic_coefficient_count(&self) -> usize {
-        self.coefficient_base(self.physical_rank())
+        self.coefficient_base_of_axis(self.physical_rank())
     }
 
     /// Physical axis `pa`'s offset in the runtime offset array, `None` if static.
