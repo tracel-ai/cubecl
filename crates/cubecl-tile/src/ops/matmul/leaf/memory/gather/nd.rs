@@ -3,7 +3,7 @@
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use super::super::super::registers;
+use super::super::super::registers::{self, block_cell};
 use crate::*;
 
 use super::base::{GatherProblem, LhsRole, LhsVectorDimension, RhsRole};
@@ -224,8 +224,9 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     ));
     // Scalars of the fastest dimension one read covers, and the steps it serves.
     let group = groups.steps_per_read(&problem) * contracted_per_step;
-    let full_groups = run / group;
-    let tail = run % group / contracted_per_step;
+    let reads = comptime!(LinePosition::of(run, group));
+    let full_groups = reads.line;
+    let tail = reads.component / contracted_per_step;
     // A small register block can still contract a large filter (e.g. a depthwise weight
     // gradient). Bound tap expansion separately while keeping the cells in registers.
     // See https://github.com/tracel-ai/burn/issues/6054.
@@ -460,7 +461,7 @@ fn row_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
             problem.clone(),
         );
         // One semiring step, for the reason [`registers::rank1_update`] gives.
-        c[i * nr + n] = semiring.step::<Vector<E, V>>(a, v, c[i * nr + n]);
+        c[block_cell(i, n, nr)] = semiring.step::<Vector<E, V>>(a, v, c[block_cell(i, n, nr)]);
     }
 }
 
