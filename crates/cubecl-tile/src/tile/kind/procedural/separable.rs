@@ -29,7 +29,10 @@ impl<R: CubeType> Factors<R> {
     pub fn new(factors: Sequence<R>) -> Factors<R> {
         Factors::<R> { factors }
     }
+}
 
+#[cube]
+impl<R: CubeType> Factors<R> {
     /// The sequence's length; panics when empty.
     fn rank(&self) -> comptime_type!(usize) {
         let rank = self.factors.len();

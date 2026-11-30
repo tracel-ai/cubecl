@@ -96,7 +96,21 @@ impl<K: RawKind> RawExpand<K> {
     ) -> &'a mut NativeExpand<K::At<T>> {
         scope.create_kernel_ref(self.typed::<T>(scope))
     }
+}
 
+impl RawExpand<Slice> {
+    pub fn __expand_free_method(&self, scope: &Scope) {
+        // The list a slice is a window of is the same whatever element the slice is named at.
+        let slice: NativeExpand<Box<[u32]>> = self.value.into();
+        let list = slice.__extract_list(scope);
+        scope.register(&cubecl::ir::dialect::general::FreeOp::new(
+            scope.ctx_mut(),
+            list,
+        ));
+    }
+}
+
+impl<K: RawKind> RawExpand<K> {
     /// The value named at `T`, which must be the element it holds.
     fn typed<T: Numeric>(&self, scope: &Scope) -> NativeExpand<K::At<T>> {
         let named = T::elem_type(scope);
@@ -114,18 +128,6 @@ impl Raw<Slice> {
     /// declaration.
     pub fn free(&self) {
         unexpanded!()
-    }
-}
-
-impl RawExpand<Slice> {
-    pub fn __expand_free_method(&self, scope: &Scope) {
-        // The list a slice is a window of is the same whatever element the slice is named at.
-        let slice: NativeExpand<Box<[u32]>> = self.value.into();
-        let list = slice.__extract_list(scope);
-        scope.register(&cubecl::ir::dialect::general::FreeOp::new(
-            scope.ctx_mut(),
-            list,
-        ));
     }
 }
 
@@ -195,7 +197,9 @@ impl<IO: RenamedIo> RawCallExpand<IO> {
     ) -> &'a ErasedTensorExpand<T, IO> {
         scope.create_kernel_ref(self.named::<T>(scope))
     }
+}
 
+impl<IO: RenamedIo> RawCallExpand<IO> {
     /// The call named at `T`, which must be the element it holds.
     fn named<T: Numeric>(&self, scope: &Scope) -> ErasedTensorExpand<T, IO> {
         let named = T::elem_type(scope);

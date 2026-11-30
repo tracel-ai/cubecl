@@ -20,10 +20,21 @@ impl DrainPlan {
     /// grid holds: the scratch is for the destinations that need it, and a grid draining into
     /// several pays its barriers only where one does.
     pub fn new(scratch: Scratch, bounces: bool) -> Self {
-        match (scratch, bounces) {
-            (Scratch::None, _) | (_, false) => DrainPlan::Straight,
-            (Scratch::OneTile, true) => DrainPlan::BounceEach,
-            (Scratch::WholeGrid, true) => DrainPlan::BounceTogether,
+        if bounces {
+            Self::bouncing(scratch)
+        } else {
+            DrainPlan::Straight
+        }
+    }
+}
+
+impl DrainPlan {
+    /// The plan for a grid holding `scratch`, into a destination its fragments must bounce to.
+    fn bouncing(scratch: Scratch) -> Self {
+        match scratch {
+            Scratch::None => DrainPlan::Straight,
+            Scratch::OneTile => DrainPlan::BounceEach,
+            Scratch::WholeGrid => DrainPlan::BounceTogether,
         }
     }
 }
@@ -45,9 +56,10 @@ impl DrainPass {
     /// The pass one tile drains by: a bounce where its fragments must bounce to reach their
     /// destination, a store otherwise.
     pub fn for_one_tile(bounces: bool) -> Self {
-        match bounces {
-            true => DrainPass::Bounce,
-            false => DrainPass::Copy,
+        if bounces {
+            DrainPass::Bounce
+        } else {
+            DrainPass::Copy
         }
     }
 }

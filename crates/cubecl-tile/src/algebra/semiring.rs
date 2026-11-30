@@ -35,6 +35,23 @@ impl Semiring {
     }
 }
 
+/// `semiring.step(a, b, acc)`, the pair [`Monoid::combine`] documents.
+impl Semiring {
+    pub fn step<T: Carrier + CubePrimitive>(self, lhs: T, rhs: T, acc: T) -> T {
+        Semiring::step_of::<T>(lhs, rhs, acc, self)
+    }
+
+    pub fn __expand_step_method<T: Carrier + CubePrimitive>(
+        self,
+        scope: &Scope,
+        lhs: T::ExpandType,
+        rhs: T::ExpandType,
+        acc: T::ExpandType,
+    ) -> T::ExpandType {
+        Semiring::__expand_step_of::<T>(scope, lhs, rhs, acc, self)
+    }
+}
+
 #[cube]
 impl Semiring {
     /// One accumulation step, `acc + (lhs * rhs)`, in `fma`'s argument order.
@@ -63,23 +80,6 @@ impl Semiring {
     ) -> T {
         let product = semiring.mul().combine::<T>(lhs, rhs);
         semiring.add().combine::<T>(product, acc)
-    }
-}
-
-/// `semiring.step(a, b, acc)`, the pair [`Monoid::combine`] documents.
-impl Semiring {
-    pub fn step<T: Carrier + CubePrimitive>(self, lhs: T, rhs: T, acc: T) -> T {
-        Semiring::step_of::<T>(lhs, rhs, acc, self)
-    }
-
-    pub fn __expand_step_method<T: Carrier + CubePrimitive>(
-        self,
-        scope: &Scope,
-        lhs: T::ExpandType,
-        rhs: T::ExpandType,
-        acc: T::ExpandType,
-    ) -> T::ExpandType {
-        Semiring::__expand_step_of::<T>(scope, lhs, rhs, acc, self)
     }
 }
 

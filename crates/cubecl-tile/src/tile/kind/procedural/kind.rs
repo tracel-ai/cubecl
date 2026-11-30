@@ -30,6 +30,219 @@ pub struct Procedural {
     space: Space,
 }
 
+impl Vectorized for Procedural {}
+
+impl VectorizedExpand for ProceduralExpand {
+    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
+        1
+    }
+}
+
+impl<T: Numeric, W: Size> ViewOperations<Vector<T, W>, CoordsDyn> for Procedural {}
+
+impl<T: Numeric, W: Size> ViewOperationsExpand<Vector<T, W>, CoordsDyn> for ProceduralExpand {
+    fn __expand_read_method(
+        &self,
+        scope: &Scope,
+        pos: <CoordsDyn as CubeType>::ExpandType,
+    ) -> NativeExpand<Vector<T, W>> {
+        assert_eq!(
+            W::__expand_value(scope),
+            1,
+            "Procedural: a procedural read is scalar; a vectorized read would broadcast \
+             the first unit's value instead of ramping the innermost coordinate"
+        );
+        let value = self
+            .clone()
+            .__expand_read_at_method::<T>(scope, &pos, &self.space);
+        Vector::<T, W>::__expand_cast_from(scope, value)
+    }
+
+    fn __expand_read_checked_method(
+        &self,
+        scope: &Scope,
+        pos: <CoordsDyn as CubeType>::ExpandType,
+    ) -> NativeExpand<Vector<T, W>> {
+        let valid =
+            <Self as ViewOperationsExpand<Vector<T, W>, CoordsDyn>>::__expand_is_in_bounds_method(
+                self,
+                scope,
+                pos.clone(),
+            );
+        let value = self.__expand_read_method(scope, pos);
+        let zero = Vector::<T, W>::__expand_cast_from(scope, 0.into());
+        select::expand::<Vector<T, W>>(scope, valid, value, zero)
+    }
+
+    fn __expand_read_masked_method(
+        &self,
+        scope: &Scope,
+        pos: <CoordsDyn as CubeType>::ExpandType,
+        mask_value: NativeExpand<Vector<T, W>>,
+    ) -> NativeExpand<Vector<T, W>> {
+        let valid =
+            <Self as ViewOperationsExpand<Vector<T, W>, CoordsDyn>>::__expand_is_in_bounds_method(
+                self,
+                scope,
+                pos.clone(),
+            );
+        let value = self.__expand_read_method(scope, pos);
+        select::expand::<Vector<T, W>>(scope, valid, value, mask_value)
+    }
+
+    fn __expand_read_unchecked_method(
+        &self,
+        scope: &Scope,
+        pos: <CoordsDyn as CubeType>::ExpandType,
+    ) -> NativeExpand<Vector<T, W>> {
+        self.__expand_read_method(scope, pos)
+    }
+
+    fn __expand_as_linear_slice_method(
+        &self,
+        _scope: &Scope,
+        _pos: <CoordsDyn as CubeType>::ExpandType,
+        _end: <CoordsDyn as CubeType>::ExpandType,
+    ) -> &SliceExpand<Vector<T, W>> {
+        panic!("Procedural: procedural sources have no backing slice")
+    }
+
+    fn __expand_shape_method(&self, scope: &Scope) -> <CoordsDyn as CubeType>::ExpandType {
+        CoordsDyn::__expand_new(scope)
+    }
+
+    fn __expand_is_in_bounds_method(
+        &self,
+        scope: &Scope,
+        pos: <CoordsDyn as CubeType>::ExpandType,
+    ) -> NativeExpand<bool> {
+        let mut in_bounds: NativeExpand<bool> = true.into();
+        for p in 0..comptime!(self.space.rank()) {
+            let index = p.into_expand(scope);
+            let origin = self.origin.__expand_at_method(scope, index);
+            let bound = self.bound.__expand_at_method(scope, index);
+            let pos = pos.clone();
+            let coord = pos.__expand_index_method(scope, index);
+            let absolute = origin.__expand_add_method(scope, *coord);
+            let dimension_in_bounds = absolute.__expand_lt_method(scope, &bound);
+            in_bounds = in_bounds.__expand_and_method(scope, dimension_in_bounds);
+        }
+        in_bounds
+    }
+
+    fn __expand_tensor_map_load_method(
+        &self,
+        _scope: &Scope,
+        _barrier: &NativeExpand<Barrier>,
+        _shared_memory: &mut SliceExpand<Vector<T, W>>,
+        _pos: <CoordsDyn as CubeType>::ExpandType,
+    ) {
+        panic!("Procedural: procedural sources cannot issue TMA loads")
+    }
+}
+
+#[cube]
+impl Procedural {
+    /// This source as a tile, placed alone.
+    pub fn tile<T: Numeric>(self) -> Tile {
+        let space = comptime!(self.space.clone());
+        Tile::new::<T>(
+            TileKind::new_Procedural(self),
+            comptime!(Placement::alone(space)),
+        )
+    }
+
+    /// This source as a tile at the root of `partitioning`, windowed by its regions like an
+    /// operand bound to it: its space must be the partitioning's, or some of its dimensions.
+    pub fn tile_in<T: Numeric>(self, partitioning: &Partitioning) -> Tile {
+        let space = comptime!(self.space.clone());
+        let levels = comptime!(partitioning.levels().to_vec());
+        Tile::new::<T>(
+            TileKind::new_Procedural(self),
+            comptime!(Placement::root(space, levels)),
+        )
+    }
+}
+
+impl Procedural {
+    /// A memory-free source over `space`, evaluated from `recipe`, which computes at `T`, where it
+    /// is read.
+    pub fn new<T: Numeric, R: Recipe<T> + 'static>(_space: Space, _recipe: R) -> Self {
+        unexpanded!()
+    }
+
+    pub fn __expand_new<T: Numeric, R: Recipe<T> + 'static>(
+        scope: &Scope,
+        space: Space,
+        recipe: R::ExpandType,
+    ) -> ProceduralExpand {
+        Self::__expand_erased(
+            scope,
+            space.clone(),
+            ErasedRecipe::__expand_new::<T, R>(scope, recipe),
+        )
+    }
+
+    /// A source over `space` that is zero everywhere, computing at `T`. It reads as zeros like a
+    /// `Constant` zero, and an op it is handed to may skip it: a bias of zeros
+    /// ([`OnlineSoftmax::step`](crate::ops::softmax::OnlineSoftmax::step)) is no bias.
+    pub fn zero<T: Numeric>(_space: Space) -> Self {
+        unexpanded!()
+    }
+
+    pub fn __expand_zero<T: Numeric>(scope: &Scope, space: Space) -> ProceduralExpand {
+        Self::__expand_erased(
+            scope,
+            space.clone(),
+            ErasedRecipe::__expand_identity::<T>(scope, Identity::Zero),
+        )
+    }
+
+    /// A source over `space` that is one everywhere, computing at `T`: what a tile with nothing to
+    /// take apart is multiplied by ([`Tile::factor`](crate::Tile::factor)). Multiplying by it
+    /// ([`Tile::mul`](crate::Tile::mul)) changes nothing and reads nothing.
+    pub fn one<T: Numeric>(_space: Space) -> Self {
+        unexpanded!()
+    }
+
+    pub fn __expand_one<T: Numeric>(scope: &Scope, space: Space) -> ProceduralExpand {
+        Self::__expand_erased(
+            scope,
+            space.clone(),
+            ErasedRecipe::__expand_identity::<T>(scope, Identity::One),
+        )
+    }
+
+    /// [`new`](Self::new) keeping the recipe's factorization, one factor per contracted dimension.
+    pub fn separable<T: Numeric, R: Separable<T> + 'static>(_space: Space, _recipe: R) -> Self
+    where
+        R::ExpandType: FactorReads,
+    {
+        unexpanded!()
+    }
+
+    pub fn __expand_separable<T: Numeric, R: Separable<T> + 'static>(
+        scope: &Scope,
+        space: Space,
+        recipe: R::ExpandType,
+    ) -> ProceduralExpand
+    where
+        R::ExpandType: SeparableExpand<T> + FactorReads,
+    {
+        Self::__expand_erased(
+            scope,
+            space.clone(),
+            ErasedRecipe::__expand_new_separable::<T, R>(scope, recipe),
+        )
+    }
+
+    /// Normalize each factor's taps where the gather contraction evaluates them.
+    /// The recipe must state a factorization.
+    pub fn normalized(self, _taps: TapSupport, _guard: DivGuard) -> Self {
+        unexpanded!()
+    }
+}
+
 #[cube]
 impl Procedural {
     #[allow(dead_code)] // Reached through its expand, from `new` and `separable`.
@@ -233,231 +446,16 @@ impl Procedural {
     }
 }
 
-impl Vectorized for Procedural {}
-
-impl VectorizedExpand for ProceduralExpand {
-    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
-        1
-    }
-}
-
-impl<T: Numeric, W: Size> ViewOperations<Vector<T, W>, CoordsDyn> for Procedural {}
-
-impl<T: Numeric, W: Size> ViewOperationsExpand<Vector<T, W>, CoordsDyn> for ProceduralExpand {
-    fn __expand_read_method(
-        &self,
-        scope: &Scope,
-        pos: <CoordsDyn as CubeType>::ExpandType,
-    ) -> NativeExpand<Vector<T, W>> {
-        assert_eq!(
-            W::__expand_value(scope),
-            1,
-            "Procedural: a procedural read is scalar; a vectorized read would broadcast \
-             the first unit's value instead of ramping the innermost coordinate"
-        );
-        let value = self
-            .clone()
-            .__expand_read_at_method::<T>(scope, &pos, &self.space);
-        Vector::<T, W>::__expand_cast_from(scope, value)
-    }
-
-    fn __expand_read_checked_method(
-        &self,
-        scope: &Scope,
-        pos: <CoordsDyn as CubeType>::ExpandType,
-    ) -> NativeExpand<Vector<T, W>> {
-        let valid =
-            <Self as ViewOperationsExpand<Vector<T, W>, CoordsDyn>>::__expand_is_in_bounds_method(
-                self,
-                scope,
-                pos.clone(),
-            );
-        let value = self.__expand_read_method(scope, pos);
-        let zero = Vector::<T, W>::__expand_cast_from(scope, 0.into());
-        select::expand::<Vector<T, W>>(scope, valid, value, zero)
-    }
-
-    fn __expand_read_masked_method(
-        &self,
-        scope: &Scope,
-        pos: <CoordsDyn as CubeType>::ExpandType,
-        mask_value: NativeExpand<Vector<T, W>>,
-    ) -> NativeExpand<Vector<T, W>> {
-        let valid =
-            <Self as ViewOperationsExpand<Vector<T, W>, CoordsDyn>>::__expand_is_in_bounds_method(
-                self,
-                scope,
-                pos.clone(),
-            );
-        let value = self.__expand_read_method(scope, pos);
-        select::expand::<Vector<T, W>>(scope, valid, value, mask_value)
-    }
-
-    fn __expand_read_unchecked_method(
-        &self,
-        scope: &Scope,
-        pos: <CoordsDyn as CubeType>::ExpandType,
-    ) -> NativeExpand<Vector<T, W>> {
-        self.__expand_read_method(scope, pos)
-    }
-
-    fn __expand_as_linear_slice_method(
-        &self,
-        _scope: &Scope,
-        _pos: <CoordsDyn as CubeType>::ExpandType,
-        _end: <CoordsDyn as CubeType>::ExpandType,
-    ) -> &SliceExpand<Vector<T, W>> {
-        panic!("Procedural: procedural sources have no backing slice")
-    }
-
-    fn __expand_shape_method(&self, scope: &Scope) -> <CoordsDyn as CubeType>::ExpandType {
-        CoordsDyn::__expand_new(scope)
-    }
-
-    fn __expand_is_in_bounds_method(
-        &self,
-        scope: &Scope,
-        pos: <CoordsDyn as CubeType>::ExpandType,
-    ) -> NativeExpand<bool> {
-        let mut in_bounds: NativeExpand<bool> = true.into();
-        for p in 0..comptime!(self.space.rank()) {
-            let index = p.into_expand(scope);
-            let origin = self.origin.__expand_at_method(scope, index);
-            let bound = self.bound.__expand_at_method(scope, index);
-            let pos = pos.clone();
-            let coord = pos.__expand_index_method(scope, index);
-            let absolute = origin.__expand_add_method(scope, *coord);
-            let dimension_in_bounds = absolute.__expand_lt_method(scope, &bound);
-            in_bounds = in_bounds.__expand_and_method(scope, dimension_in_bounds);
-        }
-        in_bounds
-    }
-
-    fn __expand_tensor_map_load_method(
-        &self,
-        _scope: &Scope,
-        _barrier: &NativeExpand<Barrier>,
-        _shared_memory: &mut SliceExpand<Vector<T, W>>,
-        _pos: <CoordsDyn as CubeType>::ExpandType,
-    ) {
-        panic!("Procedural: procedural sources cannot issue TMA loads")
-    }
-}
-
 #[cube]
 impl Procedural {
-    /// This source as a tile, placed alone.
-    pub fn tile<T: Numeric>(self) -> Tile {
-        let space = comptime!(self.space.clone());
-        Tile::new::<T>(
-            TileKind::new_Procedural(self),
-            comptime!(Placement::alone(space)),
-        )
-    }
-
     /// A tile that is one everywhere, along no dimension ([`one`](Self::one)).
     #[allow(dead_code)] // Reached through its expand, from [`Tile::factor`].
     pub(crate) fn one_tile() -> Tile {
         Procedural::one::<f32>(comptime!(Space::new(&[]))).tile::<f32>()
     }
-
-    /// This source as a tile at the root of `partitioning`, windowed by its regions like an
-    /// operand bound to it: its space must be the partitioning's, or some of its dimensions.
-    pub fn tile_in<T: Numeric>(self, partitioning: &Partitioning) -> Tile {
-        let space = comptime!(self.space.clone());
-        let levels = comptime!(partitioning.levels().to_vec());
-        Tile::new::<T>(
-            TileKind::new_Procedural(self),
-            comptime!(Placement::root(space, levels)),
-        )
-    }
-}
-
-impl Procedural {
-    /// A memory-free source over `space`, evaluated from `recipe`, which computes at `T`, where it
-    /// is read.
-    pub fn new<T: Numeric, R: Recipe<T> + 'static>(_space: Space, _recipe: R) -> Self {
-        unexpanded!()
-    }
-
-    pub fn __expand_new<T: Numeric, R: Recipe<T> + 'static>(
-        scope: &Scope,
-        space: Space,
-        recipe: R::ExpandType,
-    ) -> ProceduralExpand {
-        Self::__expand_erased(
-            scope,
-            space.clone(),
-            ErasedRecipe::__expand_new::<T, R>(scope, recipe),
-        )
-    }
-
-    /// A source over `space` that is zero everywhere, computing at `T`. It reads as zeros like a
-    /// `Constant` zero, and an op it is handed to may skip it: a bias of zeros
-    /// ([`OnlineSoftmax::step`](crate::ops::softmax::OnlineSoftmax::step)) is no bias.
-    pub fn zero<T: Numeric>(_space: Space) -> Self {
-        unexpanded!()
-    }
-
-    pub fn __expand_zero<T: Numeric>(scope: &Scope, space: Space) -> ProceduralExpand {
-        Self::__expand_erased(
-            scope,
-            space.clone(),
-            ErasedRecipe::__expand_identity::<T>(scope, Identity::Zero),
-        )
-    }
-
-    /// A source over `space` that is one everywhere, computing at `T`: what a tile with nothing to
-    /// take apart is multiplied by ([`Tile::factor`](crate::Tile::factor)). Multiplying by it
-    /// ([`Tile::mul`](crate::Tile::mul)) changes nothing and reads nothing.
-    pub fn one<T: Numeric>(_space: Space) -> Self {
-        unexpanded!()
-    }
-
-    pub fn __expand_one<T: Numeric>(scope: &Scope, space: Space) -> ProceduralExpand {
-        Self::__expand_erased(
-            scope,
-            space.clone(),
-            ErasedRecipe::__expand_identity::<T>(scope, Identity::One),
-        )
-    }
-
-    /// [`new`](Self::new) keeping the recipe's factorization, one factor per contracted dimension.
-    pub fn separable<T: Numeric, R: Separable<T> + 'static>(_space: Space, _recipe: R) -> Self
-    where
-        R::ExpandType: FactorReads,
-    {
-        unexpanded!()
-    }
-
-    pub fn __expand_separable<T: Numeric, R: Separable<T> + 'static>(
-        scope: &Scope,
-        space: Space,
-        recipe: R::ExpandType,
-    ) -> ProceduralExpand
-    where
-        R::ExpandType: SeparableExpand<T> + FactorReads,
-    {
-        Self::__expand_erased(
-            scope,
-            space.clone(),
-            ErasedRecipe::__expand_new_separable::<T, R>(scope, recipe),
-        )
-    }
-
-    /// Normalize each factor's taps where the gather contraction evaluates them.
-    /// The recipe must state a factorization.
-    pub fn normalized(self, _taps: TapSupport, _guard: DivGuard) -> Self {
-        unexpanded!()
-    }
 }
 
 impl ProceduralExpand {
-    /// Whether this source is `identity` everywhere, and says so.
-    pub(crate) fn states(&self, identity: Identity) -> bool {
-        self.recipe.identity() == Some(identity)
-    }
-
     pub fn __expand_normalized_method(
         mut self,
         scope: &Scope,
@@ -470,6 +468,13 @@ impl ProceduralExpand {
         );
         self.normalization = Some(Normalization::new(taps, guard, self.space.clone()));
         self
+    }
+}
+
+impl ProceduralExpand {
+    /// Whether this source is `identity` everywhere, and says so.
+    pub(crate) fn states(&self, identity: Identity) -> bool {
+        self.recipe.identity() == Some(identity)
     }
 }
 

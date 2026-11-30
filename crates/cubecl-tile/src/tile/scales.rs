@@ -100,10 +100,7 @@ pub fn expand_reader(
     // A tile read placed carries its values' lift in its factor: one multiply of the coarse
     // levels, met once, and every value read under the factor even where it has no scale.
     let lift = this.__expand_packing_method(scope).lift();
-    let coarse = match lift == 1.0 {
-        true => factor.coarse(scope),
-        false => lifted(scope, factor.coarse(scope), lift),
-    };
+    let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
     FactorReaderExpand {
         coarse,
         inner: factor.innermost(),
@@ -137,6 +134,15 @@ fn check_innermost_scales(
          scales address, so one line lies under several scales; serve the factor one \
          value a line, or omit {innermost:?} from the scales"
     );
+}
+
+/// `coarse` under the values' `lift`: as it is where the lift is one.
+fn coarse_under_lift(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+    if lift == 1.0 {
+        coarse
+    } else {
+        lifted(scope, coarse, lift)
+    }
 }
 
 /// `coarse` times the values' `lift`.
@@ -276,17 +282,17 @@ pub fn expand_fill_scales_from(
 pub fn expand_scale_operands(this: &TileExpand, scope: &Scope) -> Vec<StageOperand> {
     // A table the values have yet to read places the scales beside them too.
     let keys = this.pending_keys();
-    match this.__expand_scales_beside_method(scope) {
-        true => this
-            .carried_scales()
+    if this.__expand_scales_beside_method(scope) {
+        this.carried_scales()
             .stage_operands(scope)
             .into_iter()
             .map(|scale| StageOperand {
                 keys: keys.clone(),
                 ..scale
             })
-            .collect(),
-        false => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     }
 }
 

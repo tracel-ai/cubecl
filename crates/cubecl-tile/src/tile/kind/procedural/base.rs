@@ -27,6 +27,19 @@ pub struct RecipeCoords {
 
 #[cube]
 impl RecipeCoords {
+    /// The absolute coordinate along the dimension at comptime position `p`.
+    pub fn at(&self, #[comptime] p: usize) -> u32 {
+        self.origin.at(p) + self.offset.at(p)
+    }
+
+    /// The absolute coordinate along the specified `dimension`.
+    pub fn along(&self, #[comptime] dimension: Dimension) -> u32 {
+        self.at(comptime!(self.space.position(dimension)))
+    }
+}
+
+#[cube]
+impl RecipeCoords {
     pub(crate) fn new(
         origin: &Coords<u32>,
         offset: &Coords<u32>,
@@ -37,16 +50,6 @@ impl RecipeCoords {
             offset: offset.clone(),
             space,
         }
-    }
-
-    /// The absolute coordinate along the dimension at comptime position `p`.
-    pub fn at(&self, #[comptime] p: usize) -> u32 {
-        self.origin.at(p) + self.offset.at(p)
-    }
-
-    /// The absolute coordinate along the specified `dimension`.
-    pub fn along(&self, #[comptime] dimension: Dimension) -> u32 {
-        self.at(comptime!(self.space.position(dimension)))
     }
 }
 

@@ -6,14 +6,7 @@ use crate::*;
 
 #[cube]
 pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {
-    let first = from.constant();
-    let factor = match comptime!(first == Some(0)) {
-        true => this.carried_scales().clone(),
-        false => {
-            this.carried_scales()
-                .run_within(dimension, from.cast::<u32>(), until.cast::<u32>())
-        }
-    };
+    let factor = window_factor(this, dimension, from, until);
     let tile_kind = match &this.kind() {
         TileKind::Memory(g) => TileKind::new_Memory(g.within(dimension, from, until)),
         TileKind::TmaGmem(_)
@@ -31,6 +24,24 @@ pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until:
         comptime!(this.placement().clone()),
         comptime!(this.element()),
     )
+}
+
+/// The scales `this` carries over the run from `from` until `until` along `dimension`: all of
+/// them where the run starts at the first cell.
+#[cube]
+fn window_factor(
+    this: &Tile,
+    #[comptime] dimension: Dimension,
+    from: usize,
+    until: usize,
+) -> Factor {
+    let first = from.constant();
+    if comptime!(first == Some(0)) {
+        this.carried_scales().clone()
+    } else {
+        this.carried_scales()
+            .run_within(dimension, from.cast::<u32>(), until.cast::<u32>())
+    }
 }
 
 #[cube]
