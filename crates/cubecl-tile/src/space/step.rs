@@ -8,7 +8,8 @@ use cubecl::prelude::*;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Step {
-    coords: Coords<u32>,
+    /// The tile coordinates along each dimension of `space`.
+    pub coords: Coords<u32>,
     #[cube(comptime)]
     pub space: Space,
     #[cube(comptime)]
