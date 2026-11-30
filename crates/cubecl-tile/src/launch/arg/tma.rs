@@ -68,7 +68,7 @@ pub fn tensor_map_with_coordinates_through(
 ) -> TileTensorLaunch {
     assert!(
         projection.digit_dimensions().is_empty(),
-        "TileTensorLaunch::tensor_map_with_coordinates_through: a folded operand's window \
+        "TileTensorLaunch::tensor_map_with_coordinates_through: a flattened operand's window \
          covers every value of each digit, not the cells a tile reads, so it lands as no \
          descriptor box"
     );

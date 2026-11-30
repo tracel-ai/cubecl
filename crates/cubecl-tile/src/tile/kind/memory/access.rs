@@ -1204,7 +1204,7 @@ fn overhang_within_run(overhang: Overhang) -> Overhang {
     }
 }
 
-/// Where the cut starts along each folded dimension: the window's start plus the cut's.
+/// Where the cut starts along each flattened dimension: the window's start plus the cut's.
 #[cube]
 fn digit_starts_descent(
     #[comptime] projection: &Projection,
