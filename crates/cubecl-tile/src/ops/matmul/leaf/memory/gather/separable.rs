@@ -30,7 +30,7 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
 
     let rhs_reader = rhs.nd_split::<ER, V>();
     // A cell's contracted positions are reached from where they are all zero, a coordinate a count.
-    let walk = comptime!(problem.block.reduce_walk());
+    let walk = problem.block.reduce_walk();
     let rhs_check = comptime!(rhs_reader.view.check);
     let factors = problem
         .factors
@@ -271,7 +271,7 @@ fn rhs_anchor(
             comptime!(Side::Rhs),
             problem.clone(),
         ),
-        &comptime!(problem.block.reduce_walk()),
+        &problem.block.reduce_walk(),
     )
 }
 
@@ -330,7 +330,7 @@ fn factor_walk<EL: Numeric>(
                             comptime!(Side::Rhs),
                             problem.clone(),
                         );
-                        let walk = comptime!(problem.block.reduce_walk());
+                        let walk = problem.block.reduce_walk();
                         let physical_pos = rhs_map.advance_to(anchor, &rhs_pos, &walk);
                         select(
                             rhs.separable_physical_tap_in_bounds(

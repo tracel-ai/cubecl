@@ -409,7 +409,7 @@ impl ProjectionInKernel {
     fn term_at(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
         let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
         let coordinate = pos[comptime!(self.space.position(term.dimension))];
-        if comptime!(term.digit.is_some()) {
+        if term.digit.is_some() {
             self.digit_term(coordinate, pa, t)
         } else {
             coordinate.times(self.coefficient(pa, t))
@@ -427,7 +427,7 @@ impl ProjectionInKernel {
             self.projection
                 .lines_of_term(pa, term.dimension, self.lines)
         );
-        let exact = comptime!(axis_map.static_offset_step(t));
+        let exact = axis_map.static_offset_step(t);
         match (term.scale, exact) {
             (_, Some(step)) => {
                 comptime!(line_scale(term.dimension, step as isize, lines)).runtime()
@@ -443,7 +443,7 @@ impl ProjectionInKernel {
     /// the coordinate plus the tile's start along the dimension, times its coefficient.
     fn digit_term(&self, coordinate: u32, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
         let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
-        let digit = comptime!(term.digit.unwrap());
+        let digit = term.digit.unwrap();
         let (place_at, extent_at) = comptime!(self.projection.digit_radix_index_of_axis(pa));
         let start = self
             .map
@@ -463,7 +463,7 @@ impl ProjectionInKernel {
     fn radix(&self, #[comptime] radix: Radix, #[comptime] index: Option<usize>) -> u32 {
         match radix {
             Radix::Static(value) => comptime!(value as u32).runtime(),
-            Radix::Dynamic => self.map.digit_radices.at(comptime!(index.unwrap())),
+            Radix::Dynamic => self.map.digit_radices.at(index.unwrap()),
         }
     }
 
@@ -491,23 +491,20 @@ impl ProjectionInKernel {
             slots.floor_slot_of_axis(pa).is_some()
                 && self.projection.physical_axis(pa).kept_in_floor(t)
         );
-        let i = comptime!(walk.position(term.dimension));
+        let i = walk.position(term.dimension);
         match comptime!((step, through_floor, term.digit.is_some())) {
             (None, _, _) | (Some(TermStep::Holds), _, _) | (_, true, _) => 0u32.runtime(),
-            (Some(TermStep::Adds(c)), false, _) => {
-                counts.at(comptime!(i.unwrap())).times(comptime!(c as u32))
-            }
+            (Some(TermStep::Adds(c)), false, _) => counts.at(i.unwrap()).times(comptime!(c as u32)),
             (Some(TermStep::AddsCoefficient(coordinates)), false, _) => counts
-                .at(comptime!(i.unwrap()))
+                .at(i.unwrap())
                 .times(comptime!(coordinates as u32))
                 .times(self.coefficient(pa, t)),
             (Some(TermStep::Reevaluates), false, true) => self.digit_term(
-                anchor
-                    .words
-                    .at(comptime!(slots.origin_slot(term.dimension)))
-                    .plus(counts.at(comptime!(i.unwrap())).times(comptime!(
+                anchor.words.at(slots.origin_slot(term.dimension)).plus(
+                    counts.at(i.unwrap()).times(comptime!(
                         walk.dimensions[i.unwrap()].coords_per_count as u32
-                    ))),
+                    )),
+                ),
                 pa,
                 t,
             ),
@@ -528,7 +525,7 @@ impl ProjectionInKernel {
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
         let slots = comptime!(self.projection.anchor_slots(walk, self.lines));
-        match comptime!(slots.floor_slot_of_axis(pa)) {
+        match slots.floor_slot_of_axis(pa) {
             Some(slot) => self.floored(self.moved_numerator(anchor, counts, pa, slot, walk), pa),
             None => 0u32.runtime(),
         }

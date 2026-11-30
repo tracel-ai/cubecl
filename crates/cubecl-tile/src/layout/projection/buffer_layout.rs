@@ -83,7 +83,7 @@ impl BufferLayout {
     /// composes this layout under; for an untiled buffer, the identity.
     pub fn split(&self) -> PieceSplit {
         let positional = comptime!(self.projection.clone());
-        let rank = comptime!(positional.coordinate_rank());
+        let rank = positional.coordinate_rank();
         let radices = self.radices();
         let split = comptime!(positional.untiled().pieces_as_digits(&positional, &radices));
         let space = comptime!(
@@ -98,7 +98,7 @@ impl BufferLayout {
             coefficients: Coords::<u32>::new(),
             residues: Coords::constant(comptime!(vec![0; positional.physical_rank()])),
             digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
-            digit_radices: self.digit_radices(&comptime!(split.clone())),
+            digit_radices: self.digit_radices(&split.clone()),
         };
         PieceSplit::new(ProjectionInKernel::new(
             logical_extent(&positional, &self.physical_shape),
@@ -129,7 +129,7 @@ impl BufferLayout {
     /// being this buffer's pieces read as digits over [`radices`](BufferLayout::radices).
     #[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
     pub fn digit_radices(&self, #[comptime] digits: &Projection) -> Coords<u32> {
-        let read = comptime!(digits.dynamic_radices().collect::<Vec<_>>());
+        let read = digits.dynamic_radices().collect::<Vec<_>>();
         let mut dynamic = Coords::<u32>::new();
         #[unroll]
         for r in 0..read.len() {

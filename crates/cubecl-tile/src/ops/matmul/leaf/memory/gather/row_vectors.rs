@@ -38,7 +38,7 @@ pub(super) struct RowVectors<'a, EL: Numeric, L: Size> {
 #[cube]
 impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
     pub fn new(lhs: &'a Tile, #[comptime] problem: &GatherProblem) -> RowVectors<'a, EL, L> {
-        let walk = comptime!(problem.block.fastest_walk());
+        let walk = problem.block.fastest_walk();
         let advanceable = lhs.run_anchorable(&walk);
         let reads = comptime!(match (problem.lhs, advanceable) {
             (LhsRole::PerCell, _) => RowReads::PerCell,
@@ -76,7 +76,7 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
         if comptime!(self.reads == RowReads::Anchored) {
             let split = self.lhs.nd_split::<EL, L>();
             let rank = comptime!(split.rank);
-            let walk = comptime!(problem.block.fastest_walk());
+            let walk = problem.block.fastest_walk();
             let words = split.map.anchor_len(&walk);
             comptime!(assert!(
                 words == rank,
@@ -178,7 +178,7 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
         let split = self.lhs.nd_split::<EL, L>();
         let rank = comptime!(split.rank);
         let anchor = Anchor::load_from(&self.anchors, row_vector * comptime!(rank), rank);
-        let walk = comptime!(problem.block.fastest_walk());
+        let walk = problem.block.fastest_walk();
         let at = split.map.advance_to(&anchor, &pos, &walk);
         split.view.read_unchecked(at)
     }
