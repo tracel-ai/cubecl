@@ -75,11 +75,14 @@ enum Takes {
 /// what was stated below it.
 #[derive(Clone, Debug)]
 pub struct Levels {
-    /// What one tile of each dimension covers so far, leaf up.
+    /// What one tile of each dimension covers so far, leaf up: read and grown by dimension (Keyed
+    /// Usage).
     sizes: Vec<(Dimension, usize)>,
-    /// Dimensions an `every` level closed.
+    /// Dimensions an `every` level closed: asked whether it holds a dimension (Membership Usage).
     closed: Vec<Dimension>,
-    /// Innermost first; [`build`](Self::build) reverses.
+    /// The levels stated so far, innermost first: read in the order they were stated and from
+    /// the last, which a modifier changes (Arrival Usage), and searched for the level of a
+    /// coverage (Keyed Usage). [`build`](Self::build) reverses.
     stated: Vec<StatedLevel>,
 }
 

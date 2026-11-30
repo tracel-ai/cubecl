@@ -2,12 +2,12 @@
 //! it.
 
 use super::{COPIED_LINE_DIMENSION, Level, Partitioning, Space};
+use crate::Tile;
 use crate::tile::index;
 use crate::{
     ComputeScope, Coords, Coverage, Dimension, Integer, IntegerExpand, MatrixDimensions, Path,
     Step, Walk,
 };
-use crate::{Tile, TileExpand, WalkExpand};
 use cubecl::{prelude::*, unexpanded};
 
 /// The path a kernel's loops took to a box, with the coordinates each loop handed out.
@@ -86,6 +86,7 @@ impl Region {
     }
 }
 
+#[cube]
 impl Region {
     /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
     /// an index placed a run of `tile` along ([`Indexing::Run`](crate::Indexing::Run)), the run's tiles alone; along
@@ -93,8 +94,8 @@ impl Region {
     /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
     /// group's rows by, every operand it holds windowed by the same regions, and what a routine
     /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
-    pub fn walk_within(&self, _tile: &Tile) -> Walk {
-        unexpanded!()
+    pub fn walk_within(&self, tile: &Tile) -> Walk {
+        intrinsic!(|scope| index::expand_walk_within(self, scope, tile))
     }
 }
 
@@ -213,19 +214,13 @@ impl Region {
 
 /// [`Region::cell`]'s coordinate at a position that does not lead the row group: `c1` where it
 /// `leads` the column group, `0` elsewhere.
-#[cube]
+#[cube(harness)]
 fn col_coordinate(c1: usize, #[comptime] leads: bool) -> u32 {
     // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
     if leads {
         c1.cast::<u32>()
     } else {
         0u32.runtime()
-    }
-}
-
-impl RegionExpand {
-    pub fn __expand_walk_within_method(&self, scope: &Scope, tile: &TileExpand) -> WalkExpand {
-        index::expand_walk_within(self, scope, tile)
     }
 }
 
@@ -402,5 +397,22 @@ impl Region {
 impl RegionExpand {
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_position_leading_the_column_group_takes_the_coordinate() {
+        assert_eq!(col_coordinate::harness::<TestRuntime>(5, true), 5);
+    }
+
+    #[test]
+    fn a_position_off_the_column_group_takes_zero() {
+        assert_eq!(col_coordinate::harness::<TestRuntime>(5, false), 0);
     }
 }

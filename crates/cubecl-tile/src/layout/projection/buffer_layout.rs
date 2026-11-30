@@ -50,13 +50,7 @@ impl Layout for BufferLayout {
         }
         let (physical, base) = self.paged(physical);
         let physical = self.placed(&physical);
-        let mut terms = Sequence::<u32>::new();
-        #[unroll]
-        for pa in 0..rank {
-            terms.push(physical.at(pa).times(self.physical_strides.at(pa)));
-        }
-        terms
-            .sum(comptime!((0..rank).collect::<Vec<_>>()))
+        dotted(&physical, &self.physical_strides)
             .plus(base)
             .cast::<usize>()
     }
@@ -310,13 +304,7 @@ impl BufferLayout {
 
     /// Where line `i` of this buffer sits, its physical coordinates dotted with the strides.
     fn strided_line_offset(&self, i: usize) -> usize {
-        let physical = self.line_physical(i);
-        let mut offset = 0u32;
-        #[unroll]
-        for pa in 0..physical.len() {
-            offset = offset.plus(physical.at(pa).times(self.physical_strides.at(pa)));
-        }
-        offset.cast::<usize>()
+        dotted(&self.line_physical(i), &self.physical_strides).cast::<usize>()
     }
 
     /// The physical coordinates line `i` sits at, one per physical axis, row-major over its
@@ -402,6 +390,19 @@ impl BufferLayout {
     }
 }
 
+/// The offset of the cell at the physical coordinates `physical` in a buffer of strides `strides`,
+/// one of each per physical axis: their dot product, a constant where every term is one.
+#[cube]
+fn dotted(physical: &Coords<u32>, strides: &Coords<u32>) -> u32 {
+    let rank = physical.len();
+    let mut terms = Sequence::<u32>::new();
+    #[unroll]
+    for pa in 0..rank {
+        terms.push(physical.at(pa).times(strides.at(pa)));
+    }
+    terms.sum(comptime!((0..rank).collect::<Vec<_>>()))
+}
+
 /// `physical` in a stage swizzled as `swizzle` says, its line `XORed` by its row's key.
 #[cube]
 fn swizzled(physical: &Coords<u32>, #[comptime] swizzle: ChunkSwizzle) -> Coords<u32> {
@@ -425,7 +426,7 @@ fn swizzled(physical: &Coords<u32>, #[comptime] swizzle: ChunkSwizzle) -> Coords
 }
 
 /// The coordinate along the `s`-th axis a swizzled block row spans of the line `moved` names.
-#[cube]
+#[cube(harness)]
 fn spanned_coord(moved: u32, #[comptime] swizzle: ChunkSwizzle, #[comptime] s: usize) -> u32 {
     let inner = comptime!(
         (s + 1..swizzle.span())
@@ -434,4 +435,21 @@ fn spanned_coord(moved: u32, #[comptime] swizzle: ChunkSwizzle, #[comptime] s: u
     );
     let lines = comptime!(swizzle.span_lines(s) as u32);
     moved / inner % lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// A block row spanning a 4-line axis then a 2-line one: line 5 is the third of the first
+    /// and the second of the second.
+    #[test]
+    fn a_spanned_line_splits_into_its_coordinates_outermost_first() {
+        let swizzle = ChunkSwizzle::new(&[64, 4, 2], LineBytes(16), 3).unwrap();
+        assert_eq!((swizzle.span_lines(0), swizzle.span_lines(1)), (4, 2));
+        assert_eq!(spanned_coord::harness::<TestRuntime>(5, swizzle, 0), 2);
+        assert_eq!(spanned_coord::harness::<TestRuntime>(5, swizzle, 1), 1);
+    }
 }

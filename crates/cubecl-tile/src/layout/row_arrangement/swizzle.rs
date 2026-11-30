@@ -139,16 +139,8 @@ impl ChunkSwizzle {
     }
 }
 
-impl ChunkSwizzle {
-    /// Host twin of [`swizzled_line`].
-    #[cfg(test)]
-    fn line_of(&self, line: usize, row: usize) -> usize {
-        line ^ ((row / self.rows_per_key) % self.keys * self.lines_per_chunk)
-    }
-}
-
 /// Where line `line` of block row `row` is kept under `swizzle`; its own inverse.
-#[cube]
+#[cube(harness)]
 pub fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> u32 {
     let key = row
         .divided_by(comptime!(swizzle.rows_per_key as u32).runtime())
@@ -159,6 +151,13 @@ pub fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Where `swizzle` keeps line `line` of block row `row`, as the kernel places it.
+    fn line_of(swizzle: &ChunkSwizzle, line: usize, row: usize) -> usize {
+        swizzled_line::harness::<TestRuntime>(*swizzle, line as u32, row as u32) as usize
+    }
 
     /// The byte a line starts at, within its bank period.
     fn bank_offset(
@@ -167,7 +166,7 @@ mod tests {
         row_lines: usize,
         row: usize,
     ) -> usize {
-        let line = swizzle.line_of(0, row);
+        let line = line_of(swizzle, 0, row);
         (row * row_lines + line) * line_bytes % ChunkSwizzle::BANK_PERIOD_BYTES
     }
 
@@ -220,12 +219,12 @@ mod tests {
             let lines_per_chunk = swizzle.lines_per_chunk;
             for row in 0..16 {
                 let mut lines: Vec<usize> = (0..row_lines)
-                    .map(|line| swizzle.line_of(line, row))
+                    .map(|line| line_of(&swizzle, line, row))
                     .collect();
                 for line in 0..row_lines {
-                    let moved = swizzle.line_of(line, row);
+                    let moved = line_of(&swizzle, line, row);
                     assert_eq!(moved % lines_per_chunk, line % lines_per_chunk);
-                    assert_eq!(swizzle.line_of(moved, row), line);
+                    assert_eq!(line_of(&swizzle, moved, row), line);
                 }
                 lines.sort();
                 assert_eq!(
@@ -280,7 +279,7 @@ mod tests {
             let lines_per_chunk = RowChunks::CHUNK_BYTES / line_bytes;
             for row in 0..64 {
                 for chunk in 0..row_bytes / RowChunks::CHUNK_BYTES {
-                    let line = swizzle.line_of(chunk * lines_per_chunk, row);
+                    let line = line_of(&swizzle, chunk * lines_per_chunk, row);
                     assert_eq!(
                         line / lines_per_chunk,
                         tma_chunk(row_bytes, row, chunk),
@@ -311,7 +310,7 @@ mod tests {
             for row in 0..64 {
                 for k in 0..row_lines {
                     assert_eq!(
-                        row * row_lines + stage.line_of(k, row),
+                        row * row_lines + line_of(&stage, k, row),
                         tile.offset(row, k, F16_BYTES),
                         "{row_bytes}-byte rows, row {row}, k {k}"
                     );
@@ -334,7 +333,7 @@ mod tests {
                 for chunk in 0..2 {
                     let line = block * 2 + chunk;
                     assert_eq!(
-                        f16.line_of(line, row),
+                        line_of(&f16, line, row),
                         tma_chunk(128, row, line),
                         "row {row}, block {block}, chunk {chunk}"
                     );

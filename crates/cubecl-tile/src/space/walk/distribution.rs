@@ -218,6 +218,15 @@ impl DimensionDistribution {
     }
 }
 
+/// `dividend` divided by `divisor`, rounded up: the runs of `divisor` tiles that cover `dividend`
+/// tiles, the last ragged, or the tiles each of `divisor` workers takes in runs of `dividend`.
+#[cube]
+pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
+    dividend
+        .plus(comptime!(divisor - 1).runtime())
+        .divided_by(divisor.runtime())
+}
+
 #[cube]
 impl DimensionDistribution {
     /// [`tiles`](DimensionDistribution::tiles) where a run may reach past the grid: the run

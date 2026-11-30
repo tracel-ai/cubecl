@@ -13,7 +13,7 @@ use crate::{Decline, Dimension, Geometry};
 const PIECES: usize = 12;
 
 /// A list of pieces, or of what each piece gives, without a heap allocation.
-type PieceList<T> = SmallVec<[T; PIECES]>;
+pub type PieceList<T> = SmallVec<[T; PIECES]>;
 
 /// How a tensor's values are laid down: stated tiles, finest first, then the rest's order.
 ///
@@ -27,10 +27,13 @@ type PieceList<T> = SmallVec<[T; PIECES]>;
 pub struct StoragePartitioning {
     /// Stated tiles, finest first: each `(dimension, count)` holds `count` of the piece below it.
     tiles: PieceList<(Dimension, usize)>,
-    /// The rest of each dimension, finest first; its counts are what the extents leave.
+    /// The rest of each dimension, finest first; its counts are what the extents leave. Read in
+    /// that order (Arrival Usage), and searched for how often it names a dimension (Membership
+    /// Usage).
     order: SmallVec<[Dimension; MAX_RANK]>,
     /// The count of each piece of `order` read off a buffer where its dimension spans several
-    /// axes, each piece its own axis's extent; `None` where the extents leave it.
+    /// axes, each piece its own axis's extent; `None` where the extents leave it. Read by the
+    /// piece's place in `order` (Position Usage).
     rest_counts: SmallVec<[Option<usize>; MAX_RANK]>,
     /// How far apart the coarsest pieces start: back to back where `None`.
     stagger: Option<Stagger>,
@@ -459,30 +462,12 @@ fn dimension_extent(extents: &[(Dimension, usize)], dimension: Dimension) -> usi
         .map_or(1, |&(_, extent)| extent)
 }
 
-/// A [`StoragePartitioning`] being stated leaf-up, until [`grid`](Self::grid).
-#[derive(Clone, Debug)]
-pub struct StorageLevels {
-    tiles: PieceList<(Dimension, usize)>,
-}
-
-impl StorageLevels {
-    /// The finest tile, `(dimension, count)` finest first, in values.
-    pub fn new(tile: &[(Dimension, usize)]) -> Self {
-        Self {
-            tiles: SmallVec::from_slice(tile),
-        }
-    }
-
-    /// A coarser tile, each count how many of the tile below it holds.
-    pub fn tile(mut self, level: &[(Dimension, usize)]) -> Self {
-        self.tiles.extend_from_slice(level);
-        self
-    }
-
-    /// The partitioning, the rest of each dimension following `order`, finest first.
-    pub fn grid(self, order: &[Dimension]) -> StoragePartitioning {
+impl StoragePartitioning {
+    /// The partitioning of the stated `tiles`, finest first, the rest of each dimension following
+    /// `order`, finest first.
+    pub(crate) fn stated(tiles: PieceList<(Dimension, usize)>, order: &[Dimension]) -> Self {
         StoragePartitioning {
-            tiles: self.tiles,
+            tiles,
             order: SmallVec::from_slice(order),
             rest_counts: SmallVec::new(),
             stagger: None,

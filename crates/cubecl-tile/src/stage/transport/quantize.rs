@@ -288,13 +288,10 @@ pub fn calibrate<F: Float>(
     let unit = DimensionDistribution::unit_within(within, fillers) as u32;
     let width = DimensionDistribution::units_within(within, units, fillers) as u32;
     for turn in 0..shares.div_ceil(width) {
-        let at = turn * width + unit;
-        let held = at < shares;
-        // A unit past the scales calibrates the first blocks again, and writes nothing.
-        let at = select(held, at, 0u32);
-        let block = at * per;
-        let start = load.start(block / comptime!(n as u32), &space);
-        let c = block % comptime!(n as u32);
+        let calibrated = calibrated_block(turn, width, unit, shares, per, comptime!(n as u32));
+        let start = load.start(calibrated.load, &space);
+        let c = calibrated.offset;
+        let held = calibrated.held;
         let mut scales = Vector::<f32, N>::empty();
         calibrate_word::<F, N, LW>(
             &mut scales,
@@ -313,6 +310,40 @@ pub fn calibrate<F: Float>(
         if held && c == 0 {
             this.write_scales::<N>(&start, scales);
         }
+    }
+}
+
+/// The block of scales a unit calibrates at one turn of a fill, and where its scale lies.
+#[derive(CubeType, Clone, Copy)]
+pub struct CalibratedBlock {
+    /// The load of scales the block's scale lies in.
+    pub load: u32,
+    /// The scale's place in its load.
+    pub offset: u32,
+    /// Whether the unit holds a block at this turn: a unit past the scales calibrates the first
+    /// blocks again, and writes nothing.
+    pub held: bool,
+}
+
+/// The block unit `unit` of `width` calibrates at turn `turn`, of `shares` shares of `per` blocks
+/// each, the scales `n` a load.
+#[cube]
+fn calibrated_block(
+    turn: u32,
+    width: u32,
+    unit: u32,
+    shares: u32,
+    per: u32,
+    #[comptime] n: u32,
+) -> CalibratedBlock {
+    let at = turn * width + unit;
+    let held = at < shares;
+    let at = select(held, at, 0u32);
+    let block = at * per;
+    CalibratedBlock {
+        load: block / n,
+        offset: block % n,
+        held,
     }
 }
 
@@ -586,7 +617,7 @@ fn line_offset_in(
 }
 
 /// The largest magnitude of `line`.
-#[cube]
+#[cube(harness)]
 fn largest<F: Float, N: Size>(line: Vector<F, N>) -> F {
     let mut most = F::new(0.0);
     #[unroll]
@@ -601,7 +632,7 @@ fn largest<F: Float, N: Size>(line: Vector<F, N>) -> F {
 /// rounded up to `dtype`, which never clips the block's largest. Spelled as burn's ops: a
 /// device's fast division rounds `2a / (b - a)` and `a / ((b - a) / 2)` apart. Under a coarser
 /// scale, `coarse`, where `two_levels`, the block's is taken relative to it, in `f32`.
-#[cube]
+#[cube(harness)]
 fn block_scale<F: Float>(
     most: F,
     coarse: f32,
@@ -622,7 +653,7 @@ fn block_scale<F: Float>(
 /// range, an integer one rounded to the nearest integer and clamped. Divided in the source's
 /// element, as burn divides, or in `f32` under a coarser scale (`two_levels`). An all-zero
 /// block's scale is zero, which no value is over: its values are zero.
-#[cube]
+#[cube(harness)]
 fn encoded<F: Float, N: Size>(
     line: Vector<F, N>,
     scale: f32,
@@ -672,4 +703,85 @@ fn one_block_a_load(
         && load.extents().iter().all(|&(dimension, extent)| {
             block.contains(dimension) && block.extent(dimension) == extent
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn the_largest_magnitude_of_a_line_may_be_negative() {
+        let most = largest::harness::<TestRuntime, f32, Const<4>>(&[1.0, -3.0, 2.0, 0.5]);
+        assert_eq!(most, 3.0);
+    }
+
+    #[test]
+    fn a_block_scale_maps_its_largest_onto_the_formats_range() {
+        let scale = block_scale::harness::<TestRuntime, f32>(
+            127.0,
+            1.0,
+            QuantValue::Q8S,
+            ScaleDtype::F32,
+            false,
+        );
+        assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn a_block_scale_under_a_coarse_one_is_relative_to_it() {
+        let scale = block_scale::harness::<TestRuntime, f32>(
+            127.0,
+            2.0,
+            QuantValue::Q8S,
+            ScaleDtype::F32,
+            true,
+        );
+        assert_eq!(scale, 0.5);
+    }
+
+    #[test]
+    fn an_integer_encoding_rounds_and_clamps() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<4>>(
+            &[2.0, -5.2, 600.0, 0.8],
+            2.0,
+            QuantValue::Q8S,
+            false,
+        );
+        assert_eq!(codes, vec![1.0, -3.0, 127.0, 0.0]);
+    }
+
+    #[test]
+    fn a_float_encoding_clamps_without_rounding() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<2>>(
+            &[3.0, 1000.0],
+            2.0,
+            QuantValue::E4M3,
+            false,
+        );
+        assert_eq!(codes, vec![1.5, 448.0]);
+    }
+
+    #[test]
+    fn an_encoding_under_a_coarse_scale_divides_in_f32() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<2>>(
+            &[4.0, -4.0],
+            4.0,
+            QuantValue::Q8S,
+            true,
+        );
+        assert_eq!(codes, vec![1.0, -1.0]);
+    }
+
+    #[test]
+    fn a_zero_scale_encodes_zeros() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<2>>(
+            &[0.0, 0.0],
+            0.0,
+            QuantValue::Q8S,
+            false,
+        );
+        assert_eq!(codes, vec![0.0, 0.0]);
+    }
 }

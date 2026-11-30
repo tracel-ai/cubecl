@@ -2,6 +2,7 @@
 
 use cubecl::prelude::*;
 
+use super::distribution::quotient_rounded_up;
 use crate::{
     ComputeScope, Coords, CubeAxis, CubeOrder, DimensionDistribution, Integer, IntegerExpand,
     Level, PlaneOrder, Space, cube_positions,
@@ -51,12 +52,10 @@ pub fn launch_tiles(
     let mut blocks = Coords::<usize>::new();
     #[unroll]
     for p in named.clone() {
-        let along = order.block_along(space.dimension_at(p));
-        blocks.push(
-            grid.at(p)
-                .plus((along - 1).runtime())
-                .divided_by(along.runtime()),
-        );
+        blocks.push(quotient_rounded_up(
+            grid.at(p),
+            order.block_along(space.dimension_at(p)),
+        ));
     }
     let at = block_coords(block, &blocks, named.len(), order.block_order());
 
@@ -218,15 +217,20 @@ fn push_launch_apart(
     scales: &mut Coords<usize>,
 ) {
     let stride = CUBE_COUNT.times(along.runtime());
-    let first = tile.min_with(extent);
-    counts.push(
-        extent
-            .minus(first)
-            .plus(stride)
-            .minus(1usize.runtime())
-            .divided_by(stride),
-    );
+    counts.push(tiles_from(tile, extent, stride));
     scales.push(stride);
+}
+
+/// The tiles from `tile` on of a dimension of `extent` tiles, `stride` apart: none from a tile
+/// past the last.
+#[cube]
+fn tiles_from(tile: usize, extent: usize, stride: usize) -> usize {
+    let first = tile.min_with(extent);
+    extent
+        .minus(first)
+        .plus(stride)
+        .minus(1usize.runtime())
+        .divided_by(stride)
 }
 
 /// Pushes one tile.

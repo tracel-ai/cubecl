@@ -39,13 +39,6 @@ impl PartitioningExpand {
     }
 }
 
-impl PartitioningExpand {
-    /// The space these levels cut, as a kernel reads it.
-    pub(crate) fn __expand_space_method(&self, _scope: &Scope) -> &crate::space::base::SpaceExpand {
-        &self.space
-    }
-}
-
 impl Partitioning {
     /// The levels, outermost first.
     pub fn levels(&self) -> &[Level] {
@@ -60,6 +53,11 @@ impl Partitioning {
 
 #[cube]
 impl Partitioning {
+    /// The space these levels cut.
+    pub fn space(&self) -> &Space {
+        &self.space
+    }
+
     /// The regions of the first level: what `for cube in space` iterates.
     pub fn walk(&self) -> Walk {
         Region::root(self).walk()
@@ -98,11 +96,6 @@ impl Partitioning {
             Partitioning::assert_unit_cube_holds_no_plane(&levels, i);
         }
         Self { space, levels }
-    }
-
-    /// The space these levels cut.
-    pub fn space(&self) -> &Space {
-        &self.space
     }
 
     /// This partitioning with every extent `Dynamic`.
