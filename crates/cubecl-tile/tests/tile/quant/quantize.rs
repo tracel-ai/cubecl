@@ -442,3 +442,30 @@ fn nvfp4_quantizes_under_its_per_tensor_scale() {
         Some(0.01),
     );
 }
+
+/// `e4m3` under one `f32` scale a block of 512 values, more lines than a block's scan unrolls, as
+/// one scale a row of a wide row is: the scan runs as a loop and calibrates as burn does.
+#[test]
+fn e4m3_quantizes_a_block_of_many_lines() {
+    check_quantize(QuantValue::E4M3, 512, Scales::Plain, None);
+}
+
+/// `e4m3` under one `f32` scale a block, copied a plane a row: the units of a row's plane encode
+/// its loads under the scale one of them calibrated, read back once the plane meets, a block of
+/// a few lines and one of more lines than a block's scan unrolls.
+#[test]
+fn e4m3_quantizes_a_plane_a_row_under_scales_read_back() {
+    for block in [32, 512] {
+        check_quantize_as(
+            QuantValue::E4M3,
+            block,
+            Scales::Plain,
+            None,
+            Source::AsTheWords,
+            Workers::PlaneARow {
+                planes: 2,
+                words: 1,
+            },
+        );
+    }
+}

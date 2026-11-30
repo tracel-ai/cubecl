@@ -416,22 +416,89 @@ fn calibrate_block<F: Float, LW: Size>(
     let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
     let block = from.subspace(&from.difference(&space));
     let lines = block.tiles(&line.space());
+    let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
+        block_largest_unrolled::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+    } else {
+        block_largest_looped::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+    };
+    f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
+}
+
+/// The largest magnitude of the `lines` lines of the `c`-th block, scanned unrolled
+/// ([`block_line_at`] says where each lies).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn block_largest_unrolled<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    c: u32,
+    #[comptime] along: Dimension,
+    #[comptime] space: &Space,
+    #[comptime] from: &Space,
+    #[comptime] block: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] lines: usize,
+) -> F {
     let mut most = F::new(0.0);
     #[unroll]
     for l in 0..lines {
-        let mut at = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..from.rank() {
-            let dimension = from.dimension_at(p);
-            if space.contains(dimension) {
-                push_scale_coord(&mut at, start, c, &space, dimension, along);
-            } else {
-                at.push(comptime!(line.offset_in(l, &block, dimension) as u32).runtime());
-            }
-        }
-        most = max(most, largest::<F, LW>(read.read(line.index(&at, from))));
+        let at = block_line_at(
+            start,
+            c,
+            along,
+            comptime!(Some(l)),
+            0u32,
+            space,
+            from,
+            block,
+            line.clone(),
+        );
+        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
     }
-    f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
+    most
+}
+
+/// [`block_largest_unrolled`] scanned in a loop, each line's place unravelled at run time.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn block_largest_looped<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    c: u32,
+    #[comptime] along: Dimension,
+    #[comptime] space: &Space,
+    #[comptime] from: &Space,
+    #[comptime] block: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] lines: usize,
+) -> F {
+    let mut most = F::new(0.0);
+    for l in 0..comptime!(lines as u32) {
+        let at = block_line_at(
+            start,
+            c,
+            along,
+            comptime!(None),
+            l,
+            space,
+            from,
+            block,
+            line.clone(),
+        );
+        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
+    }
+    most
+}
+
+/// The largest magnitude of the line at `at` of `read`, a source spanning `from` in `line`s.
+#[cube]
+fn line_largest<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    at: &Coords<u32>,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+) -> F {
+    largest::<F, LW>(read.read(line.index(at, from)))
 }
 
 /// Push onto `at` the scale's coordinate along `dimension`, one the scales over `space` span,
@@ -451,6 +518,82 @@ fn push_scale_coord(
     } else {
         at.push(coord);
     }
+}
+
+/// The lines of a block past which its scan is a loop rather than unrolled: a block of 32 values is
+/// a few lines, but one scale a row makes the block the whole row, thousands of lines a shader
+/// compiler does not take unrolled.
+const UNROLLED_BLOCK_LINES: usize = 64;
+
+/// Where the `l`-th line of the `c`-th block of a load starting at `start` lies in a source spanning
+/// `from` in `line`s: at the scale's coordinates along the dimensions the scales span, `space`,
+/// the block's `c` along `along`, and at the line's own place along the ones they omit, which the
+/// block spans. `fixed` is the line's number where it is known at expansion; otherwise it is `l`,
+/// unravelled at run time over the order the block's lines are walked in.
+#[cube]
+fn block_line_at(
+    start: &Coords<u32>,
+    c: u32,
+    #[comptime] along: Dimension,
+    #[comptime] fixed: Option<usize>,
+    l: u32,
+    #[comptime] space: &Space,
+    #[comptime] from: &Space,
+    #[comptime] block: &Space,
+    #[comptime] line: VectorTile,
+) -> Coords<u32> {
+    let mut at = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..from.rank() {
+        let dimension = from.dimension_at(p);
+        if space.contains(dimension) {
+            push_scale_coord(&mut at, start, c, space, dimension, along);
+        } else {
+            push_line_coord(&mut at, fixed, l, line.clone(), block, dimension);
+        }
+    }
+    at
+}
+
+/// Push onto `at` the line's own place along `dimension`, one the block spans: the `fixed`-th
+/// line's where it is known at expansion, otherwise the `l`-th's, unravelled at run time.
+#[cube]
+fn push_line_coord(
+    at: &mut Coords<u32>,
+    #[comptime] fixed: Option<usize>,
+    l: u32,
+    #[comptime] line: VectorTile,
+    #[comptime] block: &Space,
+    #[comptime] dimension: Dimension,
+) {
+    match fixed {
+        Some(fixed) => at.push(comptime!(line.offset_in(fixed, block, dimension) as u32).runtime()),
+        None => at.push(line_offset_in(l, line.clone(), block, dimension)),
+    }
+}
+
+/// [`VectorTile::offset_in`] of a line counted at run time: its number unravelled over the order
+/// `block`'s lines are walked in, which is known at expansion.
+#[cube]
+fn line_offset_in(
+    l: u32,
+    #[comptime] line: VectorTile,
+    #[comptime] block: &Space,
+    #[comptime] dimension: Dimension,
+) -> u32 {
+    let order = line.order(block);
+    let p = block.position(dimension);
+    let mut rest = l;
+    let mut loads = 0u32;
+    #[unroll]
+    for i in 0..order.len() {
+        let (at, count, step) = comptime!(order[order.len() - 1 - i]);
+        if at == p {
+            loads += (rest % comptime!(count as u32)) * comptime!(step as u32);
+        }
+        rest /= comptime!(count as u32);
+    }
+    loads * comptime!(line.extent_along(dimension) as u32)
 }
 
 /// The largest magnitude of `line`.

@@ -153,12 +153,18 @@ fn write_view<T: Numeric, W: Size>(
     this.store_mut().write_view::<T, W>(layout)
 }
 
+/// The backing as a [`View`] addressed by `layout`: the read path.
 #[cube]
-pub fn read_view<T: Numeric, W: Size>(
+fn read_view<T: Numeric, W: Size>(
     this: &Memory,
     layout: BufferLayout,
 ) -> View<'_, Vector<T, W>, CoordsDyn> {
     this.store().read_view::<T, W>(layout)
+}
+
+#[cube]
+pub fn coordinate_view<T: Numeric, W: Size>(this: &Memory) -> View<'_, Vector<T, W>, CoordsDyn> {
+    read_view::<T, W>(this, this.base()).view(this.layout().split())
 }
 
 /// What a checked read past this window's edge does: a launched source's read runs its
@@ -173,7 +179,9 @@ fn past_edge(this: &Memory) -> comptime_type!(PastEdge) {
     })
 }
 
-/// The window as a view over its own coordinates, served at `T` grouped `W` wide.
+/// The window as a view over its own coordinates, served at `T` grouped `W` wide: the window
+/// masks and clamps each coordinate, and a storage-tiled buffer's coordinates are then split
+/// into the pieces they lie in ([`coordinate_view`](Memory::coordinate_view)).
 #[cube]
 fn window_view<T: Numeric, W: Size>(
     this: &Memory,
@@ -182,7 +190,7 @@ fn window_view<T: Numeric, W: Size>(
     match comptime!(this.access().storage) {
         WindowStorage::Contiguous => contiguous_view::<T, W>(this),
         WindowStorage::Stored(_) => WindowedView::new(
-            this.read_view::<T, W>(this.base()),
+            coordinate_view::<T, W>(this),
             this.window().clone().with_guard(guard),
             past_edge(this),
         )
@@ -198,7 +206,9 @@ pub fn window_view_storage<I: Numeric, WP: Size>(
     match comptime!(this.access().storage) {
         WindowStorage::Contiguous => contiguous_view::<I, WP>(this),
         WindowStorage::Stored(_) => WindowedView::new(
-            lines_storage::<I, WP>(this).view(this.base()),
+            lines_storage::<I, WP>(this)
+                .view(this.base())
+                .view(this.layout().split()),
             this.window().clone().with_guard(guard),
             comptime!(PastEdge::Clamp),
         )
@@ -247,7 +257,8 @@ fn stored_view_mut<T: Numeric, W: Size>(
 ) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
     let base = this.base();
     let window = this.window().clone().with_guard(guard);
-    WindowedViewMut::new(write_view::<T, W>(this, base), window).view_mut()
+    let split = this.layout().split();
+    WindowedViewMut::new(write_view::<T, W>(this, base).view_mut(split), window).view_mut()
 }
 
 /// The layout of a window inside one storage tile, relative to its origin.
@@ -961,6 +972,7 @@ fn gathered_descent(
         coefficients: this.map().coefficients.clone(),
         residues,
         digit_starts: digit_starts_descent(&projection, step, this.map()),
+        digit_radices: this.map().digit_radices.clone(),
     };
     (origin, extent, advances, map)
 }

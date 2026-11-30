@@ -1,7 +1,6 @@
 //! Cell-major gather for expensive procedural filters separable over the contracted dimensions.
 
 use cubecl::prelude::*;
-use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::super::super::registers;
 use crate::*;
@@ -239,7 +238,7 @@ fn walk_factors_reused_at<EL: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     rhs_map: &ProjectionInKernel,
-    anchor: &CoordsDyn,
+    anchor: &Anchor,
     batch: &Coords<u32>,
     row: u32,
     col: u32,
@@ -359,6 +358,8 @@ fn contract_row_by_cell<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
     let nr = problem.block.nr;
     let kc = problem.block.kc;
     let taps = problem.taps;
+    // A cell's contracted positions are reached from where they are all zero, a coordinate a count.
+    let walk = problem.block.reduce_walk();
     #[unroll(unroll)]
     for n in 0..nr {
         let anchor = rhs_anchor(&rhs_reader.map, batch, i as u32, n as u32, problem.clone());
@@ -394,18 +395,15 @@ fn contract_row_by_cell<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
                 problem.offsets.clone(),
                 problem.factor_reuse.clone(),
             );
-            let base = rhs_reader.map.advance(
-                &anchor,
-                cell_position(
-                    batch,
-                    i as u32,
-                    n as u32,
-                    &reduce_coords,
-                    comptime!(Side::Rhs),
-                    problem.clone(),
-                ),
-                problem.block.reduce.clone(),
+            let pos = cell_position(
+                batch,
+                i as u32,
+                n as u32,
+                &reduce_coords,
+                comptime!(Side::Rhs),
+                problem.clone(),
             );
+            let base = rhs_reader.map.advance_to(&anchor, &pos, &walk);
             let value = Vector::<E, V>::cast_from(rhs_reader.view.read(base));
             // One semiring step, for the reason [`registers::rank1_update`] gives.
             c[i * nr + n] = semiring.step::<Vector<E, V>>(
@@ -427,7 +425,7 @@ fn contract_row_by_tap<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
     batch: &Coords<u32>,
     block_weights: &Array<EL>,
     row_weights: &Array<EL>,
-    row_anchor: &CoordsDyn,
+    row_anchor: &Anchor,
     i: usize,
     #[comptime] factors: usize,
     #[comptime] unroll: bool,
@@ -437,6 +435,8 @@ fn contract_row_by_tap<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
 ) {
     let nr = problem.block.nr;
     let kc = problem.block.kc;
+    // A cell's contracted positions are reached from where they are all zero, a coordinate a count.
+    let walk = problem.block.reduce_walk();
     #[unroll(unroll_taps)]
     for p in 0..kc {
         let reduce_coords =
@@ -450,18 +450,15 @@ fn contract_row_by_tap<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
             problem.factor_reuse.clone(),
         ));
 
-        let base = rhs_reader.map.advance(
-            row_anchor,
-            cell_position(
-                batch,
-                i as u32,
-                0u32,
-                &reduce_coords,
-                comptime!(Side::Rhs),
-                problem.clone(),
-            ),
-            problem.block.reduce.clone(),
+        let pos = cell_position(
+            batch,
+            i as u32,
+            0u32,
+            &reduce_coords,
+            comptime!(Side::Rhs),
+            problem.clone(),
         );
+        let base = rhs_reader.map.advance_to(row_anchor, &pos, &walk);
 
         #[unroll(unroll)]
         for n in 0..nr {
@@ -484,7 +481,7 @@ fn rhs_anchor(
     row: u32,
     col: u32,
     #[comptime] problem: GatherProblem,
-) -> CoordsDyn {
+) -> Anchor {
     rhs_map.anchor(
         cell_position(
             batch,
@@ -494,7 +491,7 @@ fn rhs_anchor(
             comptime!(Side::Rhs),
             problem.clone(),
         ),
-        problem.block.reduce.clone(),
+        &problem.block.reduce_walk(),
     )
 }
 
@@ -506,7 +503,7 @@ fn factor_walk<EL: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     rhs_map: &ProjectionInKernel,
-    anchor: &CoordsDyn,
+    anchor: &Anchor,
     batch: &Coords<u32>,
     row: u32,
     col: u32,
@@ -568,7 +565,7 @@ fn normalized_walk<EL: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     rhs_map: &ProjectionInKernel,
-    anchor: &CoordsDyn,
+    anchor: &Anchor,
     batch: &Coords<u32>,
     row: u32,
     col: u32,
@@ -622,7 +619,7 @@ fn in_bounds_weight<EL: Numeric>(
     weight: EL,
     rhs: &Tile,
     rhs_map: &ProjectionInKernel,
-    anchor: &CoordsDyn,
+    anchor: &Anchor,
     batch: &Coords<u32>,
     row: u32,
     col: u32,
@@ -638,7 +635,8 @@ fn in_bounds_weight<EL: Numeric>(
         comptime!(Side::Rhs),
         problem.clone(),
     );
-    let physical_pos = rhs_map.advance(anchor, rhs_pos, problem.block.reduce.clone());
+    let walk = problem.block.reduce_walk();
+    let physical_pos = rhs_map.advance_to(anchor, &rhs_pos, &walk);
     select(
         rhs.separable_physical_tap_in_bounds(
             &physical_pos,

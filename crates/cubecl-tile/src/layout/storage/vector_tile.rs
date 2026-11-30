@@ -292,7 +292,7 @@ impl VectorTile {
     /// loads along the dimension at `position`, `count` times. The stored tiles above one load come
     /// first, finest first, each as far as the window holds it whole; then each dimension's rest, the
     /// last dimension fastest. A buffer stored in no tiles is counted with the last dimension fastest.
-    fn order(&self, space: &Space) -> Vec<(usize, usize, usize)> {
+    pub(crate) fn order(&self, space: &Space) -> Vec<(usize, usize, usize)> {
         let counts = self.counts(space);
         let mut taken = vec![1; space.rank()];
         let mut whole = vec![true; space.rank()];

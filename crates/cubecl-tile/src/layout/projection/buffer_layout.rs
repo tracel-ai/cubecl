@@ -6,8 +6,18 @@ use cubecl_std::tensor::layout::{Coords1d, CoordsDyn, Layout, LayoutExpand};
 
 use crate::*;
 
-/// In-kernel twin of cubecl's `TiledViewLayout` over a physical coordinate, `projection` being
-/// [`Projection::positional`]'s synthetic map.
+/// In-kernel twin of cubecl's `TiledViewLayout` over a buffer's physical coordinates, one per
+/// buffer axis: their offset once paged, placed and dotted with the strides, with no division.
+/// `projection` is [`Projection::positional`]'s synthetic map, which the inverse reads and which
+/// says how a coordinate splits into the pieces a storage-tiled buffer keeps it as
+/// ([`split`](BufferLayout::split)).
+///
+/// # Assumptions
+///
+/// - Every position given to its forward map ([`Layout::to_source_pos`], `shape`,
+///   `is_in_bounds`) is a piece coordinate, one per buffer axis: a reader holding a coordinate
+///   composes this layout under [`split`](BufferLayout::split), as the window views,
+///   [`cell_offset`](BufferLayout::cell_offset) and the copy engines do.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct BufferLayout {
@@ -36,7 +46,7 @@ impl Layout for BufferLayout {
         let mut physical = Coords::<u32>::new();
         #[unroll]
         for pa in 0..rank {
-            physical.push(self.physical_coord(&pos, pa));
+            physical.push(pos[pa]);
         }
         let (physical, base) = self.paged(physical);
         let physical = self.placed(&physical);
@@ -57,25 +67,79 @@ impl Layout for BufferLayout {
     }
 
     fn shape(&self) -> Self::Coordinates {
-        logical_extent(&self.projection, &self.physical_shape).to_dyn()
+        self.physical_shape.to_dyn()
     }
 
     fn is_in_bounds(&self, pos: Self::Coordinates) -> bool {
-        let bounds = self.shape();
-        let mut valid = true;
-
-        #[unroll]
-        for i in 0..bounds.len() {
-            valid = valid && pos[i] < bounds[i];
-        }
-
-        valid
+        self.physical_shape.within(pos)
     }
 }
 
 #[cube]
 impl BufferLayout {
-    /// The logical coordinate line `i` of this buffer holds.
+    /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
+    /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
+    /// a coordinate stored whole the coordinate itself. What every reader holding a coordinate
+    /// composes this layout under; for an untiled buffer, the identity.
+    pub fn split(&self) -> PieceSplit {
+        let positional = comptime!(self.projection.clone());
+        let rank = positional.coordinate_rank();
+        let radices = self.radices();
+        let split = comptime!(positional.untiled().pieces_as_digits(&positional, &radices));
+        let space = comptime!(
+            Space::new(
+                &(0..rank)
+                    .map(|c| (Dimension(c as u8), 1usize))
+                    .collect::<Vec<_>>()
+            )
+            .all_dynamic()
+        );
+        let map = RuntimeMap {
+            coefficients: Coords::<u32>::new(),
+            residues: Coords::constant(comptime!(vec![0; positional.physical_rank()])),
+            digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
+            digit_radices: self.digit_radices(&split.clone()),
+        };
+        PieceSplit::new(ProjectionInKernel::new(
+            logical_extent(&positional, &self.physical_shape),
+            map,
+            space,
+            split,
+            1usize,
+        ))
+    }
+
+    /// Each buffer axis's place value and extent in loads: [`Radix::Static`] where the extent is a
+    /// constant where the kernel expands, [`Radix::Dynamic`] where it is read off the buffer. A
+    /// stated tile's extent is pushed into `physical_shape` as a constant (`Memory::global`, and
+    /// every extent of a stage), and that constness is what makes its radices static here.
+    pub fn radices(&self) -> comptime_type!(Vec<(Radix, Radix)>) {
+        let rank = comptime!(self.projection.physical_rank());
+        let mut radices = comptime!(Vec::new());
+        #[unroll]
+        for pa in 0..rank {
+            let place = self.place_value_of_axis(pa).constant();
+            let extent = self.physical_shape.at(pa).constant();
+            comptime!(radices.push((Radix::from_constant(place), Radix::from_constant(extent))));
+        }
+        radices
+    }
+
+    /// The radices `digits` reads off the buffer ([`Projection::dynamic_radices`]), `digits`
+    /// being this buffer's pieces read as digits over [`radices`](BufferLayout::radices).
+    #[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
+    pub fn digit_radices(&self, #[comptime] digits: &Projection) -> Coords<u32> {
+        let read = digits.dynamic_radices().collect::<Vec<_>>();
+        let mut dynamic = Coords::<u32>::new();
+        #[unroll]
+        for r in 0..read.len() {
+            dynamic.push(self.radix_of_axis(comptime!(read[r])));
+        }
+        dynamic
+    }
+
+    /// The logical coordinate line `i` of this buffer holds: a coordinate, which a read of the
+    /// buffer splits into its pieces first ([`split`](BufferLayout::split)).
     pub fn line_coords(&self, i: usize) -> CoordsDyn {
         let physical = self.placed(&self.line_physical(i));
         self.logical_of_physical(&physical)
@@ -100,7 +164,8 @@ impl BufferLayout {
         lines.unravel(j.cast::<u32>()).to_dyn()
     }
 
-    /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits.
+    /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits, split into
+    /// this layout's pieces first ([`split`](BufferLayout::split)).
     pub fn cell_offset(
         &self,
         line: &CoordsDyn,
@@ -121,7 +186,14 @@ impl BufferLayout {
                 cell.push(line[p]);
             }
         }
-        self.to_source_pos(cell)
+        self.coordinate_offset(cell)
+    }
+
+    /// Where the buffer's own coordinate `coords` lies: split into its pieces
+    /// ([`split`](BufferLayout::split)), then placed. What a reader holding a coordinate of the
+    /// buffer's box, rather than a window over it, reads it at.
+    pub fn coordinate_offset(&self, coords: CoordsDyn) -> usize {
+        self.to_source_pos(self.split().to_source_pos(coords))
     }
 
     /// The cells from one value of a `width`-wide line along this buffer's last logical dimension
@@ -218,6 +290,24 @@ impl BufferLayout {
 
 #[cube]
 impl BufferLayout {
+    /// One radix `read` names: an axis's extent, or its place value.
+    fn radix_of_axis(&self, #[comptime] read: (usize, bool)) -> u32 {
+        let (pa, is_extent) = comptime!(read);
+        if is_extent {
+            self.physical_shape.at(pa)
+        } else {
+            self.place_value_of_axis(pa)
+        }
+    }
+
+    /// Physical axis `pa`'s place value: the product of the extents of the finer pieces of its
+    /// coordinate.
+    fn place_value_of_axis(&self, #[comptime] pa: usize) -> u32 {
+        self.physical_shape.product(comptime!(
+            self.projection.finer_pieces_of_axis(pa).collect::<Vec<_>>()
+        ))
+    }
+
     /// Where line `i` of this buffer sits, its physical coordinates dotted with the strides.
     fn strided_line_offset(&self, i: usize) -> usize {
         let physical = self.line_physical(i);
@@ -309,28 +399,6 @@ impl BufferLayout {
             Some(swizzle) => swizzled(physical, swizzle),
             None => physical.clone(),
         }
-    }
-
-    /// The coordinate `pos` sits at along physical axis `pa`.
-    fn physical_coord(&self, pos: &CoordsDyn, #[comptime] pa: usize) -> u32 {
-        let map = comptime!(self.projection.physical_axis(pa).clone());
-        let picks = comptime!((0..map.terms().len()).collect::<Vec<_>>());
-        let mut parts = Sequence::<u32>::new();
-        #[unroll]
-        for t in 0..map.terms().len() {
-            let term = comptime!(map.terms()[t]);
-            let p = comptime!(self.projection.position(term.dimension));
-            let (finer, modulo) = comptime!(self.projection.carried_by(pa, term.dimension));
-            // Strip the finer coordinates, then take this one; the outermost keeps the full
-            // quotient.
-            let quot = pos[p].divided_by(self.physical_shape.product(finer.to_vec()));
-            let coord = match modulo {
-                Some(m) => quot.remainder(self.physical_shape.at(m)),
-                None => quot,
-            };
-            parts.push(coord.times(comptime!(term.scale.get() as u32).runtime()));
-        }
-        parts.sum(picks)
     }
 }
 

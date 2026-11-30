@@ -299,4 +299,5 @@ fn store_map_from(slot: &mut RuntimeMap, src: &RuntimeMap) {
     slot.coefficients.store_from(&src.coefficients);
     slot.residues.store_from(&src.residues);
     slot.digit_starts.store_from(&src.digit_starts);
+    slot.digit_radices.store_from(&src.digit_radices);
 }

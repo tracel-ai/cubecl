@@ -382,12 +382,10 @@ impl Memory {
         access::base(self)
     }
 
-    /// The backing as a [`View`] addressed by `layout`: the read path.
-    pub fn read_view<T: Numeric, W: Size>(
-        &self,
-        layout: BufferLayout,
-    ) -> View<'_, Vector<T, W>, CoordsDyn> {
-        access::read_view::<T, W>(self, layout)
+    /// The backing as a [`View`] over the buffer's own coordinates, the base composed under the
+    /// split of each into its pieces ([`BufferLayout::split`]).
+    pub fn coordinate_view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
+        access::coordinate_view::<T, W>(self)
     }
 
     /// [`window_view`](Memory::window_view) at the storage element `I`, grouped `WP` wide.
@@ -1236,7 +1234,7 @@ impl Store {
             ),
             Backing::ReadCall(_) => panic!(
                 "Store::buffer: this tile's backing is read through a call, which has no \
-                 address, it can only be read through its layout (Memory::read_view), so the \
+                 address, it can only be read through its layout (Memory::coordinate_view), so the \
                  slice-shaped paths (a dense run, a re-typed quant storage, a tensor-map load) \
                  are closed to it"
             ),

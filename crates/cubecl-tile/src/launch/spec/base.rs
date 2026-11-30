@@ -137,6 +137,13 @@ impl TileSpec {
         self
     }
 
+    /// This spec with its windows reading its storage tiles as `storage` says, rather than as a
+    /// launch derives it from the binding.
+    pub fn with_storage(mut self, storage: Storage) -> Self {
+        self.storage = storage;
+        self
+    }
+
     /// This spec for a launch of `count` units per cube.
     pub fn cube_units(mut self, count: usize) -> Self {
         self.units = count;

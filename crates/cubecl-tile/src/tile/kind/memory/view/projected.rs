@@ -150,21 +150,33 @@ pub fn guard_provable(this: &Tile) -> comptime_type!(bool) {
 }
 
 #[cube]
-pub fn run_advanceable(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(bool) {
+pub fn run_anchorable(this: &Tile, #[comptime] walk: &WalkUnits) -> comptime_type!(bool) {
+    let space = comptime!(this.placement().space.clone());
     match &this.kind() {
-        TileKind::Memory(data) => {
-            comptime!(
-                matches!(data.store().packing(), Packing::Plain)
-                    && !data.window().boundaries.contains(&Some(Boundary::Clamp))
-                    && data.projection().advances_forward_by_add(dimension)
-            )
-        }
+        TileKind::Memory(data) => memory_run_anchorable(data, &space, walk),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// [`run_anchorable`] of a memory operand over `space`.
+#[cube]
+fn memory_run_anchorable(
+    data: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] walk: &WalkUnits,
+) -> comptime_type!(bool) {
+    let load = data.vector_tile(space);
+    comptime!(
+        matches!(data.store().packing(), Packing::Plain)
+            && !data.window().boundaries.contains(&Some(Boundary::Clamp))
+            && data
+                .projection()
+                .run_bounded_by_ends(walk, LineRead::of(space, load.values()))
+    )
 }
 
 /// A procedural tile's whole box as an N-D view, evaluated at the coordinate.

@@ -47,7 +47,8 @@ pub struct RowVectors<'a, EL: Numeric, L: Size> {
     /// Split only on the anchored path: a split refuses a backward window, which never anchors.
     lhs: &'a Tile,
     vectors: Array<Vector<EL, L>>,
-    /// Each vector's physical anchor, `rank` entries a vector.
+    /// Each vector's [`Anchor`], `rank` words a vector: a walk the map moves only by constants
+    /// keeps one word an axis.
     anchors: Array<u32>,
     /// Whether each vector's run in the current tap is in bounds, as `1` or `0`.
     run_in_bounds: Array<u32>,
@@ -58,7 +59,8 @@ pub struct RowVectors<'a, EL: Numeric, L: Size> {
 #[cube]
 impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
     pub fn new(lhs: &'a Tile, #[comptime] problem: &GatherProblem) -> RowVectors<'a, EL, L> {
-        let advanceable = lhs.run_advanceable(problem.block.fastest_dimension());
+        let walk = problem.block.fastest_walk();
+        let advanceable = lhs.run_anchorable(&walk);
         let reads = comptime!(RowReads::of(problem.lhs, advanceable));
         let anchored = comptime!(reads == RowReads::Anchored);
         let projection = lhs.projection();
@@ -131,8 +133,14 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
     ) {
         let split = self.lhs.nd_split::<EL, L>();
         let rank = comptime!(split.rank);
+        let walk = problem.block.fastest_walk();
+        let words = split.map.anchor_len(&walk);
+        comptime!(assert!(
+            words == rank,
+            "RowVectors::anchor: a walk the map moves only by constants should keep one word \
+             an axis"
+        ));
         let rows_per_vector = problem.rows_per_vector();
-        let fastest = problem.block.fastest_dimension();
         let run = problem.block.fastest_extent();
         let first_step = step_coords(tap_coords, 0u32);
         let last_step = step_coords(tap_coords, comptime!((run - 1) as u32));
@@ -157,11 +165,10 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
             );
             let whole = lhs_view.is_in_bounds(first.clone()) && lhs_view.is_in_bounds(last);
             self.run_in_bounds[row_vector] = if whole { 1u32 } else { 0u32 };
-            let anchor = split.map.anchor(first, comptime!(vec![fastest]));
-            #[unroll]
-            for pa in 0..rank {
-                self.anchors[row_vector * comptime!(rank) + pa] = anchor[pa];
-            }
+            split
+                .map
+                .anchor(first, &walk)
+                .store_into(&mut self.anchors, row_vector * comptime!(rank));
         }
     }
 
@@ -228,13 +235,9 @@ impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
     ) -> Vector<EL, L> {
         let split = self.lhs.nd_split::<EL, L>();
         let rank = comptime!(split.rank);
-        let mut anchor = CoordsDyn::new();
-        #[unroll]
-        for pa in 0..rank {
-            anchor.push(self.anchors[row_vector * comptime!(rank) + pa]);
-        }
-        let fastest = problem.block.fastest_dimension();
-        let at = split.map.advance(&anchor, pos, comptime!(vec![fastest]));
+        let anchor = Anchor::load_from(&self.anchors, row_vector * comptime!(rank), rank);
+        let walk = problem.block.fastest_walk();
+        let at = split.map.advance_to(&anchor, &pos, &walk);
         split.view.read_unchecked(at)
     }
 }

@@ -1409,11 +1409,12 @@ impl Tile {
         projected::guard_provable(self)
     }
 
-    /// Whether a read can be anchored once per run of `dimension` and advanced by an add: an
-    /// unpacked memory operand with no clamp or backward coefficient, whose `dimension` steps
-    /// additively.
-    pub(crate) fn run_advanceable(&self, #[comptime] dimension: Dimension) -> comptime_type!(bool) {
-        projected::run_advanceable(self, dimension)
+    /// Whether a read can be anchored once per run of `walk` and advanced from it, with the
+    /// run's two ends bounding every position between them: an unpacked memory operand with no
+    /// clamp, whose map the walk moves only by adds and holds
+    /// ([`Projection::run_bounded_by_ends`]), read as its N-D surface reads it.
+    pub(crate) fn run_anchorable(&self, #[comptime] walk: &WalkUnits) -> comptime_type!(bool) {
+        projected::run_anchorable(self, walk)
     }
 
     /// The map, physical read surface and physical rank to step a gathered operand by hand.
