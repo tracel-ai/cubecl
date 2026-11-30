@@ -70,11 +70,7 @@ static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decl
 impl Derivation {
     /// The derivation `data` asks for, its packing read as `packing` and its buffer stored as
     /// `stored`.
-    pub fn view<'a>(
-        data: &'a ArgData<'a>,
-        packing: Packing,
-        stored: Tiling,
-    ) -> DerivationView<'a> {
+    pub fn view<'a>(data: &'a ArgData<'a>, packing: Packing, stored: Tiling) -> DerivationView<'a> {
         DerivationView {
             geometry: &data.geometry,
             dimensions: data.dimensions,

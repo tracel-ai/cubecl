@@ -1,8 +1,8 @@
 //! The [`Arg`] builder, which turns a launched tensor into an operand.
 
 use crate::MAX_RANK;
-use std::borrow::Cow;
 use core::marker::PhantomData;
+use std::borrow::Cow;
 
 use cubecl::zspace::{SmallVec, Tiling};
 

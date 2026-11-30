@@ -59,7 +59,7 @@ pub fn async_lines<I2: Numeric, W: Size>(
          one of those, and this one's are {bytes}: serve the operand in lines one copy moves"
     ));
     for line in Walk::copy(&fill, total) {
-        copy_line_async::<I2, W>(d, s, layout, line.coord(Level::COPIED));
+        copy_line_async::<I2, W>(d, s, layout, line.coord(COPIED_LINE_DIMENSION));
     }
 }
 

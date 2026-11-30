@@ -89,7 +89,7 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
             src,
             &stored,
             &mut out,
-            load.coord(Level::COPIED) as u32,
+            load.coord(COPIED_LINE_DIMENSION) as u32,
             &dst,
             lands.clone(),
         );
@@ -424,7 +424,7 @@ fn fetch_decoded_turn<I: Numeric, WP: Size>(
     #[comptime] per_load: usize,
 ) {
     let sw = comptime!(load.values());
-    let line = lines.region(t).coord(Level::COPIED) as u32;
+    let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
     let start = load.start(line, space);
     raw[t] = stored.read(load.index(&start, space));
     #[unroll]
@@ -536,7 +536,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] stored_as: Packing,
 ) {
     let (sw, vw) = comptime!((load.values(), lands.values()));
-    let line = lines.region(t).coord(Level::COPIED) as u32;
+    let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
     let start = load.start(line, space);
     let held = raw[t];
     #[unroll]

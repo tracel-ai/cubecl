@@ -1,7 +1,7 @@
 //! Where a loop is: the box a kernel's loops reached ([`Region`]), and the leaves and planes below
 //! it.
 
-use super::{Level, Partitioning, Space};
+use super::{COPIED_LINE_DIMENSION, Level, Partitioning, Space};
 use crate::tile::index;
 use crate::{
     ComputeScope, Coords, Coverage, Dimension, Integer, IntegerExpand, MatrixDimensions, Path,
@@ -191,7 +191,7 @@ impl Region {
     /// The line of a copy walk ([`Walk::copy`]) this region is: its coordinate along the walk's
     /// one dimension.
     pub(crate) fn copied_line(&self) -> usize {
-        self.coord(Level::COPIED)
+        self.coord(COPIED_LINE_DIMENSION)
     }
 
     /// This path with one more level's coordinates below it.

@@ -124,7 +124,7 @@ fn copy_encoded<F: Float, I: Numeric, WP: Size>(
             this,
             &read,
             &mut out,
-            load.coord(Level::COPIED) as u32,
+            load.coord(COPIED_LINE_DIMENSION) as u32,
             coarse,
             &from,
             line.clone(),

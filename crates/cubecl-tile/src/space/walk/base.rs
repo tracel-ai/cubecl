@@ -12,6 +12,7 @@ use crate::{
 use super::distribution::{DimensionDistribution, Distribution, Workers};
 use super::launch_span::launch_tiles;
 use super::swizzled::{in_plane_dimensions, swizzled_positions};
+use crate::COPIED_LINE_DIMENSION;
 use crate::Count;
 use crate::Spread;
 use crate::space::partition::GridCount;
@@ -277,7 +278,7 @@ impl Walk {
     }
 
     /// The walk over a copy's `lines` lines that `level` deals ([`Level::copied_by`]): each region
-    /// holds one line, at its coordinate along [`Level::COPIED`]. The turns are written out where
+    /// holds one line, at its coordinate along [`COPIED_LINE_DIMENSION`]. The turns are written out where
     /// each unit takes a known few of them, the last guarded where it can run past the lines; a
     /// stride from the unit's place otherwise.
     pub(crate) fn copy(#[comptime] level: &Level, lines: usize) -> Walk {
@@ -288,7 +289,7 @@ impl Walk {
         });
         let sizes = Walk::runtime_lines(lines, comptime!(known.is_none()));
         let space = Space::with_sizes(
-            &comptime!(Space::from_extents(&[(Level::COPIED, extent)])),
+            &comptime!(Space::from_extents(&[(COPIED_LINE_DIMENSION, extent)])),
             sizes,
         );
         let walk = Region::rooted(&space, comptime!(vec![level.clone()]), 0usize).walk();
@@ -829,7 +830,7 @@ mod tests {
 
     fn bounds(lines: usize, units: Option<usize>) -> Option<(usize, usize)> {
         Walk::bounds(
-            &Space::new(&[(Level::COPIED, lines)]),
+            &Space::new(&[(COPIED_LINE_DIMENSION, lines)]),
             &Level::copied_by(ComputeScope::Cube, units),
         )
     }

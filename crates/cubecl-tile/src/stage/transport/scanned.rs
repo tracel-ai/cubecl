@@ -33,7 +33,7 @@ impl Memory {
         // The lines dealt to the units that fill: the deal is disjoint, so a destination that adds
         // (`Accumulate`, `Relay`) takes each value once.
         for line in Walk::copy(&fill, total) {
-            let i = line.coord(Level::COPIED);
+            let i = line.coord(COPIED_LINE_DIMENSION);
             // `src` zeroes reads past its bound; the staged buffer writes the full padded cell.
             d.write(i, s.read(i));
         }
@@ -73,7 +73,7 @@ impl Memory {
         // Dealt to the units that share this window, as the uncast scan is: a window of one
         // plane's is moved by that plane alone, and a destination that adds takes each line once.
         for line in Walk::copy(&fill, total) {
-            let i = line.coord(Level::COPIED);
+            let i = line.coord(COPIED_LINE_DIMENSION);
             d.write(i, Vector::<T, W>::cast_from(s.read(i)));
         }
     }

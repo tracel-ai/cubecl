@@ -6,6 +6,10 @@ use super::{
 };
 use crate::{Dimension, DimensionMap, Extent, Space};
 
+/// The one dimension of a copy's lines, which its level deals
+/// ([`copied_by`](Level::copied_by)).
+pub const COPIED_LINE_DIMENSION: Dimension = Dimension(0);
+
 /// One decomposition level of a space: who takes its tiles and how it cuts each dimension it names.
 /// Unnamed dimensions are handed down whole.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -135,21 +139,17 @@ impl Level {
         }
     }
 
-    /// The one dimension of a copy's lines, which its level deals
-    /// ([`copied_by`](Level::copied_by)).
-    pub(crate) const COPIED: Dimension = Dimension(0);
-
     /// The level a copy into or out of a window held by `holder` deals its lines by: line
     /// `w + t·n` to unit `w` of the `n` units of one instance of `holder`, `units` of them where
     /// the launch states it, so neighbouring units take neighbouring lines at once; every line to
     /// the one unit of a window a unit holds.
     pub(crate) fn copied_by(holder: ComputeScope, units: Option<usize>) -> Level {
         match holder {
-            ComputeScope::Unit => Level::every(&[(Level::COPIED, 1)]),
+            ComputeScope::Unit => Level::every(&[(COPIED_LINE_DIMENSION, 1)]),
             within => Level::new(
                 Coverage::Distribute(ComputeScope::Unit),
                 &[(
-                    Level::COPIED,
+                    COPIED_LINE_DIMENSION,
                     1,
                     Count::InTurns {
                         tiles: None,
@@ -188,7 +188,7 @@ impl Level {
 
     /// The scope whose units a copy's level deals its lines to: a unit where it walks them all.
     pub(crate) fn copied_within(&self) -> ComputeScope {
-        match self.count(Level::COPIED) {
+        match self.count(COPIED_LINE_DIMENSION) {
             Some(Count::InTurns { within, .. }) => within,
             _ => ComputeScope::Unit,
         }
@@ -197,7 +197,7 @@ impl Level {
     /// The units a copy's level deals its lines to: the scope they are the units of, how many where
     /// the launch states it, and the filling planes at the end of the cube they are confined to.
     pub(crate) fn copied_units(&self) -> (ComputeScope, Option<usize>, usize) {
-        match self.count(Level::COPIED) {
+        match self.count(COPIED_LINE_DIMENSION) {
             Some(Count::InTurns { within, units, .. }) => (within, units, self.fillers),
             _ => (ComputeScope::Unit, Some(1), 0),
         }
@@ -206,7 +206,7 @@ impl Level {
     /// The turns each unit takes over `lines` of a copy dealt by this level, the last of them
     /// ragged, where the count of its units is known.
     pub(crate) fn copy_turns(&self, lines: usize) -> Option<usize> {
-        match self.count(Level::COPIED) {
+        match self.count(COPIED_LINE_DIMENSION) {
             Some(Count::InTurns { units, .. }) => units.map(|units| lines.div_ceil(units)),
             _ => Some(lines),
         }
