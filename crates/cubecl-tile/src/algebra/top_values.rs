@@ -20,6 +20,11 @@ use crate::{Carrier, Monoid};
 /// identity.
 ///
 /// `Sum` and `Prod` are refused when the kernel expands.
+///
+/// # Assumptions
+///
+/// Before an `insert`, a combine or a read as a list, the list is best first;
+/// [`new`](Self::new) and [`set_slot`](Self::set_slot) leave that to their caller.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopValues<E: Numeric, N: Size, K: Size> {
@@ -44,10 +49,6 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
     }
 
     /// Slot `slot` set to `value`.
-    ///
-    /// # Assumptions
-    ///
-    /// The list stays best first.
     pub fn set_slot(&mut self, slot: usize, value: Vector<E, N>) {
         self.values[slot] = value;
     }

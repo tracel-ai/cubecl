@@ -54,14 +54,16 @@ use cubecl_std::tensor::{View, ViewMut};
 ///
 /// # Assumptions
 ///
-/// Each method runs on the kinds of tile it names; on any other kind it panics as the kernel
+/// A method that writes a tile runs on a window of memory or the fragments or registers a plane
+/// holds, never on a tensor map's box, a recipe or a plane's lines, which are read-only. A method
+/// that names the kinds it runs on runs only on those. On any other kind it panics as the kernel
 /// expands, which the launch only shows as a kernel that never ran.
 ///
 /// # Guarantees
 ///
 /// Its element and placement are known as the kernel compiles. A tile carries the scales it is
-/// multiplied by and never applies them by itself. A kernel writes only through a tile served by
-/// [`TileTensor::tile_mut`](crate::TileTensor::tile_mut).
+/// multiplied by and never applies them by itself. A kernel writes an operand's buffer only
+/// through a tile [`TileTensor::tile_mut`](crate::TileTensor::tile_mut) serves.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Tile {

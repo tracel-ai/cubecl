@@ -25,6 +25,11 @@ pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 /// held a winner by its index.
 ///
 /// `Sum` and `Prod` are refused when the kernel expands, as on [`Indexed`].
+///
+/// # Assumptions
+///
+/// Before an `insert`, a combine or a read as a list, the list is best first and holds each index
+/// once; [`new`](Self::new) and [`set_slot`](Self::set_slot) leave that to their caller.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopK<E: Numeric, N: Size, K: Size> {
@@ -57,10 +62,6 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     }
 
     /// Slot `slot` set to `value`, read at `index`.
-    ///
-    /// # Assumptions
-    ///
-    /// The list stays best first and holds each index once.
     pub fn set_slot(&mut self, slot: usize, value: Vector<E, N>, index: Vector<u32, N>) {
         self.values[slot] = value;
         self.indices[slot] = index;
