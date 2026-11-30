@@ -1376,9 +1376,10 @@ fn term_step(
     lined: bool,
     vector_size: usize,
 ) -> usize {
-    match lined {
-        true => lined_step(space, term, edge, s, vector_size),
-        false => edge * s,
+    if lined {
+        lined_step(space, term, edge, s, vector_size)
+    } else {
+        edge * s
     }
 }
 
@@ -1412,10 +1413,8 @@ fn static_span(
     pa: usize,
 ) -> u32 {
     let s = projection.span(pa, |a| level.extent_in(space, a).get());
-    (match lined {
-        true => s / vector_size,
-        false => s,
-    }) as u32
+    let span = if lined { s / vector_size } else { s };
+    span as u32
 }
 
 /// The window's extent along each of its `rank` axes in loads, where `level` fixes it, over a

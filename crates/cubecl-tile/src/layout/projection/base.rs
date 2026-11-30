@@ -597,10 +597,10 @@ impl Projection {
             Composition::Disjoint => last.terms().last().map(|t| t.dimension) == Some(innermost),
             Composition::Overlapping | Composition::Translated => last.is_identity(innermost),
         };
-        match steps_by_lines {
-            true => Ok(()),
-            false => Err(Decline::GatherInnermostNotInLines),
+        if !steps_by_lines {
+            return Err(Decline::GatherInnermostNotInLines);
         }
+        Ok(())
     }
 
     /// A gathered operand must be untiled: each addressed dimension maps to one physical axis,

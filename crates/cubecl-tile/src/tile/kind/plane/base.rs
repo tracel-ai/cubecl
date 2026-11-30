@@ -1114,16 +1114,8 @@ impl PlanePartition {
             ),
         });
         let out_edges = comptime!(MatrixDimensions::edges(out));
-        let out_rows = out.dimension_at(out_edges.row_split);
-        let (ident, tiles) = comptime!(if free == out_rows {
-            (MatrixIdent::A, grid.0)
-        } else {
-            columns_operand(free, out, out_edges, grid.1)
-        });
-        let (t0, t1) = comptime!(match free == a0 {
-            true => (tiles, 1),
-            false => (1, tiles),
-        });
+        let (ident, tiles) = comptime!(operand_role(free, out, out_edges, grid));
+        let (t0, t1) = comptime!(free_first(free == a0, tiles, 1));
         // A fragment's edge along the free dimension as the window holds it: the instruction's, or
         // fewer where the product's rows end inside one fragment and the rest read as zeros.
         let rows_along_free = comptime!(
@@ -1134,19 +1126,12 @@ impl PlanePartition {
             .min(window.extent(free) / tiles)
         );
         // Every dimension of the contraction: the edge of the group `contracted` leads.
-        let k = comptime!(match contracted == a0 {
-            true => edges.rows(window),
-            false => edges.cols(window),
-        });
-        let (e0, e1) = comptime!(match free == a0 {
-            true => (rows_along_free, k),
-            false => (k, rows_along_free),
-        });
+        let k = comptime!(contraction_edge(edges, window, contracted == a0));
+        let (e0, e1) = comptime!(free_first(free == a0, rows_along_free, k));
         // A window listing the role's dimensions reversed (a weight `{n, k}`) loads col-major.
-        let layout = comptime!(match (ident == MatrixIdent::A) == (contracted == a1) {
-            true => MatrixLayout::RowMajor,
-            false => MatrixLayout::ColMajor,
-        });
+        let layout = comptime!(operand_layout(
+            (ident == MatrixIdent::A) == (contracted == a1)
+        ));
 
         let mut frags = Sequence::<PlaneTile>::new();
         #[unroll]
@@ -1429,6 +1414,51 @@ fn assert_block_scaled_operand<T: Numeric>(
         }
     );
     assert_block_scaled::<T>(src, form, ident, m, n, k);
+}
+
+/// The role and tile count of an operand of [`PlanePartition::store`] whose free dimension is
+/// `free`: an `A`, `grid.0` tiles along `out`'s rows, where `free` is those rows.
+fn operand_role(
+    free: Dimension,
+    out: &Space,
+    out_edges: MatrixDimensions,
+    grid: (usize, usize),
+) -> (MatrixIdent, usize) {
+    if free == out.dimension_at(out_edges.row_split) {
+        (MatrixIdent::A, grid.0)
+    } else {
+        columns_operand(free, out, out_edges, grid.1)
+    }
+}
+
+/// A pair along an operand window's two matrix dimensions: `along_free` first where the free
+/// dimension leads the window, `other` first otherwise.
+fn free_first(free_leads: bool, along_free: usize, other: usize) -> (usize, usize) {
+    if free_leads {
+        (along_free, other)
+    } else {
+        (other, along_free)
+    }
+}
+
+/// The edge of an operand window's contraction: of the group its leading matrix dimension heads
+/// where the contracted dimension leads, of the trailing group otherwise.
+fn contraction_edge(edges: MatrixDimensions, window: &Space, contracted_leads: bool) -> usize {
+    if contracted_leads {
+        edges.rows(window)
+    } else {
+        edges.cols(window)
+    }
+}
+
+/// How an operand's fragments load: row-major where its window lists its role's dimensions in
+/// order, col-major where `in_order` is false.
+fn operand_layout(in_order: bool) -> MatrixLayout {
+    if in_order {
+        MatrixLayout::RowMajor
+    } else {
+        MatrixLayout::ColMajor
+    }
 }
 
 /// The role and tile count of an operand whose free dimension `free` is not `out`'s rows: a `B`,

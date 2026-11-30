@@ -387,10 +387,7 @@ impl PhysicalAxisMap {
                 }),
             };
         }
-        match read {
-            true => self.reading_a_digit(),
-            false => self,
-        }
+        if read { self.reading_a_digit() } else { self }
     }
 
     /// The same map once a term reads a digit: such a map overlaps.

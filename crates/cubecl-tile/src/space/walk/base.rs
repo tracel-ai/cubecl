@@ -765,9 +765,10 @@ impl WalkExpand {
         let total = self.__expand_total_method(scope);
         let range = RangeExpand::new(start, total);
         let mut each = |scope: &Scope, i| body(scope, self.__expand_region_method(scope, i));
-        match unroll {
-            true => range.expand_unroll(scope, &mut each),
-            false => range.expand(scope, &mut each),
+        if unroll {
+            range.expand_unroll(scope, &mut each)
+        } else {
+            range.expand(scope, &mut each)
         }
     }
 }

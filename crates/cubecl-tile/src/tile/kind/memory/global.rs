@@ -374,9 +374,10 @@ impl Memory {
 /// How a launched operand relates to the window overhanging its data: masked where its spec
 /// checks, excluded at launch where it does not.
 fn overhang_of(spec: &TileSpec) -> Overhang {
-    match spec.is_checked() {
-        true => Overhang::Masked,
-        false => Overhang::Fits,
+    if spec.is_checked() {
+        Overhang::Masked
+    } else {
+        Overhang::Fits
     }
 }
 

@@ -153,10 +153,10 @@ impl Region {
         #[unroll]
         for p in 0..rank {
             // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
-            let c = match comptime!((p == edges.row_split, p == edges.col_split)) {
-                (true, _) => c0.cast::<u32>(),
-                (false, true) => c1.cast::<u32>(),
-                (false, false) => 0u32.runtime(),
+            let c = if comptime!(p == edges.row_split) {
+                c0.cast::<u32>()
+            } else {
+                col_coordinate(c1, comptime!(p == edges.col_split))
             };
             coords.push(c);
         }
@@ -208,6 +208,18 @@ impl Region {
             self.sizes.clone(),
             comptime!(self.path.below(level.clone())),
         )
+    }
+}
+
+/// [`Region::cell`]'s coordinate at a position that does not lead the row group: `c1` where it
+/// `leads` the column group, `0` elsewhere.
+#[cube]
+fn col_coordinate(c1: usize, #[comptime] leads: bool) -> u32 {
+    // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
+    if leads {
+        c1.cast::<u32>()
+    } else {
+        0u32.runtime()
     }
 }
 

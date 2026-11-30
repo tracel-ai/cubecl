@@ -126,10 +126,8 @@ impl ProjectionInKernel {
             #[unroll]
             for t in 0..n {
                 let term = comptime!(axis_map.terms()[t]);
-                match comptime!((moving.contains(&term.dimension), term.digit.is_some())) {
-                    (true, true) => steps.push(self.digit_term(&pos, pa, t)),
-                    (true, false) => steps.push(self.moved_step(&pos, pa, t)),
-                    (false, _) => {}
+                if comptime!(moving.contains(&term.dimension)) {
+                    steps.push(self.moved_term(&pos, pa, t));
                 }
             }
             let n_steps = steps.len();
@@ -243,6 +241,17 @@ impl ProjectionInKernel {
             Divisor::Dynamic { .. } => sum.divided_by(self.map.coefficients.at(comptime!(
                 self.projection.dynamic_divisor_index(pa).unwrap()
             ))),
+        }
+    }
+
+    /// What term `t` of physical axis `pa`, along a moving dimension, adds where `pos` places that
+    /// dimension: its digit where it reads one, its step otherwise.
+    fn moved_term(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
+        let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
+        if comptime!(term.digit.is_some()) {
+            self.digit_term(pos, pa, t)
+        } else {
+            self.moved_step(pos, pa, t)
         }
     }
 

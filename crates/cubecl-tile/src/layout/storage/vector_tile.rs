@@ -208,10 +208,7 @@ impl VectorTile {
                 Run::Load | Run::StoredTile => count,
             };
             whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * part);
-            taken[p] *= match whole[p] {
-                true => part,
-                false => 1,
-            };
+            taken[p] *= if whole[p] { part } else { 1 };
         }
     }
 }
@@ -297,12 +294,8 @@ impl VectorTile {
             let p = space.position(dimension);
             whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * count);
             if whole[p] {
-                finest_first.push((p, count, taken[p]));
+                take_whole_piece(&mut finest_first, &mut taken[p], p, count);
             }
-            taken[p] *= match whole[p] {
-                true => count,
-                false => 1,
-            };
         }
         for p in (0..space.rank()).rev() {
             finest_first.push((p, counts[p] / taken[p], taken[p]));
@@ -578,6 +571,18 @@ impl VectorTile {
 }
 
 comptime_only!(VectorTile);
+
+/// Lists a piece `count` loads long that a window holds whole, at `position`, `taken` loads
+/// finer, and counts it as taken.
+fn take_whole_piece(
+    finest_first: &mut Vec<(usize, usize, usize)>,
+    taken: &mut usize,
+    position: usize,
+    count: usize,
+) {
+    finest_first.push((position, count, *taken));
+    *taken *= count;
+}
 
 #[cfg(test)]
 mod tests {

@@ -974,10 +974,7 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
 ) {
     // Any window `ldmatrix` does not read, or device that lacks it, takes the manual load.
     let ldmatrix_serves = ldmatrix_serves::<T>(src, ident, edges);
-    let method = comptime!(match ldmatrix_serves {
-        true => io.load_method(ident),
-        false => LoadMethod::Manual,
-    });
+    let method = comptime!(load_method(ldmatrix_serves, io, ident));
     // A whole stage window whose rows step by one stride reads its cells at offsets the unit
     // finds once; any other window reads each cell through its view.
     let gathered = src.gathered();
@@ -993,16 +990,45 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
         MatrixIdent::A | MatrixIdent::Accumulator => KeyOrder::AsLaid,
     });
     let size!(W) = src.vector_size();
-    match comptime!((method, strided)) {
-        (LoadMethod::Manual, true) => load_strided::<T, W, N, A, B, CD>(
-            src, fragment, def, ident, layout, edges, k_offset, keys,
+    match comptime!(method) {
+        LoadMethod::Manual => load_by_units::<T, W, N, A, B, CD>(
+            src, fragment, def, ident, layout, edges, k_offset, keys, strided,
         ),
-        (LoadMethod::Manual, false) => load_manual::<T, W, N, A, B, CD>(
-            src, fragment, def, ident, layout, edges, k_offset, keys,
-        ),
-        (LoadMethod::LoadMatrix, _) => {
+        LoadMethod::LoadMatrix => {
             load_ldmatrix::<T, W, N, A, B, CD>(src, fragment, def, ident, layout, edges, k_offset)
         }
+    }
+}
+
+/// How [`load_fragment`] loads an `ident` fragment: as `io` says where `ldmatrix` serves the
+/// window, by hand otherwise.
+fn load_method(ldmatrix_serves: bool, io: MmaIo, ident: MatrixIdent) -> LoadMethod {
+    if ldmatrix_serves {
+        io.load_method(ident)
+    } else {
+        LoadMethod::Manual
+    }
+}
+
+/// [`load_fragment`]'s manual load: at offsets each unit finds once where the window is
+/// `strided`, each cell through the window's view otherwise.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn load_by_units<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
+    src: &Tile,
+    fragment: &mut Array<Vector<T, N>>,
+    def: &MmaDefinition<A, B, CD>,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] edges: (usize, usize),
+    #[comptime] k_offset: usize,
+    #[comptime] keys: KeyOrder,
+    #[comptime] strided: bool,
+) {
+    if strided {
+        load_strided::<T, W, N, A, B, CD>(src, fragment, def, ident, layout, edges, k_offset, keys)
+    } else {
+        load_manual::<T, W, N, A, B, CD>(src, fragment, def, ident, layout, edges, k_offset, keys)
     }
 }
 
@@ -1289,10 +1315,7 @@ fn load_manual<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric
     let short = comptime!((rows, cols) != edges);
     let transposed = comptime!(col_major(layout, "a manual fragment load"));
     // The window's edge along its lines must hold whole lines, or a line index rounds down.
-    let line_edge = comptime!(match transposed {
-        true => rows,
-        false => cols,
-    });
+    let line_edge = comptime!(line_edge(rows, cols, transposed));
     comptime!(assert!(
         line_edge.is_multiple_of(width),
         "MmaData::load: a {width}-wide line runs past the fragment's {line_edge}-cell edge along \
@@ -1387,6 +1410,12 @@ fn manual_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
     vector
 }
 
+/// The edge of a `rows × cols` window that runs along its lines: its rows where it lies
+/// `transposed`, its columns otherwise.
+fn line_edge(rows: usize, cols: usize, transposed: bool) -> usize {
+    if transposed { rows } else { cols }
+}
+
 /// Every cell of `vector`, `vector_size` long, zero.
 #[cube]
 fn zero_cells<T: Numeric, N: Size>(vector: &mut Vector<T, N>, #[comptime] vector_size: usize) {
@@ -1409,10 +1438,29 @@ fn covered_vector<T: Numeric, W: Size, N: Size>(
     #[comptime] as_stored: bool,
     #[comptime] width: usize,
 ) -> Vector<T, N> {
-    match comptime!((width > vector_size, as_stored)) {
-        (true, false) => picked_vector::<T, W, N>(vector, view, line_row, cell, vector_size, width),
-        (true, true) => sliced_vector::<T, W, N>(view, line_row, cell, vector_size, width),
-        (false, _) => lined_vector::<T, W, N>(vector, view, line_row, cell, vector_size, width),
+    if comptime!(width > vector_size) {
+        inside_line_vector::<T, W, N>(vector, view, line_row, cell, vector_size, as_stored, width)
+    } else {
+        lined_vector::<T, W, N>(vector, view, line_row, cell, vector_size, width)
+    }
+}
+
+/// [`covered_vector`] inside the one line that holds it: sliced out of it where its cells lie
+/// `as_stored`, picked out of it otherwise.
+#[cube]
+fn inside_line_vector<T: Numeric, W: Size, N: Size>(
+    vector: Vector<T, N>,
+    view: &MatrixView<'_, Vector<T, W>>,
+    line_row: u32,
+    cell: u32,
+    #[comptime] vector_size: usize,
+    #[comptime] as_stored: bool,
+    #[comptime] width: usize,
+) -> Vector<T, N> {
+    if as_stored {
+        sliced_vector::<T, W, N>(view, line_row, cell, vector_size, width)
+    } else {
+        picked_vector::<T, W, N>(vector, view, line_row, cell, vector_size, width)
     }
 }
 

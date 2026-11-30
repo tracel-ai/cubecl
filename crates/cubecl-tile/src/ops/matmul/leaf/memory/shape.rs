@@ -163,11 +163,16 @@ impl ContractShape {
 
 /// Scalars per block column: one at a summing step, `spread` when spread, else the rhs width.
 fn column_cell_width(contracted_per_step: usize, spread: usize, vw: usize) -> usize {
-    match (contracted_per_step > 1, spread > 1) {
-        (true, _) => 1,
-        (false, true) => spread,
-        (false, false) => vw,
+    if contracted_per_step > 1 {
+        1
+    } else {
+        lane_cell_width(spread, vw)
     }
+}
+
+/// [`column_cell_width`] past a summing step: `spread` scalars when spread, else the rhs width.
+fn lane_cell_width(spread: usize, vw: usize) -> usize {
+    if spread > 1 { spread } else { vw }
 }
 
 /// How many accumulator values one rhs line spreads across: one at a summing step, the rhs

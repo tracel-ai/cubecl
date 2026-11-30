@@ -229,17 +229,35 @@ fn push_witnessed_sizes(
 #[cube]
 fn witnessed_extent(#[comptime] dimension: Dimension, a: &Tile, b: &Tile, c: &Tile) -> usize {
     let by_a = a.witnesses(dimension);
-    let by_b = b.witnesses(dimension);
-    let by_c = c.witnesses(dimension);
-    match comptime!((by_a, by_b, by_c)) {
-        (true, _, _) => a.runtime_extent(dimension),
-        (false, true, _) => b.runtime_extent(dimension),
-        (false, false, true) => c.runtime_extent(dimension),
-        (false, false, false) => panic!(
-            "witnessed_space: {dimension:?} is Dynamic and no operand states its size; \
-             every operand spanning it gathers over it, holds it Static, or is a \
-             fragment. Keep it Static in the kernel space, or give the operation \
-             an operand that maps it identically"
-        ),
+    if comptime!(by_a) {
+        a.runtime_extent(dimension)
+    } else {
+        extent_witnessed_past_first(dimension, b, c)
     }
+}
+
+/// [`witnessed_extent`] where the first operand does not witness `dimension`: the extent `b`
+/// states where it witnesses it, else `c`'s.
+#[cube]
+fn extent_witnessed_past_first(#[comptime] dimension: Dimension, b: &Tile, c: &Tile) -> usize {
+    let by_b = b.witnesses(dimension);
+    if comptime!(by_b) {
+        b.runtime_extent(dimension)
+    } else {
+        last_witnessed_extent(dimension, c)
+    }
+}
+
+/// [`witnessed_extent`] where only the last operand `c` is left to witness `dimension`.
+#[cube]
+fn last_witnessed_extent(#[comptime] dimension: Dimension, c: &Tile) -> usize {
+    let by_c = c.witnesses(dimension);
+    comptime!(assert!(
+        by_c,
+        "witnessed_space: {dimension:?} is Dynamic and no operand states its size; \
+         every operand spanning it gathers over it, holds it Static, or is a \
+         fragment. Keep it Static in the kernel space, or give the operation \
+         an operand that maps it identically"
+    ));
+    c.runtime_extent(dimension)
 }

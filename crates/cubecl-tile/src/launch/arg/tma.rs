@@ -256,7 +256,10 @@ impl Layout for TmaDynLayout {
         } else {
             src.push(0u32);
         }
-        let (first, second) = comptime!(row_col_order(self.batched, self.transposed));
+        let (first, second) = comptime!(descriptor_order(
+            row_col_positions(self.batched),
+            self.transposed
+        ));
         src.push(pos[first]);
         src.push(pos[second]);
         src
@@ -284,15 +287,14 @@ impl Layout for TmaDynLayout {
 }
 
 /// The positions of a [`TmaDynLayout`]'s row and column coordinates, after a batch one where
-/// `batched`, in the order its descriptor takes them: TMA discards the last stride, so a
-/// col-major descriptor is `transposed`, and its coordinates are swapped back.
-fn row_col_order(batched: bool, transposed: bool) -> (usize, usize) {
-    let (row, col) = match batched {
-        true => (1, 2),
-        false => (0, 1),
-    };
-    match transposed {
-        true => (col, row),
-        false => (row, col),
-    }
+/// `batched`.
+fn row_col_positions(batched: bool) -> (usize, usize) {
+    if batched { (1, 2) } else { (0, 1) }
+}
+
+/// The row and column positions in the order a [`TmaDynLayout`]'s descriptor takes them: TMA
+/// discards the last stride, so a col-major descriptor is `transposed`, and its coordinates are
+/// swapped back.
+fn descriptor_order((row, col): (usize, usize), transposed: bool) -> (usize, usize) {
+    if transposed { (col, row) } else { (row, col) }
 }
