@@ -453,26 +453,25 @@ impl Bound {
         self.vector_size
     }
 
-    /// This operand with one boundary mode per coordinate dimension, as
-    /// [`TileSpec::boundaries`] states them, where the launch can serve them.
+    /// This operand with `boundaries` checking the coordinate dimensions the launch left
+    /// unchecked, one entry per coordinate dimension: a dimension the launch checks keeps its
+    /// mode, and a `None` adds nothing.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand is not placed by a table, whose launch already holds its spec, and
+    /// `boundaries` holds one entry per coordinate dimension.
     ///
     /// # Errors
     ///
-    /// As [`TileSpec::servable`].
+    /// [`Decline::UncheckableVectorEdge`] where it adds a check on the innermost dimension of an
+    /// operand served wider than one value a line, and otherwise as [`TileSpec::servable`].
     ///
     /// # Panics
     ///
-    /// For an operand a table places, whose spec the table's launch already holds, or where
-    /// `boundaries` holds a count other than the operand's coordinate rank.
-    pub fn with_boundaries(mut self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
-        assert!(
-            !matches!(self.values, BoundValues::Indexed(_)),
-            "Bound::with_boundaries: the spec should not change once a table places the operand"
-        );
-        let spec = self.spec.with_modes(boundaries);
-        spec.servable()?;
-        self.spec = spec;
-        Ok(self)
+    /// Where one of its Assumptions is broken.
+    pub fn with_boundaries(self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
+        added_boundaries(self, boundaries)
     }
 
     /// The width the binding is declared at, narrower than `vector_size` when packed: a packed
@@ -511,3 +510,26 @@ pub struct Unbound {
 /// One level's window along an operand's dimensions, in their order: the extent the launch cuts
 /// each dimension to, and whether the kernel hands it down dynamic.
 type LevelWindow = SmallVec<[(Extent, bool); Space::MAX_RANK]>;
+
+/// [`Bound::with_boundaries`].
+fn added_boundaries(mut bound: Bound, boundaries: &[Option<Boundary>]) -> Result<Bound, Decline> {
+    assert!(
+        !matches!(bound.values, BoundValues::Indexed(_)),
+        "Bound::with_boundaries: the spec should not change once a table places the operand"
+    );
+    let kept = bound.spec.boundary_modes();
+    let merged: Vec<Option<Boundary>> = boundaries
+        .iter()
+        .enumerate()
+        .map(|(pa, &stated)| kept.get(pa).copied().flatten().or(stated))
+        .collect();
+    let innermost_added =
+        merged.last().copied().flatten().is_some() && kept.last().copied().flatten().is_none();
+    if bound.vector_size > 1 && innermost_added {
+        return Err(Decline::UncheckableVectorEdge);
+    }
+    let spec = bound.spec.with_modes(&merged);
+    spec.servable()?;
+    bound.spec = spec;
+    Ok(bound)
+}

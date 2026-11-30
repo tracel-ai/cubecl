@@ -6,7 +6,7 @@ use cubecl::prelude::*;
 use cubecl::zspace::Tiling;
 
 use crate::launch::{Decline, Delivery, Grid};
-use crate::{Dimension, Launcher, Partitioning, Space};
+use crate::{Boundary, Dimension, Launcher, Levels, Partitioning, Space};
 
 const M: Dimension = Dimension(0);
 const K: Dimension = Dimension(1);
@@ -17,6 +17,22 @@ fn launch(client: &Client, m: usize, k: usize) -> Launcher {
     Launcher::new(
         client,
         Partitioning::new(space.clone(), Vec::new()),
+        &space,
+        Grid::Stated {
+            cube_count: CubeCount::new_single(),
+            cube_dim: CubeDim::new_single(),
+        },
+    )
+    .expect("one unit in one cube should launch")
+}
+
+/// A launch over `m × k` whose leaves of 8 by 8 overhang `m` where 8 does not divide it.
+fn overhanging_launch(client: &Client, m: usize, k: usize) -> Launcher {
+    let space = Space::new(&[(M, m), (K, k)]);
+    let levels = Levels::leaf(&[(M, 8), (K, 8)]).cubes(&[M, K]).build();
+    Launcher::new(
+        client,
+        Partitioning::new(space.clone(), levels),
         &space,
         Grid::Stated {
             cube_count: CubeCount::new_single(),
@@ -74,4 +90,38 @@ fn a_tensor_moved_as_a_tensor_map_declines() {
         declined,
         Some(Decline::TensorMovedAsTensorMap(Delivery::Tma))
     );
+}
+
+/// A check added on the innermost dimension of an operand served in lines could cut a line,
+/// which a launch cannot check: it declines.
+#[test]
+fn an_edge_added_across_lines_declines() {
+    let client = test_cubecl::test_device().client();
+    let launch = launch(&client, 8, 8);
+    let bound = launch
+        .arg(binding(&client, &[8, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .vectorize(4)
+        .build()
+        .expect("an unchecked operand should bind");
+    let declined = bound.with_boundaries(&[None, Some(Boundary::Zero)]).err();
+    assert_eq!(declined, Some(Decline::UncheckableVectorEdge));
+}
+
+/// Stating no check where the launch checks an overhanging dimension keeps the launch's check.
+#[test]
+fn added_edges_keep_the_launch_checks() {
+    let client = test_cubecl::test_device().client();
+    let launch = overhanging_launch(&client, 12, 8);
+    let bound = launch
+        .arg(binding(&client, &[12, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .build()
+        .expect("an overhanging operand should bind checked");
+    let kept = bound.spec().boundary_modes().to_vec();
+    assert_eq!(kept, vec![Some(Boundary::Zero), None]);
+    let bound = bound
+        .with_boundaries(&[None, None])
+        .expect("adding nothing should bind");
+    assert_eq!(bound.spec().boundary_modes(), kept.as_slice());
 }

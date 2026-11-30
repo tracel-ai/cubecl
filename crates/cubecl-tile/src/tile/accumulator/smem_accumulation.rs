@@ -30,6 +30,12 @@ impl SmemAccumulation {
         &self.sink
     }
 
+    /// The tile a writer adds its partial into, to write through: a copy into it
+    /// ([`Tile::copy_from`], [`Tile::dequantize_from`]) adds into each cell atomically.
+    pub fn sink_mut(&mut self) -> &mut Tile {
+        &mut self.sink
+    }
+
     /// The tile the sum is read from once every writer has added in.
     pub fn source(&self) -> &Tile {
         &self.source
