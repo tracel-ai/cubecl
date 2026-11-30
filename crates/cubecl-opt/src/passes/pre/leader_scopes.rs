@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 ///   written by each [`insert`](Self::insert), would hold: a leader inserted at a point after it
 ///   was snapshotted is never seen through the snapshot.
 /// - Memory grows with the leaders inserted, not with the points times the leaders they see.
-pub(super) struct LeaderScopes<P, L> {
+pub struct LeaderScopes<P, L> {
     /// Each point's scope, by point: Keyed Usage.
     by_point: HashMap<P, usize>,
     /// Every scope, by index: Position Usage.
@@ -28,16 +28,16 @@ pub(super) struct LeaderScopes<P, L> {
 /// The leaders inserted at one point, and the point it was snapshotted from.
 struct Scope<L> {
     /// The scope this one started from, and how many of its leaders it saw then.
-    parent: Option<(usize, usize)>,
+    pub parent: Option<(usize, usize)>,
     /// The leaders inserted here, in insertion order: Arrival and Position Usage.
-    inserted: Vec<(u64, L)>,
+    pub inserted: Vec<(u64, L)>,
     /// Where each value's leaders sit in `inserted`, oldest first: Keyed Usage.
-    positions: HashMap<u64, SmallVec<[usize; 1]>>,
+    pub positions: HashMap<u64, SmallVec<[usize; 1]>>,
 }
 
 impl<P: Copy + Eq + Hash, L: Copy> LeaderScopes<P, L> {
     /// No point has a leader yet.
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             by_point: HashMap::new(),
             scopes: Vec::new(),
@@ -45,13 +45,13 @@ impl<P: Copy + Eq + Hash, L: Copy> LeaderScopes<P, L> {
     }
 
     /// Whether any leader was inserted or snapshotted at `point`.
-    pub(super) fn contains_point(&self, point: &P) -> bool {
+    pub fn contains_point(&self, point: &P) -> bool {
         self.by_point.contains_key(point)
     }
 
     /// The leader of `value` at `point`: the latest inserted at it, else the one `point` saw at
     /// its snapshot.
-    pub(super) fn get(&self, point: &P, value: u64) -> Option<L> {
+    pub fn get(&self, point: &P, value: u64) -> Option<L> {
         let mut scope = *self.by_point.get(point)?;
         let mut seen = usize::MAX;
         loop {
@@ -68,7 +68,7 @@ impl<P: Copy + Eq + Hash, L: Copy> LeaderScopes<P, L> {
     }
 
     /// Makes `leader` the leader of `value` at `point`.
-    pub(super) fn insert(&mut self, point: P, value: u64, leader: L) {
+    pub fn insert(&mut self, point: P, value: u64, leader: L) {
         let index = self.scope_of(point);
         let scope = &mut self.scopes[index];
         scope
@@ -80,7 +80,7 @@ impl<P: Copy + Eq + Hash, L: Copy> LeaderScopes<P, L> {
     }
 
     /// Makes `leader` the leader of `value` at `point` when it has none yet.
-    pub(super) fn insert_absent(&mut self, point: P, value: u64, leader: L) {
+    pub fn insert_absent(&mut self, point: P, value: u64, leader: L) {
         if self.get(&point, value).is_none() {
             self.insert(point, value, leader);
         }
@@ -88,24 +88,26 @@ impl<P: Copy + Eq + Hash, L: Copy> LeaderScopes<P, L> {
 
     /// Starts `to` over from the leaders of `from` as they stand now. Leaders inserted at `from`
     /// later are not seen at `to`.
-    pub(super) fn snapshot(&mut self, from: P, to: P) {
+    pub fn snapshot(&mut self, from: P, to: P) {
         let parent = self.scope_of(from);
         let seen = self.scopes[parent].inserted.len();
         self.start(to, Some((parent, seen)));
     }
 
     /// Starts `point` over with no leader.
-    pub(super) fn clear(&mut self, point: P) {
+    pub fn clear(&mut self, point: P) {
         self.start(point, None);
     }
 
     /// The leaders inserted at each point, in insertion order, for a debug print.
-    pub(super) fn inserted(&self) -> impl Iterator<Item = (&P, &[(u64, L)])> {
+    pub fn inserted(&self) -> impl Iterator<Item = (&P, &[(u64, L)])> {
         self.by_point
             .iter()
             .map(|(point, &scope)| (point, self.scopes[scope].inserted.as_slice()))
     }
+}
 
+impl<P: Copy + Eq + Hash, L: Copy> LeaderScopes<P, L> {
     /// The scope of `point`, started empty if it has none.
     fn scope_of(&mut self, point: P) -> usize {
         match self.by_point.get(&point) {
