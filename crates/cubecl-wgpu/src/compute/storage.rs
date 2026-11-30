@@ -191,7 +191,7 @@ impl WgpuStorage {
     fn import_buffer(&self, host: &HostRange) -> Result<WgpuMemory, IoError> {
         #[cfg(feature = "spirv")]
         if self.vk_storage {
-            return crate::backend::vulkan::import_host_memory(
+            return crate::backend::vulkan::host_memory::import_host_memory(
                 &self.device,
                 host,
                 self.buffer_usages,

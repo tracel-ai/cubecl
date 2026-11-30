@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeSet, string::String, vec::Vec};
+use alloc::{collections::BTreeSet, vec::Vec};
 use core::{num::NonZeroU64, ptr::NonNull};
 
 use ash::vk::{
@@ -17,7 +17,6 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_ir::{AdapterLuid, DeviceProperties, Type, features::*};
 use cubecl_server::compiler::CompilationError;
 use cubecl_server::kernel::CompiledKernel;
-use cubecl_server::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
 use cubecl_spirv::{SpirvCompiler, SpirvKernel};
 use features::ExtendedFeatures;
 use tracel_ash::{
@@ -40,6 +39,7 @@ use wgpu::{
 use crate::{HostPtr, WgpuCompiler, WgpuMemory};
 
 mod features;
+pub(crate) mod host_memory;
 
 pub type VkSpirvCompiler = SpirvCompiler;
 
@@ -314,228 +314,6 @@ pub(crate) fn create_storage_buffer(
     })
 }
 
-/// `host` as a buffer the device reads in place. The buffer holds `host`'s memory until wgpu
-/// destroys it, which wgpu does once the last work that reads it completes.
-///
-/// # Errors
-///
-/// [`IoError::HostMemoryRefused`] when the driver refuses the memory.
-pub(crate) fn import_host_memory(
-    wgpu_device: &wgpu::Device,
-    host: &HostRange,
-    usage: BufferUsages,
-) -> Result<WgpuMemory, IoError> {
-    let hal_device = unsafe { wgpu_device.as_hal::<hal::api::Vulkan>() }
-        .expect("a Vulkan storage should be on a Vulkan device");
-    let instance = hal_device.shared_instance().raw_instance();
-    let phys_device = hal_device.raw_physical_device();
-    let device = hal_device.raw_device().clone();
-    let size = host.len();
-    let refused = |reason: String| IoError::HostMemoryRefused {
-        reason: alloc::format!("{size} bytes of host memory: {reason}").into(),
-        backtrace: BackTrace::capture(),
-    };
-    let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-    // wgpu-hal panics on a map of a buffer it does not own.
-    let usage = usage - (BufferUsages::MAP_READ | BufferUsages::MAP_WRITE);
-    let usage_flags = import_usage_flags(usage);
-
-    let max_size = wgpu_device.limits().max_buffer_size;
-    if size > max_size {
-        return Err(refused(alloc::format!(
-            "past the device's largest buffer, {max_size} bytes"
-        )));
-    }
-    // A device opened by the caller rather than by this runtime may lack the extension, and ash
-    // aborts on a command the device does not have.
-    // SAFETY: the device is live and the name is a valid command name.
-    let enabled = unsafe {
-        instance.get_device_proc_addr(
-            device.handle(),
-            c"vkGetMemoryHostPointerPropertiesEXT".as_ptr(),
-        )
-    };
-    if enabled.is_none() {
-        return Err(refused(
-            "the device was opened without VK_EXT_external_memory_host".into(),
-        ));
-    }
-    if !imports_host_allocations(instance, phys_device, usage_flags) {
-        return Err(refused(
-            "the driver imports no host allocation as a storage buffer".into(),
-        ));
-    }
-
-    let pointer = host
-        .memory()
-        .as_ptr()
-        .wrapping_add(host.offset() as usize)
-        .cast_mut()
-        .cast();
-    let host_api = ash::ext::external_memory_host::Device::new(instance, &device);
-    let mut pointer_props = vk::MemoryHostPointerPropertiesEXT::default();
-    // SAFETY: `pointer` is the start of `size` bytes the host owns, aligned as the device imports.
-    unsafe {
-        (host_api.fp().get_memory_host_pointer_properties_ext)(
-            device.handle(),
-            handle_type,
-            pointer,
-            &mut pointer_props,
-        )
-    }
-    .result()
-    .map_err(|err| refused(alloc::format!("vkGetMemoryHostPointerPropertiesEXT: {err}")))?;
-
-    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
-    let info = vk::BufferCreateInfo::default()
-        .size(size)
-        .usage(usage_flags)
-        .sharing_mode(SharingMode::EXCLUSIVE)
-        .push_next(&mut external);
-    // SAFETY: the create info is complete, and the buffer is destroyed on every path below.
-    let buffer = unsafe { device.create_buffer(&info, None) }
-        .map_err(|err| refused(alloc::format!("vkCreateBuffer: {err}")))?;
-    let coherent = coherent_types(instance, phys_device, size) & pointer_props.memory_type_bits;
-    let memory = match bind_host_memory(&device, buffer, pointer, size, coherent) {
-        Ok(memory) => memory,
-        Err(reason) => {
-            // SAFETY: the buffer was created above, and nothing else holds it.
-            unsafe { device.destroy_buffer(buffer, None) };
-            return Err(refused(reason));
-        }
-    };
-
-    let addr_info = BufferDeviceAddressInfo::default().buffer(buffer);
-    // SAFETY: the buffer is bound to memory allocated with a device address.
-    let address = unsafe { device.get_buffer_device_address(&addr_info) };
-    let held = host.memory().clone();
-    let release = alloc::boxed::Box::new(move || {
-        // SAFETY: wgpu runs this once, after the last work that reads the buffer completes, and
-        // `held` keeps the host memory until the memory imported from it is freed.
-        unsafe {
-            device.destroy_buffer(buffer, None);
-            device.free_memory(memory, None);
-        }
-        drop(held);
-    });
-    // SAFETY: the buffer and its memory outlive the wgpu buffer: `release` frees them as wgpu
-    // destroys it, and wgpu never maps it.
-    let buffer = unsafe { vulkan::Buffer::from_raw_externally_owned(buffer, release) };
-    let desc = wgpu::BufferDescriptor {
-        label: None,
-        size,
-        usage,
-        mapped_at_creation: false,
-    };
-    // A buffer wgpu fails to register has already run `release`, so its address points nowhere.
-    let validation = wgpu_device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let out_of_memory = wgpu_device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let buffer = unsafe { wgpu_device.create_buffer_from_hal::<hal::api::Vulkan>(buffer, &desc) };
-    let out_of_memory = out_of_memory.pop();
-    let validation = validation.pop();
-    let failure = cubecl_environment::future::block_on(async {
-        out_of_memory.await.or(validation.await)
-    });
-    if let Some(error) = failure {
-        return Err(refused(alloc::format!("wgpu refused the imported buffer: {error}")));
-    }
-    // A device lost while registering drops the buffer without reporting to either scope.
-    // SAFETY: the raw buffer is only checked for presence.
-    if unsafe { buffer.as_hal::<hal::api::Vulkan>() }.is_none() {
-        return Err(refused("the device was lost while wgpu registered the import".into()));
-    }
-    Ok(WgpuMemory {
-        buffer,
-        address: NonZeroU64::new(address),
-        host_ptr: None,
-    })
-}
-
-/// The Vulkan usage of an imported buffer of `usage`, which kernels reach by its device address.
-fn import_usage_flags(usage: BufferUsages) -> BufferUsageFlags {
-    wgpu::hal::vulkan::conv::map_buffer_usage(map_buffer_usage(usage))
-        | BufferUsageFlags::SHADER_DEVICE_ADDRESS
-}
-
-/// Whether the driver imports host allocations as buffers of `usage`: the extension alone may
-/// cover only foreign mapped memory.
-fn imports_host_allocations(
-    instance: &ash::Instance,
-    phys_device: PhysicalDevice,
-    usage: BufferUsageFlags,
-) -> bool {
-    let info = vk::PhysicalDeviceExternalBufferInfo::default()
-        .usage(usage)
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-    let mut props = vk::ExternalBufferProperties::default();
-    // SAFETY: the physical device is live and both structures are complete.
-    unsafe {
-        instance.get_physical_device_external_buffer_properties(phys_device, &info, &mut props)
-    };
-    props
-        .external_memory_properties
-        .external_memory_features
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-}
-
-/// The memory types, on a heap of at least `size` bytes, whose bytes the host and the device see
-/// alike with no flush: an import of any other type may hold undefined bytes.
-fn coherent_types(instance: &ash::Instance, phys_device: PhysicalDevice, size: u64) -> u32 {
-    let coherent = MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_COHERENT;
-    // SAFETY: the physical device is live.
-    let props = unsafe { instance.get_physical_device_memory_properties(phys_device) };
-    props.memory_types[..props.memory_type_count as usize]
-        .iter()
-        .enumerate()
-        .filter(|(_, memory_type)| memory_type.property_flags.contains(coherent))
-        .filter(|(_, memory_type)| props.memory_heaps[memory_type.heap_index as usize].size >= size)
-        .fold(0, |types, (index, _)| types | 1 << index)
-}
-
-/// `size` bytes of host memory at `pointer`, imported as one of the memory types `types` names and
-/// bound to `buffer` with a device address.
-fn bind_host_memory(
-    device: &ash::Device,
-    buffer: vk::Buffer,
-    pointer: *mut core::ffi::c_void,
-    size: u64,
-    types: u32,
-) -> Result<vk::DeviceMemory, String> {
-    // SAFETY: `buffer` is a live buffer of `device`.
-    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let types = requirements.memory_type_bits & types;
-    if types == 0 {
-        return Err(
-            "no host-coherent memory type on a heap this large imports it as this buffer".into(),
-        );
-    }
-    if requirements.size > size {
-        return Err(alloc::format!(
-            "the buffer needs {} bytes",
-            requirements.size
-        ));
-    }
-    let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-        .host_pointer(pointer);
-    let mut flags = MemoryAllocateFlagsInfo::default().flags(MemoryAllocateFlags::DEVICE_ADDRESS);
-    let alloc_info = MemoryAllocateInfo::default()
-        .allocation_size(size)
-        .memory_type_index(types.trailing_zeros())
-        .push_next(&mut import)
-        .push_next(&mut flags);
-    // SAFETY: the host owns `size` bytes at `pointer` for as long as the memory lives.
-    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-        .map_err(|err| alloc::format!("vkAllocateMemory: {err}"))?;
-    // SAFETY: both are live, and the memory is as large as the buffer requires.
-    if let Err(err) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
-        // SAFETY: the memory was allocated above, and nothing else holds it.
-        unsafe { device.free_memory(memory, None) };
-        return Err(alloc::format!("vkBindBufferMemory: {err}"));
-    }
-    Ok(memory)
-}
-
 fn as_io_error(result: vk::Result, size: u64) -> IoError {
     match result {
         // Not `BufferTooBig`: Vulkan is reporting the heap it has right now, not
@@ -644,16 +422,10 @@ fn register_features(
     comp_options.vulkan.supports_non_semantic_info = extended_feat.non_semantic_info.is_some();
 
     props.features.plane.insert(Plane::Sync);
-    let main_usage = BufferUsages::STORAGE
-        | BufferUsages::COPY_SRC
-        | BufferUsages::COPY_DST
-        | BufferUsages::INDIRECT;
-    props.features.host_memory_import = extended_feat.external_memory_host.is_some_and(|host| {
-        host.min_imported_host_pointer_alignment <= HOST_MEMORY_ALIGNMENT_BYTES as u64
-    }) && imports_host_allocations(
+    props.features.host_memory_import = host_memory::supports_host_import(
         ash.raw_instance(),
         adapter.raw_physical_device(),
-        import_usage_flags(main_usage),
+        extended_feat.external_memory_host.as_ref(),
     );
     // SPIR-V spells the device scope on the barrier itself: `OpControlBarrier` with a
     // `Workgroup` execution scope and a `Device` memory scope, acquire-release.
