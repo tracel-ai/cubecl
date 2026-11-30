@@ -5,6 +5,8 @@
 pub(crate) mod arg;
 pub(crate) mod base;
 pub(crate) mod binding;
+#[cfg(test)]
+mod bindings;
 pub(crate) mod decline;
 pub(crate) mod spec;
 pub(crate) mod vectorization;

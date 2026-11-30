@@ -1,14 +1,59 @@
-//! Unit tests for [`Launcher`]: geometry read off the concrete space, kernel space dynamic.
+//! What a [`Launcher`] reads off the concrete space and what its operands' bindings derive, on
+//! the test device: the grid, the kernel space left dynamic, each binding's spec, and the
+//! bindings it declines.
 
-use super::{Form, implied, uncut};
+extern crate cubecl as test_cubecl;
+
 use cubecl::quant::scheme::QuantValue;
 use cubecl::{prelude::*, zspace::Tiling};
-use cubecl_tile::launch::{BoundaryPolicy, Decline, Delivery};
-use cubecl_tile::{
-    Dimension, Geometry, Level, Monoid, Partitioning, Projection, Space, TileSpec,
+
+use crate::launch::{BoundaryPolicy, Decline, Delivery, Grid};
+use crate::{
+    Dimension, Geometry, Launcher, Level, Monoid, Partitioning, Projection, Space, TileSpec,
     kind::{Boundary, Field, Storage},
     layout::{Divisor, Offset, PhysicalAxisMap, Scale, StorageLevels, VectorTile},
 };
+
+/// Which extents a test's kernel reads at runtime.
+#[derive(Clone, Copy, Debug)]
+enum Form<'a> {
+    Static,
+    Dynamic,
+    DynamicAlong(&'a [Dimension]),
+}
+
+/// A launch whose grid the levels imply, over the partitioning's own extents as the concrete ones.
+fn implied(client: &Client, partitioning: Partitioning, form: Form<'_>) -> Launcher {
+    let concrete = partitioning.space().clone();
+    let space = concrete.clone();
+    let kernel = match form {
+        Form::Static => space,
+        Form::Dynamic => space.all_dynamic(),
+        Form::DynamicAlong(dimensions) => space.with_dynamic(dimensions),
+    };
+    Launcher::new(
+        client,
+        Partitioning::new(kernel, partitioning.levels().to_vec()),
+        &concrete,
+        Grid::FromLevels,
+    )
+    .unwrap()
+}
+
+/// A launch of one cube of one unit over `kernel`, cut by no level, its dynamic dimensions sized
+/// off `concrete`.
+fn uncut(client: &Client, kernel: &Space, concrete: &Space) -> Launcher {
+    Launcher::new(
+        client,
+        Partitioning::new(kernel.clone(), Vec::new()),
+        concrete,
+        Grid::Stated {
+            cube_count: CubeCount::new_single(),
+            cube_dim: CubeDim::new_single(),
+        },
+    )
+    .unwrap()
+}
 
 const M: Dimension = Dimension(0);
 const N: Dimension = Dimension(1);
@@ -16,7 +61,7 @@ const K: Dimension = Dimension(2);
 
 #[test]
 fn launcher_geometry_matches_concrete_space() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -34,7 +79,7 @@ fn launcher_geometry_matches_concrete_space() {
 
 #[test]
 fn launcher_kernel_space_is_dynamic_concrete_is_not() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -49,7 +94,7 @@ fn launcher_kernel_space_is_dynamic_concrete_is_not() {
 
 #[test]
 fn dynamic_along_frees_only_the_listed_dimensions() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -69,7 +114,7 @@ fn dynamic_along_frees_only_the_listed_dimensions() {
 #[test]
 #[should_panic(expected = "is not a dimension of this space")]
 fn dynamic_along_unknown_dimension_panics() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let (space, levels) = batched_space(1, 1, 64, 64, 16);
     let _ = implied(
         &client,
@@ -85,7 +130,7 @@ fn dynamic_along_unknown_dimension_panics() {
 fn geometry_after_dynamic_panics() {
     let (space, levels) = batched_space(1, 1, 64, 64, 16);
     let _ = implied(
-        &cubecl::test_device().client(),
+        &test_cubecl::test_device().client(),
         Partitioning::new(space.all_dynamic(), levels),
         Form::Static,
     )
@@ -117,7 +162,7 @@ fn binding(client: &Client, shape: &[usize]) -> TensorBinding {
 fn batched_space(b0: usize, b1: usize, m: usize, n: usize, k: usize) -> (Space, Vec<Level>) {
     (
         Space::new(&[(B0, b0), (B1, b1), (M, m), (N, n), (K, k)]),
-        cubecl_tile::Levels::leaf(&[(M, 8), (N, 32), (K, 4)])
+        crate::Levels::leaf(&[(M, 8), (N, 32), (K, 4)])
             .walk_every(&[K])
             .planes(&[(M, 2)])
             .cubes(&[M, N])
@@ -128,7 +173,7 @@ fn batched_space(b0: usize, b1: usize, m: usize, n: usize, k: usize) -> (Space, 
 
 #[test]
 fn arg_derives_check_from_subspace_overhang() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // k = 18 overhangs its leaf (4); M and N divide everywhere.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
@@ -172,7 +217,7 @@ fn arg_derives_check_from_subspace_overhang() {
 /// both compile one kernel. The default checks only what this launch's extents overhang.
 #[test]
 fn any_extent_checks_what_some_extent_could_overhang() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // K alone is dynamic in the kernel and its leaf cuts it in 4: 16 divides, 18 does not. M is
     // static and divides, so it is in bounds whatever K is.
     let bound = |k: usize, policy: Option<BoundaryPolicy>| {
@@ -203,7 +248,7 @@ fn any_extent_checks_what_some_extent_could_overhang() {
 /// and not over packed words, which no one value's identity fills.
 #[test]
 fn an_identity_edge_binds_only_where_it_can_be_filled() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // m = 18 overhangs the cube's 16 rows, so M is checked.
     let launch = {
         let (space, levels) = batched_space(1, 1, 18, 64, 64);
@@ -248,7 +293,7 @@ fn an_identity_edge_binds_only_where_it_can_be_filled() {
 /// per-dimension modes on the grid fragments, which no [`Window`] ever reads.
 #[test]
 fn arg_sizes_boundaries_by_coordinate_rank_under_storage_tiling() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // k = 18 overhangs its leaf (4), so K's coordinate is the one that needs the mode.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
@@ -278,7 +323,7 @@ fn arg_sizes_boundaries_by_coordinate_rank_under_storage_tiling() {
 /// own inputs are stored, and the projection it derives is the tiled one.
 #[test]
 fn arg_reads_the_storage_tiling_off_the_binding() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 8);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -304,7 +349,7 @@ fn arg_reads_the_storage_tiling_off_the_binding() {
 /// a boundary it cannot see. An untiled operand is one block over the whole buffer.
 #[test]
 fn arg_matches_a_storage_tile_to_the_level_it_is() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 8);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -357,7 +402,7 @@ fn arg_matches_a_storage_tile_to_the_level_it_is() {
 /// piece starts past the run below it does not match the level whose window spans that pad.
 #[test]
 fn arg_matches_no_level_across_a_padded_stride() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 16, 64, 8);
         implied(&client, Partitioning::new(space, levels), Form::Static)
@@ -407,7 +452,7 @@ fn nvfp4_shaped(client: &Client) -> TensorBinding {
 /// covers the kernel's to pick out of it.
 #[test]
 fn arg_binds_a_load_across_the_tiles_a_buffer_stores() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 64);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -433,7 +478,7 @@ fn arg_binds_a_load_across_the_tiles_a_buffer_stores() {
 /// A load that would cut a stored tile does not bind: four values are half a word.
 #[test]
 fn arg_refuses_a_load_that_cuts_a_stored_tile() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 64);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -455,7 +500,7 @@ fn arg_refuses_a_load_that_cuts_a_stored_tile() {
 /// read goes through the layout walk.
 #[test]
 fn arg_reads_a_storage_tile_that_is_no_level_through_its_layout() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 8);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -475,7 +520,7 @@ fn arg_reads_a_storage_tile_that_is_no_level_through_its_layout() {
 /// the block is not matched on.
 #[test]
 fn arg_reads_a_tiling_stated_over_batch_axes_too() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(3, 1, 64, 64, 20);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -500,7 +545,7 @@ fn arg_reads_a_tiling_stated_over_batch_axes_too() {
 /// at the level whose tile is its block.
 #[test]
 fn arg_refuses_a_checked_operand_whose_block_is_a_level_tile() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(3, 1, 64, 64, 18);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -522,7 +567,7 @@ fn arg_refuses_a_checked_operand_whose_block_is_a_level_tile() {
 
 #[test]
 fn arg_right_aligns_batches_and_drops_size_one() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(4, 3, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -556,7 +601,7 @@ fn arg_right_aligns_batches_and_drops_size_one() {
 /// kernel it replaces, which is the whole thing `build_spec` is a shared derivation to prevent.
 #[test]
 fn spec_derives_what_a_bound_operand_derives() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // k = 18 overhangs its leaf (4), so the derivation has a check to arm and something to say.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
@@ -587,7 +632,7 @@ fn spec_derives_what_a_bound_operand_derives() {
 /// states it *on* the derivation; a spec hand-built beside it is the drift `build_spec` removes.
 #[test]
 fn spec_tunes_what_a_bound_operand_tunes() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // k = 18 overhangs its leaf (4), so the derivation arms a check there is something to disarm.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
@@ -621,7 +666,7 @@ fn spec_tunes_what_a_bound_operand_tunes() {
 /// See [`spec_settles_a_broadcast_batch_axis_away`] for the case where the two differ.
 #[test]
 fn spec_returns_the_geometry_it_settled_on() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -647,7 +692,7 @@ fn spec_returns_the_geometry_it_settled_on() {
 /// derivation that *would* drop it never runs; the rank fails at launch, not as a misplaced store.
 #[test]
 fn spec_refuses_an_axis_it_cannot_label() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -671,13 +716,13 @@ fn spec_refuses_an_axis_it_cannot_label() {
 /// A broadcast batch axis is dropped from the geometry that comes back, which is the case the
 /// stated and the settled pair actually part company over.
 ///
-/// [`batches`](cubecl_tile::StridedTileSource::batches) right-aligns above the operand's own
+/// [`batches`](crate::StridedTileSource::batches) right-aligns above the operand's own
 /// dimensions as for a bound operand, and a size-one batch axis drops out. A caller handing
 /// [`Tile::of_sink`] the *stated* geometry would address a rank the projection lost; the settled
 /// one is returned.
 #[test]
 fn spec_settles_a_broadcast_batch_axis_away() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(4, 3, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -708,7 +753,7 @@ fn spec_settles_a_broadcast_batch_axis_away() {
 /// `Launcher::vector_size` derives a dividing width for a bound operand; a stated one has none.
 #[test]
 fn spec_refuses_a_width_the_geometry_cannot_serve() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -729,7 +774,7 @@ fn spec_refuses_a_width_the_geometry_cannot_serve() {
 
 #[test]
 fn stride_order_vectorizes_the_varying_dimension_of_a_broadcast_view() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let space = Space::new(&[(K, 2), (N, 3)]);
     let launcher = uncut(&client, &space, &space);
     launcher
@@ -760,7 +805,7 @@ fn window(stride: usize, dilation: usize, offset: impl Into<Offset>) -> Projecti
 /// three dimensions, in the projection's own order.
 #[test]
 fn arg_gathered_states_its_own_mapping() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -787,7 +832,7 @@ fn arg_gathered_states_its_own_mapping() {
 /// the tap dimension `K` is one of the two the gathered axis is addressed by.
 #[test]
 fn arg_gathered_derives_check_from_overhang() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // k = 18 overhangs its leaf (4).
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
@@ -821,7 +866,7 @@ fn arg_gathered_derives_check_from_overhang() {
 /// arms on the offset's sign alone. A forward shift cannot underflow and stays unchecked.
 #[test]
 fn arg_gathered_derives_check_from_underflow() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -864,7 +909,7 @@ fn arg_gathered_derives_check_from_underflow() {
 /// every coarser stride as if it were the operand's own.
 #[test]
 fn arg_gathered_rank_mismatch_is_refused() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -891,7 +936,7 @@ fn arg_gathered_rank_mismatch_is_refused() {
 /// the innermost axis is addressed in lines, so it must be one dimension at coefficient 1.
 #[test]
 fn arg_gathered_validates_the_innermost_axis() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -925,7 +970,7 @@ fn arg_gathered_validates_the_innermost_axis() {
 /// expansion.
 #[test]
 fn arg_gathered_dynamic_dimension_is_accepted() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // `K` shares the gathered axis with `M`, so neither reads an extent off *this* operand.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
@@ -946,7 +991,7 @@ fn arg_gathered_dynamic_dimension_is_accepted() {
 /// runtime alongside the two that share an axis.
 #[test]
 fn arg_gathered_identity_dimension_may_stay_dynamic() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -970,12 +1015,12 @@ fn arg_gathered_identity_dimension_may_stay_dynamic() {
 /// into holds every window the launch can then ask for.
 #[test]
 fn arg_gathered_dynamic_coefficient_stages_to_its_bound() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let staged = implied(
         &client,
         Partitioning::new(
             Space::new(&[(M, 64), (N, 64), (K, 16)]),
-            cubecl_tile::Levels::leaf(&[(M, 16), (N, 32)])
+            crate::Levels::leaf(&[(M, 16), (N, 32)])
                 .cubes(&[M, N])
                 .build(),
         ),
@@ -1000,12 +1045,12 @@ fn arg_gathered_dynamic_coefficient_stages_to_its_bound() {
 /// A static rational projection stages uncompacted into shared memory.
 #[test]
 fn arg_gathered_rational_stages() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let staged = implied(
         &client,
         Partitioning::new(
             Space::new(&[(M, 64), (N, 64), (K, 16)]),
-            cubecl_tile::Levels::leaf(&[(M, 16), (N, 32)])
+            crate::Levels::leaf(&[(M, 16), (N, 32)])
                 .cubes(&[M, N])
                 .build(),
         ),
@@ -1028,12 +1073,12 @@ fn arg_gathered_rational_stages() {
 /// launch can ask for.
 #[test]
 fn arg_gathered_dynamic_divisor_stages_to_its_bound() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let staged = implied(
         &client,
         Partitioning::new(
             Space::new(&[(M, 64), (N, 64), (K, 16)]),
-            cubecl_tile::Levels::leaf(&[(M, 16), (N, 32)])
+            crate::Levels::leaf(&[(M, 16), (N, 32)])
                 .cubes(&[M, N])
                 .build(),
         ),
@@ -1056,12 +1101,12 @@ fn arg_gathered_dynamic_divisor_stages_to_its_bound() {
 /// `over` reduces it away and what reaches the stage is a plain strided gather, which compacts.
 #[test]
 fn arg_gathered_cancelling_divisor_stages() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let staged = implied(
         &client,
         Partitioning::new(
             Space::new(&[(M, 64), (N, 64), (K, 16)]),
-            cubecl_tile::Levels::leaf(&[(M, 16), (N, 32)])
+            crate::Levels::leaf(&[(M, 16), (N, 32)])
                 .cubes(&[M, N])
                 .build(),
         ),
@@ -1096,7 +1141,7 @@ fn arg_gathered_cancelling_divisor_stages() {
 
 #[test]
 fn vector_size_picks_widest_qualifying_line() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // Everything divides: N's leaf edge is 32, both inner extents are 64.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
@@ -1121,7 +1166,7 @@ fn vector_size_picks_widest_qualifying_line() {
 
 #[test]
 fn vector_size_falls_back_to_scalar() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -1164,7 +1209,7 @@ fn vector_size_falls_back_to_scalar() {
 /// wholly before the edge or wholly past it.
 #[test]
 fn arg_checked_and_vectorized_at_a_width_dividing_the_extent_is_admitted() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -1182,7 +1227,7 @@ fn arg_checked_and_vectorized_at_a_width_dividing_the_extent_is_admitted() {
 /// divide: either refuses the same overhanging lines a zeroing mask admits.
 #[test]
 fn arg_vectorized_over_a_clamp_or_any_extent_is_refused() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -1210,7 +1255,7 @@ fn arg_vectorized_over_a_clamp_or_any_extent_is_refused() {
 /// the rows take the mask.
 #[test]
 fn arg_vectorized_along_a_blocked_axis_with_overhanging_rows_succeeds() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     const KB: Dimension = Dimension(3);
     const KI: Dimension = Dimension(4);
     // M = 3 overhangs its leaf (8); K = 4 blocks of 16, whole.
@@ -1218,7 +1263,7 @@ fn arg_vectorized_along_a_blocked_axis_with_overhanging_rows_succeeds() {
         &client,
         Partitioning::new(
             Space::new(&[(M, 3), (KB, 4), (KI, 16)]),
-            cubecl_tile::Levels::leaf(&[(M, 8), (KB, 1), (KI, 16)])
+            crate::Levels::leaf(&[(M, 8), (KB, 1), (KI, 16)])
                 .walk_every(&[KB])
                 .cubes(&[M])
                 .build(),
@@ -1243,7 +1288,7 @@ fn arg_vectorized_along_a_blocked_axis_with_overhanging_rows_succeeds() {
 
 #[test]
 fn arg_vectorized_with_outer_dimension_overhang_succeeds() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // M = 63 overhangs its leaf (8); N = 64 divides cleanly.
     let launch = {
         let (space, levels) = batched_space(1, 1, 63, 64, 16);
@@ -1265,7 +1310,7 @@ fn arg_vectorized_with_outer_dimension_overhang_succeeds() {
 /// outright.
 #[test]
 fn arg_explicit_check_still_narrows_to_the_unsettled_dimensions() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     // k = 18 overhangs its leaf (4); M divides, so no override can put a mask on it.
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 18);
@@ -1294,7 +1339,7 @@ fn tile_spec_boundaries_must_match_the_coordinate_rank() {
 
 #[test]
 fn arg_gathered_clamp_vectorized_exemption() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(
@@ -1322,7 +1367,7 @@ fn arg_gathered_clamp_vectorized_exemption() {
 #[test]
 #[should_panic(expected = "innermost axis")]
 fn vector_size_dimension_must_label_innermost() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(1, 1, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)
@@ -1334,7 +1379,7 @@ fn vector_size_dimension_must_label_innermost() {
 
 #[test]
 fn arg_more_batch_dims_than_dimensions_is_refused() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let launch = {
         let (space, levels) = batched_space(4, 3, 64, 64, 16);
         implied(&client, Partitioning::new(space, levels), Form::Dynamic)

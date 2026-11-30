@@ -465,7 +465,9 @@ impl Bound {
     /// # Errors
     ///
     /// [`Decline::UncheckableVectorEdge`] where it adds a check on the innermost dimension of an
-    /// operand served wider than one value a line, and otherwise as [`TileSpec::servable`].
+    /// operand served wider than one value a line, and [`Decline::IdentityEdgePastDelivery`],
+    /// [`Decline::IdentityEdgeOfPackedValues`] or [`Decline::CheckedInsideStorageTile`] where the
+    /// edges it adds read through its delivery, packing or storage tiles as no launch can serve.
     ///
     /// # Panics
     ///
