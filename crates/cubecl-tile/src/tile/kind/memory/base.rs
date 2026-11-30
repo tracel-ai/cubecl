@@ -975,7 +975,7 @@ impl Memory {
 impl Memory {
     /// Whether an index placed a run along axis `p` of this window.
     pub fn runs_along(&self, #[comptime] p: usize) -> comptime_type!(bool) {
-        intrinsic!(|_| index::expand_runs_along(self, p))
+        index::runs_along(self, p)
     }
 }
 

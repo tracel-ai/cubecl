@@ -383,7 +383,7 @@ fn plane_window(
         &operand.placement().levels
     ));
     let cells = lines * words;
-    let span = plane_span(PLANE_POS.cast::<usize>(), cells, cells);
+    let span = plane_span(PLANE_POS, cells, cells);
     let (start, end) = (span.start, span.end);
     ComptimeOption::new_Some(Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[start..end]))
 }

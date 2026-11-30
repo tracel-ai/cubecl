@@ -631,6 +631,7 @@ mod tests {
     const N: Dimension = Dimension(1);
     const K: Dimension = Dimension(2);
     const B: Dimension = Dimension(3);
+    const B1: Dimension = Dimension(4);
 
     /// A level spanning the launch takes no filling plane.
     #[test]
@@ -969,5 +970,120 @@ mod tests {
             .walk(&[(K, 2)])
             .walk_every(&[K])
             .level();
+    }
+
+    #[test]
+    fn levels_chain_into_a_multi_level_scheme() {
+        let space = Space::new(&[(M, 64), (N, 64)]);
+        let levels = Levels::leaf(&[(M, 4), (N, 4)])
+            .walk(&[(M, 4), (N, 4)])
+            .walk_every(&[M, N])
+            .build();
+        let level1 = levels[0].child(&space);
+        let level2 = levels[1].child(&level1);
+
+        assert_eq!(level1.extent(M), 16);
+        assert_eq!(level2.extent(M), 4);
+        assert_eq!(level2.extent(N), 4);
+        assert_eq!(Partitioning::new(space.clone(), levels).leaf(), level2);
+    }
+
+    /// The tiles of several dimensions distributed as one index: the shares ride the cubes even
+    /// though no dimension does, so the launch grid is their count.
+    #[test]
+    fn shared_tiles_launch_their_instances() {
+        let levels = Levels::leaf(&[(M, 16), (N, 32), (K, 4)])
+            .walk(&[(K, 4)])
+            .cubes(&[M, N, K])
+            .shared_by(5)
+            .build();
+        assert!(levels[0].shared_by().is_some());
+        assert_eq!(levels.len(), 2);
+    }
+
+    /// Batch dimensions ride `Z` one tile each, however many there are and however they are
+    /// listed: a box of the grid, not a share.
+    #[test]
+    fn batches_are_a_dial_each() {
+        let one_line = Levels::leaf(&[(M, 16), (N, 32)])
+            .cubes(&[M, N])
+            .batches(&[B, B1])
+            .build();
+        let a_dial_each = Levels::leaf(&[(M, 16), (N, 32)])
+            .cubes(&[M, N])
+            .batches(&[B])
+            .batches(&[B1])
+            .build();
+
+        assert_eq!(one_line, a_dial_each);
+        // No work: the lowering that reads this is the one that picks the per-region accumulator
+        // nest.
+        assert!(one_line[0].shared_by().is_none());
+    }
+
+    /// One dimension is a box whatever the count, so `across` on it distributes the dimension's
+    /// own tiles over the scope, which is what a cut has always meant: no work is stated.
+    #[test]
+    fn one_dimension_across_a_count_is_a_dial() {
+        let levels = Levels::leaf(&[(M, 16), (N, 32)])
+            .walk_every(&[N])
+            .cubes(&[M])
+            .across(M, 4)
+            .build();
+        assert!(levels[0].shared_by().is_none());
+    }
+
+    /// Nothing named is nothing said: a level that names no dimension cuts every cube the whole
+    /// space.
+    #[test]
+    fn a_level_naming_no_dimension_distributes_everything_to_one_cube() {
+        let space = Space::new(&[(M, 64), (N, 64), (K, 16)]);
+        let levels = Levels::leaf(&[(M, 16), (N, 32), (K, 16)])
+            .walk_every(&[M, N, K])
+            .cubes(&[])
+            .build();
+        assert!(levels[0].shared_by().is_none());
+        assert_eq!(levels[0].child(&space), space);
+    }
+
+    /// A level that takes one of the thing below has one region on every dimension, so it
+    /// partitions nothing. It stays all the same: the kernel walks the levels it stated, one loop
+    /// per level, so the list must hold every one. A one-region walk evaluates away in the kernel,
+    /// so it costs nothing.
+    #[test]
+    fn a_level_that_cuts_nothing_is_kept() {
+        let space = Space::new(&[(M, 64), (N, 64)]);
+        let plain = Levels::leaf(&[(M, 16), (N, 32)])
+            .walk_every(&[M, N])
+            .build();
+        let levels = Levels::leaf(&[(M, 16), (N, 32)])
+            // One of the tile below: nothing left to cut, still a level.
+            .walk(&[(M, 1), (N, 1)])
+            .walk_every(&[M, N])
+            .build();
+
+        assert_ne!(levels, plain);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0].child(&space).extent(M), 16);
+        assert_eq!(Partitioning::new(space, levels).leaf().extent(M), 16);
+    }
+
+    /// A plane level beneath the launch's units would take a tile the units already split.
+    #[test]
+    #[should_panic(expected = "no plane level holds them")]
+    fn no_plane_level_sits_beneath_the_launch_units() {
+        Partitioning::new(
+            Space::new(&[(M, 8), (N, 8)]),
+            Levels::leaf(&[(M, 2), (N, 2)])
+                .planes(&[(M, 2)])
+                .launch_units(
+                    &[M, N],
+                    UnitCube {
+                        plane_width: 2,
+                        planes: 1,
+                    },
+                )
+                .build(),
+        );
     }
 }

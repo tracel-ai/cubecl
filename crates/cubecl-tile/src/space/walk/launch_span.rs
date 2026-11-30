@@ -5,11 +5,11 @@ use cubecl::prelude::*;
 use super::distribution::quotient_rounded_up;
 use crate::{
     ComputeScope, Coords, CubeAxis, CubeOrder, DimensionDistribution, Integer, IntegerExpand,
-    Level, PlaneOrder, Space, cube_positions,
+    Level, LevelTiles, PlaneOrder, Space, cube_positions,
 };
 
 /// This plane's or unit's tiles of `level`, a level spanning the launch, along each dimension of
-/// `space`: `(positions, counts, scales)`: along each of the level's dimensions the first tile's
+/// `space`: along each of the level's dimensions the first tile's
 /// index, how many it walks and how far apart they lie: one tile, an index past the last for an
 /// instance past the last tile; under a [capped](crate::space::PlaneOrder::capped) order, every
 /// tile a whole launch of planes apart until the last. Along each other dimension `0`, every tile,
@@ -19,7 +19,7 @@ pub fn launch_tiles(
     #[comptime] space: &Space,
     #[comptime] level: &Level,
     grid: &Coords<usize>,
-) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
+) -> LevelTiles {
     let order = level
         .launch_order()
         .expect("a level spanning the launch should state the order its instances take");
@@ -89,7 +89,11 @@ pub fn launch_tiles(
             ),
         }
     }
-    (positions, counts, scales)
+    LevelTiles {
+        counts,
+        positions,
+        scales,
+    }
 }
 
 /// Block `block`'s coordinates over `blocks`, `named` dimensions of them: the first two in `order`,

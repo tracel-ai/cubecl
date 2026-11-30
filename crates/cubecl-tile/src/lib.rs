@@ -82,7 +82,8 @@ pub mod kind {
     pub use crate::tile::kind::memory::base::{Boundary, Schedule, Storage, Write};
     pub use crate::tile::kind::memory::global::GlobalOperand;
     pub use crate::tile::kind::memory::view::decoded::Decoded;
-    pub use crate::tile::kind::memory::view::masked::{Masked, MaskedMut};
+    pub use crate::tile::kind::memory::view::masked::Masked;
+    pub use crate::tile::kind::memory::view::masked_mut::MaskedMut;
     pub use crate::tile::packing::base::Field;
 }
 
@@ -125,10 +126,12 @@ pub use ops::matmul::step::{ProductStep, StepCost};
 pub use space::base::Space;
 pub use space::base_region::BaseRegion;
 pub use space::dimension::Dimension;
+pub use space::leaves::Leaves;
 pub use space::partition::base::Partitioning;
 pub use space::partition::level::Level;
 pub use space::partition::levels::Levels;
-pub use space::region::{Leaves, Planes, Region};
+pub use space::planes::Planes;
+pub use space::region::Region;
 pub use space::vector_region::VectorRegion;
 pub use space::walk::base::Walk;
 pub use stage::base::{FactorStage, StageOrder, StageSource, StageStorage};

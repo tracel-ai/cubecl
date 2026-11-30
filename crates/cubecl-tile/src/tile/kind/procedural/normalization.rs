@@ -48,11 +48,10 @@ pub enum TapSupport {
     Whole,
 }
 
-/// A guarded reciprocal that preserves the sign of a valid denominator; NaN takes the fallback.
-#[cube]
-pub fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
-    let epsilon = E::cast_from(guard.epsilon);
-    let fallback = E::cast_from(guard.fallback);
+/// The reciprocal of `d` where its magnitude exceeds `epsilon`, keeping its sign; `fallback`
+/// otherwise, a NaN `d` among them.
+#[cube(harness)]
+pub fn guarded_recip<E: Numeric>(d: E, epsilon: E, fallback: E) -> E {
     let valid = d.abs() > epsilon;
     let safe = select(valid, d, E::from_int(1));
     select(valid, E::from_int(1) / safe, fallback)
@@ -61,6 +60,55 @@ pub fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    const EPSILON: f32 = 1.0e-3;
+    const FALLBACK: f32 = 7.0;
+
+    #[test]
+    fn a_denominator_beyond_epsilon_takes_its_reciprocal() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(4.0, EPSILON, FALLBACK),
+            0.25
+        );
+    }
+
+    #[test]
+    fn a_negative_denominator_keeps_its_sign() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(-4.0, EPSILON, FALLBACK),
+            -0.25
+        );
+    }
+
+    #[test]
+    fn a_denominator_within_epsilon_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(0.0, EPSILON, FALLBACK),
+            7.0
+        );
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(-1.0e-4, EPSILON, FALLBACK),
+            7.0
+        );
+    }
+
+    #[test]
+    fn a_denominator_at_epsilon_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(EPSILON, EPSILON, FALLBACK),
+            7.0
+        );
+    }
+
+    #[test]
+    fn a_nan_denominator_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(f32::NAN, EPSILON, FALLBACK),
+            7.0
+        );
+    }
 
     #[test]
     fn division_guard_accepts_finite_non_negative_thresholds() {

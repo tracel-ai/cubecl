@@ -1,7 +1,9 @@
-//! The bindings [`Arg::build`](super::Arg::build) declines, on the test device.
+//! The launches and bindings [`Launcher::new`], [`Arg::build`](super::Arg::build) and
+//! [`TileTensorLaunch::indexed`](crate::TileTensorLaunch::indexed) decline, on the test device.
 
 extern crate cubecl as test_cubecl;
 
+use cubecl::ir::{ElemType, OpaqueType};
 use cubecl::prelude::*;
 use cubecl::quant::scheme::QuantValue;
 use cubecl::zspace::Tiling;
@@ -9,8 +11,9 @@ use cubecl::zspace::Tiling;
 use crate::launch::test_launches::*;
 use crate::launch::{BoundaryPolicy, Decline, Delivery, Grid};
 use crate::{
-    Boundary, Geometry, Launcher, Levels, Monoid, Partitioning, Projection, Space, kind::Field,
-    layout::PhysicalAxisMap,
+    Boundary, Dimension, Geometry, Launcher, Levels, Monoid, Partitioning, Projection, Space,
+    kind::Field,
+    layout::{LineMisfit, PhysicalAxisMap, StorageLevels, TileMisfit},
 };
 
 /// A launch over `m × k` cut by no level, one unit in one cube.
@@ -440,4 +443,414 @@ fn arg_more_batch_dims_than_dimensions_is_refused() {
         matches!(refused, Some(Decline::UnlabelledBatchAxes { .. })),
         "{refused:?}"
     );
+}
+
+/// The two roles meet on a barrier and nowhere else, so a device without one is told so by name
+/// rather than handed two loops with no rendezvous between them.
+#[test]
+fn a_device_without_barriers_refuses_a_walk_filled_by_planes_of_its_own() {
+    let (m, n, k, tile) = (8usize, 8usize, 16usize, 4usize);
+    let client = test_cubecl::test_device().client();
+    let partitioning = Partitioning::new(
+        Space::new(&[(M, m), (N, n), (K, k)]),
+        Levels::leaf(&[(M, tile), (N, tile), (K, tile)])
+            .walk(&[(M, m / tile), (N, n / tile), (K, 1)])
+            .walk_every(&[M, N, K])
+            .filled_by(1)
+            .build(),
+    );
+    let concrete = partitioning.space().clone();
+    let launched = Launcher::new(&client, partitioning, &concrete, Grid::FromLevels);
+    let barriers = client
+        .properties()
+        .features
+        .types
+        .opaque
+        .contains(&OpaqueType::Barrier);
+    match barriers {
+        true => assert!(launched.is_ok()),
+        false => assert!(matches!(
+            launched.err(),
+            Some(Decline::FillersWithoutBarriers { fillers: 1 })
+        )),
+    }
+}
+
+/// A dimension spanning several axes stated out of the order of its innermost axes is refused:
+/// its coordinates and its line would disagree.
+#[test]
+fn dimensions_out_of_axis_order_are_refused() {
+    let client = test_cubecl::test_device().client();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(B0, 24), (K, 5)]),
+            Levels::leaf(&[(K, 1), (B0, 4)])
+                .walk_every(&[K, B0])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let refused = launcher
+        .arg(binding(&client, &[3, 5, 8]), f32::elem_type_native())
+        .gathered(Projection::tiled(&[B0, K], &[(B0, 0), (K, 0), (B0, 1)]))
+        .vectorize(4)
+        .build()
+        .err();
+    assert!(
+        matches!(refused, Some(Decline::DimensionsOutOfAxisOrder { .. })),
+        "{refused:?}"
+    );
+}
+
+/// Four values of `K` are two pieces of two, and what lies beside the first is the other half of
+/// the rows: no load of four holds them.
+#[test]
+fn a_vector_across_the_pieces_is_declined() {
+    const ROWS: usize = 48;
+    const COLUMNS: usize = 80;
+    let client = test_cubecl::test_device().client();
+    let space = Space::new(&[(M, ROWS), (K, COLUMNS)]);
+    let launch = uncut(&client, &space, &space);
+    let mut pieces = binding(&client, &[ROWS / 16, COLUMNS / 16, 8, 4, 2, 2, 2]);
+    pieces.tiling = Tiling::from_physical_dims(&[&[0, 5, 2][..], &[1, 4, 3, 6]])
+        .expect("each dim should be one piece");
+    let declined = launch
+        .arg(pieces, f32::elem_type_native())
+        .dimensions(&[M, K])
+        .vectorize(4)
+        .build()
+        .err();
+    assert_eq!(
+        declined,
+        Some(Decline::WidthNotServed {
+            width: 4,
+            why: LineMisfit::Tile(TileMisfit::RunsOut { wanted: K }),
+        })
+    );
+}
+
+/// Operands stored as NVFP4 tile order lays them, read inside their storage tiles by a launch
+/// that reaches past them.
+mod inside_storage_tiles {
+    use super::*;
+    use crate::space::{CubeOrder, PlaneOrder};
+
+    /// Columns of the operand, its outermost dimension.
+    const COLUMN: Dimension = Dimension(0);
+    /// The blocks of `K`.
+    const KB: Dimension = Dimension(1);
+    /// The values within a block of `K`.
+    const KI: Dimension = Dimension(2);
+    /// Values in a block of `K`.
+    const BLOCK: usize = 16;
+    /// Columns side by side in one storage tile.
+    const TILE_COLUMNS: usize = 8;
+    /// Columns a plane's window spans, two storage tiles side by side.
+    const PLANE_COLUMNS: usize = 2 * TILE_COLUMNS;
+
+    /// The units of a plane in rows of `PLANE_COLUMNS` columns, `None` where the plane does not
+    /// split into such rows.
+    fn units_down_k(client: &Client) -> Option<usize> {
+        let plane = client.properties().hardware.plane_size_max as usize;
+        plane
+            .is_multiple_of(PLANE_COLUMNS)
+            .then_some(plane / PLANE_COLUMNS)
+    }
+
+    /// An operand over `cols` columns and `blocks` blocks of `K`, stored in NVFP4 tile order.
+    fn stored(client: &Client, cols: usize, blocks: usize) -> TensorBinding {
+        let geometry = StorageLevels::new(&[(KI, 8)])
+            .tile(&[(KI, BLOCK / 8), (KB, 4), (COLUMN, TILE_COLUMNS)])
+            .grid(&[KI, KB, COLUMN])
+            .physical(&[(COLUMN, cols), (KB, blocks), (KI, BLOCK)])
+            .unwrap();
+        let mut tiled = binding(client, geometry.shape());
+        tiled.strides = geometry.strides().into();
+        tiled.tiling = geometry.tiling();
+        tiled
+    }
+
+    /// The operand one plane's columns wide under a launch of planes two a cube along `COLUMN`:
+    /// the launch overhangs `COLUMN`, and the units' level is the storage tile's, where a window
+    /// is read as one unmasked run. The binding is refused rather than expanded into a kernel that
+    /// would read the storage tiles past the operand's end.
+    #[test]
+    fn an_overhanging_launch_refuses_an_operand_read_inside_its_storage_tile() {
+        let client = test_cubecl::test_device().client();
+        let Some(units_down_k) = units_down_k(&client) else {
+            eprintln!("skipped: the plane does not split into rows of {PLANE_COLUMNS} columns");
+            return;
+        };
+        let (cols, blocks) = (PLANE_COLUMNS, 4 * units_down_k);
+        let launcher = implied(
+            &client,
+            Partitioning::new(
+                Space::new(&[(COLUMN, cols), (KB, blocks), (KI, BLOCK)]),
+                Levels::leaf(&[(COLUMN, 1), (KB, 4), (KI, BLOCK)])
+                    .units(&[(COLUMN, PLANE_COLUMNS), (KB, units_down_k)])
+                    .interleaved(KB)
+                    .walk_every(&[KB])
+                    .planes(&[(COLUMN, 2)])
+                    .cubes(&[COLUMN])
+                    .build(),
+            ),
+            Form::Static,
+        );
+
+        let refused = launcher
+            .arg(stored(&client, cols, blocks), f32::elem_type_native())
+            .dimensions(&[COLUMN, KB, KI])
+            .build();
+
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(Decline::CheckedInsideStorageTile { level: 3 })
+        );
+    }
+
+    /// The same operand, its planes spanning the launch in cubes of two side by side along
+    /// `COLUMN`: the plane's tile divides the extent, but the order starts the second plane of the
+    /// cube past the last column, inside storage tiles the operand does not have. The binding is
+    /// refused rather than expanded into a kernel that reads them as one unmasked run.
+    #[test]
+    fn a_launch_order_past_the_operand_refuses_an_operand_read_inside_its_storage_tile() {
+        let client = test_cubecl::test_device().client();
+        let Some(units_down_k) = units_down_k(&client) else {
+            eprintln!("skipped: the plane does not split into rows of {PLANE_COLUMNS} columns");
+            return;
+        };
+        let (cols, blocks) = (PLANE_COLUMNS, 4 * units_down_k);
+        let launcher = implied(
+            &client,
+            Partitioning::new(
+                Space::new(&[(COLUMN, cols), (KB, blocks), (KI, BLOCK)]),
+                Levels::leaf(&[(COLUMN, 1), (KB, 4), (KI, BLOCK)])
+                    .units(&[(COLUMN, PLANE_COLUMNS), (KB, units_down_k)])
+                    .interleaved(KB)
+                    .walk_every(&[KB])
+                    .launch_planes(
+                        &[COLUMN],
+                        PlaneOrder::new(&[(COLUMN, 2)], CubeOrder::RowMajor),
+                    )
+                    .build(),
+            ),
+            Form::Static,
+        );
+
+        let refused = launcher
+            .arg(stored(&client, cols, blocks), f32::elem_type_native())
+            .dimensions(&[COLUMN, KB, KI])
+            .build();
+
+        assert!(
+            matches!(refused, Err(Decline::CheckedInsideStorageTile { .. })),
+            "{:?}",
+            refused.map(|_| ())
+        );
+    }
+}
+
+/// A table's statement is checked where it is bound, on the caller's thread.
+mod index_tables {
+    use super::*;
+    use crate::{Indexing, TileSpec, TileTensorLaunch};
+
+    /// The expert each row is routed to, which the weights' table places.
+    const EXPERT: Dimension = Dimension(3);
+    const ROWS: usize = 4;
+    const FEATURES: usize = 4;
+    const EXPERTS: usize = 3;
+
+    /// A buffer of `shape` read as `dtype` values over `dimensions`, one a line.
+    fn operand(
+        client: &Client,
+        shape: &[usize],
+        dtype: ElemType,
+        dimensions: &[Dimension],
+    ) -> TileTensorLaunch {
+        TileTensorLaunch::new(
+            binding(client, shape).into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(dimensions),
+        )
+    }
+
+    /// The weights, read four values a line along `N`.
+    fn weights(client: &Client) -> TileTensorLaunch {
+        TileTensorLaunch::new(
+            binding(client, &[EXPERTS, FEATURES, FEATURES]).into_tensor_arg(),
+            f32::elem_type_native(),
+            FEATURES,
+            TileSpec::direct(&[EXPERT, K, N]),
+        )
+    }
+
+    /// What the weights decline a `table` placing `indexing` with.
+    fn decline(table: TileTensorLaunch, indexing: Indexing) -> Decline {
+        let client = test_cubecl::test_device().client();
+        match weights(&client).indexed(table, indexing) {
+            Ok(_) => panic!("the statement was taken"),
+            Err(decline) => decline,
+        }
+    }
+
+    #[test]
+    fn a_table_of_floats() {
+        let client = test_cubecl::test_device().client();
+        let floats = operand(&client, &[ROWS], f32::elem_type_native(), &[M]);
+        assert_eq!(
+            decline(floats, Indexing::Coordinate(EXPERT)),
+            Decline::IndexTableNotU32
+        );
+    }
+
+    #[test]
+    fn a_table_of_more_axes_than_keys() {
+        let client = test_cubecl::test_device().client();
+        let two_axes = operand(&client, &[2, 2], u32::elem_type_native(), &[M]);
+        assert_eq!(
+            decline(two_axes, Indexing::Coordinate(EXPERT)),
+            Decline::IndexTableRank { keys: 1, rank: 2 }
+        );
+    }
+
+    /// The weights read four values a line along `N`: a coordinate there would split a line.
+    #[test]
+    fn an_entry_placing_the_innermost_dimension_read_in_lines() {
+        let client = test_cubecl::test_device().client();
+        let routes = operand(&client, &[ROWS], u32::elem_type_native(), &[M]);
+        assert_eq!(
+            decline(routes, Indexing::Coordinate(N)),
+            Decline::IndexAlongALine(N)
+        );
+    }
+
+    #[test]
+    fn an_entry_placing_a_dimension_the_operand_does_not_span() {
+        let client = test_cubecl::test_device().client();
+        let routes = operand(&client, &[ROWS], u32::elem_type_native(), &[M]);
+        assert_eq!(
+            decline(routes, Indexing::Coordinate(M)),
+            Decline::IndexOfADimensionNotSpanned(M)
+        );
+    }
+
+    #[test]
+    fn a_run_keyed_by_two_dimensions() {
+        let client = test_cubecl::test_device().client();
+        let ends = operand(&client, &[2, 2], u32::elem_type_native(), &[M, N]);
+        assert_eq!(
+            decline(ends, Indexing::Run(EXPERT)),
+            Decline::RunKeyedByMany(2)
+        );
+    }
+
+    /// A pool of pages a page table places, over its sequences `B`, positions `S` and features
+    /// `F`.
+    mod paged {
+        use super::*;
+        use crate::launch::Bound;
+
+        const B: Dimension = Dimension(0);
+        const S: Dimension = Dimension(1);
+        const F: Dimension = Dimension(2);
+        const SEQUENCES: usize = 3;
+        const PAGES_EACH: usize = 3;
+        const POOL: usize = 7;
+        const READ_BLOCK: usize = 4;
+
+        /// A launch reading each sequence's positions `READ_BLOCK` at a time.
+        fn launcher(client: &Client) -> Launcher {
+            implied(
+                client,
+                Partitioning::new(
+                    Space::new(&[(B, SEQUENCES), (S, PAGES_EACH * 3), (F, 4)]),
+                    Levels::leaf(&[(B, 1), (S, READ_BLOCK)])
+                        .walk_every(&[S])
+                        .walk_every(&[B])
+                        .build(),
+                ),
+                Form::Static,
+            )
+        }
+
+        /// What a pool bound as `bound` declines a table keyed by `keys` placing the sequence
+        /// they name first with.
+        fn placed(
+            client: &Client,
+            bound: Result<Bound, Decline>,
+            (sequence, position): (Dimension, Dimension),
+        ) -> Option<Decline> {
+            let table = operand(
+                client,
+                &[SEQUENCES, PAGES_EACH],
+                u32::elem_type_native(),
+                &[sequence, position],
+            );
+            bound
+                .and_then(|pool| pool.arg().indexed(table, Indexing::Coordinate(sequence)))
+                .err()
+        }
+
+        /// What a pool of `shape` over `dimensions`, read `width` values a line, declines a table
+        /// keyed by `keys` with.
+        fn decline(
+            shape: &[usize],
+            dimensions: &[Dimension],
+            keys: (Dimension, Dimension),
+            width: usize,
+        ) -> Option<Decline> {
+            let client = test_cubecl::test_device().client();
+            let pool = launcher(&client)
+                .arg(binding(&client, shape), f32::elem_type_native())
+                .dimensions(dimensions)
+                .vectorize(width)
+                .build();
+            placed(&client, pool, keys)
+        }
+
+        #[test]
+        fn a_table_of_another_rank_than_its_keys_is_refused() {
+            let client = test_cubecl::test_device().client();
+            let flat = operand(
+                &client,
+                &[SEQUENCES * PAGES_EACH],
+                u32::elem_type_native(),
+                &[B, S],
+            );
+            let refused = launcher(&client)
+                .arg(binding(&client, &[POOL, 3, 4]), f32::elem_type_native())
+                .dimensions(&[B, S, F])
+                .build()
+                .and_then(|pool| pool.arg().indexed(flat, Indexing::Coordinate(B)))
+                .err();
+            assert_eq!(refused, Some(Decline::IndexTableRank { keys: 2, rank: 1 }));
+        }
+
+        #[test]
+        fn one_axis_for_both_keys_is_refused() {
+            assert_eq!(
+                decline(&[POOL, 3, 4], &[B, S, F], (S, S), 1),
+                Some(Decline::PagingOfOneAxis(S))
+            );
+        }
+
+        #[test]
+        fn pages_along_the_innermost_axis_are_refused() {
+            assert_eq!(
+                decline(&[POOL, 3, 4], &[S, F, B], (B, S), 1),
+                Some(Decline::PagesAlongALine(B))
+            );
+        }
+
+        #[test]
+        fn a_pool_of_no_pages_is_refused() {
+            assert_eq!(
+                decline(&[0, 3, 4], &[B, S, F], (B, S), 1),
+                Some(Decline::PagingOfAnEmptyPool)
+            );
+        }
+    }
 }

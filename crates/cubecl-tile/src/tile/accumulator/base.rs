@@ -107,27 +107,6 @@ pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
     planes
 }
 
-/// The cells one plane holds of a shared buffer laid out as one window per plane, as `PLANE_POS`
-/// indexes them ([`plane_windows`]): `[start, end)`.
-#[derive(CubeType, Clone, Copy)]
-pub struct PlaneCells {
-    /// The plane's first cell.
-    pub start: usize,
-    /// The cell past the plane's last.
-    pub end: usize,
-}
-
-/// The cells plane `plane` holds of a shared buffer of windows `stride` cells apart: the first
-/// `cells` of its own window.
-#[cube]
-pub fn plane_cells(plane: u32, #[comptime] stride: usize, #[comptime] cells: usize) -> PlaneCells {
-    let start = plane.cast::<usize>() * stride;
-    PlaneCells {
-        start,
-        end: start + cells,
-    }
-}
-
 /// The cell lane `lane` of line `line` lies at, in a shared buffer of lines `width` cells wide.
 #[cube]
 pub fn line_cell(line: usize, #[comptime] width: usize, #[comptime] lane: usize) -> usize {
@@ -263,7 +242,7 @@ fn partition_with_scratch<Served: Numeric>(
         &this.placement().space,
         &this.placement().levels
     ));
-    let plane = plane_cells(PLANE_POS, comptime!(cells * slots), cells);
+    let plane = plane_span(PLANE_POS, comptime!(cells * slots), cells);
     let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
     // Each fragment carries its own slot, so drain order doesn't matter.
     let mut frags = Sequence::<PlaneTile>::new();

@@ -3,7 +3,7 @@
 use cubecl::prelude::*;
 
 /// The indices of a shared-memory allocation one plane owns, `start..end`.
-#[derive(CubeType, Clone)]
+#[derive(CubeType, Clone, Copy)]
 pub struct PlaneSpan {
     /// The first index the plane owns.
     pub start: usize,
@@ -15,8 +15,8 @@ pub struct PlaneSpan {
 /// share starting `stride` cells after the one before it: `stride` is `cells`, or more where each
 /// share is padded to an alignment.
 #[cube]
-pub fn plane_span(plane: usize, #[comptime] stride: usize, #[comptime] cells: usize) -> PlaneSpan {
-    let start = plane * stride;
+pub fn plane_span(plane: u32, #[comptime] stride: usize, #[comptime] cells: usize) -> PlaneSpan {
+    let start = plane as usize * stride;
     PlaneSpan {
         start,
         end: start + cells,

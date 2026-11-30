@@ -331,7 +331,7 @@ pub fn landing<T: Numeric>(
             .map(|p| space.extent_at(p))
             .product::<usize>()
     );
-    let span = plane_span(PLANE_POS.cast::<usize>(), cells, cells);
+    let span = plane_span(PLANE_POS, cells, cells);
     let (start, end) = (span.start, span.end);
     let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[start..end]);
     let elem_bytes = T::size().comptime();
@@ -405,7 +405,7 @@ fn plane_copy<T: Numeric, W: Size>(
 ) -> Shared<[Vector<T, W>]> {
     let line_bytes = comptime!(vector_size * T::size().comptime());
     let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
-    let span = plane_span(UNIT_POS_Y as usize, copy, cells);
+    let span = plane_span(UNIT_POS_Y, copy, cells);
     let (start, end) = (span.start, span.end);
     shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[start..end])
 }

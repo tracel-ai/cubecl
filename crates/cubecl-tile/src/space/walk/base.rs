@@ -4,8 +4,8 @@ use cubecl::prelude::*;
 
 use crate::dialect::LevelOp;
 use crate::{
-    ComputeScope, Coords, Dimension, Extent, Integer, IntegerExpand, Level, Planes, Region,
-    RegionExpand, Space, StageOwner,
+    ComputeScope, Coords, Dimension, Extent, Integer, IntegerExpand, Level, LevelTiles, Planes,
+    Region, RegionExpand, Space, StageOwner,
 };
 
 use super::distribution::{DimensionDistribution, Distribution, Workers, quotient_rounded_up};
@@ -235,7 +235,7 @@ impl Walk {
         }
 
         // A level distributed over a scope reaches the IR as one `tile.level` op.
-        let (counts, positions, scales) = match level.coverage().scope() {
+        let tiles = match level.coverage().scope() {
             Some(_) => intrinsic!(
                 |scope| LevelOp::trace(scope, |scope| Walk::__expand_tiles_of(
                     scope,
@@ -249,14 +249,16 @@ impl Walk {
         };
 
         // Computed whole, not accumulated, so a static walk can unroll.
-        let steps = counts.product(comptime!((0..rank).collect::<Vec<_>>()));
+        let steps = tiles
+            .counts
+            .product(comptime!((0..rank).collect::<Vec<_>>()));
 
         let bounds = comptime!(Walk::bounds(&host, &level));
         Walk {
             tiles: grid,
-            counts,
-            positions,
-            scales,
+            counts: tiles.counts,
+            positions: tiles.positions,
+            scales: tiles.scales,
             route: Coords::constant(comptime!(vec![0; rank])),
             routed_at: comptime!(Vec::new()),
             base: 0usize,
@@ -311,27 +313,15 @@ impl Walk {
         #[comptime] level: &Level,
         #[comptime] distributes: Vec<DimensionDistribution>,
         grid: &Coords<usize>,
-    ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
+    ) -> LevelTiles {
         if level.spans_launch() {
-            Walk::spanning_launch(host, level, grid)
+            launch_tiles(host, level, grid)
         } else {
             Walk::dealt(host, level, distributes, grid)
         }
     }
 
-    /// `(counts, positions, scales)` of a level spanning the launch: along each of its dimensions,
-    /// the one tile this plane's or unit's place in the launch names, past the last for one past
-    /// the last tile, which the binding masks; every tile of the others.
-    fn spanning_launch(
-        #[comptime] host: &Space,
-        #[comptime] level: &Level,
-        grid: &Coords<usize>,
-    ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
-        let (positions, counts, scales) = launch_tiles(host, level, grid);
-        (counts, positions, scales)
-    }
-
-    /// `(counts, positions, scales)` of a level dealt to the instances of one cube, or of the
+    /// The tiles of a level dealt to the instances of one cube, or of the
     /// grid's cubes, each dimension as `distributes` says.
     #[allow(clippy::needless_range_loop)]
     fn dealt(
@@ -339,7 +329,7 @@ impl Walk {
         #[comptime] level: &Level,
         #[comptime] distributes: Vec<DimensionDistribution>,
         grid: &Coords<usize>,
-    ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
+    ) -> LevelTiles {
         let rank = host.rank();
         // Computed whole, so a constant grid's decode stays constant too.
         let mut instances = Coords::<usize>::new();
@@ -388,7 +378,11 @@ impl Walk {
             }
         }
 
-        (counts, positions, scales)
+        LevelTiles {
+            counts,
+            positions,
+            scales,
+        }
     }
 
     /// This instance's position along dimension `p`, which `distribution` deals: its place in

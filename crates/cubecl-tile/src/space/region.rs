@@ -1,13 +1,9 @@
-//! Where a loop is: the box a kernel's loops reached ([`Region`]), and the leaves and planes below
-//! it.
+//! Where a loop is: the box a kernel's loops reached ([`Region`]).
 
 use super::{COPIED_LINE_DIMENSION, Level, Partitioning, Space};
-use crate::Tile;
 use crate::tile::index;
-use crate::{
-    ComputeScope, Coords, Coverage, Dimension, Integer, IntegerExpand, MatrixDimensions, Path,
-    Step, Walk,
-};
+use crate::{Coords, Dimension, Integer, IntegerExpand, MatrixDimensions, Path, Step, Walk};
+use crate::{Leaves, Planes, Tile};
 use cubecl::{prelude::*, unexpanded};
 
 /// The path a kernel's loops took to a box, with the coordinates each loop handed out.
@@ -32,18 +28,14 @@ impl Region {
     /// The regions at the partitioning's innermost level below this one, one loop per level
     /// between: a kernel reads the same however many levels its partitioning stacks there.
     pub fn leaves(&self) -> Leaves {
-        Leaves {
-            region: self.clone(),
-        }
+        Leaves::new(self)
     }
 
     /// The planes below this region, each once, at the first step of every walk between: what a
     /// plane holds across a walk, such as its rows, is the same at every step, while its
     /// coordinates along a walked dimension are the first step's.
     pub fn planes(&self) -> Planes {
-        Planes {
-            region: self.clone(),
-        }
+        Planes::new(self)
     }
 
     /// The region one level below the root at coordinates `(c0, c1)` along the innermost two
@@ -95,7 +87,7 @@ impl Region {
     /// group's rows by, every operand it holds windowed by the same regions, and what a routine
     /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
     pub fn walk_within(&self, tile: &Tile) -> Walk {
-        intrinsic!(|scope| index::expand_walk_within(self, scope, tile))
+        index::walk_within(self, tile)
     }
 }
 
@@ -274,116 +266,17 @@ impl Iterable for &RegionExpand {
     }
 }
 
-/// The regions at a partitioning's innermost level below one region ([`Region::leaves`]).
-#[derive(CubeType, Clone)]
-#[expand(derive(Clone))]
-pub struct Leaves {
-    #[allow(dead_code)] // Read at expansion, through `LeavesExpand`.
-    region: Region,
-}
-
-/// Host-side stand-in for `for unit in plane.leaves()`; never runs.
-impl IntoIterator for Leaves {
-    type Item = Region;
-    type IntoIter = std::vec::IntoIter<Region>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        unexpanded!()
-    }
-}
-
-/// One loop per level between the region and the partitioning's innermost level.
-impl Iterable for LeavesExpand {
-    type Item = RegionExpand;
-
-    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.region.each_leaf(scope, body, false);
-    }
-
-    fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.region.each_leaf(scope, body, true);
-    }
-}
-
-/// The planes below one region, each once ([`Region::planes`]).
-#[derive(CubeType, Clone)]
-#[expand(derive(Clone))]
-pub struct Planes {
-    #[allow(dead_code)] // Read at expansion, through `PlanesExpand`.
-    region: Region,
-}
-
-/// Host-side stand-in for `for plane in cube.planes()`; never runs.
-impl IntoIterator for Planes {
-    type Item = Region;
-    type IntoIter = std::vec::IntoIter<Region>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        unexpanded!()
-    }
-}
-
-/// A walk's first step per walk level, then a loop over the plane level.
-impl Iterable for PlanesExpand {
-    type Item = RegionExpand;
-
-    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.region.each_plane(scope, body, false);
-    }
-
-    fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.region.each_plane(scope, body, true);
-    }
-}
-
-impl RegionExpand {
-    /// `body` over the planes below this region. A plane's place is the same at every step of a
-    /// walk, so each walk between is read at its first step.
-    fn each_plane(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
-        match self.path.next().coverage() {
-            Coverage::Distribute(ComputeScope::Plane) => self.each_below(scope, body, unroll),
-            Coverage::Walk => self.first_below(scope).each_plane(scope, body, unroll),
-            Coverage::Distribute(other) => panic!(
-                "Region::planes: a level dealt to each {other:?} lies below this region before any \
-                 plane level, so this region has no planes of its own"
-            ),
-        }
-    }
-
-    /// `body` over every region at the bottom of this region's partitioning below it.
-    fn each_leaf(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
-        if self.path.at_bottom() {
-            body(scope, self)
-        } else {
-            self.each_leaf_below(scope, body, unroll)
-        }
-    }
-
-    /// `body` over every region at the bottom of the partitioning below each region of the level
-    /// below this one.
-    fn each_leaf_below(
-        self,
-        scope: &Scope,
-        body: &mut dyn FnMut(&Scope, RegionExpand),
-        unroll: bool,
-    ) {
-        let mut below = |scope: &Scope, child: RegionExpand| child.each_leaf(scope, body, unroll);
-        self.each_below(scope, &mut below, unroll)
-    }
-
-    /// `body` over the regions of the level below this region, unrolled where `unroll` says.
-    fn each_below(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
-        if unroll {
-            self.expand_unroll(scope, body)
-        } else {
-            self.expand(scope, body)
-        }
-    }
-
-    /// The first region of the level below this one.
-    fn first_below(self, scope: &Scope) -> RegionExpand {
-        self.__expand_walk_method(scope)
-            .__expand_region_method(scope, 0usize.into_expand(scope))
+/// `body` over the regions of the level below `region`, unrolled where `unroll` says.
+pub fn each_below(
+    region: RegionExpand,
+    scope: &Scope,
+    body: &mut dyn FnMut(&Scope, RegionExpand),
+    unroll: bool,
+) {
+    if unroll {
+        region.expand_unroll(scope, body)
+    } else {
+        region.expand(scope, body)
     }
 }
 

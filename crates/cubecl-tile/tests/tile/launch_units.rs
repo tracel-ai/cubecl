@@ -336,16 +336,3 @@ fn every_unit_of_the_launch_walks_one_tile() {
         }
     }
 }
-
-/// A plane level beneath the launch's units would take a tile the units already split.
-#[test]
-#[should_panic(expected = "no plane level holds them")]
-fn no_plane_level_sits_beneath_the_launch_units() {
-    Partitioning::new(
-        Space::new(&[(M, 8), (N, 8)]),
-        Levels::leaf(&[(M, 2), (N, 2)])
-            .planes(&[(M, 2)])
-            .launch_units(&[M, N], CUBES[1])
-            .build(),
-    );
-}

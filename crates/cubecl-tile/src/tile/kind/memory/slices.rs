@@ -12,12 +12,6 @@ fn slice_load(#[comptime] slice: usize, load: usize, #[comptime] loads: usize) -
     slice * loads + load
 }
 
-/// The position along its slice of lane `lane` of load `load`, `width` values a load.
-#[cube]
-fn slice_position(load: usize, #[comptime] lane: usize, #[comptime] width: usize) -> usize {
-    load * width + lane
-}
-
 /// The cell of a broadcast tile that `position` along a slice reads, the slice's first at `first`
 /// and each position `step` cells on.
 #[cube]
@@ -46,8 +40,7 @@ pub fn scale_add_along<E: Float>(
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
-                let cell =
-                    bias.value_at::<E>(i as u32, slice_position(l, lane, width) as u32, space);
+                let cell = bias.value_at::<E>(i as u32, line_cell(l, width, lane) as u32, space);
                 line.insert(lane, line.extract(lane) * scale + cell);
             }
             view.write(at, line);
@@ -76,8 +69,7 @@ pub fn mul_exp_along<E: Float>(
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
-                let cell =
-                    bias.value_at::<E>(i as u32, slice_position(l, lane, width) as u32, space);
+                let cell = bias.value_at::<E>(i as u32, line_cell(l, width, lane) as u32, space);
                 line.insert(
                     lane,
                     DimensionSlices::mul_exp_cell::<E>(line.extract(lane), cell),
@@ -230,7 +222,7 @@ pub fn probabilities_along<E: Float>(
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
-                let s = slice_position(l, lane, width);
+                let s = line_cell(l, width, lane);
                 let score =
                     line.extract(lane) * scale + bias.value_at::<E>(i as u32, s as u32, space);
                 line.insert(
@@ -283,7 +275,7 @@ pub fn softmax_gradient_along<E: Float>(
             #[unroll]
             for lane in 0..width {
                 let gradient = line.extract(lane)
-                    - delta[broadcast_slot(first, slice_position(l, lane, width), step)];
+                    - delta[broadcast_slot(first, line_cell(l, width, lane), step)];
                 line.insert(lane, probability.extract(lane) * gradient);
             }
             view.write(at, line);
