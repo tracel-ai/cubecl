@@ -281,25 +281,45 @@ fn read_index(this: TileExpand, scope: &Scope, at: NativeExpand<u32>) -> TileExp
     };
     let table = table.clone();
     let (placed, in_range) = match table.indexing {
-        Indexing::Coordinate(dimension) => {
-            let entry = table.__expand_entry_method(scope, at);
-            let in_range = names_coordinate::expand(scope, &this, dimension, entry);
-            let entry = clamped::expand(scope, &this, dimension, entry);
-            (
-                this.__expand_placed_at_method(scope, dimension, entry),
-                in_range,
-            )
-        }
-        Indexing::Run(dimension) => {
-            let (start, end) = table.__expand_run_method(scope, at);
-            (
-                this.__expand_run_within_method(scope, dimension, start, end),
-                nonempty::expand(scope, start, end),
-            )
-        }
+        Indexing::Coordinate(dimension) => placed_at_entry(&this, scope, &table, at, dimension),
+        Indexing::Run(dimension) => placed_within_run(&this, scope, &table, at, dimension),
     };
     let read = table.__expand_read_method(scope, in_range);
     placed.__expand_with_index_method(scope, read)
+}
+
+/// This tile placed at the coordinate the entry at `at` names along `dimension`, and whether it
+/// names one of the dimension.
+fn placed_at_entry(
+    this: &TileExpand,
+    scope: &Scope,
+    table: &IndexTableExpand,
+    at: NativeExpand<u32>,
+    dimension: Dimension,
+) -> (TileExpand, NativeExpand<bool>) {
+    let entry = table.__expand_entry_method(scope, at);
+    let in_range = names_coordinate::expand(scope, this, dimension, entry);
+    let entry = clamped::expand(scope, this, dimension, entry);
+    (
+        this.__expand_placed_at_method(scope, dimension, entry),
+        in_range,
+    )
+}
+
+/// This tile placed within the run whose end is the entry at `at` along `dimension`, and whether
+/// the run holds a position.
+fn placed_within_run(
+    this: &TileExpand,
+    scope: &Scope,
+    table: &IndexTableExpand,
+    at: NativeExpand<u32>,
+    dimension: Dimension,
+) -> (TileExpand, NativeExpand<bool>) {
+    let (start, end) = table.__expand_run_method(scope, at);
+    (
+        this.__expand_run_within_method(scope, dimension, start, end),
+        nonempty::expand(scope, start, end),
+    )
 }
 
 pub fn expand_with_index(
@@ -380,12 +400,13 @@ pub fn expand_walk_within(this: &RegionExpand, scope: &Scope, tile: &TileExpand)
         .run_dimension()
         .filter(|&dimension| box_space.contains(dimension) && box_space.is_dynamic(dimension));
     let sized = match run {
-        Some(dimension) => {
-            let extent = tile
-                .clone()
-                .__expand_runtime_extent_method(scope, dimension);
-            with_extent::expand(scope, &child, box_space.position(dimension), extent)
-        }
+        Some(dimension) => with_extent::expand(
+            scope,
+            &child,
+            box_space.position(dimension),
+            tile.clone()
+                .__expand_runtime_extent_method(scope, dimension),
+        ),
         None => child,
     };
     let level = this.path().next();
@@ -530,8 +551,8 @@ pub fn expand_shaped_for(this: &TileExpand, _scope: &Scope, level: Level) -> Til
 fn one_wide(this: &TileExpand, dimension: Dimension) -> TileExpand {
     let mut shaped = this.clone();
     if shaped.placement().space.contains(dimension) {
-        let space = Level::every(&[(dimension, 1)]).child(&shaped.placement().space);
-        shaped.placement_mut().space = space;
+        shaped.placement_mut().space =
+            Level::every(&[(dimension, 1)]).child(&shaped.placement().space);
     }
     *shaped.carried_scales_mut() = this
         .carried_scales()
