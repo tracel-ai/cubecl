@@ -501,12 +501,12 @@ fn launch_arg(this: Bound) -> TileTensorLaunch {
 }
 
 impl Bound {
-    /// This operand as an [`Output::Tensor`]: read and replaced.
+    /// This operand as an [`Output::Tensor`](crate::launch::Output::Tensor): read and replaced.
     pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
         output::output::<E>(self)
     }
 
-    /// This operand as an [`Output::Atomic`]; the buffer must arrive holding zero, since it only
+    /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic); the buffer must arrive holding zero, since it only
     /// ever adds.
     ///
     /// # Panics

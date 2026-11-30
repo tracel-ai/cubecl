@@ -46,16 +46,12 @@ use crate::*;
 /// windows ([`TileTensorLaunch::indexed`]), a routed product's experts or a pool's pages. A kernel
 /// serves every operand the same way, with [`tile`](TileTensor::tile).
 ///
-/// # Assumptions
-///
-/// A kernel reads [`lines`](Self::lines) at the element the buffer holds and the width it is
-/// bound at.
-///
 /// # Guarantees
 ///
-/// A kernel writes an operand only through a tile served by [`tile_mut`](TileTensor::tile_mut),
-/// which takes the operand by `&mut`; a tile served by [`tile`](TileTensor::tile) is read-only,
-/// and a write into it is refused as the kernel expands. The launch declares a parameter taken
+/// A kernel writes its operand only through its `&mut self` methods
+/// ([`tile_mut`](TileTensor::tile_mut), [`last_arrival`](TileTensor::last_arrival),
+/// [`relay`](TileTensor::relay)); a tile served by [`tile`](TileTensor::tile) is read-only, and a
+/// write into it is refused as the kernel expands. The launch declares a parameter taken
 /// by `&` read-only, and a launch that fails before it runs, a kernel refused as it expands above
 /// all, fails the reads of only the buffers it declares written: an output written through `&`
 /// would be read back as whatever its allocation held. The tables an operand is read through,
@@ -90,9 +86,13 @@ impl TileTensor<'_> {
     /// The buffer as lines of `V` of `E`: what a write that adds into a line reads and writes it
     /// as.
     ///
+    /// # Assumptions
+    ///
+    /// The operand is a tensor, not a tensor map, bound at the element `E` and the width `V`.
+    ///
     /// # Panics
     ///
-    /// As the kernel expands, where the type's Assumption is broken.
+    /// As the kernel expands, where its Assumption is broken.
     pub fn lines<E: Numeric, V: Size>(&self) -> &Tensor<Vector<E, V>> {
         unexpanded!()
     }

@@ -44,7 +44,7 @@ pub struct VectorTile {
 
 impl VectorTile {
     /// The tile a load of `values` values covers over a buffer stored in `stored` tiles, finest
-    /// first ([`TileSpec::stored_tiles`](crate::TileSpec::stored_tiles)): its finest tiles, fused
+    /// first, as a spec states them ([`TileSpec::stored`](crate::TileSpec::stored)): its finest tiles, fused
     /// where one dimension continues, until they hold `values`. Nothing stated, a run of `values`
     /// along `innermost`.
     ///

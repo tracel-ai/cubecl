@@ -72,7 +72,7 @@ impl GlobalOperand {
     }
 
     /// [`tensor`](GlobalOperand::tensor) over a pool of pages, read as the sequences `table` names
-    /// ([`Paging`]): the spec states which dimensions the table resolves, the tensor is the pool as
+    /// as pages: the spec states which dimensions the table resolves, the tensor is the pool as
     /// it lies, and the operand's extent along the two dimensions is the table's. Read-only: a
     /// pool is written where it lies.
     pub fn paged<T: Numeric, E: CubePrimitive<Scalar = T>>(

@@ -25,7 +25,7 @@ pub(crate) use share::*;
 pub(crate) use step::*;
 pub(crate) use walk::*;
 
-pub(crate) use coords::{Coords, CoordsExpand};
+pub use coords::{Coords, CoordsExpand};
 pub use extent::Shape;
 pub use partition::compute_scope::ComputeScope;
 pub(crate) use partition::count::Count;

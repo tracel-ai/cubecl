@@ -54,16 +54,18 @@ use cubecl_std::tensor::{View, ViewMut};
 ///
 /// # Assumptions
 ///
-/// A method that writes a tile runs on a window of memory or the fragments or registers a plane
-/// holds, never on a tensor map's box, a recipe or a plane's lines, which are read-only. A method
-/// that names the kinds it runs on runs only on those. On any other kind it panics as the kernel
-/// expands, which the launch only shows as a kernel that never ran.
+/// A method that fills a tile in place ([`zero`](Tile::zero), [`init`](Tile::init),
+/// [`set_cells`](Tile::set_cells), [`flat_mut`](Tile::flat_mut), [`view_mut`](Tile::view_mut),
+/// the output of [`mm`](Tile::mm) and [`mma`](Tile::mma)) runs on a window of memory or the
+/// fragments or registers a plane holds, never on a tensor map's box, a recipe or a plane's
+/// lines. A copy runs on the kind pairings its own Assumptions state, and a method that names the
+/// kinds it runs on runs only on those. On any other kind it panics as the kernel expands, which
+/// the launch only shows as a kernel that never ran.
 ///
 /// # Guarantees
 ///
 /// Its element and placement are known as the kernel compiles. A tile carries the scales it is
-/// multiplied by and never applies them by itself. A kernel writes an operand's buffer only
-/// through a tile [`TileTensor::tile_mut`](crate::TileTensor::tile_mut) serves.
+/// multiplied by and never applies them by itself.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Tile {
@@ -530,6 +532,17 @@ impl Tile {
     /// written with its scales applied, which only [`dequantize_from`](Tile::dequantize_from) does.
     ///
     /// It reaches the IR as one `tile.copy` op.
+    ///
+    /// # Assumptions
+    ///
+    /// `src` carries no scales or table but ones a stage keeping them beside its values takes, and
+    /// the pairing is one of: a plane's fragments or registers into memory; memory into a plane's
+    /// lines, fragments or registers; memory, a tensor map's box or a recipe into memory; memory
+    /// into a tensor map's box.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
     pub fn copy_from(&mut self, src: &Tile) {
         copy::copy_from(self, src)
     }
@@ -542,6 +555,15 @@ impl Tile {
     /// which multiplies the sum by the scale it carries; the sum is spent by its write.
     ///
     /// It reaches the IR as one `tile.dequantize` op.
+    ///
+    /// # Assumptions
+    ///
+    /// `src` is memory, written into memory, or a plane's fragments or registers, drained into
+    /// this tile.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
     pub fn dequantize_from(&mut self, src: &Tile) {
         copy::dequantize_from(self, src)
     }
@@ -555,6 +577,14 @@ impl Tile {
     /// Calibrated as burn's `quantize_dynamic` is: a block's scale is its largest magnitude over
     /// the format's largest, rounded up to the scale's dtype, relative to the coarser scale where
     /// there is one; each value is divided by its scale and rounded to the nearest code.
+    ///
+    /// # Assumptions
+    ///
+    /// `src` and this tile are both memory.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
     pub fn quantize_from(&mut self, src: &Tile) {
         copy::quantize_from(self, src)
     }
@@ -563,6 +593,14 @@ impl Tile {
     /// or copies a memory window of the same box, the units sharing it a line at a time, or loads
     /// the fragments a plane holds of a factor ([`held_for`](Tile::held_for)), cast as they load. A
     /// shared-memory box goes to a tensor map uncast, in one bulk store.
+    ///
+    /// # Assumptions
+    ///
+    /// The pairing is one [`copy_from`](Tile::copy_from) takes.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
     pub fn copy_cast_from(&mut self, src: &Tile) {
         copy::copy_cast_from(self, src)
     }

@@ -90,8 +90,7 @@ pub enum Decline {
     /// not load and store themselves ([`Delivery::holds`](crate::launch::Delivery::holds)).
     PrefetchPastDelivery(Delivery),
     /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::Boundary)),
-    /// moved by a delivery whose engine fills past the edge with zero
-    /// ([`Delivery::reads_edge`](crate::launch::Delivery::reads_edge)).
+    /// moved by a delivery whose engine moves memory to memory and fills past the edge with zero.
     IdentityEdgePastDelivery(Delivery),
     /// An operand whose masked edges read different values ([`Boundary::Zero`](crate::Boundary)
     /// on one dimension, a monoid's identity on another): a masked read fills every position past

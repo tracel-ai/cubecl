@@ -88,7 +88,7 @@ impl Region {
 
 impl Region {
     /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
-    /// an index placed a run of `tile` along ([`Indexing::Run`]), the run's tiles alone; along
+    /// an index placed a run of `tile` along ([`Indexing::Run`](crate::Indexing::Run)), the run's tiles alone; along
     /// every other, this region's box. A tile whose entry names nothing, a coordinate past its
     /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
     /// group's rows by, every operand it holds windowed by the same regions, and what a routine

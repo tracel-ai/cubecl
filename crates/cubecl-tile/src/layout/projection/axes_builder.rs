@@ -32,7 +32,7 @@ impl AxesBuilder {
     }
 
     /// The next buffer axis, coarsest first: a [`Dimension`], one of the pieces it is stored as, or
-    /// a [`split`].
+    /// a [`split`](PhysicalAxisMap::split).
     pub fn axis(mut self, axis: impl Into<PhysicalAxisMap>) -> Self {
         self.physical.push(axis.into());
         self

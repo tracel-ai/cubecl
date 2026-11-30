@@ -269,13 +269,13 @@ impl Partitioning {
 }
 
 impl Partitioning {
-    /// The arrival counters a [`LastArrival`] under this partitioning counts its runs in through:
+    /// The arrival counters a [`LastArrival`](crate::launch::LastArrival) under this partitioning counts its runs in through:
     /// one `u32` a box of its shared cube level, holding zero.
     pub fn arrival_counters(&self) -> usize {
         last_arrival::arrival_counters(self)
     }
 
-    /// The shape of a [`LastArrival`]'s slots for an output over `dimensions`, in that order: two
+    /// The shape of a [`LastArrival`](crate::launch::LastArrival)'s slots for an output over `dimensions`, in that order: two
     /// cube boxes a run of the shared cube level, stacked along the first of `dimensions`.
     ///
     /// # Panics
@@ -286,7 +286,7 @@ impl Partitioning {
         last_arrival::arrival_slots(self, dimensions)
     }
 
-    /// The turn counters a [`Relay`] under this partitioning passes its boxes on through: one
+    /// The turn counters a [`Relay`](crate::launch::Relay) under this partitioning passes its boxes on through: one
     /// `u32` a cube, holding zero.
     pub fn relay_counters(&self) -> usize {
         relay::relay_counters(self)
