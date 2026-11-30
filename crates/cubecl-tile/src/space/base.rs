@@ -6,8 +6,14 @@ use cubecl::zspace::SmallVec;
 use crate::algebra::gcd;
 use crate::{Dimension, Extent, Level, Shape};
 
-/// Every dimension with its extent, in canonical order, plus the runtime sizes of dynamic
-/// dimensions.
+/// The dimensions a kernel's work spans, each with its extent, in canonical order: a `Static`
+/// extent known as the kernel compiles, a `Dynamic` one read at run time.
+///
+/// # Guarantees
+///
+/// Two spaces are equal, and hash alike, where their dimensions and comptime extents are: the
+/// run-time sizes of their `Dynamic` dimensions are never compared, so a space keys a compiled
+/// kernel whatever sizes it is launched at.
 #[derive(CubeType, CubeLaunch, Clone, Debug)]
 pub struct Space {
     #[cube(comptime)]
@@ -15,7 +21,6 @@ pub struct Space {
     sizes: Sequence<usize>,
 }
 
-// Identity is the comptime shape only; the sizes are runtime, never a key.
 impl PartialEq for Space {
     fn eq(&self, other: &Self) -> bool {
         self.shape == other.shape

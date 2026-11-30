@@ -48,7 +48,20 @@ use cubecl::cmma::{Matrix, MatrixIdent, MatrixLayout};
 use cubecl::quant::scheme::QuantValue;
 use cubecl_std::tensor::{View, ViewMut};
 
-/// One operand's data: a runtime backing store and the comptime [`Space`] it projects.
+/// One operand's values over the comptime [`Space`] it projects, as a kernel reads and writes
+/// them: a window of memory, the fragments or registers its plane holds, a recipe computing
+/// them from their coordinates, or a tensor map's box.
+///
+/// # Assumptions
+///
+/// Each method runs on the kinds of tile it names; on any other kind it panics as the kernel
+/// expands, which the launch only shows as a kernel that never ran.
+///
+/// # Guarantees
+///
+/// Its element and placement are known as the kernel compiles. A tile carries the scales it is
+/// multiplied by and never applies them by itself. A kernel writes only through a tile served by
+/// [`TileTensor::tile_mut`](crate::TileTensor::tile_mut).
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Tile {

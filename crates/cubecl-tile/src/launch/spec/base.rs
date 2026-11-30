@@ -8,8 +8,13 @@ use crate::{
 };
 use crate::{Delivery, Issuer};
 
-/// The comptime half of an operand: its dimension mapping, edge checks, packing, storage and
-/// delivery.
+/// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
+/// how its values sit in words, how its buffer is stored and who moves it into a stage.
+///
+/// # Guarantees
+///
+/// A spec its builders return is [`servable`](Self::servable), and it is checked exactly where
+/// one of its boundary modes is.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TileSpec {
     /// How this operand's dimensions address its buffer's physical ones.
