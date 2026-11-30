@@ -19,6 +19,23 @@ pub enum UnitShare {
 }
 
 impl UnitShare {
+    /// Combine the partials of one cell under `monoid`, leaving the total on every holder.
+    /// The carrier's [`Carrier::across`].
+    pub fn reduce<T: Carrier>(self, value: T, monoid: Monoid) -> T {
+        T::across(value, self, monoid)
+    }
+
+    pub fn __expand_reduce_method<T: Carrier>(
+        self,
+        scope: &Scope,
+        value: T::ExpandType,
+        monoid: Monoid,
+    ) -> T::ExpandType {
+        T::__expand_across(scope, value, self, monoid)
+    }
+}
+
+impl UnitShare {
     /// What `level` makes the plane's units to the cells of an operand spanning `spanned`.
     pub(crate) fn new(level: &Level, spanned: &Space) -> UnitShare {
         if level.coverage() != Coverage::Distribute(ComputeScope::Unit) {
@@ -77,12 +94,25 @@ impl UnitShare {
     /// The units `level` deals `dimension` across: one where they take a dimension an operand
     /// spanning `spanned` holds in turns, `None` where they take one it lacks in turns.
     fn plane_units(level: &Level, spanned: &Space, dimension: Dimension) -> Option<usize> {
-        if let Count::InTurns { .. } = level.cut(dimension).count {
-            return spanned.contains(dimension).then_some(1);
+        match level.cut(dimension).count {
+            Count::InTurns { .. } => UnitShare::units_in_turns(spanned, dimension),
+            count => Some(UnitShare::units_stated(count, dimension)),
         }
-        let plane_units = level
-            .cut(dimension)
-            .count
+    }
+
+    /// The units taking `dimension` in turns as one, where an operand spanning `spanned` holds
+    /// it; `None` where it lacks it.
+    fn units_in_turns(spanned: &Space, dimension: Dimension) -> Option<usize> {
+        if spanned.contains(dimension) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// The units a units level's stated `count` deals `dimension` across.
+    fn units_stated(count: Count, dimension: Dimension) -> usize {
+        let plane_units = count
             .stated()
             .expect("Level::new: a units level carries stated counts");
         assert!(
@@ -90,24 +120,7 @@ impl UnitShare {
             "UnitShare: {dimension:?} rides {plane_units} units, which is not a power of two, so its \
              partials are not a bit range"
         );
-        Some(plane_units)
-    }
-}
-
-impl UnitShare {
-    /// Combine the partials of one cell under `monoid`, leaving the total on every holder.
-    /// The carrier's [`Carrier::across`].
-    pub fn reduce<T: Carrier>(self, value: T, monoid: Monoid) -> T {
-        T::across(value, self, monoid)
-    }
-
-    pub fn __expand_reduce_method<T: Carrier>(
-        self,
-        scope: &Scope,
-        value: T::ExpandType,
-        monoid: Monoid,
-    ) -> T::ExpandType {
-        T::__expand_across(scope, value, self, monoid)
+        plane_units
     }
 }
 
@@ -129,36 +142,13 @@ impl SplitShare {
     /// `space`. `space` must be the level's whole space, not the operand's projection.
     pub fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
         match level.coverage() {
-            Coverage::Walk => return SplitShare::Whole,
+            Coverage::Walk => SplitShare::Whole,
             // The plane's units combine their partials in registers ([`UnitShare`]).
             Coverage::Distribute(ComputeScope::Unit) if level.unit_cube().is_none() => {
-                return SplitShare::Whole;
+                SplitShare::Whole
             }
             // The launch's units hold their tiles apart, and write them at once.
-            Coverage::Distribute(ComputeScope::Unit)
-            | Coverage::Distribute(ComputeScope::Plane)
-            | Coverage::Distribute(ComputeScope::PlaneGroup { .. })
-            | Coverage::Distribute(ComputeScope::Cube) => {}
-        }
-        // A shared flat index over an unspanned dimension may cover part of a cell.
-        let split = match level.shared_by() {
-            Some(_) => level
-                .dimensions()
-                .iter()
-                .any(|dimension| !spanned.contains(*dimension)),
-            None => level.dimensions().into_iter().any(|dimension: Dimension| {
-                !spanned.contains(dimension) && level.instances_along(space, dimension) != Some(1)
-            }),
-        };
-        match (split, level.coverage()) {
-            (false, _) => SplitShare::Whole,
-            (
-                true,
-                Coverage::Distribute(
-                    ComputeScope::Unit | ComputeScope::Plane | ComputeScope::PlaneGroup { .. },
-                ),
-            ) => SplitShare::PartialAcrossPlanes,
-            (true, _) => SplitShare::PartialAcrossCubes,
+            Coverage::Distribute(scope) => SplitShare::distributed(level, space, spanned, scope),
         }
     }
 
@@ -173,6 +163,47 @@ impl SplitShare {
                 SplitShare::PartialAcrossCubes
             }
             (SplitShare::Whole, SplitShare::Whole) => SplitShare::Whole,
+        }
+    }
+}
+
+impl SplitShare {
+    /// What one instance of an operand spanning `spanned` holds after `level`, dealt to each
+    /// `scope`, is distributed over `space`.
+    fn distributed(
+        level: &Level,
+        space: &Space,
+        spanned: &Space,
+        scope: ComputeScope,
+    ) -> SplitShare {
+        if SplitShare::splits(level, space, spanned) {
+            SplitShare::partial_across(scope)
+        } else {
+            SplitShare::Whole
+        }
+    }
+
+    /// The partial share of a cell split among the instances of `scope`.
+    fn partial_across(scope: ComputeScope) -> SplitShare {
+        match scope {
+            ComputeScope::Unit | ComputeScope::Plane | ComputeScope::PlaneGroup { .. } => {
+                SplitShare::PartialAcrossPlanes
+            }
+            ComputeScope::Cube => SplitShare::PartialAcrossCubes,
+        }
+    }
+
+    /// Whether `level`'s instances over `space` split a cell of an operand spanning `spanned`.
+    fn splits(level: &Level, space: &Space, spanned: &Space) -> bool {
+        // A shared flat index over an unspanned dimension may cover part of a cell.
+        match level.shared_by() {
+            Some(_) => level
+                .dimensions()
+                .iter()
+                .any(|dimension| !spanned.contains(*dimension)),
+            None => level.dimensions().into_iter().any(|dimension: Dimension| {
+                !spanned.contains(dimension) && level.instances_along(space, dimension) != Some(1)
+            }),
         }
     }
 }

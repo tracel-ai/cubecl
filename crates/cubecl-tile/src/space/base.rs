@@ -38,11 +38,6 @@ impl std::hash::Hash for Space {
 
 /// The comptime reads of a runtime space.
 impl SpaceExpand {
-    /// The comptime shape of a runtime `Space`.
-    pub(crate) fn comptime(&self) -> Space {
-        Space::from_shape(self.shape.clone())
-    }
-
     #[allow(clippy::should_implement_trait)]
     pub fn clone(&self) -> Space {
         self.comptime()
@@ -87,6 +82,13 @@ impl SpaceExpand {
     /// The listed dimensions with their extents, in the order listed.
     pub fn subspace(&self, dimensions: &[Dimension]) -> Space {
         Space::from_shape(self.shape.subspace(dimensions))
+    }
+}
+
+impl SpaceExpand {
+    /// The comptime shape of a runtime `Space`.
+    pub(crate) fn comptime(&self) -> Space {
+        Space::from_shape(self.shape.clone())
     }
 }
 
@@ -213,9 +215,10 @@ impl Space {
     ///
     /// On a dynamic extent.
     pub fn along(&self, dimension: Dimension) -> usize {
-        match self.contains(dimension) {
-            true => self.extent(dimension),
-            false => 1,
+        if self.contains(dimension) {
+            self.extent(dimension)
+        } else {
+            1
         }
     }
 
@@ -284,10 +287,16 @@ impl Space {
                 .is_some_and(|dimension| other.contains(dimension))
             && self
                 .dimensions()
-                .all(|dimension| match other.contains(dimension) {
-                    true => self.extent(dimension) == other.extent(dimension),
-                    false => self.extent(dimension) == 1,
-                })
+                .all(|dimension| self.keeps_extent_in(other, dimension))
+    }
+
+    /// Whether `dimension` keeps its extent in `other`, or is one wide where `other` drops it.
+    fn keeps_extent_in(&self, other: &Space, dimension: Dimension) -> bool {
+        if other.contains(dimension) {
+            self.extent(dimension) == other.extent(dimension)
+        } else {
+            self.extent(dimension) == 1
+        }
     }
 
     pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
@@ -305,14 +314,15 @@ impl Space {
             .dimensions()
             .partition(|&dimension| held.contains(dimension));
         let spanned = shared.len() == held.rank() && left_out.iter().all(one_wide);
-        match spanned {
-            true => self.subspace(
+        if spanned {
+            self.subspace(
                 &left_out
                     .into_iter()
                     .chain(held.dimensions())
                     .collect::<Vec<_>>(),
-            ),
-            false => self.clone(),
+            )
+        } else {
+            self.clone()
         }
     }
 }

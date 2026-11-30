@@ -83,7 +83,7 @@ pub fn at(this: &Tile, region: &Region) -> Tile {
 
 #[cube]
 pub fn at_from(this: &Tile, region: &Region, #[comptime] i: usize) -> Tile {
-    let sub = this.at_step(&region.step(i));
+    let sub = this.at_step(&region.step_at(i));
     if comptime!(i + 1 == region.path().len()) {
         sub
     } else {
