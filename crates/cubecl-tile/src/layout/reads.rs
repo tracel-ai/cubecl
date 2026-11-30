@@ -179,16 +179,6 @@ impl OperandReads {
     }
 }
 
-impl OperandReads {}
-
-#[cfg(test)]
-impl OperandReads {
-    /// Whether one read brings one value and no scale: a float tensor.
-    pub(crate) fn is_plain(&self) -> bool {
-        self.read.values() == 1 && self.scale.is_none()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,11 +199,9 @@ mod tests {
         assert_eq!(reads.read_space(), Space::new(&[(K, 8)]));
     }
 
-    /// A float operand is plain; a packed one, or one read several values at a time, is not.
+    /// A float operand reads no scale.
     #[test]
-    fn a_float_operand_is_plain() {
-        assert!(OperandReads::plain().is_plain());
-        assert!(!OperandReads::packed(K, 8, K, 16, 4).is_plain());
+    fn a_float_operand_reads_no_scale() {
         assert_eq!(OperandReads::plain().scale_read_space(), None);
     }
 }

@@ -122,8 +122,6 @@ impl ProductStep {
     }
 }
 
-impl ProductStep {}
-
 impl ProductStep {
     /// The Lowering's call for this Step, opened by `opened_by`.
     fn call(
@@ -227,33 +225,10 @@ impl core::fmt::Display for ProductStep {
 }
 
 #[cfg(test)]
-impl ProductStep {
-    /// What computing `next` spends where it reads this Step's sum as its `A` where the sum lies,
-    /// in the registers of the units that hold it, as attention's value reads its score
-    /// ([`Tile::stage_accumulator`](crate::Tile::stage_accumulator)). `None` where the sum cannot
-    /// stay there for `next`, which then reads it through shared memory.
-    pub(crate) fn kept_for(
-        &self,
-        next: &ProductStep,
-        device: &DeviceProperties,
-        target: &TargetProperties,
-    ) -> Option<StepCost> {
-        let kept = self.call(device, target, OpenedBy::StageAccumulator)?;
-        let held = FragmentSource::Fragments {
-            instruction: kept.instruction,
-            cell: kept.cell(),
-        };
-        ProductStep { lhs: held, ..*next }
-            .call(device, target, OpenedBy::Accumulator)
-            .map(|call| StepCost::drained(call, target, next.sum))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::matmul::instruction::tests::{
-        F32, HALF, cuda, metal, plain, shape, sum_is_next_a, sum_is_not_next_a,
+        F32, HALF, cuda, metal, plain, shape, sum_is_next_a,
     };
     use crate::stage::RowChunks;
     use crate::{Dimension, StageOrder};
@@ -350,33 +325,6 @@ mod tests {
     #[test]
     fn a_step_the_device_cannot_compute_has_no_cost() {
         assert_eq!(step([16, 16, 16]).cost(&plain(), &sum_is_next_a()), None);
-    }
-
-    /// A sum stays in its registers for the next product where the crate's transport computes its
-    /// Step and its `A` lies like its accumulator: on an `sm_80` a `16 × 8 × 16` Step, which only
-    /// the crate's transport offers, not a `16 × 16 × 16` one a single cmma call fills; not on an
-    /// M2, whose one `8 × 8 × 8` both offer, nor on a target laying its `A` otherwise.
-    #[test]
-    fn a_kept_sum_stays_in_registers_only_where_its_a_lies_alike() {
-        let narrow = step([16, 8, 16]);
-        assert_eq!(
-            narrow.kept_for(&narrow, &cuda(), &sum_is_next_a()),
-            Some(StepCost {
-                bounced_cell: None,
-                widest_line: [1, 1],
-            })
-        );
-        let wide = step([16, 16, 16]);
-        assert_eq!(wide.kept_for(&wide, &cuda(), &sum_is_next_a()), None);
-        let metal_step = step([8, 8, 8]);
-        assert_eq!(
-            metal_step.kept_for(&metal_step, &metal(), &sum_is_next_a()),
-            None
-        );
-        assert_eq!(
-            narrow.kept_for(&narrow, &cuda(), &sum_is_not_next_a()),
-            None
-        );
     }
 
     fn tiled(chunks: RowChunks) -> StageStorage {
