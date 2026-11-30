@@ -46,6 +46,10 @@ pub struct Features {
     /// [`NarrowBindings`](crate::settings::NarrowBindings). Only then do launches mark bindings.
     #[cfg_attr(feature = "serde", serde(default))]
     pub narrow_bindings: bool,
+    /// Whether the device can import host memory, which a kernel then reads in place beside its
+    /// device buffers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub host_memory_import: bool,
 }
 
 /// Type support for a device

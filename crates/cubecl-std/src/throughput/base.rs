@@ -11,8 +11,8 @@ use cubecl_runtime::{
 
 use crate::throughput::{
     Arithmetic, CooperativeMatrix, LaunchConfig, PooledProbes, ShapeSweep, WorkerSweep, cache_read,
-    compute_cmma, compute_direct, cube_rate, launch_overhead, memory_direct, memory_probe,
-    memory_read, memory_write, shared_read,
+    compute_cmma, compute_direct, cube_rate, fastest_of, launch_overhead, memory_direct,
+    memory_probe, memory_read, memory_write, shared_read,
 };
 
 /// Measure peak throughput on `device` for each of the given `keys`.
@@ -90,14 +90,18 @@ fn working_set_cap(client: &Client, access: MemoryAccess) -> u64 {
 /// roofline bound built from it has no peak and no time limit, and the tune
 /// runs without one rather than not at all.
 ///
+/// The probe runs a few times and the fastest run is kept, since every
+/// source of error reads a peak low and none reads it high.
+///
 /// # Errors
 ///
 /// [`Unsupported`](ThroughputError::Unsupported) where the device implements
 /// no such operation, [`NoTiming`](ThroughputError::NoTiming) where it does
 /// and reported no elapsed time, [`Allocation`](ThroughputError::Allocation)
 /// where it has no room for the probe's buffers, [`Launch`](ThroughputError::Launch)
-/// where a probe's kernel did not run. None of them is cached, so a
-/// device that was full is measured the next time it is asked.
+/// where a probe's kernel did not run, each the error of its last run where no
+/// run of the probe measured. None of them is cached, so a device that was
+/// full is measured the next time it is asked.
 pub fn measure_peak_throughput(
     client: &Client,
     key: ThroughputKey,
@@ -142,7 +146,7 @@ fn measure(
             );
 
             probed = true;
-            let value = probe(client, key);
+            let value = fastest_of(|| probe(client, key));
             core::mem::drop(measuring);
             value
         });
@@ -252,20 +256,20 @@ pub fn roofline_bounds(
 ) -> Bounds {
     Bounds {
         bounds: alloc::vec![
-            compute_bound(client, compute_key, work, thresholds.compute),
-            memory_bound(client, MemoryAccess::Copy, work, thresholds.memory),
+            compute_bound(client, compute_key, work, thresholds.compute_fraction),
+            memory_bound(client, MemoryAccess::Copy, work, thresholds.memory_fraction),
         ],
         launch_overhead: measure_launch_overhead(client),
     }
 }
 
 /// The compute half of a roofline: `work`'s operations against the peak of `compute_key`,
-/// close enough to it past `threshold`.
+/// close enough to it past `threshold_fraction` of it.
 pub fn compute_bound(
     client: &Client,
     compute_key: ThroughputKey,
     work: Work,
-    threshold: f32,
+    threshold_fraction: f32,
 ) -> AutotuneBound {
     // An unmeasurable ceiling is zero, which `time_at_peak` declines.
     let peak = measure_peak_throughput(client, compute_key).unwrap_or(ThroughputValue::ZERO);
@@ -274,7 +278,7 @@ pub fn compute_bound(
             amount: work.compute_ops,
             peak_per_s: peak.ops_per_s(),
         },
-        threshold,
+        threshold_fraction,
     }
 }
 
@@ -288,7 +292,7 @@ pub fn memory_bound(
     client: &Client,
     access: MemoryAccess,
     work: Work,
-    threshold: f32,
+    threshold_fraction: f32,
 ) -> AutotuneBound {
     // Past what the device will allocate the probe measures the cap regardless,
     // so capping the ask keeps one cache entry rather than one per kernel.
@@ -305,7 +309,7 @@ pub fn memory_bound(
             amount: work.bytes,
             peak_per_s: peak.bytes_per_s(&memory_key),
         },
-        threshold,
+        threshold_fraction,
     }
 }
 

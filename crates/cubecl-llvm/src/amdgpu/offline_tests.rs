@@ -1,11 +1,14 @@
 //! Real kernels compiled for AMDGPU without a device, checked on the assembly.
 
+use crate::amdgpu::code_object::CodeObject;
 use crate::shared::offline_kernels::{
     Wait, bf16_math_kernel, byte_permutes_kernel, cdna_quantized_product_kernel,
     cube_meeting_kernel, e4m3_decode_kernel, e4m3_encode_kernel, fence_poll_kernel,
-    fence_send_kernel, keep_largest_kernel, manual_product_kernel, narrow_input_scale_kernel,
-    nested_calls_with_source_kernel, peer_tally_kernel, plane_moves_kernel, relay_kernel,
+    fence_send_kernel, fragment_registers_kernel, keep_largest_kernel, manual_product_kernel,
+    narrow_input_scale_kernel, nested_calls_with_source_kernel, peer_tally_kernel,
+    pick_held_kernel, plane_moves_kernel, register_lines_kernel, relay_kernel, scale_held_kernel,
     scale_kernel, tally_kernel, tile_product_in_plane, tile_product_kernel,
+    transposed_stage_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{
@@ -14,7 +17,7 @@ use crate::{
 };
 use cubecl_core::Compiler;
 use cubecl_core::ir::{
-    AddressType,
+    AddressType, FragmentPositions, MmaProperties, TargetProperties,
     amd::{AmdMatrixCore, AmdMfma, AmdWmma, GfxArch},
 };
 use cubecl_core::prelude::{MemoryOrder, SyncScope};
@@ -105,6 +108,51 @@ fn a_1d_cube_ignores_the_y_and_z_work_item_ids() {
     assert!(!asm.contains("v_bfe_u32"), "no id is unpacked:\n{asm}");
 }
 
+/// The code object of a kernel whose values fit its registers reports no spill.
+#[test]
+fn a_kernel_within_its_registers_reports_no_spill() {
+    let module = module_of(scale_held_kernel(64), &GfxArch::parse("gfx1151"));
+    let report = CodeObject::from_bytes(&module.code_object)
+        .spill_report()
+        .expect("the code object counts spills");
+
+    assert_eq!(report.spill_store_bytes, 0);
+}
+
+/// A local array indexed by a value the kernel reads lives in scratch memory, and that is no
+/// spill.
+#[test]
+fn a_dynamically_indexed_array_is_no_spill() {
+    let module = module_of(pick_held_kernel(256), &GfxArch::parse("gfx1151"));
+    let report = CodeObject::from_bytes(&module.code_object)
+        .spill_report()
+        .expect("the code object counts spills");
+
+    assert!(
+        report.scratch_bytes > 0,
+        "the array is in scratch: {report:?}"
+    );
+    assert!(!report.spills(), "{report:?}");
+}
+
+/// A local array of more values than a unit has VGPRs, all live across a loop, spills, and the
+/// code object reports it.
+#[test]
+fn a_kernel_past_its_registers_reports_its_spill() {
+    let module = module_of(
+        scale_held_kernel(SPILLING_ARRAY_LEN),
+        &GfxArch::parse("gfx1151"),
+    );
+    let report = CodeObject::from_bytes(&module.code_object)
+        .spill_report()
+        .expect("the code object counts spills");
+
+    assert!(report.spills(), "{report:?}");
+}
+
+/// The length of a local array that cannot fit in one unit's 256 VGPRs.
+const SPILLING_ARRAY_LEN: usize = 320;
+
 /// A loop of a constant trip count that indexes a local array is unrolled, so every index is a
 /// constant and the array becomes VGPRs rather than scratch memory.
 #[test]
@@ -149,6 +197,35 @@ fn half_precision_tiles_multiply_on_the_matrix_cores() {
         assert!(asm.contains("v_wmma_bf16_16x16x16_bf16"), "{arch}:\n{asm}");
         let asm = asm_of(tile_product_kernel::<f16, f16, f16>((16, 16, 16)), arch);
         assert!(asm.contains("v_wmma_f16_16x16x16_f16"), "{arch}:\n{asm}");
+    }
+}
+
+/// A `B` stage laid with each column's `k` contiguous, filled by blocks transposed in registers,
+/// is stored in lines of `k` and read by its fragment in whole runs: no 2-byte value crosses
+/// shared memory, and no register spills. RDNA reads a lane's 16 values of `k` 16 bytes at a time,
+/// CDNA its four 8 bytes at a time.
+#[test]
+fn a_k_contiguous_b_stage_loads_and_stores_whole_runs() {
+    for (arch, read, narrow_read, narrow_write) in [
+        ("gfx1151", "ds_load_b128", "ds_load_u16", "ds_store_b16"),
+        ("gfx1201", "ds_load_b128", "ds_load_u16", "ds_store_b16"),
+        ("gfx942", "ds_read_b64", "ds_read_u16", "ds_write_b16"),
+    ] {
+        let asm = asm_of(transposed_stage_product_kernel(&GfxArch::parse(arch)), arch);
+        keep_asm(&asm, &format!("transposed_stage_product_{arch}"));
+        assert!(asm.contains(read), "{arch}: the runs load whole:\n{asm}");
+        assert!(
+            !asm.contains(narrow_read),
+            "{arch}: no run loads element by element:\n{asm}"
+        );
+        assert!(
+            !asm.contains(narrow_write),
+            "{arch}: no column stores element by element:\n{asm}"
+        );
+        assert!(
+            !asm.contains("scratch_") && !asm.contains("buffer_store"),
+            "{arch}: no register spills:\n{asm}"
+        );
     }
 }
 
@@ -286,6 +363,73 @@ fn int8_tiles_multiply_on_mfma() {
     assert_eq!(asm.matches("v_mfma_i32_16x16x32_i8").count(), 1, "{asm}");
     let asm = asm_of(tile_product_kernel::<i8, i8, i32>((16, 16, 32)), "gfx90a");
     assert_eq!(asm.matches("v_mfma_i32_16x16x16").count(), 2, "{asm}");
+}
+
+/// The target properties of `core` with its fragments' positions stated, as the HIP runtime
+/// states them for its LLVM backend.
+fn stating_positions(core: AmdMatrixCore) -> TargetProperties {
+    TargetProperties {
+        mma: MmaProperties {
+            fragment_positions: FragmentPositions::AsElementPositions,
+            ..core.mma_properties()
+        },
+    }
+}
+
+/// A sum copied out of its fragment into registers compiles on RDNA3, RDNA4 and MI300, the
+/// product still one matrix instruction and no register spilled to scratch: an `f32` sum on
+/// each, and RDNA3's 16-bit sum, which its accumulator holds padded.
+#[test]
+fn a_fragment_copies_into_registers_on_every_matrix_core() {
+    let rdna3 = AmdMatrixCore::Wmma(AmdWmma::Rdna3);
+    let rdna4 = AmdMatrixCore::Wmma(AmdWmma::Rdna4);
+    let parts = [
+        ("gfx1151", rdna3, 32, "v_wmma_f32_16x16x16_f16"),
+        ("gfx1201", rdna4, 32, "v_wmma_f32_16x16x16_f16"),
+        (MI300, CDNA3, MI300_PLANE_DIM, "v_mfma_f32_16x16x16_f16"),
+    ];
+    for (arch, core, plane_dim, product) in parts {
+        let kernel = fragment_registers_kernel::<f32>(stating_positions(core), plane_dim);
+        let asm = asm_of(kernel, arch);
+        assert!(asm.contains(product), "{arch}:\n{asm}");
+        assert!(!asm.contains("scratch_"), "{arch}:\n{asm}");
+    }
+    let kernel = fragment_registers_kernel::<half::f16>(stating_positions(rdna3), 32);
+    let asm = asm_of(kernel, "gfx1151");
+    assert!(asm.contains("v_wmma_f16_16x16x16_f16"), "{asm}");
+    assert!(!asm.contains("scratch_"), "{asm}");
+}
+
+/// A destination bound four `f32` values a line takes a sum out of its registers in 16-byte
+/// stores, through no shared memory, barrier or scratch: as an RDNA4 lane holds its lines, and on
+/// RDNA3 and CDNA, whose lanes hold columns, after a regroup by DPP moves within each quad.
+#[test]
+fn a_sum_drains_in_b128_lines_from_registers() {
+    let rdna3 = AmdMatrixCore::Wmma(AmdWmma::Rdna3);
+    let rdna4 = AmdMatrixCore::Wmma(AmdWmma::Rdna4);
+    for (arch, core, lines, store, moves) in [
+        ("gfx1201", rdna4, 2, "global_store_b128", 0),
+        ("gfx1151", rdna3, 2, "global_store_b128", 8),
+        (MI300, CDNA3, 1, "global_store_dwordx4", 4),
+    ] {
+        let kernel = register_lines_kernel(&GfxArch::parse(arch), stating_positions(core));
+        let asm = asm_of(kernel, arch);
+        keep_asm(&asm, &format!("register_lines_{arch}"));
+        assert_eq!(
+            asm.matches("quad_perm").count(),
+            moves,
+            "{arch}: one move within a quad of lanes a cell:\n{asm}"
+        );
+        assert_eq!(
+            asm.matches(store).count(),
+            lines,
+            "{arch}: {lines} lines of four cells a lane:\n{asm}"
+        );
+        assert!(
+            !asm.contains("ds_") && !asm.contains("s_barrier") && !asm.contains("scratch_"),
+            "{arch}: no cell moves through shared memory or scratch:\n{asm}"
+        );
+    }
 }
 
 /// The architecture the MI300 tests compile for.

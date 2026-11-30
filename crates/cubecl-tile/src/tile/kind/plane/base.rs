@@ -49,11 +49,25 @@ impl PlaneTile {
         }
     }
 
-    /// Whether this tile hides which unit holds which of its cells
-    /// ([`Instruction::hides_cell_positions`]), so its sum drains through a scratch.
-    pub(crate) fn hides_cell_positions(&self) -> comptime_type!(bool) {
+    /// Whether this tile's sum is backed by a scratch ([`Instruction::takes_scratch`]), so it
+    /// drains through one.
+    pub fn takes_scratch(&self) -> comptime_type!(bool) {
         let instruction = self.instruction();
-        comptime!(instruction.hides_cell_positions())
+        comptime!(instruction.takes_scratch())
+    }
+
+    /// How this tile's units write its sum, held at `T`, out of their registers into a
+    /// destination bound `width` values a line where it would otherwise bounce
+    /// ([`CmmaData::cell_lines`]); `None` for the forms that write their own cells whatever the
+    /// destination, which never bounce.
+    pub fn cell_lines<T: Numeric>(
+        &self,
+        #[comptime] width: usize,
+    ) -> comptime_type!(Option<CellLines>) {
+        match self {
+            PlaneTile::Cmma(d) => d.cell_lines::<T>(width),
+            PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(None),
+        }
     }
 
     /// Whether this tile is a manual-mma accumulator, which a contraction may reread as its `A`
@@ -371,7 +385,7 @@ impl PlaneTile {
     ) {
         match self {
             PlaneTile::Cmma(d) => match &src.kind {
-                TileKind::Memory(m) => d.load_window::<T>(m, row),
+                TileKind::Memory(m) => d.load_window::<T>(m, &src.place.space, row),
                 TileKind::PlaneTile(_)
                 | TileKind::PlanePartition(_)
                 | TileKind::TmaGmem(_)
@@ -429,11 +443,19 @@ impl PlaneTile {
         let addressed = mem.store.addressed();
         match self {
             PlaneTile::Cmma(d) => {
-                match comptime!(FragmentDrain::of(&mem.access, addressed, true)) {
+                let lines = d.cell_lines::<T>(comptime!(mem.store.vector_size));
+                let from_registers = comptime!(lines.is_some());
+                match comptime!(FragmentDrain::of(
+                    &mem.access,
+                    addressed,
+                    true,
+                    from_registers
+                )) {
                     FragmentDrain::Intrinsic => d.store_window::<T>(
                         mem,
                         comptime!(MatrixDimensions::edges(space).row_split),
                     ),
+                    FragmentDrain::Cells => d.store_cells::<T, T>(mem, space),
                     FragmentDrain::Bounce => d.bounce_cast_window::<T, T>(mem, space),
                 }
             }
@@ -455,11 +477,19 @@ impl PlaneTile {
             PlaneTile::Cmma(d) => {
                 let (m, n) = comptime!(d.shape);
                 let in_place = casts_in_place::<T, Out>(m, n);
-                match comptime!(FragmentDrain::of(&mem.access, addressed, in_place)) {
+                let lines = d.cell_lines::<T>(comptime!(mem.store.vector_size));
+                let from_registers = comptime!(lines.is_some());
+                match comptime!(FragmentDrain::of(
+                    &mem.access,
+                    addressed,
+                    in_place,
+                    from_registers
+                )) {
                     FragmentDrain::Intrinsic => d.store_cast_window::<T, Out>(
                         mem,
                         comptime!(MatrixDimensions::edges(space).row_split),
                     ),
+                    FragmentDrain::Cells => d.store_cells::<T, Out>(mem, space),
                     FragmentDrain::Bounce => d.bounce_cast_window::<T, Out>(mem, space),
                 }
             }
@@ -534,10 +564,9 @@ impl PlanePartition {
         }
     }
 
-    /// Whether this grid's tiles hide which unit holds which of their cells, the one form that
-    /// drains through a scratch.
-    pub(crate) fn hides_cell_positions(&self) -> comptime_type!(bool) {
-        self.frags.index(0usize).hides_cell_positions()
+    /// Whether this grid's tiles are backed by a scratch, the one form that drains through one.
+    pub fn takes_scratch(&self) -> comptime_type!(bool) {
+        self.frags.index(0usize).takes_scratch()
     }
 
     /// The `(mi, ni)` tile (a handle clone); comptime indices only.
