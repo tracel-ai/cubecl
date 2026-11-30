@@ -88,11 +88,7 @@ fn check_importable(
     max_size: u64,
     usage: BufferUsageFlags,
 ) -> Result<(), String> {
-    if size > max_size {
-        return Err(format!(
-            "past the device's largest buffer, {max_size} bytes"
-        ));
-    }
+    check_size(size, max_size)?;
     // A device opened by the caller rather than by this runtime may lack the extension, and ash
     // aborts on a command the device does not have.
     // SAFETY: the device is live and the name is a valid command name.
@@ -107,6 +103,16 @@ fn check_importable(
     }
     if !imports_host_allocations(instance, phys_device, usage) {
         return Err("the driver imports no host allocation as a storage buffer".into());
+    }
+    Ok(())
+}
+
+/// Why no buffer of `size` bytes fits a device whose largest is `max_size` bytes, if none does.
+fn check_size(size: u64, max_size: u64) -> Result<(), String> {
+    if size > max_size {
+        return Err(format!(
+            "past the device's largest buffer, {max_size} bytes"
+        ));
     }
     Ok(())
 }
@@ -203,8 +209,10 @@ fn register(
 
 /// The Vulkan usage of an imported buffer of `usage`, which kernels reach by its device address.
 fn usage_flags(usage: BufferUsages) -> BufferUsageFlags {
+    // wgpu's indirect validation binds an indirect buffer as a storage buffer.
     vulkan::conv::map_buffer_usage(map_buffer_usage(usage))
         | BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        | BufferUsageFlags::STORAGE_BUFFER
 }
 
 /// Whether the driver imports host allocations as buffers of `usage`: the extension alone may
@@ -314,6 +322,16 @@ mod tests {
             };
         }
         props
+    }
+
+    #[test]
+    fn a_range_as_large_as_the_largest_buffer_fits() {
+        assert!(check_size(HEAP_BYTES, HEAP_BYTES).is_ok());
+    }
+
+    #[test]
+    fn a_range_past_the_largest_buffer_is_refused() {
+        assert!(check_size(HEAP_BYTES + 1, HEAP_BYTES).is_err());
     }
 
     #[test]

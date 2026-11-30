@@ -18,14 +18,14 @@ use wgpu::BufferUsages;
 const STAGING: &str = "Staging CPU Memory";
 const UNIFORMS: &str = "Uniform GPU Memory";
 
-/// The memory every buffer a user allocates lives in, laid out as `config`
-/// says.
 /// The usages of every buffer the main memory allocates.
 pub const MAIN_STORAGE_USAGES: BufferUsages = BufferUsages::STORAGE
     .union(BufferUsages::COPY_SRC)
     .union(BufferUsages::COPY_DST)
     .union(BufferUsages::INDIRECT);
 
+/// The memory every buffer a user allocates lives in, laid out as `config`
+/// says.
 pub(crate) fn main_memory(
     device: &wgpu::Device,
     properties: &MemoryDeviceProperties,
