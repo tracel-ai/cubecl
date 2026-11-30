@@ -202,6 +202,25 @@ impl<C: Int> PlaceExpand for CoordsExpand<C> {
 
 impl<C: Int> CubeDebug for CoordsExpand<C> {}
 
+/// The entries go up as a sequence of scalars, one per entry, and become the list again in the
+/// kernel, each entry known only at runtime.
+#[cfg(test)]
+impl<C: Int + LaunchArg<RuntimeArg = C>> HarnessInput for Coords<C> {
+    type Carrier = Sequence<C>;
+    type Host = Vec<C>;
+
+    fn carrier_arg(host: Vec<C>) -> SequenceArg<C> {
+        host.into_iter().collect()
+    }
+
+    // Hand-written: the trait declares the conversion at expand time, with no `#[cube]` form.
+    fn __expand_from_carrier(_scope: &Scope, carrier: SequenceExpand<C>) -> CoordsExpand<C> {
+        CoordsExpand {
+            values: carrier.into_iter().collect(),
+        }
+    }
+}
+
 impl<C: Int> Clone for CoordsExpand<C> {
     fn clone(&self) -> Self {
         CoordsExpand {

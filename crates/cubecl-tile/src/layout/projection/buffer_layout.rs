@@ -50,7 +50,7 @@ impl Layout for BufferLayout {
         }
         let (physical, base) = self.paged(physical);
         let physical = self.placed(&physical);
-        dotted(&physical, &self.physical_strides)
+        dotted(physical, self.physical_strides.clone())
             .plus(base)
             .cast::<usize>()
     }
@@ -304,7 +304,7 @@ impl BufferLayout {
 
     /// Where line `i` of this buffer sits, its physical coordinates dotted with the strides.
     fn strided_line_offset(&self, i: usize) -> usize {
-        dotted(&self.line_physical(i), &self.physical_strides).cast::<usize>()
+        dotted(self.line_physical(i), self.physical_strides.clone()).cast::<usize>()
     }
 
     /// The physical coordinates line `i` sits at, one per physical axis, row-major over its
@@ -392,8 +392,8 @@ impl BufferLayout {
 
 /// The offset of the cell at the physical coordinates `physical` in a buffer of strides `strides`,
 /// one of each per physical axis: their dot product, a constant where every term is constant.
-#[cube]
-fn dotted(physical: &Coords<u32>, strides: &Coords<u32>) -> u32 {
+#[cube(harness)]
+fn dotted(physical: Coords<u32>, strides: Coords<u32>) -> u32 {
     let rank = physical.len();
     let mut terms = Sequence::<u32>::new();
     #[unroll]
@@ -451,5 +451,20 @@ mod tests {
         assert_eq!((swizzle.span_lines(0), swizzle.span_lines(1)), (4, 2));
         assert_eq!(spanned_coord::harness::<TestRuntime>(5, swizzle, 0), 2);
         assert_eq!(spanned_coord::harness::<TestRuntime>(5, swizzle, 1), 1);
+    }
+
+    #[test]
+    fn a_cell_lies_at_its_coordinates_dotted_with_the_strides() {
+        assert_eq!(dotted::harness::<TestRuntime>(vec![2, 3], vec![10, 1]), 23);
+    }
+
+    #[test]
+    fn an_axis_of_stride_zero_adds_nothing() {
+        assert_eq!(dotted::harness::<TestRuntime>(vec![7, 3], vec![0, 1]), 3);
+    }
+
+    #[test]
+    fn a_single_axis_scales_by_its_stride() {
+        assert_eq!(dotted::harness::<TestRuntime>(vec![5], vec![4]), 20);
     }
 }

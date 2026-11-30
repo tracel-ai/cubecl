@@ -339,7 +339,7 @@ impl Procedural {
         pos: &Coords<u32>,
         #[comptime] space: &Space,
     ) -> T {
-        if comptime!(self.bounds_check) && !self.holds(pos) {
+        if self.bounds_check && !self.holds(pos) {
             T::from_int(0)
         } else {
             self.evaluate::<T>(pos, space)

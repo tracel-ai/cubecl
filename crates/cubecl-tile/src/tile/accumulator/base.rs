@@ -108,7 +108,7 @@ pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
 }
 
 /// The cell lane `lane` of line `line` lies at, in a shared buffer of lines `width` cells wide.
-#[cube]
+#[cube(harness)]
 pub fn line_cell(line: usize, #[comptime] width: usize, #[comptime] lane: usize) -> usize {
     line * width + lane
 }
@@ -1286,7 +1286,9 @@ fn bounce_where_lands<A: Numeric, O: Numeric>(acc: &Tile, dest: &Tile, lands: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
+    use cubecl_runtime::TestRuntime;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -1329,5 +1331,15 @@ mod tests {
             )
             .build();
         assert_eq!(windows(levels), 2);
+    }
+
+    #[test]
+    fn the_first_lane_of_the_first_line_lies_at_zero() {
+        assert_eq!(line_cell::harness::<TestRuntime>(0, 4, 0), 0);
+    }
+
+    #[test]
+    fn a_lane_lies_after_the_lines_before_it() {
+        assert_eq!(line_cell::harness::<TestRuntime>(3, 4, 1), 13);
     }
 }

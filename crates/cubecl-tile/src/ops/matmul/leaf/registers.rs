@@ -20,7 +20,7 @@ pub struct RegisterBlock {
 
 /// The index of the cell at `row`, `col` of a block `col_count` cells wide, its rows laid one
 /// after the other.
-#[cube]
+#[cube(harness)]
 pub fn block_cell(row: usize, col: usize, #[comptime] col_count: usize) -> usize {
     row * col_count + col
 }
@@ -655,6 +655,16 @@ mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn the_first_cell_lies_at_zero() {
+        assert_eq!(block_cell::harness::<TestRuntime>(0, 0, 4), 0);
+    }
+
+    #[test]
+    fn a_cell_lies_after_the_rows_before_it() {
+        assert_eq!(block_cell::harness::<TestRuntime>(2, 3, 4), 11);
+    }
 
     #[test]
     fn an_unguarded_column_is_live_past_the_sink() {

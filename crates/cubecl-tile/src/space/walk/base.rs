@@ -564,7 +564,7 @@ impl Walk {
 /// along a walked dimension (`spread` none), else with the instance's `position` among the
 /// workers added per the [`Spread`], their runs `scale` tiles long or their turns `scale` tiles
 /// apart; counted from the last tile where the dimension is handed out `reversed`.
-#[cube]
+#[cube(harness)]
 fn reached_tile(
     coord: usize,
     position: usize,
@@ -579,7 +579,7 @@ fn reached_tile(
         Some(Spread::Interleaved) => coord.times(scale).plus(position),
     };
     // A plane past the last tile stays past it, where the binding masks it.
-    if comptime!(reversed) && tile < tiles {
+    if reversed && tile < tiles {
         tiles.minus(1usize).minus(tile)
     } else {
         tile
@@ -886,6 +886,50 @@ impl WalkExpand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_walked_dimension_reaches_its_coordinate() {
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(3, 9, 9, 10, None, false),
+            3
+        );
+    }
+
+    #[test]
+    fn a_contiguous_spread_adds_the_runs_before_the_instance() {
+        let spread = Some(Spread::Contiguous);
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(1, 2, 4, 16, spread, false),
+            9
+        );
+    }
+
+    #[test]
+    fn an_interleaved_spread_adds_the_instance_to_its_turn() {
+        let spread = Some(Spread::Interleaved);
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(1, 2, 4, 16, spread, false),
+            6
+        );
+    }
+
+    #[test]
+    fn a_reversed_dimension_counts_from_the_last_tile() {
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(3, 0, 1, 10, None, true),
+            6
+        );
+    }
+
+    #[test]
+    fn a_reversed_tile_past_the_last_stays_past_it() {
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(12, 0, 1, 10, None, true),
+            12
+        );
+    }
 
     fn bounds(lines: usize, units: Option<usize>) -> Option<(usize, usize)> {
         Walk::bounds(

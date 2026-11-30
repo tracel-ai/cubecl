@@ -184,7 +184,12 @@ impl Lines {
     #[allow(dead_code)] // Reached through its expand, from [`Tile::scale_at`].
     pub fn read<E: Numeric>(&self, coords: &Coords<u32>) -> E {
         let rank = comptime!(self.loaded.rank());
-        let line = box_line(&self.origin, coords, comptime!(self.strides.clone()), rank);
+        let line = box_line(
+            self.origin.clone(),
+            coords.clone(),
+            comptime!(self.strides.clone()),
+            rank,
+        );
         let byte = self.origin.at(rank - 1).plus(coords.at(rank - 1));
         let per_word = comptime!(self.field.per_word() as u32);
         let place = word_field(byte, per_word);
@@ -351,10 +356,10 @@ fn word_field(position: u32, #[comptime] per_word: u32) -> WordField {
 
 /// The line of a box of `rank` dimensions that `coords` of a window at `origin` fall in, each
 /// dimension but the line's counted in `strides` lines, zero where the box does not address it.
-#[cube]
+#[cube(harness)]
 fn box_line(
-    origin: &Coords<u32>,
-    coords: &Coords<u32>,
+    origin: Coords<u32>,
+    coords: Coords<u32>,
     #[comptime] strides: Vec<usize>,
     #[comptime] rank: usize,
 ) -> u32 {
@@ -457,6 +462,27 @@ mod tests {
     fn a_value_past_a_word_starts_the_next() {
         let place = word_field::harness::<TestRuntime>(9, 4);
         assert_eq!(place, WordField { word: 2, field: 1 });
+    }
+
+    /// The window's origin and the coordinates add up along each dimension but the line's.
+    #[test]
+    fn a_line_counts_each_dimension_in_its_strides() {
+        let line = box_line::harness::<TestRuntime>(vec![1, 2, 0], vec![0, 1, 5], vec![4, 1, 0], 3);
+        assert_eq!(line, 7);
+    }
+
+    #[test]
+    fn a_dimension_the_box_does_not_address_adds_nothing() {
+        let line = box_line::harness::<TestRuntime>(vec![5, 2, 0], vec![5, 1, 0], vec![0, 1, 0], 3);
+        assert_eq!(line, 3);
+    }
+
+    #[test]
+    fn a_box_of_one_dimension_has_one_line() {
+        assert_eq!(
+            box_line::harness::<TestRuntime>(vec![3], vec![4], vec![0], 1),
+            0
+        );
     }
 
     /// A word of one field holds one value, which fills it whole.

@@ -139,3 +139,32 @@ pub fn far_corner<C: Coordinates>(pos: C, extent: C) -> C {
     let one = C::from_int(pos.clone(), 1i64);
     C::sub(C::add(pos, extent), one)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// [`far_corner`] over two-dimensional coordinates: a harness takes no generic coordinates.
+    #[cube(harness)]
+    fn far_corner_2d(pos: (u32, u32), extent: (u32, u32)) -> (u32, u32) {
+        far_corner::<(u32, u32)>(pos, extent)
+    }
+
+    #[test]
+    fn a_box_at_the_origin_ends_one_before_its_extent() {
+        assert_eq!(
+            far_corner_2d::harness::<TestRuntime>((0, 0), (4, 3)),
+            (3, 2)
+        );
+    }
+
+    #[test]
+    fn a_box_of_one_cell_ends_where_it_starts() {
+        assert_eq!(
+            far_corner_2d::harness::<TestRuntime>((5, 7), (1, 1)),
+            (5, 7)
+        );
+    }
+}

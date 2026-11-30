@@ -587,11 +587,7 @@ fn normalized_walk<EL: Numeric>(
         sum += weight;
     }
 
-    let reciprocal = guarded_recip::<EL>(
-        sum,
-        EL::cast_from(normalization.guard.epsilon),
-        EL::cast_from(normalization.guard.fallback),
-    );
+    let reciprocal = guarded_recip::<EL>(sum, normalization.guard);
     #[unroll]
     for k in 0..comptime!(problem.block.reduce_extents[factor]) {
         weights[offset + comptime!(k)] *= reciprocal;

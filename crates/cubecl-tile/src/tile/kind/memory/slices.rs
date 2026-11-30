@@ -7,14 +7,14 @@ use cubecl::prelude::*;
 use crate::*;
 
 /// Load `load` of slice `slice` of a window of `loads` loads a slice, slices laid one after another.
-#[cube]
+#[cube(harness)]
 fn slice_load(#[comptime] slice: usize, load: usize, #[comptime] loads: usize) -> usize {
     slice * loads + load
 }
 
 /// The cell of a broadcast tile that `position` along a slice reads, the slice's first at `first`
 /// and each position `step` cells on.
-#[cube]
+#[cube(harness)]
 fn broadcast_slot(#[comptime] first: usize, position: usize, #[comptime] step: usize) -> usize {
     first + position * step
 }
@@ -315,7 +315,7 @@ pub fn set_cells<E: Float>(
     ));
     let size!(W) = 1usize;
     let mut view = this.flat_mut::<E, W>();
-    if comptime!(holder == ComputeScope::Unit) || UNIT_POS_PLANE == 0 {
+    if holder == ComputeScope::Unit || UNIT_POS_PLANE == 0 {
         write_cells::<E, W>(&mut view, values, count);
     }
 }
@@ -330,5 +330,32 @@ fn write_cells<E: Float, W: Size>(
     #[unroll]
     for i in 0..count {
         view.write(i, Vector::cast_from(values[i]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn the_first_slice_starts_at_its_first_load() {
+        assert_eq!(slice_load::harness::<TestRuntime>(0, 3, 5), 3);
+    }
+
+    #[test]
+    fn a_slice_starts_after_the_slices_before_it() {
+        assert_eq!(slice_load::harness::<TestRuntime>(2, 3, 5), 13);
+    }
+
+    #[test]
+    fn the_first_position_reads_the_slice_first_cell() {
+        assert_eq!(broadcast_slot::harness::<TestRuntime>(4, 0, 2), 4);
+    }
+
+    #[test]
+    fn each_position_reads_a_step_further() {
+        assert_eq!(broadcast_slot::harness::<TestRuntime>(4, 3, 2), 10);
     }
 }

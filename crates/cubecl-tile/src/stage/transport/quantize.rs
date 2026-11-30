@@ -314,7 +314,7 @@ pub fn calibrate<F: Float>(
 }
 
 /// The block of scales a unit calibrates at one turn of a fill, and where its scale lies.
-#[derive(CubeType, Clone, Copy)]
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CalibratedBlock {
     /// The load of scales the block's scale lies in.
     pub load: u32,
@@ -327,7 +327,7 @@ pub struct CalibratedBlock {
 
 /// The block unit `unit` of `width` calibrates at turn `turn`, of `shares` shares of `per` blocks
 /// each, the scales `n` a load.
-#[cube]
+#[cube(harness)]
 fn calibrated_block(
     turn: u32,
     width: u32,
@@ -714,6 +714,54 @@ mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_unit_calibrates_the_block_its_turn_reaches() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(1, 4, 2, 10, 3, 4),
+            CalibratedBlock {
+                load: 4,
+                in_load: 2,
+                held: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_first_unit_at_the_first_turn_calibrates_the_first_block() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(0, 4, 0, 10, 1, 4),
+            CalibratedBlock {
+                load: 0,
+                in_load: 0,
+                held: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_share_is_held() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(2, 4, 1, 10, 1, 4),
+            CalibratedBlock {
+                load: 2,
+                in_load: 1,
+                held: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_unit_past_the_shares_calibrates_the_first_block_unheld() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(2, 4, 3, 10, 3, 4),
+            CalibratedBlock {
+                load: 0,
+                in_load: 0,
+                held: false,
+            }
+        );
+    }
 
     #[test]
     fn the_largest_magnitude_of_a_line_may_be_negative() {
