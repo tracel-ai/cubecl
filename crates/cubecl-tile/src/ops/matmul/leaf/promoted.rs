@@ -38,9 +38,11 @@ impl RegisterData {
             self.vector_size
         ));
         let lined_along_k = comptime!(
-            lhs.place
-                .space
-                .contains(rhs.place.space.dimension_at(rhs.place.space.rank() - 1))
+            lhs.placement().space.contains(
+                rhs.placement()
+                    .space
+                    .dimension_at(rhs.placement().space.rank() - 1)
+            )
         );
         comptime!(assert!(
             contracted_per_step == if lined_along_k { vw } else { 1 },
@@ -59,20 +61,25 @@ impl RegisterData {
         ));
         let size!(L) = lw;
 
-        let operands = comptime!(Space::merge(&[&lhs.place.space, &rhs.place.space]));
+        let operands = comptime!(Space::merge(&[
+            &lhs.placement().space,
+            &rhs.placement().space
+        ]));
         let kc = operands.contracted_extent(out);
         let (mr, nr) = comptime!((self.mr, self.nr));
 
         // Read the column edge off the operands so a split column group stays one edge.
-        let acc_dimensions = comptime!(MatrixDimensions::accumulator(out, &lhs.place.space));
+        let acc_dimensions = comptime!(MatrixDimensions::accumulator(out, &lhs.placement().space));
         let cols = acc_dimensions.cols(out);
         let lhs_dimensions = comptime!(
-            MatrixDimensions::new(&lhs.place.space, mr, kc).unwrap_or_else(|e| panic!("{e}"))
+            MatrixDimensions::new(&lhs.placement().space, mr, kc).unwrap_or_else(|e| panic!("{e}"))
         );
         let rhs_dimensions = comptime!(if lined_along_k {
-            MatrixDimensions::new(&rhs.place.space, cols, kc).unwrap_or_else(|e| panic!("{e}"))
+            MatrixDimensions::new(&rhs.placement().space, cols, kc)
+                .unwrap_or_else(|e| panic!("{e}"))
         } else {
-            MatrixDimensions::new(&rhs.place.space, kc, cols).unwrap_or_else(|e| panic!("{e}"))
+            MatrixDimensions::new(&rhs.placement().space, kc, cols)
+                .unwrap_or_else(|e| panic!("{e}"))
         });
 
         let size!(RL) = comptime!(rhs_load.values());
@@ -139,7 +146,7 @@ impl RegisterData {
         lhs: &RegisterData,
         rhs: &Tile,
     ) {
-        let scaled = rhs.factor.scaled();
+        let scaled = rhs.carried_scales().scaled();
         if comptime!(scaled) {
             panic!(
                 "RegisterData::mma_block: the rhs carries scales this contraction would read \
@@ -178,7 +185,8 @@ impl RegisterData {
         // is spelled out once per step of the contraction.
         let unroll = comptime!(mr * nr * self.vector_size <= self.config.budget);
         let rhs_dimensions = comptime!(
-            MatrixDimensions::new(&rhs.place.space, kc, nr * vw).unwrap_or_else(|e| panic!("{e}"))
+            MatrixDimensions::new(&rhs.placement().space, kc, nr * vw)
+                .unwrap_or_else(|e| panic!("{e}"))
         );
         let rhs_mat = rhs.matrix_packed::<ER, RA>(rhs_dimensions, 0usize);
         let mut b = Array::<Vector<T, RA>>::new(nr);

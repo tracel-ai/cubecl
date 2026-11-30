@@ -52,7 +52,7 @@ impl Layout for FlatLayout {
 
 #[cube]
 pub fn flat<T: Numeric, W: Size>(this: &Tile) -> FlatView<'_, Vector<T, W>> {
-    let scaled = this.factor.scaled();
+    let scaled = this.carried_scales().scaled();
     if comptime!(scaled) {
         panic!(
             "Tile::flat: these values carry scales a flat view would read without; take them \

@@ -35,8 +35,8 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
         "contract direct: a padded rhs staged wider than its {aw}-wide sink must use the N-D nest"
     ));
     let shape = comptime!(ContractShape::new(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         space.clone(),
         contracted_per_step,
         lw,
@@ -45,7 +45,7 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     ));
     comptime!(assert!(
         shape
-            .matrix_dimensions(&lhs.place.space, &rhs.place.space)
+            .matrix_dimensions(&lhs.placement().space, &rhs.placement().space)
             .is_some(),
         "contract: the 2-D nest reads each operand as one matrix, and no grouping of these dimensions \
          gives one; the N-D nest reads them a cell at a time"
@@ -85,8 +85,8 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     let aw = shape.aw;
     let matrices = shape.matrices();
 
-    let lhs_dimensions = comptime!(shape.lhs_dimensions(&lhs.place.space));
-    let rhs_dimensions = comptime!(shape.rhs_dimensions(&rhs.place.space));
+    let lhs_dimensions = comptime!(shape.lhs_dimensions(&lhs.placement().space));
+    let rhs_dimensions = comptime!(shape.rhs_dimensions(&rhs.placement().space));
 
     let lhs_k_lines = kc.div_ceil(lw);
     let component_fanout = config.component_fanout;

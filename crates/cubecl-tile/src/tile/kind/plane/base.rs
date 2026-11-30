@@ -384,8 +384,8 @@ impl PlaneTile {
         #[comptime] row: usize,
     ) {
         match self {
-            PlaneTile::Cmma(d) => match &src.kind {
-                TileKind::Memory(m) => d.load_window::<T>(m, &src.place.space, row),
+            PlaneTile::Cmma(d) => match &src.kind() {
+                TileKind::Memory(m) => d.load_window::<T>(m, &src.placement().space, row),
                 TileKind::PlaneTile(_)
                 | TileKind::PlanePartition(_)
                 | TileKind::TmaGmem(_)
@@ -797,8 +797,9 @@ impl PlanePartition {
                 ));
             }
         }
-        Tile {
-            kind: TileKind::new_PlanePartition(PlanePartition {
+        // A `Dynamic` extent here is never read; fragments were sized from the statement.
+        Tile::from_parts(
+            TileKind::new_PlanePartition(PlanePartition {
                 frags,
                 m_tiles,
                 n_tiles,
@@ -807,11 +808,10 @@ impl PlanePartition {
                 scratch: ComptimeOption::new_None(),
                 held: Scratch::None,
             }),
-            // A `Dynamic` extent here is never read; fragments were sized from the statement.
-            factor: Factor::none(),
-            place: comptime!(Placement::new(space.clone(), depth, levels)),
-            element: elem_type_of::<T>(),
-        }
+            Factor::none(),
+            comptime!(Placement::new(space.clone(), depth, levels)),
+            elem_type_of::<T>(),
+        )
     }
 
     /// Uninitialized operand fragments for one region under `out`'s contraction, of the form
@@ -884,8 +884,8 @@ impl PlanePartition {
                 frags.push(PlaneTile::operand::<T>(form, ident, m, n, k, layout));
             }
         }
-        Tile {
-            kind: TileKind::new_PlanePartition(PlanePartition {
+        Tile::from_parts(
+            TileKind::new_PlanePartition(PlanePartition {
                 frags,
                 m_tiles: t0,
                 n_tiles: t1,
@@ -894,10 +894,10 @@ impl PlanePartition {
                 scratch: ComptimeOption::new_None(),
                 held: Scratch::None,
             }),
-            factor: Factor::none(),
-            place: comptime!(Placement::new(window.clone(), depth, levels)),
-            element: elem_type_of::<T>(),
-        }
+            Factor::none(),
+            comptime!(Placement::new(window.clone(), depth, levels)),
+            elem_type_of::<T>(),
+        )
     }
 
     /// This region of an operand, in the form `instruction` reads it: as it is where it already
@@ -909,7 +909,7 @@ impl PlanePartition {
         #[comptime] instruction: Instruction,
         #[comptime] load: DeepLoad,
     ) -> Tile {
-        match &src.kind {
+        match &src.kind() {
             TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => src.clone(),
             TileKind::Memory(_)
             | TileKind::TmaGmem(_)
@@ -942,11 +942,11 @@ impl PlanePartition {
         let shared = src.is_shared();
         // The operand's own depth: the extent of the dimensions the accumulator lacks.
         let k = comptime!(
-            src.place
+            src.placement()
                 .space
                 .dimensions()
-                .filter(|&dimension| !acc.place.space.contains(dimension))
-                .map(|dimension| src.place.space.extent(dimension))
+                .filter(|&dimension| !acc.placement().space.contains(dimension))
+                .map(|dimension| src.placement().space.extent(dimension))
                 .product::<usize>()
         );
         let scaled_form = comptime!(match form {
@@ -955,21 +955,23 @@ impl PlanePartition {
         });
         let block_scaled = scaled_form.is_some();
         if block_scaled {
-            let ident = comptime!(match Side::of(&src.place.space, &acc.place.space) {
-                Side::Lhs => MatrixIdent::A,
-                Side::Rhs => MatrixIdent::B,
-            });
+            let ident = comptime!(
+                match Side::of(&src.placement().space, &acc.placement().space) {
+                    Side::Lhs => MatrixIdent::A,
+                    Side::Rhs => MatrixIdent::B,
+                }
+            );
             assert_block_scaled::<T>(src, scaled_form.unwrap(), ident, m, n, k);
         }
         let mut frags = PlanePartition::store::<T>(
-            &src.place.space,
+            &src.placement().space,
             comptime!(form),
-            &acc.place.space,
+            &acc.placement().space,
             comptime!(grid),
             comptime!(m),
             comptime!(n),
-            comptime!(src.place.depth),
-            comptime!(src.place.levels.clone()),
+            comptime!(src.placement().depth),
+            comptime!(src.placement().levels.clone()),
         );
         let lane_runs = match form {
             Instruction::Mma { .. } => lane_run_steps::<T>(m, n, k),
@@ -994,7 +996,7 @@ impl PlanePartition {
 
     /// `src` loaded into `frags` one fragment's window at a time, nothing landing on the way.
     fn fill_each_window<T: Numeric>(frags: &Tile, src: &Tile, #[comptime] load: DeepLoad) {
-        match &frags.kind {
+        match &frags.kind() {
             TileKind::PlanePartition(partition) => partition.fill_from::<T>(src, load),
             TileKind::Memory(_)
             | TileKind::PlaneTile(_)
@@ -1009,8 +1011,8 @@ impl PlanePartition {
     /// `src` landed in its plane's window, as the direct contraction lands it, then loaded into
     /// `frags`, whose loads every unit has made once it returns.
     fn fill_landed<T: Numeric>(frags: &mut Tile, src: &Tile, acc: &Tile) {
-        let side = comptime!(Side::of(&src.place.space, &acc.place.space));
-        let landing = src.landed::<T>(side, &acc.place.space);
+        let side = comptime!(Side::of(&src.placement().space, &acc.placement().space));
+        let landing = src.landed::<T>(side, &acc.placement().space);
         frags.copy_from(&landing);
         // The landing is this region's until every unit's load has read it.
         sync_plane();
@@ -1020,12 +1022,12 @@ impl PlanePartition {
     /// `A` fragment at a time ([`MmaData::load_cast_window`]).
     pub(crate) fn fill_cast_from<T: Numeric, R: Numeric>(&self, src: &Tile) {
         let level = comptime!(fragment_level(
-            &src.place.space,
+            &src.placement().space,
             (self.rows, self.cols),
             (self.m_tiles, self.n_tiles)
         ));
         let edges = comptime!(grid_dimensions(
-            &src.place.space,
+            &src.placement().space,
             (self.rows, self.cols),
             (self.m_tiles, self.n_tiles)
         ));
@@ -1034,8 +1036,8 @@ impl PlanePartition {
             #[unroll]
             for ni in 0..comptime!(self.n_tiles) {
                 let window = src.at(&Region::cell(
-                    comptime!(src.place.depth),
-                    &src.place.space,
+                    comptime!(src.placement().depth),
+                    &src.placement().space,
                     &level,
                     edges,
                     mi,
@@ -1053,12 +1055,12 @@ impl PlanePartition {
     /// in pairs, its rows otherwise, out of windows of two tiles each.
     pub(crate) fn fill_from<T: Numeric>(&self, src: &Tile, #[comptime] load: DeepLoad) {
         let level = comptime!(fragment_level(
-            &src.place.space,
+            &src.placement().space,
             (self.rows, self.cols),
             (self.m_tiles, self.n_tiles)
         ));
         let edges = comptime!(grid_dimensions(
-            &src.place.space,
+            &src.placement().space,
             (self.rows, self.cols),
             (self.m_tiles, self.n_tiles)
         ));
@@ -1068,8 +1070,8 @@ impl PlanePartition {
             _ => None,
         });
         let first = src.at(&Region::cell(
-            comptime!(src.place.depth),
-            &src.place.space,
+            comptime!(src.placement().depth),
+            &src.placement().space,
             &level,
             edges,
             0usize,
@@ -1089,8 +1091,8 @@ impl PlanePartition {
                     for ni in 0..comptime!(self.n_tiles) {
                         let mut frag = self.at(mi, ni);
                         let window = src.at(&Region::cell(
-                            comptime!(src.place.depth),
-                            &src.place.space,
+                            comptime!(src.placement().depth),
+                            &src.placement().space,
                             &level,
                             edges,
                             mi,
@@ -1099,7 +1101,7 @@ impl PlanePartition {
                         frag.load_window::<T>(
                             &window,
                             load,
-                            comptime!(edges.row_dimension(&src.place.space)),
+                            comptime!(edges.row_dimension(&src.placement().space)),
                         );
                     }
                 }
@@ -1120,14 +1122,14 @@ impl PlanePartition {
             PairAxis::Rows => ((2 * self.rows, self.cols), (self.m_tiles / 2, self.n_tiles)),
             PairAxis::Cols => ((self.rows, 2 * self.cols), (self.m_tiles, self.n_tiles / 2)),
         });
-        let level = comptime!(fragment_level(&src.place.space, pair, pairs));
+        let level = comptime!(fragment_level(&src.placement().space, pair, pairs));
         #[unroll]
         for pi in 0..pairs.0 {
             #[unroll]
             for pj in 0..pairs.1 {
                 let window = src.at(&Region::cell(
-                    comptime!(src.place.depth),
-                    &src.place.space,
+                    comptime!(src.placement().depth),
+                    &src.placement().space,
                     &level,
                     edges,
                     pi,

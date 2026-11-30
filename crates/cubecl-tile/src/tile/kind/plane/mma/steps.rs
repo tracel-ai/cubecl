@@ -128,7 +128,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     #[comptime] k: usize,
     #[comptime] n: usize,
 ) {
-    let space = comptime!(src.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
     // A col-major `B`'s rows are its columns.
     let dimensions = comptime!(MatrixDimensions::new(&space, n, k).unwrap_or_else(|no| {
         panic!("MmaData::load: a stepped weight is an {n} x {k} matrix: {no:?}")

@@ -10,17 +10,21 @@ use crate::*;
 
 #[cube]
 pub fn with_levels(this: &Tile, #[comptime] depth: usize, #[comptime] levels: Vec<Level>) -> Tile {
-    Tile {
-        kind: this.kind.clone(),
-        factor: this.factor.clone(),
-        place: comptime!(Placement::new(this.place.space.clone(), depth, levels)),
-        element: comptime!(this.element),
-    }
+    Tile::from_parts(
+        this.kind().clone(),
+        this.carried_scales().clone(),
+        comptime!(Placement::new(
+            this.placement().space.clone(),
+            depth,
+            levels
+        )),
+        comptime!(this.element()),
+    )
 }
 
 #[cube]
 pub fn mem<'a>(this: &'a Tile, #[comptime] site: &str) -> &'a Memory {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(g) => g,
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::{site}: a plane tile has no memory view")
@@ -34,7 +38,7 @@ pub fn mem<'a>(this: &'a Tile, #[comptime] site: &str) -> &'a Memory {
 
 #[cube]
 pub fn recipe(this: &Tile) -> &Procedural {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Procedural(recipe) => recipe,
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
@@ -46,7 +50,7 @@ pub fn recipe(this: &Tile) -> &Procedural {
 
 #[cube]
 pub fn mem_mut<'a>(this: &'a mut Tile, #[comptime] site: &str) -> &'a mut Memory {
-    match &mut this.kind {
+    match this.kind_mut() {
         TileKind::Memory(g) => g,
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::{site}: a plane tile has no memory view")
@@ -60,7 +64,7 @@ pub fn mem_mut<'a>(this: &'a mut Tile, #[comptime] site: &str) -> &'a mut Memory
 
 #[cube]
 pub fn delivery(this: &Tile) -> comptime_type!(Delivery) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) => comptime!(d.access.delivery),
         TileKind::TmaGmem(_) => comptime!(Delivery::Tma),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
@@ -73,10 +77,10 @@ pub fn delivery(this: &Tile) -> comptime_type!(Delivery) {
 
 #[cube]
 pub fn fetches_straight_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(stage) => {
             let feeds = feeds_straight(src, stage);
-            comptime!(this.element == src.element && feeds)
+            comptime!(this.element() == src.element() && feeds)
         }
         TileKind::TmaGmem(_)
         | TileKind::PlaneTile(_)
@@ -89,7 +93,7 @@ pub fn fetches_straight_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
 /// Whether these values fill `stage` as their lines lie: memory its fill does not decode.
 #[cube]
 pub fn feeds_straight(this: &Tile, stage: &Memory) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(source) => {
             let decodes = this.decodes();
             let straight = stage.fetches_straight(source);
@@ -109,7 +113,7 @@ pub fn fragments_bounce(
     #[comptime] in_place: bool,
     #[comptime] from_registers: bool,
 ) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(m) => {
             let addressed = m.store.addressed();
             comptime!(
@@ -127,7 +131,7 @@ pub fn fragments_bounce(
 
 #[cube]
 pub fn store_vector_size(this: &Tile) -> comptime_type!(usize) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(m) => comptime!(m.store.vector_size),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -139,13 +143,13 @@ pub fn store_vector_size(this: &Tile) -> comptime_type!(usize) {
 
 #[cube]
 pub fn runtime_map(this: &Tile) -> RuntimeMap {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(g) => g.map.clone(),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
-        | TileKind::Lines(_) => RuntimeMap::integral(comptime!(this.place.space.rank())),
+        | TileKind::Lines(_) => RuntimeMap::integral(comptime!(this.placement().space.rank())),
     }
 }
 
@@ -157,7 +161,7 @@ pub fn units(this: &Tile) -> comptime_type!(usize) {
 
 #[cube]
 pub fn copy_level(this: &Tile) -> comptime_type!(Level) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) => comptime!(d.access.copy.clone()),
         TileKind::TmaGmem(t) => comptime!(Level::copied_by_cube(t.units)),
         TileKind::Procedural(_)
@@ -169,9 +173,9 @@ pub fn copy_level(this: &Tile) -> comptime_type!(Level) {
 
 #[cube]
 pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) => {
-            let load = d.vector_tile(&this.place.space);
+            let load = d.vector_tile(&this.placement().space);
             comptime!(
                 load.along_one_dimension("a reader asking Tile::vector_size")
                     .1
@@ -188,8 +192,8 @@ pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
 
 #[cube]
 pub fn vector_tile(this: &Tile) -> comptime_type!(VectorTile) {
-    let space = comptime!(this.place.space.clone());
-    match &this.kind {
+    let space = comptime!(this.placement().space.clone());
+    match &this.kind() {
         TileKind::Memory(d) => d.vector_tile(&space),
         TileKind::Lines(_)
         | TileKind::PlaneTile(_)
@@ -207,7 +211,7 @@ pub fn request_init_from(
     this: &mut Tile,
     #[comptime] init_from: InitFrom,
 ) -> comptime_type!(InitFrom) {
-    match &mut this.kind {
+    match this.kind_mut() {
         TileKind::Memory(d) => {
             let init_from = comptime!(match d.access.write {
                 Write::Accumulate | Write::Exclusive(_) => InitFrom::Identity,
@@ -229,7 +233,7 @@ pub fn request_init_from(
 #[cube]
 pub fn stage_element(this: &Tile) -> comptime_type!(StageElement) {
     let decodes = this.decodes();
-    let staged = match &this.kind {
+    let staged = match &this.kind() {
         TileKind::Memory(d) => d.stage_element(),
         TileKind::TmaGmem(t) => comptime!(match t.packing {
             Packing::Plain | Packing::Words { .. } => StageElement::Served,
@@ -252,7 +256,7 @@ pub fn stage_element(this: &Tile) -> comptime_type!(StageElement) {
 pub fn read_element(this: &Tile) -> comptime_type!(ElemType) {
     let packing = this.packing();
     comptime!(match packing {
-        Packing::Plain | Packing::Words { .. } => this.element,
+        Packing::Plain | Packing::Words { .. } => this.element(),
         Packing::Packed { .. } => f32::elem_type_native(),
     })
 }
@@ -291,13 +295,13 @@ pub fn staged_element(
     let read = this.read_element();
     comptime!(match staged {
         StageElement::Decoded => decoded.unwrap_or(read),
-        StageElement::Served | StageElement::Stored => this.element,
+        StageElement::Served | StageElement::Stored => this.element(),
     })
 }
 
 #[cube]
 pub fn packing(this: &Tile) -> comptime_type!(Packing) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) => d.packing(),
         TileKind::Lines(c) => c.packing(),
         TileKind::TmaGmem(t) => comptime!(t.packing),
@@ -315,7 +319,7 @@ pub fn gathered(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn is_procedural(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Procedural(_) => comptime!(true),
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
@@ -327,7 +331,7 @@ pub fn is_procedural(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn is_zero(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Procedural(recipe) => recipe.is_zero(),
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
@@ -339,7 +343,7 @@ pub fn is_zero(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn is_memory(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(_) => comptime!(true),
         TileKind::Procedural(_)
         | TileKind::PlaneTile(_)
@@ -351,8 +355,8 @@ pub fn is_memory(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn rhs_keys(this: &Tile) -> comptime_type!(KeyOrder) {
-    let define!(Held) = this.element;
-    let reordered = match &this.kind {
+    let define!(Held) = this.element();
+    let reordered = match &this.kind() {
         TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reorders_as_a::<Held>(),
         TileKind::PlaneTile(tile) => tile.reorders_as_a::<Held>(),
         TileKind::Memory(_)
@@ -368,7 +372,7 @@ pub fn rhs_keys(this: &Tile) -> comptime_type!(KeyOrder) {
 
 #[cube]
 pub fn stage_order(this: &Tile) -> comptime_type!(StageOrder) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(m) => comptime!(m.layout.order),
         TileKind::Procedural(_)
         | TileKind::PlaneTile(_)
@@ -380,7 +384,7 @@ pub fn stage_order(this: &Tile) -> comptime_type!(StageOrder) {
 
 #[cube]
 pub fn is_shared(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(m) => comptime!(m.address == AddressSpace::Shared),
         TileKind::Procedural(_)
         | TileKind::PlaneTile(_)
@@ -392,8 +396,8 @@ pub fn is_shared(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn rows_step_by_stride(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
-        TileKind::Memory(m) => m.rows_step_by_stride(&this.place.space),
+    match &this.kind() {
+        TileKind::Memory(m) => m.rows_step_by_stride(&this.placement().space),
         TileKind::Procedural(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -404,7 +408,7 @@ pub fn rows_step_by_stride(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn factors(this: &Tile) -> comptime_type!(Option<usize>) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Procedural(data) => data.factorization(),
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
@@ -416,7 +420,7 @@ pub fn factors(this: &Tile) -> comptime_type!(Option<usize>) {
 
 #[cube]
 pub fn window_signed(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) => comptime!(d.window.signed),
         _ => comptime!(false),
     }
@@ -426,7 +430,7 @@ pub fn window_signed(this: &Tile) -> comptime_type!(bool) {
 pub fn window_boundaries(
     this: &Tile,
 ) -> comptime_type!(SmallVec<[Option<Boundary>; Space::MAX_RANK]>) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) => comptime!(d.window.boundaries.clone()),
         _ => comptime!(SmallVec::new()),
     }
@@ -436,7 +440,7 @@ pub fn window_boundaries(
 pub fn separable_boundaries(
     this: &Tile,
 ) -> comptime_type!(SmallVec<[Option<Boundary>; Space::MAX_RANK]>) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(d) =>
         {
             #[comptime]
@@ -458,7 +462,7 @@ pub fn separable_boundaries(
 
 #[cube]
 pub fn factor_normalization(this: &Tile) -> comptime_type!(Option<Normalization>) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Procedural(data) => comptime!(data.normalization.clone()),
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
@@ -470,8 +474,10 @@ pub fn factor_normalization(this: &Tile) -> comptime_type!(Option<Normalization>
 
 #[cube]
 pub fn separable_factor<T: Numeric>(this: &Tile, pos: CoordsDyn, #[comptime] factor: usize) -> T {
-    match &this.kind {
-        TileKind::Procedural(data) => data.read_factor_at::<T>(&pos, factor, &this.place.space),
+    match &this.kind() {
+        TileKind::Procedural(data) => {
+            data.read_factor_at::<T>(&pos, factor, &this.placement().space)
+        }
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -491,36 +497,36 @@ pub fn witnesses(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type
     let projection = this.projection();
     comptime!(
         bounded
-            && this.place.space.contains(dimension)
-            && this.place.space.is_dynamic(dimension)
+            && this.placement().space.contains(dimension)
+            && this.placement().space.is_dynamic(dimension)
             && Witness::new(&projection, dimension).is_some()
     )
 }
 
 #[cube]
 pub fn projection(this: &Tile) -> comptime_type!(Projection) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(g) => comptime!(g.projection.clone()),
         TileKind::Lines(c) => c.projection(),
         TileKind::TmaGmem(t) => comptime!(t.projection.clone()),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {
-            comptime!(Projection::direct_over(&this.place.space))
+            comptime!(Projection::direct_over(&this.placement().space))
         }
     }
 }
 
 #[cube]
 pub fn nested_like(this: Tile, like: &Tile) -> Tile {
-    Tile {
-        kind: this.kind,
-        factor: this.factor,
-        place: comptime!(Placement::new(
-            this.place.space.clone(),
-            like.place.depth,
-            like.place.levels.clone()
+    Tile::from_parts(
+        this.kind().clone(),
+        this.carried_scales().clone(),
+        comptime!(Placement::new(
+            this.placement().space.clone(),
+            like.placement().depth,
+            like.placement().levels.clone()
         )),
-        element: comptime!(this.element),
-    }
+        comptime!(this.element()),
+    )
 }
 
 pub fn expand_factor_dependencies(
@@ -530,7 +536,7 @@ pub fn expand_factor_dependencies(
     row: Dimension,
     col: Dimension,
 ) -> Option<Vec<(bool, bool)>> {
-    factors.map(|factors| match &this.kind {
+    factors.map(|factors| match &this.kind() {
         TileKindExpand::Procedural(data) => (0..factors)
             .map(|f| {
                 (

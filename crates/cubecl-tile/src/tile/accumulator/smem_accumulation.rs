@@ -25,8 +25,8 @@ pub struct SmemAccumulation {
 
 #[cube]
 pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
-    let define!(Served) = this.element;
-    let space = comptime!(this.place.space.clone());
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
     let elem_bytes = A::size().comptime();
     let form = comptime!(StageForm::dense(
         &space,

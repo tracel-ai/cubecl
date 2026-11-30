@@ -72,16 +72,16 @@ impl Memory {
             // The plane holds the units at the depth of one region of `level`.
             StageStorage::Lines { read } => {
                 owner.refuse_for_a_plane("held in the plane's units");
-                Tile {
-                    kind: TileKind::new_Lines(Lines::new(operand, level, comptime!(read))),
-                    factor: Factor::none(),
-                    place: comptime!(Placement::new(
-                        level.child(&operand.place.space),
-                        operand.place.depth + 1,
-                        operand.place.levels.clone()
+                Tile::from_parts(
+                    TileKind::new_Lines(Lines::new(operand, level, comptime!(read))),
+                    Factor::none(),
+                    comptime!(Placement::new(
+                        level.child(&operand.placement().space),
+                        operand.placement().depth + 1,
+                        operand.placement().levels.clone()
                     )),
-                    element: elem_type_of::<S>(),
-                }
+                    elem_type_of::<S>(),
+                )
             }
             _ => Memory::stage_memory::<S>(
                 operand, level, storage, width, owner, decoded, contracted,
@@ -102,7 +102,7 @@ impl Memory {
         let element = operand.stage_element_for(decoded);
         let decodes = comptime!(element == StageElement::Decoded);
         let packing = operand.packing();
-        let space = comptime!(level.child(&operand.place.space));
+        let space = comptime!(level.child(&operand.placement().space));
         let factor = Memory::factor_stage::<S>(operand, &space, width, element, contracted);
         let target = comptime::target_properties().comptime();
         let storage = comptime!(storage.ordered_for_fragments(&factor, &target.mma));
@@ -161,7 +161,7 @@ impl Memory {
     ) -> Tile {
         match element {
             StageElement::Served | StageElement::Decoded => {
-                let space = comptime!(level.child(&operand.place.space));
+                let space = comptime!(level.child(&operand.placement().space));
                 let projection = operand.projection();
                 let units = operand.units();
                 let source_width = operand.vector_size();
@@ -186,7 +186,7 @@ impl Memory {
                     None if decodes => {
                         let innermost = space.dimension_at(space.rank() - 1);
                         space
-                            .leaf(operand.place.below_level(level))
+                            .leaf(operand.placement().below_level(level))
                             .whole_run(innermost, source_width)
                     }
                     // A stage laid along a run holds one value a line, of every source line's.
@@ -232,11 +232,11 @@ impl Memory {
         #[comptime] storage: StageStorage,
         #[comptime] owner: StageOwner,
     ) -> Tile {
-        let space = comptime!(level.child(&operand.place.space));
+        let space = comptime!(level.child(&operand.placement().space));
         let vector_size = operand.vector_size();
         let units = operand.units();
         // A box lands where the descriptor's swizzle span starts.
-        let (packing, alignment) = match &operand.kind {
+        let (packing, alignment) = match &operand.kind() {
             TileKind::Memory(g) => comptime!((g.store.packing, 0usize)),
             TileKind::TmaGmem(t) => comptime!((t.packing, Delivery::TMA_STAGE_ALIGNMENT)),
             TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {

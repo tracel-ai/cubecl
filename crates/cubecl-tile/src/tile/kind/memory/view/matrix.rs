@@ -238,7 +238,7 @@ pub fn matrix_packed<T: Numeric, W: Size>(
     i: usize,
 ) -> MatrixView<'_, Vector<T, W>> {
     let g = this.mem("matrix");
-    let layout = g.batch_matrix(&this.place.space, dimensions, i);
+    let layout = g.batch_matrix(&this.placement().space, dimensions, i);
     g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
 }
 
@@ -249,6 +249,6 @@ pub fn fragment_matrix_packed<T: Numeric, W: Size>(
     #[comptime] cols: usize,
 ) -> MatrixView<'_, Vector<T, W>> {
     let g = this.mem("fragment_matrix");
-    let layout = g.whole_matrix(&this.place.space, rows, cols);
+    let layout = g.whole_matrix(&this.placement().space, rows, cols);
     g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
 }

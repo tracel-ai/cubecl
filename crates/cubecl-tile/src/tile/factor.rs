@@ -256,7 +256,7 @@ impl FactorExpand {
     /// ([`Procedural::one`]), which no read multiplies by.
     fn leaves(&self) -> Box<dyn Iterator<Item = &TileExpand> + '_> {
         Box::new(
-            crate::nested::each_and_nested(&self.scales, |scale| scale.factor.leaves())
+            crate::nested::each_and_nested(&self.scales, |scale| scale.carried_scales().leaves())
                 .filter(|scale| !scale.is_one()),
         )
     }
@@ -284,8 +284,14 @@ impl FactorExpand {
         let mut scaled: NativeExpand<f32> =
             ExpandValue::constant(1u64.into(), f32::elem_type(scope)).into();
         for scale in self.leaves().skip(1) {
-            let origin = origin_of(scope, &scale.place.space);
-            let one = scale_for(scope, scale, &origin, &scale.place.space, Guard::Checked);
+            let origin = origin_of(scope, &scale.placement().space);
+            let one = scale_for(
+                scope,
+                scale,
+                &origin,
+                &scale.placement().space,
+                Guard::Checked,
+            );
             scaled = MulExpand::__expand_mul_method(scaled, scope, one);
         }
         scaled
@@ -326,9 +332,9 @@ impl FactorExpand {
         dimension: Dimension,
         place: &dyn Fn(&TileExpand) -> TileExpand,
     ) -> FactorExpand {
-        self.mapped(|scale| match scale.place.space.contains(dimension) {
+        self.mapped(|scale| match scale.placement().space.contains(dimension) {
             true => place(scale),
-            false => scale.with_factor(scale.factor.spanning(dimension, place)),
+            false => scale.with_factor(scale.carried_scales().spanning(dimension, place)),
         })
     }
 
@@ -362,15 +368,21 @@ impl FactorExpand {
             let projection = scale.clone().__expand_projection_method(scope);
             assert!(
                 scale
-                    .place
+                    .placement()
                     .space
                     .dimensions()
                     .all(|dimension| !projection.addresses(dimension)),
                 "Factor::whole: a scale that varies across the output is applied where the output \
                  is written through memory, not on the sum's fragments"
             );
-            let origin = origin_of(scope, &scale.place.space);
-            let one = scale_for(scope, scale, &origin, &scale.place.space, Guard::Checked);
+            let origin = origin_of(scope, &scale.placement().space);
+            let one = scale_for(
+                scope,
+                scale,
+                &origin,
+                &scale.placement().space,
+                Guard::Checked,
+            );
             product = MulExpand::__expand_mul_method(product, scope, one);
         }
         product
@@ -402,7 +414,7 @@ impl FactorExpand {
         let Some(inner) = self.leaves().next() else {
             return false;
         };
-        let in_memory = matches!(inner.kind, TileKindExpand::Memory(_));
+        let in_memory = matches!(inner.kind(), TileKindExpand::Memory(_));
         let packed = matches!(
             inner.clone().__expand_packing_method(scope),
             Packing::Packed { .. }
@@ -412,7 +424,7 @@ impl FactorExpand {
         let coarse_is_whole = self.leaves().skip(1).all(|scale| {
             let projection = scale.clone().__expand_projection_method(scope);
             !scale
-                .place
+                .placement()
                 .space
                 .dimensions()
                 .any(|dimension| projection.addresses(dimension))
@@ -502,7 +514,7 @@ impl FactorExpand {
         let scale = self.beside();
         vec![StageOperand {
             delivery: scale.clone().__expand_delivery_method(scope),
-            space: scale.place.space.clone(),
+            space: scale.placement().space.clone(),
             keys: Vec::new(),
         }]
     }
@@ -568,7 +580,7 @@ pub fn write_scales_for<N: Size>(
 
 #[cube]
 pub fn write_scales<N: Size>(this: &mut Tile, start: &Coords<u32>, scales: Vector<f32, N>) {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let load = this.vector_tile();
     let n = N::value();
     comptime!(assert!(
@@ -580,7 +592,7 @@ pub fn write_scales<N: Size>(this: &mut Tile, start: &Coords<u32>, scales: Vecto
     let packing = this.packing();
     match comptime!(packing) {
         Packing::Plain | Packing::Words { .. } => {
-            let define!(Stored) = this.element;
+            let define!(Stored) = this.element();
             let mut out = this.nd_mut::<Stored, N>();
             out.write(at, Vector::<Stored, N>::cast_from(scales));
         }
@@ -769,7 +781,7 @@ impl AsMutExpand for FactorExpand {
 fn fp8_format(scope: &Scope, scale: &TileExpand) -> Option<Fp8Format> {
     match scale.clone().__expand_packing_method(scope) {
         Packing::Packed { field } => field.fp8(),
-        Packing::Plain => match scale.element {
+        Packing::Plain => match scale.element() {
             ElemType::Float(kind) => Field::of_float(kind).fp8(),
             _ => None,
         },

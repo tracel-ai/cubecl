@@ -20,8 +20,10 @@ impl MmaData {
         let n = comptime!(self.n);
         let io = comptime!(self.io);
         let operands = comptime!(self.operands);
-        let (lhs_layout, rhs_layout) =
-            comptime!(window_layouts(&lhs.place.space, &rhs.place.space));
+        let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+            &lhs.placement().space,
+            &rhs.placement().space
+        ));
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
         let rhs_io = comptime!(MmaIo {
@@ -80,7 +82,7 @@ pub fn mma_operand<T: Numeric>(
     #[comptime] operands: MmaOperands,
     #[comptime] load: DeepLoad,
 ) -> MmaData {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlaneTile(tile) => match tile {
             PlaneTile::Mma(data) => match &data.fragment {
                 // A left factor held as an accumulator, a run of one.

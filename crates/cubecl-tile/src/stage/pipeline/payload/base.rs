@@ -89,11 +89,11 @@ pub(crate) fn stage_one(operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
         spec.contracted,
     );
     let stage = Tile::new::<Staged>(
-        stage.kind,
+        stage.kind().clone(),
         comptime!(Placement::new(
-            stage.place.space.clone(),
+            stage.placement().space.clone(),
             spec.depth,
-            operand.place.levels.clone()
+            operand.placement().levels.clone()
         )),
     );
     stage.with_scales_staged(operand, comptime!(spec))

@@ -76,7 +76,7 @@ impl Lines {
         #[comptime] level: &Level,
         #[comptime] read: UnitRead,
     ) -> Lines {
-        let loaded = comptime!(level.child(&operand.place.space));
+        let loaded = comptime!(level.child(&operand.placement().space));
         let rank = loaded.rank();
         let line = loaded.extent_at(rank - 1);
         let projection = operand.projection();
@@ -86,7 +86,7 @@ impl Lines {
         ));
         let (strides, lines) = comptime!(Lines::line_strides(&loaded, &projection));
         let packing = operand.packing();
-        let served = comptime!(operand.element);
+        let served = comptime!(operand.element());
         let field = comptime!(match packing {
             Packing::Packed { field } => field,
             Packing::Plain | Packing::Words { .. } => match served {
@@ -107,7 +107,10 @@ impl Lines {
         let window = match read {
             UnitRead::Shuffle => ComptimeOption::new_None(),
             UnitRead::PlaneShared => {
-                let planes = comptime!(plane_windows(&operand.place.space, &operand.place.levels));
+                let planes = comptime!(plane_windows(
+                    &operand.placement().space,
+                    &operand.placement().levels
+                ));
                 let cells = lines * words;
                 let start = PLANE_POS.cast::<usize>() * cells;
                 let end = start + cells;

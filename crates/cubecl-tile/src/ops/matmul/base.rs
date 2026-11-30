@@ -14,7 +14,7 @@ pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     if comptime!(in_memory) {
         // A clone holds the same window: reading it reads `this`.
         let acc = this.clone();
-        let contraction = match &acc.kind {
+        let contraction = match &acc.kind() {
             TileKind::Memory(g) => g.stated_contraction(),
             TileKind::PlaneTile(_)
             | TileKind::PlanePartition(_)
@@ -26,7 +26,7 @@ pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
         };
         let semiring = contraction.semiring;
         let init_from = this.request_init_from(comptime!(InitFrom::Identity));
-        let define!(Served) = this.element;
+        let define!(Served) = this.element();
         match comptime!(init_from) {
             InitFrom::Identity => {}
             InitFrom::Cell => this.init_identity::<Served>(comptime!(semiring.add())),
@@ -47,16 +47,23 @@ pub fn dequantized(this: &Tile, operand: &Tile, #[comptime] element: ElemType) -
     if comptime!(!decodes || mma) {
         operand.clone()
     } else {
-        let out = comptime!(this.place.space.clone());
-        let own = comptime!(operand.place.space.clone());
+        let out = comptime!(this.placement().space.clone());
+        let own = comptime!(operand.placement().space.clone());
         let define!(Target) = element;
-        match &this.kind {
+        match &this.kind() {
             TileKind::PlanePartition(partition) => {
                 let grid = partition.grid();
                 let fragment = partition.frags.index(0usize).instruction();
                 // A manual-mma sum returned above: this one's fragments are the fragment API's,
                 // which load no deeper than their instruction.
-                match comptime!(Descent::of(grid, fragment, false, &this.place, &own, &own)) {
+                match comptime!(Descent::of(
+                    grid,
+                    fragment,
+                    false,
+                    &this.placement(),
+                    &own,
+                    &own
+                )) {
                     Descent::Here => {
                         fragment_for::<Target>(operand, &partition.at(0usize, 0usize), &out)
                     }
@@ -96,7 +103,7 @@ pub fn dequantized(this: &Tile, operand: &Tile, #[comptime] element: ElemType) -
 /// This operand as the fragment the one-fragment `acc`'s leaf loads it into, at `T`.
 #[cube]
 fn fragment_for<T: Numeric>(this: &Tile, acc: &PlaneTile, #[comptime] out: &Space) -> Tile {
-    let own = comptime!(this.place.space.clone());
+    let own = comptime!(this.placement().space.clone());
     let side = comptime!(Side::of(&own, out));
     let ident = comptime!(match side {
         Side::Lhs => MatrixIdent::A,
@@ -125,7 +132,7 @@ fn fragment_for<T: Numeric>(this: &Tile, acc: &PlaneTile, #[comptime] out: &Spac
     };
     Tile::new::<T>(
         TileKind::new_PlaneTile(fragment),
-        comptime!(this.place.clone()),
+        comptime!(this.placement().clone()),
     )
 }
 
@@ -140,8 +147,8 @@ fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     let mma = contracts_through_mma(&*this);
     let cmma = contracts_through_cmma(&*this);
     let reversed = comptime!({
-        let lhs_side = Side::of(&lhs.place.space, &this.place.space);
-        let rhs_side = Side::of(&rhs.place.space, &this.place.space);
+        let lhs_side = Side::of(&lhs.placement().space, &this.placement().space);
+        let rhs_side = Side::of(&rhs.placement().space, &this.placement().space);
         lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
     });
     if reversed {
@@ -159,9 +166,9 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     // The manual-mma instruction takes its factors by position.
     if comptime!(mma) {
         comptime!(Side::refuse_misplaced(
-            &lhs.place.space,
-            &rhs.place.space,
-            &this.place.space
+            &lhs.placement().space,
+            &rhs.placement().space,
+            &this.placement().space
         ));
     }
     let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
@@ -176,16 +183,16 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
                 _ => (lhs_read, rhs_read),
             }
         );
-    let define!(Served) = this.element;
-    let define!(Lhs) = comptime!(if stored { lhs.element } else { lhs_read });
-    let define!(Rhs) = comptime!(if stored { rhs.element } else { rhs_read });
+    let define!(Served) = this.element();
+    let define!(Lhs) = comptime!(if stored { lhs.element() } else { lhs_read });
+    let define!(Rhs) = comptime!(if stored { rhs.element() } else { rhs_read });
     Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs)
 }
 
 /// Whether this accumulator's fragments contract through the vendor's fragment API.
 #[cube]
 fn contracts_through_cmma(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlaneTile(tile) => {
             let instruction = tile.instruction();
             comptime!(instruction == Instruction::Cmma)
@@ -204,7 +211,7 @@ fn contracts_through_cmma(this: &Tile) -> comptime_type!(bool) {
 /// Whether this accumulator's fragments contract through the device's manual MMA.
 #[cube]
 fn contracts_through_mma(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlaneTile(tile) => tile.contracts_through_mma(),
         TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).contracts_through_mma(),
         TileKind::Memory(_)
@@ -218,7 +225,7 @@ fn contracts_through_mma(this: &Tile) -> comptime_type!(bool) {
 /// window decodes them.
 #[cube]
 fn reads_codes_as_stored(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlaneTile(tile) => tile.reads_codes_as_stored(),
         TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reads_codes_as_stored(),
         TileKind::Memory(_)
@@ -232,7 +239,7 @@ fn reads_codes_as_stored(this: &Tile) -> comptime_type!(bool) {
 pub fn reset(this: &mut Tile) {
     // A clone holds the same fragments: reading it reads `this`.
     let acc = this.clone();
-    let semiring = match &acc.kind {
+    let semiring = match &acc.kind() {
         TileKind::PlaneTile(t) => t.semiring(),
         TileKind::PlanePartition(p) => p.at(0usize, 0usize).semiring(),
         TileKind::Memory(_)
@@ -242,14 +249,14 @@ pub fn reset(this: &mut Tile) {
             panic!("Tile::reset: only a plane-resident accumulator has an identity to return to")
         }
     };
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     this.init_identity::<Served>(comptime!(semiring.add()));
 }
 
 #[cube]
 pub fn commit(this: &Tile) -> Pending<()> {
-    let define!(Served) = this.element;
-    match &this.kind {
+    let define!(Served) = this.element();
+    match &this.kind() {
         TileKind::PlanePartition(p) => p.fragment().commit::<Served>(),
         TileKind::PlaneTile(t) => t.commit::<Served>(),
         TileKind::Memory(_)
@@ -267,16 +274,16 @@ pub fn accumulating(
     #[comptime] matmul: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) -> Tile {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(g) => {
             let mut g = g.clone();
             g.set_contraction(comptime!(WindowContraction { matmul, semiring }));
-            Tile {
-                kind: TileKind::new_Memory(g),
-                factor: this.factor.clone(),
-                place: comptime!(this.place.clone()),
-                element: comptime!(this.element),
-            }
+            Tile::from_parts(
+                TileKind::new_Memory(g),
+                this.carried_scales().clone(),
+                comptime!(this.placement().clone()),
+                comptime!(this.element()),
+            )
         }
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -300,8 +307,10 @@ impl PlaneTile {
     ) {
         match self {
             PlaneTile::Cmma(d) => {
-                let (lhs_window, rhs_window) =
-                    comptime!(window_layouts(&lhs.place.space, &rhs.place.space));
+                let (lhs_window, rhs_window) = comptime!(window_layouts(
+                    &lhs.placement().space,
+                    &rhs.placement().space
+                ));
                 let lhs_along_m = read_col_major(lhs, lhs_window);
                 let rhs_along_k = read_col_major(rhs, rhs_window);
                 strided_2d(lhs, rhs, out, lhs_along_m, rhs_along_k);
@@ -318,7 +327,7 @@ impl PlaneTile {
                 // A left factor held as a run of accumulators along the contraction is as deep as
                 // the run, one instruction a call ([`accumulators_as_a`]); every other factor
                 // contracts at the leaf the accumulator was opened at.
-                let run = match &lhs.kind {
+                let run = match &lhs.kind() {
                     TileKind::PlanePartition(_) => comptime!(true),
                     TileKind::PlaneTile(_)
                     | TileKind::Memory(_)
@@ -328,7 +337,7 @@ impl PlaneTile {
                 };
                 let (m, n) = comptime!((d.m, d.n));
                 let k = comptime!(match run {
-                    true => lhs.place.space.contracted_extent(out),
+                    true => lhs.placement().space.contracted_extent(out),
                     false => d.k,
                 });
                 let form = comptime!(d.operands.block_scaled());
@@ -355,7 +364,7 @@ impl PlaneTile {
                 rhs.refuse_factor("PlaneTile::Wgmma");
                 d.mma::<E, EL, ER>(lhs, rhs, out)
             }
-            PlaneTile::Registers(d) => match &lhs.kind {
+            PlaneTile::Registers(d) => match &lhs.kind() {
                 TileKind::PlaneTile(block) => match block {
                     PlaneTile::Registers(block) => d.mma_block::<E, EL, ER>(block, rhs),
                     PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => panic!(
@@ -373,9 +382,11 @@ impl PlaneTile {
                 | TileKind::Procedural(_)
                 | TileKind::Lines(_) => {
                     let rhs_along_k = comptime!(
-                        lhs.place
-                            .space
-                            .contains(rhs.place.space.dimension_at(rhs.place.space.rank() - 1))
+                        lhs.placement().space.contains(
+                            rhs.placement()
+                                .space
+                                .dimension_at(rhs.placement().space.rank() - 1)
+                        )
                     );
                     // A register block reads its lhs along `k`.
                     strided_2d(lhs, rhs, out, false, rhs_along_k);
@@ -398,19 +409,20 @@ fn strided_2d(
     let lhs_gathered = lhs.gathered();
     let rhs_gathered = rhs.gathered();
     let flat = comptime!({
-        let kc = Space::merge(&[&lhs.place.space, &rhs.place.space]).contracted_extent(out);
-        let dimensions = MatrixDimensions::accumulator(out, &lhs.place.space);
+        let kc =
+            Space::merge(&[&lhs.placement().space, &rhs.placement().space]).contracted_extent(out);
+        let dimensions = MatrixDimensions::accumulator(out, &lhs.placement().space);
         let cols = dimensions.cols(out);
         let rhs_matrix = if rhs_along_k {
-            MatrixDimensions::new(&rhs.place.space, cols, kc)
+            MatrixDimensions::new(&rhs.placement().space, cols, kc)
         } else {
-            MatrixDimensions::new(&rhs.place.space, kc, cols)
+            MatrixDimensions::new(&rhs.placement().space, kc, cols)
         };
         let rows = dimensions.rows(out);
         let lhs_matrix = if lhs_along_m {
-            MatrixDimensions::new(&lhs.place.space, kc, rows)
+            MatrixDimensions::new(&lhs.placement().space, kc, rows)
         } else {
-            MatrixDimensions::new(&lhs.place.space, rows, kc)
+            MatrixDimensions::new(&lhs.placement().space, rows, kc)
         };
         lhs_matrix.is_ok() && rhs_matrix.is_ok()
     });
@@ -420,8 +432,8 @@ fn strided_2d(
          operand; a gather, or a contraction these dimensions give no edge for, needs the manual-mma \
          leaf, or an unpromoted Gmem/Smem accumulator, whose software instruction is the \
          `memory` arm of `Descent::contract`: {:?} · {:?} into {out:?}",
-        lhs.place.space,
-        rhs.place.space
+        lhs.placement().space,
+        rhs.placement().space
     ));
 }
 
@@ -430,7 +442,7 @@ fn strided_2d(
 /// column-major; a gmem factor never does.
 #[cube]
 fn read_col_major(factor: &Tile, #[comptime] window: MatrixLayout) -> comptime_type!(bool) {
-    match &factor.kind {
+    match &factor.kind() {
         TileKind::PlaneTile(t) => match t {
             PlaneTile::Cmma(d) => comptime!(d.layout == MatrixLayout::ColMajor),
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
@@ -449,10 +461,10 @@ fn read_col_major(factor: &Tile, #[comptime] window: MatrixLayout) -> comptime_t
 #[cube]
 fn flattened_k(lhs: &Tile, rhs: &Tile, #[comptime] out: &Space) {
     comptime!(assert!(
-        Space::contraction_agrees(&lhs.place.space, &rhs.place.space, out),
+        Space::contraction_agrees(&lhs.placement().space, &rhs.placement().space, out),
         "mma: the operands list their contracted dimensions in different orders ({:?} against {:?}), \
          so their `k` edges do not line up",
-        lhs.place.space.difference(out),
-        rhs.place.space.difference(out)
+        lhs.placement().space.difference(out),
+        rhs.placement().space.difference(out)
     ));
 }

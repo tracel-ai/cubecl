@@ -56,7 +56,7 @@ impl<O: Float, W: Size> Decoded<O, W> {
 
 #[cube]
 pub fn decoded<O: Float, W: Size>(this: &Tile) -> Decoded<O, W> {
-    let (packing, scaled) = (this.packing(), this.factor.scaled());
+    let (packing, scaled) = (this.packing(), this.carried_scales().scaled());
     comptime!(assert!(
         !packing.as_stored() || !scaled,
         "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
@@ -75,7 +75,7 @@ fn read_plain_line<O: Float, W: Size>(
     line: usize,
     #[comptime] guard: Guard,
 ) -> Vector<O, W> {
-    let space = comptime!(window.place.space.clone());
+    let space = comptime!(window.placement().space.clone());
     let lines = space.extent_at(space.rank() - 1) / W::value();
     let values = window.flat::<O, W>();
     match guard {
@@ -95,7 +95,7 @@ fn read_packed_line<O: Float, W: Size>(
     line: usize,
     #[comptime] guard: Guard,
 ) -> Vector<O, W> {
-    let space = comptime!(window.place.space.clone());
+    let space = comptime!(window.placement().space.clone());
     let rank = space.rank();
     let along = space.dimension_at(rank - 1);
     let packing = window.packing();
@@ -113,7 +113,7 @@ fn read_packed_line<O: Float, W: Size>(
          {:?}. Bind it one word wide",
         load.extents()
     ));
-    let varies = window.factor.varies_along(comptime!(along));
+    let varies = window.carried_scales().varies_along(comptime!(along));
     comptime!(assert!(
         width == 1 || !varies,
         "Tile::decoded: a {width}-wide line runs along {along:?}, which the scales vary along, so \
@@ -125,7 +125,7 @@ fn read_packed_line<O: Float, W: Size>(
     let size!(NF) = fields;
     let mem = window.mem("Tile::decoded");
     let looks_up = mem.codebook.present();
-    let scaled = window.factor.scaled();
+    let scaled = window.carried_scales().scaled();
     let words = window.nd_words::<Const<1>>(guard);
     // The row's coordinates, every dimension but the innermost; then where the line starts along
     // it.
@@ -172,7 +172,9 @@ fn read_packed_line<O: Float, W: Size>(
         }
     }
     if comptime!(scaled) {
-        let scale = window.factor.at_coords(&first, space.clone(), guard);
+        let scale = window
+            .carried_scales()
+            .at_coords(&first, space.clone(), guard);
         values *= Vector::<f32, W>::cast_from(scale);
     }
     Vector::<O, W>::cast_from(values)

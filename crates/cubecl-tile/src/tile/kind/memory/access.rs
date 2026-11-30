@@ -27,7 +27,7 @@ pub fn view<T: Numeric, W: Size>(this: &Tile) -> View<'_, Vector<T, W>, CoordsDy
 
 #[cube]
 pub fn fetched_scalars(this: &Tile) -> comptime_type!(Option<usize>) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(m) => m.fetched_scalars(),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -45,7 +45,7 @@ pub fn free_stage(this: &Tile) {
 
 #[cube]
 pub fn fetch_from<T: Numeric, W: Size>(this: &Tile, src: &Tile, fetched: &mut Array<Vector<T, W>>) {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     this.mem("fetch_from")
         .fetch_straight(src.mem("fetch_from"), &space, fetched);
 }

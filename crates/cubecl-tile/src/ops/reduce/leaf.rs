@@ -44,7 +44,7 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     lift: f32,
     #[comptime] placed: bool,
 ) {
-    let in_space = comptime!(input.place.space.clone());
+    let in_space = comptime!(input.placement().space.clone());
     let vw = input.vector_size();
     let layout = comptime!(ReduceLayout::new(&in_space, acc_space));
     let total_acc = layout.total_acc;
@@ -71,7 +71,7 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
             acc_space,
             &layout,
             &acc_coords,
-            &input.factor,
+            &input.carried_scales(),
             lift,
             placed,
             vw,
@@ -113,7 +113,7 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
     lift: f32,
     #[comptime] placed: bool,
 ) {
-    let in_space = comptime!(input.place.space.clone());
+    let in_space = comptime!(input.placement().space.clone());
     let vw = input.vector_size();
     let layout = comptime!(ReduceLayout::new(&in_space, acc_space));
     let total_acc = layout.total_acc;
@@ -145,7 +145,7 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
                 acc_space,
                 &layout,
                 &acc_coords,
-                &input.factor,
+                &input.carried_scales(),
                 lift,
                 placed,
                 vw,
@@ -416,7 +416,7 @@ pub(crate) fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     rhs: &Tile,
     #[comptime] acc_space: &Space,
 ) -> Array<E> {
-    let in_space = comptime!(lhs.place.space.clone());
+    let in_space = comptime!(lhs.placement().space.clone());
     let vw = lhs.vector_size();
     let layout = comptime!(ReduceLayout::new(&in_space, acc_space));
     let total_acc = layout.total_acc;

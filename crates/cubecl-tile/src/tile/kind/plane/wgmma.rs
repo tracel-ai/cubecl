@@ -66,19 +66,21 @@ impl WgmmaData {
         #[comptime] out: &Space,
     ) {
         comptime!(assert_operands_fit(
-            &lhs.place.space,
-            &rhs.place.space,
+            &lhs.placement().space,
+            &rhs.placement().space,
             out,
             self.n
         ));
-        let (lhs_layout, rhs_layout) =
-            comptime!(window_layouts(&lhs.place.space, &rhs.place.space));
+        let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+            &lhs.placement().space,
+            &rhs.placement().space
+        ));
         comptime!(assert!(
             lhs_layout == MatrixLayout::RowMajor && rhs_layout == MatrixLayout::ColMajor,
             "WgmmaData::mma: a plane group MMA reads both operands K-major here, the lhs \
              `{{m, k}}` and the rhs `{{n, k}}`; stage them so"
         ));
-        let k = comptime!(trailing_extent(&lhs.place.space));
+        let k = comptime!(trailing_extent(&lhs.placement().space));
         let elem_size = L::size().comptime();
         let k_step = comptime!(WgmmaTileLayout::k_step(elem_size));
         comptime!(assert!(

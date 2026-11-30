@@ -43,8 +43,8 @@ pub fn smem_slots_accumulation<A: Numeric>(
     this: &Tile,
     #[comptime] writers: usize,
 ) -> SmemSlotsAccumulation<A> {
-    let define!(Served) = this.element;
-    let space = comptime!(this.place.space.clone());
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
     let width = this.vector_size();
     let size!(W) = width;
     let form = comptime!(StageForm::dense(
@@ -85,7 +85,7 @@ pub fn smem_slots_accumulation<A: Numeric>(
 impl<A: Numeric> SmemSlotsAccumulation<A> {
     /// The sink `writer` drains into: its own slot, each cell it is handed replaced.
     fn sink(&self, writer: usize) -> Tile {
-        let space = comptime!(self.like.place.space.clone());
+        let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
         let size!(W) = width;
         let form = comptime!(StageForm::dense(

@@ -33,13 +33,15 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     // One value at a time along the contraction, the rhs reads as no matrix: the N-D nest
     // addresses it at the cell.
     let rhs_along_k = comptime!(
-        lhs.place
-            .space
-            .contains(rhs.place.space.dimension_at(rhs.place.space.rank() - 1))
+        lhs.placement().space.contains(
+            rhs.placement()
+                .space
+                .dimension_at(rhs.placement().space.rank() - 1)
+        )
     );
     let contracted_per_step = comptime!(contracted_per_step(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         space,
         lw,
         rw,
@@ -48,8 +50,8 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     // Several contracted dimensions still form one `k` edge when an operand carries them as one
     // run.
     let shape = comptime!(ContractShape::new(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         space.clone(),
         contracted_per_step,
         lw,
@@ -58,7 +60,7 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     ));
     let flat = comptime!(
         shape
-            .matrix_dimensions(&lhs.place.space, &rhs.place.space)
+            .matrix_dimensions(&lhs.placement().space, &rhs.placement().space)
             .is_some()
     );
     let nd = comptime!(

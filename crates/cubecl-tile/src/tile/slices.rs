@@ -44,14 +44,14 @@ pub struct DimensionSlices {
 
 #[cube]
 pub fn along(this: &Tile, #[comptime] dimension: Dimension) -> DimensionSlices {
-    let holder = comptime!(this.place.holder());
-    let space = comptime!(this.place.space.clone());
+    let holder = comptime!(this.placement().holder());
+    let space = comptime!(this.placement().space.clone());
     comptime!(assert!(
         space.dimension_at(space.rank() - 1) == dimension,
         "Tile::along: a slice runs along the tile's innermost dimension, and {dimension:?} is not the \
          innermost of {space:?}"
     ));
-    let kind = match &this.kind {
+    let kind = match &this.kind() {
         TileKind::PlanePartition(partition) => partition.slices(),
         TileKind::PlaneTile(tile) => tile.slices(),
         TileKind::Memory(window) => {
@@ -76,9 +76,9 @@ pub fn along(this: &Tile, #[comptime] dimension: Dimension) -> DimensionSlices {
 
 #[cube]
 pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
-    let define!(Served) = this.element;
-    let every = comptime!(this.place.space.slices_along(dimension));
-    match &this.kind {
+    let define!(Served) = this.element();
+    let every = comptime!(this.placement().space.slices_along(dimension));
+    match &this.kind() {
         TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
             PlaneTile::Mma(fragment) => {
                 let rows = fragment.rows_per_unit::<Served>();
@@ -250,8 +250,8 @@ impl DimensionSlices {
     /// a row's or a column's, so a walk owned by the keys keeps its scores in registers.
     pub fn probabilities<E: Float>(&mut self, scale: E, bias: &Tile, logsumexp: &Tile) {
         let recipe = bias.recipe();
-        let broadcast = comptime!(Broadcast::new(&self.space, &logsumexp.place.space));
-        let count = comptime!(logsumexp.place.space.cells());
+        let broadcast = comptime!(Broadcast::new(&self.space, &logsumexp.placement().space));
+        let count = comptime!(logsumexp.placement().space.cells());
         match &mut self.kind {
             DimensionSlicesKind::Registers(block) => block.probabilities_along::<E>(
                 scale,
@@ -304,8 +304,8 @@ impl DimensionSlices {
             probabilities.dimension,
             probabilities.space
         ));
-        let broadcast = comptime!(Broadcast::new(&self.space, &delta.place.space));
-        let count = comptime!(delta.place.space.cells());
+        let broadcast = comptime!(Broadcast::new(&self.space, &delta.placement().space));
+        let count = comptime!(delta.placement().space.cells());
         match (&mut self.kind, &probabilities.kind) {
             (
                 DimensionSlicesKind::Registers(block),
@@ -353,16 +353,16 @@ impl DimensionSlices {
     /// before the window is read.
     pub(crate) fn store_held<E: Float>(&self, values: &Array<E>, window: &mut Tile) {
         comptime!(assert!(
-            window.place.holder() == ComputeScope::Plane
-                && window.place.space.cells() == self.space.slices_along(self.dimension),
+            window.placement().holder() == ComputeScope::Plane
+                && window.placement().space.cells() == self.space.slices_along(self.dimension),
             "DimensionSlices::store_held: a plane's window of one cell for each of the {} slices of \
              {:?}, not {:?} held by {:?}",
             self.space.slices_along(self.dimension),
             self.space,
-            window.place.space,
-            window.place.holder()
+            window.placement().space,
+            window.placement().holder()
         ));
-        match &mut window.kind {
+        match window.kind_mut() {
             TileKind::Memory(memory) => self.store_held_in::<E>(values, memory),
             TileKind::PlanePartition(_)
             | TileKind::PlaneTile(_)

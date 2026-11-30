@@ -330,7 +330,7 @@ impl LaneRun {
         let registers_per_step = def.vectors_per_lane(ident);
         let cells_per_register = def.vector_size(ident);
         let map = LaneMap::new(m, n, depth);
-        let space = comptime!(&src.place.space);
+        let space = comptime!(&src.placement().space);
         comptime!({
             let map = map.expect("lane_runs_decline admits a target with a lane map alone");
             let cells = space
@@ -459,7 +459,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] run: LaneRun,
 ) {
-    let space = comptime!(src.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
     let dimensions = comptime!(
         MatrixDimensions::new(&space, run.rows, run.k).unwrap_or_else(|no| {
             panic!(

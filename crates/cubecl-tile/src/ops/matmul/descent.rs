@@ -97,30 +97,30 @@ fn steps_contraction_only(acc: &Placement) -> bool {
 impl Descent {
     /// The descent a contraction into `acc` takes.
     pub(crate) fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
-        match &acc.kind {
+        match &acc.kind() {
             TileKind::PlanePartition(p) => {
                 let grid = p.grid();
                 let fragment = p.frags.index(0usize).instruction();
-                let loads_deep = fragment_loads_deep(fragment, lhs.element);
+                let loads_deep = fragment_loads_deep(fragment, lhs.element());
                 comptime!(Descent::of(
                     grid,
                     fragment,
                     loads_deep,
-                    &acc.place,
-                    &lhs.place.space,
-                    &rhs.place.space
+                    &acc.placement(),
+                    &lhs.placement().space,
+                    &rhs.placement().space
                 ))
             }
             TileKind::PlaneTile(t) => {
                 let fragment = t.instruction();
-                let loads_deep = fragment_loads_deep(fragment, lhs.element);
+                let loads_deep = fragment_loads_deep(fragment, lhs.element());
                 comptime!(Descent::of(
                     None,
                     fragment,
                     loads_deep,
-                    &acc.place,
-                    &lhs.place.space,
-                    &rhs.place.space
+                    &acc.placement(),
+                    &lhs.placement().space,
+                    &rhs.placement().space
                 ))
             }
             TileKind::Memory(_)
@@ -158,25 +158,25 @@ impl Descent {
         rhs: &Tile,
         #[comptime] instruction: Instruction,
     ) {
-        let out = comptime!(acc.place.space.clone());
+        let out = comptime!(acc.placement().space.clone());
         let lhs = lhs.landed_for::<Lhs>(comptime!(Side::Lhs), &out, instruction);
         let rhs = rhs.landed_for::<Rhs>(comptime!(Side::Rhs), &out, instruction);
         let operands = comptime!(Space::merge(&[
-            &acc.place.space,
-            &lhs.place.space,
-            &rhs.place.space
+            &acc.placement().space,
+            &lhs.placement().space,
+            &rhs.placement().space
         ]));
         let space = witnessed_space(&operands, acc, &lhs, &rhs);
         let walk = Region::rooted(
             &space,
-            comptime!(acc.place.levels.clone()),
-            comptime!(acc.place.depth),
+            comptime!(acc.placement().levels.clone()),
+            comptime!(acc.placement().depth),
         )
         .walk();
         // A level that steps the contraction alone, over operands in memory, only offsets their
         // windows and never picks a fragment of the sum: one rolled loop, so a deep walk is not
         // expanded step by step.
-        let contraction_only = comptime!(steps_contraction_only(&acc.place));
+        let contraction_only = comptime!(steps_contraction_only(&acc.placement()));
         let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
         let walk = if comptime!(contraction_only && lhs_memory && rhs_memory) {
             walk
@@ -214,8 +214,8 @@ impl Descent {
     /// [`Descent::Here`]: `acc += lhs · rhs` into the one fragment or block `acc` holds, or the
     /// memory window it is.
     fn here<E: Numeric, Lhs: Numeric, Rhs: Numeric>(acc: &mut Tile, lhs: &Tile, rhs: &Tile) {
-        let space = comptime!(acc.place.space.clone());
-        let tile_kind = &mut acc.kind;
+        let space = comptime!(acc.placement().space.clone());
+        let tile_kind = acc.kind_mut();
         match tile_kind {
             TileKind::PlaneTile(t) => t.mma::<E, Lhs, Rhs>(lhs, rhs, &space),
             TileKind::PlanePartition(p) => {

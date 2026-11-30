@@ -51,10 +51,10 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
     let (load, lands) = (src.vector_tile(), this.vector_tile());
     let vw = comptime!(lands.values());
     let size!(VW) = vw;
-    let space = comptime!(src.place.space.clone());
-    let dst = comptime!(this.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
+    let dst = comptime!(this.placement().space.clone());
     let along = dst.dimension_at(dst.rank() - 1);
-    let varies = src.factor.varies_along(comptime!(along));
+    let varies = src.carried_scales().varies_along(comptime!(along));
     comptime!(check_scaled_copy(
         "Tile::dequantize_from",
         &space,
@@ -64,7 +64,7 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
         varies
     ));
     // A window its holder shares is the holder's units' to fill, as a plain copy's is.
-    let holder = comptime!(this.place.holder());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.counts(&space).iter().product::<usize>());
@@ -96,7 +96,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let load = this.vector_tile();
     let (sw, vw) = comptime!((load.values(), lands.values()));
     let stored_as = this.packing();
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let mem = this.mem("Tile::dequantize_from");
     let start = load.start(line, &space);
     let held = stored.read(load.index(&start, &space));
@@ -114,7 +114,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     for s in 0..scales {
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
         let decode = ScaledDecode::under::<O>(
-            this.factor
+            this.carried_scales()
                 .at_coords(&first, space.clone(), comptime!(Guard::Checked)),
             through_products,
         );
@@ -139,8 +139,8 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 #[cube]
 fn scales_per_load(this: &Tile, #[comptime] lands: VectorTile) -> comptime_type!(usize) {
     let load = this.vector_tile();
-    let space = comptime!(this.place.space.clone());
-    let shared = this.factor.broadcasts_over(&load, space);
+    let space = comptime!(this.placement().space.clone());
+    let shared = this.carried_scales().broadcasts_over(&load, space);
     comptime!(match shared {
         true => 1,
         false => load.values() / lands.values(),
@@ -292,12 +292,12 @@ pub fn decoded_fetch_turns(this: &Tile, src: &Tile) -> comptime_type!(Option<usi
     let packing = src.packing();
     let delivery = src.delivery();
     let (load, lands) = (src.vector_tile(), this.vector_tile());
-    let holder = comptime!(this.place.holder());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
-    let stage = comptime!(this.place.space.clone());
+    let stage = comptime!(this.placement().space.clone());
     // The fetch holds each block scale's word as stored, so the block scales are packed words
     // and the only level of scales that varies within a region.
-    let as_words = src.factor.fetches_as_words();
+    let as_words = src.carried_scales().fetches_as_words();
     comptime!({
         // Counted off the stage: the walk asks before it windows the source to a region.
         let cells = stage.cells();
@@ -354,10 +354,10 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
     let (load, lands) = (src.vector_tile(), this.vector_tile());
     let (sw, vw) = comptime!((load.values(), lands.values()));
     let per_load = this.decoded_scales_per_load(src);
-    let space = comptime!(src.place.space.clone());
-    let dst = comptime!(this.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
+    let dst = comptime!(this.placement().space.clone());
     let along = dst.dimension_at(dst.rank() - 1);
-    let varies = src.factor.varies_along(comptime!(along));
+    let varies = src.carried_scales().varies_along(comptime!(along));
     comptime!(check_scaled_copy(
         "Tile::fetch_decoded_from",
         &space,
@@ -366,13 +366,13 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
         vw,
         varies
     ));
-    let inner = src.factor.innermost_scale();
+    let inner = src.carried_scales().innermost_scale();
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::fetch_decoded_from: a decoding fill fetched into registers should have a known \
          share"
     ));
-    let holder = comptime!(this.place.holder());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.counts(&space).iter().product::<usize>());
@@ -410,7 +410,7 @@ pub fn store_decoded<I: Numeric, WP: Size>(
     raw: &Array<Vector<I, WP>>,
     scales: &Array<u32>,
 ) {
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let define!(Source) = src.read_element();
     let lands = this.vector_tile();
     let size!(VW) = comptime!(lands.values());
@@ -429,18 +429,18 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let (load, lands) = (src.vector_tile(), this.vector_tile());
     let (sw, vw) = comptime!((load.values(), lands.values()));
     let per_load = this.decoded_scales_per_load(src);
-    let space = comptime!(src.place.space.clone());
-    let dst = comptime!(this.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
+    let dst = comptime!(this.placement().space.clone());
     let stored_as = src.packing();
     // Every scale outside the block scales, one value a region, as `Factor::at_coords`
     // multiplies them in after the innermost.
-    let inner = src.factor.innermost_scale();
-    let coarse = src.factor.coarse();
+    let inner = src.carried_scales().innermost_scale();
+    let coarse = src.carried_scales().coarse();
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::store_decoded: a decoding fill fetched into registers should have a known share"
     ));
-    let holder = comptime!(this.place.holder());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.counts(&space).iter().product::<usize>());

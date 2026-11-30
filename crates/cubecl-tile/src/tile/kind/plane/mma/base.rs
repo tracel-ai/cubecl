@@ -820,7 +820,11 @@ impl MmaData {
         let vector_layout = def.vector_layout(MatrixIdent::A);
         let served = src.vector_size();
         let width = comptime!(served);
-        let (rows, cols) = comptime!(covered_edges(&src.place.space, MatrixIdent::A, (m, k)));
+        let (rows, cols) = comptime!(covered_edges(
+            &src.placement().space,
+            MatrixIdent::A,
+            (m, k)
+        ));
         comptime!(assert!(
             layout == MatrixLayout::RowMajor
                 && vector_layout == layout
@@ -1000,7 +1004,7 @@ pub(crate) fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Num
     let shared = src.is_shared();
     let element = src.stage_element();
     let holds_served_values = comptime!(element.holds_values());
-    let whole = comptime!(covered_edges(&src.place.space, ident, edges) == edges);
+    let whole = comptime!(covered_edges(&src.placement().space, ident, edges) == edges);
     let stepped = src.rows_step_by_stride();
     let strided = comptime!(shared && !gathered && holds_served_values && whole && stepped);
     // Only a `B` reads its rows in another order than they lie.
@@ -1048,7 +1052,7 @@ fn ldmatrix_serves<T: Numeric>(
     let elem_size = T::size().comptime();
     let row_cells = comptime!(LDMATRIX_ROW_BYTES / elem_size);
     // `ldmatrix` reads every row of its matrices: a window covering fewer has none to give it.
-    let whole = comptime!(covered_edges(&src.place.space, ident, edges) == edges);
+    let whole = comptime!(covered_edges(&src.placement().space, ident, edges) == edges);
     comptime!(
         offered
             && shared
@@ -1080,7 +1084,7 @@ fn transposing_ldmatrix_b8_serves<T: Numeric>(
     let holds_served_values = comptime!(element.holds_values());
     let served = src.vector_size();
     let elem_size = T::size().comptime();
-    let whole = comptime!(covered_edges(&src.place.space, MatrixIdent::B, edges) == edges);
+    let whole = comptime!(covered_edges(&src.placement().space, MatrixIdent::B, edges) == edges);
     let (k, n) = comptime!(edges);
     comptime!(
         offered
@@ -1163,7 +1167,7 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
     let unit_id = UNIT_POS_PLANE;
     let served = src.vector_size();
     let width = comptime!(served as u32);
-    let rank = comptime!(src.place.space.rank());
+    let rank = comptime!(src.placement().space.rank());
     let (rows, cols) = comptime!(edges);
     let transposed = comptime!(match layout {
         MatrixLayout::RowMajor => false,
@@ -1172,7 +1176,7 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
             panic!("MmaData::load: a manual fragment load reads a row- or col-major window")
         }
     });
-    match &src.kind {
+    match &src.kind() {
         TileKind::Memory(m) => {
             let stride = m.row_stride_at(rank - 2);
             let row_cells = stride.constant();
@@ -1282,7 +1286,7 @@ fn load_manual<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric
     // A window may cover fewer of the fragment's rows (an `A`) or columns (a `B`) than the
     // fragment does, a decode's rows staged as they are: the units on cells past it read zeros
     // rather than past its buffer.
-    let (rows, cols) = comptime!(covered_edges(&src.place.space, ident, edges));
+    let (rows, cols) = comptime!(covered_edges(&src.placement().space, ident, edges));
     let short = comptime!((rows, cols) != edges);
     let transposed = comptime!(match layout {
         MatrixLayout::RowMajor => false,

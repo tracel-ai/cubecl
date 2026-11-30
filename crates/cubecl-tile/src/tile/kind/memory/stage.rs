@@ -317,8 +317,8 @@ impl Memory {
         // The bound is the buffer's extent: a region past it is one a masked write skips.
         let bound = extent.clone();
         let gmem_projection = form.positional.clone();
-        Tile {
-            kind: TileKind::new_Memory(Memory {
+        Tile::from_parts(
+            TileKind::new_Memory(Memory {
                 address: comptime!(AddressSpace::Shared),
                 store: Store::untiled(backing, vector_size, packing),
                 layout: BufferLayout {
@@ -352,10 +352,10 @@ impl Memory {
                 index: ComptimeOption::new_None(),
                 source_window: source,
             }),
-            factor: Factor::none(),
-            place: comptime!(Placement::new(space.clone(), 0usize, Vec::new())),
-            element: elem_type_of::<T>(),
-        }
+            Factor::none(),
+            comptime!(Placement::new(space.clone(), 0usize, Vec::new())),
+            elem_type_of::<T>(),
+        )
     }
 
     /// One plane's landing: a dense scalar stage over `space`, one window per plane in one buffer.

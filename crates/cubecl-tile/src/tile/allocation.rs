@@ -43,10 +43,10 @@ pub fn stage_for(
 
 #[cube]
 pub fn smem_box(this: &Tile) -> Tile {
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let units = this.units();
     Memory::smem_owned::<Served>(
-        &this.place.space,
+        &this.placement().space,
         1usize,
         comptime!(StageStorage::STRIDED),
         units,

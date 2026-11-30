@@ -6,8 +6,8 @@ use crate::*;
 
 #[cube]
 pub fn zero(this: &mut Tile) {
-    let define!(Served) = this.element;
-    match &mut this.kind {
+    let define!(Served) = this.element();
+    match this.kind_mut() {
         TileKind::Memory(d) => d.zero::<Served>(),
         TileKind::PlaneTile(t) => t.zero::<Served>(),
         TileKind::PlanePartition(p) => p.zero::<Served>(),
@@ -28,11 +28,11 @@ pub fn init_identity<S: Numeric>(this: &mut Tile, #[comptime] monoid: Monoid) {
 
 #[cube]
 pub fn scale_held(this: &mut Tile) {
-    let define!(Served) = this.element;
-    let space = comptime!(this.place.space.clone());
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
     let dimensions = sum_dimensions(&*this);
-    let mut scales = this.factor.of_cells(space, dimensions);
-    match &mut this.kind {
+    let mut scales = this.carried_scales().of_cells(space, dimensions);
+    match this.kind_mut() {
         TileKind::PlaneTile(tile) => tile.scale::<Served>(&mut scales, (0usize, 0usize)),
         TileKind::PlanePartition(grid) => grid.scale::<Served>(&mut scales),
         TileKind::Memory(_)
@@ -47,8 +47,8 @@ pub fn scale_held(this: &mut Tile) {
 /// The dimensions this accumulator's rows and columns lie along.
 #[cube]
 pub fn sum_dimensions(this: &Tile) -> comptime_type!(MatrixDimensions) {
-    let trailing = comptime!(MatrixDimensions::trailing(&this.place.space));
-    match &this.kind {
+    let trailing = comptime!(MatrixDimensions::trailing(&this.placement().space));
+    match &this.kind() {
         TileKind::PlaneTile(tile) => tile.sum_dimensions(trailing),
         TileKind::PlanePartition(grid) => grid.at(0usize, 0usize).sum_dimensions(trailing),
         TileKind::Memory(_)
@@ -60,10 +60,10 @@ pub fn sum_dimensions(this: &Tile) -> comptime_type!(MatrixDimensions) {
 
 #[cube]
 pub fn fragment_grid(this: &Tile) -> comptime_type!(((usize, usize), usize, usize)) {
-    let edges = comptime!(MatrixDimensions::edges(&this.place.space));
-    let rows = comptime!(this.place.space.extent_at(edges.row_split));
-    let cols = comptime!(this.place.space.extent_at(edges.col_split));
-    match &this.kind {
+    let edges = comptime!(MatrixDimensions::edges(&this.placement().space));
+    let rows = comptime!(this.placement().space.extent_at(edges.row_split));
+    let cols = comptime!(this.placement().space.extent_at(edges.col_split));
+    match &this.kind() {
         // A grid's own fragments, which a window shorter than them overhangs.
         TileKind::PlanePartition(p) => comptime!(((p.m_tiles, p.n_tiles), p.rows, p.cols)),
         TileKind::PlaneTile(_) => comptime!(((1, 1), rows, cols)),
@@ -78,9 +78,9 @@ pub fn fragment_grid(this: &Tile) -> comptime_type!(((usize, usize), usize, usiz
 
 #[cube]
 pub fn init<E: Numeric>(this: &mut Tile, val: E) {
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let val = Served::cast_from(val);
-    match &mut this.kind {
+    match this.kind_mut() {
         TileKind::Memory(d) => d.init::<Served>(val),
         TileKind::PlaneTile(t) => t.init::<Served>(val),
         TileKind::PlanePartition(p) => p.init::<Served>(val),

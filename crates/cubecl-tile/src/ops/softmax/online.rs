@@ -70,10 +70,12 @@ impl<E: Float> OnlineSoftmax<E> {
     /// is taken in: each unit keeps the slices it holds cells of.
     pub fn along(score: &Tile, #[comptime] dimension: Dimension) -> OnlineSoftmax<E> {
         let slices = score.slices_per_unit(dimension);
-        let slots = comptime!(match slices == score.place.space.slices_along(dimension) {
-            true => SliceSlots::Every,
-            false => SliceSlots::Held,
-        });
+        let slots = comptime!(
+            match slices == score.placement().space.slices_along(dimension) {
+                true => SliceSlots::Every,
+                false => SliceSlots::Held,
+            }
+        );
         OnlineSoftmax::<E>::empty(slices, dimension, slots)
     }
 
@@ -122,7 +124,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// unit of the plane calls it, and the caller meets the plane before it and before the
     /// probabilities are read.
     pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
-        let scale = scale * E::cast_from(score.factor.whole());
+        let scale = scale * E::cast_from(score.carried_scales().whole());
         let unbiased = bias.is_zero();
         match comptime!(unbiased) {
             true => self.step_unbiased(score, scale),

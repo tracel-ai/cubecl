@@ -127,7 +127,7 @@ pub(crate) fn plane_windows(space: &Space, levels: &[Level]) -> usize {
 /// What an output does with the sum contracted into it: open, scratch and drain an accumulator.
 #[cube]
 pub fn sum_instruction(this: &Tile) -> comptime_type!(Instruction) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlanePartition(p) => p.frags.index(0usize).instruction(),
         TileKind::PlaneTile(t) => t.instruction(),
         TileKind::Memory(_)
@@ -167,8 +167,9 @@ pub fn block_reducer<EA: Numeric>(
     #[comptime] monoid: Monoid,
 ) -> Tile {
     let vector_size = this.vector_size();
+    let place = comptime!(this.placement().clone());
     accumulator_in::<EA>(
-        &this.place,
+        &place,
         input,
         comptime!(Instruction::Registers { config }),
         vector_size,
@@ -179,10 +180,10 @@ pub fn block_reducer<EA: Numeric>(
 
 #[cube]
 pub fn with_scratch(this: Tile, #[comptime] scratch: Scratch) -> Tile {
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     match scratch {
         Scratch::None => this,
-        _ => match &this.kind {
+        _ => match &this.kind() {
             TileKind::PlanePartition(p) => {
                 let (m, n) = p.at(0usize, 0usize).shape();
                 let cells = comptime!(m * n);
@@ -190,7 +191,10 @@ pub fn with_scratch(this: Tile, #[comptime] scratch: Scratch) -> Tile {
                 let slots = scratch.slots(tiles);
                 // Indexed by hardware plane position, not level position: the launch decides
                 // the cube's shape.
-                let planes = comptime!(plane_windows(&this.place.space, &this.place.levels));
+                let planes = comptime!(plane_windows(
+                    &this.placement().space,
+                    &this.placement().levels
+                ));
                 let plane = PLANE_POS.cast::<usize>() * (cells * slots);
                 let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
                 // Each fragment carries its own slot, so drain order doesn't matter.
@@ -201,8 +205,8 @@ pub fn with_scratch(this: Tile, #[comptime] scratch: Scratch) -> Tile {
                     let slot = shared.clone().map(|s| &s[start..start + cells]);
                     frags.push(p.frags.index(i).clone().with_scratch(slot));
                 }
-                Tile {
-                    kind: TileKind::new_PlanePartition(PlanePartition {
+                Tile::from_parts(
+                    TileKind::new_PlanePartition(PlanePartition {
                         frags,
                         m_tiles: comptime!(p.m_tiles),
                         n_tiles: comptime!(p.n_tiles),
@@ -213,10 +217,10 @@ pub fn with_scratch(this: Tile, #[comptime] scratch: Scratch) -> Tile {
                         )),
                         held: comptime!(scratch),
                     }),
-                    factor: this.factor.clone(),
-                    place: comptime!(this.place.clone()),
-                    element: comptime!(this.element),
-                }
+                    this.carried_scales().clone(),
+                    comptime!(this.placement().clone()),
+                    comptime!(this.element()),
+                )
             }
             TileKind::Memory(_)
             | TileKind::PlaneTile(_)
@@ -299,8 +303,8 @@ fn scale_held_through_level(sum: &Tile, #[comptime] levels: Vec<Level>, #[compti
 
 #[cube]
 pub fn cast<E: Numeric>(this: &Tile) -> Tile {
-    let define!(Served) = this.element;
-    let kind = match &this.kind {
+    let define!(Served) = this.element();
+    let kind = match &this.kind() {
         TileKind::PlanePartition(partition) => {
             TileKind::new_PlanePartition(partition.cast::<Served, E>())
         }
@@ -312,12 +316,12 @@ pub fn cast<E: Numeric>(this: &Tile) -> Tile {
             panic!("Tile::cast: only a plane-resident accumulator is cast in its registers")
         }
     };
-    Tile {
+    Tile::from_parts(
         kind,
-        factor: this.factor.clone(),
-        place: comptime!(this.place.clone()),
-        element: elem_type_of::<E>(),
-    }
+        this.carried_scales().clone(),
+        comptime!(this.placement().clone()),
+        elem_type_of::<E>(),
+    )
 }
 
 /// Who holds each of the output's tiles at `place`: the narrowest scope a level below it deals them
@@ -402,17 +406,21 @@ fn kept_accumulator<EA: Numeric>(
     #[comptime] opened_by: OpenedBy,
 ) -> Tile {
     let place = comptime!(Placement::new(space, depth, levels));
-    let call = plane_call_on::<EA>(&place, &lhs.place.space, source, source, opened_by);
-    let place = comptime!(walk_contraction(&place, &lhs.place.space, call.depth()));
-    let place = comptime!(cut_into_cells(&place, &lhs.place.space, call.cell()));
-    let grid = comptime!(GridShape::new(&place, &lhs.place.space));
+    let call = plane_call_on::<EA>(&place, &lhs.placement().space, source, source, opened_by);
+    let place = comptime!(walk_contraction(
+        &place,
+        &lhs.placement().space,
+        call.depth()
+    ));
+    let place = comptime!(cut_into_cells(&place, &lhs.placement().space, call.cell()));
+    let grid = comptime!(GridShape::new(&place, &lhs.placement().space));
     let instruction = comptime!(call.instruction);
     let accumulation = comptime!(Accumulation::Contraction(Semiring::SumProd));
     let mut acc = PlanePartition::mirror::<EA>(
         &place.space,
         comptime!(MatrixDimensions::accumulator(
             &place.space,
-            &lhs.place.space
+            &lhs.placement().space
         )),
         instruction,
         grid,
@@ -461,9 +469,9 @@ pub fn register_accumulator<EA: Numeric>(
     let rw = comptime!(rhs_load.run_length());
     let aw = out.vector_size();
     let contracted_per_step = comptime!(memory::contracted_per_step(
-        &lhs.place.space,
-        &rhs.place.space,
-        &out.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
+        &out.placement().space,
         lw,
         rw,
         aw
@@ -483,8 +491,9 @@ pub fn register_accumulator<EA: Numeric>(
         (true, false) => 1,
         (false, _) => rw,
     });
+    let place = comptime!(out.placement().clone());
     accumulator_in::<EA>(
-        &out.place,
+        &place,
         lhs,
         comptime!(Instruction::Registers { config }),
         width,
@@ -585,9 +594,12 @@ fn accumulator_in<EA: Numeric>(
     ));
     let mut acc = PlanePartition::mirror::<EA>(
         &out.space,
-        comptime!(MatrixDimensions::accumulator(&out.space, &lhs.place.space)),
+        comptime!(MatrixDimensions::accumulator(
+            &out.space,
+            &lhs.placement().space
+        )),
         comptime!(form),
-        comptime!(GridShape::new(out, &lhs.place.space)),
+        comptime!(GridShape::new(out, &lhs.placement().space)),
         vector_size,
         contracted_per_step,
         accumulation,
@@ -603,9 +615,9 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
     let (_, m, n) = sum.fragment_grid();
     let instruction = sum.sum_instruction();
     let place = comptime!(Placement::new(
-        this.place.space.clone(),
-        sum.place.depth,
-        sum.place.levels.clone()
+        this.placement().space.clone(),
+        sum.placement().depth,
+        sum.placement().levels.clone()
     ));
     let (tiles, leaf) = comptime!((
         partition_shape(&place.space, place.below()),
@@ -616,7 +628,7 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
     comptime!(assert!(
         matches!(instruction, Instruction::Mma { .. })
             && rows == m
-            && leaf.contracted_extent(&sum.place.space) == k,
+            && leaf.contracted_extent(&sum.placement().space) == k,
         "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
          contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
     ));
@@ -633,8 +645,8 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
             comptime!(MatrixLayout::RowMajor),
         ));
     }
-    Tile {
-        kind: TileKind::new_PlanePartition(PlanePartition {
+    Tile::from_parts(
+        TileKind::new_PlanePartition(PlanePartition {
             frags,
             m_tiles,
             n_tiles,
@@ -643,17 +655,17 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
             scratch: ComptimeOption::new_None(),
             held: Scratch::None,
         }),
-        factor: Factor::none(),
+        Factor::none(),
         place,
-        element: elem_type_of::<E>(),
-    }
+        elem_type_of::<E>(),
+    )
 }
 
 /// [`drained_into`](Tile::drained_into)'s drain, as tracing writes it inside the op.
 #[cube]
 fn drain_into(this: &Tile, dest: &Tile) {
-    let define!(Served) = this.element;
-    let define!(Out) = dest.element;
+    let define!(Served) = this.element();
+    let define!(Out) = dest.element();
     // A sum written out is a sum with its scales applied: multiplied by them once, as it
     // drains. A grid of cmma fragments is scaled, and reaches a destination it cannot store
     // to directly, through a scratch: where none was opened, the drain opens the smallest.
@@ -680,7 +692,7 @@ fn drain_into(this: &Tile, dest: &Tile) {
 fn casts_in_place_to<A: Numeric, Out: Numeric>(this: &Tile) -> comptime_type!(bool) {
     // Only a cmma fragment has a cast the device may lack. Reading the grid of anything else
     // would ask the extent of a dimension that may be dynamic.
-    match &this.kind {
+    match &this.kind() {
         // The fragment's own edges: the placement's space spans every plane's grid.
         TileKind::PlanePartition(p) => {
             let cmma = p.takes_scratch();
@@ -711,7 +723,7 @@ fn casts_in_place_to<A: Numeric, Out: Numeric>(this: &Tile) -> comptime_type!(bo
 /// group's fragments span its planes, so the cube does.
 #[cube]
 fn sync_scratch(this: &Tile) {
-    match comptime!(this.place.holder()) {
+    match comptime!(this.placement().holder()) {
         ComputeScope::Unit | ComputeScope::Plane => sync_plane(),
         ComputeScope::PlaneGroup { .. } | ComputeScope::Cube => sync_cube(),
     }
@@ -720,7 +732,7 @@ fn sync_scratch(this: &Tile) {
 /// Whether this is a grid of cmma fragments opened with no scratch.
 #[cube]
 fn scratch_unopened(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlanePartition(p) => {
             let cmma = p.takes_scratch();
             comptime!(cmma && p.held == Scratch::None)
@@ -745,7 +757,7 @@ pub fn with_scales_applied(this: &Tile) -> Tile {
     });
     let sum = this.clone().with_scratch(scratch);
     if scaled {
-        scale_held_below(&sum, comptime!(this.place.below().to_vec()), 0usize);
+        scale_held_below(&sum, comptime!(this.placement().below().to_vec()), 0usize);
     }
     sum.unscaled()
 }
@@ -788,7 +800,7 @@ fn bounces_into<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 #[cube]
 fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_type!(bool) {
     let width = dest.store_vector_size();
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlanePartition(p) => {
             let lines = p.at(0usize, 0usize).cell_lines::<A>(width);
             comptime!(lines.is_some())
@@ -808,7 +820,7 @@ fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 /// memory tile is not.
 #[cube]
 fn takes_scratch(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlanePartition(p) => p.takes_scratch(),
         TileKind::PlaneTile(t) => t.takes_scratch(),
         TileKind::Memory(_)
@@ -830,7 +842,7 @@ fn drain_chunk_as_opened<A: Numeric, Out: Numeric>(
     let bounces = bounces_into::<A, Out>(this, dest);
     let scratch_backed = takes_scratch(this);
     let one_tile = comptime!(DrainPass::for_one_tile(scratch_backed && bounces));
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,
             dest,
@@ -858,7 +870,7 @@ fn drain_chunk_as_opened<A: Numeric, Out: Numeric>(
 #[cube]
 fn drain_as_opened<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) {
     let bounces = bounces_into::<A, Out>(this, dest);
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,
             dest,
@@ -890,13 +902,21 @@ fn opened_accumulator<EA: Numeric>(
     #[comptime] semiring: Semiring,
     #[comptime] opened_by: OpenedBy,
 ) -> Tile {
-    let place = comptime!(rows_along(&this.place, &lhs.place.space, &rhs.place.space));
+    let place = comptime!(rows_along(
+        &this.placement(),
+        &lhs.placement().space,
+        &rhs.placement().space
+    ));
     let call = plane_call::<EA>(&place, lhs, rhs, opened_by);
-    let place = comptime!(walk_contraction(&place, &lhs.place.space, call.depth()));
-    let place = comptime!(cut_into_cells(&place, &lhs.place.space, call.cell()));
+    let place = comptime!(walk_contraction(
+        &place,
+        &lhs.placement().space,
+        call.depth()
+    ));
+    let place = comptime!(cut_into_cells(&place, &lhs.placement().space, call.cell()));
     let instruction = comptime!(call.instruction);
     if comptime!(instruction == Instruction::Wgmma) {
-        comptime!(assert_groups_own_their_box(&this.place));
+        comptime!(assert_groups_own_their_box(&this.placement()));
     }
     let vector_size = this.vector_size();
     accumulator_in::<EA>(
@@ -922,7 +942,13 @@ fn plane_call<EA: Numeric>(
 ) -> comptime_type!(ShapedInstruction) {
     let lhs_source = lhs.fragment_source();
     let rhs_source = rhs.fragment_source();
-    plane_call_on::<EA>(out, &lhs.place.space, lhs_source, rhs_source, opened_by)
+    plane_call_on::<EA>(
+        out,
+        &lhs.placement().space,
+        lhs_source,
+        rhs_source,
+        opened_by,
+    )
 }
 
 /// [`plane_call`] of factors stated: the first's space, and the source each one's fragments load
@@ -1019,7 +1045,7 @@ fn drain_from_root<A: Numeric, O: Numeric>(
     drain_below::<A, O>(
         acc,
         dest,
-        comptime!(acc.place.below().to_vec()),
+        comptime!(acc.placement().below().to_vec()),
         ROOT_LEVEL,
         pass,
         ROOT_PLACE,
@@ -1084,7 +1110,7 @@ fn drain_walked<A: Numeric, O: Numeric>(
     #[comptime] chunks: usize,
 ) {
     let level = comptime!(levels[i].clone());
-    let dimensions = comptime!(dest.place.space.dimensions().collect::<Vec<_>>());
+    let dimensions = comptime!(dest.placement().space.dimensions().collect::<Vec<_>>());
     for region in dest.over(&level).unrolled() {
         let here = fragment_place(place, &region, dimensions.clone(), chunks);
         drain_below::<A, O>(

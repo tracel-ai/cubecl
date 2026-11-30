@@ -17,7 +17,7 @@ pub fn reduce_dimension(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoi
 /// op.
 #[cube]
 fn reduce_from_identity(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     this.init_identity::<Served>(monoid);
     reduce_onto_held(this, input, monoid);
 }
@@ -28,15 +28,15 @@ pub fn dot<E: Float>(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     rhs.refuse_factor("Tile::dot");
     let (width, rhs_width) = (lhs.vector_size(), rhs.vector_size());
     comptime!(assert!(
-        lhs.place.space == rhs.place.space && width == rhs_width,
+        lhs.placement().space == rhs.placement().space && width == rhs_width,
         "Tile::dot: both factors span one space at one width, not {:?} at {width} and {:?} \
          at {rhs_width}",
-        lhs.place.space,
-        rhs.place.space,
+        lhs.placement().space,
+        rhs.placement().space,
     ));
     let define!(Lhs) = lhs.read_element();
     let define!(Rhs) = rhs.read_element();
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let cells = space.cells();
     let size!(V) = width;
     let values = reduce::dot_cells::<E, Lhs, Rhs, V>(lhs, rhs, &space);
@@ -54,7 +54,7 @@ pub fn reduce_dimension_accumulate(this: &mut Tile, input: &Tile, #[comptime] mo
 /// writes it inside the op.
 #[cube]
 fn reduce_onto_held(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let define!(Source) = input.read_element();
     reduce_leaf::<Served, Source>(this, input, monoid)
 }
@@ -66,7 +66,7 @@ fn reduce_leaf<Acc: Numeric, In: Numeric>(
     input: &Tile,
     #[comptime] monoid: Monoid,
 ) {
-    let input_space = comptime!(input.place.space.clone());
+    let input_space = comptime!(input.placement().space.clone());
     let vector_size = input.vector_size();
     comptime!(assert!(
         input_space
@@ -75,8 +75,8 @@ fn reduce_leaf<Acc: Numeric, In: Numeric>(
         "reduce: the input's innermost extent must be divisible by its vector size"
     ));
 
-    let space = comptime!(acc.place.space.clone());
-    match &mut acc.kind {
+    let space = comptime!(acc.placement().space.clone());
+    match acc.kind_mut() {
         TileKind::Memory(g) => {
             reduce::memory::<Acc, In>(g, input, &space, monoid);
         }

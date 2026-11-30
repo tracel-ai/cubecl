@@ -265,7 +265,7 @@ impl Meeting {
     /// ([`Level::copied_by`]).
     pub(crate) fn fill(&self, dst: &mut Tile, src: &Tile) {
         // Bound before the match, which borrows the kind.
-        let space = comptime!(dst.place.space.clone());
+        let space = comptime!(dst.placement().space.clone());
         let staged = dst.packing();
         if src.decodes_into(staged) {
             dst.dequantize_from(src);
@@ -277,9 +277,9 @@ impl Meeting {
 
     /// [`fill`](Meeting::fill) a source that decodes nothing.
     fn fill_as_it_lies(&self, dst: &mut Tile, src: &Tile, #[comptime] space: &Space) {
-        let define!(Served) = dst.element;
+        let define!(Served) = dst.element();
         match self {
-            Meeting::Barrier { full, elected, .. } => match (&mut dst.kind, &src.kind) {
+            Meeting::Barrier { full, elected, .. } => match (dst.kind_mut(), &src.kind()) {
                 (TileKind::Memory(d), TileKind::TmaGmem(s)) => {
                     issue_box::<Served>(d, s, full, *elected)
                 }

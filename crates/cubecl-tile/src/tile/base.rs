@@ -52,17 +52,17 @@ use cubecl_std::tensor::{View, ViewMut};
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Tile {
-    pub(crate) kind: TileKind,
+    kind: TileKind,
     /// The scales these values carry, innermost first: none until [`mul`](Tile::mul). A tile
     /// knows them whatever its kind and never applies them by itself.
-    pub(crate) factor: Factor,
+    factor: Factor,
     /// Where this tile sits in its partitioning.
     #[cube(comptime)]
-    pub(crate) place: Placement,
+    place: Placement,
     /// The element it holds: its values', or the `u32` words a packed tile stores its fields in
     /// ([`read_element`](Tile::read_element) is what a reader takes them at).
     #[cube(comptime)]
-    pub(crate) element: ElemType,
+    element: ElemType,
 }
 
 #[cube]
@@ -701,6 +701,45 @@ impl TileExpand {
 
 #[cube]
 impl Tile {
+    /// A tile of `kind`, carrying the scales `factor`, at `place`, storing `element`.
+    pub(crate) fn from_parts(
+        kind: TileKind,
+        factor: Factor,
+        #[comptime] place: Placement,
+        #[comptime] element: ElemType,
+    ) -> Tile {
+        Tile {
+            kind,
+            factor,
+            place,
+            element,
+        }
+    }
+
+    /// The kind of store this tile is, with its runtime state.
+    pub(crate) fn kind(&self) -> &TileKind {
+        &self.kind
+    }
+
+    pub(crate) fn kind_mut(&mut self) -> &mut TileKind {
+        &mut self.kind
+    }
+
+    /// The scales these values carry, innermost first.
+    pub(crate) fn carried_scales(&self) -> &Factor {
+        &self.factor
+    }
+
+    /// Where this tile sits in its partitioning.
+    pub(crate) fn placement(&self) -> comptime_type!(Placement) {
+        comptime!(self.place.clone())
+    }
+
+    /// The element this tile stores.
+    pub(crate) fn element(&self) -> comptime_type!(ElemType) {
+        comptime!(self.element)
+    }
+
     /// This factor as the `ident` fragment of a tensor-core contraction: the one it holds, or its
     /// window loaded as `read` says.
     pub(crate) fn cmma_fragment<E: Numeric>(
@@ -1505,6 +1544,38 @@ impl Tile {
 }
 
 impl TileExpand {
+    /// The kind of store this tile is, readable as the kernel expands.
+    pub(crate) fn kind(&self) -> &TileKindExpand {
+        &self.kind
+    }
+
+    pub(crate) fn kind_mut(&mut self) -> &mut TileKindExpand {
+        &mut self.kind
+    }
+
+    /// The scales these values carry, readable as the kernel expands.
+    pub(crate) fn carried_scales(&self) -> &FactorExpand {
+        &self.factor
+    }
+
+    pub(crate) fn carried_scales_mut(&mut self) -> &mut FactorExpand {
+        &mut self.factor
+    }
+
+    /// Where this tile sits in its partitioning, readable as the kernel expands.
+    pub(crate) fn placement(&self) -> &Placement {
+        &self.place
+    }
+
+    pub(crate) fn placement_mut(&mut self) -> &mut Placement {
+        &mut self.place
+    }
+
+    /// The element this tile stores, readable as the kernel expands.
+    pub(crate) fn element(&self) -> ElemType {
+        self.element
+    }
+
     pub(crate) fn __expand_factor_dependencies_method(
         &self,
         scope: &Scope,

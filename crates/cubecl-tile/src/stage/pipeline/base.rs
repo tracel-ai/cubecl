@@ -350,12 +350,12 @@ pub fn register_fetch(this: &Tile, src: &Tile) -> comptime_type!(Option<FetchedF
 /// lie, which a register fetch can hold ([`Memory::fetches_transposed`]).
 #[cube]
 fn fetches_transposed_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
-    let space = comptime!(this.place.space.clone());
-    let bits = comptime!(this.element.size_bits());
-    let same = comptime!(this.element == src.element);
+    let space = comptime!(this.placement().space.clone());
+    let bits = comptime!(this.element().size_bits());
+    let same = comptime!(this.element() == src.element());
     let decodes = src.decodes();
-    match &this.kind {
-        TileKind::Memory(stage) => match &src.kind {
+    match &this.kind() {
+        TileKind::Memory(stage) => match &src.kind() {
             TileKind::Memory(source) => {
                 let blocks = stage.fetches_transposed(source, &space, bits);
                 comptime!(same && !decodes && blocks)
@@ -378,10 +378,10 @@ fn fetches_transposed_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
 /// width, where this stage is laid along a run and each unit's share is known.
 #[cube]
 fn transposed_fetched_lines(this: &Tile, src: &Tile) -> comptime_type!(Option<(usize, usize)>) {
-    let space = comptime!(this.place.space.clone());
-    let bits = comptime!(this.element.size_bits());
+    let space = comptime!(this.placement().space.clone());
+    let bits = comptime!(this.element().size_bits());
     let width = src.vector_size();
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(stage) => {
             let order = comptime!(stage.layout.order);
             let fill = comptime!(stage.access.copy.clone());
@@ -409,10 +409,10 @@ pub fn register_fetched_registers(this: &Tile, src: &Tile) -> comptime_type!(Opt
     let transposed = transposed_fetched_lines(this, src);
     comptime!(match fill {
         Some(FetchedFill::Straight) => straight.map(|scalars| {
-            Prefetch::straight_registers(scalars / width, width, src.element.size_bits())
+            Prefetch::straight_registers(scalars / width, width, src.element().size_bits())
         }),
         Some(FetchedFill::Transposed) => transposed.map(|(lines, width)| {
-            Prefetch::straight_registers(lines, width, src.element.size_bits())
+            Prefetch::straight_registers(lines, width, src.element().size_bits())
         }),
         Some(FetchedFill::Decoded) => decoded,
         None => None,
@@ -424,7 +424,7 @@ pub fn register_fetched_element(this: &Tile, src: &Tile) -> comptime_type!(ElemT
     let fill = this.register_fetch(src);
     comptime!(match fill {
         Some(FetchedFill::Decoded) => ElemType::UInt(cubecl::ir::UIntKind::U32),
-        Some(FetchedFill::Straight) | Some(FetchedFill::Transposed) | None => src.element,
+        Some(FetchedFill::Straight) | Some(FetchedFill::Transposed) | None => src.element(),
     })
 }
 
@@ -469,7 +469,7 @@ fn register_fetch_from<T: Numeric, W: Size>(
     match comptime!(fill) {
         Some(FetchedFill::Decoded) => this.fetch_decoded_from(src, lines, scales),
         Some(FetchedFill::Transposed) => {
-            let space = comptime!(this.place.space.clone());
+            let space = comptime!(this.placement().space.clone());
             this.mem("fetch_from")
                 .fetch_blocks(src.mem("fetch_from"), &space, lines)
         }
@@ -489,7 +489,7 @@ fn register_store<T: Numeric, W: Size>(
     match comptime!(fill) {
         Some(FetchedFill::Decoded) => this.store_decoded(src, lines, scales),
         Some(FetchedFill::Transposed) => {
-            let space = comptime!(this.place.space.clone());
+            let space = comptime!(this.placement().space.clone());
             this.mem_mut("store_fetched").store_blocks(&space, lines)
         }
         Some(FetchedFill::Straight) | None => this.store_fetched(lines),

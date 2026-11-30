@@ -19,8 +19,18 @@ impl CmmaData {
         #[comptime] out: &Space,
     ) {
         let (a_order, b_order) = (lhs.stage_order(), rhs.stage_order());
-        let a_read = comptime!(FragmentRead::new(Side::Lhs, &lhs.place.space, out, a_order));
-        let b_read = comptime!(FragmentRead::new(Side::Rhs, &rhs.place.space, out, b_order));
+        let a_read = comptime!(FragmentRead::new(
+            Side::Lhs,
+            &lhs.placement().space,
+            out,
+            a_order
+        ));
+        let b_read = comptime!(FragmentRead::new(
+            Side::Rhs,
+            &rhs.placement().space,
+            out,
+            b_order
+        ));
         cmma::execute(
             &lhs.cmma_fragment::<EL>(MatrixIdent::A, a_read),
             &rhs.cmma_fragment::<ER>(MatrixIdent::B, b_read),
@@ -36,7 +46,7 @@ pub fn cmma_fragment<E: Numeric>(
     #[comptime] ident: MatrixIdent,
     #[comptime] read: FragmentRead,
 ) -> Matrix<E> {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlaneTile(tile) => match tile {
             PlaneTile::Cmma(fragment) => held_fragment::<E>(this, fragment),
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
@@ -204,11 +214,11 @@ fn load_in_place<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read
     // A row is every dimension past the last one on the other side of the output, which a
     // window of several dimensions a side holds as one run: its stride is that dimension's.
     let row = comptime!({
-        let space = &this.place.space;
+        let space = &this.placement().space;
         let (_, other_side) = innermost_run(space, &read.out, read.order);
         other_side.map_or(space.rank() - 2, |dimension| space.position(dimension))
     });
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(m) => cmma::load(frag, m.window_slice::<E>(), m.row_stride_at(row)),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -238,11 +248,11 @@ pub fn landed_for<S: Numeric>(
 
 #[cube]
 pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: &Space) -> Tile {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let units = this.units();
-    let planes = comptime!(plane_windows(&space, &this.place.levels));
+    let planes = comptime!(plane_windows(&space, &this.placement().levels));
     let (stage, mut window) = Memory::landing::<S>(&space, units, planes);
-    let landing = Tile::new::<S>(stage.kind, comptime!(this.place.clone()));
+    let landing = Tile::new::<S>(stage.kind().clone(), comptime!(this.placement().clone()));
 
     // A load is read whole, a tile of several dimensions included, and landed a run of its
     // finest dimension at a time, each run under the scale at its own coordinates.
@@ -303,8 +313,8 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
 
 #[cube]
 pub fn load_into<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] out: &Space) {
-    let cols = comptime!(landed_cols(&this.place.space, out) as u32);
-    match &this.kind {
+    let cols = comptime!(landed_cols(&this.placement().space, out) as u32);
+    match &this.kind() {
         TileKind::Memory(m) => {
             comptime!(assert!(
                 m.address == AddressSpace::Shared,

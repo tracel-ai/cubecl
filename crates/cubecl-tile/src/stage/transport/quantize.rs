@@ -11,22 +11,23 @@ use crate::*;
 
 #[cube]
 pub fn copy_quantized_from<F: Float>(this: &mut Tile, src: &Tile) {
-    let coarse = this.factor.coarse();
+    let coarse = this.carried_scales().coarse();
     let packing = this.packing();
-    let value = comptime!(packing.quantized_value(this.element));
-    let scales = this.factor.innermost_scale();
-    let space = comptime!(this.place.space.clone());
+    let value = comptime!(packing.quantized_value(this.element()));
+    let scales = this.carried_scales().innermost_scale();
+    let space = comptime!(this.placement().space.clone());
     let (load, scale_load) = (this.vector_tile(), scales.vector_tile());
     let fused = comptime!(one_block_a_load(
         &load,
         &space,
-        &scales.place.space,
+        &scales.placement().space,
         &scale_load
     ));
     if !fused {
-        this.factor.calibrate_from::<F>(src, coarse, value);
+        this.carried_scales()
+            .calibrate_from::<F>(src, coarse, value);
         // The scales are read back from wherever they are stored, global memory included.
-        match comptime!(this.place.holder()) {
+        match comptime!(this.placement().holder()) {
             ComputeScope::Plane => sync_plane_storage(),
             _ => sync_storage(),
         }
@@ -36,7 +37,7 @@ pub fn copy_quantized_from<F: Float>(this: &mut Tile, src: &Tile) {
     let mut into = this.clone();
     match comptime!(packing) {
         Packing::Plain | Packing::Words { .. } => {
-            let define!(Stored) = this.element;
+            let define!(Stored) = this.element();
             let size!(SW) = sw;
             copy_encoded::<F, Stored, SW>(&*this, src, into.nd_mut::<Stored, SW>(), coarse);
         }
@@ -59,10 +60,10 @@ fn copy_encoded<F: Float, I: Numeric, WP: Size>(
     let (load, line) = (this.vector_tile(), src.vector_tile());
     let lw = comptime!(line.values());
     let size!(LW) = lw;
-    let space = comptime!(this.place.space.clone());
-    let from = comptime!(src.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
+    let from = comptime!(src.placement().space.clone());
     let along = from.dimension_at(from.rank() - 1);
-    let varies = this.factor.varies_along(comptime!(along));
+    let varies = this.carried_scales().varies_along(comptime!(along));
     comptime!(check_scaled_copy(
         "Tile::quantize_from",
         &space,
@@ -74,7 +75,7 @@ fn copy_encoded<F: Float, I: Numeric, WP: Size>(
     let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
     let mut out = out;
     // A window its holder shares is the holder's units' to fill, as a plain copy's is.
-    let holder = comptime!(this.place.holder());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.counts(&space).iter().product::<usize>());
@@ -110,15 +111,15 @@ fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
     let (sw, lw) = comptime!((load.values(), line.values()));
     let lines = sw / lw;
     let packing = this.packing();
-    let value = comptime!(packing.quantized_value(this.element));
-    let two_levels = comptime!(this.factor.depth() > 1);
-    let scales = this.factor.innermost_scale();
-    let space = comptime!(this.place.space.clone());
+    let value = comptime!(packing.quantized_value(this.element()));
+    let two_levels = comptime!(this.carried_scales().depth() > 1);
+    let scales = this.carried_scales().innermost_scale();
+    let space = comptime!(this.placement().space.clone());
     let scale_load = scales.vector_tile();
     let fused = comptime!(one_block_a_load(
         &load,
         &space,
-        &scales.place.space,
+        &scales.placement().space,
         &scale_load
     ));
     let rank = space.rank();
@@ -146,16 +147,16 @@ fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
         if fused {
             most = max(most, largest::<F, LW>(held[c]));
         } else {
-            over[c] = this
-                .factor
-                .at_coords(&at, space.clone(), comptime!(Guard::Checked));
+            over[c] =
+                this.carried_scales()
+                    .at_coords(&at, space.clone(), comptime!(Guard::Checked));
         }
     }
     if fused {
         let scale_packing = scales.packing();
-        let dtype = comptime!(scale_packing.scale_dtype(scales.element));
+        let dtype = comptime!(scale_packing.scale_dtype(scales.element()));
         let inner = f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels));
-        this.factor
+        this.carried_scales()
             .write_at::<Const<1>>(&start, space.clone(), Vector::new(inner));
         let effective = if two_levels { inner * coarse } else { inner };
         #[unroll]
@@ -184,10 +185,10 @@ pub fn calibrate<F: Float>(
     let n = comptime!(load.values());
     let size!(N) = n;
     let size!(LW) = comptime!(line.values());
-    let space = comptime!(this.place.space.clone());
-    let from = comptime!(src.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
+    let from = comptime!(src.placement().space.clone());
     let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
-    let holder = comptime!(this.place.holder());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let blocks = comptime!((load.counts(&space).iter().product::<usize>() * n) as u32);
@@ -263,8 +264,8 @@ fn calibrate_block<F: Float, LW: Size>(
 ) -> f32 {
     let load = this.vector_tile();
     let packing = this.packing();
-    let dtype = comptime!(packing.scale_dtype(this.element));
-    let space = comptime!(this.place.space.clone());
+    let dtype = comptime!(packing.scale_dtype(this.element()));
+    let space = comptime!(this.placement().space.clone());
     let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
     let block = from.subspace(&from.difference(&space));
     let lines = block.tiles(&line.space());

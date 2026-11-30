@@ -27,8 +27,8 @@ pub fn copy_as_stored(this: &mut Tile, src: &Tile) {
         "Tile::copy_from: this source's scales are kept beside its values, which only a stage \
          that keeps them too takes as they are stored"
     ));
-    let define!(Served) = this.element;
-    let define!(Source) = src.element;
+    let define!(Served) = this.element();
+    let define!(Source) = src.element();
     copy_unscaled_from::<Served, Source>(this, src);
 }
 
@@ -42,7 +42,7 @@ pub fn dequantize_from(this: &mut Tile, src: &Tile) {
 /// [`dequantize_from`](Tile::dequantize_from)'s decode, as tracing writes it inside the op.
 #[cube]
 pub fn decode_from(this: &mut Tile, src: &Tile) {
-    match &src.kind {
+    match &src.kind() {
         TileKind::Memory(_) => {
             let into_memory = this.is_memory();
             comptime!(assert!(
@@ -50,7 +50,7 @@ pub fn decode_from(this: &mut Tile, src: &Tile) {
                 "Tile::dequantize_from: values are decoded into memory; to load them into \
                  fragments, contract them: the fragment lands them"
             ));
-            let define!(Served) = this.element;
+            let define!(Served) = this.element();
             let define!(Source) = src.read_element();
             this.copy_scaled_from::<Served, Source>(src);
         }
@@ -72,17 +72,17 @@ pub fn quantize_from(this: &mut Tile, src: &Tile) {
         from && into,
         "Tile::quantize_from: values are encoded from memory into memory"
     ));
-    let define!(Source) = src.element;
+    let define!(Source) = src.element();
     this.copy_quantized_from::<Source>(src);
 }
 
 #[cube]
 pub fn copy_unscaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
     // Bound before the match, which borrows the kind.
-    let space = comptime!(this.place.space.clone());
-    let held = comptime!(this.place.space.in_order_of(&src.place.space));
-    match &src.kind {
-        TileKind::PlanePartition(s) => match &mut this.kind {
+    let space = comptime!(this.placement().space.clone());
+    let held = comptime!(this.placement().space.in_order_of(&src.placement().space));
+    match &src.kind() {
+        TileKind::PlanePartition(s) => match this.kind_mut() {
             TileKind::Memory(d) => s.fragment().store_window::<S>(d, &held),
             TileKind::PlaneTile(_)
             | TileKind::PlanePartition(_)
@@ -96,14 +96,14 @@ pub fn copy_unscaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
         | TileKind::PlaneTile(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
-        | TileKind::Lines(_) => match (&mut this.kind, &src.kind) {
+        | TileKind::Lines(_) => match (this.kind_mut(), &src.kind()) {
             (TileKind::Lines(d), TileKind::Memory(_)) => d.load::<R>(src),
             // A fragment loaded on its own holds `k` in the instruction's order.
             (TileKind::PlanePartition(d), TileKind::Memory(_)) => {
                 d.fill_from::<S>(src, DeepLoad::Steps)
             }
             (TileKind::PlaneTile(d), TileKind::Memory(_)) => {
-                let row = comptime!(MatrixDimensions::edges(&src.place.space).row_split);
+                let row = comptime!(MatrixDimensions::edges(&src.placement().space).row_split);
                 d.load_window::<S>(src, DeepLoad::Steps, row)
             }
             (TileKind::Memory(d), TileKind::PlaneTile(s)) => s.store_window::<S>(d, &held),
@@ -121,12 +121,12 @@ pub fn copy_unscaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
 
 #[cube]
 pub fn copy_cast_from(this: &mut Tile, src: &Tile) {
-    let define!(Served) = this.element;
-    let define!(Source) = src.element;
-    let space = comptime!(this.place.space.clone());
-    let held = comptime!(this.place.space.in_order_of(&src.place.space));
-    let holder = comptime!(this.place.holder());
-    match (&mut this.kind, &src.kind) {
+    let define!(Served) = this.element();
+    let define!(Source) = src.element();
+    let space = comptime!(this.placement().space.clone());
+    let held = comptime!(this.placement().space.in_order_of(&src.placement().space));
+    let holder = comptime!(this.placement().holder());
+    match (this.kind_mut(), &src.kind()) {
         (TileKind::Memory(d), TileKind::PlaneTile(s)) => {
             s.store_cast_window::<Source, Served>(d, &held)
         }
@@ -153,7 +153,7 @@ pub fn copy_cast_from(this: &mut Tile, src: &Tile) {
 
 #[cube]
 pub fn spill_to_scratch<S: Numeric>(this: &Tile) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::PlaneTile(t) => t.spill_to_scratch::<S>(),
         TileKind::PlanePartition(p) => p.fragment().spill_to_scratch::<S>(),
         TileKind::Memory(_)
@@ -167,8 +167,8 @@ pub fn spill_to_scratch<S: Numeric>(this: &Tile) {
 
 #[cube]
 pub fn add_from_scratch<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
-    let space = comptime!(this.place.space.in_order_of(&src.place.space));
-    match (&mut this.kind, &src.kind) {
+    let space = comptime!(this.placement().space.in_order_of(&src.placement().space));
+    match (this.kind_mut(), &src.kind()) {
         (TileKind::Memory(d), TileKind::PlaneTile(s)) => s.add_from_scratch::<R, S>(d, &space),
         (TileKind::Memory(d), TileKind::PlanePartition(s)) => {
             s.fragment().add_from_scratch::<R, S>(d, &space)
@@ -183,7 +183,7 @@ pub fn separable_physical_tap_in_bounds(
     pos: &CoordsDyn,
     #[comptime] dimension: Dimension,
 ) -> bool {
-    match &this.kind {
+    match &this.kind() {
         // A stage answers against the window it was filled from.
         TileKind::Memory(data) => {
             let projection = comptime!(data.projection.clone());

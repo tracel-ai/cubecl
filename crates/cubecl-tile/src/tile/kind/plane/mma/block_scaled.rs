@@ -84,7 +84,7 @@ pub(crate) fn assert_block_scaled<T: Numeric>(
     #[comptime] n: usize,
     #[comptime] k: usize,
 ) {
-    match &src.kind {
+    match &src.kind() {
         TileKind::PlaneTile(_) => {}
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
@@ -250,7 +250,7 @@ pub(crate) fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
 ) {
     let (m, n, k) = comptime!(shape);
     let def = block_scaled_definition::<f32>(form, m, n, k);
-    let space = comptime!(src.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
     // The window's rows are the served dimension, its columns the contraction, however many
     // dimensions make it up: a block-split space states `k` as its blocks and the position inside
     // one.
@@ -394,7 +394,7 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
     #[comptime] line_words: usize,
     #[comptime] per_word: usize,
 ) {
-    let space = comptime!(src.place.space.clone());
+    let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();
     let rank = space.rank();
     // An element of the register holds `per_element` codes, an `e2m1x2` two; a register is one

@@ -22,10 +22,10 @@ pub struct MemoryValues {
 
 #[cube]
 pub fn values(this: &Tile) -> MemoryValues {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(memory) => MemoryValues {
             memory: memory.clone(),
-            element: comptime!(this.element),
+            element: comptime!(this.element()),
         },
         TileKind::TmaGmem(_)
         | TileKind::PlaneTile(_)

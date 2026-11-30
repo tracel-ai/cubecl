@@ -12,7 +12,7 @@ use crate::*;
 pub fn product(this: &mut Tile, a: &Tile, b: &Tile) {
     a.refuse_factor("Tile::product");
     b.refuse_factor("Tile::product");
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let define!(Lhs) = a.read_element();
     let define!(Rhs) = b.read_element();
     mul_from::<Served, Lhs, Rhs>(this, a, b)
@@ -21,16 +21,16 @@ pub fn product(this: &mut Tile, a: &Tile, b: &Tile) {
 /// The transport: every unit of the cube strides the destination's groups.
 #[cube]
 fn mul_from<D: Numeric, A: Numeric, B: Numeric>(this: &mut Tile, a: &Tile, b: &Tile) {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let width = this.vector_size();
     let per_read = b.vector_size();
-    let split = comptime!(GroupWalk::of(&space, &b.place.space, width, per_read));
+    let split = comptime!(GroupWalk::of(&space, &b.placement().space, width, per_read));
     let size!(W) = width;
     let size!(F) = per_read;
     let a_reader = a.nd_split::<A, W>();
     let b_reader = b.nd_split::<B, F>();
 
-    let a_step_at = comptime!(a.place.space.position(split.dimension));
+    let a_step_at = comptime!(a.placement().space.position(split.dimension));
     let extents = Coords::constant(split.groups.clone());
     let total = split.groups.iter().product::<usize>();
 
@@ -42,8 +42,8 @@ fn mul_from<D: Numeric, A: Numeric, B: Numeric>(this: &mut Tile, a: &Tile, b: &T
         let (a_base, b_base) = bases(
             &group,
             &space,
-            &a.place.space,
-            &b.place.space,
+            &a.placement().space,
+            &b.placement().space,
             width,
             per_read,
         );

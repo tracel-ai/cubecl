@@ -49,8 +49,8 @@ pub fn smem_cyclic_accumulation<A: Numeric>(
     this: &Tile,
     #[comptime] writers: usize,
 ) -> SmemCyclicAccumulation<A> {
-    let define!(Served) = this.element;
-    let space = comptime!(this.place.space.clone());
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
     let width = this.vector_size();
     let size!(W) = width;
     let form = comptime!(StageForm::dense(
@@ -93,7 +93,7 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// The sink every writer drains into in `round`: it replaces each cell it is handed in round
     /// zero and adds into it after.
     fn sink(&self, round: usize) -> Tile {
-        let space = comptime!(self.like.place.space.clone());
+        let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
         let size!(W) = width;
         let form = comptime!(StageForm::dense(
@@ -127,7 +127,7 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// [`source`](SmemCyclicAccumulation::source).
     #[doc(hidden)] // Public for its test only.
     pub fn drain_at(&self, partial: &Tile, window: &Region, writer: usize) {
-        let define!(Served) = partial.element;
+        let define!(Served) = partial.element();
         let partial = partial.with_scales_applied();
         #[unroll]
         for round in 0..self.writers {

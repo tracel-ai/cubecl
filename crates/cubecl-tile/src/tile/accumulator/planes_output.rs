@@ -28,7 +28,7 @@ pub struct PlanesOutput<A: Numeric> {
 
 #[cube]
 pub fn planes_output<A: Numeric>(this: &Tile, cube: &Region) -> PlanesOutput<A> {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let sharing = comptime!(
         cube.path
             .planes_along(|dimension| !space.contains(dimension))

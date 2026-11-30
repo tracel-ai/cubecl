@@ -71,7 +71,7 @@ impl<L: LogicalLayout> Layout for Projected<L> {
 
 #[cube]
 pub fn nd_mut<T: Numeric, W: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<T, W>, CoordsDyn> {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let g = this.mem_mut("nd_mut");
     comptime!(assert!(
         g.projection.composition() != Composition::Overlapping,
@@ -86,12 +86,12 @@ pub fn nd_packed<T: Numeric, W: Size>(
     this: &Tile,
     #[comptime] guard: Guard,
 ) -> Masked<'_, Vector<T, W>, CoordsDyn> {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(g) => {
-            let layout = g.dimension_projection(&this.place.space);
+            let layout = g.dimension_projection(&this.placement().space);
             g.packed::<T, W, CoordsDyn, ProjectionInKernel>(layout, guard)
         }
-        TileKind::Procedural(data) => procedural_nd::<T, W>(data, &this.place.space, guard),
+        TileKind::Procedural(data) => procedural_nd::<T, W>(data, &this.placement().space, guard),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::nd: a plane tile has no memory view")
         }
@@ -108,7 +108,7 @@ pub fn nd_words<WP: Size>(
     #[comptime] guard: Guard,
 ) -> Masked<'_, Vector<u32, WP>, CoordsDyn> {
     let g = this.mem("nd_words");
-    let layout = g.dimension_projection(&this.place.space);
+    let layout = g.dimension_projection(&this.placement().space);
     g.nd_words::<WP>(layout, guard)
 }
 
@@ -118,13 +118,13 @@ pub fn nd_words_as<I: Numeric, WP: Size>(
     #[comptime] guard: Guard,
 ) -> Masked<'_, Vector<I, WP>, CoordsDyn> {
     let g = this.mem("nd_words_as");
-    let layout = g.dimension_projection(&this.place.space);
+    let layout = g.dimension_projection(&this.placement().space);
     g.nd_words_as::<I, WP>(layout, guard)
 }
 
 #[cube]
 pub fn nd_words_mut<WP: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
-    let space = comptime!(this.place.space.clone());
+    let space = comptime!(this.placement().space.clone());
     let g = this.mem_mut("nd_words_mut");
     comptime!(assert!(
         g.projection.composition() != Composition::Overlapping,
@@ -136,7 +136,7 @@ pub fn nd_words_mut<WP: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<u32, WP>,
 
 #[cube]
 pub fn guard_provable(this: &Tile) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(data) => {
             comptime!(
                 !data.window.boundaries.contains(&Some(Boundary::Clamp))
@@ -154,7 +154,7 @@ pub fn guard_provable(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn run_advanceable(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(bool) {
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(data) => {
             comptime!(
                 matches!(data.store.packing, Packing::Plain)
@@ -211,8 +211,8 @@ impl<'a, T: Numeric, W: Size> Gathered<'a, T, W> {
 
 #[cube]
 pub fn nd_split<T: Numeric, W: Size>(this: &Tile) -> Gathered<'_, T, W> {
-    let space = comptime!(this.place.space.clone());
-    match &this.kind {
+    let space = comptime!(this.placement().space.clone());
+    match &this.kind() {
         TileKind::Memory(g) => Gathered::new(
             g.dimension_projection(&space),
             // A caller that evaluated the map derived its coordinates itself, so both guards

@@ -414,12 +414,12 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     );
 
     let problem = comptime!(GatherProblem::new(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         &rhs_projection,
         ContractShape::new(
-            &lhs.place.space,
-            &rhs.place.space,
+            &lhs.placement().space,
+            &rhs.placement().space,
             space.clone(),
             contracted_per_step,
             lw,

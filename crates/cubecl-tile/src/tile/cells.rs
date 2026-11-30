@@ -7,7 +7,7 @@ use crate::*;
 #[cube]
 pub fn cells<E: Float>(this: &Tile, #[comptime] count: usize) -> Array<E> {
     assert_cells(this, "Tile::cells", count);
-    match &this.kind {
+    match &this.kind() {
         TileKind::Memory(window) => window.cells(count),
         TileKind::PlanePartition(_)
         | TileKind::PlaneTile(_)
@@ -20,8 +20,8 @@ pub fn cells<E: Float>(this: &Tile, #[comptime] count: usize) -> Array<E> {
 #[cube]
 pub fn set_cells<E: Float>(this: &mut Tile, values: &Array<E>, #[comptime] count: usize) {
     assert_cells(&*this, "Tile::set_cells", count);
-    let writers = comptime!(this.place.holder());
-    match &mut this.kind {
+    let writers = comptime!(this.placement().holder());
+    match this.kind_mut() {
         TileKind::Memory(window) => window.set_cells(values, count, writers),
         TileKind::PlanePartition(_)
         | TileKind::PlaneTile(_)
@@ -36,12 +36,12 @@ pub fn set_cells<E: Float>(this: &mut Tile, values: &Array<E>, #[comptime] count
 pub fn assert_cells(this: &Tile, #[comptime] who: &str, #[comptime] count: usize) {
     comptime!(assert!(
         matches!(
-            this.place.holder(),
+            this.placement().holder(),
             ComputeScope::Unit | ComputeScope::Plane
-        ) && this.place.space.cells() == count,
+        ) && this.placement().space.cells() == count,
         "{who}: a window of {count} cells a unit or a plane holds, not {:?} held by {:?}",
-        this.place.space,
-        this.place.holder()
+        this.placement().space,
+        this.placement().holder()
     ));
 }
 
