@@ -109,31 +109,51 @@ impl<'a> LastArrival<'a> {
         if self.holders == 1 {
             sum.consumed_by::<D>(dest, &self.region);
         } else {
-            sum.drained_into(&self.tile());
-            // The part lands at device scope before the run counts itself in.
-            sync_storage();
-            let mut arrived = Shared::<[u32]>::new_slice(1usize);
-            if UNIT_POS == 0 {
-                arrived[0] = self.arrivals[self.counter].fetch_add(1u32);
-            }
-            sync_cube();
-            // Uniform across the cube: only the last run merges.
-            if arrived[0] as usize + 1 == self.holders {
-                // What the other runs parked is acquired before it is read.
-                sync_storage();
-                let total = self.boxes.region(self.first_slot);
-                let mut sum_into = self.adding.at(&total);
-                // Every run after the first starts in this box: its part is in its first slot.
-                for run in self.first + 1..self.first + self.holders {
-                    sum_into.copy_from(&self.slots.at(&self.boxes.region(2 * run)));
-                }
-                // Every line of the total is in before any is read back.
-                sync_storage();
-                self.slots.at(&total).consumed_by::<D>(dest, &self.region);
-                if UNIT_POS == 0 {
-                    self.arrivals[self.counter].store(0u32);
-                }
-            }
+            self.park::<D>(sum, dest);
+        }
+    }
+}
+
+#[cube]
+impl<'a> LastArrival<'a> {
+    /// Park `sum` in this run's slot and count the run in at the box; the last run to arrive
+    /// merges the box's parts into `dest`.
+    fn park<D: ServedDestination>(&self, sum: &Tile, dest: &D) {
+        sum.drained_into(&self.tile());
+        // The part lands at device scope before the run counts itself in.
+        sync_storage();
+        let mut arrived = Shared::<[u32]>::new_slice(1usize);
+        self.count_in(&mut arrived);
+        sync_cube();
+        // Uniform across the cube: only the last run merges.
+        if arrived[0] as usize + 1 == self.holders {
+            self.merge::<D>(dest);
+        }
+    }
+
+    /// Count this run in at the box, `arrived` holding how many came before it.
+    fn count_in(&self, arrived: &mut Shared<[u32]>) {
+        if UNIT_POS == 0 {
+            arrived[0] = self.arrivals[self.counter].fetch_add(1u32);
+        }
+    }
+
+    /// Add every run's part of the box into the first's slot, in the order of the runs, hand the
+    /// total on to `dest` and leave the counter at zero.
+    fn merge<D: ServedDestination>(&self, dest: &D) {
+        // What the other runs parked is acquired before it is read.
+        sync_storage();
+        let total = self.boxes.region(self.first_slot);
+        let mut sum_into = self.adding.at(&total);
+        // Every run after the first starts in this box: its part is in its first slot.
+        for run in self.first + 1..self.first + self.holders {
+            sum_into.copy_from(&self.slots.at(&self.boxes.region(2 * run)));
+        }
+        // Every line of the total is in before any is read back.
+        sync_storage();
+        self.slots.at(&total).consumed_by::<D>(dest, &self.region);
+        if UNIT_POS == 0 {
+            self.arrivals[self.counter].store(0u32);
         }
     }
 }

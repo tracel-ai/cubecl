@@ -95,11 +95,7 @@ impl<'a> Relay<'a> {
     /// backend's atomic load reads the counter coherently on every spin.
     pub fn take(&self) {
         if UNIT_POS == 0 {
-            loop {
-                if self.turns[self.counter].fetch_add(0u32) == self.turn as u32 {
-                    break;
-                }
-            }
+            self.wait_for_turn();
         }
         sync_storage();
     }
@@ -111,17 +107,44 @@ impl<'a> Relay<'a> {
         // Publishes this turn's lines before the next turn, or the last's copy, reads them.
         sync_storage();
         if last {
-            let region = self.walk.region(0usize);
-            let mut out_box = out.at(&region);
-            out_box.copy_cast_from(&self.carry.at(&region));
+            self.copy_out(out);
         }
-        if UNIT_POS == 0 {
-            // The last turn leaves the counter at zero, ready for the next launch.
-            if last {
-                self.turns[self.counter].store(0u32);
-            } else {
-                self.turns[self.counter].store(self.turn as u32 + 1);
+        self.pass_turn(last);
+    }
+}
+
+#[cube]
+impl<'a> Relay<'a> {
+    /// Spin on the box's counter until it reaches this cube's turn.
+    fn wait_for_turn(&self) {
+        loop {
+            if self.turns[self.counter].fetch_add(0u32) == self.turn as u32 {
+                break;
             }
+        }
+    }
+
+    /// Copy this cube's box of the carry into `out`, with a cast.
+    fn copy_out(&self, out: &mut Tile) {
+        let region = self.walk.region(0usize);
+        let mut out_box = out.at(&region);
+        out_box.copy_cast_from(&self.carry.at(&region));
+    }
+
+    /// Hand the box's counter on to the next turn, from one unit; the `last` turn leaves it at
+    /// zero, ready for the next launch.
+    fn pass_turn(&self, last: bool) {
+        if UNIT_POS == 0 {
+            self.store_next_turn(last);
+        }
+    }
+
+    /// Store the turn after this cube's in the box's counter, zero after the `last`.
+    fn store_next_turn(&self, last: bool) {
+        if last {
+            self.turns[self.counter].store(0u32);
+        } else {
+            self.turns[self.counter].store(self.turn as u32 + 1);
         }
     }
 
@@ -136,15 +159,28 @@ impl<'a> Relay<'a> {
         for p in 0..space.space().rank() {
             let dimension = space.space().dimension_at(p);
             if level.distributes(dimension) {
-                let radix = Self::radix(partitioning, &level, p);
-                let position = match p == split {
-                    true => 0usize.runtime(),
-                    false => walk.position_at(p),
-                };
-                counter = counter.times(radix).plus(position);
+                counter = Self::counted(partitioning, walk, counter, &level, p, split);
             }
         }
         counter
+    }
+
+    /// `counter` with dimension `p` counted in, as its next mixed-radix digit: the cube's position
+    /// along it, or zero along the `split` one.
+    fn counted(
+        partitioning: &Partitioning,
+        walk: &Walk,
+        counter: usize,
+        #[comptime] level: &Level,
+        #[comptime] p: usize,
+        #[comptime] split: usize,
+    ) -> usize {
+        let radix = Self::radix(partitioning, level, p);
+        let position = match p == split {
+            true => 0usize.runtime(),
+            false => walk.position_at(p),
+        };
+        counter.times(radix).plus(position)
     }
 
     /// The turns along `split` whose run holds a tile: the leading ones, a run being
@@ -159,15 +195,19 @@ impl<'a> Relay<'a> {
         });
         let grid = Self::grid(partitioning, &level, split);
         match level.cut(dimension).spread {
-            Spread::Contiguous => {
-                let run = grid
-                    .plus((workers - 1).runtime())
-                    .divided_by(workers.runtime())
-                    .max_with(1usize.runtime());
-                grid.plus(run.minus(1usize.runtime())).divided_by(run)
-            }
+            Spread::Contiguous => Self::contiguous_holders(grid, workers),
             Spread::Interleaved => grid.min_with(workers.runtime()),
         }
+    }
+
+    /// The runs of `grid` tiles cut contiguously among `workers` that hold a tile, a run being
+    /// `ceil(grid / workers)` tiles.
+    fn contiguous_holders(grid: usize, #[comptime] workers: usize) -> usize {
+        let run = grid
+            .plus((workers - 1).runtime())
+            .divided_by(workers.runtime())
+            .max_with(1usize.runtime());
+        grid.plus(run.minus(1usize.runtime())).divided_by(run)
     }
 
     /// The instances the cube level distributes dimension `p` to: its workers where spread across

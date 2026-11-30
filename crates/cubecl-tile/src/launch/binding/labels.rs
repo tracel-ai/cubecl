@@ -46,31 +46,15 @@ impl Labels {
             .chain(block.iter().copied())
             .collect();
 
-        let mut kept: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
-        let mut axes: SmallVec<[(usize, usize); MAX_RANK]> = SmallVec::new();
-        for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.axes()) {
-            // A labelled dimension never drops out: the tile is shaped over it.
-            if batches.contains(&dimension) && extent == 1 && !dimensions.contains(&dimension) {
-                continue;
-            }
-            kept.push((dimension, piece));
-            axes.push((extent, stride));
-        }
+        let (mut kept, mut axes) = kept_axes(geometry, &addressed, dimensions, batches);
         if !geometry.tiling().is_tiled() {
-            let order = innermost_axis_order(&kept);
-            kept = order.iter().map(|&axis| kept[axis]).collect();
-            axes = order.iter().map(|&axis| axes[axis]).collect();
+            (kept, axes) = in_innermost_axis_order(&kept, &axes);
         }
         let maps: SmallVec<[PhysicalAxisMap; MAX_RANK]> = kept
             .iter()
             .map(|&(dimension, piece)| PhysicalAxisMap::piece_of(dimension, piece))
             .collect();
-        let mut logical: SmallVec<[Dimension; MAX_RANK]> = SmallVec::new();
-        for &(dimension, _) in &kept {
-            if !logical.contains(&dimension) {
-                logical.push(dimension);
-            }
-        }
+        let logical = logical_dimensions(&kept);
         let tiling = match geometry.tiling().is_tiled() {
             true => Labels::tiling_of(&kept, dimensions, axes.len() - block.len()),
             false => Tiling::UNTILED,
@@ -138,6 +122,57 @@ impl Labels {
             projection,
         })
     }
+}
+
+/// A buffer's axes each `addressed` as the piece of the dimension it is, less the batch axes of
+/// one element no label names: each kept piece, and its axis's extent and stride.
+fn kept_axes(
+    geometry: &Geometry,
+    addressed: &[(Dimension, usize)],
+    dimensions: &[Dimension],
+    batches: &[Dimension],
+) -> (
+    SmallVec<[(Dimension, usize); MAX_RANK]>,
+    SmallVec<[(usize, usize); MAX_RANK]>,
+) {
+    let mut kept: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
+    let mut axes: SmallVec<[(usize, usize); MAX_RANK]> = SmallVec::new();
+    for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.axes()) {
+        // A labelled dimension never drops out: the tile is shaped over it.
+        if batches.contains(&dimension) && extent == 1 && !dimensions.contains(&dimension) {
+            continue;
+        }
+        kept.push((dimension, piece));
+        axes.push((extent, stride));
+    }
+    (kept, axes)
+}
+
+/// `kept` and its `axes` reordered as a plain buffer's axes are bound
+/// ([`innermost_axis_order`]).
+fn in_innermost_axis_order(
+    kept: &[(Dimension, usize)],
+    axes: &[(usize, usize)],
+) -> (
+    SmallVec<[(Dimension, usize); MAX_RANK]>,
+    SmallVec<[(usize, usize); MAX_RANK]>,
+) {
+    let order = innermost_axis_order(kept);
+    (
+        order.iter().map(|&axis| kept[axis]).collect(),
+        order.iter().map(|&axis| axes[axis]).collect(),
+    )
+}
+
+/// The dimensions `kept` names, each once, in the order they first appear.
+fn logical_dimensions(kept: &[(Dimension, usize)]) -> SmallVec<[Dimension; MAX_RANK]> {
+    let mut logical: SmallVec<[Dimension; MAX_RANK]> = SmallVec::new();
+    for &(dimension, _) in kept {
+        if !logical.contains(&dimension) {
+            logical.push(dimension);
+        }
+    }
+    logical
 }
 
 /// The order a plain buffer's axes are bound in, `kept` naming the piece each is: every

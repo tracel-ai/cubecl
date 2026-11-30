@@ -325,41 +325,7 @@ impl<'a> TileTensorExpand<'a> {
         let _held = scope.define_type::<Held>(self.element);
         match &self.values {
             ValuesExpand::Tensor { tensor, meta, .. } => {
-                let tensor = scope.create_kernel_ref(TensorExpand::<Held>::__expand_from_parts(
-                    *meta,
-                    tensor.expand.into(),
-                ));
-                if let (Some(_), Some((table, _))) = (&self.spec.paging(), &self.index) {
-                    let ValuesExpand::Tensor {
-                        tensor: pages,
-                        meta,
-                        ..
-                    } = &table.values
-                    else {
-                        unreachable!("TileTensorLaunch::indexed binds its table as a buffer")
-                    };
-                    let pages = scope.create_kernel_ref(TensorExpand::<u32>::__expand_from_parts(
-                        *meta,
-                        pages.expand.into(),
-                    ));
-                    return paged_tile::expand::<Held>(
-                        scope,
-                        tensor,
-                        pages,
-                        partitioning,
-                        self.spec.clone(),
-                    );
-                }
-                let (coefficients, offsets) = self.runtime_map.clone();
-                buffer_tile::expand::<Held>(
-                    scope,
-                    tensor,
-                    partitioning,
-                    coefficients,
-                    offsets,
-                    self.spec.clone(),
-                    writable,
-                )
+                self.buffer_tile(scope, tensor, *meta, partitioning, writable)
             }
             ValuesExpand::TensorMap { map, layout, width } => tensor_map_tile::expand::<Held>(
                 scope,
@@ -372,6 +338,58 @@ impl<'a> TileTensorExpand<'a> {
             ),
             ValuesExpand::One => Procedural::__expand_one_tile(scope),
         }
+    }
+
+    /// The values of `tensor`, its metadata `meta`, read through their table where they are a
+    /// pool of pages, where they lie otherwise.
+    fn buffer_tile(
+        &self,
+        scope: &Scope,
+        tensor: &TensorExpand<Held>,
+        meta: TensorMetaExpand,
+        partitioning: &PartitioningExpand,
+        writable: bool,
+    ) -> TileExpand {
+        let tensor = scope.create_kernel_ref(TensorExpand::<Held>::__expand_from_parts(
+            meta,
+            tensor.expand.into(),
+        ));
+        if let (Some(_), Some((table, _))) = (&self.spec.paging(), &self.index) {
+            return self.paged_tile(scope, tensor, table, partitioning);
+        }
+        let (coefficients, offsets) = self.runtime_map.clone();
+        buffer_tile::expand::<Held>(
+            scope,
+            tensor,
+            partitioning,
+            coefficients,
+            offsets,
+            self.spec.clone(),
+            writable,
+        )
+    }
+
+    /// The pool of pages `tensor`, read as the sequences `table` names.
+    fn paged_tile(
+        &self,
+        scope: &Scope,
+        tensor: &TensorExpand<Held>,
+        table: &TileTensorExpand<'static>,
+        partitioning: &PartitioningExpand,
+    ) -> TileExpand {
+        let ValuesExpand::Tensor {
+            tensor: pages,
+            meta,
+            ..
+        } = &table.values
+        else {
+            unreachable!("TileTensorLaunch::indexed binds its table as a buffer")
+        };
+        let pages = scope.create_kernel_ref(TensorExpand::<u32>::__expand_from_parts(
+            *meta,
+            pages.expand.into(),
+        ));
+        paged_tile::expand::<Held>(scope, tensor, pages, partitioning, self.spec.clone())
     }
 
     /// `values` read through the table they index, where they are stored as indices.
@@ -783,20 +801,33 @@ impl TileTensorLaunch {
         if let (Indexing::Coordinate(sequence), &[first, position]) = (&indexing, keys)
             && first == *sequence
         {
-            self.spec = Arc::new(self.paged_spec(*sequence, position, covering)?);
-            for scale in self.every_scale() {
-                let spans = |dimension| scale.spec.dimensions().contains(&dimension);
-                if (spans(first) || spans(position)) && scale.spec.paging().is_none() {
-                    return Err(Decline::ScalesOfAPoolUnpaged);
-                }
-            }
-            self.index = Some((Box::new(table), indexing));
-            return Ok(self);
+            return self.paged_by(table, indexing, first, position, covering);
         }
         indexing.validate(&self.spec, self.indexed_width()?, keys)?;
         for scale in self.every_scale() {
             if scale.spec.dimensions().contains(&indexing.dimension()) {
                 indexing.places(&scale.spec, scale.indexed_width()?)?;
+            }
+        }
+        self.index = Some((Box::new(table), indexing));
+        Ok(self)
+    }
+
+    /// [`indexed`](Self::indexed) by a pool's `table`, keyed `[sequence, position]`, stated to
+    /// cover the launch where `covering`.
+    fn paged_by(
+        mut self,
+        table: TileTensorLaunch,
+        indexing: Indexing,
+        sequence: Dimension,
+        position: Dimension,
+        covering: bool,
+    ) -> Result<Self, Decline> {
+        self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
+        for scale in self.every_scale() {
+            let spans = |dimension| scale.spec.dimensions().contains(&dimension);
+            if (spans(sequence) || spans(position)) && scale.spec.paging().is_none() {
+                return Err(Decline::ScalesOfAPoolUnpaged);
             }
         }
         self.index = Some((Box::new(table), indexing));
@@ -831,16 +862,7 @@ impl TileTensorLaunch {
             spec.delivered_by(),
         )?;
         if !covering {
-            let boundary = spec.boundary_modes().iter().flatten().next().copied();
-            if spec.boundary_modes().is_empty() {
-                *spec.boundary_modes_mut() = (0..spec.projection().coordinate_rank())
-                    .map(|_| None)
-                    .collect();
-            }
-            let (sequence_axis, position_axis) = paging.axes(spec.projection())?;
-            for axis in [sequence_axis, position_axis] {
-                spec.boundary_modes_mut()[axis] = Some(boundary.unwrap_or(Boundary::Zero));
-            }
+            check_paged_axes(&mut spec, &paging)?;
         }
         *spec.paging_mut() = Some(paging);
         spec.servable()?;
@@ -856,6 +878,22 @@ impl TileTensorLaunch {
             ValuesLaunch::One => Ok(1),
         }
     }
+}
+
+/// `spec` with the two dimensions `paging` resolves checked on every read, as its first checked
+/// edge reads or with [`Boundary::Zero`], their extents being the table's.
+fn check_paged_axes(spec: &mut TileSpec, paging: &Paging) -> Result<(), Decline> {
+    let boundary = spec.boundary_modes().iter().flatten().next().copied();
+    if spec.boundary_modes().is_empty() {
+        *spec.boundary_modes_mut() = (0..spec.projection().coordinate_rank())
+            .map(|_| None)
+            .collect();
+    }
+    let (sequence_axis, position_axis) = paging.axes(spec.projection())?;
+    for axis in [sequence_axis, position_axis] {
+        spec.boundary_modes_mut()[axis] = Some(boundary.unwrap_or(Boundary::Zero));
+    }
+    Ok(())
 }
 
 /// What a [`TileTensor`] compiles to: its values', its spec, its element and its scales'.
@@ -905,22 +943,10 @@ impl LaunchArg for TileTensor<'static> {
         } = arg;
         let values = match values {
             ValuesLaunch::Tensor { tensor, width } => {
-                let line_size = element.size() * width;
-                let rank = tensor.shape().len();
-                let buffer = match &tensor {
-                    TensorArg::Handle { .. } => BufferCompilationArg { inplace: None },
-                    TensorArg::Alias { input_pos, .. } => BufferCompilationArg {
-                        inplace: Some(*input_pos),
-                    },
-                };
-                launcher.register_tensor(tensor, line_size);
-                <usize as LaunchArg>::register(rank, launcher);
-                ValuesCompilationArg::Tensor { buffer, width }
+                register_tensor(tensor, element, width, launcher)
             }
             ValuesLaunch::TensorMap { map, layout, width } => {
-                let layout = layout.register(&map, Type::new(element), launcher);
-                launcher.register_tensor_map(*map, element.size());
-                ValuesCompilationArg::TensorMap { layout, width }
+                register_tensor_map(map, layout, element, width, launcher)
             }
             ValuesLaunch::One => ValuesCompilationArg::One,
         };
@@ -964,42 +990,7 @@ impl LaunchArg for TileTensor<'static> {
     ) -> TileTensorExpand<'static> {
         let values = match &arg.values {
             ValuesCompilationArg::Tensor { buffer, width } => {
-                let buffer = match buffer.inplace {
-                    Some(id) => builder.inplace(id),
-                    None => {
-                        let scope = &builder.scope;
-                        let held = arg.element.to_type(scope.ctx());
-                        let line = match *width {
-                            1 => held,
-                            width => VectorType::get(scope.ctx(), held, width).into(),
-                        };
-                        builder.tensor(line)
-                    }
-                };
-                let rank = <usize as LaunchArg>::expand(&(), builder);
-                let scope = &builder.scope;
-                let _held = scope.define_type::<Held>(arg.element);
-                // A tile reads only within its buffer, so the tensor's length is the buffer's: no
-                // view's shape is counted, and a view that repeats its buffer at stride zero,
-                // whose shape counts every repetition, registers nothing that can overflow.
-                let len = expand_buffer_length_native(scope, buffer);
-                let meta = TensorMetaExpand {
-                    len: len.into(),
-                    rank,
-                };
-                let values = slice::from_raw_parts::<Held>(
-                    scope,
-                    buffer,
-                    0usize.into_expand(scope),
-                    len.into(),
-                );
-                ValuesExpand::Tensor {
-                    tensor: scope
-                        .create_kernel_ref(TensorExpand::__expand_from_parts(meta, values)),
-                    buffer,
-                    meta,
-                    width: *width,
-                }
+                expand_tensor(buffer, arg.element, *width, builder)
             }
             // The map and its layout kept apart: a tile builds the view where a box moves, at the
             // element the map serves.
@@ -1050,6 +1041,83 @@ impl LaunchArg for TileTensor<'static> {
             runtime_map,
         }
     }
+}
+
+/// Register `tensor`, holding `element`, bound `width` wide, with its rank.
+fn register_tensor(
+    tensor: TensorArg,
+    element: ElemType,
+    width: usize,
+    launcher: &mut KernelLauncher,
+) -> ValuesCompilationArg {
+    let line_size = element.size() * width;
+    let rank = tensor.shape().len();
+    let buffer = match &tensor {
+        TensorArg::Handle { .. } => BufferCompilationArg { inplace: None },
+        TensorArg::Alias { input_pos, .. } => BufferCompilationArg {
+            inplace: Some(*input_pos),
+        },
+    };
+    launcher.register_tensor(tensor, line_size);
+    <usize as LaunchArg>::register(rank, launcher);
+    ValuesCompilationArg::Tensor { buffer, width }
+}
+
+/// Register `map`, serving `element`, and the `layout` landing a position in it.
+fn register_tensor_map(
+    map: Box<TensorMapArg<Tiled>>,
+    layout: VirtualViewLayoutLaunch<CoordsDyn, Sequence<i32>, TensorMapArg<Tiled>>,
+    element: ElemType,
+    width: usize,
+    launcher: &mut KernelLauncher,
+) -> ValuesCompilationArg {
+    let layout = layout.register(&map, Type::new(element), launcher);
+    launcher.register_tensor_map(*map, element.size());
+    ValuesCompilationArg::TensorMap { layout, width }
+}
+
+/// The values `buffer` compiled to, holding `element`, bound `width` wide, as the kernel reads
+/// them.
+fn expand_tensor(
+    buffer: &BufferCompilationArg,
+    element: ElemType,
+    width: usize,
+    builder: &mut KernelBuilder,
+) -> ValuesExpand<'static> {
+    let buffer = match buffer.inplace {
+        Some(id) => builder.inplace(id),
+        None => expand_buffer(element, width, builder),
+    };
+    let rank = <usize as LaunchArg>::expand(&(), builder);
+    let scope = &builder.scope;
+    let _held = scope.define_type::<Held>(element);
+    // A tile reads only within its buffer, so the tensor's length is the buffer's: no view's shape
+    // is counted, and a view that repeats its buffer at stride zero, whose shape counts every
+    // repetition, registers nothing that can overflow.
+    let len = expand_buffer_length_native(scope, buffer);
+    let meta = TensorMetaExpand {
+        len: len.into(),
+        rank,
+    };
+    let values =
+        slice::from_raw_parts::<Held>(scope, buffer, 0usize.into_expand(scope), len.into());
+    ValuesExpand::Tensor {
+        tensor: scope.create_kernel_ref(TensorExpand::__expand_from_parts(meta, values)),
+        buffer,
+        meta,
+        width,
+    }
+}
+
+/// A new buffer of lines of `width` `element`s.
+fn expand_buffer(element: ElemType, width: usize, builder: &mut KernelBuilder) -> Value {
+    let scope = &builder.scope;
+    let held = element.to_type(scope.ctx());
+    let line = match width {
+        1 => held,
+        width => VectorType::get(scope.ctx(), held, width).into(),
+    };
+    builder.tensor(line)
 }
 
 impl IntoExpand for TileTensorExpand<'_> {

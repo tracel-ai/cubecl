@@ -1,6 +1,7 @@
 //! The [`Arg`] builder, which turns a launched tensor into an operand.
 
 use crate::MAX_RANK;
+use std::borrow::Cow;
 use core::marker::PhantomData;
 
 use cubecl::zspace::{SmallVec, Tiling};
@@ -269,20 +270,16 @@ impl<'a> Arg<'a, Labelled> {
             None => Err(LineMisfit::NoAxes),
         };
         served.map_err(|why| Decline::WidthNotServed { width, why })?;
-        let may_overhang;
-        let overhangs = match data.boundary {
-            Some(BoundaryPolicy::AnyExtent(_)) => {
-                may_overhang = launch.may_overhang();
-                &may_overhang
-            }
-            _ => launch.overhangs(),
+        let overhangs: Cow<'_, [Dimension]> = match data.boundary {
+            Some(BoundaryPolicy::AnyExtent(_)) => Cow::Owned(launch.may_overhang()),
+            _ => Cow::Borrowed(launch.overhangs()),
         };
         let boundaries = Boundaries::new(
             data.boundary,
             &projection,
             &addressed,
             launch.space(),
-            overhangs,
+            &overhangs,
             width,
         )?;
         let spec = TileSpec::derived(

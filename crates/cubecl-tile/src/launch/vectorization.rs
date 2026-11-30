@@ -115,10 +115,14 @@ impl<O: Copy + Eq> VectorRequirement<O> {
         match self {
             VectorRequirement::Access { elements, .. } => elements.is_multiple_of(width),
             VectorRequirement::Elementwise { .. } => width == 1,
-            VectorRequirement::Masked { extent, .. } => match extent {
-                MaskedExtent::Known(extent) => extent.is_multiple_of(width),
-                MaskedExtent::Unknown => width == 1,
-            },
+            VectorRequirement::Masked {
+                extent: MaskedExtent::Known(extent),
+                ..
+            } => extent.is_multiple_of(width),
+            VectorRequirement::Masked {
+                extent: MaskedExtent::Unknown,
+                ..
+            } => width == 1,
             VectorRequirement::Aligned { alignment, .. } => alignment.admits(width),
             // Settled across the operands it lines together by `width`, not by either alone.
             VectorRequirement::Together { .. } => true,

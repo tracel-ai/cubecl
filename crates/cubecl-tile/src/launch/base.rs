@@ -43,19 +43,40 @@ pub fn spawnable(
             most: hardware.max_cube_dim,
         });
     }
-    if let CubeCount::Static(x, y, z) = *cube_count {
-        if x == 0 || y == 0 || z == 0 {
-            return Err(Decline::NoCubes);
-        }
-        let (most_x, most_y, most_z) = hardware.max_cube_count;
-        if x > most_x || y > most_y || z > most_z {
-            return Err(Decline::GridPastDevice {
-                count: (x, y, z),
-                most: hardware.max_cube_count,
-            });
-        }
+    let CubeCount::Static(x, y, z) = *cube_count else {
+        return Ok(());
+    };
+    if x == 0 || y == 0 || z == 0 {
+        return Err(Decline::NoCubes);
+    }
+    let (most_x, most_y, most_z) = hardware.max_cube_count;
+    if x > most_x || y > most_y || z > most_z {
+        return Err(Decline::GridPastDevice {
+            count: (x, y, z),
+            most: hardware.max_cube_count,
+        });
     }
     Ok(())
+}
+
+/// The grid `over_concrete`'s levels read off, where its planes are one unit or the device's
+/// plane wide.
+fn grid_of_levels(
+    client: &Client,
+    over_concrete: &Partitioning,
+) -> Result<(CubeCount, CubeDim), Decline> {
+    let plane_size = client.properties().hardware.plane_size_max;
+    let plane_units = over_concrete.units();
+    if plane_units != 1 && plane_units != plane_size {
+        return Err(Decline::GridNotReadOffLevels {
+            units: plane_units,
+            plane: plane_size,
+        });
+    }
+    Ok((
+        over_concrete.cube_count(),
+        over_concrete.cube_dim(plane_size),
+    ))
 }
 
 /// One launch: a kernel-form partitioning, the concrete space with real extents, and the grid.
@@ -122,20 +143,7 @@ impl Launcher {
                 cube_count,
                 cube_dim,
             } => (cube_count, cube_dim),
-            Grid::FromLevels => {
-                let plane_size = client.properties().hardware.plane_size_max;
-                let plane_units = over_concrete.units();
-                if plane_units != 1 && plane_units != plane_size {
-                    return Err(Decline::GridNotReadOffLevels {
-                        units: plane_units,
-                        plane: plane_size,
-                    });
-                }
-                (
-                    over_concrete.cube_count(),
-                    over_concrete.cube_dim(plane_size),
-                )
-            }
+            Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
         };
         spawnable(&client.properties().hardware, cube_dim, &cube_count)?;
         let fillers = partitioning.fillers();
@@ -258,13 +266,20 @@ impl Launcher {
     /// The kernel-form space as a kernel argument.
     fn space_arg(&self) -> SpaceLaunch {
         let kernel = self.partitioning.space();
-        let mut sizes = SequenceArg::new();
-        if !kernel.is_static() {
-            for dimension in kernel.dimensions() {
-                sizes.push(self.concrete.extent(dimension));
-            }
-        }
+        let sizes = match kernel.is_static() {
+            true => SequenceArg::new(),
+            false => self.dynamic_sizes(),
+        };
         SpaceLaunch::new(kernel.shape().clone(), sizes)
+    }
+
+    /// The concrete extent of every dimension of the kernel-form space, in its order.
+    fn dynamic_sizes(&self) -> SequenceArg<usize> {
+        let mut sizes = SequenceArg::new();
+        for dimension in self.partitioning.space().dimensions() {
+            sizes.push(self.concrete.extent(dimension));
+        }
+        sizes
     }
 
     /// The dimensions some tile reaches past the end of, whose accesses are masked.

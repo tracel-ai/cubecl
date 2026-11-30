@@ -256,15 +256,9 @@ impl Layout for TmaDynLayout {
         } else {
             src.push(0u32);
         }
-        let (r, c) = comptime!(if self.batched { (1, 2) } else { (0, 1) });
-        // TMA discards the last stride, so a col-major descriptor is transposed; swap back.
-        if comptime!(self.transposed) {
-            src.push(pos[c]);
-            src.push(pos[r]);
-        } else {
-            src.push(pos[r]);
-            src.push(pos[c]);
-        }
+        let (first, second) = comptime!(row_col_order(self.batched, self.transposed));
+        src.push(pos[first]);
+        src.push(pos[second]);
         src
     }
 
@@ -286,5 +280,19 @@ impl Layout for TmaDynLayout {
 
     fn is_in_bounds(&self, _pos: Self::Coordinates) -> bool {
         true
+    }
+}
+
+/// The positions of a [`TmaDynLayout`]'s row and column coordinates, after a batch one where
+/// `batched`, in the order its descriptor takes them: TMA discards the last stride, so a
+/// col-major descriptor is `transposed`, and its coordinates are swapped back.
+fn row_col_order(batched: bool, transposed: bool) -> (usize, usize) {
+    let (row, col) = match batched {
+        true => (1, 2),
+        false => (0, 1),
+    };
+    match transposed {
+        true => (col, row),
+        false => (row, col),
     }
 }
