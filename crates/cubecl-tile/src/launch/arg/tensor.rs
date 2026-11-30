@@ -178,16 +178,7 @@ fn tensor_map_tile<E: Numeric>(
 ) -> Tile {
     let space = comptime!(partitioning.clone());
     let own = space.space().subspace(spec.dimensions());
-    let data = TmaData::from_tensor_map(
-        map,
-        layout,
-        own.rank(),
-        spec.units(),
-        spec.packing(),
-        width,
-        spec.projection().clone(),
-        writable,
-    );
+    let data = TmaData::from_tensor_map(map, layout, own.rank(), &spec, width, writable);
     Tile::new::<E>(
         TileKind::new_TmaGmem(data),
         comptime!(Placement::root(own.clone(), space.levels().to_vec())),

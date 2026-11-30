@@ -107,14 +107,16 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &rhs_scales,
         data,
         lw,
-        contracted_per_step,
         lined_along_k,
         comptime!(rhs_load.values() / vw),
-        mr,
-        nr,
         kc,
-        unroll,
         component_fanout,
+        comptime!(RegisterBlock {
+            row_count: mr,
+            col_count: nr,
+            contracted_per_step_count: contracted_per_step,
+            unroll,
+        }),
         semiring,
     );
 }

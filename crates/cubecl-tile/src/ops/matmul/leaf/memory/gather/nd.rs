@@ -199,16 +199,13 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     let groups = comptime!(StepGroups::of(&problem, config));
     let source = comptime!(ComponentSource::new(&problem));
 
-    let mut c = registers::seed::<E, V, A>(
-        acc,
-        contracted_per_step,
-        spread,
-        aw,
-        comptime!(mr),
-        comptime!(nr),
-        comptime!(cols),
+    let block = comptime!(RegisterBlock {
+        row_count: mr,
+        col_count: nr,
+        contracted_per_step_count: contracted_per_step,
         unroll,
-    );
+    });
+    let mut c = registers::seed::<E, V, A>(acc, block, spread, aw, comptime!(cols));
 
     // One rhs vector per column, reused by every row; allocated once for the whole K walk.
     let mut b = Array::<Vector<E, V>>::new(comptime!(nr));
@@ -278,17 +275,7 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
         }
     }
 
-    registers::commit::<E, V, A>(
-        acc,
-        c,
-        contracted_per_step,
-        spread,
-        aw,
-        comptime!(mr),
-        comptime!(nr),
-        comptime!(cols),
-        unroll,
-    );
+    registers::commit::<E, V, A>(acc, c, block, spread, aw, comptime!(cols));
 }
 
 /// `steps` consecutive contracted steps of the tap `tap_coords` from scalar `first` of the fastest

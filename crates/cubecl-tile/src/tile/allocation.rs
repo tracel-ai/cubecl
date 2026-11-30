@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::stage::pipeline::payload::base::{StageSpec, stage_one};
+use crate::stage::pipeline::payload::base::{StageRequest, StageSpec, stage_one};
 use crate::*;
 
 #[cube]
@@ -11,11 +11,13 @@ pub fn stage(this: &Tile, #[comptime] level: Level, #[comptime] storage: StageSt
     Memory::stage::<Staged>(
         &this.shaped_for(level.clone()),
         &level,
-        storage,
-        comptime!(None),
+        comptime!(StageRequest {
+            storage,
+            width: None,
+            contracted: None,
+            decoded: None,
+        }),
         comptime!(StageOwner::CUBE),
-        comptime!(None),
-        comptime!(None),
     )
 }
 
@@ -32,10 +34,12 @@ pub fn stage_for(
         comptime!(StageSpec {
             level: walk.level().clone(),
             depth: walk.depth(),
-            storage,
-            width: None,
-            contracted: None,
-            decoded,
+            request: StageRequest {
+                storage,
+                width: None,
+                contracted: None,
+                decoded,
+            },
             owner,
         }),
     )
@@ -45,13 +49,13 @@ pub fn stage_for(
 pub fn smem_box(this: &Tile) -> Tile {
     let define!(Served) = this.element();
     let units = this.units();
-    Memory::smem_owned::<Served>(
-        &this.placement().space,
-        1usize,
-        comptime!(StageStorage::STRIDED),
-        units,
-        comptime!(Delivery::TMA_STAGE_ALIGNMENT),
-        comptime!(StageOwner::CUBE),
-    )
-    .nested_like(this)
+    let stage = comptime!(SmemStage {
+        space: this.placement().space.clone(),
+        vector_cells: 1,
+        storage: StageStorage::STRIDED,
+        unit_count: units,
+        alignment_bytes: Delivery::TMA_STAGE_ALIGNMENT,
+        owner: StageOwner::CUBE,
+    });
+    Memory::smem_owned::<Served>(&stage).nested_like(this)
 }

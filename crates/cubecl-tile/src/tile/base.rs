@@ -44,7 +44,7 @@ use crate::tile::queries;
 use crate::tile::scales;
 use crate::tile::slices;
 use crate::*;
-use cubecl::cmma::{Matrix, MatrixIdent, MatrixLayout};
+use cubecl::cmma::{Matrix, MatrixIdent};
 use cubecl::quant::scheme::QuantValue;
 use cubecl_std::tensor::{View, ViewMut};
 
@@ -490,8 +490,15 @@ impl Tile {
             walk.depth(),
             walk.parent().path().root_levels(),
         ));
-        let tile =
-            Memory::smem_owned::<T>(&place.space, vector_size, storage, 0usize, 0usize, owner);
+        let stage = comptime!(SmemStage {
+            space: place.space.clone(),
+            vector_cells: vector_size,
+            storage,
+            unit_count: 0,
+            alignment_bytes: 0,
+            owner,
+        });
+        let tile = Memory::smem_owned::<T>(&stage);
         Tile::new::<T>(tile.kind, place.clone())
     }
 
@@ -832,20 +839,14 @@ impl Tile {
 
     /// This factor as the `ident` operand of a manual-mma contraction: the fragment it holds, the
     /// accumulators it holds along `k` reread as the `A` they contract as, or its window loaded in
-    /// `layout`, a fragment deeper than its instruction as `load` says.
-    #[allow(clippy::too_many_arguments)]
+    /// `spec.layout`, a fragment deeper than its instruction as `load` says.
     pub(crate) fn mma_operand<T: Numeric>(
         &self,
         #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
+        #[comptime] spec: MmaFragmentSpec,
         #[comptime] load: DeepLoad,
     ) -> MmaData {
-        mma::mma_operand::<T>(self, ident, m, n, k, layout, io, operands, load)
+        mma::mma_operand::<T>(self, ident, spec, load)
     }
 
     /// How a register fetch holds this stage's fill from `src`, unless it cannot.

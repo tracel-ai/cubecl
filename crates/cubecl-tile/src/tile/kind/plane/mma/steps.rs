@@ -41,11 +41,14 @@ pub fn steps_decline<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] shape: MmaShape,
 ) -> comptime_type!(Option<&'static str>) {
-    let (m, n, k) = comptime!(shape);
-    let depth = instruction_depth::<T>(m, n, k);
-    let map = LaneMap::new(m, n, depth);
+    let k = comptime!(shape.k_cells);
+    let depth = instruction_depth::<T>(shape);
+    let map = LaneMap::new(comptime!(MmaShape {
+        k_cells: depth,
+        ..shape
+    }));
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
@@ -81,24 +84,29 @@ pub fn steps_decline<T: Numeric>(
 }
 
 /// Fill `fragment`, `ident`'s registers of every step one after another, from `src`, a
-/// shared-memory window `shape` deep.
+/// shared-memory window `spec.shape` deep.
 #[cube]
 pub fn load_in_steps<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] spec: MmaFragmentSpec,
 ) {
+    let MmaFragmentSpec {
+        shape, layout, io, ..
+    } = spec;
     let decline = steps_decline::<T>(src, ident, layout, shape);
     comptime!(if let Some(why) = decline {
         panic!(
             "MmaData::load: a fragment deeper than its instruction loads a step at a time: {why}"
         )
     });
-    let (m, n, k) = comptime!(shape);
-    let depth = instruction_depth::<T>(m, n, k);
+    let MmaShape {
+        m_cells: m,
+        n_cells: n,
+        k_cells: k,
+    } = shape;
+    let depth = instruction_depth::<T>(shape);
     let def = MmaDefinition::<T, T, T>::new(m, n, depth);
     let edges = comptime!(match ident {
         MatrixIdent::A => (m, k),
@@ -138,8 +146,13 @@ fn load_plain_steps<T: Numeric, N: Size>(
     #[unroll]
     for s in 0..k / depth {
         let mut step = Array::<Vector<T, N>>::new(per_step);
-        let offset = s * depth;
-        load_fragment(src, &mut step, def, ident, layout, io, edges, offset);
+        let window = comptime!(FragmentWindow {
+            ident,
+            layout,
+            edges,
+            k_offset_cells: s * depth,
+        });
+        load_fragment(src, &mut step, def, window, io);
         #[unroll]
         for i in 0..per_step {
             fragment[comptime!(s * per_step + i)] = step[i];

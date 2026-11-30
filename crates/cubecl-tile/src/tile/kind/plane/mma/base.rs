@@ -22,18 +22,18 @@ use crate::*;
 pub struct MmaData {
     fragment: MmaFragment,
     #[cube(comptime)]
-    m: usize,
-    #[cube(comptime)]
-    n: usize,
-    #[cube(comptime)]
-    k: usize,
-    #[cube(comptime)]
-    layout: MatrixLayout,
-    #[cube(comptime)]
-    io: MmaIo,
-    /// What the instruction's operands are ([`MmaOperands`]).
-    #[cube(comptime)]
-    operands: MmaOperands,
+    spec: MmaFragmentSpec,
+}
+
+/// What a manual-mma fragment is beside its role and its registers: the `shape` it covers, the
+/// `layout` its window lies in, the transports its cells travel by (`io`) and the form of the
+/// instruction's `operands`.
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct MmaFragmentSpec {
+    pub shape: MmaShape,
+    pub layout: MatrixLayout,
+    pub io: MmaIo,
+    pub operands: MmaOperands,
 }
 
 /// How a fragment deeper than its instruction loads, which sets the order its registers hold `k`
@@ -86,34 +86,39 @@ impl MmaData {
 
     /// The instruction's `m`.
     pub fn m(&self) -> comptime_type!(usize) {
-        comptime!(self.m)
+        comptime!(self.spec.shape.m_cells)
     }
 
     /// The instruction's `n`.
     pub fn n(&self) -> comptime_type!(usize) {
-        comptime!(self.n)
+        comptime!(self.spec.shape.n_cells)
     }
 
     /// The fragment's depth along `k`.
     pub fn k(&self) -> comptime_type!(usize) {
-        comptime!(self.k)
+        comptime!(self.spec.shape.k_cells)
     }
 
     /// How the fragment's cells travel between memory and its registers.
     pub fn io(&self) -> comptime_type!(MmaIo) {
-        comptime!(self.io)
+        comptime!(self.spec.io)
     }
 
     /// The form of the instruction's operands.
     pub fn operands(&self) -> comptime_type!(MmaOperands) {
-        comptime!(self.operands)
+        comptime!(self.spec.operands)
+    }
+
+    /// What this fragment is beside its role and its registers.
+    pub fn spec(&self) -> comptime_type!(MmaFragmentSpec) {
+        comptime!(self.spec)
     }
 
     /// The instruction this fragment contracts through.
     pub fn instruction(&self) -> comptime_type!(Instruction) {
         comptime!(Instruction::Mma {
-            io: self.io,
-            operands: self.operands,
+            io: self.spec.io,
+            operands: self.spec.operands,
         })
     }
 
@@ -129,49 +134,31 @@ impl MmaData {
     }
 
     /// Allocate an accumulator fragment.
-    pub fn acc<T: Numeric>(
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
-    ) -> MmaData {
-        let depth = instruction_depth::<T>(m, n, k);
+    pub fn acc<T: Numeric>(#[comptime] spec: MmaFragmentSpec) -> MmaData {
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            ..
+        } = spec.shape;
+        let depth = instruction_depth::<T>(spec.shape);
         let def = MmaDefinition::<T, T, T>::new(m, n, depth);
         register_acc_size::<T>(&def);
         let count = def.vectors_per_lane(MatrixIdent::Accumulator);
         MmaData {
             fragment: MmaFragment::new_Acc(Raw::<Registers<NA>>::of::<T>(Array::new(count))),
-            m,
-            n,
-            k,
-            layout,
-            io,
-            operands,
+            spec,
         }
     }
 
-    /// Allocate an operand fragment in role `ident`, of the form `operands` names.
+    /// Allocate an operand fragment in role `ident`, of the form `spec.operands` names.
     pub fn operand<T: Numeric>(
         #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
+        #[comptime] spec: MmaFragmentSpec,
     ) -> MmaData {
-        match comptime!((ident, operands)) {
-            (_, MmaOperands::BlockScaled(_)) => {
-                MmaData::block_scaled(ident, m, n, k, layout, io, operands)
-            }
-            (MatrixIdent::A, MmaOperands::Plain) => {
-                MmaData::lhs::<T>(m, n, k, layout, io, operands)
-            }
-            (MatrixIdent::B, MmaOperands::Plain) => {
-                MmaData::rhs::<T>(m, n, k, layout, io, operands)
-            }
+        match comptime!((ident, spec.operands)) {
+            (_, MmaOperands::BlockScaled(_)) => MmaData::block_scaled(ident, spec),
+            (MatrixIdent::A, MmaOperands::Plain) => MmaData::lhs::<T>(spec),
+            (MatrixIdent::B, MmaOperands::Plain) => MmaData::rhs::<T>(spec),
             (MatrixIdent::Accumulator, MmaOperands::Plain) => {
                 panic!("MmaData::operand: an accumulator is not an operand")
             }
@@ -197,8 +184,13 @@ impl MmaData {
         scales: &mut CellScales,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = MmaDefinition::<T, T, T>::new(self.m, self.n, self.k);
-        let layout = comptime!(self.layout);
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = comptime!(self.spec.shape);
+        let def = MmaDefinition::<T, T, T>::new(m, n, k);
+        let layout = comptime!(self.spec.layout);
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let positions = def.element_positions(MatrixIdent::Accumulator);
         let positions = comptime!(
@@ -233,12 +225,15 @@ impl MmaData {
     /// Fill this fragment from `src`'s window by the role's transport, a fragment deeper than its
     /// instruction as `load` says.
     pub fn load_window<T: Numeric>(&mut self, src: &Tile, #[comptime] load: DeepLoad) {
-        let m = comptime!(self.m);
-        let n = comptime!(self.n);
-        let k = comptime!(self.k);
-        let layout = comptime!(self.layout);
-        let io = comptime!(self.io);
-        let form = comptime!(self.operands.block_scaled());
+        let spec = comptime!(self.spec);
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = spec.shape;
+        let layout = comptime!(spec.layout);
+        let io = comptime!(spec.io);
+        let form = comptime!(spec.operands.block_scaled());
         let def = MmaDefinition::<T, T, T>::new(m, n, k);
         match &mut self.fragment {
             MmaFragment::Lhs(f) => load_operand(
@@ -246,9 +241,7 @@ impl MmaData {
                 f.at_mut::<T>(),
                 &def,
                 MatrixIdent::A,
-                layout,
-                io,
-                (m, n, k),
+                spec,
                 (m, k),
                 load,
             ),
@@ -257,9 +250,7 @@ impl MmaData {
                 f.at_mut::<T>(),
                 &def,
                 MatrixIdent::B,
-                layout,
-                io,
-                (m, n, k),
+                spec,
                 (k, n),
                 load,
             ),
@@ -267,11 +258,13 @@ impl MmaData {
                 src,
                 f.at_mut::<T>(),
                 &def,
-                MatrixIdent::Accumulator,
-                layout,
+                comptime!(FragmentWindow {
+                    ident: MatrixIdent::Accumulator,
+                    layout,
+                    edges: (m, n),
+                    k_offset_cells: 0,
+                }),
                 io,
-                (m, n),
-                0usize,
             ),
             MmaFragment::LhsBlockScaled(values, scales) => load_block_scaled(
                 src,
@@ -279,9 +272,7 @@ impl MmaData {
                 scales.at_mut::<BlockScale>(),
                 form.expect("a block-scaled fragment should be held under its form"),
                 MatrixIdent::A,
-                layout,
-                io,
-                (m, n, k),
+                spec,
             ),
             MmaFragment::RhsBlockScaled(values, scales) => load_block_scaled(
                 src,
@@ -289,9 +280,7 @@ impl MmaData {
                 scales.at_mut::<BlockScale>(),
                 form.expect("a block-scaled fragment should be held under its form"),
                 MatrixIdent::B,
-                layout,
-                io,
-                (m, n, k),
+                spec,
             ),
         }
     }
@@ -305,10 +294,14 @@ impl MmaData {
         src: &Tile,
         #[comptime] along: PairAxis,
     ) -> comptime_type!(bool) {
-        let (m, n, k) = comptime!((self.m, self.n, self.k));
-        let io = comptime!(self.io);
-        let steps = lane_run_steps::<T>(m, n, k);
-        let layout = comptime!(self.layout);
+        let MmaShape {
+            n_cells: n,
+            k_cells: k,
+            ..
+        } = comptime!(self.spec.shape);
+        let io = comptime!(self.spec.io);
+        let steps = lane_run_steps::<T>(comptime!(self.spec.shape));
+        let layout = comptime!(self.spec.layout);
         let serves_16 = ldmatrix_serves::<T>(src, MatrixIdent::B, (k, n));
         let serves_8 = transposing_ldmatrix_b8_serves::<T>(src, (k, n), layout);
         let serves = comptime!(serves_16 || (serves_8 && along == PairAxis::Cols));
@@ -333,9 +326,13 @@ impl MmaData {
         src: &Tile,
         #[comptime] along: PairAxis,
     ) {
-        let (m, n, k) = comptime!((self.m, self.n, self.k));
-        let layout = comptime!(self.layout);
-        let keys = comptime!(self.io.rhs_keys);
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = comptime!(self.spec.shape);
+        let layout = comptime!(self.spec.layout);
+        let keys = comptime!(self.spec.io.rhs_keys);
         let def = MmaDefinition::<T, T, T>::new(m, n, k);
         let size!(W) = src.vector_size();
         let bytes = T::size().comptime();
@@ -374,10 +371,12 @@ impl MmaData {
         mem: &mut Memory,
         #[comptime] space: &Space,
     ) {
-        let m = comptime!(self.m);
-        let n = comptime!(self.n);
-        let k = comptime!(self.k);
-        let layout = comptime!(self.layout);
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = comptime!(self.spec.shape);
+        let layout = comptime!(self.spec.layout);
         let def = MmaDefinition::<T, T, T>::new(m, n, k);
         match &self.fragment {
             MmaFragment::Acc(f) => {
@@ -401,7 +400,7 @@ impl MmaData {
 impl MmaData {
     /// Rows of this accumulator one unit holds cells of, one per register vector.
     pub fn rows_per_unit<E: Numeric>(&self) -> comptime_type!(usize) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         def.vectors_per_lane(MatrixIdent::Accumulator)
     }
 
@@ -414,7 +413,7 @@ impl MmaData {
         #[comptime] space: &Space,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let acc = self.acc_registers_mut::<E>();
         #[unroll]
@@ -438,7 +437,7 @@ impl MmaData {
         #[comptime] space: &Space,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let acc = self.acc_registers_mut::<E>();
         #[unroll]
@@ -469,7 +468,7 @@ impl MmaData {
         #[comptime] broadcast: Broadcast,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let (first, per_row, per_col) = broadcast.strides();
         let size!(W) = 1usize;
@@ -500,7 +499,7 @@ impl MmaData {
         #[comptime] broadcast: Broadcast,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let (first, per_row, per_col) = broadcast.strides();
         let size!(W) = 1usize;
@@ -532,7 +531,7 @@ impl MmaData {
         #[comptime] first: usize,
         #[comptime] origin: usize,
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let size!(W) = 1usize;
         let mut view = window.flat_mut::<E, W>();
@@ -566,7 +565,7 @@ impl MmaData {
     /// fragment. Each row is picked among the fragment's rows by comparison rather than read at
     /// an index the unit computes, so `factors` stays in registers.
     pub fn held_rows<E: Numeric>(&self, factors: &Array<E>, #[comptime] first: usize) -> Array<E> {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let rows = self.rows_per_unit::<E>();
         let mut held = Array::<E>::new(rows);
@@ -579,7 +578,7 @@ impl MmaData {
             );
             let mut factor = factors[first];
             #[unroll]
-            for r in 1..self.m {
+            for r in 1..self.spec.shape.m_cells {
                 if row == comptime!(r as u32) {
                     factor = factors[first + r];
                 }
@@ -603,7 +602,7 @@ impl MmaData {
         #[comptime] first: usize,
         #[comptime] monoid: Monoid,
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let acc = self.acc_registers::<E>();
         #[unroll]
@@ -636,7 +635,7 @@ impl MmaData {
         #[comptime] first: usize,
         #[comptime] monoid: Monoid,
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let rows = def.vectors_per_lane(MatrixIdent::Accumulator);
         let width = mma_plane_width();
@@ -666,7 +665,11 @@ impl MmaData {
     /// halves lie a row of vectors apart ([`accumulators_as_a`]). An `A` vector as long as the
     /// accumulator's, as RDNA4's 8-bit one is, holds its columns as they lie.
     pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.n);
+        let def = MmaDefinition::<E, E, E>::new(
+            self.spec.shape.m_cells,
+            self.spec.shape.n_cells,
+            self.spec.shape.n_cells,
+        );
         let acc_width = def.vector_size(MatrixIdent::Accumulator);
         let a_width = def.vector_size(MatrixIdent::A);
         let bytes = E::size().comptime();
@@ -676,14 +679,7 @@ impl MmaData {
     /// This accumulator with each cell cast to `E` in the register that holds it.
     pub fn cast<A: Numeric, E: Numeric>(&self) -> MmaData {
         let acc = self.acc_registers::<A>();
-        let mut cast = MmaData::acc::<E>(
-            comptime!(self.m),
-            comptime!(self.n),
-            comptime!(self.k),
-            comptime!(self.layout),
-            comptime!(self.io),
-            comptime!(self.operands),
-        );
+        let mut cast = MmaData::acc::<E>(comptime!(self.spec));
         let registers = cast.acc_registers_mut::<E>();
         #[unroll]
         for i in 0..acc.len() {
@@ -700,9 +696,13 @@ impl MmaData {
     /// run past the problem's edge. A fragment deeper than its instruction fills a step at a time,
     /// its registers in the order [`load_in_steps`] leaves them.
     pub fn load_cast_window<T: Numeric, R: Numeric>(&mut self, src: &Tile) {
-        let (m, n, k) = comptime!((self.m, self.n, self.k));
-        let layout = comptime!(self.layout);
-        let depth = instruction_depth::<T>(m, n, k);
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = comptime!(self.spec.shape);
+        let layout = comptime!(self.spec.layout);
+        let depth = instruction_depth::<T>(comptime!(self.spec.shape));
         let def = MmaDefinition::<T, T, T>::new(m, n, depth);
         let per_step = def.vectors_per_lane(MatrixIdent::A);
         let vector_size = def.vector_size(MatrixIdent::A);
@@ -781,7 +781,7 @@ impl MmaData {
         offsets: &Array<E>,
         #[comptime] first: usize,
     ) {
-        let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
+        let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
         let acc = self.acc_registers_mut::<E>();
         #[unroll]
@@ -806,73 +806,51 @@ impl MmaData {
 #[cube]
 impl MmaData {
     /// Allocate an `A`-role (lhs) operand fragment.
-    fn lhs<T: Numeric>(
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
-    ) -> MmaData {
+    fn lhs<T: Numeric>(#[comptime] spec: MmaFragmentSpec) -> MmaData {
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = spec.shape;
         // A fragment deeper than its instruction holds each of its instructions' registers.
-        let depth = instruction_depth::<T>(m, n, k);
+        let depth = instruction_depth::<T>(spec.shape);
         let def = MmaDefinition::<T, T, T>::new(m, n, depth);
         register_lhs_size::<T>(&def);
         let per_step = def.vectors_per_lane(MatrixIdent::A);
         let count = comptime!(per_step * (k / depth));
         MmaData {
             fragment: MmaFragment::new_Lhs(Raw::<Registers<NL>>::of::<T>(Array::new(count))),
-            m,
-            n,
-            k,
-            layout,
-            io,
-            operands,
+            spec,
         }
     }
 
     /// Allocate a `B`-role (rhs) operand fragment.
-    fn rhs<T: Numeric>(
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
-    ) -> MmaData {
-        let depth = instruction_depth::<T>(m, n, k);
+    fn rhs<T: Numeric>(#[comptime] spec: MmaFragmentSpec) -> MmaData {
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = spec.shape;
+        let depth = instruction_depth::<T>(spec.shape);
         let def = MmaDefinition::<T, T, T>::new(m, n, depth);
         register_rhs_size::<T>(&def);
         let per_step = def.vectors_per_lane(MatrixIdent::B);
         let count = comptime!(per_step * (k / depth));
         MmaData {
             fragment: MmaFragment::new_Rhs(Raw::<Registers<NR>>::of::<T>(Array::new(count))),
-            m,
-            n,
-            k,
-            layout,
-            io,
-            operands,
+            spec,
         }
     }
 
     /// Allocate a block-scaled operand fragment in role `ident`: codes under a scale every block of
-    /// them along `k`, as the form `operands` states, the device's block-scaled instruction of
-    /// `m × n × k` ([`MmaOperands::BlockScaled`]).
-    fn block_scaled(
-        #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
-    ) -> MmaData {
-        let form = operands.block_scaled().expect(
+    /// them along `k`, as the form `spec.operands` states, the device's block-scaled instruction
+    /// of `spec.shape` ([`MmaOperands::BlockScaled`]).
+    fn block_scaled(#[comptime] ident: MatrixIdent, #[comptime] spec: MmaFragmentSpec) -> MmaData {
+        let form = spec.operands.block_scaled().expect(
             "MmaData::block_scaled: a block-scaled fragment should be allocated under a block-scaled form",
         );
         register_scaled_elements(form);
-        let def = block_scaled_definition::<f32>(form, m, n, k);
+        let def = block_scaled_definition::<f32>(form, spec.shape);
         register_scaled_sizes(&def, ident);
         let fragment = match ident {
             MatrixIdent::A => MmaFragment::new_LhsBlockScaled(
@@ -891,15 +869,16 @@ impl MmaData {
                 panic!("MmaData::block_scaled: an accumulator carries no scales")
             }
         };
-        MmaData {
-            fragment,
-            m,
-            n,
-            k,
-            layout,
-            io,
-            operands,
-        }
+        MmaData { fragment, spec }
+    }
+
+    /// The instruction this fragment's `m × n × k` names, at `E` in every role.
+    fn definition<E: Numeric>(&self) -> MmaDefinition<E, E, E> {
+        MmaDefinition::<E, E, E>::new(
+            self.spec.shape.m_cells,
+            self.spec.shape.n_cells,
+            self.spec.shape.k_cells,
+        )
     }
 
     /// A `B` fragment's registers, which only a `B` holds.
@@ -994,18 +973,40 @@ fn fill_registers<E: Numeric, N: Size>(fragment: &mut Array<Vector<E, N>>, value
     }
 }
 
-/// Load `fragment` (role `ident`, shaped by `edges`) from a row-major window.
+/// The window one fragment load reads: the fragment's role (`ident`), the `layout` the window
+/// lies in, the fragment's `rows × cols` (`edges`), and how far along `k` into a window deeper
+/// than one instruction the load starts.
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct FragmentWindow {
+    pub ident: MatrixIdent,
+    pub layout: MatrixLayout,
+    pub edges: (usize, usize),
+    pub k_offset_cells: usize,
+}
+
+/// How [`load_manual`] reads its window's cells: zero past a `short` window's rows or columns,
+/// in the window's own order where it lies `transposed`, sliced out of lines that hold them
+/// `as_stored` or picked out of them otherwise, a `B`'s rows in the order `keys` reads them, out
+/// of lines of `line_cells`.
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+struct ManualRead {
+    pub short: bool,
+    pub transposed: bool,
+    pub as_stored: bool,
+    pub keys: KeyOrder,
+    pub line_cells: usize,
+}
+
+/// Load `fragment` from the row-major `window`, through the transports `io` lets it take.
 #[cube]
 pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
+    #[comptime] window: FragmentWindow,
     #[comptime] io: MmaIo,
-    #[comptime] edges: (usize, usize),
-    #[comptime] k_offset: usize,
 ) {
+    let FragmentWindow { ident, edges, .. } = window;
     // Any window `ldmatrix` does not read, or device that lacks it, takes the manual load.
     let ldmatrix_serves = ldmatrix_serves::<T>(src, ident, edges);
     let method = comptime!(load_method(ldmatrix_serves, io, ident));
@@ -1025,12 +1026,10 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     });
     let size!(W) = src.vector_size();
     match method {
-        LoadMethod::Manual => load_by_units::<T, W, N, A, B, CD>(
-            src, fragment, def, ident, layout, edges, k_offset, keys, strided,
-        ),
-        LoadMethod::LoadMatrix => {
-            load_ldmatrix::<T, W, N, A, B, CD>(src, fragment, def, ident, layout, edges, k_offset)
+        LoadMethod::Manual => {
+            load_by_units::<T, W, N, A, B, CD>(src, fragment, def, window, keys, strided)
         }
+        LoadMethod::LoadMatrix => load_ldmatrix::<T, W, N, A, B, CD>(src, fragment, def, window),
     }
 }
 
@@ -1051,17 +1050,14 @@ fn load_by_units<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] edges: (usize, usize),
-    #[comptime] k_offset: usize,
+    #[comptime] window: FragmentWindow,
     #[comptime] keys: KeyOrder,
     #[comptime] strided: bool,
 ) {
     if strided {
-        load_strided::<T, W, N, A, B, CD>(src, fragment, def, ident, layout, edges, k_offset, keys)
+        load_strided::<T, W, N, A, B, CD>(src, fragment, def, window, keys)
     } else {
-        load_manual::<T, W, N, A, B, CD>(src, fragment, def, ident, layout, edges, k_offset, keys)
+        load_manual::<T, W, N, A, B, CD>(src, fragment, def, window, keys)
     }
 }
 
@@ -1160,7 +1156,7 @@ fn loads_matrix<T: Numeric>() -> comptime_type!(bool) {
     })
 }
 
-/// Operand `ident` of an `m × n × k` fragment, its window `edges`, out of `src`: as `load` says
+/// Operand `ident` of a fragment of `spec`, its window `edges`, out of `src`: as `load` says
 /// where the fragment is deeper than its instruction ([`load_deep`]), else as one fragment
 /// ([`load_fragment`]).
 #[cube]
@@ -1169,18 +1165,26 @@ fn load_operand<T: Numeric, N: Size>(
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<T, T, T>,
     #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] spec: MmaFragmentSpec,
     #[comptime] edges: (usize, usize),
     #[comptime] load: DeepLoad,
 ) {
-    let (m, n, k) = comptime!(shape);
-    let steps = lane_run_steps::<T>(m, n, k);
+    let steps = lane_run_steps::<T>(spec.shape);
     if comptime!(steps > 1) {
-        load_deep(src, fragment, ident, layout, io, shape, load)
+        load_deep(src, fragment, ident, spec, load)
     } else {
-        load_fragment(src, fragment, def, ident, layout, io, edges, 0usize)
+        load_fragment(
+            src,
+            fragment,
+            def,
+            comptime!(FragmentWindow {
+                ident,
+                layout: spec.layout,
+                edges,
+                k_offset_cells: 0,
+            }),
+            spec.io,
+        )
     }
 }
 
@@ -1191,19 +1195,17 @@ fn load_deep<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] spec: MmaFragmentSpec,
     #[comptime] load: DeepLoad,
 ) {
     match load {
-        DeepLoad::Steps => load_in_steps(src, fragment, ident, layout, io, shape),
-        DeepLoad::LaneRuns => load_lane_runs(src, fragment, ident, layout, shape),
+        DeepLoad::Steps => load_in_steps(src, fragment, ident, spec),
+        DeepLoad::LaneRuns => load_lane_runs(src, fragment, ident, spec.layout, spec.shape),
     }
 }
 
 /// Manual load out of a window whose rows step by one stride ([`Tile::rows_step_by_stride`]): the
-/// view places the step's first cell, `k_offset` along `k` into a window deeper than one
+/// view places the step's first cell, the window's offset along `k` into a window deeper than one
 /// instruction, and each unit reads its cells at their row times the stride plus their column past
 /// it. Those offsets depend on the unit alone, so every step of a deep fragment shares them, where
 /// a read through the view works each cell's place out again.
@@ -1212,12 +1214,15 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] edges: (usize, usize),
-    #[comptime] k_offset: usize,
+    #[comptime] window: FragmentWindow,
     #[comptime] keys: KeyOrder,
 ) {
+    let FragmentWindow {
+        ident,
+        layout,
+        edges,
+        k_offset_cells: k_offset,
+    } = window;
     let num_vectors = def.vectors_per_lane(ident);
     let vector_size = def.vector_size(ident);
     let vector_layout = def.vector_layout(ident);
@@ -1344,19 +1349,22 @@ fn accumulator_run_row(row: u32) -> u32 {
     (row - within) + ((within >> 1u32) & 1u32) * 8u32 + (within >> 2u32) * 2u32 + (within & 1u32)
 }
 
-/// Manual load: each unit reads its own cells of `src` through the matrix view, `k_offset` along
-/// `k` into a window deeper than one instruction.
+/// Manual load: each unit reads its own cells of `src` through the matrix view, the window's
+/// offset along `k` into a window deeper than one instruction.
 #[cube]
 fn load_manual<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] edges: (usize, usize),
-    #[comptime] k_offset: usize,
+    #[comptime] window: FragmentWindow,
     #[comptime] keys: KeyOrder,
 ) {
+    let FragmentWindow {
+        ident,
+        layout,
+        edges,
+        ..
+    } = window;
     let num_vectors = def.vectors_per_lane(ident);
     let vector_size = def.vector_size(ident);
     let vector_layout = def.vector_layout(ident);
@@ -1393,61 +1401,56 @@ fn load_manual<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric
          lines nor sits inside one"
     ));
 
+    // The cells the window covers, which a short window reads zeros past.
+    let covered = comptime!(FragmentWindow {
+        edges: (rows, cols),
+        ..window
+    });
+    let read = comptime!(ManualRead {
+        short,
+        transposed,
+        as_stored,
+        keys,
+        line_cells: width,
+    });
+
     #[unroll]
     for i in 0..num_vectors {
         let vector = if along_lines {
-            manual_vector::<T, W, N, A, B, CD>(
-                &view,
-                def,
-                unit_id,
-                i,
-                ident,
-                k_offset,
-                (rows, cols),
-                short,
-                transposed,
-                as_stored,
-                width,
-            )
+            manual_vector::<T, W, N, A, B, CD>(&view, def, unit_id, i, covered, read)
         } else {
-            manual_cells::<T, W, N, A, B, CD>(
-                &view,
-                def,
-                unit_id,
-                i,
-                ident,
-                k_offset,
-                (rows, cols),
-                short,
-                transposed,
-                as_stored,
-                keys,
-                width,
-            )
+            manual_cells::<T, W, N, A, B, CD>(&view, def, unit_id, i, covered, read)
         };
         fragment[i] = vector;
     }
 }
 
-/// [`load_manual`]'s register vector `i` of an `ident` fragment, lying along the window's lines:
-/// zeros where a `short` window does not cover its row or column, else read out of `view` a line
-/// at a time.
+/// [`load_manual`]'s register vector `i` of a fragment, lying along the lines of `covered`, the
+/// cells the window covers: zeros where a short window does not cover its row or column, else
+/// read out of `view` a line at a time.
 #[cube]
 fn manual_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     view: &MatrixView<'_, Vector<T, W>>,
     def: &MmaDefinition<A, B, CD>,
     unit_id: u32,
     #[comptime] i: usize,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] k_offset: usize,
-    #[comptime] window_edges: (usize, usize),
-    #[comptime] short: bool,
-    #[comptime] transposed: bool,
-    #[comptime] as_stored: bool,
-    #[comptime] width: usize,
+    #[comptime] covered: FragmentWindow,
+    #[comptime] read: ManualRead,
 ) -> Vector<T, N> {
+    let FragmentWindow {
+        ident,
+        edges: (rows, cols),
+        k_offset_cells: k_offset,
+        ..
+    } = covered;
+    let ManualRead {
+        short,
+        transposed,
+        as_stored,
+        line_cells: width,
+        ..
+    } = read;
     let vector_size = def.vector_size(ident);
-    let (rows, cols) = comptime!(window_edges);
     let mut vector = Vector::empty();
     let (row, col) = def.position_of_nth(unit_id, comptime!(i * vector_size) as u32, ident);
     let (row, col) = along_k(row, col, ident, k_offset);
@@ -1586,25 +1589,31 @@ fn lined_vector<T: Numeric, W: Size, N: Size>(
     vector
 }
 
-/// [`load_manual`]'s register vector `i` of an `ident` fragment, read a cell at a time, its rows
-/// in the order `keys` reads them: zero where a `short` window does not cover a cell.
+/// [`load_manual`]'s register vector `i` of a fragment, read a cell at a time out of `covered`,
+/// the cells the window covers: zero where a short window does not cover a cell.
 #[cube]
 fn manual_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     view: &MatrixView<'_, Vector<T, W>>,
     def: &MmaDefinition<A, B, CD>,
     unit_id: u32,
     #[comptime] i: usize,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] k_offset: usize,
-    #[comptime] window_edges: (usize, usize),
-    #[comptime] short: bool,
-    #[comptime] transposed: bool,
-    #[comptime] as_stored: bool,
-    #[comptime] keys: KeyOrder,
-    #[comptime] width: usize,
+    #[comptime] covered: FragmentWindow,
+    #[comptime] read: ManualRead,
 ) -> Vector<T, N> {
+    let FragmentWindow {
+        ident,
+        edges: (rows, cols),
+        k_offset_cells: k_offset,
+        ..
+    } = covered;
+    let ManualRead {
+        short,
+        transposed,
+        as_stored,
+        keys,
+        line_cells: width,
+    } = read;
     let vector_size = def.vector_size(ident);
-    let (rows, cols) = comptime!(window_edges);
     let mut vector = Vector::empty();
     #[unroll]
     for e in 0..vector_size {
@@ -1706,16 +1715,19 @@ fn held_cell<A: Numeric, B: Numeric, CD: Numeric>(
 /// The `B` it is contracted with reads its rows in that order ([`KeyOrder::AccumulatorRun`]). A
 /// wider operand's `A` lays its cells otherwise (a `tf32` one along the columns first), and is
 /// refused.
+///
+/// The `A` lies row-major, as the accumulators hold their rows, whatever layout `spec` states.
 #[cube]
 pub fn accumulators_as_a<L: Numeric>(
     accs: &Sequence<PlaneTile>,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-    #[comptime] io: MmaIo,
-    #[comptime] operands: MmaOperands,
+    #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
-    let depth = instruction_depth::<L>(m, n, k);
+    let MmaShape {
+        m_cells: m,
+        n_cells: n,
+        k_cells: k,
+    } = spec.shape;
+    let depth = instruction_depth::<L>(spec.shape);
     comptime!(assert!(
         depth == k,
         "accumulators_as_a: accumulators read as the A operand are one instruction deep; a \
@@ -1798,12 +1810,10 @@ pub fn accumulators_as_a<L: Numeric>(
     }
     MmaData {
         fragment: MmaFragment::new_Lhs(Raw::<Registers<NL>>::of::<L>(registers)),
-        m,
-        n,
-        k,
-        layout: MatrixLayout::RowMajor,
-        io,
-        operands,
+        spec: comptime!(MmaFragmentSpec {
+            layout: MatrixLayout::RowMajor,
+            ..spec
+        }),
     }
 }
 
@@ -1814,15 +1824,13 @@ pub fn mma_execute<L: Numeric, R: Numeric, A: Numeric>(
     lhs: &Array<Vector<L, NL>>,
     rhs: &Array<Vector<R, NR>>,
     acc: &mut Array<Vector<A, NA>>,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
-    let depth = instruction_depth::<L>(m, n, k);
-    if comptime!(depth < k) {
-        mma_execute_steps::<L, R, A>(lhs, rhs, acc, m, n, depth, k);
+    let depth = instruction_depth::<L>(shape);
+    if comptime!(depth < shape.k_cells) {
+        mma_execute_steps::<L, R, A>(lhs, rhs, acc, shape, depth);
     } else {
-        mma_execute_once::<L, R, A>(lhs, rhs, acc, m, n, k);
+        mma_execute_once::<L, R, A>(lhs, rhs, acc, shape);
     }
 }
 
@@ -1833,11 +1841,14 @@ fn mma_execute_steps<L: Numeric, R: Numeric, A: Numeric>(
     lhs: &Array<Vector<L, NL>>,
     rhs: &Array<Vector<R, NR>>,
     acc: &mut Array<Vector<A, NA>>,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
+    #[comptime] shape: MmaShape,
     #[comptime] depth: usize,
-    #[comptime] k: usize,
 ) {
+    let MmaShape {
+        m_cells: m,
+        n_cells: n,
+        k_cells: k,
+    } = shape;
     let def = MmaDefinition::<L, R, A>::new(m, n, depth);
     mma_execute_lane_runs::<L, R, A>(&def, lhs, rhs, acc, k / depth);
 }
@@ -1848,10 +1859,13 @@ fn mma_execute_once<L: Numeric, R: Numeric, A: Numeric>(
     lhs: &Array<Vector<L, NL>>,
     rhs: &Array<Vector<R, NR>>,
     acc: &mut Array<Vector<A, NA>>,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
+    let MmaShape {
+        m_cells: m,
+        n_cells: n,
+        k_cells: k,
+    } = shape;
     let def = MmaDefinition::<L, R, A>::new(m, n, k);
     let out = def.execute(lhs, rhs, &*acc);
     let num = def.vectors_per_lane(MatrixIdent::Accumulator);
@@ -1928,34 +1942,39 @@ fn run_cell<R: Numeric, W: Size>(
 impl MmaDataExpand {
     /// The instruction's `m`, readable as the kernel expands.
     pub fn m(&self) -> usize {
-        self.m
+        self.spec.shape.m_cells
     }
 
     /// The instruction's `n`, readable as the kernel expands.
     pub fn n(&self) -> usize {
-        self.n
+        self.spec.shape.n_cells
     }
 
     /// The fragment's depth along `k`, readable as the kernel expands.
     pub fn k(&self) -> usize {
-        self.k
+        self.spec.shape.k_cells
     }
 
     /// How the fragment's cells travel, readable as the kernel expands.
     pub fn io(&self) -> MmaIo {
-        self.io
+        self.spec.io
     }
 
     /// The form of the instruction's operands, readable as the kernel expands.
     pub fn operands(&self) -> MmaOperands {
-        self.operands
+        self.spec.operands
+    }
+
+    /// What this fragment is beside its role and its registers, readable as the kernel expands.
+    pub fn spec(&self) -> MmaFragmentSpec {
+        self.spec
     }
 
     /// The instruction this fragment contracts through, readable as the kernel expands.
     pub fn instruction(&self) -> Instruction {
         Instruction::Mma {
-            io: self.io,
-            operands: self.operands,
+            io: self.spec.io,
+            operands: self.spec.operands,
         }
     }
 }

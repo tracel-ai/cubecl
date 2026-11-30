@@ -57,16 +57,13 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
         let unroll =
             comptime!(problem.block.scalars() * kc <= config.budget && !rhs_check && !acc_check);
         let unroll_taps = kc <= config.budget;
-        let mut c = registers::seed::<E, V, A>(
-            &mut acc,
-            1usize,
-            spread,
-            aw,
-            comptime!(mr),
-            comptime!(nr),
-            comptime!(cols),
+        let block = comptime!(RegisterBlock {
+            row_count: mr,
+            col_count: nr,
+            contracted_per_step_count: 1,
             unroll,
-        );
+        });
+        let mut c = registers::seed::<E, V, A>(&mut acc, block, spread, aw, comptime!(cols));
 
         let block_weights = block_weights::<EL>(
             lhs,
@@ -107,17 +104,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
                 problem.clone(),
             );
         }
-        registers::commit::<E, V, A>(
-            &mut acc,
-            c,
-            1usize,
-            spread,
-            aw,
-            comptime!(mr),
-            comptime!(nr),
-            comptime!(cols),
-            unroll,
-        );
+        registers::commit::<E, V, A>(&mut acc, c, block, spread, aw, comptime!(cols));
     }
 }
 

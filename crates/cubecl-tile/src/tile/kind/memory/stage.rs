@@ -80,6 +80,19 @@ fn plane_share(cube_units: usize, planes: usize) -> Option<usize> {
     }
 }
 
+/// A shared-memory stage to allocate: the box it spans (`space`), the cells each of its lines
+/// holds, the storage it is laid out as, the launch's units per cube (`0` when unknown), the
+/// least byte alignment of its buffer (`0` the element's own), and who holds it.
+#[derive(Clone, Debug)]
+pub struct SmemStage {
+    pub space: Space,
+    pub vector_cells: usize,
+    pub storage: StageStorage,
+    pub unit_count: usize,
+    pub alignment_bytes: usize,
+    pub owner: StageOwner,
+}
+
 #[cube]
 pub fn smem<T: Numeric>(
     #[comptime] space: &Space,
@@ -87,63 +100,46 @@ pub fn smem<T: Numeric>(
     #[comptime] storage: StageStorage,
     #[comptime] units: usize,
 ) -> Tile {
-    Memory::smem_owned::<T>(
-        space,
-        vector_size,
+    let stage = comptime!(SmemStage {
+        space: space.clone(),
+        vector_cells: vector_size,
         storage,
-        units,
-        comptime!(0usize),
-        comptime!(StageOwner::CUBE),
-    )
+        unit_count: units,
+        alignment_bytes: 0,
+        owner: StageOwner::CUBE,
+    });
+    Memory::smem_owned::<T>(&stage)
 }
 
 #[cube]
-pub fn smem_owned<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
-) -> Tile {
-    let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
+pub fn smem_owned<T: Numeric>(#[comptime] stage: &SmemStage) -> Tile {
+    let stage = comptime!(SmemStage {
+        alignment_bytes: stage.alignment_bytes.max(RowChunks::STAGE_ALIGNMENT_BYTES),
+        ..stage.clone()
+    });
     let elem_bytes = T::size().comptime();
     let form = comptime!(StageForm::dense(
-        space,
-        vector_size,
-        storage,
-        LineBytes(vector_size * elem_bytes)
+        &stage.space,
+        stage.vector_cells,
+        stage.storage.clone(),
+        LineBytes(stage.vector_cells * elem_bytes)
     ));
     let map = RuntimeMap::integral(form.projection.physical_rank());
-    smem_with_form::<T>(
-        space,
-        vector_size,
-        units,
-        form,
-        map,
-        ComptimeOption::new_None(),
-        alignment,
-        owner,
-    )
+    smem_with_form::<T>(&stage, form, map, ComptimeOption::new_None())
 }
 
 #[cube]
 pub fn smem_gathered<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] projection: Projection,
     map: &RuntimeMap,
     #[comptime] signed: bool,
     #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
     let form = comptime!(StageForm::gathered(
-        space,
-        vector_size,
-        storage,
+        &stage.space,
+        stage.vector_cells,
+        stage.storage.clone(),
         &projection
     ));
     let stage_map = RuntimeMap {
@@ -160,34 +156,30 @@ pub fn smem_gathered<T: Numeric>(
     };
     let source =
         pending_source_window(form.steps.clone(), comptime!(signed), comptime!(boundaries));
-    smem_with_form::<T>(
-        space,
-        vector_size,
-        units,
-        form,
-        stage_map,
-        ComptimeOption::new_Some(source),
-        alignment,
-        comptime!(owner),
-    )
+    smem_with_form::<T>(stage, form, stage_map, ComptimeOption::new_Some(source))
 }
 
-/// The body every plain smem constructor shares; `alignment` `0` is the element's own.
+/// The body every plain smem constructor shares, `stage` laid out as `form`; an alignment of `0`
+/// is the element's own.
 ///
 /// A stage each plane owns is one allocation of a copy per plane, the calling plane's copy
 /// windowed out by its position on the launch's `y` ([`Partitioning::cube_dim`]), each copy
 /// starting on the whole buffer's alignment.
 #[cube]
 fn smem_with_form<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] form: StageForm,
     map: RuntimeMap,
     source: ComptimeOption<SourceWindow>,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
+    let SmemStage {
+        space,
+        vector_cells: vector_size,
+        unit_count: units,
+        alignment_bytes: alignment,
+        owner,
+        ..
+    } = comptime!(stage.clone());
     let size!(W) = vector_size;
     let cells = form.cells();
     let smem = match owner {
@@ -195,7 +187,7 @@ fn smem_with_form<T: Numeric>(
         StageOwner::Plane { planes } => plane_copy::<T, W>(cells, vector_size, alignment, planes),
     };
     smem_over::<T, _, _>(
-        space,
+        &space,
         vector_size,
         owner.fill(units),
         &smem,
@@ -208,18 +200,21 @@ fn smem_with_form<T: Numeric>(
 
 #[cube]
 pub fn smem_packed<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] packing: Packing,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
+    let SmemStage {
+        space,
+        vector_cells: vector_size,
+        storage,
+        unit_count: units,
+        alignment_bytes: alignment,
+        owner,
+    } = comptime!(stage.clone());
     let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
     let word_bytes = u32::size().comptime();
     let form = comptime!(StageForm::dense(
-        space,
+        &space,
         vector_size,
         storage,
         LineBytes(packing.physical(vector_size) * word_bytes)
@@ -228,7 +223,7 @@ pub fn smem_packed<T: Numeric>(
     let smem = Shared::<[Vector<u32, WP>]>::new_aligned_slice(form.cells(), alignment);
     let map = RuntimeMap::integral(form.projection.physical_rank());
     smem_over::<T, _, _>(
-        space,
+        &space,
         vector_size,
         owner.fill(units),
         &smem,

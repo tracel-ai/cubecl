@@ -12,7 +12,7 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::unexpanded;
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
-use crate::stage::pipeline::payload::base::{StageOperand, StageSpec, stage_one};
+use crate::stage::pipeline::payload::base::{StageOperand, StageRequest, StageSpec, stage_one};
 use crate::*;
 
 /// The tiles a tile's stored values are multiplied by, in the order they were
@@ -451,9 +451,12 @@ impl FactorExpand {
     /// them.
     pub fn staged(&self, scope: &Scope, spec: &StageSpec) -> FactorExpand {
         let spec = StageSpec {
-            storage: StageStorage::STRIDED,
-            width: None,
-            contracted: None,
+            request: StageRequest {
+                storage: StageStorage::STRIDED,
+                width: None,
+                contracted: None,
+                decoded: spec.request.decoded,
+            },
             ..spec.clone()
         };
         FactorExpand {

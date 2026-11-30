@@ -8,6 +8,7 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, CoordsDyn},
 };
 
+use crate::stage::pipeline::payload::base::StageRequest;
 use crate::stage::staged;
 use crate::stage::transport::base::Scan;
 use crate::stage::transport::prefetch;
@@ -739,75 +740,36 @@ impl Memory {
         stage::smem::<T>(space, vector_size, storage, units)
     }
 
-    /// [`smem`](Memory::smem) for the stage `owner` holds: the cube's one, or the calling plane's
-    /// own copy, with a minimum byte alignment on the buffer, never below
-    /// [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an `ldmatrix` row address needs a chunk, and the copy
-    /// engine a whole sector. `units` is the launch's cube size, `0` when unknown.
-    pub fn smem_owned<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
-    ) -> Tile {
-        stage::smem_owned::<T>(space, vector_size, storage, units, alignment, owner)
+    /// [`smem`](Memory::smem) for the stage its `owner` holds: the cube's one, or the calling
+    /// plane's own copy, its buffer aligned never below [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an
+    /// `ldmatrix` row address needs a chunk, and the copy engine a whole sector.
+    pub fn smem_owned<T: Numeric>(#[comptime] stage: &SmemStage) -> Tile {
+        stage::smem_owned::<T>(stage)
     }
 
     /// [`smem`](Memory::smem) for a gathered operand: the compacted physical window its sub-tile
     /// reads ([`Compaction`]), still addressed by the operand's own [`Projection`], filled by the
-    /// units of the cube `owner` names or landed whole by the TMA engine, aligned to `alignment`
-    /// bytes (`0` the element's own).
-    #[allow(clippy::too_many_arguments)]
+    /// units of the cube its `owner` names or landed whole by the TMA engine.
     pub fn smem_gathered<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
+        #[comptime] stage: &SmemStage,
         #[comptime] projection: Projection,
         map: &RuntimeMap,
         #[comptime] signed: bool,
         #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
     ) -> Tile {
-        stage::smem_gathered::<T>(
-            space,
-            vector_size,
-            storage,
-            units,
-            projection,
-            map,
-            signed,
-            boundaries,
-            alignment,
-            owner,
-        )
+        stage::smem_gathered::<T>(stage, projection, map, signed, boundaries)
     }
 
     /// [`smem`](Memory::smem) over the words a [`packed`](Packing::Packed) operand is stored in.
     ///
-    /// The buffer starts on `alignment` bytes, never below [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an
-    /// `ldmatrix` row address needs a chunk, the copy engine a whole sector, and a TMA box the
-    /// descriptor's swizzle span.
+    /// The buffer is aligned never below [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an `ldmatrix` row
+    /// address needs a chunk, the copy engine a whole sector, and a TMA box the descriptor's
+    /// swizzle span.
     pub fn smem_packed<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
+        #[comptime] stage: &SmemStage,
         #[comptime] packing: Packing,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
     ) -> Tile {
-        stage::smem_packed::<T>(
-            space,
-            vector_size,
-            storage,
-            units,
-            packing,
-            alignment,
-            owner,
-        )
+        stage::smem_packed::<T>(stage, packing)
     }
 
     /// The whole-buffer window over a shared-memory `backing` laid out as `form`, a write past
@@ -855,23 +817,20 @@ impl Memory {
         staged::fill_procedural::<T>(self, src, space)
     }
 
-    /// Allocate a tile staging one `divide()` sub-tile of `operand`, laid out as `storage` and
-    /// served `width` wide where stated, for `owner`: the cube, or each plane a copy of its own,
-    /// which only a plain stage of served values is. A reader that names the element it decodes
-    /// into, `decoded`, is staged values where it could be staged words
+    /// Allocate a tile staging one `divide()` sub-tile of `operand`, laid out as `request.storage`
+    /// and served `request.width` wide where stated, for `owner`: the cube, or each plane a copy
+    /// of its own, which only a plain stage of served values is. A reader that names the element
+    /// it decodes into, `request.decoded`, is staged values where it could be staged words
     /// ([`stage_element_for`](Tile::stage_element_for)). A plain operand staged as it lies is laid
-    /// out in the order the fragments reading it take, `contracted` the Dimension its caller
-    /// states a contraction sums it along ([`StageStorage::ordered_for_fragments`]).
+    /// out in the order the fragments reading it take, `request.contracted` the Dimension its
+    /// caller states a contraction sums it along ([`StageStorage::ordered_for_fragments`]).
     pub fn stage<S: Numeric>(
         operand: &Tile,
         #[comptime] level: &Level,
-        #[comptime] storage: StageStorage,
-        #[comptime] width: Option<usize>,
+        #[comptime] request: StageRequest,
         #[comptime] owner: StageOwner,
-        #[comptime] decoded: Option<ElemType>,
-        #[comptime] contracted: Option<Dimension>,
     ) -> Tile {
-        staged::stage::<S>(operand, level, storage, width, owner, decoded, contracted)
+        staged::stage::<S>(operand, level, request, owner)
     }
 
     /// Scalars of this stage one unit holds in registers between fetch and store, unless its share

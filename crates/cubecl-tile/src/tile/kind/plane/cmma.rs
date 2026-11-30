@@ -33,14 +33,17 @@ pub struct CmmaData {
 
 #[cube]
 impl CmmaData {
-    /// Allocate an uninitialized fragment. `m`/`n`/`k` are the whole MMA tile, whatever the role.
+    /// Allocate an uninitialized fragment. `shape` is the whole MMA tile's, whatever the role.
     pub fn alloc<T: Numeric>(
         #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
+        #[comptime] shape: MmaShape,
         #[comptime] layout: MatrixLayout,
     ) -> CmmaData {
+        let MmaShape {
+            m_cells: m,
+            n_cells: n,
+            k_cells: k,
+        } = shape;
         let matrix = unsafe { Matrix::<T>::uninitialized(ident, m, n, k, layout) };
         CmmaData {
             fragment: unsafe { matrix.downcast_unchecked::<Held>() },
@@ -683,9 +686,7 @@ mod held_fragment_tests {
     fn fragment_stored_at<H: Numeric, N: Numeric>() {
         let data = CmmaData::alloc::<H>(
             MatrixIdent::Accumulator,
-            16usize,
-            16usize,
-            16usize,
+            comptime!(MmaShape::new(16, 16, 16)),
             MatrixLayout::Undefined,
         );
         let scratch = Shared::<[N]>::new_slice(256usize);

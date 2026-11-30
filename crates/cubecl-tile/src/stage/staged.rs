@@ -2,6 +2,7 @@
 
 use cubecl::prelude::*;
 
+use crate::stage::pipeline::payload::base::StageRequest;
 use crate::*;
 
 /// What a stage of an operand holds, and so how its fill lands it.
@@ -49,16 +50,13 @@ pub fn fill_procedural<T: Numeric>(this: &mut Memory, src: &Procedural, #[compti
 pub fn stage<S: Numeric>(
     operand: &Tile,
     #[comptime] level: &Level,
-    #[comptime] storage: StageStorage,
-    #[comptime] width: Option<usize>,
+    #[comptime] request: StageRequest,
     #[comptime] owner: StageOwner,
-    #[comptime] decoded: Option<ElemType>,
-    #[comptime] contracted: Option<Dimension>,
 ) -> Tile {
-    match storage.clone() {
+    match request.storage.clone() {
         // The plane holds the units at the depth of one region of `level`.
         StageStorage::Lines { read } => stage_in_units::<S>(operand, level, read, owner),
-        _ => stage_memory::<S>(operand, level, storage, width, owner, decoded, contracted),
+        _ => stage_memory::<S>(operand, level, request, owner),
     }
 }
 
@@ -88,21 +86,20 @@ fn stage_in_units<S: Numeric>(
 fn stage_memory<S: Numeric>(
     operand: &Tile,
     #[comptime] level: &Level,
-    #[comptime] storage: StageStorage,
-    #[comptime] width: Option<usize>,
+    #[comptime] request: StageRequest,
     #[comptime] owner: StageOwner,
-    #[comptime] decoded: Option<ElemType>,
-    #[comptime] contracted: Option<Dimension>,
 ) -> Tile {
-    let element = operand.stage_element_for(decoded);
+    let element = operand.stage_element_for(request.decoded);
     let decodes = comptime!(element == StageElement::Decoded);
     let packing = operand.packing();
     let space = comptime!(level.child(&operand.placement().space));
-    let factor = factor_stage::<S>(operand, &space, width, element, contracted);
+    let factor = factor_stage::<S>(operand, &space, request.width, element, request.contracted);
     let target = comptime::target_properties().comptime();
-    let storage = comptime!(storage.ordered_for_fragments(&factor, &target.mma));
-    let stage =
-        stage_memory_as_served::<S>(operand, level, storage, width, owner, element, decodes);
+    let ordered = comptime!(StageRequest {
+        storage: request.storage.ordered_for_fragments(&factor, &target.mma),
+        ..request.clone()
+    });
+    let stage = stage_memory_as_served::<S>(operand, level, ordered, owner, element, decodes);
     // Words are served as stored, so their stage holds them as they lie, still words.
     match comptime!(packing) {
         Packing::Words { .. } => stage.served_as(packing),
@@ -144,22 +141,22 @@ fn factor_stage<S: Numeric>(
     })
 }
 
-/// [`stage_memory`](Memory::stage_memory) before a stage of words is read as words.
+/// [`stage_memory`](Memory::stage_memory) before a stage of words is read as words, `request`
+/// laid out in the order its fragments read it.
 #[cube]
 fn stage_memory_as_served<S: Numeric>(
     operand: &Tile,
     #[comptime] level: &Level,
-    #[comptime] storage: StageStorage,
-    #[comptime] width: Option<usize>,
+    #[comptime] request: StageRequest,
     #[comptime] owner: StageOwner,
     #[comptime] element: StageElement,
     #[comptime] decodes: bool,
 ) -> Tile {
     match element {
         StageElement::Served | StageElement::Decoded => {
-            stage_values::<S>(operand, level, storage, width, owner, decodes)
+            stage_values::<S>(operand, level, request, owner, decodes)
         }
-        StageElement::Stored => smem_stored::<S>(operand, level, storage, owner),
+        StageElement::Stored => smem_stored::<S>(operand, level, request.storage, owner),
     }
 }
 
@@ -169,11 +166,11 @@ fn stage_memory_as_served<S: Numeric>(
 fn stage_values<S: Numeric>(
     operand: &Tile,
     #[comptime] level: &Level,
-    #[comptime] storage: StageStorage,
-    #[comptime] width: Option<usize>,
+    #[comptime] request: StageRequest,
     #[comptime] owner: StageOwner,
     #[comptime] decodes: bool,
 ) -> Tile {
+    let StageRequest { storage, width, .. } = request;
     let space = comptime!(level.child(&operand.placement().space));
     let projection = operand.projection();
     let units = operand.units();
@@ -195,19 +192,18 @@ fn stage_values<S: Numeric>(
     // A decoded stage is dense over the values' dimensions whatever the source's map,
     // and so is a tiled one, which an instruction reads as one matrix.
     let tiled = comptime!(matches!(storage, StageStorage::Tiled { .. }));
+    let stage = comptime!(SmemStage {
+        space,
+        vector_cells: vector_size,
+        storage,
+        unit_count: units,
+        alignment_bytes: alignment,
+        owner,
+    });
     if comptime!(projection.is_direct() || decodes || tiled) {
-        Memory::smem_owned::<S>(&space, vector_size, storage, units, alignment, owner)
+        Memory::smem_owned::<S>(&stage)
     } else {
-        stage_gathered::<S>(
-            operand,
-            &space,
-            vector_size,
-            storage,
-            units,
-            projection,
-            alignment,
-            owner,
-        )
+        stage_gathered::<S>(operand, &stage, projection)
     }
 }
 
@@ -215,26 +211,16 @@ fn stage_values<S: Numeric>(
 #[cube]
 fn stage_gathered<S: Numeric>(
     operand: &Tile,
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] projection: Projection,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
-    owner.refuse_for_a_plane("gathered");
+    stage.owner.refuse_for_a_plane("gathered");
     Memory::smem_gathered::<S>(
-        space,
-        vector_size,
-        storage,
-        units,
+        stage,
         projection,
         &operand.runtime_map(),
         operand.window_signed(),
         operand.window_boundaries(),
-        alignment,
-        owner,
     )
 }
 
@@ -264,21 +250,25 @@ fn smem_stored<S: Numeric>(
             )
         }
     };
+    let stage = comptime!(SmemStage {
+        space,
+        vector_cells: vector_size,
+        storage,
+        unit_count: units,
+        alignment_bytes: alignment,
+        owner,
+    });
     match comptime!(packing) {
         Packing::Plain | Packing::Words { .. } => {
             // The values the bulk engine lands come packed; a plain stored stage keeps the
             // copy's alignment.
-            Memory::smem_owned::<S>(&space, vector_size, storage, units, 0usize, owner)
+            let copied = comptime!(SmemStage {
+                alignment_bytes: 0,
+                ..stage.clone()
+            });
+            Memory::smem_owned::<S>(&copied)
         }
-        packing => Memory::smem_packed::<S>(
-            &space,
-            vector_size,
-            storage,
-            units,
-            packing,
-            alignment,
-            owner,
-        ),
+        packing => Memory::smem_packed::<S>(&stage, packing),
     }
 }
 

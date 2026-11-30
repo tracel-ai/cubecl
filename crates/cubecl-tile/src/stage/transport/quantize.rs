@@ -385,6 +385,17 @@ fn gather_lane_scales<N: Size>(scales: &mut Vector<f32, N>, c: u32) {
     }
 }
 
+/// The blocks one scale each covers of a source spanning `from` in `line`s: the dimension they
+/// step along (`along`), the space the scales span, and the space of one `block`.
+#[derive(Clone, Debug)]
+struct ScaleBlocks {
+    pub along: Dimension,
+    pub space: Space,
+    pub from: Space,
+    pub block: Space,
+    pub line: VectorTile,
+}
+
 /// The scale of the `c`-th block of this tile's load of scales starting at `start`,
 /// calibrated: the block read out of `read`, a source spanning `from` in `line`s, every value
 /// at its scale's coordinates along the dimensions the scales span and every position along the
@@ -408,10 +419,17 @@ fn calibrate_block<F: Float, LW: Size>(
     let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
     let block = from.subspace(&from.difference(&space));
     let lines = block.tiles(&line.space());
+    let blocks = comptime!(ScaleBlocks {
+        along,
+        space: space.clone(),
+        from: from.clone(),
+        block: block.clone(),
+        line: line.clone(),
+    });
     let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
-        block_largest_unrolled::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+        block_largest_unrolled::<F, LW>(read, start, c, &blocks, lines)
     } else {
-        block_largest_looped::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+        block_largest_looped::<F, LW>(read, start, c, &blocks, lines)
     };
     f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
 }
@@ -423,28 +441,17 @@ fn block_largest_unrolled<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,
     c: u32,
-    #[comptime] along: Dimension,
-    #[comptime] space: &Space,
-    #[comptime] from: &Space,
-    #[comptime] block: &Space,
-    #[comptime] line: VectorTile,
+    #[comptime] blocks: &ScaleBlocks,
     #[comptime] lines: usize,
 ) -> F {
     let mut most = F::new(0.0);
     #[unroll]
     for l in 0..lines {
-        let at = block_line_at(
-            start,
-            c,
-            along,
-            comptime!(Some(l)),
-            0u32,
-            space,
-            from,
-            block,
-            line.clone(),
+        let at = block_line_at(start, c, comptime!(Some(l)), 0u32, blocks);
+        most = max(
+            most,
+            line_largest::<F, LW>(read, &at, &blocks.from, blocks.line.clone()),
         );
-        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
     }
     most
 }
@@ -455,27 +462,16 @@ fn block_largest_looped<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,
     c: u32,
-    #[comptime] along: Dimension,
-    #[comptime] space: &Space,
-    #[comptime] from: &Space,
-    #[comptime] block: &Space,
-    #[comptime] line: VectorTile,
+    #[comptime] blocks: &ScaleBlocks,
     #[comptime] lines: usize,
 ) -> F {
     let mut most = F::new(0.0);
     for l in 0..comptime!(lines as u32) {
-        let at = block_line_at(
-            start,
-            c,
-            along,
-            comptime!(None),
-            l,
-            space,
-            from,
-            block,
-            line.clone(),
+        let at = block_line_at(start, c, comptime!(None), l, blocks);
+        most = max(
+            most,
+            line_largest::<F, LW>(read, &at, &blocks.from, blocks.line.clone()),
         );
-        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
     }
     most
 }
@@ -515,31 +511,34 @@ fn push_scale_coord(
 /// compiler does not take unrolled.
 const UNROLLED_BLOCK_LINES: usize = 64;
 
-/// Where the `l`-th line of the `c`-th block of a load starting at `start` lies in a source spanning
-/// `from` in `line`s: at the scale's coordinates along the dimensions the scales span, `space`,
-/// the block's `c` along `along`, and at the line's own place along the ones they omit, which the
-/// block spans. `fixed` is the line's number where it is known at expansion; otherwise it is `l`,
-/// unravelled at run time over the order the block's lines are walked in.
+/// Where the `l`-th line of the `c`-th of `blocks` of a load starting at `start` lies in their
+/// source: at the scale's coordinates along the dimensions the scales span, the block's `c` along
+/// the dimension the blocks step along, and at the line's own place along the ones they omit,
+/// which the block spans. `fixed` is the line's number where it is known at expansion; otherwise
+/// it is `l`, unravelled at run time over the order the block's lines are walked in.
 #[cube]
 fn block_line_at(
     start: &Coords<u32>,
     c: u32,
-    #[comptime] along: Dimension,
     #[comptime] fixed: Option<usize>,
     l: u32,
-    #[comptime] space: &Space,
-    #[comptime] from: &Space,
-    #[comptime] block: &Space,
-    #[comptime] line: VectorTile,
+    #[comptime] blocks: &ScaleBlocks,
 ) -> Coords<u32> {
     let mut at = Coords::<u32>::new();
     #[unroll]
-    for p in 0..from.rank() {
-        let dimension = from.dimension_at(p);
-        if space.contains(dimension) {
-            push_scale_coord(&mut at, start, c, space, dimension, along);
+    for p in 0..blocks.from.rank() {
+        let dimension = blocks.from.dimension_at(p);
+        if blocks.space.contains(dimension) {
+            push_scale_coord(&mut at, start, c, &blocks.space, dimension, blocks.along);
         } else {
-            push_line_coord(&mut at, fixed, l, line.clone(), block, dimension);
+            push_line_coord(
+                &mut at,
+                fixed,
+                l,
+                blocks.line.clone(),
+                &blocks.block,
+                dimension,
+            );
         }
     }
     at

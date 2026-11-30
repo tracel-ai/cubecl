@@ -46,17 +46,14 @@ pub struct TmaData {
 
 #[cube]
 impl TmaData {
-    /// Wrap a TMA tensor `map`, `layout` landing a position in it, as a `TmaGmem` tile payload,
-    /// positioned at the origin.
-    #[allow(clippy::too_many_arguments)]
+    /// Wrap a TMA tensor `map`, `layout` landing a position in it, as a `TmaGmem` tile payload of
+    /// the operand `spec` states, positioned at the origin.
     pub fn from_tensor_map<T: Numeric>(
         map: TensorMap<T, Tiled>,
         layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
         #[comptime] rank: usize,
-        #[comptime] units: usize,
-        #[comptime] packing: Packing,
+        #[comptime] spec: &TileSpec,
         #[comptime] width: usize,
-        #[comptime] projection: Projection,
         #[comptime] writable: bool,
     ) -> TmaData {
         let bound = layout.shape();
@@ -70,10 +67,10 @@ impl TmaData {
             layout,
             pos,
             bound,
-            units,
-            packing,
+            units: comptime!(spec.units()),
+            packing: comptime!(spec.packing()),
             width,
-            projection,
+            projection: comptime!(spec.projection().clone()),
             writable,
         }
     }

@@ -108,13 +108,6 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let mr = shape.mr;
-    let nr = shape.nr;
-    let cols = shape.cols;
-    let kc = shape.kc;
-    let contracted_per_step = shape.contracted_per_step;
-    let lw = shape.lw;
-    let aw = shape.aw;
     let matrices = shape.matrices();
 
     let lhs_dimensions = comptime!(shape.lhs_dimensions(&lhs.placement().space));
@@ -172,14 +165,8 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
                 &lhs_scales,
                 &rhs_mat,
                 &rhs_scales,
-                lw,
-                contracted_per_step,
+                &shape,
                 columns,
-                aw,
-                mr,
-                nr,
-                cols,
-                kc,
                 unroll,
                 component_fanout,
                 semiring,
@@ -204,11 +191,9 @@ fn body_split_at_edge<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A:
 ) {
     let mr = shape.mr;
     let nr = shape.nr;
-    let cols = shape.cols;
     let kc = shape.kc;
     let contracted_per_step = shape.contracted_per_step;
     let lw = shape.lw;
-    let aw = shape.aw;
     let lhs_k_lines = kc.div_ceil(lw);
     let (rhs_rows, rhs_cols) = comptime!(rhs_block_extent(contracted_per_step, nr, columns, kc));
     let origin = (0u32.runtime(), 0u32.runtime());
@@ -234,14 +219,8 @@ fn body_split_at_edge<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A:
             lhs_scales,
             rhs,
             rhs_scales,
-            lw,
-            contracted_per_step,
+            shape,
             columns,
-            aw,
-            mr,
-            nr,
-            cols,
-            kc,
             true,
             component_fanout,
             semiring,
@@ -253,14 +232,8 @@ fn body_split_at_edge<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A:
             lhs_scales,
             rhs,
             rhs_scales,
-            lw,
-            contracted_per_step,
+            shape,
             columns,
-            aw,
-            mr,
-            nr,
-            cols,
-            kc,
             false,
             component_fanout,
             semiring,
@@ -291,46 +264,33 @@ fn body<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     lhs_scales: &FactorReader,
     rhs: &MatrixView<'_, Vector<ER, RL>>,
     rhs_scales: &FactorReader,
-    #[comptime] lw: usize,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] shape: &ContractShape,
     #[comptime] columns: usize,
-    #[comptime] aw: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] cols: usize,
-    #[comptime] kc: usize,
     #[comptime] unroll: bool,
     #[comptime] component_fanout: bool,
     #[comptime] semiring: Semiring,
 ) {
-    let mut c =
-        registers::seed::<E, V, A>(acc, contracted_per_step, 1usize, aw, mr, nr, cols, unroll);
+    let contracted_per_step = shape.contracted_per_step;
+    let block = comptime!(RegisterBlock {
+        row_count: shape.mr,
+        col_count: shape.nr,
+        contracted_per_step_count: contracted_per_step,
+        unroll,
+    });
+    let mut c = registers::seed::<E, V, A>(acc, block, 1usize, shape.aw, shape.cols);
     registers::contract::<E, EL, L, ER, V, RL>(
         lhs,
         lhs_scales,
         rhs,
         rhs_scales,
         &mut c,
-        lw,
-        contracted_per_step,
+        shape.lw,
         contracted_per_step > 1,
         columns,
-        mr,
-        nr,
-        kc,
-        unroll,
+        shape.kc,
         component_fanout,
+        block,
         semiring,
     );
-    registers::commit::<E, V, A>(
-        acc,
-        c,
-        contracted_per_step,
-        1usize,
-        aw,
-        mr,
-        nr,
-        cols,
-        unroll,
-    );
+    registers::commit::<E, V, A>(acc, c, block, 1usize, shape.aw, shape.cols);
 }

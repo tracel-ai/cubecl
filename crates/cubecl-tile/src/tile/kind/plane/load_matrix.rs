@@ -34,11 +34,14 @@ pub fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: N
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] edges: (usize, usize),
-    #[comptime] k_offset: usize,
+    #[comptime] window: FragmentWindow,
 ) {
+    let FragmentWindow {
+        ident,
+        layout,
+        edges,
+        k_offset_cells: k_offset,
+    } = window;
     let width = src.vector_size();
     let elem_size = T::size().comptime();
     let row_cells = comptime!(LDMATRIX_ROW_BYTES / elem_size);
