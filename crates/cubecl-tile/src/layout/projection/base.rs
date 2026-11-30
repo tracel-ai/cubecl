@@ -5,7 +5,8 @@ use cubecl::zspace::SmallVec;
 
 use crate::layout::storage::pieces_named;
 use crate::{
-    AxesBuilder, Composition, Decline, Dimension, Divisor, Geometry, Offset, PhysicalAxisMap, Space,
+    AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
+    Offset, PhysicalAxisMap, Quotient, Radix, Space, TermStep, WalkUnits,
 };
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
@@ -235,6 +236,14 @@ impl Projection {
         (finer, (at > 0).then_some(pa))
     }
 
+    /// The physical axes storing finer pieces of the coordinate physical axis `pa` stores a piece
+    /// of, whose extents its place value is the product of; none for a coordinate stored whole.
+    pub(crate) fn finer_pieces_of_axis(&self, pa: usize) -> impl Iterator<Item = usize> {
+        let dimension = self.physical[pa].terms()[0].dimension;
+        let (finer, _) = self.carried_by(pa, dimension);
+        finer.into_iter()
+    }
+
     /// Whether this operand addresses `dimension`; a spanned but unaddressed dimension is a
     /// broadcast.
     pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
@@ -426,17 +435,175 @@ impl Projection {
         self.physical.iter().any(|m| m.has_negative_scale())
     }
 
-    /// Whether stepping `dimension` forward is an addition on every physical axis it moves, so
-    /// [`ProjectionInKernel::advance`] needs no re-evaluation. A backward scale on any dimension
-    /// refuses, as the anchored read takes no backward coefficient (see `refuse_backward`).
-    pub(crate) fn advances_forward_by_add(&self, dimension: Dimension) -> bool {
+    /// How term `t` of physical axis `pa` moves along `walk`, the innermost axis read as `lines`
+    /// says ([`PhysicalAxisMap::term_step`]); `None` where the walk does not move its dimension.
+    pub(crate) fn walked_step(
+        &self,
+        pa: usize,
+        t: usize,
+        walk: &WalkUnits,
+        lines: LineRead,
+    ) -> Option<TermStep> {
+        let axis = &self.physical[pa];
+        let dimension = axis.terms()[t].dimension;
+        walk.coords_per_count(dimension)
+            .map(|unit| axis.term_step(t, unit, self.lines_of_term(pa, dimension, lines)))
+    }
+
+    /// Whether term `t` of physical axis `pa` is a digit `walk` evaluates again where it lands.
+    pub(crate) fn reevaluates_digit(
+        &self,
+        pa: usize,
+        t: usize,
+        walk: &WalkUnits,
+        lines: LineRead,
+    ) -> bool {
+        self.physical[pa].terms()[t].digit.is_some()
+            && self.walked_step(pa, t, walk, lines) == Some(TermStep::Reevaluates)
+    }
+
+    /// The values a line holds where a term of `dimension` on physical axis `pa` is read as
+    /// `lines` says: its width on the innermost axis for a dimension other than the space's
+    /// innermost, whose coordinate already counts lines; `1` everywhere else.
+    pub(crate) fn lines_of_term(&self, pa: usize, dimension: Dimension, lines: LineRead) -> usize {
+        if pa + 1 == self.physical_rank() && dimension != lines.dimension {
+            lines.values_per_line
+        } else {
+            1
+        }
+    }
+
+    /// Whether the ends of a run along `walk`, the innermost axis read as `lines` says, bound every
+    /// position between them: no coefficient steps backward, and every term the walk moves adds
+    /// or holds ([`TermStep`]), where a term evaluated again, a digit wrapping or a floor, may land
+    /// outside both ends' box.
+    pub(crate) fn run_bounded_by_ends(&self, walk: &WalkUnits, lines: LineRead) -> bool {
         !self.has_negative_scale()
-            && self.physical.iter().all(|m| {
-                m.terms()
-                    .iter()
-                    .enumerate()
-                    .all(|(t, term)| term.dimension != dimension || m.steps_by_add(t))
+            && (0..self.physical_rank()).all(|pa| {
+                (0..self.physical[pa].terms().len())
+                    .all(|t| self.walked_step(pa, t, walk, lines) != Some(TermStep::Reevaluates))
             })
+    }
+
+    /// Where each word of a walk's [`Anchor`](crate::Anchor) over this map sits, the innermost
+    /// axis read as `lines` says.
+    pub(crate) fn anchor_slots(&self, walk: &WalkUnits, lines: LineRead) -> AnchorSlots {
+        let floors = (0..self.physical_rank())
+            .filter(|&pa| {
+                let axis = &self.physical[pa];
+                (0..axis.terms().len()).any(|t| {
+                    axis.kept_in_floor(t)
+                        && self.walked_step(pa, t, walk, lines) == Some(TermStep::Reevaluates)
+                })
+            })
+            .collect();
+        let origins = walk
+            .dimensions
+            .iter()
+            .map(|walked| walked.dimension)
+            .filter(|&dimension| {
+                (0..self.physical_rank()).any(|pa| {
+                    let terms = self.physical[pa].terms();
+                    (0..terms.len()).any(|t| {
+                        terms[t].dimension == dimension
+                            && self.reevaluates_digit(pa, t, walk, lines)
+                    })
+                })
+            })
+            .collect();
+        AnchorSlots {
+            axis_count: self.physical_rank(),
+            floors,
+            origins,
+        }
+    }
+
+    /// This operand's buffer axes read as the digits of the coordinates they store pieces of: the
+    /// map `ProjectionInKernel` evaluates for a storage-tiled buffer, so a read lands on its pieces
+    /// with no division by the buffer's extents left below it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self` is the [`untiled`](Projection::untiled) map of a storage-tiled operand, reading
+    ///   no digit.
+    /// - `positional` is the same operand's [`positional`](Projection::positional) map.
+    /// - `radices` holds each buffer axis's place value and extent, in loads, in buffer order:
+    ///   [`Radix::Static`] where the operand states its tiles, [`Radix::Dynamic`] where the buffer
+    ///   sets them.
+    ///
+    /// # Guarantees
+    ///
+    /// - One physical axis per buffer axis, in buffer order.
+    /// - An axis storing a piece of a coordinate is one term on that coordinate's dimension, at
+    ///   coefficient `1`: the whole quotient for its coarsest piece, each finer one modulo its
+    ///   extent. A coordinate stored whole is its own coarsest piece, of place value `1`, so it
+    ///   too reads its start. A broadcast axis keeps its map.
+    /// - Evaluated at a coordinate plus its start, an axis is the piece the buffer stores that
+    ///   coordinate's value at.
+    pub(crate) fn pieces_as_digits(
+        &self,
+        positional: &Projection,
+        radices: &[(Radix, Radix)],
+    ) -> Projection {
+        assert!(
+            self.digit_dimensions().is_empty(),
+            "Projection::pieces_as_digits: the untiled map should read no digit; a folded operand is \
+             never storage-tiled, so its pieces cannot be read as digits too"
+        );
+        assert!(
+            radices.len() == positional.physical_rank(),
+            "Projection::pieces_as_digits: there should be one radix pair a buffer axis, and there \
+             are {} for {}",
+            radices.len(),
+            positional.physical_rank()
+        );
+        let physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]> = (0..positional
+            .physical_rank())
+            .map(|pa| {
+                let coordinate = positional.physical[pa].terms()[0].dimension;
+                let stored = &self.physical[coordinate.0 as usize];
+                let (place_value, extent) = radices[pa];
+                let (_, modulo) = positional.carried_by(pa, coordinate);
+                match stored.terms().len() {
+                    0 => stored.clone(),
+                    _ => PhysicalAxisMap::digit_of(
+                        stored.terms()[0].dimension,
+                        Digit {
+                            place_value,
+                            extent,
+                            quotient: modulo.map_or(Quotient::Whole, |_| Quotient::Modulo),
+                        },
+                    ),
+                }
+            })
+            .collect();
+        Projection::of_maps(&self.dimensions, physical)
+    }
+
+    /// The radices this map's digits read off the buffer, each as its physical axis and whether
+    /// it is that axis's extent rather than its place value, in the order a `RuntimeMap`'s digit
+    /// radices hold them: axis major, the place value first. A coarsest digit's extent is never
+    /// read, so it takes no slot.
+    pub(crate) fn dynamic_radices(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.physical.iter().enumerate().flat_map(|(pa, axis)| {
+            let digit = axis.terms().iter().find_map(|term| term.digit);
+            let place = digit.is_some_and(|d| d.place_value == Radix::Dynamic);
+            let extent =
+                digit.is_some_and(|d| d.quotient == Quotient::Modulo && d.extent == Radix::Dynamic);
+            [(pa, false, place), (pa, true, extent)]
+                .into_iter()
+                .filter_map(|(pa, is_extent, read)| read.then_some((pa, is_extent)))
+        })
+    }
+
+    /// Where physical axis `pa`'s place value and extent sit among the
+    /// [`dynamic_radices`](Projection::dynamic_radices), `None` for one read as a constant.
+    pub(crate) fn digit_radix_index_of_axis(&self, pa: usize) -> (Option<usize>, Option<usize>) {
+        let index = |is_extent| {
+            self.dynamic_radices()
+                .position(|radix| radix == (pa, is_extent))
+        };
+        (index(false), index(true))
     }
 
     /// Refuses a backward coefficient for `what`, which takes the window's physical box as its
@@ -990,6 +1157,204 @@ mod tests {
             &[A, B],
             &[(A, 0), (B, 0), (A, 2), (B, 2), (B, 1), (A, 1), (B, 3)],
         )
+    }
+
+    /// `[m/16][k/8][m%16][k%8]` read a load a line along `k`, its innermost dimension.
+    const LOADS: LineRead = LineRead {
+        values_per_line: 1,
+        dimension: B,
+    };
+
+    /// A term on the innermost axis is read in lines unless it is the space's innermost
+    /// dimension: an output stored `[B, A]` drained from an `[A, B]` fragment counts `B` in lines,
+    /// so `A`'s term on the innermost axis is a count of values, divided by the line.
+    #[test]
+    fn a_term_is_read_in_lines_unless_it_is_the_spaces_innermost() {
+        let stored = Projection::direct(&[B, A]);
+        let lines = LineRead {
+            values_per_line: 2,
+            dimension: B,
+        };
+        assert_eq!(stored.lines_of_term(1, A, lines), 2);
+    }
+
+    /// The space's innermost dimension already counts lines.
+    #[test]
+    fn the_spaces_innermost_term_is_read_as_it_counts() {
+        let stored = Projection::direct(&[A, B]);
+        let lines = LineRead {
+            values_per_line: 2,
+            dimension: B,
+        };
+        assert_eq!(stored.lines_of_term(1, B, lines), 1);
+    }
+
+    /// The FP8 activation stored for RDNA4's matrix instruction, `[m/16][k/8][m%16][k%8]`, read
+    /// eight values a load, so its buffer counts `[m/16][k/8][16][1]` loads: its tiles stated, its
+    /// tile counts the buffer's.
+    fn fp8_tiles() -> (Projection, [(Radix, Radix); 4]) {
+        let tiled = Projection::tiled(&[A, B], &[(A, 0), (B, 0), (A, 1), (B, 1)]);
+        let radices = [
+            (Radix::Static(16), Radix::Dynamic),
+            (Radix::Static(1), Radix::Dynamic),
+            (Radix::Static(1), Radix::Static(16)),
+            (Radix::Static(1), Radix::Static(1)),
+        ];
+        (tiled, radices)
+    }
+
+    /// A digit's value at `x`, its radices static.
+    fn digit_at(digit: Digit, x: usize) -> usize {
+        let place = match digit.place_value {
+            Radix::Static(place) => place,
+            Radix::Dynamic => unreachable!("a digit read on the host has a static place"),
+        };
+        match (digit.quotient, digit.extent) {
+            (Quotient::Whole, _) => x / place,
+            (Quotient::Modulo, Radix::Static(extent)) => x / place % extent,
+            (Quotient::Modulo, Radix::Dynamic) => unreachable!("a finer piece's extent is stated"),
+        }
+    }
+
+    /// Each piece of `[m/16][k/8][m%16][k%8]` reads as the digit `carried_by` splits off its
+    /// coordinate, at every coordinate of a buffer `[3][4][16][1]` loads.
+    #[test]
+    fn pieces_of_a_tiled_operand_read_as_its_digits() {
+        let (tiled, radices) = fp8_tiles();
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &radices);
+        let positional = tiled.positional();
+        let shape = [3, 4, 16, 1];
+        assert_eq!(digits.dimensions(), &[A, B]);
+        assert_eq!(digits.physical_rank(), 4);
+        assert_eq!(&digits.digit_dimensions()[..], &[A, B]);
+        for pa in 0..4 {
+            let term = digits.physical_axis(pa).terms()[0];
+            let digit = term.digit.expect("every axis should store a piece");
+            let c = Dimension(term.dimension.0);
+            let (finer, modulo) = positional.carried_by(pa, c);
+            assert_eq!(term.scale, Scale::Static(1));
+            for x in 0..[48, 4][c.0 as usize] {
+                let stripped = x / finer.iter().map(|&q| shape[q]).product::<usize>();
+                let piece = modulo.map_or(stripped, |m| stripped % shape[m]);
+                assert_eq!(digit_at(digit, x), piece, "axis {pa} at {x}");
+            }
+        }
+    }
+
+    /// `K` stored whole beside `M`'s two pieces reads as a coarsest digit of place one, so a read
+    /// adds the window's start along it as along every other coordinate.
+    #[test]
+    fn a_coordinate_stored_whole_reads_as_a_digit_of_place_one() {
+        let tiled = Projection::tiled(&[A, B], &[(A, 0), (B, 0), (A, 1)]);
+        let radices = [
+            (Radix::Static(8), Radix::Dynamic),
+            (Radix::Static(1), Radix::Dynamic),
+            (Radix::Static(1), Radix::Static(8)),
+        ];
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &radices);
+        assert_eq!(
+            digits.physical_axis(1).terms()[0].digit,
+            Some(Digit {
+                place_value: Radix::Static(1),
+                extent: Radix::Dynamic,
+                quotient: Quotient::Whole,
+            })
+        );
+        assert_eq!(&digits.digit_dimensions()[..], &[A, B]);
+    }
+
+    /// An axis whose radices the buffer sets reads them off the runtime map, each axis's place
+    /// value before its extent, axis after axis; a coarsest piece's extent takes no slot.
+    #[test]
+    fn unstated_piece_extents_read_as_dynamic_radices() {
+        let (tiled, _) = fp8_tiles();
+        let unstated = [(Radix::Dynamic, Radix::Dynamic); 4];
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &unstated);
+        assert_eq!(
+            digits.dynamic_radices().collect::<Vec<_>>(),
+            vec![
+                (0, false),
+                (1, false),
+                (2, false),
+                (2, true),
+                (3, false),
+                (3, true)
+            ]
+        );
+        assert_eq!(digits.digit_radix_index_of_axis(3), (Some(4), Some(5)));
+    }
+
+    /// Every radix of `[m/16][k/8][m%16][k%8]` the buffer does not set is stated, so none is read.
+    #[test]
+    fn stated_piece_extents_read_no_radix() {
+        let (tiled, stated) = fp8_tiles();
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &stated);
+        assert_eq!(digits.dynamic_radices().count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "should read no digit")]
+    fn pieces_as_digits_refuses_a_projection_read_as_digits() {
+        let folded = input().folded(A, &[(OH, 5), (OW, 7)]);
+        let positional = Projection::direct(&[A, B]);
+        folded.pieces_as_digits(&positional, &[(Radix::Static(1), Radix::Static(1)); 2]);
+    }
+
+    /// Walked a row at a time, the row inside a tile is evaluated again, which wraps.
+    #[test]
+    fn a_walk_reevaluating_a_modulo_digit_is_not_bounded_by_its_ends() {
+        let (tiled, radices) = fp8_tiles();
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &radices);
+        assert!(!digits.run_bounded_by_ends(&WalkUnits::along(A, 1), LOADS));
+    }
+
+    /// Walked a tile of rows at a time, the tile adds one and the row inside it holds.
+    #[test]
+    fn a_walk_of_whole_tiles_is_bounded_by_its_ends() {
+        let (tiled, radices) = fp8_tiles();
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &radices);
+        assert!(digits.run_bounded_by_ends(&WalkUnits::along(A, 16), LOADS));
+    }
+
+    /// The row inside a tile, evaluated again along a walk of rows, reads where the walk started:
+    /// the anchor keeps that row past its axes' words.
+    #[test]
+    fn an_anchor_keeps_the_start_of_a_dimension_whose_digit_is_evaluated_again() {
+        let (tiled, radices) = fp8_tiles();
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &radices);
+        let slots = digits.anchor_slots(&WalkUnits::along(A, 1), LOADS);
+        assert_eq!(slots.origins, vec![A]);
+        assert_eq!(slots.origin_slot(A), 4);
+    }
+
+    /// Two loads along `k` at a time add to the tile of `k` and hold inside it: the anchor is its
+    /// axes' words alone.
+    #[test]
+    fn an_anchor_moved_only_by_constants_holds_its_axes_alone() {
+        let (tiled, radices) = fp8_tiles();
+        let digits = tiled
+            .untiled()
+            .pieces_as_digits(&tiled.positional(), &radices);
+        assert_eq!(
+            digits
+                .anchor_slots(&WalkUnits::along(B, 2), LOADS)
+                .word_count(),
+            4
+        );
     }
 
     /// Which piece an axis is comes from its statement, not from the axes around it.

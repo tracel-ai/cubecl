@@ -199,7 +199,7 @@ impl Memory {
     }
 
     /// The backing as a [`View`] addressed by `layout`: the read path.
-    pub(crate) fn read_view<T: Numeric, W: Size>(
+    fn read_view<T: Numeric, W: Size>(
         &self,
         layout: BufferLayout,
     ) -> View<'_, Vector<T, W>, CoordsDyn> {
@@ -235,7 +235,9 @@ impl Memory {
         })
     }
 
-    /// The window as a view over its own coordinates, served at `T` grouped `W` wide.
+    /// The window as a view over its own coordinates, served at `T` grouped `W` wide: the window
+    /// masks and clamps each coordinate, and a storage-tiled buffer's coordinates are then split
+    /// into the pieces they lie in ([`coordinate_view`](Memory::coordinate_view)).
     fn window_view<T: Numeric, W: Size>(
         &self,
         #[comptime] guard: Guard,
@@ -247,12 +249,19 @@ impl Memory {
                 all.slice(start, all.len()).view(self.contiguous_layout())
             }
             WindowStorage::Stored(_) => WindowedView::new(
-                self.read_view::<T, W>(self.base()),
+                self.coordinate_view::<T, W>(),
                 self.window().with_guard(guard),
                 self.past_edge(),
             )
             .view(),
         }
+    }
+
+    /// The backing as a [`View`] over the buffer's own coordinates, the base composed under the
+    /// split of each into its pieces ([`BufferLayout::split`]).
+    pub fn coordinate_view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
+        self.read_view::<T, W>(self.base())
+            .view(self.layout.split())
     }
 
     /// [`window_view`](Memory::window_view) at the storage element `I`, grouped `WP` wide.
@@ -267,7 +276,9 @@ impl Memory {
                 all.slice(start, all.len()).view(self.contiguous_layout())
             }
             WindowStorage::Stored(_) => WindowedView::new(
-                self.lines_storage::<I, WP>().view(self.base()),
+                self.lines_storage::<I, WP>()
+                    .view(self.base())
+                    .view(self.layout.split()),
                 self.window().with_guard(guard),
                 comptime!(PastEdge::Clamp),
             )
@@ -291,7 +302,9 @@ impl Memory {
             WindowStorage::Stored(_) => {
                 let base = self.base();
                 let window = self.window().with_guard(guard);
-                WindowedViewMut::new(self.write_view::<T, W>(base), window).view_mut()
+                let split = self.layout.split();
+                WindowedViewMut::new(self.write_view::<T, W>(base).view_mut(split), window)
+                    .view_mut()
             }
         }
     }
@@ -951,6 +964,7 @@ impl Memory {
             coefficients: self.map.coefficients.clone(),
             residues,
             digit_starts: digit_starts_descent(&self.projection, step, &self.map),
+            digit_radices: self.map.digit_radices.clone(),
         };
         (origin, extent, advances, map)
     }

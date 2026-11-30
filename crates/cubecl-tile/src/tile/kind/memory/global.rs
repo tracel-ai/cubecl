@@ -455,6 +455,7 @@ fn top_window(
             coefficients,
             residues,
             digit_starts,
+            digit_radices: Coords::<u32>::new(),
         },
     )
 }
