@@ -17,8 +17,8 @@ pub fn partition_shape(space: &Space, levels: &[Level]) -> (usize, usize) {
 
 /// The `rows × cols` grid of fragments a walked level cuts a partition into.
 pub struct MatrixGrid {
-    rows: usize,
-    cols: usize,
+    pub rows: usize,
+    pub cols: usize,
 }
 
 impl MatrixGrid {

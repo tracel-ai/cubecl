@@ -270,24 +270,24 @@ pub fn lane_runs_decline<T: Numeric>(
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct LaneRun {
     /// The fragment's role.
-    ident: MatrixIdent,
+    pub ident: MatrixIdent,
     /// The target's layout of one instruction.
-    map: LaneMap,
+    pub map: LaneMap,
     /// The instruction's depth along `k`.
-    depth: usize,
+    pub depth: usize,
     /// Values of `k` the run holds: [`LaneMap::slots_per_unit`] of each instruction.
-    len: usize,
+    pub len: usize,
     /// Registers one instruction holds in this role.
-    registers_per_step: usize,
+    pub registers_per_step: usize,
     /// Adjacent cells of `k` one register holds: a pair on `m16n8k16`, eight on RDNA3.
-    cells_per_register: usize,
+    pub cells_per_register: usize,
     /// The window's rows, its free edge: fewer than the units cover where a product of fewer rows
     /// leaves it short, the units past them reading its last row again
     /// ([`LaneRun::window_row`]). What they read lands in accumulator cells past the product's
     /// edge, which hold no value of it.
-    rows: usize,
+    pub rows: usize,
     /// The window's `k`, however many dimensions spell it.
-    k: usize,
+    pub k: usize,
 }
 
 impl LaneRun {
