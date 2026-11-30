@@ -7,20 +7,20 @@ use cubecl_std::tensor::layout::{Coords1d, CoordsDyn, Layout, LayoutExpand};
 use crate::*;
 
 /// A masked flat row-major scan over a [`Tile`].
-pub(crate) type FlatView<'a, T> = Masked<'a, T, Coords1d>;
+pub type FlatView<'a, T> = Masked<'a, T, Coords1d>;
 /// The mutable twin of [`FlatView`].
-pub(crate) type FlatViewMut<'a, T> = MaskedMut<'a, T, Coords1d>;
+pub type FlatViewMut<'a, T> = MaskedMut<'a, T, Coords1d>;
 
 /// Maps a flat row-major index to an N-D coordinate over `shape` ([`unravel`]).
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct FlatLayout {
+pub struct FlatLayout {
     shape: Coords<u32>,
 }
 
 #[cube]
 impl FlatLayout {
-    pub(crate) fn new(shape: Coords<u32>) -> Self {
+    pub fn new(shape: Coords<u32>) -> Self {
         FlatLayout { shape }
     }
 }

@@ -6,14 +6,14 @@ use crate::Space;
 
 /// What a normalized factor run sums and divides by, over the complete runs of `over`.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) struct Normalization {
+pub struct Normalization {
     pub taps: TapSupport,
     pub guard: DivGuard,
     pub over: Space,
 }
 
 impl Normalization {
-    pub(crate) fn new(taps: TapSupport, guard: DivGuard, over: Space) -> Self {
+    pub fn new(taps: TapSupport, guard: DivGuard, over: Space) -> Self {
         Normalization { taps, guard, over }
     }
 }
@@ -50,7 +50,7 @@ pub enum TapSupport {
 
 /// A guarded reciprocal that preserves the sign of a valid denominator; NaN takes the fallback.
 #[cube]
-pub(crate) fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
+pub fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
     let epsilon = E::cast_from(guard.epsilon);
     let fallback = E::cast_from(guard.fallback);
     let valid = d.abs() > epsilon;

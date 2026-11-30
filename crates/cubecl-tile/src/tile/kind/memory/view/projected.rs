@@ -11,7 +11,7 @@ use cubecl_std::tensor::{
 use crate::*;
 
 /// Any [`Layout`] from a coordinate onto the window's `CoordsDyn`, cloneable in both worlds.
-pub(crate) trait LogicalLayout:
+pub trait LogicalLayout:
     Layout<SourceCoordinates = CoordsDyn> + Clone + 'static + CubeType<ExpandType: Clone>
 {
 }
@@ -22,24 +22,21 @@ impl<L> LogicalLayout for L where
 }
 
 /// [`LogicalLayout`] answering a particular coordinate `C`, for the readers that name one.
-pub(crate) trait TileLayout<C: Coordinates>:
-    LogicalLayout + Layout<Coordinates = C>
-{
-}
+pub trait TileLayout<C: Coordinates>: LogicalLayout + Layout<Coordinates = C> {}
 
 impl<C: Coordinates, L> TileLayout<C> for L where L: LogicalLayout + Layout<Coordinates = C> {}
 
 /// Any [`LogicalLayout`] with an operand's [`Projection`] applied under it.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct Projected<L: LogicalLayout> {
+pub struct Projected<L: LogicalLayout> {
     inner: L,
     projection: ProjectionInKernel,
 }
 
 #[cube]
 impl<L: LogicalLayout> Projected<L> {
-    pub(crate) fn new(inner: L, projection: ProjectionInKernel) -> Self {
+    pub fn new(inner: L, projection: ProjectionInKernel) -> Self {
         Projected::<L> { inner, projection }
     }
 }
@@ -87,10 +84,10 @@ pub fn nd_packed<T: Numeric, W: Size>(
     #[comptime] guard: Guard,
 ) -> Masked<'_, Vector<T, W>, CoordsDyn> {
     match &this.kind() {
-        TileKind::Memory(g) => {
-            let layout = g.dimension_projection(&this.placement().space);
-            g.packed::<T, W, CoordsDyn, ProjectionInKernel>(layout, guard)
-        }
+        TileKind::Memory(g) => g.packed::<T, W, CoordsDyn, ProjectionInKernel>(
+            g.dimension_projection(&this.placement().space),
+            guard,
+        ),
         TileKind::Procedural(data) => procedural_nd::<T, W>(data, &this.placement().space, guard),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::nd: a plane tile has no memory view")
@@ -191,7 +188,7 @@ fn procedural_nd<'a, T: Numeric, W: Size>(
 
 /// A gathered operand split into the map evaluated once per run and the physical view it addresses.
 #[derive(CubeType)]
-pub(crate) struct Gathered<'a, T: Numeric, W: Size> {
+pub struct Gathered<'a, T: Numeric, W: Size> {
     pub map: ProjectionInKernel,
     pub view: Masked<'a, Vector<T, W>, CoordsDyn>,
     #[cube(comptime)]
@@ -241,7 +238,7 @@ pub fn nd_split<T: Numeric, W: Size>(this: &Tile) -> Gathered<'_, T, W> {
 
 /// The tile's per-dimension extents paired with its operand's mapping; the innermost is in lines.
 #[cube]
-pub(crate) fn dimension_projection(
+pub fn dimension_projection(
     #[comptime] space: &Space,
     #[comptime] projection: &Projection,
     map: RuntimeMap,
@@ -254,12 +251,7 @@ pub(crate) fn dimension_projection(
 }
 
 /// The extents of `space` in `from..to`, the innermost rounded up to a line count.
-pub(crate) fn line_extents(
-    space: &Space,
-    vector_size: usize,
-    from: usize,
-    to: usize,
-) -> Vec<usize> {
+pub fn line_extents(space: &Space, vector_size: usize, from: usize, to: usize) -> Vec<usize> {
     let last = space.rank() - 1;
     (from..to)
         .map(|p| {

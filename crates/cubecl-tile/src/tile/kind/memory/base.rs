@@ -10,62 +10,62 @@ use crate::*;
 /// holds its element as data; what reads or writes it names the element ([`Store::buffer`]).
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct Memory {
+pub struct Memory {
     /// Which memory the bytes sit in.
     #[cube(comptime)]
-    pub(crate) address: AddressSpace,
+    pub address: AddressSpace,
     /// What the bytes are and mean.
-    pub(crate) store: Store,
+    pub store: Store,
     /// How a logical coordinate becomes a buffer offset; fixed at construction.
-    pub(crate) layout: BufferLayout,
+    pub layout: BufferLayout,
     /// The region of the physical buffer this tile covers; narrowed by [`at`](Tile::at).
-    pub(crate) window: Window,
+    pub window: Window,
     /// How the tile's dimensions address the buffer's physical ones; fixed at construction.
     #[cube(comptime)]
-    pub(crate) projection: Projection,
+    pub projection: Projection,
     /// The runtime half of [`projection`](Self::projection): its coefficients and window phase.
-    pub(crate) map: RuntimeMap,
+    pub map: RuntimeMap,
     /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension.
-    pub(crate) offsets: Coords<i32>,
+    pub offsets: Coords<i32>,
     /// The window origin's line offset, accumulated across [`at`](Tile::at)s.
-    pub(crate) window_start: u32,
+    pub window_start: u32,
     /// How this store may be touched; decided at construction.
     #[cube(comptime)]
-    pub(crate) access: Access,
+    pub access: Access,
     /// What the plane's units are to these cells, stamped across [`at`](Tile::at)s.
     #[cube(comptime)]
-    pub(crate) unit_share: UnitShare,
+    pub unit_share: UnitShare,
     /// What one instance holds of these cells; read by accumulators only.
     #[cube(comptime)]
-    pub(crate) split_share: SplitShare,
+    pub split_share: SplitShare,
     /// What the accumulation being lowered starts from ([`InitFrom`]).
     #[cube(comptime)]
-    pub(crate) init_from: InitFrom,
+    pub init_from: InitFrom,
     /// How a contraction into this window runs ([`Tile::accumulating`](crate::Tile::accumulating));
     /// `None` until stated.
     #[cube(comptime)]
-    pub(crate) contraction: Option<WindowContraction>,
+    pub contraction: Option<WindowContraction>,
     /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a gathered
     /// stage.
-    pub(crate) source_window: ComptimeOption<SourceWindow>,
+    pub source_window: ComptimeOption<SourceWindow>,
     /// The table these values index ([`Tile::lookup`](crate::Tile::lookup)); empty when none.
-    pub(crate) codebook: Codebook,
+    pub codebook: Codebook,
     /// The table that places this window ([`Indexing`]); `None` for an operand read where its
     /// windows are cut.
-    pub(crate) index: ComptimeOption<IndexTable>,
+    pub index: ComptimeOption<IndexTable>,
 }
 
 /// How a contraction into a memory window runs: the software matmul a unit's share is contracted
 /// by, and the semiring it sums under.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct WindowContraction {
-    pub(crate) matmul: SoftwareMatmul,
-    pub(crate) semiring: Semiring,
+pub struct WindowContraction {
+    pub matmul: SoftwareMatmul,
+    pub semiring: Semiring,
 }
 
 /// Which memory a [`Memory`] tile's buffer sits in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum AddressSpace {
+pub enum AddressSpace {
     Global,
     Shared,
 }
@@ -75,7 +75,7 @@ pub(crate) enum AddressSpace {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 #[allow(dead_code)] // Built through the derived `new_*` expand constructors.
-pub(crate) enum Backing {
+pub enum Backing {
     /// Bytes this kernel addresses directly, grouped into lines at `vector_size`.
     Buffer(Raw<Slice>),
     /// Bytes this kernel addresses directly and only reads: an operand served from a
@@ -92,26 +92,26 @@ pub(crate) enum Backing {
 /// The launch declares such an operand's buffers read-only, and a launch that fails before it
 /// runs fails the reads of only the buffers it declares written: a write through `&` would leave
 /// its output unclaimed, read back as whatever the allocation held.
-pub(crate) const READ_ONLY: &str = "a tile served from a `TileTensor` taken by `&` is read-only: \
+pub const READ_ONLY: &str = "a tile served from a `TileTensor` taken by `&` is read-only: \
     take the operand by `&mut` and serve it with `TileTensor::tile_mut`";
 
 /// What a [`Memory`]'s values are: their backing, line width and packing.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct Store {
+pub struct Store {
     /// What backs the values.
-    pub(crate) backing: Backing,
+    pub backing: Backing,
     /// Physical line size of the destination, `1` when unvectorized.
     #[cube(comptime)]
-    pub(crate) vector_size: usize,
+    pub vector_size: usize,
     /// How the buffer's values sit in it, from [`TileSpec::packed`].
     #[cube(comptime)]
-    pub(crate) packing: Packing,
+    pub packing: Packing,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
     /// covers follows from these and the width ([`Tile::vector_tile`]).
     #[cube(comptime)]
-    pub(crate) stored_tiles: Vec<(Dimension, usize)>,
+    pub stored_tiles: Vec<(Dimension, usize)>,
 }
 
 #[cube]
@@ -119,7 +119,7 @@ impl Memory {
     /// What one vector load of this memory covers over a window spanning `space`: the stored tiles
     /// that hold [`vector_size`](Store::vector_size) values, a run along the innermost dimension
     /// where none are stated ([`VectorTile::new`]).
-    pub(crate) fn vector_tile(&self, #[comptime] space: &Space) -> comptime_type!(VectorTile) {
+    pub fn vector_tile(&self, #[comptime] space: &Space) -> comptime_type!(VectorTile) {
         let width = comptime!(self.store.vector_size);
         comptime!(
             VectorTile::new(
@@ -133,7 +133,7 @@ impl Memory {
 
     /// The width of a load of this window over `space`, for `reader` stepping its slices
     /// ([`VectorTile::width_along_slices`]).
-    pub(crate) fn load_width(
+    pub fn load_width(
         &self,
         #[comptime] space: &Space,
         #[comptime] length: usize,
@@ -145,7 +145,7 @@ impl Memory {
 
     /// How a contraction into this window runs, as stated with
     /// [`Tile::accumulating`](crate::Tile::accumulating). Refuses a window never stated.
-    pub(crate) fn stated_contraction(&self) -> comptime_type!(WindowContraction) {
+    pub fn stated_contraction(&self) -> comptime_type!(WindowContraction) {
         comptime!(self.contraction.unwrap_or_else(|| panic!(
             "Tile::mma: a memory window contracts under the register block and semiring it is \
              stated with; state them with Tile::accumulating(block, semiring)"
@@ -156,7 +156,7 @@ impl Memory {
 #[cube]
 impl Store {
     /// A store whose buffer is laid down in rows, stored in no tiles: every stage.
-    pub(crate) fn untiled(
+    pub fn untiled(
         backing: Backing,
         #[comptime] vector_size: usize,
         #[comptime] packing: Packing,
@@ -171,7 +171,7 @@ impl Store {
 
     /// Whether these values sit at an address, which a slice-shaped read or write such as a
     /// fragment's store intrinsic needs; a call has none.
-    pub(crate) fn addressed(&self) -> comptime_type!(bool) {
+    pub fn addressed(&self) -> comptime_type!(bool) {
         match &self.backing {
             Backing::Buffer(_) | Backing::ReadBuffer(_) => comptime!(true),
             Backing::WriteCall(_) | Backing::ReadCall(_) => comptime!(false),
@@ -181,7 +181,7 @@ impl Store {
     /// The bytes, for a destination that has an address.
     // `Box<[T]>` is cubecl's owned-slice handle, not a Rust box; `&[T]` is a different kernel type.
     #[allow(clippy::borrowed_box)]
-    pub(crate) fn buffer<T: Numeric>(&self) -> &Box<[T]> {
+    pub fn buffer<T: Numeric>(&self) -> &Box<[T]> {
         match &self.backing {
             Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer.at::<T>(),
             Backing::WriteCall(_) => panic!(
@@ -199,7 +199,7 @@ impl Store {
 
     /// Free the shared memory a buffer backing is held in, for what is declared after it to take;
     /// a call holds none.
-    pub(crate) fn free(&self) {
+    pub fn free(&self) {
         match &self.backing {
             Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer.free(),
             Backing::WriteCall(_) | Backing::ReadCall(_) => {}
@@ -208,7 +208,7 @@ impl Store {
 
     /// The mutable twin of [`buffer`](Self::buffer).
     #[allow(clippy::borrowed_box)]
-    pub(crate) fn buffer_mut<T: Numeric>(&mut self) -> &mut Box<[T]> {
+    pub fn buffer_mut<T: Numeric>(&mut self) -> &mut Box<[T]> {
         match &mut self.backing {
             Backing::Buffer(buffer) => buffer.at_mut::<T>(),
             Backing::ReadBuffer(_) => panic!("{}", READ_ONLY),
@@ -226,7 +226,7 @@ impl Store {
 
 /// How a [`Memory`] may be touched; plain comptime data.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Access {
+pub struct Access {
     /// Whether the window still covers the whole buffer.
     pub whole: bool,
     pub overhang: Overhang,
@@ -327,7 +327,7 @@ impl Write {
 
 /// How a store relates to the window overhanging its valid data (past [`Window`]'s `bound`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Overhang {
+pub enum Overhang {
     /// Impossible: the buffer is allocated to exactly the tile (smem).
     Never,
     /// Excluded at launch: every shape divides its tiling (unchecked gmem).
@@ -374,14 +374,14 @@ impl Boundary {
 
 impl Overhang {
     /// The flag a [`Masked`] is built with.
-    pub(crate) fn masks(&self) -> bool {
+    pub fn masks(&self) -> bool {
         matches!(self, Overhang::Masked | Overhang::Run)
     }
 }
 
 /// Whether a read still proves its own bounds, stated by the reader.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Guard {
+pub enum Guard {
     /// Mask the overhang and apply the window's [`Boundary`] on every access.
     Checked,
     /// The reader proved its whole box is in bounds; reading past it is out of bounds, not masked.
@@ -390,7 +390,7 @@ pub(crate) enum Guard {
 
 impl Guard {
     /// Whether this guard still costs a test per access.
-    pub(crate) fn checks(self) -> bool {
+    pub fn checks(self) -> bool {
         matches!(self, Guard::Checked)
     }
 }
@@ -407,7 +407,7 @@ pub enum Storage {
 
 /// What a storage tile is to the window an operand is read through.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum WindowStorage {
+pub enum WindowStorage {
     /// As the buffer is stored.
     Stored(Storage),
     /// Storage-tiled and inside one storage tile: one contiguous run from its origin.
@@ -416,30 +416,44 @@ pub(crate) enum WindowStorage {
 
 impl WindowStorage {
     /// The storage tiling one level down: through the storage tile's own level, inside one tile.
-    pub(crate) fn below(self, depth: usize, level: &Level, space: &Space) -> WindowStorage {
+    pub fn below(self, depth: usize, level: &Level, space: &Space) -> WindowStorage {
         match self {
             WindowStorage::Contiguous
             | WindowStorage::Stored(Storage::Strided | Storage::Tiled(None)) => self,
             WindowStorage::Stored(Storage::Tiled(Some(tiled_at))) => {
-                assert!(
-                    depth <= tiled_at,
-                    "Memory::at: this window is above its storage tile, the tile of level \
-                     {tiled_at}, yet the descent is at depth {depth}; the storage tile's level was \
-                     skipped past"
-                );
-                if depth < tiled_at {
-                    return self;
-                }
-                for dimension in space.dimensions() {
-                    assert!(
-                        matches!(level.extent_in(space, dimension), Extent::Static(_)),
-                        "Memory::at: level {tiled_at} hands {dimension:?} down dynamic, so its tile is \
-                         no storage tile"
-                    );
-                }
-                WindowStorage::Contiguous
+                self.below_tiled_at(tiled_at, depth, level, space)
             }
         }
+    }
+}
+
+impl WindowStorage {
+    /// [`below`](Self::below) for a window above or at its storage tile, the tile of level
+    /// `tiled_at`.
+    fn below_tiled_at(
+        self,
+        tiled_at: usize,
+        depth: usize,
+        level: &Level,
+        space: &Space,
+    ) -> WindowStorage {
+        assert!(
+            depth <= tiled_at,
+            "Memory::at: this window is above its storage tile, the tile of level \
+             {tiled_at}, yet the descent is at depth {depth}; the storage tile's level was \
+             skipped past"
+        );
+        if depth < tiled_at {
+            return self;
+        }
+        for dimension in space.dimensions() {
+            assert!(
+                matches!(level.extent_in(space, dimension), Extent::Static(_)),
+                "Memory::at: level {tiled_at} hands {dimension:?} down dynamic, so its tile is \
+                 no storage tile"
+            );
+        }
+        WindowStorage::Contiguous
     }
 }
 

@@ -11,7 +11,7 @@ use crate::*;
 /// Read off the levels a walk sits under ([`Stages::smem`]), never stated: a walk below a level
 /// that hands each plane a region of its own is that plane's, and so are the stages it fills.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum StageOwner {
+pub enum StageOwner {
     /// One stage for the cube, filled by the `fillers` planes it sets aside to fill its stages,
     /// or by every unit of it where it sets none aside.
     Cube { fillers: usize },
@@ -22,7 +22,7 @@ pub(crate) enum StageOwner {
 
 impl StageOwner {
     /// One stage for the cube, filled by every unit of it.
-    pub(crate) const CUBE: Self = StageOwner::Cube { fillers: 0 };
+    pub const CUBE: Self = StageOwner::Cube { fillers: 0 };
 
     /// The owner of a stage run by `scope` in a cube of `planes` planes, `fillers` of which the
     /// walk sets aside to fill its stages.
@@ -30,7 +30,7 @@ impl StageOwner {
     /// # Panics
     ///
     /// A unit's scope: a stage is filled cooperatively, and one unit has nobody to fill it with.
-    pub(crate) fn new(scope: ComputeScope, planes: usize, fillers: usize) -> Self {
+    pub fn new(scope: ComputeScope, planes: usize, fillers: usize) -> Self {
         match scope {
             ComputeScope::Cube => StageOwner::Cube { fillers },
             ComputeScope::Plane => StageOwner::Plane { planes },
@@ -47,7 +47,7 @@ impl StageOwner {
 
     /// Refuse a plane its own copy of a stage `form` describes: only a plain shared-memory stage of
     /// served values is laid out one copy per plane.
-    pub(crate) fn refuse_for_a_plane(self, form: &str) {
+    pub fn refuse_for_a_plane(self, form: &str) {
         assert!(
             matches!(self, StageOwner::Cube { .. }),
             "Memory::stage: this walk hands each plane a stage of its own, which is laid out only \
@@ -59,7 +59,7 @@ impl StageOwner {
     /// The units that fill one copy of the stage, where the cube holds `cube_units` (`0` when
     /// unknown): all of them, the filling planes', or one plane's share. A share that is not a
     /// whole count is unknown, which a fill walks rolled.
-    pub(crate) fn fill(self, cube_units: usize) -> Level {
+    pub fn fill(self, cube_units: usize) -> Level {
         match self {
             StageOwner::Cube { fillers: 0 } => Level::copied_by_cube(cube_units),
             StageOwner::Cube { fillers: planes } => Level::copied_by_fillers(planes),
@@ -75,7 +75,7 @@ impl StageOwner {
 impl Memory {
     /// Allocate a shared-memory tile over `space` at physical `vector_size`.
     /// `units` is the launch's cube size, `0` when unknown.
-    pub(crate) fn smem<T: Numeric>(
+    pub fn smem<T: Numeric>(
         #[comptime] space: &Space,
         #[comptime] vector_size: usize,
         #[comptime] storage: StageStorage,
@@ -95,7 +95,7 @@ impl Memory {
     /// own copy, with a minimum byte alignment on the buffer, never below
     /// [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an `ldmatrix` row address needs a chunk, and the copy
     /// engine a whole sector. `units` is the launch's cube size, `0` when unknown.
-    pub(crate) fn smem_owned<T: Numeric>(
+    pub fn smem_owned<T: Numeric>(
         #[comptime] space: &Space,
         #[comptime] vector_size: usize,
         #[comptime] storage: StageStorage,
@@ -129,7 +129,7 @@ impl Memory {
     /// units of the cube `owner` names or landed whole by the TMA engine, aligned to `alignment`
     /// bytes (`0` the element's own).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn smem_gathered<T: Numeric>(
+    pub fn smem_gathered<T: Numeric>(
         #[comptime] space: &Space,
         #[comptime] vector_size: usize,
         #[comptime] storage: StageStorage,
@@ -194,25 +194,9 @@ impl Memory {
         let size!(W) = vector_size;
         let cells = form.cells();
         let smem = match owner {
-            StageOwner::Cube { .. } => {
-                if alignment > 0 {
-                    Shared::<[Vector<T, W>]>::new_aligned_slice(cells, alignment)
-                } else {
-                    Shared::<[Vector<T, W>]>::new_slice(cells)
-                }
-            }
+            StageOwner::Cube { .. } => shared_lines::<T, W>(cells, alignment),
             StageOwner::Plane { planes } => {
-                let line_bytes = comptime!(vector_size * T::size().comptime());
-                let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
-                let start = UNIT_POS_Y as usize * copy;
-                let end = start + cells;
-                if alignment > 0 {
-                    Shared::<[Vector<T, W>]>::new_aligned_slice(comptime!(copy * planes), alignment)
-                        .map(|all| &all[start..end])
-                } else {
-                    Shared::<[Vector<T, W>]>::new_slice(comptime!(copy * planes))
-                        .map(|all| &all[start..end])
-                }
+                plane_copy::<T, W>(cells, vector_size, alignment, planes)
             }
         };
         Memory::smem_over::<T, _, _>(
@@ -232,7 +216,7 @@ impl Memory {
     /// The buffer starts on `alignment` bytes, never below [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an
     /// `ldmatrix` row address needs a chunk, the copy engine a whole sector, and a TMA box the
     /// descriptor's swizzle span.
-    pub(crate) fn smem_packed<T: Numeric>(
+    pub fn smem_packed<T: Numeric>(
         #[comptime] space: &Space,
         #[comptime] vector_size: usize,
         #[comptime] storage: StageStorage,
@@ -300,7 +284,7 @@ impl Memory {
     /// The whole-buffer window over a shared-memory `backing` laid out as `form`, a write past
     /// its extent masked where `overhang` says a region larger than the buffer writes into it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn smem_backed<T: Numeric>(
+    pub fn smem_backed<T: Numeric>(
         #[comptime] space: &Space,
         #[comptime] vector_size: usize,
         #[comptime] fill: Level,
@@ -360,7 +344,7 @@ impl Memory {
 
     /// One plane's landing: a dense scalar stage over `space`, one window per plane in one buffer.
     /// The buffer is returned beside the tile.
-    pub(crate) fn landing<T: Numeric>(
+    pub fn landing<T: Numeric>(
         #[comptime] space: &Space,
         #[comptime] units: usize,
         #[comptime] planes: usize,
@@ -419,6 +403,36 @@ impl Memory {
     }
 }
 
+/// A stage of `cells` lines in shared memory, aligned to `alignment` bytes (`0` the element's own).
+#[cube]
+fn shared_lines<T: Numeric, W: Size>(
+    #[comptime] cells: usize,
+    #[comptime] alignment: usize,
+) -> Shared<[Vector<T, W>]> {
+    if alignment > 0 {
+        Shared::<[Vector<T, W>]>::new_aligned_slice(cells, alignment)
+    } else {
+        Shared::<[Vector<T, W>]>::new_slice(cells)
+    }
+}
+
+/// The calling plane's copy of a stage of `cells` lines each of `planes` planes owns: one
+/// allocation of a copy per plane, the copy windowed out by the plane's position on the launch's
+/// `y`, each copy starting on the whole buffer's `alignment`.
+#[cube]
+fn plane_copy<T: Numeric, W: Size>(
+    #[comptime] cells: usize,
+    #[comptime] vector_size: usize,
+    #[comptime] alignment: usize,
+    #[comptime] planes: usize,
+) -> Shared<[Vector<T, W>]> {
+    let line_bytes = comptime!(vector_size * T::size().comptime());
+    let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
+    let start = UNIT_POS_Y as usize * copy;
+    let end = start + cells;
+    shared_lines::<T, W>(comptime!(copy * planes), alignment).map(|all| &all[start..end])
+}
+
 /// The whole-buffer window of a stage: zero origin, its extents along the dimensions its buffer is
 /// addressed by ([`window_extents`](StageForm::window_extents)).
 #[cube]
@@ -439,7 +453,7 @@ fn full_window(#[comptime] form: StageForm) -> (Coords<i32>, Coords<u32>) {
 
 /// The [`Compaction`] of a gathered source's map, which `dst` must be addressed by; `None` when
 /// neither side gathers. Panics if `dst` is not that compaction's projection.
-pub(crate) fn stage_compaction(
+pub fn stage_compaction(
     src: &Projection,
     dst: &Projection,
     vector_size: usize,
@@ -465,7 +479,7 @@ pub(crate) fn stage_compaction(
 
 /// A stage's buffer: its physical extents and the two mappings that address them.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct StageForm {
+pub struct StageForm {
     /// Physical extents in lines.
     extents: Vec<usize>,
     /// The buffer's own per-position map.
@@ -475,7 +489,7 @@ pub(crate) struct StageForm {
     /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
     steps: SmallVec<[usize; MAX_RANK]>,
     /// Where each line of a block row is kept.
-    pub(crate) rows: RowArrangement,
+    pub rows: RowArrangement,
     /// The order the buffer lays its axes down in.
     order: StageOrder,
     /// The physical axis laid innermost, which carries the buffer's rows and their padding: the
@@ -485,7 +499,7 @@ pub(crate) struct StageForm {
 
 impl StageForm {
     /// A dense copy of the logical tile, one `[grid…, block…]` split per `nesting` block.
-    pub(crate) fn dense(
+    pub fn dense(
         space: &Space,
         vector_size: usize,
         stage: StageStorage,
@@ -553,11 +567,11 @@ impl StageForm {
     }
 
     /// The buffer's rank: how many physical axes its layout addresses.
-    pub(crate) fn physical_rank(&self) -> usize {
+    pub fn physical_rank(&self) -> usize {
         self.projection.physical_rank()
     }
 
-    pub(crate) fn cells(&self) -> usize {
+    pub fn cells(&self) -> usize {
         self.pitched().iter().product()
     }
 
@@ -590,7 +604,7 @@ impl StageForm {
     /// Lines a dense stage over `space` holds, its rows' padding among them: the count of the
     /// form [`dense`](Self::dense) builds, without the projections it addresses its lines
     /// through, which a stage's size never reads.
-    pub(crate) fn dense_cells(
+    pub fn dense_cells(
         space: &Space,
         vector_size: usize,
         stage: &StageStorage,
@@ -634,14 +648,19 @@ impl StageForm {
         match order {
             StageOrder::AsSource => axes - 1,
             StageOrder::AlongRun { dimension, .. } => {
-                assert!(
-                    vector_size == 1,
-                    "StageForm: a stage laid along a run should hold one value a line, not \
-                     {vector_size}"
-                );
-                axes - space.rank() + space.position(dimension)
+                StageForm::run_axis(space, vector_size, dimension, axes)
             }
         }
+    }
+
+    /// The physical axis of a stage of `axes` over `space` laid along a run of `dimension`: that
+    /// dimension's axis in the finest block.
+    fn run_axis(space: &Space, vector_size: usize, dimension: Dimension, axes: usize) -> usize {
+        assert!(
+            vector_size == 1,
+            "StageForm: a stage laid along a run should hold one value a line, not {vector_size}"
+        );
+        axes - space.rank() + space.position(dimension)
     }
 
     /// How a dense stage held as `stage` lays its rows over its line `extents`, the last

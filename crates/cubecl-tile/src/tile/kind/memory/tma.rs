@@ -17,31 +17,31 @@ use crate::*;
 /// since the engine lands bytes as they lie and decodes nothing.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct TmaData {
+pub struct TmaData {
     /// The tensor map, at the element it holds.
     map: Raw<TiledMap>,
     /// Where a position in the operand's space lands in the map.
     layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
     pos: CoordsDyn,
-    pub(crate) bound: CoordsDyn,
+    pub bound: CoordsDyn,
     /// The launch's cube size, `0` when unknown ([`TileSpec::units`](crate::TileSpec)).
     #[cube(comptime)]
-    pub(crate) units: usize,
+    pub units: usize,
     /// How the values sit in the cells the descriptor moves.
     #[cube(comptime)]
-    pub(crate) packing: Packing,
+    pub packing: Packing,
     /// The cells a line of a stage it fills holds ([`TileTensorLaunch::served_wide`]).
     #[cube(comptime)]
-    pub(crate) width: usize,
+    pub width: usize,
     /// How the operand's dimensions lie in what the descriptor moves: direct, or a gather's,
     /// whose stage is the compacted window it reads
     /// ([`TileTensorLaunch::tensor_map_with_coordinates_through`]).
     #[cube(comptime)]
-    pub(crate) projection: Projection,
+    pub projection: Projection,
     /// Whether a box may be stored into the map: one served from a `TileTensor` taken by `&` is
     /// read-only ([`READ_ONLY`]).
     #[cube(comptime)]
-    pub(crate) writable: bool,
+    writable: bool,
 }
 
 #[cube]
@@ -49,7 +49,7 @@ impl TmaData {
     /// Wrap a TMA tensor `map`, `layout` landing a position in it, as a `TmaGmem` tile payload,
     /// positioned at the origin.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_tensor_map<T: Numeric>(
+    pub fn from_tensor_map<T: Numeric>(
         map: TensorMap<T, Tiled>,
         layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
         #[comptime] rank: usize,
@@ -80,7 +80,7 @@ impl TmaData {
 
     /// Issue the `tensor_map_load` into `dst` on `barrier` without arriving or waiting; who issues
     /// it, and when, is the TMA engine's ([`issue_box`](crate::stage::issue_box)).
-    pub(crate) fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
+    pub fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
         // A box lands its rows dense, swizzled by the descriptor where the stage keeps them
         // swizzled; the launch built the descriptor off the same answer
         // (`StageStorage::tma_swizzle`).
@@ -97,11 +97,7 @@ impl TmaData {
                 dst.store.buffer_mut::<T>(),
                 self.pos.clone(),
             ),
-            Packing::Packed { .. } => self.view::<T>().tensor_map_load(
-                barrier,
-                unsafe { dst.store.buffer_mut::<u32>().downcast_mut_unchecked::<T>() },
-                self.pos.clone(),
-            ),
+            Packing::Packed { .. } => self.load_words::<T>(dst, barrier),
         }
     }
 
@@ -110,7 +106,7 @@ impl TmaData {
     /// and meets the others on a cube barrier, then one unit issues the store and waits until the
     /// engine has read `src`, and the cube meets again, so no unit writes `src` before the engine
     /// is done with it. What lies past the tensor is not written: the descriptor clips the box.
-    pub(crate) fn store_from<T: Numeric>(&self, src: &Memory) {
+    pub fn store_from<T: Numeric>(&self, src: &Memory) {
         comptime!(assert!(self.writable, "TmaData::store_from: {READ_ONLY}"));
         comptime!(assert!(
             src.address == AddressSpace::Shared,
@@ -124,38 +120,50 @@ impl TmaData {
         sync_async_proxy_shared();
         sync_cube();
         if UNIT_POS == 0 {
-            // As `stage_into`: a packed stage holds words the descriptor names at `T`.
-            match comptime!(src.store.packing) {
-                Packing::Plain | Packing::Words { .. } => self
-                    .view::<T>()
-                    .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
-                    .wait(),
-                Packing::Packed { .. } => self
-                    .view::<T>()
-                    .tensor_map_store(
-                        unsafe { src.store.buffer::<u32>().downcast_unchecked::<T>() },
-                        self.pos.clone(),
-                    )
-                    .wait(),
-            }
+            self.store_box::<T>(src);
         }
         sync_cube();
+    }
+
+    /// Issue the store of `src` into this box and wait until the engine has read it.
+    fn store_box<T: Numeric>(&self, src: &Memory) {
+        // As `stage_into`: a packed stage holds words the descriptor names at `T`.
+        match comptime!(src.store.packing) {
+            Packing::Plain | Packing::Words { .. } => self
+                .view::<T>()
+                .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
+                .wait(),
+            Packing::Packed { .. } => self.store_words::<T>(src),
+        }
+    }
+
+    /// Issue the load of the words a packed `dst` holds, named at `T` by the descriptor.
+    fn load_words<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
+        let words = unsafe { dst.store.buffer_mut::<u32>().downcast_mut_unchecked::<T>() };
+        self.view::<T>()
+            .tensor_map_load(barrier, words, self.pos.clone())
+    }
+
+    /// Issue the store of the words a packed `src` holds, named at `T` by the descriptor, and
+    /// wait until the engine has read them.
+    fn store_words<T: Numeric>(&self, src: &Memory) {
+        let words = unsafe { src.store.buffer::<u32>().downcast_unchecked::<T>() };
+        self.view::<T>()
+            .tensor_map_store(words, self.pos.clone())
+            .wait()
     }
 
     /// Window down to `step`: advance the global box origin by each dimension's tile offset.
     // The layout is `Copy`, but its expand is an `Arc` that the expansion moves: clone it.
     #[allow(clippy::clone_on_copy)]
-    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
         let mut pos = CoordsDyn::new();
 
         #[unroll]
         for p in 0..space.rank() {
             let dimension = space.dimension_at(p);
             match comptime!(step.level.tile(dimension)) {
-                Some(tile) => {
-                    let index = step.coord(dimension);
-                    pos.push(self.pos[p] + (index * tile) as u32);
-                }
+                Some(tile) => pos.push(self.pos[p] + (step.coord(dimension) * tile) as u32),
                 None => pos.push(self.pos[p]),
             }
         }
