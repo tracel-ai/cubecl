@@ -556,45 +556,38 @@ impl FactorExpand {
 }
 
 #[cube]
-impl Tile {
-    /// The load of these scales holding the one covering the value at `coords` of a tile spanning
-    /// `values` written as `scales`, the mirror of [`scale_for`](Tile::scale_for)
-    /// ([`Factor::write_at`]).
-    #[allow(dead_code)] // Reached through its expand, from [`Factor::write_at`].
-    pub(crate) fn write_scales_for<N: Size>(
-        &mut self,
-        coords: &Coords<u32>,
-        #[comptime] values: &Space,
-        scales: Vector<f32, N>,
-    ) {
-        let own = self.scale_coords(coords, values);
-        self.write_scales::<N>(&own, scales);
-    }
+pub fn write_scales_for<N: Size>(
+    this: &mut Tile,
+    coords: &Coords<u32>,
+    #[comptime] values: &Space,
+    scales: Vector<f32, N>,
+) {
+    let own = this.scale_coords(coords, values);
+    this.write_scales::<N>(&own, scales);
+}
 
-    /// This tile's load of scales starting at `start` written as `scales`: plain, or packed into
-    /// words as their field.
-    pub(crate) fn write_scales<N: Size>(&mut self, start: &Coords<u32>, scales: Vector<f32, N>) {
-        let space = comptime!(self.place.space.clone());
-        let load = self.vector_tile();
-        let n = N::value();
-        comptime!(assert!(
-            load.values() == n,
-            "Factor::write_at: a load of these scales holds {} of them, not {n}",
-            load.values()
-        ));
-        let at = load.index(start, &space);
-        let packing = self.packing();
-        match comptime!(packing) {
-            Packing::Plain | Packing::Words { .. } => {
-                let define!(Stored) = self.element;
-                let mut out = self.nd_mut::<Stored, N>();
-                out.write(at, Vector::<Stored, N>::cast_from(scales));
-            }
-            Packing::Packed { field } => {
-                let size!(WP) = comptime!(packing.physical(n));
-                let mut words = self.nd_words_mut::<WP>();
-                words.write(at, pack_line::<WP, N>(scales, field));
-            }
+#[cube]
+pub fn write_scales<N: Size>(this: &mut Tile, start: &Coords<u32>, scales: Vector<f32, N>) {
+    let space = comptime!(this.place.space.clone());
+    let load = this.vector_tile();
+    let n = N::value();
+    comptime!(assert!(
+        load.values() == n,
+        "Factor::write_at: a load of these scales holds {} of them, not {n}",
+        load.values()
+    ));
+    let at = load.index(start, &space);
+    let packing = this.packing();
+    match comptime!(packing) {
+        Packing::Plain | Packing::Words { .. } => {
+            let define!(Stored) = this.element;
+            let mut out = this.nd_mut::<Stored, N>();
+            out.write(at, Vector::<Stored, N>::cast_from(scales));
+        }
+        Packing::Packed { field } => {
+            let size!(WP) = comptime!(packing.physical(n));
+            let mut words = this.nd_words_mut::<WP>();
+            words.write(at, pack_line::<WP, N>(scales, field));
         }
     }
 }

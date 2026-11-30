@@ -21,25 +21,18 @@ pub struct MemoryValues {
 }
 
 #[cube]
-impl Tile {
-    /// This tile's values, read one at a time ([`MemoryValues`]).
-    ///
-    /// # Panics
-    ///
-    /// At expansion, on a tile that is not memory.
-    pub fn values(&self) -> MemoryValues {
-        match &self.kind {
-            TileKind::Memory(memory) => MemoryValues {
-                memory: memory.clone(),
-                element: comptime!(self.element),
-            },
-            TileKind::TmaGmem(_)
-            | TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!("Tile::values: only a memory tile is read one value at a time")
-            }
+pub fn values(this: &Tile) -> MemoryValues {
+    match &this.kind {
+        TileKind::Memory(memory) => MemoryValues {
+            memory: memory.clone(),
+            element: comptime!(this.element),
+        },
+        TileKind::TmaGmem(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::values: only a memory tile is read one value at a time")
         }
     }
 }

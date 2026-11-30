@@ -14,68 +14,57 @@ use cubecl_std::tensor::{
 use crate::*;
 
 #[cube]
-impl Tile {
-    /// A read [`View`] over `Vector<T, W>` lines through the base layout and `Window`.
-    /// `W` is the line width (`self.store.vector_size`).
-    pub fn view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
-        let g = self.mem("view");
-        if comptime!(!g.store.packing.as_stored()) {
-            panic!(
-                "Tile::view: a packed tile only serves values its read unpacks (Tile::copy_from, \
-                 Tile::matrix_packed)"
-            )
+pub fn view<T: Numeric, W: Size>(this: &Tile) -> View<'_, Vector<T, W>, CoordsDyn> {
+    let g = this.mem("view");
+    if comptime!(!g.store.packing.as_stored()) {
+        panic!(
+            "Tile::view: a packed tile only serves values its read unpacks (Tile::copy_from, \
+             Tile::matrix_packed)"
+        )
+    }
+    g.window_view::<T, W>(comptime!(Guard::Checked))
+}
+
+#[cube]
+pub fn fetched_scalars(this: &Tile) -> comptime_type!(Option<usize>) {
+    match &this.kind {
+        TileKind::Memory(m) => m.fetched_scalars(),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(None),
+    }
+}
+
+#[cube]
+pub fn free_stage(this: &Tile) {
+    this.mem("free_stage").store.free();
+    this.free_scales();
+}
+
+#[cube]
+pub fn fetch_from<T: Numeric, W: Size>(this: &Tile, src: &Tile, fetched: &mut Array<Vector<T, W>>) {
+    let space = comptime!(this.place.space.clone());
+    this.mem("fetch_from")
+        .fetch_straight(src.mem("fetch_from"), &space, fetched);
+}
+
+#[cube]
+pub fn store_fetched<T: Numeric, W: Size>(this: &mut Tile, fetched: &Array<Vector<T, W>>) {
+    this.mem_mut("store_fetched").store_fetched(fetched);
+}
+
+#[cube]
+pub fn view_mut<T: Numeric, W: Size>(this: &mut Tile) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
+    let g = this.mem_mut("view_mut");
+    comptime!({
+        if !g.store.packing.as_stored() {
+            panic!("Tile::view_mut: a packed tile's words are not the values a write means")
         }
-        g.window_view::<T, W>(comptime!(Guard::Checked))
-    }
-
-    /// Scalars of this stage one unit holds in registers across a contraction; none for a tile
-    /// that is not a memory window or whose share is unknown.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
-    pub(crate) fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
-        match &self.kind {
-            TileKind::Memory(m) => m.fetched_scalars(),
-            TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(None),
-        }
-    }
-
-    /// Free the shared memory this stage is held in; a stage of a call has none.
-    pub(crate) fn free_stage(&self) {
-        self.mem("free_stage").store.free();
-        self.free_scales();
-    }
-
-    /// This unit's share of filling this stage from `src`, read into `fetched` but not yet written.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
-    pub(crate) fn fetch_from<T: Numeric, W: Size>(
-        &self,
-        src: &Tile,
-        fetched: &mut Array<Vector<T, W>>,
-    ) {
-        let space = comptime!(self.place.space.clone());
-        self.mem("fetch_from")
-            .fetch_straight(src.mem("fetch_from"), &space, fetched);
-    }
-
-    /// Write what [`fetch_from`](Tile::fetch_from) read into this stage.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
-    pub(crate) fn store_fetched<T: Numeric, W: Size>(&mut self, fetched: &Array<Vector<T, W>>) {
-        self.mem_mut("store_fetched").store_fetched(fetched);
-    }
-
-    pub fn view_mut<T: Numeric, W: Size>(&mut self) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
-        let g = self.mem_mut("view_mut");
-        comptime!({
-            if !g.store.packing.as_stored() {
-                panic!("Tile::view_mut: a packed tile's words are not the values a write means")
-            }
-        });
-        g.write_check();
-        g.window_view_mut::<T, W>(comptime!(Guard::Checked))
-    }
+    });
+    g.write_check();
+    g.window_view_mut::<T, W>(comptime!(Guard::Checked))
 }
 
 #[cube]

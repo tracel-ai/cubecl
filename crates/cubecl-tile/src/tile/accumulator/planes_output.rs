@@ -27,26 +27,22 @@ pub struct PlanesOutput<A: Numeric> {
 }
 
 #[cube]
-impl Tile {
-    /// This tile, `cube`'s window of an output, as its planes reach it, a sum shared by planes
-    /// added in `A`.
-    pub fn planes_output<A: Numeric>(&self, cube: &Region) -> PlanesOutput<A> {
-        let space = comptime!(self.place.space.clone());
-        let sharing = comptime!(
-            cube.path
-                .planes_along(|dimension| !space.contains(dimension))
-        );
-        let writers = comptime!(sharing.iter().map(|&(_, count)| count).product::<usize>());
-        let merged = if writers == 1 {
-            ComptimeOption::new_None()
-        } else {
-            ComptimeOption::new_Some(self.smem_cyclic_accumulation::<A>(writers))
-        };
-        PlanesOutput::<A> {
-            out: self.clone(),
-            merged,
-            sharing,
-        }
+pub fn planes_output<A: Numeric>(this: &Tile, cube: &Region) -> PlanesOutput<A> {
+    let space = comptime!(this.place.space.clone());
+    let sharing = comptime!(
+        cube.path
+            .planes_along(|dimension| !space.contains(dimension))
+    );
+    let writers = comptime!(sharing.iter().map(|&(_, count)| count).product::<usize>());
+    let merged = if writers == 1 {
+        ComptimeOption::new_None()
+    } else {
+        ComptimeOption::new_Some(this.smem_cyclic_accumulation::<A>(writers))
+    };
+    PlanesOutput::<A> {
+        out: this.clone(),
+        merged,
+        sharing,
     }
 }
 

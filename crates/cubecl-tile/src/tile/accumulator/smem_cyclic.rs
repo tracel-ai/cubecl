@@ -45,53 +45,46 @@ pub struct SmemCyclicAccumulation<A: Numeric> {
 }
 
 #[cube]
-impl Tile {
-    /// A shared-memory accumulator over this tile's box, summing in `A`, that `writers` writers
-    /// reach exclusively, one chunk each a round. Nothing is zeroed: every cell's first writer
-    /// replaces it. It is served in lines as wide as this tile's, so a partial drains into it and
-    /// its sum lands in this tile line for line.
-    #[doc(hidden)] // Public for its test only; `PlanesOutput` opens it.
-    pub fn smem_cyclic_accumulation<A: Numeric>(
-        &self,
-        #[comptime] writers: usize,
-    ) -> SmemCyclicAccumulation<A> {
-        let define!(Served) = self.element;
-        let space = comptime!(self.place.space.clone());
-        let width = self.vector_size();
-        let size!(W) = width;
-        let form = comptime!(StageForm::dense(
-            &space,
-            width,
-            StageStorage::STRIDED,
-            LineBytes(A::size().comptime() * width)
-        ));
-        // The previous open from this call site may still be read; let it finish first. Met
-        // before the declaration, the barrier lets the accumulator take the bytes of shared memory
-        // freed before it, which the compiler reuses only past a barrier ahead of the first use.
-        sync_cube();
-        let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width));
+pub fn smem_cyclic_accumulation<A: Numeric>(
+    this: &Tile,
+    #[comptime] writers: usize,
+) -> SmemCyclicAccumulation<A> {
+    let define!(Served) = this.element;
+    let space = comptime!(this.place.space.clone());
+    let width = this.vector_size();
+    let size!(W) = width;
+    let form = comptime!(StageForm::dense(
+        &space,
+        width,
+        StageStorage::STRIDED,
+        LineBytes(A::size().comptime() * width)
+    ));
+    // The previous open from this call site may still be read; let it finish first. Met
+    // before the declaration, the barrier lets the accumulator take the bytes of shared memory
+    // freed before it, which the compiler reuses only past a barrier ahead of the first use.
+    sync_cube();
+    let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width));
 
-        let units = self.units();
-        let source = Memory::smem_backed::<Served>(
-            &space,
-            width,
-            comptime!(Level::copied_by_cube(units)),
-            Backing::new_ReadCall(RawCall::of::<Served>(
-                ErasedTensor::<Served, ReadOnly>::of_smem_plain_load::<A, W>(&values),
-            )),
-            comptime!(Packing::Plain),
-            form.clone(),
-            RuntimeMap::integral(form.physical_rank()),
-            ComptimeOption::new_None(),
-            comptime!(Write::Replace),
-            comptime!(Overhang::Never),
-        );
-        SmemCyclicAccumulation::<A> {
-            values,
-            like: self.clone(),
-            source: source.nested_like(self),
-            writers,
-        }
+    let units = this.units();
+    let source = Memory::smem_backed::<Served>(
+        &space,
+        width,
+        comptime!(Level::copied_by_cube(units)),
+        Backing::new_ReadCall(RawCall::of::<Served>(
+            ErasedTensor::<Served, ReadOnly>::of_smem_plain_load::<A, W>(&values),
+        )),
+        comptime!(Packing::Plain),
+        form.clone(),
+        RuntimeMap::integral(form.physical_rank()),
+        ComptimeOption::new_None(),
+        comptime!(Write::Replace),
+        comptime!(Overhang::Never),
+    );
+    SmemCyclicAccumulation::<A> {
+        values,
+        like: this.clone(),
+        source: source.nested_like(this),
+        writers,
     }
 }
 

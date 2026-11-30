@@ -55,30 +55,15 @@ impl<O: Float, W: Size> Decoded<O, W> {
 }
 
 #[cube]
-impl Tile {
-    /// This tile's window read into registers a line at a time, `W` values a line, each served
-    /// at `O` decoded as [`dequantize_from`](Tile::dequantize_from) writes it: its fields
-    /// unpacked, looked up in the table they index, under the scales they carry. What a unit
-    /// reading the lines it needs straight out of memory takes, with no stage to decode into.
-    ///
-    /// Plain values under no scale read as [`flat`](Tile::flat) reads them. Packed values are read
-    /// a word a load, so they are bound one word wide; a line takes the words it spans, or the
-    /// fields it needs of one, and their scale, which must not vary along the line.
-    ///
-    /// # Panics
-    ///
-    /// As the kernel expands: plain values under scales, which only a copy decodes; packed ones
-    /// bound wider than a word, or whose scales vary along a line.
-    pub fn decoded<O: Float, W: Size>(&self) -> Decoded<O, W> {
-        let (packing, scaled) = (self.packing(), self.factor.scaled());
-        comptime!(assert!(
-            !packing.as_stored() || !scaled,
-            "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
-        ));
-        Decoded::<O, W> {
-            window: self.clone(),
-            line: PhantomData,
-        }
+pub fn decoded<O: Float, W: Size>(this: &Tile) -> Decoded<O, W> {
+    let (packing, scaled) = (this.packing(), this.factor.scaled());
+    comptime!(assert!(
+        !packing.as_stored() || !scaled,
+        "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
+    ));
+    Decoded::<O, W> {
+        window: this.clone(),
+        line: PhantomData,
     }
 }
 

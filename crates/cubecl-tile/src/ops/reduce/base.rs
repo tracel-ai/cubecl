@@ -7,69 +7,56 @@ use crate::dialect::ReduceOp;
 use crate::*;
 
 #[cube]
-impl Tile {
-    /// `c = reduce(input)`: reduce `input` into `self` across the contracted dimensions.
-    ///
-    /// It reaches the IR as one `tile.reduce` op.
-    pub fn reduce_dimension(&mut self, input: &Tile, #[comptime] monoid: Monoid) {
-        intrinsic!(|scope| ReduceOp::trace(scope, |scope| {
-            self.__expand_reduce_from_identity_method(scope, input, monoid)
-        }))
-    }
+pub fn reduce_dimension(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {
+    intrinsic!(|scope| ReduceOp::trace(scope, |scope| {
+        reduce_from_identity::expand(scope, this, input, monoid)
+    }))
+}
 
-    /// [`reduce_dimension`](Tile::reduce_dimension)'s reduction, as tracing writes it inside the
-    /// op.
-    #[allow(
-        dead_code,
-        reason = "reached only through its expansion, inside the op"
-    )]
-    fn reduce_from_identity(&mut self, input: &Tile, #[comptime] monoid: Monoid) {
-        let define!(Served) = self.element;
-        self.init_identity::<Served>(monoid);
-        self.reduce_onto_held(input, monoid);
-    }
+/// [`reduce_dimension`](Tile::reduce_dimension)'s reduction, as tracing writes it inside the
+/// op.
+#[cube]
+fn reduce_from_identity(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {
+    let define!(Served) = this.element;
+    this.init_identity::<Served>(monoid);
+    reduce_onto_held(this, input, monoid);
+}
 
-    /// `self[c] = Σ_r lhs[c, r] · rhs[c, r]`, `r` the dimensions `lhs` and `rhs` span beyond
-    /// `self`'s: each cell the dot product of its run of both, as attention's backward pass sums
-    /// its output against the output's gradient along the value dim. `self` is a window of memory a
-    /// unit or a plane holds ([`Tile::set_cells`]), every unit of the holder summing every cell;
-    /// `lhs` and `rhs` span one space, bound at one width.
-    pub fn dot<E: Float>(&mut self, lhs: &Tile, rhs: &Tile) {
-        lhs.refuse_factor("Tile::dot");
-        rhs.refuse_factor("Tile::dot");
-        let (width, rhs_width) = (lhs.vector_size(), rhs.vector_size());
-        comptime!(assert!(
-            lhs.place.space == rhs.place.space && width == rhs_width,
-            "Tile::dot: both factors span one space at one width, not {:?} at {width} and {:?} \
-             at {rhs_width}",
-            lhs.place.space,
-            rhs.place.space,
-        ));
-        let define!(Lhs) = lhs.read_element();
-        let define!(Rhs) = rhs.read_element();
-        let space = comptime!(self.place.space.clone());
-        let cells = space.cells();
-        let size!(V) = width;
-        let values = reduce::dot_cells::<E, Lhs, Rhs, V>(lhs, rhs, &space);
-        self.set_cells(&values, cells);
-    }
+#[cube]
+pub fn dot<E: Float>(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    lhs.refuse_factor("Tile::dot");
+    rhs.refuse_factor("Tile::dot");
+    let (width, rhs_width) = (lhs.vector_size(), rhs.vector_size());
+    comptime!(assert!(
+        lhs.place.space == rhs.place.space && width == rhs_width,
+        "Tile::dot: both factors span one space at one width, not {:?} at {width} and {:?} \
+         at {rhs_width}",
+        lhs.place.space,
+        rhs.place.space,
+    ));
+    let define!(Lhs) = lhs.read_element();
+    let define!(Rhs) = rhs.read_element();
+    let space = comptime!(this.place.space.clone());
+    let cells = space.cells();
+    let size!(V) = width;
+    let values = reduce::dot_cells::<E, Lhs, Rhs, V>(lhs, rhs, &space);
+    this.set_cells(&values, cells);
+}
 
-    /// `c = reduce(c, input)`: reduce `input` into what `self` holds, which must be seeded.
-    ///
-    /// It reaches the IR as one `tile.reduce` op.
-    pub fn reduce_dimension_accumulate(&mut self, input: &Tile, #[comptime] monoid: Monoid) {
-        intrinsic!(|scope| ReduceOp::trace(scope, |scope| {
-            self.__expand_reduce_onto_held_method(scope, input, monoid)
-        }))
-    }
+#[cube]
+pub fn reduce_dimension_accumulate(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {
+    intrinsic!(|scope| ReduceOp::trace(scope, |scope| {
+        reduce_onto_held::expand(scope, this, input, monoid)
+    }))
+}
 
-    /// [`reduce_dimension_accumulate`](Tile::reduce_dimension_accumulate)'s reduction, as tracing
-    /// writes it inside the op.
-    fn reduce_onto_held(&mut self, input: &Tile, #[comptime] monoid: Monoid) {
-        let define!(Served) = self.element;
-        let define!(Source) = input.read_element();
-        reduce_leaf::<Served, Source>(self, input, monoid)
-    }
+/// [`reduce_dimension_accumulate`](Tile::reduce_dimension_accumulate)'s reduction, as tracing
+/// writes it inside the op.
+#[cube]
+fn reduce_onto_held(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {
+    let define!(Served) = this.element;
+    let define!(Source) = input.read_element();
+    reduce_leaf::<Served, Source>(this, input, monoid)
 }
 
 /// Dispatches to the register nest by the accumulator's form.

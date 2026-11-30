@@ -9,321 +9,283 @@ use crate::ops::matmul::leaf::{FragmentRead, window_layouts};
 use crate::*;
 
 #[cube]
-impl Tile {
-    /// `c = a · b`, under the semiring the accumulator was opened with, or a memory window stated
-    /// [`accumulating`](Tile::accumulating). A memory window starts the sum fresh rather than
-    /// reading the cell.
-    pub fn mm(&mut self, lhs: &Tile, rhs: &Tile) {
-        let in_memory = self.is_memory();
-        if comptime!(in_memory) {
-            // A clone holds the same window: reading it reads `self`.
-            let acc = self.clone();
-            let contraction = match &acc.kind {
-                TileKind::Memory(g) => g.stated_contraction(),
-                TileKind::PlaneTile(_)
-                | TileKind::PlanePartition(_)
-                | TileKind::TmaGmem(_)
-                | TileKind::Procedural(_)
-                | TileKind::Lines(_) => {
-                    panic!("Tile::mm: only a memory window states its contraction")
-                }
-            };
-            let semiring = contraction.semiring;
-            let init_from = self.request_init_from(comptime!(InitFrom::Identity));
-            let define!(Served) = self.element;
-            match comptime!(init_from) {
-                InitFrom::Identity => {}
-                InitFrom::Cell => self.init_identity::<Served>(comptime!(semiring.add())),
-            }
-            self.mma(lhs, rhs);
-            self.request_init_from(comptime!(InitFrom::Cell));
-        } else {
-            self.reset();
-            self.mma(lhs, rhs);
-        }
-    }
-
-    /// `operand` dequantized at `element` for this accumulator to contract: the plane-level
-    /// dequantize, called where the kernel wants it instead of left to the leaf, which loads it as
-    /// the multiply would. A cmma grid loads it into its fragments through a landing; one cmma
-    /// fragment into the fragment its leaf builds; a walk of steps into the landing the steps
-    /// read, where the tensor cores read through one. A plain operand is returned as it is: it
-    /// has nothing to decode. So is any operand of a manual-mma sum, whose contraction decodes
-    /// it as it loads it, at its other factor's element ([`Tile::mma`]): loaded here, ahead of
-    /// that factor, its fragments could not hold `k` in the order the other factor's do.
-    pub fn dequantized(&self, operand: &Tile, #[comptime] element: ElemType) -> Tile {
-        let (quantized, packing) = (operand.quantized(), operand.packing());
-        let decodes = comptime!(quantized || !packing.as_stored());
-        let mma = self.contracts_through_mma();
-        if comptime!(!decodes || mma) {
-            operand.clone()
-        } else {
-            let out = comptime!(self.place.space.clone());
-            let own = comptime!(operand.place.space.clone());
-            let define!(Target) = element;
-            match &self.kind {
-                TileKind::PlanePartition(partition) => {
-                    let grid = partition.grid();
-                    let fragment = partition.frags.index(0usize).instruction();
-                    // A manual-mma sum returned above: this one's fragments are the fragment API's,
-                    // which load no deeper than their instruction.
-                    match comptime!(Descent::of(grid, fragment, false, &self.place, &own, &own)) {
-                        Descent::Here => {
-                            operand.fragment_for::<Target>(&partition.at(0usize, 0usize), &out)
-                        }
-                        Descent::Cells(instruction) => PlanePartition::operand::<Target>(
-                            operand,
-                            self,
-                            instruction,
-                            DeepLoad::Steps,
-                        ),
-                        Descent::Steps(instruction) => match comptime!(instruction) {
-                            Instruction::Cmma => {
-                                let side = comptime!(Side::of(&own, &out));
-                                operand.landed::<Target>(side, &out)
-                            }
-                            Instruction::Mma { .. }
-                            | Instruction::Registers { .. }
-                            | Instruction::Wgmma => panic!(
-                                "Tile::dequantized: a grid that steps its contraction through \
-                                 manual-mma fragments holds each region's operand only while it \
-                                 contracts; walk the regions and dequantize each one into the \
-                                 accumulator's region"
-                            ),
-                        },
-                    }
-                }
-                TileKind::PlaneTile(fragment) => operand.fragment_for::<Target>(fragment, &out),
-                TileKind::Memory(_)
-                | TileKind::TmaGmem(_)
-                | TileKind::Procedural(_)
-                | TileKind::Lines(_) => {
-                    panic!(
-                        "Tile::dequantized: an operand is dequantized for the fragments it meets"
-                    )
-                }
-            }
-        }
-    }
-
-    /// This operand as the fragment the one-fragment `acc`'s leaf loads it into, at `T`.
-    fn fragment_for<T: Numeric>(&self, acc: &PlaneTile, #[comptime] out: &Space) -> Tile {
-        let own = comptime!(self.place.space.clone());
-        let side = comptime!(Side::of(&own, out));
-        let ident = comptime!(match side {
-            Side::Lhs => MatrixIdent::A,
-            Side::Rhs => MatrixIdent::B,
-        });
-        let fragment = match acc {
-            PlaneTile::Cmma(_) => {
-                let order = self.stage_order();
-                let read = comptime!(FragmentRead::new(side, &own, out, order));
-                let fragment = self.cmma_fragment::<T>(ident, read.clone());
-                PlaneTile::new_Cmma(CmmaData {
-                    fragment: unsafe { fragment.downcast_unchecked::<Held>() },
-                    ident,
-                    layout: read.layout,
-                    shape: comptime!((read.m, read.n)),
-                    scratch: ComptimeOption::new_None(),
-                })
-            }
-            PlaneTile::Mma(_) => panic!(
-                "Tile::dequantized: a manual-mma sum decodes its factor as its contraction loads it"
-            ),
-            PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => panic!(
-                "Tile::dequantized: a register block and a plane group MMA read their operands \
-                 where they lie"
-            ),
-        };
-        Tile::new::<T>(
-            TileKind::new_PlaneTile(fragment),
-            comptime!(self.place.clone()),
-        )
-    }
-
-    /// `c += a · b`, added to what the accumulator or memory window holds. A packed factor is
-    /// decoded into `f32`, unless the kernel [`dequantized`](Tile::dequantized) it at another
-    /// element first, a manual-mma instruction decodes it at its other factor's element, or the
-    /// instruction reads its codes as stored.
-    ///
-    /// A matrix instruction's accumulator takes each factor on the side its dimensions give it,
-    /// whichever order they are handed over in: the one carrying the accumulator's rows fills the
-    /// instruction's `A` ([`Tile::accumulator`] lays them along the factor it was opened on first).
-    ///
-    /// It reaches the IR as one `tile.mma` op.
-    pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
-        intrinsic!(|scope| MmaOp::trace(scope, |scope| {
-            self.__expand_contract_method(scope, lhs, rhs)
-        }))
-    }
-
-    /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
-    #[allow(
-        dead_code,
-        reason = "reached only through its expansion, inside the op"
-    )]
-    fn contract(&mut self, lhs: &Tile, rhs: &Tile) {
-        let mma = self.contracts_through_mma();
-        let cmma = self.contracts_through_cmma();
-        let reversed = comptime!({
-            let lhs_side = Side::of(&lhs.place.space, &self.place.space);
-            let rhs_side = Side::of(&rhs.place.space, &self.place.space);
-            lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
-        });
-        if reversed {
-            self.mma_in_order(rhs, lhs)
-        } else {
-            self.mma_in_order(lhs, rhs)
-        }
-    }
-
-    /// [`mma`](Tile::mma) with `lhs` filling the instruction's `A`.
-    fn mma_in_order(&mut self, lhs: &Tile, rhs: &Tile) {
-        let stored = self.reads_codes_as_stored();
-        let mma = self.contracts_through_mma();
-        // The manual-mma instruction takes its factors by position.
-        if comptime!(mma) {
-            comptime!(Side::refuse_misplaced(
-                &lhs.place.space,
-                &rhs.place.space,
-                &self.place.space
-            ));
-        }
-        let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
-        let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
-        // A manual-mma instruction multiplies two factors of one element, so a packed factor
-        // against a plain one decodes at that one's element.
-        let (lhs_read, rhs_read) =
-            comptime!(
-                match (mma, lhs_packing.as_stored(), rhs_packing.as_stored()) {
-                    (true, false, true) => (rhs_read, rhs_read),
-                    (true, true, false) => (lhs_read, lhs_read),
-                    _ => (lhs_read, rhs_read),
-                }
-            );
-        let define!(Served) = self.element;
-        let define!(Lhs) = comptime!(if stored { lhs.element } else { lhs_read });
-        let define!(Rhs) = comptime!(if stored { rhs.element } else { rhs_read });
-        Descent::contract::<Served, Lhs, Rhs>(self, lhs, rhs)
-    }
-
-    /// Whether this accumulator's fragments contract through the vendor's fragment API.
-    fn contracts_through_cmma(&self) -> comptime_type!(bool) {
-        match &self.kind {
-            TileKind::PlaneTile(tile) => {
-                let instruction = tile.instruction();
-                comptime!(instruction == Instruction::Cmma)
-            }
-            TileKind::PlanePartition(partition) => {
-                let instruction = partition.at(0usize, 0usize).instruction();
-                comptime!(instruction == Instruction::Cmma)
-            }
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(false),
-        }
-    }
-
-    /// Whether this accumulator's fragments contract through the device's manual MMA.
-    fn contracts_through_mma(&self) -> comptime_type!(bool) {
-        match &self.kind {
-            TileKind::PlaneTile(tile) => tile.contracts_through_mma(),
-            TileKind::PlanePartition(partition) => {
-                partition.at(0usize, 0usize).contracts_through_mma()
-            }
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(false),
-        }
-    }
-
-    /// Whether this accumulator's fragments read their factors' packed codes as stored; a memory
-    /// window decodes them.
-    fn reads_codes_as_stored(&self) -> comptime_type!(bool) {
-        match &self.kind {
-            TileKind::PlaneTile(tile) => tile.reads_codes_as_stored(),
-            TileKind::PlanePartition(partition) => {
-                partition.at(0usize, 0usize).reads_codes_as_stored()
-            }
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(false),
-        }
-    }
-
-    /// This plane-resident accumulator back at its semiring's identity, as it was opened.
-    pub fn reset(&mut self) {
-        // A clone holds the same fragments: reading it reads `self`.
-        let acc = self.clone();
-        let semiring = match &acc.kind {
-            TileKind::PlaneTile(t) => t.semiring(),
-            TileKind::PlanePartition(p) => p.at(0usize, 0usize).semiring(),
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!(
-                    "Tile::reset: only a plane-resident accumulator has an identity to return to"
-                )
-            }
-        };
-        let define!(Served) = self.element;
-        self.init_identity::<Served>(comptime!(semiring.add()));
-    }
-}
-
-#[cube]
-impl Tile {
-    /// Commit the plane group MMAs this accumulator issued since its last commit, and return their
-    /// completion: once it resolves, they are done reading what they read, the stages a walk
-    /// holds for them among it. Only a plane group accumulator contracts asynchronously.
-    pub fn commit(&self) -> Pending<()> {
-        let define!(Served) = self.element;
-        match &self.kind {
-            TileKind::PlanePartition(p) => p.fragment().commit::<Served>(),
-            TileKind::PlaneTile(t) => t.commit::<Served>(),
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!("Tile::commit: only a plane group's accumulator contracts asynchronously")
-            }
-        }
-    }
-}
-
-#[cube]
-impl Tile {
-    /// This memory window as a contraction's output: each unit's share contracted by `matmul`,
-    /// summed under `semiring`. A plane-resident accumulator states both when it is opened.
-    pub fn accumulating(
-        &self,
-        #[comptime] matmul: SoftwareMatmul,
-        #[comptime] semiring: Semiring,
-    ) -> Tile {
-        match &self.kind {
-            TileKind::Memory(g) => {
-                let mut g = g.clone();
-                g.set_contraction(comptime!(WindowContraction { matmul, semiring }));
-                Tile {
-                    kind: TileKind::new_Memory(g),
-                    factor: self.factor.clone(),
-                    place: comptime!(self.place.clone()),
-                    element: comptime!(self.element),
-                }
-            }
+pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    let in_memory = this.is_memory();
+    if comptime!(in_memory) {
+        // A clone holds the same window: reading it reads `this`.
+        let acc = this.clone();
+        let contraction = match &acc.kind {
+            TileKind::Memory(g) => g.stated_contraction(),
             TileKind::PlaneTile(_)
             | TileKind::PlanePartition(_)
             | TileKind::TmaGmem(_)
             | TileKind::Procedural(_)
-            | TileKind::Lines(_) => panic!(
-                "Tile::accumulating: a memory window states how it is contracted into; a \
-                 plane-resident accumulator states it when opened (Tile::accumulator)"
-            ),
+            | TileKind::Lines(_) => {
+                panic!("Tile::mm: only a memory window states its contraction")
+            }
+        };
+        let semiring = contraction.semiring;
+        let init_from = this.request_init_from(comptime!(InitFrom::Identity));
+        let define!(Served) = this.element;
+        match comptime!(init_from) {
+            InitFrom::Identity => {}
+            InitFrom::Cell => this.init_identity::<Served>(comptime!(semiring.add())),
         }
+        this.mma(lhs, rhs);
+        this.request_init_from(comptime!(InitFrom::Cell));
+    } else {
+        this.reset();
+        this.mma(lhs, rhs);
+    }
+}
+
+#[cube]
+pub fn dequantized(this: &Tile, operand: &Tile, #[comptime] element: ElemType) -> Tile {
+    let (quantized, packing) = (operand.quantized(), operand.packing());
+    let decodes = comptime!(quantized || !packing.as_stored());
+    let mma = contracts_through_mma(this);
+    if comptime!(!decodes || mma) {
+        operand.clone()
+    } else {
+        let out = comptime!(this.place.space.clone());
+        let own = comptime!(operand.place.space.clone());
+        let define!(Target) = element;
+        match &this.kind {
+            TileKind::PlanePartition(partition) => {
+                let grid = partition.grid();
+                let fragment = partition.frags.index(0usize).instruction();
+                // A manual-mma sum returned above: this one's fragments are the fragment API's,
+                // which load no deeper than their instruction.
+                match comptime!(Descent::of(grid, fragment, false, &this.place, &own, &own)) {
+                    Descent::Here => {
+                        fragment_for::<Target>(operand, &partition.at(0usize, 0usize), &out)
+                    }
+                    Descent::Cells(instruction) => PlanePartition::operand::<Target>(
+                        operand,
+                        this,
+                        instruction,
+                        DeepLoad::Steps,
+                    ),
+                    Descent::Steps(instruction) => match comptime!(instruction) {
+                        Instruction::Cmma => {
+                            let side = comptime!(Side::of(&own, &out));
+                            operand.landed::<Target>(side, &out)
+                        }
+                        Instruction::Mma { .. }
+                        | Instruction::Registers { .. }
+                        | Instruction::Wgmma => panic!(
+                            "Tile::dequantized: a grid that steps its contraction through \
+                             manual-mma fragments holds each region's operand only while it \
+                             contracts; walk the regions and dequantize each one into the \
+                             accumulator's region"
+                        ),
+                    },
+                }
+            }
+            TileKind::PlaneTile(fragment) => fragment_for::<Target>(operand, fragment, &out),
+            TileKind::Memory(_)
+            | TileKind::TmaGmem(_)
+            | TileKind::Procedural(_)
+            | TileKind::Lines(_) => {
+                panic!("Tile::dequantized: an operand is dequantized for the fragments it meets")
+            }
+        }
+    }
+}
+
+/// This operand as the fragment the one-fragment `acc`'s leaf loads it into, at `T`.
+#[cube]
+fn fragment_for<T: Numeric>(this: &Tile, acc: &PlaneTile, #[comptime] out: &Space) -> Tile {
+    let own = comptime!(this.place.space.clone());
+    let side = comptime!(Side::of(&own, out));
+    let ident = comptime!(match side {
+        Side::Lhs => MatrixIdent::A,
+        Side::Rhs => MatrixIdent::B,
+    });
+    let fragment = match acc {
+        PlaneTile::Cmma(_) => {
+            let order = this.stage_order();
+            let read = comptime!(FragmentRead::new(side, &own, out, order));
+            let fragment = this.cmma_fragment::<T>(ident, read.clone());
+            PlaneTile::new_Cmma(CmmaData {
+                fragment: unsafe { fragment.downcast_unchecked::<Held>() },
+                ident,
+                layout: read.layout,
+                shape: comptime!((read.m, read.n)),
+                scratch: ComptimeOption::new_None(),
+            })
+        }
+        PlaneTile::Mma(_) => panic!(
+            "Tile::dequantized: a manual-mma sum decodes its factor as its contraction loads it"
+        ),
+        PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => panic!(
+            "Tile::dequantized: a register block and a plane group MMA read their operands \
+             where they lie"
+        ),
+    };
+    Tile::new::<T>(
+        TileKind::new_PlaneTile(fragment),
+        comptime!(this.place.clone()),
+    )
+}
+
+#[cube]
+pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    intrinsic!(|scope| MmaOp::trace(scope, |scope| { contract::expand(scope, this, lhs, rhs) }))
+}
+
+/// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
+#[cube]
+fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    let mma = contracts_through_mma(&*this);
+    let cmma = contracts_through_cmma(&*this);
+    let reversed = comptime!({
+        let lhs_side = Side::of(&lhs.place.space, &this.place.space);
+        let rhs_side = Side::of(&rhs.place.space, &this.place.space);
+        lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
+    });
+    if reversed {
+        mma_in_order(this, rhs, lhs)
+    } else {
+        mma_in_order(this, lhs, rhs)
+    }
+}
+
+/// [`mma`](Tile::mma) with `lhs` filling the instruction's `A`.
+#[cube]
+fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    let stored = reads_codes_as_stored(&*this);
+    let mma = contracts_through_mma(&*this);
+    // The manual-mma instruction takes its factors by position.
+    if comptime!(mma) {
+        comptime!(Side::refuse_misplaced(
+            &lhs.place.space,
+            &rhs.place.space,
+            &this.place.space
+        ));
+    }
+    let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
+    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
+    // A manual-mma instruction multiplies two factors of one element, so a packed factor
+    // against a plain one decodes at that one's element.
+    let (lhs_read, rhs_read) =
+        comptime!(
+            match (mma, lhs_packing.as_stored(), rhs_packing.as_stored()) {
+                (true, false, true) => (rhs_read, rhs_read),
+                (true, true, false) => (lhs_read, lhs_read),
+                _ => (lhs_read, rhs_read),
+            }
+        );
+    let define!(Served) = this.element;
+    let define!(Lhs) = comptime!(if stored { lhs.element } else { lhs_read });
+    let define!(Rhs) = comptime!(if stored { rhs.element } else { rhs_read });
+    Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs)
+}
+
+/// Whether this accumulator's fragments contract through the vendor's fragment API.
+#[cube]
+fn contracts_through_cmma(this: &Tile) -> comptime_type!(bool) {
+    match &this.kind {
+        TileKind::PlaneTile(tile) => {
+            let instruction = tile.instruction();
+            comptime!(instruction == Instruction::Cmma)
+        }
+        TileKind::PlanePartition(partition) => {
+            let instruction = partition.at(0usize, 0usize).instruction();
+            comptime!(instruction == Instruction::Cmma)
+        }
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
+/// Whether this accumulator's fragments contract through the device's manual MMA.
+#[cube]
+fn contracts_through_mma(this: &Tile) -> comptime_type!(bool) {
+    match &this.kind {
+        TileKind::PlaneTile(tile) => tile.contracts_through_mma(),
+        TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).contracts_through_mma(),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
+/// Whether this accumulator's fragments read their factors' packed codes as stored; a memory
+/// window decodes them.
+#[cube]
+fn reads_codes_as_stored(this: &Tile) -> comptime_type!(bool) {
+    match &this.kind {
+        TileKind::PlaneTile(tile) => tile.reads_codes_as_stored(),
+        TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reads_codes_as_stored(),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
+#[cube]
+pub fn reset(this: &mut Tile) {
+    // A clone holds the same fragments: reading it reads `this`.
+    let acc = this.clone();
+    let semiring = match &acc.kind {
+        TileKind::PlaneTile(t) => t.semiring(),
+        TileKind::PlanePartition(p) => p.at(0usize, 0usize).semiring(),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::reset: only a plane-resident accumulator has an identity to return to")
+        }
+    };
+    let define!(Served) = this.element;
+    this.init_identity::<Served>(comptime!(semiring.add()));
+}
+
+#[cube]
+pub fn commit(this: &Tile) -> Pending<()> {
+    let define!(Served) = this.element;
+    match &this.kind {
+        TileKind::PlanePartition(p) => p.fragment().commit::<Served>(),
+        TileKind::PlaneTile(t) => t.commit::<Served>(),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::commit: only a plane group's accumulator contracts asynchronously")
+        }
+    }
+}
+
+#[cube]
+pub fn accumulating(
+    this: &Tile,
+    #[comptime] matmul: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) -> Tile {
+    match &this.kind {
+        TileKind::Memory(g) => {
+            let mut g = g.clone();
+            g.set_contraction(comptime!(WindowContraction { matmul, semiring }));
+            Tile {
+                kind: TileKind::new_Memory(g),
+                factor: this.factor.clone(),
+                place: comptime!(this.place.clone()),
+                element: comptime!(this.element),
+            }
+        }
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => panic!(
+            "Tile::accumulating: a memory window states how it is contracted into; a \
+             plane-resident accumulator states it when opened (Tile::accumulator)"
+        ),
     }
 }
 

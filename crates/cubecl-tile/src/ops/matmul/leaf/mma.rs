@@ -68,64 +68,59 @@ impl MmaData {
 }
 
 #[cube]
-impl Tile {
-    /// This factor as the `ident` operand of a manual-mma contraction: the fragment it holds, the
-    /// accumulators it holds along `k` reread as the `A` they contract as, or its window loaded in
-    /// `layout`, a fragment deeper than its instruction as `load` says.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mma_operand<T: Numeric>(
-        &self,
-        #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
-        #[comptime] load: DeepLoad,
-    ) -> MmaData {
-        match &self.kind {
-            TileKind::PlaneTile(tile) => match tile {
-                PlaneTile::Mma(data) => match &data.fragment {
-                    // A left factor held as an accumulator, a run of one.
-                    MmaFragment::Acc(_) => {
-                        comptime!(assert!(
-                            ident == MatrixIdent::A,
-                            "Tile::mma_operand: an accumulator is reread as the A operand alone"
-                        ));
-                        let mut run = Sequence::<PlaneTile>::new();
-                        run.push(tile.clone());
-                        accumulators_as_a::<T>(&run, m, n, k, io, operands)
-                    }
-                    MmaFragment::Lhs(_)
-                    | MmaFragment::Rhs(_)
-                    | MmaFragment::LhsBlockScaled(..)
-                    | MmaFragment::RhsBlockScaled(..) => data.clone(),
-                },
-                PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                    panic!("Tile::mma_operand: a held operand must be an mma fragment")
+#[allow(clippy::too_many_arguments)]
+pub fn mma_operand<T: Numeric>(
+    this: &Tile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] io: MmaIo,
+    #[comptime] operands: MmaOperands,
+    #[comptime] load: DeepLoad,
+) -> MmaData {
+    match &this.kind {
+        TileKind::PlaneTile(tile) => match tile {
+            PlaneTile::Mma(data) => match &data.fragment {
+                // A left factor held as an accumulator, a run of one.
+                MmaFragment::Acc(_) => {
+                    comptime!(assert!(
+                        ident == MatrixIdent::A,
+                        "Tile::mma_operand: an accumulator is reread as the A operand alone"
+                    ));
+                    let mut run = Sequence::<PlaneTile>::new();
+                    run.push(tile.clone());
+                    accumulators_as_a::<T>(&run, m, n, k, io, operands)
                 }
+                MmaFragment::Lhs(_)
+                | MmaFragment::Rhs(_)
+                | MmaFragment::LhsBlockScaled(..)
+                | MmaFragment::RhsBlockScaled(..) => data.clone(),
             },
-            // A left factor held as accumulators along `k`: an instruction deeper than they are
-            // wide reads them as one `A`, as an attention's value reads its scores.
-            TileKind::PlanePartition(partition) => {
-                comptime!(assert!(
-                    ident == MatrixIdent::A
-                        && partition.m_tiles == 1
-                        && layout == MatrixLayout::RowMajor,
-                    "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
-                     along the contraction, read as the A operand of one instruction"
-                ));
-                accumulators_as_a::<T>(&partition.frags, m, n, k, io, operands)
+            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+                panic!("Tile::mma_operand: a held operand must be an mma fragment")
             }
-            TileKind::Memory(_) => {
-                let mut data = MmaData::operand::<T>(ident, m, n, k, layout, io, operands);
-                data.load_window::<T>(self, load);
-                data
-            }
-            TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => {
-                panic!("Tile::mma_operand: an operand must be a fragment or a memory window")
-            }
+        },
+        // A left factor held as accumulators along `k`: an instruction deeper than they are
+        // wide reads them as one `A`, as an attention's value reads its scores.
+        TileKind::PlanePartition(partition) => {
+            comptime!(assert!(
+                ident == MatrixIdent::A
+                    && partition.m_tiles == 1
+                    && layout == MatrixLayout::RowMajor,
+                "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
+                 along the contraction, read as the A operand of one instruction"
+            ));
+            accumulators_as_a::<T>(&partition.frags, m, n, k, io, operands)
+        }
+        TileKind::Memory(_) => {
+            let mut data = MmaData::operand::<T>(ident, m, n, k, layout, io, operands);
+            data.load_window::<T>(this, load);
+            data
+        }
+        TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => {
+            panic!("Tile::mma_operand: an operand must be a fragment or a memory window")
         }
     }
 }

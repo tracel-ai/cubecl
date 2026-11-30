@@ -43,77 +43,65 @@ pub struct DimensionSlices {
 }
 
 #[cube]
-impl Tile {
-    /// This tile cut into slices along `dimension`, where its holder keeps them: a unit's register
-    /// block, a plane's window of shared memory, or a plane's fragments. A window of memory any
-    /// wider holder shares has no one to read a slice whole, and is refused.
-    pub fn along(&self, #[comptime] dimension: Dimension) -> DimensionSlices {
-        let holder = comptime!(self.place.holder());
-        let space = comptime!(self.place.space.clone());
-        comptime!(assert!(
-            space.dimension_at(space.rank() - 1) == dimension,
-            "Tile::along: a slice runs along the tile's innermost dimension, and {dimension:?} is not the \
-             innermost of {space:?}"
-        ));
-        let kind = match &self.kind {
-            TileKind::PlanePartition(partition) => partition.slices(),
-            TileKind::PlaneTile(tile) => tile.slices(),
-            TileKind::Memory(window) => {
-                comptime!(assert!(
-                    holder == ComputeScope::Plane,
-                    "Tile::along: a window of shared memory is read slice by slice by the plane \
-                     that holds it; this one is held by {holder:?}"
-                ));
-                DimensionSlicesKind::new_Window(window.clone())
-            }
-            TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => panic!(
-                "Tile::along: a register block, a plane's fragments, or a plane's window holds \
-                 slices"
-            ),
-        };
-        DimensionSlices {
-            kind,
-            space,
-            dimension,
+pub fn along(this: &Tile, #[comptime] dimension: Dimension) -> DimensionSlices {
+    let holder = comptime!(this.place.holder());
+    let space = comptime!(this.place.space.clone());
+    comptime!(assert!(
+        space.dimension_at(space.rank() - 1) == dimension,
+        "Tile::along: a slice runs along the tile's innermost dimension, and {dimension:?} is not the \
+         innermost of {space:?}"
+    ));
+    let kind = match &this.kind {
+        TileKind::PlanePartition(partition) => partition.slices(),
+        TileKind::PlaneTile(tile) => tile.slices(),
+        TileKind::Memory(window) => {
+            comptime!(assert!(
+                holder == ComputeScope::Plane,
+                "Tile::along: a window of shared memory is read slice by slice by the plane \
+                 that holds it; this one is held by {holder:?}"
+            ));
+            DimensionSlicesKind::new_Window(window.clone())
         }
+        TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => panic!(
+            "Tile::along: a register block, a plane's fragments, or a plane's window holds \
+             slices"
+        ),
+    };
+    DimensionSlices {
+        kind,
+        space,
+        dimension,
     }
 }
 
 #[cube]
-impl Tile {
-    /// Slices along `dimension` one unit keeps a state for: the rows a manual-mma grid's unit holds
-    /// cells of, which a reduction reads in its registers; every slice of any other holder.
-    pub(crate) fn slices_per_unit(
-        &self,
-        #[comptime] dimension: Dimension,
-    ) -> comptime_type!(usize) {
-        let define!(Served) = self.element;
-        let every = comptime!(self.place.space.slices_along(dimension));
-        match &self.kind {
-            TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
-                PlaneTile::Mma(fragment) => {
-                    let rows = fragment.rows_per_unit::<Served>();
-                    comptime!(partition.m_tiles * rows)
-                }
-                PlaneTile::Cmma(_) | PlaneTile::Registers(_) => comptime!(every),
-                PlaneTile::Wgmma(_) => panic!(
-                    "Tile::slices_per_unit: a plane group accumulator's slices are not read in \
-                     place; drain it first"
-                ),
-            },
-            TileKind::PlaneTile(tile) => match tile {
-                PlaneTile::Mma(fragment) => fragment.rows_per_unit::<Served>(),
-                PlaneTile::Cmma(_) | PlaneTile::Registers(_) => comptime!(every),
-                PlaneTile::Wgmma(_) => panic!(
-                    "Tile::slices_per_unit: a plane group accumulator's slices are not read in \
-                     place; drain it first"
-                ),
-            },
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(every),
-        }
+pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
+    let define!(Served) = this.element;
+    let every = comptime!(this.place.space.slices_along(dimension));
+    match &this.kind {
+        TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
+            PlaneTile::Mma(fragment) => {
+                let rows = fragment.rows_per_unit::<Served>();
+                comptime!(partition.m_tiles * rows)
+            }
+            PlaneTile::Cmma(_) | PlaneTile::Registers(_) => comptime!(every),
+            PlaneTile::Wgmma(_) => panic!(
+                "Tile::slices_per_unit: a plane group accumulator's slices are not read in \
+                 place; drain it first"
+            ),
+        },
+        TileKind::PlaneTile(tile) => match tile {
+            PlaneTile::Mma(fragment) => fragment.rows_per_unit::<Served>(),
+            PlaneTile::Cmma(_) | PlaneTile::Registers(_) => comptime!(every),
+            PlaneTile::Wgmma(_) => panic!(
+                "Tile::slices_per_unit: a plane group accumulator's slices are not read in \
+                 place; drain it first"
+            ),
+        },
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(every),
     }
 }
 

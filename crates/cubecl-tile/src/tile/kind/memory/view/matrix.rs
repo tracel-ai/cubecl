@@ -232,26 +232,23 @@ impl Layout for TileMatrix {
 }
 
 #[cube]
-impl Tile {
-    /// The `i`-th batch matrix over `dimensions`, unpacked if packed.
-    pub(crate) fn matrix_packed<T: Numeric, W: Size>(
-        &self,
-        #[comptime] dimensions: MatrixDimensions,
-        i: usize,
-    ) -> MatrixView<'_, Vector<T, W>> {
-        let g = self.mem("matrix");
-        let layout = g.batch_matrix(&self.place.space, dimensions, i);
-        g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
-    }
+pub fn matrix_packed<T: Numeric, W: Size>(
+    this: &Tile,
+    #[comptime] dimensions: MatrixDimensions,
+    i: usize,
+) -> MatrixView<'_, Vector<T, W>> {
+    let g = this.mem("matrix");
+    let layout = g.batch_matrix(&this.place.space, dimensions, i);
+    g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
+}
 
-    /// The fragment's grouped matrix, unpacked if packed; `cols` is in scalars.
-    pub(crate) fn fragment_matrix_packed<T: Numeric, W: Size>(
-        &self,
-        #[comptime] rows: usize,
-        #[comptime] cols: usize,
-    ) -> MatrixView<'_, Vector<T, W>> {
-        let g = self.mem("fragment_matrix");
-        let layout = g.whole_matrix(&self.place.space, rows, cols);
-        g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
-    }
+#[cube]
+pub fn fragment_matrix_packed<T: Numeric, W: Size>(
+    this: &Tile,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) -> MatrixView<'_, Vector<T, W>> {
+    let g = this.mem("fragment_matrix");
+    let layout = g.whole_matrix(&this.place.space, rows, cols);
+    g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
 }

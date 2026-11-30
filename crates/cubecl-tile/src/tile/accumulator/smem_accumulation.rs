@@ -24,65 +24,61 @@ pub struct SmemAccumulation {
 }
 
 #[cube]
-impl Tile {
-    /// A zeroed shared-memory accumulator over this tile's box, summing in `A`, with the cube
-    /// synchronized on both sides of the zeroing.
-    pub fn smem_accumulation<A: Numeric>(&self) -> SmemAccumulation {
-        let define!(Served) = self.element;
-        let space = comptime!(self.place.space.clone());
-        let elem_bytes = A::size().comptime();
-        let form = comptime!(StageForm::dense(
-            &space,
-            1,
-            StageStorage::STRIDED,
-            LineBytes(elem_bytes)
-        ));
-        let cells = form.cells();
-        // The previous open from this call site may still be read; let it finish first. Met
-        // before the declaration, the barrier lets the accumulator take the bytes of shared memory
-        // freed before it, which the compiler reuses only past a barrier ahead of the first use.
-        sync_cube();
-        let values = Shared::<[Atomic<A>]>::new_slice(cells);
-        let mut cell = UNIT_POS as usize;
-        while cell < cells {
-            values[cell].store(A::from_int(0));
-            cell += CUBE_DIM as usize;
-        }
-        sync_cube();
+pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
+    let define!(Served) = this.element;
+    let space = comptime!(this.place.space.clone());
+    let elem_bytes = A::size().comptime();
+    let form = comptime!(StageForm::dense(
+        &space,
+        1,
+        StageStorage::STRIDED,
+        LineBytes(elem_bytes)
+    ));
+    let cells = form.cells();
+    // The previous open from this call site may still be read; let it finish first. Met
+    // before the declaration, the barrier lets the accumulator take the bytes of shared memory
+    // freed before it, which the compiler reuses only past a barrier ahead of the first use.
+    sync_cube();
+    let values = Shared::<[Atomic<A>]>::new_slice(cells);
+    let mut cell = UNIT_POS as usize;
+    while cell < cells {
+        values[cell].store(A::from_int(0));
+        cell += CUBE_DIM as usize;
+    }
+    sync_cube();
 
-        let units = self.units();
-        let sink = Memory::smem_backed::<A>(
-            &space,
-            1usize,
-            comptime!(Level::copied_by_cube(units)),
-            Backing::new_WriteCall(RawCall::of::<A>(
-                ErasedTensor::<A, WriteOnly>::of_smem_accumulate(&values),
-            )),
-            comptime!(Packing::Plain),
-            form.clone(),
-            RuntimeMap::integral(form.physical_rank()),
-            ComptimeOption::new_None(),
-            comptime!(Write::Accumulate),
-            comptime!(Overhang::Masked),
-        );
-        let source = Memory::smem_backed::<Served>(
-            &space,
-            1usize,
-            comptime!(Level::copied_by_cube(units)),
-            Backing::new_ReadCall(RawCall::of::<Served>(
-                ErasedTensor::<Served, ReadOnly>::of_smem_load::<A>(&values),
-            )),
-            comptime!(Packing::Plain),
-            form.clone(),
-            RuntimeMap::integral(form.physical_rank()),
-            ComptimeOption::new_None(),
-            comptime!(Write::Replace),
-            comptime!(Overhang::Never),
-        );
-        SmemAccumulation {
-            sink: sink.nested_like(self),
-            source: source.nested_like(self),
-        }
+    let units = this.units();
+    let sink = Memory::smem_backed::<A>(
+        &space,
+        1usize,
+        comptime!(Level::copied_by_cube(units)),
+        Backing::new_WriteCall(RawCall::of::<A>(
+            ErasedTensor::<A, WriteOnly>::of_smem_accumulate(&values),
+        )),
+        comptime!(Packing::Plain),
+        form.clone(),
+        RuntimeMap::integral(form.physical_rank()),
+        ComptimeOption::new_None(),
+        comptime!(Write::Accumulate),
+        comptime!(Overhang::Masked),
+    );
+    let source = Memory::smem_backed::<Served>(
+        &space,
+        1usize,
+        comptime!(Level::copied_by_cube(units)),
+        Backing::new_ReadCall(RawCall::of::<Served>(
+            ErasedTensor::<Served, ReadOnly>::of_smem_load::<A>(&values),
+        )),
+        comptime!(Packing::Plain),
+        form.clone(),
+        RuntimeMap::integral(form.physical_rank()),
+        ComptimeOption::new_None(),
+        comptime!(Write::Replace),
+        comptime!(Overhang::Never),
+    );
+    SmemAccumulation {
+        sink: sink.nested_like(this),
+        source: source.nested_like(this),
     }
 }
 
