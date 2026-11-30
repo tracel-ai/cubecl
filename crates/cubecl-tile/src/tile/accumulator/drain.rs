@@ -55,7 +55,7 @@ pub enum DrainPass {
 impl DrainPass {
     /// The pass one tile drains by: a bounce where its fragments must bounce to reach their
     /// destination, a store otherwise.
-    pub fn for_one_tile(bounces: bool) -> Self {
+    pub fn for_one_tile_where_bounces(bounces: bool) -> Self {
         if bounces {
             DrainPass::Bounce
         } else {

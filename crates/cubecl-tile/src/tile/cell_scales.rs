@@ -114,8 +114,8 @@ impl CellScalesExpand {
             read: HashMap::new(),
         };
         for scale in 0..scales.scales.len() {
-            if scales.varies(scope, scale) == (false, false) {
-                scales.read_at_origin(scope, scale);
+            if scales.scale_varies(scope, scale) == (false, false) {
+                scales.read_scale_at_origin(scope, scale);
             }
         }
         scales
@@ -124,7 +124,7 @@ impl CellScalesExpand {
 
 impl CellScalesExpand {
     /// Reads scale `scale` at the window's first cell, which holds it for every cell.
-    fn read_at_origin(&mut self, scope: &Scope, scale: usize) {
+    fn read_scale_at_origin(&mut self, scope: &Scope, scale: usize) {
         let first = HeldCellExpand {
             row: 0u32.into_expand(scope),
             col: 0u32.into_expand(scope),
@@ -134,7 +134,7 @@ impl CellScalesExpand {
     }
 
     /// Whether scale `scale` varies along the rows, and along the columns.
-    fn varies(&self, scope: &Scope, scale: usize) -> (bool, bool) {
+    fn scale_varies(&self, scope: &Scope, scale: usize) -> (bool, bool) {
         let scale = &self.scales[scale];
         let addressed = |p: usize| scale.varies_along(scope, self.sum.dimension_at(p));
         let MatrixDimensions {
@@ -154,7 +154,7 @@ impl CellScalesExpand {
         scale: usize,
         cell: &HeldCellExpand,
     ) -> Option<Broadcasting> {
-        let (along_rows, along_columns) = self.varies(scope, scale);
+        let (along_rows, along_columns) = self.scale_varies(scope, scale);
         let place = cell.first_unit;
         let row = place_if_varying(along_rows, place.map(|(row, _)| row));
         let col = place_if_varying(along_columns, place.map(|(_, col)| col));

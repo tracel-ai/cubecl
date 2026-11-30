@@ -103,7 +103,7 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
         for round in 0..self.writers {
             let turn = (writer + round) % comptime!(self.writers);
             partial.drained_chunk_into::<Served, A>(
-                &self.sink(round).at(window),
+                &self.sink_of_round(round).at(window),
                 turn,
                 comptime!(self.writers),
             );
@@ -124,7 +124,7 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
 impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// The sink every writer drains into in `round`: it replaces each cell it is handed in round
     /// zero and adds into it after.
-    fn sink(&self, round: usize) -> Tile {
+    fn sink_of_round(&self, round: usize) -> Tile {
         let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
         let size!(W) = width;

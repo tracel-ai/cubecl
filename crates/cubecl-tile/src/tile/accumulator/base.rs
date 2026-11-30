@@ -838,7 +838,7 @@ fn bounces_into<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 
 /// Whether this plane-resident sum, held at `A`, reaches `dest` out of its units' registers,
 /// a line of `dest`'s store at a time, where it would otherwise bounce
-/// ([`PlaneTile::cell_lines`]); a memory tile does not.
+/// ([`PlaneTile::cell_lines_of_width`]); a memory tile does not.
 #[cube]
 fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_type!(bool) {
     let width = dest.store_vector_size();
@@ -855,7 +855,7 @@ fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 /// Whether the units holding `t` at `A` write lines of `width` cells out of their registers.
 #[cube]
 fn writes_cell_lines<A: Numeric>(t: &PlaneTile, #[comptime] width: usize) -> comptime_type!(bool) {
-    let lines = t.cell_lines::<A>(width);
+    let lines = t.cell_lines_of_width::<A>(width);
     comptime!(lines.is_some())
 }
 
@@ -884,7 +884,7 @@ fn drain_chunk_as_opened<A: Numeric, Out: Numeric>(
 ) {
     let bounces = bounces_into::<A, Out>(this, dest);
     let scratch_backed = takes_scratch(this);
-    let one_tile = comptime!(DrainPass::for_one_tile(scratch_backed && bounces));
+    let one_tile = comptime!(DrainPass::for_one_tile_where_bounces(scratch_backed && bounces));
     match &this.kind() {
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,
