@@ -12,7 +12,7 @@ use super::mma::key_row;
 use crate::*;
 
 /// Bytes one row of an `ldmatrix` 8×8 matrix holds, which one unit addresses.
-pub(super) const LDMATRIX_ROW_BYTES: usize = 16;
+pub const LDMATRIX_ROW_BYTES: usize = 16;
 
 /// `ldmatrix` load: each unit hands the instruction the address of one 16-byte row of one of the
 /// fragment's 8×8 matrices, and the instruction hands every unit its cells. Unit `l` addresses
@@ -30,7 +30,7 @@ pub(super) const LDMATRIX_ROW_BYTES: usize = 16;
 /// stage's 16-byte alignment ([`Memory::smem_owned`]) keeps every row's address aligned in: the
 /// manual-mma fragment load reads any other window a cell at a time.
 #[cube]
-pub(super) fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
+pub fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
@@ -92,7 +92,7 @@ pub(super) fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric
 /// The edge of a window two fragments loaded together lie side by side along, in the window's own
 /// order: its rows, or its columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PairAxis {
+pub enum PairAxis {
     Rows,
     Cols,
 }
@@ -105,7 +105,7 @@ pub(crate) enum PairAxis {
 /// most one `ldmatrix` reads. Units past the pair's matrices wrap onto them, as in
 /// [`load_ldmatrix`], since every unit hands the instruction an address it may read.
 #[cube]
-pub(super) fn load_ldmatrix_pair<
+pub fn load_ldmatrix_pair<
     T: Numeric,
     W: Size,
     N: Size,
@@ -198,7 +198,7 @@ pub(super) fn load_ldmatrix_pair<
 /// register holds the first fragment's columns and the second the second's, and the matrices are
 /// the fragments' two halves of `k`.
 #[cube]
-pub(super) fn load_ldmatrix_b8_pair<
+pub fn load_ldmatrix_b8_pair<
     T: Numeric,
     W: Size,
     N: Size,
@@ -239,7 +239,7 @@ pub(super) fn load_ldmatrix_b8_pair<
 /// `(row, col)`, a cell of an `ident` operand one instruction deep, moved `k_offset` along `k`:
 /// where it lies in a window several instructions deep, at the step `k_offset` starts.
 #[cube]
-pub(crate) fn along_k(
+pub fn along_k(
     row: u32,
     col: u32,
     #[comptime] ident: MatrixIdent,

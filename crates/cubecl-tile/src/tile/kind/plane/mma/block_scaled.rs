@@ -21,7 +21,7 @@ const LDMATRIX_ROW_WORDS: usize = LDMATRIX_ROW_BYTES / size_of::<u32>();
 
 /// Bind a block-scaled fragment's widths in role `ident`: its values' and its scales'.
 #[cube]
-pub(crate) fn register_scaled_sizes(
+pub fn register_scaled_sizes(
     def: &MmaDefinition<LhsCodes, RhsCodes, f32>,
     #[comptime] ident: MatrixIdent,
 ) {
@@ -42,7 +42,7 @@ pub(crate) fn register_scaled_sizes(
 /// Bind the elements `form` names: each role's codes and the scales', so either fragment's
 /// instruction names both inputs.
 #[cube]
-pub(crate) fn register_scaled_elements(#[comptime] form: BlockScaledOperands) {
+pub fn register_scaled_elements(#[comptime] form: BlockScaledOperands) {
     intrinsic!(|scope| {
         scope.register_type::<LhsCodes>(ElemType::Float(form.lhs));
         scope.register_type::<RhsCodes>(ElemType::Float(form.rhs));
@@ -53,7 +53,7 @@ pub(crate) fn register_scaled_elements(#[comptime] form: BlockScaledOperands) {
 /// The device's block-scaled instruction of `m × n × k` over `form`'s codes under its scales,
 /// summing in `CD`: one scale every `form.block` values of `k`.
 #[cube]
-pub(crate) fn block_scaled_definition<CD: Numeric>(
+pub fn block_scaled_definition<CD: Numeric>(
     #[comptime] form: BlockScaledOperands,
     #[comptime] m: usize,
     #[comptime] n: usize,
@@ -76,7 +76,7 @@ pub(crate) fn block_scaled_definition<CD: Numeric>(
 /// of the instruction's scale type and hold the scales of one step of it. A per-tensor factor
 /// above them is the product's to apply: the instruction holds one level.
 #[cube]
-pub(crate) fn assert_block_scaled<T: Numeric>(
+pub fn assert_block_scaled<T: Numeric>(
     src: &Tile,
     #[comptime] form: BlockScaledOperands,
     #[comptime] ident: MatrixIdent,
@@ -238,7 +238,7 @@ fn offers_block_scaled(
 /// load each, straight into the register; scales stored one to a value are read and narrowed one
 /// at a time.
 #[cube]
-pub(crate) fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
+pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     src: &Tile,
     values: &mut Array<Vector<C, NV>>,
     scales: &mut Array<Vector<BlockScale, NS>>,
@@ -462,7 +462,7 @@ fn loads_words_as_matrix() -> comptime_type!(bool) {
 /// `MmaDefinition::execute_scaled`, each fragment's registers named at the elements it holds
 /// ([`MmaFragment::LhsBlockScaled`]).
 #[cube]
-pub(crate) fn mma_execute_block_scaled<A: Numeric>(
+pub fn mma_execute_block_scaled<A: Numeric>(
     lhs: &Raw<Registers<NLB>>,
     lhs_scales: &Raw<Registers<NSB>>,
     rhs: &Raw<Registers<NRB>>,

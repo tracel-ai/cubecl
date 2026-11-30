@@ -15,7 +15,7 @@ use crate::*;
 /// `Clone` duplicates the handle, not the fragment.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct CmmaData {
+pub struct CmmaData {
     /// The fragment, kept at [`Held`] and named at the element it holds where it is used.
     pub fragment: Matrix<Held>,
     #[cube(comptime)]
@@ -33,7 +33,7 @@ pub(crate) struct CmmaData {
 #[cube]
 impl CmmaData {
     /// Allocate an uninitialized fragment. `m`/`n`/`k` are the whole MMA tile, whatever the role.
-    pub(crate) fn alloc<T: Numeric>(
+    pub fn alloc<T: Numeric>(
         #[comptime] ident: MatrixIdent,
         #[comptime] m: usize,
         #[comptime] n: usize,
@@ -51,7 +51,7 @@ impl CmmaData {
     }
 
     /// This fragment carrying `scratch`, one tile of shared memory for its plane.
-    pub(crate) fn with_scratch<T: Numeric>(self, scratch: Shared<[T]>) -> CmmaData {
+    pub fn with_scratch<T: Numeric>(self, scratch: Shared<[T]>) -> CmmaData {
         CmmaData {
             fragment: self.fragment,
             ident: comptime!(self.ident),
@@ -62,7 +62,7 @@ impl CmmaData {
     }
 
     /// Store this tile row-major into `scratch`, one tile's cells from its start.
-    pub(crate) fn store_scratch<T: Numeric>(&self, scratch: &Shared<[T]>) {
+    pub fn store_scratch<T: Numeric>(&self, scratch: &Shared<[T]>) {
         let n = comptime!(self.shape.1 as u32);
         let mut window = scratch.clone();
         cmma::store(
@@ -74,7 +74,7 @@ impl CmmaData {
     }
 
     /// Load this tile back from `scratch`.
-    pub(crate) fn load_scratch<T: Numeric>(&mut self, scratch: &Shared<[T]>) {
+    pub fn load_scratch<T: Numeric>(&mut self, scratch: &Shared<[T]>) {
         let n = comptime!(self.shape.1 as u32);
         cmma::load_with_layout(
             &mut self.fragment.downcast::<T>(),
@@ -85,7 +85,7 @@ impl CmmaData {
     }
 
     /// Zero the fragment.
-    pub(crate) fn zero<T: Numeric>(&mut self) {
+    pub fn zero<T: Numeric>(&mut self) {
         cmma::fill(&mut self.fragment.downcast::<T>(), T::from_int(0));
     }
 
@@ -93,7 +93,7 @@ impl CmmaData {
     /// stride: along `row` in the layout it was opened with where the window lies in its Space's
     /// order, and as its stage lays it where the stage lies along a run of the contraction
     /// ([`laid_fragment_read`]), whatever layout the fragment was opened with.
-    pub(crate) fn load_window<T: Numeric>(
+    pub fn load_window<T: Numeric>(
         &mut self,
         mem: &Memory,
         #[comptime] space: &Space,
@@ -131,7 +131,7 @@ impl CmmaData {
     }
 
     /// Drain this fragment into `mem`'s *window* (origin offset, physical row stride).
-    pub(crate) fn store_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] row: usize) {
+    pub fn store_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] row: usize) {
         let stride = mem.row_stride_at(row);
         cmma::store(
             mem.window_slice_mut::<T>(),
@@ -144,7 +144,7 @@ impl CmmaData {
     /// This fragment, whose first cell lies at `origin` of the sum's window, with each cell under
     /// its `scales`, bounced through the fragment's slot of the plane's scratch as
     /// [`mul_along`](Self::mul_along) bounces it: a cmma fragment is not read cell by cell.
-    pub(crate) fn scale<T: Numeric>(
+    pub fn scale<T: Numeric>(
         &self,
         scales: &mut CellScales,
         #[comptime] origin: (usize, usize),
@@ -179,13 +179,13 @@ impl CmmaData {
     /// bounced through its slot of the plane's scratch: spilled, scaled by the plane's units in
     /// turns, and reloaded, each step met on `sync_plane`. The slot is the plane's own, so no
     /// other plane waits; every unit of the plane calls it.
-    pub(crate) fn mul_along<T: Numeric>(&self, factors: &Array<T>, #[comptime] first: usize) {
+    pub fn mul_along<T: Numeric>(&self, factors: &Array<T>, #[comptime] first: usize) {
         self.bounced::<T>(|| self.mul_spilled(factors, first));
     }
 
     /// `slot[i, :] *= factors[first + i]` over this fragment's spilled cells, the plane's units
     /// taking them in turns. The caller owns the barriers.
-    pub(crate) fn mul_spilled<T: Numeric>(&self, factors: &Array<T>, #[comptime] first: usize) {
+    pub fn mul_spilled<T: Numeric>(&self, factors: &Array<T>, #[comptime] first: usize) {
         let mut scratch = self.scratch_slot::<T>();
         let (m, n) = self.shape;
         let (start, stride) = plane_turns();
@@ -195,14 +195,14 @@ impl CmmaData {
     }
 
     /// Load this fragment back from its slot of the plane's scratch. The caller owns the barriers.
-    pub(crate) fn reload_from_scratch<T: Numeric>(&self) {
+    pub fn reload_from_scratch<T: Numeric>(&self) {
         let scratch = self.scratch_slot::<T>();
         let mut fragment = self.clone();
         fragment.load_scratch(&scratch);
     }
 
     /// Store this fragment into its slot of the plane's scratch. The caller owns the barriers.
-    pub(crate) fn spill_to_scratch<T: Numeric>(&self) {
+    pub fn spill_to_scratch<T: Numeric>(&self) {
         self.store_scratch(&self.scratch_slot::<T>());
     }
 
@@ -212,7 +212,7 @@ impl CmmaData {
     /// # Panics
     ///
     /// - Where the store's lines do not divide the fragment's columns.
-    pub(crate) fn add_from_scratch<T: Numeric, Out: Numeric>(
+    pub fn add_from_scratch<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
@@ -247,7 +247,7 @@ impl CmmaData {
     /// `width` values a line ([`store_cells`](Self::store_cells)): `None` where the target hides
     /// which unit holds which cell, or where its units, alone or regrouped, hold no line that wide
     /// along the destination's rows ([`CellLines::of`]).
-    pub(crate) fn cell_lines<T: Numeric>(
+    pub fn cell_lines<T: Numeric>(
         &self,
         #[comptime] width: usize,
     ) -> comptime_type!(Option<CellLines>) {
@@ -276,7 +276,7 @@ impl CmmaData {
     /// # Assumptions
     ///
     /// - Its units write lines of the store's width ([`cell_lines`](Self::cell_lines)).
-    pub(crate) fn store_cells<T: Numeric, Out: Numeric>(
+    pub fn store_cells<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
@@ -292,7 +292,7 @@ impl CmmaData {
     /// Drain this fragment through its slot of the plane's scratch. The slot is the plane's own,
     /// so the plane alone meets around it, as [`scale`](Self::scale) does; ordering `mem` against
     /// other planes is its caller's, as for every other drain.
-    pub(crate) fn bounce_cast_window<T: Numeric, Out: Numeric>(
+    pub fn bounce_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
@@ -318,7 +318,7 @@ impl CmmaData {
     }
 
     /// Drain this fragment into `mem`'s window, casting `T` down to the sink's element type.
-    pub(crate) fn store_cast_window<T: Numeric, Out: Numeric>(
+    pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] row: usize,
@@ -340,13 +340,13 @@ impl CmmaData {
     /// waits, and every unit of the plane calls it.
     // `T` is read by the expansion, which spills and reloads the fragment at it.
     #[allow(clippy::extra_unused_type_parameters)]
-    pub(crate) fn bounced<T: Numeric>(&self, _work: impl FnOnce()) {
+    pub fn bounced<T: Numeric>(&self, _work: impl FnOnce()) {
         unexpanded!()
     }
 }
 
 impl CmmaDataExpand {
-    pub(crate) fn __expand_bounced_method<T: Numeric>(
+    pub fn __expand_bounced_method<T: Numeric>(
         &self,
         scope: &Scope,
         work: impl FnOnce(&Scope),
@@ -368,7 +368,7 @@ impl CmmaDataExpand {
 // `T` and `Out` are read by the expansion, which is where a type has its element.
 #[allow(clippy::extra_unused_type_parameters)]
 #[cube]
-pub(crate) fn casts_in_place<T: Numeric, Out: Numeric>(
+pub fn casts_in_place<T: Numeric, Out: Numeric>(
     #[comptime] m: usize,
     #[comptime] n: usize,
 ) -> comptime_type!(bool) {
@@ -431,7 +431,7 @@ mod accumulator_cast_layout_tests {
 
 /// How a cmma fragment reaches its destination.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum FragmentDrain {
+pub enum FragmentDrain {
     /// The fragment's store intrinsic: a replacing destination, window wholly inside it.
     Intrinsic,
     /// Out of its units' registers, a line of the destination at a time, where the target states
@@ -447,7 +447,7 @@ impl FragmentDrain {
     /// the destination's element is one the device holds ([`casts_in_place`]), and
     /// `from_registers` when its units write lines of the destination's width out of their
     /// registers ([`CmmaData::cell_lines`]).
-    pub(crate) const fn of(
+    pub const fn of(
         access: &Access,
         addressed: bool,
         in_place: bool,

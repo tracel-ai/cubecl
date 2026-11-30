@@ -15,10 +15,10 @@ use crate::*;
 /// `Clone` duplicates the handle, not the registers.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct WgmmaData {
+pub struct WgmmaData {
     /// The accumulator handed to its MMAs, kept at [`Held`] and named at the element it holds
     /// where it is used.
-    pub(crate) acc: Pending<Accumulator<Held>>,
+    pub acc: Pending<Accumulator<Held>>,
     #[cube(comptime)]
     pub n: usize,
     /// The dimensions the tile's rows and columns lie along, which its cells drain through.
@@ -30,7 +30,7 @@ pub(crate) struct WgmmaData {
 impl WgmmaData {
     /// A zeroed `m × n` accumulator, `m` the plane group's 64 rows, its rows and columns along
     /// `dimensions`.
-    pub(crate) fn new<T: Numeric>(
+    pub fn new<T: Numeric>(
         #[comptime] m: usize,
         #[comptime] n: usize,
         #[comptime] dimensions: MatrixDimensions,
@@ -52,14 +52,14 @@ impl WgmmaData {
     }
 
     /// Zero the accumulator, once every MMA issued into it is done, for the MMAs to come.
-    pub(crate) fn zero<T: Numeric>(&mut self) {
+    pub fn zero<T: Numeric>(&mut self) {
         self.acc.downcast::<T>().reset();
     }
 
     /// Issue `self += lhs · rhs`, `out` the tile's window, over the whole of the windows' `k`, one
     /// MMA a step. Both windows lie in shared memory, K-major along their one contracted dimension,
     /// their rows one swizzle span long.
-    pub(crate) fn mma<T: Numeric, L: Numeric, R: Numeric>(
+    pub fn mma<T: Numeric, L: Numeric, R: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
@@ -99,13 +99,13 @@ impl WgmmaData {
 
     /// Commit the MMAs issued since the last commit, and return their completion: once it
     /// resolves, they are done reading their stage.
-    pub(crate) fn commit<T: Numeric>(&mut self) -> Pending<()> {
+    pub fn commit<T: Numeric>(&mut self) -> Pending<()> {
         self.acc.downcast::<T>().commit()
     }
 
     /// Wait for every MMA, then drain the accumulator into `mem`'s window, cast to its element:
     /// each unit writes the cells it holds.
-    pub(crate) fn store_cast_window<T: Numeric, Out: Numeric>(
+    pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,

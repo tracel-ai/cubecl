@@ -8,7 +8,7 @@ use cubecl_std::tensor::layout::CoordsDyn;
 use crate::*;
 
 // Words one line holds, bound where the tile is opened.
-define_size!(pub(crate) LW);
+define_size!(pub LW);
 
 /// Bind the line width `LW` for the rest of the kernel's scope.
 #[cube]
@@ -21,7 +21,7 @@ fn register_line_words(#[comptime] words: usize) {
 /// The lines a plane holds in its units, and where inside them a window sits.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct Lines {
+pub struct Lines {
     /// This unit's line, as words (unit `t` holds line `t`); filled under [`UnitRead::Shuffle`].
     line: Array<Vector<u32, LW>>,
     /// Every line, in this plane's shared-memory window; only under [`UnitRead::PlaneShared`].
@@ -71,7 +71,7 @@ impl Lines {
 #[cube]
 impl Lines {
     /// The empty box one region of `level` over `operand` fills, one line per unit.
-    pub(crate) fn new(
+    pub fn new(
         operand: &Tile,
         #[comptime] level: &Level,
         #[comptime] read: UnitRead,
@@ -139,28 +139,28 @@ impl Lines {
     }
 
     /// Lines the box holds.
-    pub(crate) fn lines(&self) -> comptime_type!(usize) {
+    pub fn lines(&self) -> comptime_type!(usize) {
         comptime!(self.lines)
     }
 
     /// Values one line holds: what a read of the operand these lines stage serves.
-    pub(crate) fn line(&self) -> comptime_type!(usize) {
+    pub fn line(&self) -> comptime_type!(usize) {
         let rank = comptime!(self.loaded.rank());
         comptime!(self.loaded.extent_at(rank - 1))
     }
 
     /// The projection of the operand these lines stage.
-    pub(crate) fn projection(&self) -> comptime_type!(Projection) {
+    pub fn projection(&self) -> comptime_type!(Projection) {
         comptime!(self.projection.clone())
     }
 
     /// How the operand these lines stage is packed, as they hold it.
-    pub(crate) fn packing(&self) -> comptime_type!(Packing) {
+    pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(Packing::Packed { field: self.field })
     }
 
     /// Load from `src`, the box's memory window: unit `t` reads line `t`.
-    pub(crate) fn load<S: Numeric>(&mut self, src: &Tile) {
+    pub fn load<S: Numeric>(&mut self, src: &Tile) {
         let rank = comptime!(self.loaded.rank());
         let line = self.line();
         let lines = self.lines();
@@ -240,7 +240,7 @@ impl Lines {
     }
 
     /// This window one level down, to `step`'s box: only the origin moves.
-    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> Lines {
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> Lines {
         let rank = space.rank();
         let mut origin = Coords::<u32>::new();
         #[unroll]
@@ -270,7 +270,7 @@ impl Lines {
     /// The value at `coords` of this window, one entry per dimension of the box, as `E`.
     /// The shuffle is the whole plane's, so a caller keeps its units converged around this.
     #[allow(dead_code)] // Reached through its expand, from [`Tile::scale_at`].
-    pub(crate) fn read<E: Numeric>(&self, coords: &Coords<u32>) -> E {
+    pub fn read<E: Numeric>(&self, coords: &Coords<u32>) -> E {
         let rank = comptime!(self.loaded.rank());
         let mut line = 0u32.runtime();
         #[unroll]

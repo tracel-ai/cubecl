@@ -7,19 +7,19 @@ use crate::*;
 
 // The block's line width, bound by `alloc` via `register_size`. Allocated at the vector
 // element: the CPU backend refuses a scalar array re-viewed as lines.
-define_size!(pub(crate) RA);
+define_size!(pub RA);
 
 /// What a register block accumulates: products of two operands under a semiring, or one
 /// operand's values under a monoid.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Accumulation {
+pub enum Accumulation {
     Contraction(Semiring),
     Reduction(Monoid),
 }
 
 impl Accumulation {
     /// The `⊕` partials merge under, and the identity a block opens at.
-    pub(crate) fn monoid(self) -> Monoid {
+    pub fn monoid(self) -> Monoid {
         match self {
             Accumulation::Contraction(semiring) => semiring.add(),
             Accumulation::Reduction(monoid) => monoid,
@@ -27,7 +27,7 @@ impl Accumulation {
     }
 
     /// The semiring a contraction runs under; a reduction runs none.
-    pub(crate) fn semiring(self, site: &str) -> Semiring {
+    pub fn semiring(self, site: &str) -> Semiring {
         match self {
             Accumulation::Contraction(semiring) => semiring,
             Accumulation::Reduction(monoid) => {
@@ -40,39 +40,39 @@ impl Accumulation {
 /// An `mr × nr` block of `RA`-wide register accumulators, the software [`PlaneTile`].
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct RegisterData {
+pub struct RegisterData {
     /// `mr * nr` lines, each `RA` wide at the element the block holds (width registered in
     /// [`alloc`](Self::alloc)).
-    pub(crate) data: Raw<Registers<RA>>,
+    pub data: Raw<Registers<RA>>,
     /// Physical line width, the numeric twin of `RA`; comptime, for the line arithmetic.
     #[cube(comptime)]
-    pub(crate) vector_size: usize,
+    pub vector_size: usize,
     /// Contracted values one step of the rhs brings for one cell: `1` for an rhs lined along the
     /// block's columns, else the run a load holds of a column, which each step sums into its
     /// cell, so the block is one value wide, or, [opened for partials](SoftwareMatmul::partials),
     /// keeps a lane each of, so a line is one cell `contracted_per_step` wide.
     #[cube(comptime)]
-    pub(crate) contracted_per_step: usize,
+    pub contracted_per_step: usize,
     /// Rows in the block.
     #[cube(comptime)]
-    pub(crate) mr: usize,
+    pub mr: usize,
     /// Lines per row: `n / vector_size`, or `n` where a line holds one cell's partials.
     #[cube(comptime)]
-    pub(crate) nr: usize,
+    pub nr: usize,
     /// The sink's matrix this block was sized against.
     #[cube(comptime)]
-    pub(crate) dimensions: MatrixDimensions,
+    pub dimensions: MatrixDimensions,
     /// Execution configuration for this register leaf.
     #[cube(comptime)]
-    pub(crate) config: SoftwareMatmul,
+    pub config: SoftwareMatmul,
     /// What this block accumulates, and so the `⊕` its partials merge under.
     #[cube(comptime)]
-    pub(crate) accumulation: Accumulation,
+    pub accumulation: Accumulation,
 }
 
 /// Whether a block of `vector_size`-wide lines contracting `contracted_per_step` values a step
 /// holds each run's products a lane each, one cell a line, rather than whole cells.
-pub(crate) fn holds_partials(contracted_per_step: usize, vector_size: usize) -> bool {
+pub fn holds_partials(contracted_per_step: usize, vector_size: usize) -> bool {
     contracted_per_step > 1 && vector_size > 1
 }
 
@@ -87,7 +87,7 @@ fn cells_per_line(contracted_per_step: usize, vector_size: usize) -> usize {
 /// Panics where a block of `vector_size`-wide lines contracting `contracted_per_step` values a
 /// step holds a cell's partials: its cells are whole only at the drain, and `site` reads them
 /// before.
-pub(crate) fn assert_whole_cells(contracted_per_step: usize, vector_size: usize, site: &str) {
+pub fn assert_whole_cells(contracted_per_step: usize, vector_size: usize, site: &str) {
     assert!(
         !holds_partials(contracted_per_step, vector_size),
         "{site}: the block holds each cell as {vector_size} partials, summed only at its drain; \
@@ -99,7 +99,7 @@ pub(crate) fn assert_whole_cells(contracted_per_step: usize, vector_size: usize,
 /// attention unit holds a score one value a cell beside its output's lines, so a block binds its own
 /// before it reads or writes a whole line of its registers.
 #[cube]
-pub(crate) fn register_line_width(#[comptime] vector_size: usize) {
+pub fn register_line_width(#[comptime] vector_size: usize) {
     intrinsic!(|scope| {
         scope.register_size::<RA>(vector_size);
     });
@@ -111,7 +111,7 @@ impl RegisterData {
     /// `contracted_per_step` values of a cell a step. `n` must be a whole number of lines; a line
     /// `contracted_per_step` wide holds one cell's partials, so then `n` is any width.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn alloc<T: Numeric>(
+    pub fn alloc<T: Numeric>(
         #[comptime] m: usize,
         #[comptime] n: usize,
         #[comptime] dimensions: MatrixDimensions,
@@ -144,13 +144,13 @@ impl RegisterData {
         }
     }
 
-    pub(crate) fn zero<T: Numeric>(&mut self) {
+    pub fn zero<T: Numeric>(&mut self) {
         self.init::<T>(T::from_int(0));
     }
 
     /// Every cell at `val`. A cell held as partials takes it in its first lane and the identity
     /// in the rest, so its lanes sum to `val`.
-    pub(crate) fn init<T: Numeric>(&mut self, val: T) {
+    pub fn init<T: Numeric>(&mut self, val: T) {
         register_line_width(self.vector_size);
         let data = self.data.at_mut::<T>();
         let count = comptime!(self.mr * self.nr);
@@ -170,7 +170,7 @@ impl RegisterData {
 
     /// `self[i, :] *= factors[first + i]` for every slice `i` along the block's columns, in the
     /// registers that hold it.
-    pub(crate) fn mul_along<T: Numeric>(&mut self, factors: &Array<T>, #[comptime] first: usize) {
+    pub fn mul_along<T: Numeric>(&mut self, factors: &Array<T>, #[comptime] first: usize) {
         register_line_width(self.vector_size);
         let data = self.data.at_mut::<T>();
         #[unroll]
@@ -185,7 +185,7 @@ impl RegisterData {
 
     /// This block, whose first cell lies at `origin` of the sum's window, with each cell under its
     /// `scales`: every partial of it, where a line holds partials of one.
-    pub(crate) fn scale<T: Numeric>(
+    pub fn scale<T: Numeric>(
         &mut self,
         scales: &mut CellScales,
         #[comptime] origin: (usize, usize),
@@ -218,7 +218,7 @@ impl RegisterData {
 impl RegisterData {
     /// Write the block into `mem`'s window, casting down to its element. A block of partials sums
     /// each line's lanes into its cell on the way out, into a sink one value a cell.
-    pub(crate) fn store_cast_window<T: Numeric, Out: Numeric>(
+    pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
@@ -318,7 +318,7 @@ impl RegisterData {
 impl RegisterData {
     /// `self[i, s] = self[i, s] · scale + bias[i, s]` at every cell, the bias read at the cell of
     /// a tile over `space` that the block holds.
-    pub(crate) fn scale_add_along<E: Float>(
+    pub fn scale_add_along<E: Float>(
         &mut self,
         scale: E,
         bias: &Procedural,
@@ -344,7 +344,7 @@ impl RegisterData {
 
     /// `self[i, s] = self[i, s] · exp(bias[i, s])` at every cell, the bias read at the cell of a
     /// tile over `space` that the block holds ([`DimensionSlices::mul_exp`]).
-    pub(crate) fn mul_exp_along<E: Float>(&mut self, bias: &Procedural, #[comptime] space: &Space) {
+    pub fn mul_exp_along<E: Float>(&mut self, bias: &Procedural, #[comptime] space: &Space) {
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -364,7 +364,7 @@ impl RegisterData {
     }
 
     /// Each slice's max, starting from `seed`'s.
-    pub(crate) fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+    pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
         let data = self.data.at::<E>();
         let mut maxima = Array::<E>::new(self.mr);
         #[unroll]
@@ -385,7 +385,7 @@ impl RegisterData {
 
     /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])`
     /// ([`DimensionSlices::exp2_scaled_minus_cell`]).
-    pub(crate) fn exp2_scaled_minus_along<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
+    pub fn exp2_scaled_minus_along<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -412,7 +412,7 @@ impl RegisterData {
     /// `self[c] = exp(self[c] · scale + bias[c] − logsumexp[c])` at every cell, the bias read at
     /// the cell of a tile over `space` that the block holds, `logsumexp` the cells of a tile it
     /// broadcasts over ([`DimensionSlices::probabilities`]).
-    pub(crate) fn probabilities_along<E: Float>(
+    pub fn probabilities_along<E: Float>(
         &mut self,
         scale: E,
         bias: &Procedural,
@@ -446,7 +446,7 @@ impl RegisterData {
     /// `self[c] = probabilities[c] · (self[c] − delta[c])` ([`DimensionSlices::softmax_gradient`]),
     /// `probabilities` a block of this one's shape, `delta` the cells of a tile both broadcast
     /// over.
-    pub(crate) fn softmax_gradient_along<E: Float>(
+    pub fn softmax_gradient_along<E: Float>(
         &mut self,
         probabilities: &RegisterData,
         delta: &Array<E>,
@@ -485,7 +485,7 @@ impl RegisterData {
     }
 
     /// Each slice's sum.
-    pub(crate) fn sums_along<E: Float>(&self) -> Array<E> {
+    pub fn sums_along<E: Float>(&self) -> Array<E> {
         let data = self.data.at::<E>();
         let mut sums = Array::<E>::new(self.mr);
         #[unroll]

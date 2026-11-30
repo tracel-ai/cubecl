@@ -31,7 +31,7 @@ use super::widths::*;
 use crate::*;
 
 /// `e2m1` values one stored word holds.
-pub(crate) const E2M1_PER_WORD: usize = 8;
+pub const E2M1_PER_WORD: usize = 8;
 
 /// How a target's 16-bit manual-mma instruction lays `k` out across a plane's units: unit `u`
 /// holds part `u % units_per_row` of the instruction's `k` along row
@@ -156,7 +156,7 @@ impl LaneMap {
 // `T` is read by the expansion, which is where a type has its element.
 #[allow(clippy::extra_unused_type_parameters)]
 #[cube]
-pub(crate) fn instruction_depth<T: Numeric>(
+pub fn instruction_depth<T: Numeric>(
     #[comptime] m: usize,
     #[comptime] n: usize,
     #[comptime] k: usize,
@@ -192,7 +192,7 @@ pub(crate) fn instruction_depth<T: Numeric>(
 /// Instructions one `m × n × k` fragment of `T` holds along `k`: one, unless it is deeper than its
 /// instruction, when it holds `k` in lane runs.
 #[cube]
-pub(crate) fn lane_run_steps<T: Numeric>(
+pub fn lane_run_steps<T: Numeric>(
     #[comptime] m: usize,
     #[comptime] n: usize,
     #[comptime] k: usize,
@@ -209,7 +209,7 @@ pub(crate) fn lane_run_steps<T: Numeric>(
 /// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
 /// of two. A coarser level is the product's to apply to the accumulator.
 #[cube]
-pub(crate) fn lane_runs_decline<T: Numeric>(
+pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
@@ -386,7 +386,7 @@ impl LaneRun {
 /// Load `fragment`, an `m × n × k` fragment of role `ident` deeper than its instruction, from
 /// `src` in lane runs: each unit reads its run along each of its rows of the window.
 #[cube]
-pub(crate) fn load_lane_runs<T: Numeric, N: Size>(
+pub fn load_lane_runs<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
@@ -550,7 +550,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
 /// `acc += lhs · rhs` over fragments `steps` instructions of `def` deep, issued in turn into the
 /// one accumulator.
 #[cube]
-pub(crate) fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
+pub fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
     def: &MmaDefinition<L, R, A>,
     lhs: &Array<Vector<L, NL>>,
     rhs: &Array<Vector<R, NR>>,

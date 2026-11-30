@@ -17,8 +17,8 @@ use crate::*;
 /// `Clone` duplicates the handle, not the registers.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct MmaData {
-    pub(crate) fragment: MmaFragment,
+pub struct MmaData {
+    pub fragment: MmaFragment,
     #[cube(comptime)]
     pub m: usize,
     #[cube(comptime)]
@@ -39,7 +39,7 @@ pub(crate) struct MmaData {
 /// where the contraction loads both out of memory and one out of global memory, a step at a time
 /// everywhere else ([`MmaData::mma`]).
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
-pub(crate) enum DeepLoad {
+pub enum DeepLoad {
     /// A step at a time, each in the instruction's own order: what `ldmatrix` reads out of shared
     /// memory, and what a fragment loaded on its own, or an accumulator reread, holds
     /// ([`load_in_steps`]).
@@ -60,7 +60,7 @@ pub(crate) enum DeepLoad {
 )]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) enum MmaFragment {
+pub enum MmaFragment {
     Lhs(Raw<Registers<NL>>),
     Rhs(Raw<Registers<NR>>),
     Acc(Raw<Registers<NA>>),
@@ -77,7 +77,7 @@ pub(crate) enum MmaFragment {
 #[cube]
 impl MmaData {
     /// Allocate an accumulator fragment.
-    pub(crate) fn acc<T: Numeric>(
+    pub fn acc<T: Numeric>(
         #[comptime] m: usize,
         #[comptime] n: usize,
         #[comptime] k: usize,
@@ -101,7 +101,7 @@ impl MmaData {
     }
 
     /// Allocate an `A`-role (lhs) operand fragment.
-    pub(crate) fn lhs<T: Numeric>(
+    pub fn lhs<T: Numeric>(
         #[comptime] m: usize,
         #[comptime] n: usize,
         #[comptime] k: usize,
@@ -127,7 +127,7 @@ impl MmaData {
     }
 
     /// Allocate a `B`-role (rhs) operand fragment.
-    pub(crate) fn rhs<T: Numeric>(
+    pub fn rhs<T: Numeric>(
         #[comptime] m: usize,
         #[comptime] n: usize,
         #[comptime] k: usize,
@@ -152,7 +152,7 @@ impl MmaData {
     }
 
     /// Allocate an operand fragment in role `ident`, of the form `operands` names.
-    pub(crate) fn operand<T: Numeric>(
+    pub fn operand<T: Numeric>(
         #[comptime] ident: MatrixIdent,
         #[comptime] m: usize,
         #[comptime] n: usize,
@@ -180,7 +180,7 @@ impl MmaData {
     /// Allocate a block-scaled operand fragment in role `ident`: codes under a scale every block of
     /// them along `k`, as the form `operands` states, the device's block-scaled instruction of
     /// `m × n × k` ([`MmaOperands::BlockScaled`]).
-    pub(crate) fn block_scaled(
+    pub fn block_scaled(
         #[comptime] ident: MatrixIdent,
         #[comptime] m: usize,
         #[comptime] n: usize,
@@ -224,7 +224,7 @@ impl MmaData {
     }
 
     /// Zero the fragment, whatever the role.
-    pub(crate) fn zero<T: Numeric>(&mut self) {
+    pub fn zero<T: Numeric>(&mut self) {
         match &mut self.fragment {
             MmaFragment::Lhs(f) => fill_registers(f.at_mut::<T>(), T::from_int(0)),
             MmaFragment::Rhs(f) => fill_registers(f.at_mut::<T>(), T::from_int(0)),
@@ -237,7 +237,7 @@ impl MmaData {
 
     /// This (accumulator) fragment, whose first cell lies at `origin` of the sum's window, with
     /// each cell under its `scales`, in the register that holds it.
-    pub(crate) fn scale<T: Numeric>(
+    pub fn scale<T: Numeric>(
         &mut self,
         scales: &mut CellScales,
         #[comptime] origin: (usize, usize),
@@ -277,7 +277,7 @@ impl MmaData {
 
     /// Fill this fragment from `src`'s window by the role's transport, a fragment deeper than its
     /// instruction as `load` says.
-    pub(crate) fn load_window<T: Numeric>(&mut self, src: &Tile, #[comptime] load: DeepLoad) {
+    pub fn load_window<T: Numeric>(&mut self, src: &Tile, #[comptime] load: DeepLoad) {
         let m = comptime!(self.m);
         let n = comptime!(self.n);
         let k = comptime!(self.k);
@@ -366,7 +366,7 @@ impl MmaData {
     /// in one `ldmatrix` ([`load_pair_window`](Self::load_pair_window)): a plain `B` one
     /// instruction deep, which the instruction loads by `ldmatrix`, holds two of the four
     /// matrices one reads. An 8-bit `B` pairs only along its columns.
-    pub(crate) fn pairs_from<T: Numeric>(
+    pub fn pairs_from<T: Numeric>(
         &self,
         src: &Tile,
         #[comptime] along: PairAxis,
@@ -393,7 +393,7 @@ impl MmaData {
     /// This fragment and `second`, its neighbour along `along` in `src`, a window over both,
     /// loaded by one `ldmatrix` ([`load_ldmatrix_pair`]), where [`pairs_from`](Self::pairs_from)
     /// admits them.
-    pub(crate) fn load_pair_window<T: Numeric>(
+    pub fn load_pair_window<T: Numeric>(
         &mut self,
         second: &mut MmaData,
         src: &Tile,
@@ -443,12 +443,12 @@ impl MmaData {
     }
 
     /// Drain this (accumulator) fragment into `mem`'s window, `space` being the window's.
-    pub(crate) fn store_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] space: &Space) {
+    pub fn store_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] space: &Space) {
         self.store_cast_window::<T, T>(mem, space)
     }
 
     /// Drain this (accumulator) fragment into `mem`'s window, casting down to the sink element.
-    pub(crate) fn store_cast_window<T: Numeric, Out: Numeric>(
+    pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
@@ -479,14 +479,14 @@ impl MmaData {
 #[cube]
 impl MmaData {
     /// Rows of this accumulator one unit holds cells of, one per register vector.
-    pub(crate) fn rows_per_unit<E: Numeric>(&self) -> comptime_type!(usize) {
+    pub fn rows_per_unit<E: Numeric>(&self) -> comptime_type!(usize) {
         let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.k);
         def.vectors_per_lane(MatrixIdent::Accumulator)
     }
 
     /// `self[r, c] = self[r, c] · scale + bias[r, c]`, `bias` read at the cell's coordinates in
     /// the window over `space`, this fragment's first cell at `origin` of it.
-    pub(crate) fn scale_add_along<E: Numeric>(
+    pub fn scale_add_along<E: Numeric>(
         &mut self,
         scale: E,
         bias: &Procedural,
@@ -511,7 +511,7 @@ impl MmaData {
 
     /// `self[r, c] = self[r, c] · exp(bias[r, c])` over this fragment, which lies at `origin` of a
     /// tile over `space` ([`DimensionSlices::mul_exp`]).
-    pub(crate) fn mul_exp_along<E: Float>(
+    pub fn mul_exp_along<E: Float>(
         &mut self,
         bias: &Procedural,
         #[comptime] space: &Space,
@@ -539,7 +539,7 @@ impl MmaData {
     /// `self[r, c] = exp(self[r, c] · scale + bias[r, c] − logsumexp[r, c])` over this fragment,
     /// which lies at `origin` of a tile over `space`: each cell reads `logsumexp` where `broadcast`
     /// puts it, a row's value or a column's ([`DimensionSlices::probabilities`]).
-    pub(crate) fn probabilities_along<E: Float>(
+    pub fn probabilities_along<E: Float>(
         &mut self,
         scale: E,
         bias: &Procedural,
@@ -572,7 +572,7 @@ impl MmaData {
     /// `self[r, c] = probabilities[r, c] · (self[r, c] − delta[r, c])` over this fragment and
     /// `probabilities`, a fragment laid as this one is, at `origin` of a tile over `space`: each
     /// cell reads `delta` where `broadcast` puts it ([`DimensionSlices::softmax_gradient`]).
-    pub(crate) fn softmax_gradient_along<E: Float>(
+    pub fn softmax_gradient_along<E: Float>(
         &mut self,
         probabilities: &MmaData,
         delta: &Memory,
@@ -604,7 +604,7 @@ impl MmaData {
     /// `values[first + r]` written at cell `origin + r` of `window` for every row `r` this unit
     /// holds cells of, by the one unit holding the row's first column: each of the fragment's
     /// rows written once.
-    pub(crate) fn store_along<E: Float>(
+    pub fn store_along<E: Float>(
         &self,
         values: &Array<E>,
         window: &mut Memory,
@@ -632,7 +632,7 @@ impl MmaData {
     }
 
     /// `self[r, :] *= factors[first + r]` for every row `r` this unit holds cells of.
-    pub(crate) fn mul_along<E: Numeric>(&mut self, factors: &Array<E>, #[comptime] first: usize) {
+    pub fn mul_along<E: Numeric>(&mut self, factors: &Array<E>, #[comptime] first: usize) {
         let acc = self.acc_registers_mut::<E>();
         #[unroll]
         for i in 0..acc.len() {
@@ -644,7 +644,7 @@ impl MmaData {
     /// [`mul_along`](Self::mul_along) reads them, from `factors` holding every row of the
     /// fragment. Each row is picked among the fragment's rows by comparison rather than read at
     /// an index the unit computes, so `factors` stays in registers.
-    pub(crate) fn held_rows<E: Numeric>(
+    pub fn held_rows<E: Numeric>(
         &self,
         factors: &Array<E>,
         #[comptime] first: usize,
@@ -680,7 +680,7 @@ impl MmaData {
     ///
     /// Whether two vectors share a row is read at lane 0, where both positions are constants the
     /// compiler evaluates, as in `reduce_across_units`.
-    pub(crate) fn reduce_own_cells<E: Numeric>(
+    pub fn reduce_own_cells<E: Numeric>(
         &self,
         slots: &mut Array<E>,
         #[comptime] first: usize,
@@ -717,7 +717,7 @@ impl MmaData {
     /// compiler evaluates, so a bit that moves it costs no shuffle. That holds for a layout whose
     /// row is a function of some of the lane's bits, as the manual-mma layouts are; the register
     /// attention's component test checks it on every lane.
-    pub(crate) fn reduce_across_units<E: Numeric>(
+    pub fn reduce_across_units<E: Numeric>(
         &self,
         slots: &mut Array<E>,
         #[comptime] first: usize,
@@ -776,7 +776,7 @@ impl MmaData {
     /// another order than they lie here: an 8-bit `A` vector two accumulator vectors long, whose
     /// halves lie a row of vectors apart ([`accumulators_as_a`]). An `A` vector as long as the
     /// accumulator's, as RDNA4's 8-bit one is, holds its columns as they lie.
-    pub(crate) fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
+    pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
         let def = MmaDefinition::<E, E, E>::new(self.m, self.n, self.n);
         let acc_width = def.vector_size(MatrixIdent::Accumulator);
         let a_width = def.vector_size(MatrixIdent::A);
@@ -785,7 +785,7 @@ impl MmaData {
     }
 
     /// This accumulator with each cell cast to `E` in the register that holds it.
-    pub(crate) fn cast<A: Numeric, E: Numeric>(&self) -> MmaData {
+    pub fn cast<A: Numeric, E: Numeric>(&self) -> MmaData {
         let acc = self.acc_registers::<A>();
         let mut cast = MmaData::acc::<E>(
             comptime!(self.m),
@@ -810,7 +810,7 @@ impl MmaData {
     /// unit's run of `k` a line at a time, or out of the line that holds it, read as the window guards its bounds, so the window may
     /// run past the problem's edge. A fragment deeper than its instruction fills a step at a time,
     /// its registers in the order [`load_in_steps`] leaves them.
-    pub(crate) fn load_cast_window<T: Numeric, R: Numeric>(&mut self, src: &Tile) {
+    pub fn load_cast_window<T: Numeric, R: Numeric>(&mut self, src: &Tile) {
         let (m, n, k) = comptime!((self.m, self.n, self.k));
         let layout = comptime!(self.layout);
         let depth = instruction_depth::<T>(m, n, k);
@@ -884,7 +884,7 @@ impl MmaData {
     }
 
     /// Each row's max, starting from `seed`'s, over the units that share it.
-    pub(crate) fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+    pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
         let rows = self.rows_per_unit::<E>();
         let mut maxima = Array::<E>::new(rows);
         #[unroll]
@@ -897,7 +897,7 @@ impl MmaData {
     }
 
     /// Each row's sum over the units that share it.
-    pub(crate) fn sums_along<E: Float>(&self) -> Array<E> {
+    pub fn sums_along<E: Float>(&self) -> Array<E> {
         let rows = self.rows_per_unit::<E>();
         let mut sums = Array::<E>::new(rows);
         #[unroll]
@@ -911,7 +911,7 @@ impl MmaData {
 
     /// `self[r, c] = 2^(self[r, c] · scale − offsets[first + r])`
     /// ([`DimensionSlices::exp2_scaled_minus_cell`]).
-    pub(crate) fn exp2_scaled_minus_along<E: Float>(
+    pub fn exp2_scaled_minus_along<E: Float>(
         &mut self,
         scale: E,
         offsets: &Array<E>,
@@ -946,7 +946,7 @@ fn mma_plane_width() -> comptime_type!(u32) {
 }
 
 #[cube]
-pub(crate) fn register_acc_size<A: Numeric>(def: &MmaDefinition<A, A, A>) {
+pub fn register_acc_size<A: Numeric>(def: &MmaDefinition<A, A, A>) {
     let va = def.vector_size(MatrixIdent::Accumulator);
     intrinsic!(|scope| {
         scope.register_size::<NA>(va);
@@ -982,7 +982,7 @@ fn fill_registers<E: Numeric, N: Size>(fragment: &mut Array<Vector<E, N>>, value
 
 /// Load `fragment` (role `ident`, shaped by `edges`) from a row-major window.
 #[cube]
-pub(crate) fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
+pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
@@ -1251,7 +1251,7 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
 /// 16-wide half reads as `(unit's group) · 4 + (accumulator parity) · 2 + cell`, and the column is
 /// `accumulator · 8 + group · 2 + cell`.
 #[cube]
-pub(crate) fn key_row(row: u32, #[comptime] keys: KeyOrder) -> u32 {
+pub fn key_row(row: u32, #[comptime] keys: KeyOrder) -> u32 {
     match keys {
         KeyOrder::AsLaid => row,
         KeyOrder::AccumulatorRun => {
@@ -1456,7 +1456,7 @@ fn held_cell<A: Numeric, B: Numeric, CD: Numeric>(
 /// wider operand's `A` lays its cells otherwise (a `tf32` one along the columns first), and is
 /// refused.
 #[cube]
-pub(crate) fn accumulators_as_a<L: Numeric>(
+pub fn accumulators_as_a<L: Numeric>(
     accs: &Sequence<PlaneTile>,
     #[comptime] m: usize,
     #[comptime] n: usize,
@@ -1561,7 +1561,7 @@ pub(crate) fn accumulators_as_a<L: Numeric>(
 /// `acc += lhs · rhs` over three role fragments via `MmaDefinition::execute`: one instruction,
 /// or, where the fragments are deeper than it, each of theirs in turn ([`lane_runs`]).
 #[cube]
-pub(crate) fn mma_execute<L: Numeric, R: Numeric, A: Numeric>(
+pub fn mma_execute<L: Numeric, R: Numeric, A: Numeric>(
     lhs: &Array<Vector<L, NL>>,
     rhs: &Array<Vector<R, NR>>,
     acc: &mut Array<Vector<A, NA>>,

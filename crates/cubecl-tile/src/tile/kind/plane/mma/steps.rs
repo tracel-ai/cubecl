@@ -37,7 +37,7 @@ const E2M1_SCALE_BLOCK: usize = 16;
 /// `k` under one level of words of block scales, a whole number of words deep so every window
 /// starts on a word.
 #[cube]
-pub(crate) fn steps_decline<T: Numeric>(
+pub fn steps_decline<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
@@ -76,7 +76,7 @@ pub(crate) fn steps_decline<T: Numeric>(
 /// Fill `fragment`, `ident`'s registers of every step one after another, from `src`, a
 /// shared-memory window `shape` deep.
 #[cube]
-pub(crate) fn load_in_steps<T: Numeric, N: Size>(
+pub fn load_in_steps<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
