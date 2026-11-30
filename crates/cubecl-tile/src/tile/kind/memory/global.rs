@@ -302,19 +302,16 @@ impl Memory {
         // the coarser strides divide by the width; a stored tile a load takes whole is one.
         let load = comptime!(
             VectorTile::new(
-                &spec.stored_tiles(),
+                spec.stored_tiles(),
                 space.dimension_at(space.rank() - 1),
                 vector_size
             )
             .unwrap_or_else(|why| panic!("GlobalOperand: {vector_size} values a load: {why}"))
         );
-        let parts = load.parts(&spec.stored_tiles(), &projection);
+        let parts = load.parts(spec.stored_tiles(), &projection);
         // A stated tile's extent is the statement's, not read off the buffer: the reads over it
         // divide by a constant.
-        let stated = comptime!(VectorTile::stated_extents(
-            &spec.stored_tiles(),
-            &projection
-        ));
+        let stated = comptime!(VectorTile::stated_extents(spec.stored_tiles(), &projection));
         let mut physical_shape = Coords::<u32>::new();
         let mut physical_strides = Coords::<u32>::new();
         #[unroll]
@@ -398,7 +395,7 @@ fn check_operand(space: &Space, spec: &TileSpec, vector_size: usize) {
     }
     projection.validate_composition(|dimension| space.extent(dimension));
     if let Some(paging) = &spec.paging() {
-        let checked = paging.validate(projection, &spec.stored_tiles(), spec.delivered_by());
+        let checked = paging.validate(projection, spec.stored_tiles(), spec.delivered_by());
         if let Err(decline) = checked {
             panic!("GlobalOperand: {decline}");
         }

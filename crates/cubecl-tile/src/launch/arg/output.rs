@@ -7,6 +7,8 @@ use crate::{AccumulateArg, AccumulateArgLaunch, Bound, Partitioning, Tile, TileT
 /// The operand a kernel leaves by: a tensor read and replaced ([`TileTensor`]), or an atomic tensor
 /// added into and never read ([`AccumulateArg`]).
 #[derive(CubeType, CubeLaunch)]
+// A kernel argument: its value is only ever expanded, never built on the host.
+#[allow(clippy::large_enum_variant)]
 pub enum Output<'a, E: Numeric> {
     Tensor(TileTensor<'a>),
     Atomic(AccumulateArg<'a, E>),

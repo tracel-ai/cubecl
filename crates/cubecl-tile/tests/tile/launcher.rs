@@ -423,7 +423,7 @@ fn arg_binds_a_load_across_the_tiles_a_buffer_stores() {
         vec![(K, 8), (K, 2), (M, 2), (K, 4), (M, 4)]
     );
     assert_eq!(
-        VectorTile::new(&arg.spec().stored_tiles(), K, 32)
+        VectorTile::new(arg.spec().stored_tiles(), K, 32)
             .unwrap()
             .extents(),
         &[(K, 16), (M, 2)]

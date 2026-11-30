@@ -228,7 +228,7 @@ impl DimensionSlices {
     /// skipped where no factor the unit holds moved.
     pub fn rescale<E: Float>(&mut self, rescale: &Rescale<E>) {
         if comptime!(!rescale.lazy()) || rescale.moved() {
-            self.mul::<E>(&rescale.factors());
+            self.mul::<E>(rescale.factors());
         }
     }
 
@@ -236,7 +236,7 @@ impl DimensionSlices {
     /// every unit ([`mul_every_slice`](Self::mul_every_slice)).
     pub fn rescale_every_slice<E: Float>(&mut self, rescale: &Rescale<E>) {
         if comptime!(!rescale.lazy()) || rescale.moved() {
-            self.mul_every_slice::<E>(&rescale.factors());
+            self.mul_every_slice::<E>(rescale.factors());
         }
     }
 

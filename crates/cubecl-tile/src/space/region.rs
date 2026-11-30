@@ -39,7 +39,7 @@ impl Region {
     /// The empty path at the partitioning's space.
     pub(crate) fn root(partitioning: &Partitioning) -> Region {
         Region::rooted(
-            &partitioning.space(),
+            partitioning.space(),
             comptime!(partitioning.levels().to_vec()),
             0usize,
         )

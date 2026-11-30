@@ -59,7 +59,7 @@ fn smem_split_matmul<E: Numeric>(
             partial.drained_into(&sink_plane);
         }
         sync_cube();
-        c_cube.copy_from(&sum.source());
+        c_cube.copy_from(sum.source());
     }
 }
 
@@ -92,7 +92,7 @@ fn smem_cyclic_split_matmul<E: Numeric>(
             partial.mma(&a_plane, &b_plane);
             sum.drain_at(&partial, &plane, plane.coord(K));
         }
-        c_cube.copy_from(&sum.source());
+        c_cube.copy_from(sum.source());
     }
 }
 
@@ -789,7 +789,7 @@ fn smem_split_fragment_matmul<E: Numeric>(
             partial.drained_into(&sink_plane);
         }
         sync_cube();
-        c_cube.copy_from(&sum.source());
+        c_cube.copy_from(sum.source());
         if UNIT_POS == 0 {
             let mut turned = 0.0f32;
             for cell in 0..CANARY {

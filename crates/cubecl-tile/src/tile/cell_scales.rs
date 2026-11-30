@@ -274,7 +274,7 @@ mod tests {
         let scale = Tile::__expand_shared::<f32>(scope, Space::new(scale), StageStorage::STRIDED);
         let scaled = values.__expand_mul_method(scope, &scale);
         let dimensions = MatrixDimensions::trailing(&sum);
-        CellScalesExpand::new(scope, &scaled.carried_scales(), sum, dimensions)
+        CellScalesExpand::new(scope, scaled.carried_scales(), sum, dimensions)
     }
 
     /// A cell whose place for the holder's first unit is `first_unit`.

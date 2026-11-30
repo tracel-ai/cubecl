@@ -242,7 +242,7 @@ pub fn expand_fill_scales_from(
 ) {
     if this.carried_scales().staged_beside(scope) {
         this.carried_scales()
-            .fill_from(scope, &src.carried_scales(), meeting);
+            .fill_from(scope, src.carried_scales(), meeting);
     }
 }
 

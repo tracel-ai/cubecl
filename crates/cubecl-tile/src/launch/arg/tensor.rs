@@ -404,7 +404,7 @@ impl<'a> TileTensorExpand<'a> {
         }
         let keys = table.spec.dimensions().to_vec();
         let read_at = indexing
-            .read_at(&keys, &partitioning.levels())
+            .read_at(&keys, partitioning.levels())
             .unwrap_or_else(|decline| panic!("{decline}"));
         let ValuesExpand::Tensor { tensor, meta, .. } = &table.values else {
             panic!("{}", Decline::IndexTableNotU32)
@@ -766,8 +766,8 @@ impl TileTensorLaunch {
             sequence,
             position,
             tensor.shape(),
-            &spec.projection(),
-            &spec.stored_tiles(),
+            spec.projection(),
+            spec.stored_tiles(),
             spec.delivered_by(),
         )?;
         if !covering {
@@ -777,7 +777,7 @@ impl TileTensorLaunch {
                     .map(|_| None)
                     .collect();
             }
-            let (sequence_axis, position_axis) = paging.axes(&spec.projection())?;
+            let (sequence_axis, position_axis) = paging.axes(spec.projection())?;
             for axis in [sequence_axis, position_axis] {
                 spec.boundary_modes_mut()[axis] = Some(boundary.unwrap_or(Boundary::Zero));
             }
