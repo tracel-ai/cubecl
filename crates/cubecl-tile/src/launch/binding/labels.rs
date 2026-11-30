@@ -9,18 +9,18 @@ use crate::{
 };
 
 /// The labelled reading of a buffer, as a [`Projection`] and the settled geometry.
-pub(crate) struct Labels {
+pub struct Labels {
     /// The buffer less its dropped axes, its tiling restated over the axes it keeps: a tiling
     /// counts pieces from the leading axis, so one counted off a dropped axis claims a layout the
     /// buffer lacks.
-    pub(crate) geometry: Geometry,
-    pub(crate) projection: Projection,
+    pub geometry: Geometry,
+    pub projection: Projection,
     /// Every dimension the buffer carries, before broadcast axes dropped.
-    pub(crate) addressed: Vec<Dimension>,
+    pub addressed: Vec<Dimension>,
 }
 
 impl Labels {
-    pub(crate) fn new(
+    pub fn new(
         geometry: &Geometry,
         dimensions: &[Dimension],
         batches: &[Dimension],
@@ -101,7 +101,7 @@ impl Labels {
     }
 
     /// A stated gathered mapping, checked against the binding and the launch.
-    pub(crate) fn stated(
+    pub fn stated(
         geometry: &Geometry,
         launch: &Launcher,
         projection: Projection,

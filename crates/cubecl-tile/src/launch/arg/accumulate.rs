@@ -56,7 +56,7 @@ fn atomic_sink<E: Numeric>(
 mod atomic_sink {
     use super::*;
 
-    pub(super) fn expand<E: Numeric>(
+    pub fn expand<E: Numeric>(
         _scope: &Scope,
         values: &<Tensor<Atomic<E>> as CubeType>::ExpandType,
         width: usize,

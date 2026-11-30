@@ -165,7 +165,7 @@ pub struct TmaCoordinates {
 /// In-kernel tensor-map layout landing a tile's position, over its own dimensions, in a descriptor
 /// whose axes sum them ([`TmaCoordinates`]).
 #[derive(CubeType, CubeLaunch, Clone)]
-pub(crate) struct TmaFoldedLayout {
+pub struct TmaFoldedLayout {
     /// The extent of each of the tile's dimensions.
     shape: CoordsDyn,
     #[cube(comptime)]
@@ -233,7 +233,7 @@ pub enum TmaLanding {
 /// In-kernel tensor-map layout aligning logical [`CoordsDyn`] to the descriptor's
 /// `(batch, row, col)`.
 #[derive(CubeType, CubeLaunch, Clone)]
-pub(crate) struct TmaDynLayout {
+pub struct TmaDynLayout {
     /// Logical `(batch, rows, cols)` of the operand.
     axes: (u32, u32, u32),
     #[cube(comptime)]

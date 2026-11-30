@@ -23,24 +23,24 @@ pub struct Unlabelled;
 pub struct Labelled;
 
 /// What the builder accumulates.
-pub(crate) struct ArgData<'a> {
-    pub(crate) launch: &'a Launcher,
+pub struct ArgData<'a> {
+    pub launch: &'a Launcher,
     /// The tensor this operand is read from and the element its buffer holds; `None` for a
     /// destination with no address.
-    pub(crate) binding: Option<(TensorBinding, ElemType)>,
-    pub(crate) geometry: Geometry,
-    pub(crate) dimensions: &'a [Dimension],
-    pub(crate) batches: &'a [Dimension],
+    pub binding: Option<(TensorBinding, ElemType)>,
+    pub geometry: Geometry,
+    pub dimensions: &'a [Dimension],
+    pub batches: &'a [Dimension],
     /// The operand's own affine mapping; `None` derives it from the labelled axes.
-    pub(crate) projection: Option<Projection>,
-    pub(crate) width: usize,
+    pub projection: Option<Projection>,
+    pub width: usize,
     /// The stated policy; `None` derives one from the overhangs.
-    pub(crate) boundary: Option<BoundaryPolicy>,
-    pub(crate) packing: Packing,
+    pub boundary: Option<BoundaryPolicy>,
+    pub packing: Packing,
     /// Who moves the operand into a stage ([`delivery`](Arg::delivery)).
-    pub(crate) delivery: Delivery,
+    pub delivery: Delivery,
     /// Whether the labelled axes bind in stride order ([`in_stride_order`](Arg::in_stride_order)).
-    pub(crate) in_stride_order: bool,
+    pub in_stride_order: bool,
 }
 
 /// One operand of a launch, being described; `S` says whether its dimensions are stated yet.
@@ -367,9 +367,9 @@ impl<'a> Arg<'a, Labelled> {
 /// What [`Arg::realize`] derives from an operand's labels and its launch: the comptime spec and the
 /// geometry the tensor is bound at, stride order settled.
 #[derive(Clone)]
-pub(crate) struct Derived {
-    pub(crate) spec: TileSpec,
-    pub(crate) geometry: Geometry,
+pub struct Derived {
+    pub spec: TileSpec,
+    pub geometry: Geometry,
 }
 
 /// A bound operand: its tensor argument and the element its buffer holds, comptime [`TileSpec`] and

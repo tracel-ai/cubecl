@@ -28,27 +28,27 @@ pub enum Delivery {
 /// What an engine states about itself: everything a stage, its slot and a routine choosing a
 /// delivery ask of it. One per engine, in the engine's own file.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Engine {
+pub struct Engine {
     /// Who issues one move.
-    pub(crate) issuer: Issuer,
+    pub issuer: Issuer,
     /// The route a line takes.
-    pub(crate) route: Route,
+    pub route: Route,
     /// Whether a device has the engine. A landing after the fill returns also needs the barrier
     /// it lands on, which [`Delivery::runs_on`] asks for every engine.
-    pub(crate) present: fn(&DeviceProperties) -> bool,
+    pub present: fn(&DeviceProperties) -> bool,
     /// The line lengths it moves whole, in bytes; `None` for any.
-    pub(crate) line_bytes: Option<&'static [usize]>,
+    pub line_bytes: Option<&'static [usize]>,
     /// The most cells a box it moves holds along one dimension; `None` for no bound.
-    pub(crate) box_edge: Option<usize>,
+    pub box_edge: Option<usize>,
     /// The byte alignment a stage it lands in starts on; `0` for none.
-    pub(crate) stage_alignment: usize,
+    pub stage_alignment: usize,
 }
 
 /// Who issues one move of an engine: the granularity it moves at. Not which units share a fill's
 /// moves, which the level the stage's copies deal their lines by says
 /// ([`Level::copied_by`](crate::Level::copied_by)).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Issuer {
+pub enum Issuer {
     /// Each unit moves its own lines.
     Unit,
     /// One elected unit moves the whole stage of the cube that owns it.
@@ -57,7 +57,7 @@ pub(crate) enum Issuer {
 
 /// The route a line takes from its source to its stage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Route {
+pub enum Route {
     /// Through a unit's registers, where it can be decoded, padded, scanned or summed.
     Registers,
     /// Memory to memory, as it lies, without a unit touching it.
@@ -66,7 +66,7 @@ pub(crate) enum Route {
 
 /// When what a delivery moved has landed in its stage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Landing {
+pub enum Landing {
     /// When the fill returns: the units wrote the stage themselves.
     OnReturn,
     /// After the fill returns, once each unit's committed copies arrive on the slot's barrier.
@@ -80,7 +80,7 @@ impl Engine {
     /// When what this engine moved has landed: when the fill returns where the units wrote it
     /// themselves; after, on what the slot's barrier counts, where it went memory to memory: each
     /// unit's arrivals where every unit issued, the bytes the one issuer announced otherwise.
-    pub(crate) fn landing(&self) -> Landing {
+    pub fn landing(&self) -> Landing {
         match (self.route, self.issuer) {
             (Route::Registers, _) => Landing::OnReturn,
             (Route::MemoryToMemory, Issuer::Unit) => Landing::Arrivals,

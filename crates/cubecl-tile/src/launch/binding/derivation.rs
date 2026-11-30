@@ -23,7 +23,7 @@ use crate::{
 /// issues every launch. Keyed by its whole input, a kept derivation cannot answer a launch it was
 /// not derived for.
 #[derive(PartialEq, Eq, Hash)]
-pub(crate) struct Derivation {
+pub struct Derivation {
     geometry: Geometry,
     dimensions: Vec<Dimension>,
     batches: Vec<Dimension>,
@@ -42,7 +42,7 @@ pub(crate) struct Derivation {
 /// A [`Derivation`] borrowed from the operand being bound: what a lookup hashes and compares, so
 /// finding a kept derivation copies none of its input.
 #[derive(Hash)]
-pub(crate) struct DerivationView<'a> {
+pub struct DerivationView<'a> {
     geometry: &'a Geometry,
     dimensions: &'a [Dimension],
     batches: &'a [Dimension],
@@ -70,7 +70,7 @@ static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decl
 impl Derivation {
     /// The derivation `data` asks for, its packing read as `packing` and its buffer stored as
     /// `stored`.
-    pub(crate) fn view<'a>(
+    pub fn view<'a>(
         data: &'a ArgData<'a>,
         packing: Packing,
         stored: Tiling,
@@ -95,7 +95,7 @@ impl Derivation {
 
 impl DerivationView<'_> {
     /// What this derivation derived, made by `derive` the first time it is asked for.
-    pub(crate) fn derived(
+    pub fn derived(
         self,
         derive: impl FnOnce() -> Result<Derived, Decline>,
     ) -> Result<Derived, Decline> {

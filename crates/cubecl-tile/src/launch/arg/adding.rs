@@ -19,7 +19,7 @@ use crate::*;
 /// a [`LastArrival`](crate::launch::LastArrival)'s slot, which the last run to arrive adds the
 /// others' parts into.
 #[cube]
-pub(crate) fn adding_tile<E: Numeric, V: Size>(
+pub fn adding_tile<E: Numeric, V: Size>(
     arg: &mut TileTensor<'_>,
     partitioning: &Partitioning,
     first: bool,

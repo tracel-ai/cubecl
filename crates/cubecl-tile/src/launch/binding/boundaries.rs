@@ -8,9 +8,9 @@ use crate::{Boundary, Decline, Dimension, Projection, Space};
 
 /// Where the bounds-check lands: on the coordinate dimensions that can leave the buffer, only
 /// those.
-pub(crate) struct Boundaries {
+pub struct Boundaries {
     /// One mode per coordinate dimension; empty when nothing is checked.
-    pub(crate) modes: SmallVec<[Option<Boundary>; MAX_RANK]>,
+    pub modes: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
 
 impl Boundaries {
@@ -41,7 +41,7 @@ impl Boundaries {
     /// `concrete` is the launch's real-extent space and `overhangs` the dimensions its tiles reach
     /// past: this launch's, or under [`AnyExtent`](BoundaryPolicy::AnyExtent) those any extent
     /// could.
-    pub(crate) fn new(
+    pub fn new(
         policy: Option<BoundaryPolicy>,
         projection: &Projection,
         addressed: &[Dimension],
