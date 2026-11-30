@@ -68,6 +68,11 @@ fn operand_at(held: &Tile, src: &Tile, region: &Region, #[comptime] refill: Refi
     }
 }
 
+/// `operand`, where it is `staged`: the operand a slot's refills stage.
+fn operand_where_staged(staged: bool, operand: StageOperand) -> Option<StageOperand> {
+    if staged { Some(operand) } else { None }
+}
+
 /// Free `operand`'s stage where it is `staged`.
 #[cube]
 fn free_if_staged(operand: &Tile, #[comptime] staged: bool) {
@@ -87,8 +92,8 @@ impl Payload<OperandPair> for OperandPair {
         let rhs_scales = self.rhs.scale_operands();
         comptime!({
             let values = [
-                Some(lhs).filter(|_| self.staged.lhs()),
-                Some(rhs).filter(|_| self.staged.rhs()),
+                operand_where_staged(self.staged.lhs(), lhs),
+                operand_where_staged(self.staged.rhs(), rhs),
             ];
             let lhs_scales = lhs_scales.into_iter().filter(|_| self.staged.lhs());
             let rhs_scales = rhs_scales.into_iter().filter(|_| self.staged.rhs());

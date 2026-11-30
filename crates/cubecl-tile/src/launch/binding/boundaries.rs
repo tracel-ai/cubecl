@@ -77,7 +77,7 @@ impl Boundaries {
         }
 
         let modes: SmallVec<[Option<Boundary>; MAX_RANK]> = (0..coord_rank)
-            .map(|pa| Some(boundary).filter(|_| !settled(pa)))
+            .map(|pa| if settled(pa) { None } else { Some(boundary) })
             .collect();
         Ok(Self::of_modes(modes))
     }

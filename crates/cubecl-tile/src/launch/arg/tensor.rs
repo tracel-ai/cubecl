@@ -904,7 +904,10 @@ fn pool_keys(indexing: &Indexing, keys: &[Dimension]) -> Option<(Dimension, Dime
     let (Indexing::Coordinate(sequence), &[first, position]) = (indexing, keys) else {
         return None;
     };
-    Some((first, position)).filter(|_| first == *sequence)
+    if first != *sequence {
+        return None;
+    }
+    Some((first, position))
 }
 
 fn check_paged_axes(spec: &mut TileSpec, paging: &Paging) -> Result<(), Decline> {
