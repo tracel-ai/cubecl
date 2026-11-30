@@ -46,6 +46,8 @@ pub struct ExtendedFeatures<'a> {
 
     // Properties
     pub long_vector_properties: Option<PhysicalDeviceShaderLongVectorPropertiesEXT<'a>>,
+    /// Core in Vulkan 1.2, otherwise `VK_KHR_shader_float_controls`.
+    pub float_controls_properties: Option<PhysicalDeviceFloatControlsProperties<'a>>,
 
     pub max_spirv_version: (u8, u8),
 
@@ -112,6 +114,15 @@ impl<'a> ExtendedFeatures<'a> {
         } else {
             self.extensions.push(KHR_STORAGE_BUFFER_STORAGE_CLASS_NAME);
             self.max_spirv_version = (1, 0);
+        }
+
+        if version >= API_VERSION_1_2 {
+            self.float_controls_properties = Some(Default::default());
+        } else if phys_caps.supports_extension(KHR_SHADER_FLOAT_CONTROLS_NAME) {
+            if !self.extensions.contains(&KHR_SHADER_FLOAT_CONTROLS_NAME) {
+                self.extensions.push(KHR_SHADER_FLOAT_CONTROLS_NAME);
+            }
+            self.float_controls_properties = Some(Default::default());
         }
 
         fill_core!(
@@ -275,6 +286,7 @@ impl<'a> ExtendedFeatures<'a> {
         }
 
         properties = push_opt(properties, &mut self.long_vector_properties);
+        properties = push_opt(properties, &mut self.float_controls_properties);
 
         unsafe {
             // convert to ash version, they represent the same type so this is safe
@@ -319,6 +331,7 @@ impl<'a> ExtendedFeatures<'a> {
             nv_cooperative_matrix2,
             // Properties
             long_vector_properties,
+            float_controls_properties,
         );
     }
 
