@@ -575,6 +575,12 @@ impl Client {
     }
 
     /// Given a resource handle, returns the storage resource.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for a handle the device may not write, such as read-only
+    /// [imported](Self::import_host_memory) host memory: whoever holds the raw resource could
+    /// write it.
     pub fn get_resource<S: ServerStorage>(
         &self,
         handle: Handle,
@@ -582,6 +588,7 @@ impl Client {
         let stream_id = self.stream_id();
         let binding = handle.binding();
         self.local(&binding)?;
+        binding.ensure_device_writable().map_err(ServerError::Io)?;
         if !self.is_service::<S>() {
             return Err(ServerError::ServiceMismatch {
                 client: format!("{}", self.service_id()),
