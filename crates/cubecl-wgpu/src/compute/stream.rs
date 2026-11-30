@@ -82,7 +82,7 @@ impl Timings {
 #[derive(Debug)]
 pub struct WgpuStream {
     /// The memory every buffer a user allocates lives in.
-    pub memory: MemoryManagement<WgpuStorage>,
+    pub(crate) memory: MemoryManagement<WgpuStorage>,
     /// The memories the stream keeps for its own reads and launches.
     pub auxiliary: AuxiliaryMemory,
     pub device: wgpu::Device,
