@@ -290,7 +290,7 @@ pub fn calibrate<F: Float>(
     for turn in 0..shares.div_ceil(width) {
         let calibrated = calibrated_block(turn, width, unit, shares, per, comptime!(n as u32));
         let start = load.start(calibrated.load, &space);
-        let c = calibrated.c;
+        let in_load = calibrated.in_load;
         let held = calibrated.held;
         let mut scales = Vector::<f32, N>::empty();
         calibrate_word::<F, N, LW>(
@@ -298,7 +298,7 @@ pub fn calibrate<F: Float>(
             &*this,
             &read,
             &start,
-            c,
+            in_load,
             per,
             coarse,
             &from,
@@ -306,8 +306,8 @@ pub fn calibrate<F: Float>(
             value,
             two_levels,
         );
-        share_across_lanes::<N>(&mut scales, c, lanes);
-        if held && c == 0 {
+        share_across_lanes::<N>(&mut scales, in_load, lanes);
+        if held && in_load == 0 {
             this.write_scales::<N>(&start, scales);
         }
     }
@@ -319,7 +319,7 @@ pub struct CalibratedBlock {
     /// The load of scales the block's scale lies in.
     pub load: u32,
     /// The scale's place in its load, in scales.
-    pub c: u32,
+    pub in_load: u32,
     /// Whether the unit holds a block at this turn: a unit past the scales calibrates the first
     /// blocks again, and writes nothing.
     pub held: bool,
@@ -342,7 +342,7 @@ fn calibrated_block(
     let block = at * per;
     CalibratedBlock {
         load: block / n,
-        c: block % n,
+        in_load: block % n,
         held,
     }
 }
