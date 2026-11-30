@@ -751,6 +751,110 @@ pub fn test_sync_storage_over_a_stale_copy<R: Runtime>(client: Client) {
     assert_eq!(u32::from_bytes(&actual), &expected);
 }
 
+/// The first unit of each cube writes the cube's slot, the cube meets at [`sync_system()`] with
+/// `system` and at [`sync_storage()`] without, and every unit reads the slot back. Every unit reads
+/// one address, so a backend that took the slot as written by no other unit would load it once,
+/// before the barrier, and hand every unit but the writer what the slot held at launch.
+#[cube(launch)]
+fn kernel_test_sync_storage_hands_a_write_to_the_cube(
+    slots: &mut [u32],
+    out: &mut [u32],
+    #[comptime] system: bool,
+) {
+    if UNIT_POS == 0 {
+        slots[CUBE_POS] = CUBE_POS as u32 + 1;
+    }
+    if comptime!(system) {
+        sync_system();
+    } else {
+        sync_storage();
+    }
+    out[ABSOLUTE_POS] = slots[CUBE_POS];
+}
+
+fn sync_storage_hands_a_write_to_the_cube(client: Client, system: bool) {
+    let cubes = 8u32;
+    let units = core::cmp::min(256, client.properties().hardware.max_units_per_cube);
+    let count = (cubes * units) as usize;
+
+    let slots = client.create_from_slice(u32::as_bytes(&vec![0u32; cubes as usize]));
+    let out = client.empty(count * core::mem::size_of::<u32>());
+
+    kernel_test_sync_storage_hands_a_write_to_the_cube::launch(
+        &client,
+        CubeCount::Static(cubes, 1, 1),
+        CubeDim::new_1d(units),
+        unsafe { BufferArg::from_raw_parts(slots, cubes as usize) },
+        unsafe { BufferArg::from_raw_parts(out.clone(), count) },
+        system,
+    );
+
+    let expected: Vec<u32> = (0..count).map(|unit| unit as u32 / units + 1).collect();
+    let actual = client.read_one_unchecked(out);
+    assert_eq!(u32::from_bytes(&actual), &expected);
+}
+
+/// Every unit of a cube reads what its first unit wrote past [`sync_storage()`].
+pub fn test_sync_storage_hands_a_write_to_the_cube<R: Runtime>(client: Client) {
+    sync_storage_hands_a_write_to_the_cube(client, false);
+}
+
+/// Every unit of a cube reads what its first unit wrote past [`sync_system()`].
+pub fn test_sync_system_hands_a_write_to_the_cube<R: Runtime>(client: Client) {
+    sync_storage_hands_a_write_to_the_cube(client, true);
+}
+
+/// The first unit of each plane writes the plane's slot, the plane meets at
+/// [`sync_plane_storage()`], and every unit of the plane reads the slot back: one address for the
+/// whole plane, as [`kernel_test_sync_storage_hands_a_write_to_the_cube`] reads one for the cube.
+/// `plane_dim` is the plane size the device ran at, which decides each unit's plane.
+#[cube(launch)]
+fn kernel_test_sync_plane_storage_hands_a_write_to_the_plane(
+    slots: &mut [u32],
+    out: &mut [u32],
+    plane_dim: &mut [u32],
+) {
+    let plane = ABSOLUTE_POS / PLANE_DIM as usize;
+    if ABSOLUTE_POS == 0 {
+        plane_dim[0] = PLANE_DIM;
+    }
+    if UNIT_POS_PLANE == 0 {
+        slots[plane] = plane as u32 + 1;
+    }
+    sync_plane_storage();
+    out[ABSOLUTE_POS] = slots[plane];
+}
+
+/// Every unit of a plane reads what its first unit wrote past [`sync_plane_storage()`].
+pub fn test_sync_plane_storage_hands_a_write_to_the_plane<R: Runtime>(client: Client) {
+    if !client.features().plane.contains(Plane::Sync) {
+        // We can't execute the test, skip.
+        return;
+    }
+
+    let cubes = 8u32;
+    let units = core::cmp::min(256, client.properties().hardware.max_units_per_cube);
+    let count = (cubes * units) as usize;
+
+    let slots = client.create_from_slice(u32::as_bytes(&vec![0u32; count]));
+    let out = client.empty(count * core::mem::size_of::<u32>());
+    let plane_dim = client.empty(core::mem::size_of::<u32>());
+
+    kernel_test_sync_plane_storage_hands_a_write_to_the_plane::launch(
+        &client,
+        CubeCount::Static(cubes, 1, 1),
+        CubeDim::new_1d(units),
+        unsafe { BufferArg::from_raw_parts(slots, count) },
+        unsafe { BufferArg::from_raw_parts(out.clone(), count) },
+        unsafe { BufferArg::from_raw_parts(plane_dim.clone(), 1) },
+    );
+
+    let ran_at = u32::from_bytes(&client.read_one_unchecked(plane_dim))[0] as usize;
+    let expected: Vec<u32> = (0..count).map(|unit| (unit / ran_at) as u32 + 1).collect();
+    let actual = client.read_one_unchecked(out);
+    assert_eq!(u32::from_bytes(&actual), &expected);
+}
+
 #[macro_export]
 macro_rules! testgen_sync_plane {
     () => {
@@ -804,6 +908,30 @@ macro_rules! testgen_sync_plane {
         fn test_sync_storage_over_a_stale_copy() {
             let client = TestRuntime::client(&Default::default());
             cubecl_core::runtime_tests::synchronization::test_sync_storage_over_a_stale_copy::<
+                TestRuntime,
+            >(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_sync_storage_hands_a_write_to_the_cube() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::synchronization::test_sync_storage_hands_a_write_to_the_cube::<
+                TestRuntime,
+            >(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_sync_system_hands_a_write_to_the_cube() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::synchronization::test_sync_system_hands_a_write_to_the_cube::<
+                TestRuntime,
+            >(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_sync_plane_storage_hands_a_write_to_the_plane() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::synchronization::test_sync_plane_storage_hands_a_write_to_the_plane::<
                 TestRuntime,
             >(client);
         }
