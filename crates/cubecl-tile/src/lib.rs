@@ -1,6 +1,59 @@
 //! The dimension-agnostic tile DSL engine: a [`Space`] cut into [`Level`]s forms a
 //! [`Partitioning`], whose loops hand out [`Region`]s; the [`Launcher`] reads the grid off the same
 //! levels.
+//!
+//! The space and how it is cut: [`Space`] and its [`Shape`], [`Levels`] stating
+//! [`Level`]s from the leaf up, [`Partitioning`] and its [`LevelTable`], the
+//! [`PlaneOrder`] a launch's planes take, the [`BaseRegion`] and
+//! [`VectorRegion`] it counts in, and the [`Region`]s, [`Leaves`], [`Planes`], [`Walk`]s,
+//! [`Portion`]s and [`Coords`] its loops hand out.
+//!
+//! A launch: the [`Launcher`], an [`Arg`] building each operand into a
+//! [`Bound`] under its [`TileSpec`] and [`Vectorization`],
+//! the [`TileTensorLaunch`] it binds, and the [`TileTensor`] a kernel reads it through. A kernel
+//! hands its sums to a [`Destination`] launched as a
+//! [`DestinationLaunch`], reads its operands as a
+//! [`TileOperand`] such as [`Buffered`],
+//! [`TmaStored`] or [`StoredTileOperand`], and meets
+//! other cubes through [`LastArrival`] and [`Relay`].
+//!
+//! How an operand is laid out: its [`Projection`] and [`PhysicalAxisMap`]s,
+//! built by an [`AxesBuilder`]; its buffer's [`Geometry`] and
+//! [`RuntimeGeometry`], [`ElemAlignment`],
+//! [`StoragePartitioning`] and
+//! [`StorageLevels`], [`Stagger`] and
+//! [`Compaction`]; the [`VectorTile`] a unit moves, the
+//! [`MicroTile`] it reads, and the [`PageEntry`] a pool of pages is read at.
+//!
+//! In the kernel: the [`Tile`], viewed as [`Masked`], [`MaskedMut`]
+//! or [`Decoded`](kind::Decoded), served from a [`GlobalOperand`], computed by
+//! a [`Procedural`] recipe from its
+//! [`RecipeCoords`] or read as [`MemoryValues`](procedural::MemoryValues),
+//! cut into [`DimensionSlices`], summed into a [`PlanesOutput`](kind::PlanesOutput),
+//! [`SmemAccumulation`](kind::SmemAccumulation) or
+//! [`SmemSlotsAccumulation`](kind::SmemSlotsAccumulation), its lanes placed by a [`LaneMap`]; the
+//! [`Stages`] and [`Slot`]s a walk fills; an
+//! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax) and its [`Rescale`](ops::softmax::Rescale); and
+//! the [`TopK`] and [`TopValues`] lists a reduction keeps.
+//!
+//! # Examples
+//!
+//! A space of 64 by 32 cut into leaves of 16 by 16, one cube for each:
+//!
+//! ```
+//! use cubecl_tile::{Dimension, Levels, Partitioning, Space};
+//!
+//! const M: Dimension = Dimension(0);
+//! const N: Dimension = Dimension(1);
+//!
+//! let space = Space::new(&[(M, 64), (N, 32)]);
+//! let levels = Levels::leaf(&[(M, 16), (N, 16)]).cubes(&[M, N]).build();
+//! let partitioning = Partitioning::new(space, levels);
+//! let cubecl_core::prelude::CubeCount::Static(x, y, z) = partitioning.cube_count() else {
+//!     unreachable!("a static space launches a static grid")
+//! };
+//! assert_eq!((x, y, z), (4, 2, 1));
+//! ```
 
 // `#[cube]` expands to `cubecl::` paths, which the language crate serves.
 extern crate cubecl_core as cubecl;
