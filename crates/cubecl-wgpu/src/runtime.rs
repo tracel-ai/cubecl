@@ -818,6 +818,11 @@ fn try_create_server<C: WgpuCompiler>(
     }
 
     backend::register_features(&setup.adapter, &mut device_props, &mut compilation_options);
+    #[cfg(feature = "spirv")]
+    if device_props.features.host_memory_import {
+        device_props.features.host_memory_import =
+            backend::vulkan::host_memory::HostImporter::new(&setup.device).has_extension();
+    }
 
     // PATCH: remove once wgpu supports `VK_EXT_subgroup_size_control` and this runtime requires
     // full subgroups, so the adapter commits to an exact width on its own.

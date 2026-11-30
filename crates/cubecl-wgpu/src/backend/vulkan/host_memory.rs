@@ -91,6 +91,12 @@ impl HostImporter {
         )
     }
 
+    /// Whether the device was opened with `VK_EXT_external_memory_host`, as one a caller opened
+    /// may not be.
+    pub fn has_extension(&self) -> bool {
+        self.host_api.is_some()
+    }
+
     /// `host` as a buffer the device reads in place. The buffer holds `host`'s memory until wgpu
     /// destroys it, which wgpu does once the last work that reads it completes.
     ///
