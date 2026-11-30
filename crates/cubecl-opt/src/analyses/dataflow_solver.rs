@@ -289,8 +289,10 @@ mod solver {
             &self.preloaded_analyses
         }
 
+        /// Drops analysis `A`, keeping its states. Nothing visits it again.
         pub fn unload<A: DataflowAnalysis>(&mut self) {
             let key = TypeId::of::<A>();
+            self.child_analyses.shift_remove(&key);
             self.unloaded_analyses.push(key);
         }
 
