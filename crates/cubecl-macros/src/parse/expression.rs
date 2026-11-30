@@ -78,6 +78,9 @@ impl Expression {
                 let outer =
                     core::mem::replace(&mut context.in_short_circuit_operand, short_circuits);
                 let right = Self::from_expr_value(*binary.right, context);
+                // A comptime left operand picks the branch on the host with or without the
+                // wrapper.
+                context.in_short_circuit_operand = false;
                 let left = if operator.is_assign() {
                     Self::from_expr_lhs(*binary.left, context)
                 } else {
