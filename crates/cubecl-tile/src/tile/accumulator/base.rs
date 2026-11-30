@@ -143,7 +143,7 @@ fn distributed_instances(level: &Level, handed: &Space) -> usize {
 #[cube]
 pub fn sum_instruction(this: &Tile) -> comptime_type!(Instruction) {
     match &this.kind() {
-        TileKind::PlanePartition(p) => p.frags.index(0usize).instruction(),
+        TileKind::PlanePartition(p) => p.fragment_instruction(),
         TileKind::PlaneTile(t) => t.instruction(),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
@@ -221,7 +221,7 @@ fn partition_with_scratch<Served: Numeric>(
 ) -> Tile {
     let (m, n) = p.at(0usize, 0usize).shape();
     let cells = comptime!(m * n);
-    let tiles = comptime!(p.m_tiles * p.n_tiles);
+    let tiles = comptime!(p.tiles().0 * p.tiles().1);
     let slots = scratch.slots(tiles);
     // Indexed by hardware plane position, not level position: the launch decides
     // the cube's shape.
@@ -237,20 +237,14 @@ fn partition_with_scratch<Served: Numeric>(
     for i in 0..tiles {
         let start = plane + (cells * scratch.slot_of(i, tiles));
         let slot = shared.clone().map(|s| &s[start..start + cells]);
-        frags.push(p.frags.index(i).clone().with_scratch(slot));
+        frags.push(p.fragments().index(i).clone().with_scratch(slot));
     }
     Tile::from_parts(
-        TileKind::new_PlanePartition(PlanePartition {
+        TileKind::new_PlanePartition(p.with_scratch(
             frags,
-            m_tiles: comptime!(p.m_tiles),
-            n_tiles: comptime!(p.n_tiles),
-            rows: comptime!(p.rows),
-            cols: comptime!(p.cols),
-            scratch: ComptimeOption::new_Some(Raw::<SharedSlice>::of::<Served>(
-                shared.clone().map(|s| &s[plane..plane + cells]),
-            )),
-            held: comptime!(scratch),
-        }),
+            Raw::<SharedSlice>::of::<Served>(shared.clone().map(|s| &s[plane..plane + cells])),
+            scratch,
+        )),
         this.carried_scales().clone(),
         comptime!(this.placement().clone()),
         comptime!(this.element()),
@@ -670,15 +664,7 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
         ));
     }
     Tile::from_parts(
-        TileKind::new_PlanePartition(PlanePartition {
-            frags,
-            m_tiles,
-            n_tiles,
-            rows: m,
-            cols: k,
-            scratch: ComptimeOption::new_None(),
-            held: Scratch::None,
-        }),
+        TileKind::new_PlanePartition(PlanePartition::new(frags, tiles, comptime!((m, k)))),
         Factor::none(),
         place,
         elem_type_of::<E>(),
@@ -738,7 +724,7 @@ fn casts_in_place_to<A: Numeric, Out: Numeric>(this: &Tile) -> comptime_type!(bo
 fn partition_casts_in_place<A: Numeric, Out: Numeric>(p: &PlanePartition) -> comptime_type!(bool) {
     let cmma = p.takes_scratch();
     if comptime!(cmma) {
-        casts_in_place::<A, Out>(comptime!(p.rows), comptime!(p.cols))
+        casts_in_place::<A, Out>(comptime!(p.edges().0), comptime!(p.edges().1))
     } else {
         comptime!(true)
     }
@@ -779,7 +765,7 @@ fn scratch_unopened(this: &Tile) -> comptime_type!(bool) {
 #[cube]
 fn partition_scratch_unopened(p: &PlanePartition) -> comptime_type!(bool) {
     let cmma = p.takes_scratch();
-    comptime!(cmma && p.held == Scratch::None)
+    comptime!(cmma && p.held() == Scratch::None)
 }
 
 #[cube]
@@ -880,7 +866,7 @@ fn drain_chunk_as_opened<A: Numeric, Out: Numeric>(
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,
             dest,
-            comptime!(DrainPlan::new(p.held, bounces)),
+            comptime!(DrainPlan::new(p.held(), bounces)),
             turn,
             chunks,
         ),
@@ -908,7 +894,7 @@ fn drain_as_opened<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) {
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,
             dest,
-            comptime!(DrainPlan::new(p.held, bounces)),
+            comptime!(DrainPlan::new(p.held(), bounces)),
             WHOLE_DRAIN_TURN,
             WHOLE_DRAIN_CHUNKS,
         ),

@@ -3,6 +3,7 @@
 
 use cubecl::prelude::*;
 
+use crate::ops::matmul::leaf::promoted;
 use crate::*;
 
 // The block's line width, bound by `alloc` via `register_size`. Allocated at the vector
@@ -43,30 +44,30 @@ impl Accumulation {
 pub struct RegisterData {
     /// `mr * nr` lines, each `RA` wide at the element the block holds (width registered in
     /// [`alloc`](Self::alloc)).
-    pub data: Raw<Registers<RA>>,
+    data: Raw<Registers<RA>>,
     /// Physical line width, the numeric twin of `RA`; comptime, for the line arithmetic.
     #[cube(comptime)]
-    pub vector_size: usize,
+    vector_size: usize,
     /// Contracted values one step of the rhs brings for one cell: `1` for an rhs lined along the
     /// block's columns, else the run a load holds of a column, which each step sums into its
     /// cell, so the block is one value wide, or, [opened for partials](SoftwareMatmul::partials),
     /// keeps a lane each of, so a line is one cell `contracted_per_step` wide.
     #[cube(comptime)]
-    pub contracted_per_step: usize,
+    contracted_per_step: usize,
     /// Rows in the block.
     #[cube(comptime)]
-    pub mr: usize,
+    mr: usize,
     /// Lines per row: `n / vector_size`, or `n` where a line holds one cell's partials.
     #[cube(comptime)]
-    pub nr: usize,
+    nr: usize,
     #[cube(comptime)]
     dimensions: MatrixDimensions,
     /// Execution configuration for this register leaf.
     #[cube(comptime)]
-    pub config: SoftwareMatmul,
+    config: SoftwareMatmul,
     /// What this block accumulates, and so the `⊕` its partials merge under.
     #[cube(comptime)]
-    pub accumulation: Accumulation,
+    accumulation: Accumulation,
 }
 
 /// Whether a block of `vector_size`-wide lines contracting `contracted_per_step` values a step
@@ -146,6 +147,74 @@ impl RegisterData {
     /// The sink's matrix this block was sized against.
     pub fn dimensions(&self) -> comptime_type!(MatrixDimensions) {
         comptime!(self.dimensions)
+    }
+
+    /// The block's `mr * nr` lines, at the element `T` it holds.
+    pub fn lines<T: Numeric>(&self) -> &Array<Vector<T, RA>> {
+        self.data.at::<T>()
+    }
+
+    /// The block's `mr * nr` lines, at the element `T` it holds, to write.
+    pub fn lines_mut<T: Numeric>(&mut self) -> &mut Array<Vector<T, RA>> {
+        self.data.at_mut::<T>()
+    }
+
+    /// The width of a line, the numeric twin of `RA`.
+    pub fn vector_size(&self) -> comptime_type!(usize) {
+        comptime!(self.vector_size)
+    }
+
+    /// Contracted values one step of the rhs brings for one cell.
+    pub fn contracted_per_step(&self) -> comptime_type!(usize) {
+        comptime!(self.contracted_per_step)
+    }
+
+    /// Rows in the block.
+    pub fn mr(&self) -> comptime_type!(usize) {
+        comptime!(self.mr)
+    }
+
+    /// Lines per row.
+    pub fn nr(&self) -> comptime_type!(usize) {
+        comptime!(self.nr)
+    }
+
+    /// How the block's contraction runs.
+    pub fn config(&self) -> comptime_type!(SoftwareMatmul) {
+        comptime!(self.config)
+    }
+
+    /// What the block accumulates.
+    pub fn accumulation(&self) -> comptime_type!(Accumulation) {
+        comptime!(self.accumulation)
+    }
+
+    /// `self += lhs · rhs` over the block, one rank-1 update per `K` step, with scales multiplied
+    /// in. The block must be opened against the rhs it contracts (width and values a step).
+    pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
+        &mut self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] out: &Space,
+    ) {
+        promoted::mma::<T, EL, ER>(self, lhs, rhs, out)
+    }
+
+    /// `self += lhs · rhs` where `lhs` is a register block over the same rows as this one: each
+    /// of its cells is a factor read in registers, and `rhs` is read one step of the contraction
+    /// at a time. What an attention's unit does with the probabilities it just computed,
+    /// contracting them with the values without leaving registers.
+    ///
+    /// Every cell of `lhs` is a whole value, whatever it summed: a block that summed runs of its
+    /// contraction into its cells is one value wide. This block's lines are neighbours along the
+    /// columns `rhs` is lined along. `rhs` is read as its values lie: values under scales are
+    /// refused, since the contraction would read them without.
+    pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
+        &mut self,
+        lhs: &RegisterData,
+        rhs: &Tile,
+    ) {
+        promoted::mma_block::<T, EL, ER>(self, lhs, rhs)
     }
 
     pub fn zero<T: Numeric>(&mut self) {
@@ -550,4 +619,36 @@ fn partials_line<T: Numeric>(val: T, #[comptime] monoid: Monoid) -> Vector<T, RA
     let mut line = Vector::<T, RA>::cast_from(Monoid::identity::<T>(monoid));
     line.insert(0usize, val);
     line
+}
+
+impl RegisterDataExpand {
+    /// The width of a line, readable as the kernel expands.
+    pub fn vector_size(&self) -> usize {
+        self.vector_size
+    }
+
+    /// Contracted values one step of the rhs brings for one cell, readable as the kernel expands.
+    pub fn contracted_per_step(&self) -> usize {
+        self.contracted_per_step
+    }
+
+    /// Rows in the block, readable as the kernel expands.
+    pub fn mr(&self) -> usize {
+        self.mr
+    }
+
+    /// Lines per row, readable as the kernel expands.
+    pub fn nr(&self) -> usize {
+        self.nr
+    }
+
+    /// How the block's contraction runs, readable as the kernel expands.
+    pub fn config(&self) -> SoftwareMatmul {
+        self.config
+    }
+
+    /// What the block accumulates, readable as the kernel expands.
+    pub fn accumulation(&self) -> Accumulation {
+        self.accumulation
+    }
 }

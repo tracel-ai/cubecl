@@ -93,7 +93,7 @@ fn decoded_for_grid<T: Numeric>(
 ) -> Tile {
     let own = comptime!(operand.placement().space.clone());
     let grid = partition.grid();
-    let fragment = partition.frags.index(0usize).instruction();
+    let fragment = partition.fragment_instruction();
     // A manual-mma sum returned above: this one's fragments are the fragment API's,
     // which load no deeper than their instruction.
     match comptime!(Descent::of(
@@ -154,13 +154,12 @@ fn cmma_fragment_for<T: Numeric>(this: &Tile, #[comptime] out: &Space) -> PlaneT
     let order = this.stage_order();
     let read = comptime!(FragmentRead::new(side, &own, out, order));
     let fragment = this.cmma_fragment::<T>(ident, read.clone());
-    PlaneTile::new_Cmma(CmmaData {
-        fragment: unsafe { fragment.downcast_unchecked::<Held>() },
+    PlaneTile::new_Cmma(CmmaData::holding::<T>(
+        fragment,
         ident,
-        layout: read.layout,
-        shape: comptime!((read.m, read.n)),
-        scratch: ComptimeOption::new_None(),
-    })
+        comptime!(read.layout),
+        comptime!((read.m, read.n)),
+    ))
 }
 
 #[cube]
@@ -422,12 +421,12 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     };
-    let (m, n) = comptime!((d.m, d.n));
+    let (m, n) = comptime!((d.m(), d.n()));
     let k = comptime!(match run {
         true => lhs.placement().space.contracted_extent(out),
-        false => d.k,
+        false => d.k(),
     });
-    let form = comptime!(d.operands.block_scaled());
+    let form = comptime!(d.operands().block_scaled());
     assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, m, n, k);
     assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, m, n, k);
     let steps = lane_run_steps::<EL>(m, n, k);
@@ -558,7 +557,7 @@ pub fn contracted_matrix(
 fn read_col_major(factor: &Tile, #[comptime] window: MatrixLayout) -> comptime_type!(bool) {
     match &factor.kind() {
         TileKind::PlaneTile(t) => match t {
-            PlaneTile::Cmma(d) => comptime!(d.layout == MatrixLayout::ColMajor),
+            PlaneTile::Cmma(d) => comptime!(d.layout() == MatrixLayout::ColMajor),
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
         },
         TileKind::Memory(m) => {

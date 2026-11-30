@@ -235,10 +235,10 @@ fn fragment_of_tile(this: &TileExpand, scope: &Scope, tile: &PlaneTileExpand) ->
 
 /// [`expand_fragment_source`] of a plane's grid of fragments, laid as its first.
 fn fragments_of_partition(scope: &Scope, partition: &PlanePartitionExpand) -> FragmentSource {
-    let first = partition.frags.__expand_index_method(scope, 0usize.into());
+    let (rows, cols) = partition.edges();
     FragmentSource::Fragments {
-        instruction: first.__expand_instruction_method(scope),
-        cell: [partition.rows, partition.cols],
+        instruction: partition.__expand_fragment_instruction_method(scope),
+        cell: [rows, cols],
     }
 }
 

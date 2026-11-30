@@ -8,6 +8,7 @@ use cubecl::{
 };
 
 use super::mma::widths::NA;
+use crate::ops::matmul::leaf::cmma as cmma_leaf;
 use crate::ops::matmul::leaf::laid_fragment_read;
 use crate::*;
 
@@ -17,17 +18,17 @@ use crate::*;
 #[expand(derive(Clone))]
 pub struct CmmaData {
     /// The fragment, kept at [`Held`] and named at the element it holds where it is used.
-    pub fragment: Matrix<Held>,
+    fragment: Matrix<Held>,
     #[cube(comptime)]
-    pub ident: MatrixIdent,
+    ident: MatrixIdent,
     #[cube(comptime)]
-    pub layout: MatrixLayout,
+    layout: MatrixLayout,
     /// The whole MMA tile's `(m, n)`, whatever the role.
     #[cube(comptime)]
-    pub shape: (usize, usize),
+    shape: (usize, usize),
     /// This plane's one-tile window of shared memory the fragment bounces through, at the
     /// fragment's element.
-    pub scratch: ComptimeOption<Raw<SharedSlice>>,
+    scratch: ComptimeOption<Raw<SharedSlice>>,
 }
 
 #[cube]
@@ -50,6 +51,23 @@ impl CmmaData {
         }
     }
 
+    /// A fragment holding `fragment`, a loaded `ident` matrix of the whole MMA tile's `shape`
+    /// opened at `layout`.
+    pub fn holding<T: Numeric>(
+        fragment: Matrix<T>,
+        #[comptime] ident: MatrixIdent,
+        #[comptime] layout: MatrixLayout,
+        #[comptime] shape: (usize, usize),
+    ) -> CmmaData {
+        CmmaData {
+            fragment: unsafe { fragment.downcast_unchecked::<Held>() },
+            ident,
+            layout,
+            shape,
+            scratch: ComptimeOption::new_None(),
+        }
+    }
+
     /// This fragment carrying `scratch`, one tile of shared memory for its plane.
     pub fn with_scratch<T: Numeric>(self, scratch: Shared<[T]>) -> CmmaData {
         CmmaData {
@@ -59,6 +77,31 @@ impl CmmaData {
             shape: comptime!(self.shape),
             scratch: ComptimeOption::new_Some(Raw::<SharedSlice>::of::<T>(scratch)),
         }
+    }
+
+    /// The fragment, named at its element `E`.
+    pub fn fragment<E: Numeric>(&self) -> Matrix<E> {
+        self.fragment.downcast::<E>()
+    }
+
+    /// The layout the fragment was opened with.
+    pub fn layout(&self) -> comptime_type!(MatrixLayout) {
+        comptime!(self.layout)
+    }
+
+    /// The whole MMA tile's `(m, n)`, whatever the role.
+    pub fn shape(&self) -> comptime_type!((usize, usize)) {
+        comptime!(self.shape)
+    }
+
+    /// Tensor-core contraction `self += lhs · rhs`, each factor times its scales.
+    pub fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] out: &Space,
+    ) {
+        cmma_leaf::mma::<A, EL, ER>(self, lhs, rhs, out)
     }
 
     /// Zero the fragment.
@@ -388,6 +431,18 @@ impl CmmaData {
     #[allow(clippy::extra_unused_type_parameters)]
     fn bounced<T: Numeric>(&self, _work: impl FnOnce()) {
         unexpanded!()
+    }
+}
+
+impl CmmaDataExpand {
+    /// The layout the fragment was opened with, readable as the kernel expands.
+    pub fn layout(&self) -> MatrixLayout {
+        self.layout
+    }
+
+    /// The whole MMA tile's `(m, n)`, readable as the kernel expands.
+    pub fn shape(&self) -> (usize, usize) {
+        self.shape
     }
 }
 

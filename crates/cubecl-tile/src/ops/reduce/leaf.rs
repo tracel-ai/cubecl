@@ -16,10 +16,10 @@ pub fn register_data<Acc: Numeric, In: Numeric>(
 ) {
     // Drain the block the way it was built to reduce; the partials fit no other operator.
     comptime!(assert!(
-        acc.accumulation.monoid() == monoid,
+        acc.accumulation().monoid() == monoid,
         "reduce: this accumulator sums under {:?} (stated at `Tile::accumulate`) but is being \
          reduced under {monoid:?}",
-        acc.accumulation.monoid()
+        acc.accumulation().monoid()
     ));
 
     let size!(V) = input.vector_size();
@@ -66,20 +66,21 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     let layout = comptime!(ReduceLayout::new(&in_space, acc_space));
     let total_acc = layout.total_acc;
 
-    let count = comptime!(acc.mr * acc.nr);
+    let count = comptime!(acc.mr() * acc.nr());
     comptime!(assert!(
-        total_acc == count * acc.vector_size,
+        total_acc == count * acc.vector_size(),
         "reduce: RegisterData shape mismatch with accumulator space"
     ));
     let in_view = input.nd_packed::<In, V>(comptime!(Guard::Checked));
-    let data = acc.data.at_mut::<Acc>();
+    let vector_size = comptime!(acc.vector_size());
+    let data = acc.lines_mut::<Acc>();
 
     #[unroll]
     for a in 0..total_acc {
         let acc_coords = Coords::constant(layout.acc_extents.clone()).unravel(comptime!(a as u32));
 
-        let line_idx = comptime!(a / acc.vector_size);
-        let component_idx = comptime!(a % acc.vector_size);
+        let line_idx = comptime!(a / vector_size);
+        let component_idx = comptime!(a % vector_size);
         let seed = data[line_idx].extract(comptime!(component_idx));
 
         let curr_val: Acc = element::<Acc, In, V>(

@@ -65,7 +65,7 @@ pub fn fragment_grid(this: &Tile) -> comptime_type!(((usize, usize), usize, usiz
     let cols = comptime!(this.placement().space.extent_at(edges.col_split));
     match &this.kind() {
         // A grid's own fragments, which a window shorter than them overhangs.
-        TileKind::PlanePartition(p) => comptime!(((p.m_tiles, p.n_tiles), p.rows, p.cols)),
+        TileKind::PlanePartition(p) => comptime!((p.tiles(), p.edges().0, p.edges().1)),
         TileKind::PlaneTile(_) => comptime!(((1, 1), rows, cols)),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)

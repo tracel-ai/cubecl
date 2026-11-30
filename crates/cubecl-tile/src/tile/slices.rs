@@ -109,7 +109,7 @@ fn fragments_slices_per_unit<Served: Numeric>(
     fragment: &MmaData,
 ) -> comptime_type!(usize) {
     let rows = fragment.rows_per_unit::<Served>();
-    comptime!(partition.m_tiles * rows)
+    comptime!(partition.tiles().0 * rows)
 }
 
 #[cube]

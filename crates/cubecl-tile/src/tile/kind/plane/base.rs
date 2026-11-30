@@ -33,7 +33,7 @@ impl PlaneTile {
             PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => {
                 comptime!(Semiring::SumProd)
             }
-            PlaneTile::Registers(d) => comptime!(d.accumulation.semiring("PlaneTile::mma")),
+            PlaneTile::Registers(d) => comptime!(d.accumulation().semiring("PlaneTile::mma")),
         }
     }
 
@@ -70,7 +70,7 @@ impl PlaneTile {
     /// they lie ([`MmaData::reorders_as_a`]).
     pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
         match self {
-            PlaneTile::Mma(data) => match &data.fragment {
+            PlaneTile::Mma(data) => match data.fragment() {
                 MmaFragment::Acc(_) => data.reorders_as_a::<E>(),
                 MmaFragment::Lhs(_)
                 | MmaFragment::Rhs(_)
@@ -85,7 +85,7 @@ impl PlaneTile {
     /// packed codes as they are stored.
     pub fn reads_codes_as_stored(&self) -> comptime_type!(bool) {
         match self {
-            PlaneTile::Mma(data) => comptime!(data.operands.block_scaled().is_some()),
+            PlaneTile::Mma(data) => comptime!(data.operands().block_scaled().is_some()),
             PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
         }
     }
@@ -272,7 +272,7 @@ impl PlaneTile {
     /// The tile's `(m, n)`; only a cmma tile carries it.
     pub fn shape(&self) -> comptime_type!((usize, usize)) {
         match self {
-            PlaneTile::Cmma(d) => comptime!(d.shape),
+            PlaneTile::Cmma(d) => d.shape(),
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
                 panic!("PlaneTile::shape: only a cmma tile states its shape")
             }
@@ -435,22 +435,22 @@ impl PlaneTile {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct PlanePartition {
-    pub frags: Sequence<PlaneTile>,
+    frags: Sequence<PlaneTile>,
     #[cube(comptime)]
-    pub m_tiles: usize,
+    m_tiles: usize,
     #[cube(comptime)]
-    pub n_tiles: usize,
+    n_tiles: usize,
     /// One tile's edges along the window's trailing two dimensions.
     #[cube(comptime)]
-    pub rows: usize,
+    rows: usize,
     #[cube(comptime)]
-    pub cols: usize,
+    cols: usize,
     /// This plane's one-tile window of shared memory that a row-wise op bounces through, at the
     /// element the grid holds.
-    pub scratch: ComptimeOption<Raw<SharedSlice>>,
+    scratch: ComptimeOption<Raw<SharedSlice>>,
     /// How much of this grid the scratch holds.
     #[cube(comptime)]
-    pub held: Scratch,
+    held: Scratch,
 }
 
 #[cube]
@@ -460,11 +460,8 @@ impl PlaneTile {
     pub fn instruction(&self) -> comptime_type!(Instruction) {
         match self {
             PlaneTile::Cmma(_) => comptime!(Instruction::Cmma),
-            PlaneTile::Mma(d) => comptime!(Instruction::Mma {
-                io: d.io,
-                operands: d.operands,
-            }),
-            PlaneTile::Registers(r) => comptime!(Instruction::Registers { config: r.config }),
+            PlaneTile::Mma(d) => d.instruction(),
+            PlaneTile::Registers(r) => comptime!(Instruction::Registers { config: r.config() }),
             PlaneTile::Wgmma(_) => comptime!(Instruction::Wgmma),
         }
     }
@@ -478,10 +475,7 @@ impl PlanePartition {
         let several = comptime!(self.m_tiles * self.n_tiles > 1);
         match self.frags.index(0usize) {
             PlaneTile::Cmma(_) => comptime!(several.then_some(Instruction::Cmma)),
-            PlaneTile::Mma(d) => comptime!(several.then_some(Instruction::Mma {
-                io: d.io,
-                operands: d.operands,
-            })),
+            PlaneTile::Mma(d) => comptime!(several.then_some(d.instruction())),
             PlaneTile::Registers(_) => comptime!(None),
             PlaneTile::Wgmma(_) => comptime!(one_group_accumulator(several)),
         }
@@ -490,6 +484,68 @@ impl PlanePartition {
     /// Whether this grid's tiles are backed by a scratch, the one form that drains through one.
     pub fn takes_scratch(&self) -> comptime_type!(bool) {
         self.frags.index(0usize).takes_scratch()
+    }
+
+    /// A grid of `frags`, `tiles` of them along its rows and columns, each `edges` along the
+    /// window's trailing two dimensions, with no scratch.
+    pub fn new(
+        frags: Sequence<PlaneTile>,
+        #[comptime] tiles: (usize, usize),
+        #[comptime] edges: (usize, usize),
+    ) -> PlanePartition {
+        PlanePartition {
+            frags,
+            m_tiles: tiles.0,
+            n_tiles: tiles.1,
+            rows: edges.0,
+            cols: edges.1,
+            scratch: ComptimeOption::new_None(),
+            held: Scratch::None,
+        }
+    }
+
+    /// This grid's shape over `frags`, each backed by `scratch`, this plane's one-tile window a
+    /// row-wise op bounces through, which holds `held` of the grid.
+    pub fn with_scratch(
+        &self,
+        frags: Sequence<PlaneTile>,
+        scratch: Raw<SharedSlice>,
+        #[comptime] held: Scratch,
+    ) -> PlanePartition {
+        PlanePartition {
+            frags,
+            m_tiles: comptime!(self.m_tiles),
+            n_tiles: comptime!(self.n_tiles),
+            rows: comptime!(self.rows),
+            cols: comptime!(self.cols),
+            scratch: ComptimeOption::new_Some(scratch),
+            held,
+        }
+    }
+
+    /// The grid's tiles, row-major.
+    pub fn fragments(&self) -> &Sequence<PlaneTile> {
+        &self.frags
+    }
+
+    /// The instruction each of the grid's tiles contracts through.
+    pub fn fragment_instruction(&self) -> comptime_type!(Instruction) {
+        self.frags.index(0usize).instruction()
+    }
+
+    /// The grid's `(m_tiles, n_tiles)`.
+    pub fn tiles(&self) -> comptime_type!((usize, usize)) {
+        comptime!((self.m_tiles, self.n_tiles))
+    }
+
+    /// One tile's edges along the window's trailing two dimensions.
+    pub fn edges(&self) -> comptime_type!((usize, usize)) {
+        comptime!((self.rows, self.cols))
+    }
+
+    /// How much of this grid the scratch holds.
+    pub fn held(&self) -> comptime_type!(Scratch) {
+        comptime!(self.held)
     }
 
     /// The `(mi, ni)` tile (a handle clone); comptime indices only.
@@ -946,7 +1002,7 @@ impl PlaneTile {
     /// ([`accumulators_as_a`]).
     fn is_mma_accumulator(&self) -> comptime_type!(bool) {
         match self {
-            PlaneTile::Mma(data) => match &data.fragment {
+            PlaneTile::Mma(data) => match data.fragment() {
                 MmaFragment::Acc(_) => comptime!(true),
                 MmaFragment::Lhs(_)
                 | MmaFragment::Rhs(_)
@@ -1349,8 +1405,8 @@ impl PlanePartition {
 #[cube]
 fn register_slices(block: &RegisterData) -> DimensionSlicesKind {
     comptime!(assert_whole_cells(
-        block.contracted_per_step,
-        block.vector_size,
+        block.contracted_per_step(),
+        block.vector_size(),
         "Tile::along"
     ));
     DimensionSlicesKind::new_Registers(block.clone())
@@ -1596,4 +1652,22 @@ fn fragment_level(window: &Space, frag: (usize, usize), tiles: (usize, usize)) -
          fragment holds whole, and {tiles:?} fragments of {frag:?} cut one of {window:?}"
     );
     Levels::leaf(&leaf).walk(&counts).build().remove(0)
+}
+
+impl PlanePartitionExpand {
+    /// The grid's `(m_tiles, n_tiles)`, readable as the kernel expands.
+    pub fn tiles(&self) -> (usize, usize) {
+        (self.m_tiles, self.n_tiles)
+    }
+
+    /// One tile's edges along the window's trailing two dimensions, readable as the kernel
+    /// expands.
+    pub fn edges(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// How much of this grid the scratch holds, readable as the kernel expands.
+    pub fn held(&self) -> Scratch {
+        self.held
+    }
 }

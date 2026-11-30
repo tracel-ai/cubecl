@@ -6,65 +6,62 @@ use cubecl::prelude::*;
 
 use crate::*;
 
+/// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction.
 #[cube]
-impl MmaData {
-    /// `acc += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
-    /// accumulators its left factor holds ([`PlaneTile::mma`]).
-    pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
-        &mut self,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] k: usize,
-    ) {
-        let m = comptime!(self.m);
-        let n = comptime!(self.n);
-        let io = comptime!(self.io);
-        let operands = comptime!(self.operands);
-        let (lhs_layout, rhs_layout) = comptime!(window_layouts(
-            &lhs.placement().space,
-            &rhs.placement().space
-        ));
-        let load = deep_load(lhs, rhs);
-        let keys = lhs.rhs_keys();
-        let rhs_io = comptime!(MmaIo {
-            rhs_keys: keys,
-            ..io
-        });
-        let a = lhs.mma_operand::<L>(MatrixIdent::A, m, n, k, lhs_layout, io, operands, load);
-        let b = rhs.mma_operand::<R>(MatrixIdent::B, m, n, k, rhs_layout, rhs_io, operands, load);
+pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
+    this: &mut MmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] k: usize,
+) {
+    let m = comptime!(this.m());
+    let n = comptime!(this.n());
+    let io = comptime!(this.io());
+    let operands = comptime!(this.operands());
+    let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+        &lhs.placement().space,
+        &rhs.placement().space
+    ));
+    let load = deep_load(lhs, rhs);
+    let keys = lhs.rhs_keys();
+    let rhs_io = comptime!(MmaIo {
+        rhs_keys: keys,
+        ..io
+    });
+    let a = lhs.mma_operand::<L>(MatrixIdent::A, m, n, k, lhs_layout, io, operands, load);
+    let b = rhs.mma_operand::<R>(MatrixIdent::B, m, n, k, rhs_layout, rhs_io, operands, load);
 
-        match &mut self.fragment {
-            MmaFragment::Acc(acc) => match (&a.fragment, &b.fragment) {
-                (MmaFragment::Lhs(af), MmaFragment::Rhs(bf)) => {
-                    mma_execute::<L, R, A>(af.at::<L>(), bf.at::<R>(), acc.at_mut::<A>(), m, n, k)
-                }
-                (
-                    MmaFragment::LhsBlockScaled(af, a_scales),
-                    MmaFragment::RhsBlockScaled(bf, b_scales),
-                ) => mma_execute_block_scaled::<A>(
-                    af,
-                    a_scales,
-                    bf,
-                    b_scales,
-                    acc.at_mut::<A>(),
-                    operands.block_scaled().expect(
-                        "MmaData::mma: block-scaled fragments are contracted under their form",
-                    ),
-                    m,
-                    n,
-                    k,
-                ),
-                _ => panic!(
-                    "MmaData::mma: operands must carry the Lhs/Rhs roles, both block-scaled or \
-                     neither"
-                ),
-            },
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData::mma: the accumulator must carry the Acc role")
+    match this.fragment_mut() {
+        MmaFragment::Acc(acc) => match (a.fragment(), b.fragment()) {
+            (MmaFragment::Lhs(af), MmaFragment::Rhs(bf)) => {
+                mma_execute::<L, R, A>(af.at::<L>(), bf.at::<R>(), acc.at_mut::<A>(), m, n, k)
             }
+            (
+                MmaFragment::LhsBlockScaled(af, a_scales),
+                MmaFragment::RhsBlockScaled(bf, b_scales),
+            ) => mma_execute_block_scaled::<A>(
+                af,
+                a_scales,
+                bf,
+                b_scales,
+                acc.at_mut::<A>(),
+                operands
+                    .block_scaled()
+                    .expect("MmaData::mma: block-scaled fragments are contracted under their form"),
+                m,
+                n,
+                k,
+            ),
+            _ => panic!(
+                "MmaData::mma: operands must carry the Lhs/Rhs roles, both block-scaled or \
+                     neither"
+            ),
+        },
+        MmaFragment::Lhs(_)
+        | MmaFragment::Rhs(_)
+        | MmaFragment::LhsBlockScaled(..)
+        | MmaFragment::RhsBlockScaled(..) => {
+            panic!("MmaData::mma: the accumulator must carry the Acc role")
         }
     }
 }
@@ -84,7 +81,7 @@ pub fn mma_operand<T: Numeric>(
 ) -> MmaData {
     match &this.kind() {
         TileKind::PlaneTile(tile) => match tile {
-            PlaneTile::Mma(data) => match &data.fragment {
+            PlaneTile::Mma(data) => match data.fragment() {
                 // A left factor held as an accumulator, a run of one.
                 MmaFragment::Acc(_) => accumulator_as_a::<T>(tile, ident, m, n, k, io, operands),
                 MmaFragment::Lhs(_)
@@ -145,11 +142,11 @@ fn grid_as_a<T: Numeric>(
     #[comptime] operands: MmaOperands,
 ) -> MmaData {
     comptime!(assert!(
-        ident == MatrixIdent::A && partition.m_tiles == 1 && layout == MatrixLayout::RowMajor,
+        ident == MatrixIdent::A && partition.tiles().0 == 1 && layout == MatrixLayout::RowMajor,
         "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
          along the contraction, read as the A operand of one instruction"
     ));
-    accumulators_as_a::<T>(&partition.frags, m, n, k, io, operands)
+    accumulators_as_a::<T>(partition.fragments(), m, n, k, io, operands)
 }
 
 /// A new `ident` fragment loaded from the memory window `this` is.

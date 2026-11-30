@@ -99,7 +99,7 @@ impl Descent {
     fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
         match &acc.kind() {
             TileKind::PlanePartition(p) => {
-                Self::of_fragments(acc, lhs, rhs, p.grid(), p.frags.index(0usize).instruction())
+                Self::of_fragments(acc, lhs, rhs, p.grid(), p.fragment_instruction())
             }
             TileKind::PlaneTile(t) => Self::of_fragments(acc, lhs, rhs, None, t.instruction()),
             TileKind::Memory(_)

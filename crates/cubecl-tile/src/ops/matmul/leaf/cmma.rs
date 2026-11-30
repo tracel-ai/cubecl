@@ -9,35 +9,33 @@ use cubecl::{
 use crate::ops::matmul::leaf::Side;
 use crate::*;
 
+/// [`CmmaData::mma`]: `this += lhs · rhs` through the tensor cores.
 #[cube]
-impl CmmaData {
-    /// Tensor-core contraction `self += lhs · rhs`, each factor times its scales.
-    pub fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
-        &self,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] out: &Space,
-    ) {
-        let (a_order, b_order) = (lhs.stage_order(), rhs.stage_order());
-        let a_read = comptime!(FragmentRead::new(
-            Side::Lhs,
-            &lhs.placement().space,
-            out,
-            a_order
-        ));
-        let b_read = comptime!(FragmentRead::new(
-            Side::Rhs,
-            &rhs.placement().space,
-            out,
-            b_order
-        ));
-        cmma::execute(
-            &lhs.cmma_fragment::<EL>(MatrixIdent::A, a_read),
-            &rhs.cmma_fragment::<ER>(MatrixIdent::B, b_read),
-            &self.fragment.downcast::<A>(),
-            &self.fragment.downcast::<A>(),
-        );
-    }
+pub fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
+    this: &CmmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    let (a_order, b_order) = (lhs.stage_order(), rhs.stage_order());
+    let a_read = comptime!(FragmentRead::new(
+        Side::Lhs,
+        &lhs.placement().space,
+        out,
+        a_order
+    ));
+    let b_read = comptime!(FragmentRead::new(
+        Side::Rhs,
+        &rhs.placement().space,
+        out,
+        b_order
+    ));
+    cmma::execute(
+        &lhs.cmma_fragment::<EL>(MatrixIdent::A, a_read),
+        &rhs.cmma_fragment::<ER>(MatrixIdent::B, b_read),
+        &this.fragment::<A>(),
+        &this.fragment::<A>(),
+    );
 }
 
 #[cube]
@@ -65,7 +63,7 @@ pub fn cmma_fragment<E: Numeric>(
 #[cube]
 fn held_fragment<E: Numeric>(this: &Tile, fragment: &CmmaData) -> Matrix<E> {
     this.refuse_factor("PlaneTile::Mma");
-    fragment.fragment.downcast::<E>()
+    fragment.fragment::<E>()
 }
 
 /// A new `ident` fragment holding this factor's window, loaded as `read` says.

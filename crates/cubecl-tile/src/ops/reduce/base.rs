@@ -115,7 +115,7 @@ fn reduce_one_tile_partition<Acc: Numeric, In: Numeric>(
     #[comptime] monoid: Monoid,
 ) {
     comptime!(assert!(
-        p.m_tiles == 1 && p.n_tiles == 1,
+        p.tiles() == (1, 1),
         "reduce_leaf: a multi-tile partition must be contracted at its partition level"
     ));
     let mut t = p.at(0usize, 0usize);

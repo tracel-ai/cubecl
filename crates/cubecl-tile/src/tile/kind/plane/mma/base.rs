@@ -7,6 +7,7 @@ use cubecl::{
 
 use super::block_scaled::*;
 use super::widths::*;
+use crate::ops::matmul::leaf::mma as mma_leaf;
 use crate::ops::matmul::mma_io::LaneVectors;
 use crate::tile::kind::plane::load_matrix::{
     LDMATRIX_ROW_BYTES, PairAxis, along_k, col_major, load_ldmatrix, load_ldmatrix_b8_pair,
@@ -19,20 +20,20 @@ use crate::*;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct MmaData {
-    pub fragment: MmaFragment,
+    fragment: MmaFragment,
     #[cube(comptime)]
-    pub m: usize,
+    m: usize,
     #[cube(comptime)]
-    pub n: usize,
+    n: usize,
     #[cube(comptime)]
-    pub k: usize,
+    k: usize,
     #[cube(comptime)]
     layout: MatrixLayout,
     #[cube(comptime)]
-    pub io: MmaIo,
+    io: MmaIo,
     /// What the instruction's operands are ([`MmaOperands`]).
     #[cube(comptime)]
-    pub operands: MmaOperands,
+    operands: MmaOperands,
 }
 
 /// How a fragment deeper than its instruction loads, which sets the order its registers hold `k`
@@ -73,6 +74,60 @@ pub enum MmaFragment {
 
 #[cube]
 impl MmaData {
+    /// This fragment's registers, in its role.
+    pub fn fragment(&self) -> &MmaFragment {
+        &self.fragment
+    }
+
+    /// This fragment's registers, in its role, to write.
+    pub fn fragment_mut(&mut self) -> &mut MmaFragment {
+        &mut self.fragment
+    }
+
+    /// The instruction's `m`.
+    pub fn m(&self) -> comptime_type!(usize) {
+        comptime!(self.m)
+    }
+
+    /// The instruction's `n`.
+    pub fn n(&self) -> comptime_type!(usize) {
+        comptime!(self.n)
+    }
+
+    /// The fragment's depth along `k`.
+    pub fn k(&self) -> comptime_type!(usize) {
+        comptime!(self.k)
+    }
+
+    /// How the fragment's cells travel between memory and its registers.
+    pub fn io(&self) -> comptime_type!(MmaIo) {
+        comptime!(self.io)
+    }
+
+    /// The form of the instruction's operands.
+    pub fn operands(&self) -> comptime_type!(MmaOperands) {
+        comptime!(self.operands)
+    }
+
+    /// The instruction this fragment contracts through.
+    pub fn instruction(&self) -> comptime_type!(Instruction) {
+        comptime!(Instruction::Mma {
+            io: self.io,
+            operands: self.operands,
+        })
+    }
+
+    /// `self += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
+    /// accumulators its left factor holds ([`PlaneTile::mma`]).
+    pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
+        &mut self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] k: usize,
+    ) {
+        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k)
+    }
+
     /// Allocate an accumulator fragment.
     pub fn acc<T: Numeric>(
         #[comptime] m: usize,
@@ -1857,4 +1912,39 @@ fn read_cast_run<T: Numeric, R: Numeric, W: Size>(
         }
     }
     vector
+}
+
+impl MmaDataExpand {
+    /// The instruction's `m`, readable as the kernel expands.
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    /// The instruction's `n`, readable as the kernel expands.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// The fragment's depth along `k`, readable as the kernel expands.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// How the fragment's cells travel, readable as the kernel expands.
+    pub fn io(&self) -> MmaIo {
+        self.io
+    }
+
+    /// The form of the instruction's operands, readable as the kernel expands.
+    pub fn operands(&self) -> MmaOperands {
+        self.operands
+    }
+
+    /// The instruction this fragment contracts through, readable as the kernel expands.
+    pub fn instruction(&self) -> Instruction {
+        Instruction::Mma {
+            io: self.io,
+            operands: self.operands,
+        }
+    }
 }
