@@ -42,12 +42,7 @@ impl Side {
 }
 
 /// Refuse scales spanning dimensions only the other operand varies over.
-pub fn check_scales_ride(
-    side: Side,
-    scales: &Space,
-    output: &Space,
-    dimensions: MatrixDimensions,
-) {
+pub fn check_scales_ride(side: Side, scales: &Space, output: &Space, dimensions: MatrixDimensions) {
     let group = |range: core::ops::Range<usize>| {
         range
             .filter(|&p| scales.contains(output.dimension_at(p)))
