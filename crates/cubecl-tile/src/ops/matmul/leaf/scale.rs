@@ -14,9 +14,10 @@ impl Side {
     /// The side a factor spanning `own` takes in a contraction into `out`: the rhs is the one
     /// carrying the output's innermost dimension.
     pub fn of(own: &Space, out: &Space) -> Side {
-        match own.contains(out.dimension_at(out.rank() - 1)) {
-            true => Side::Rhs,
-            false => Side::Lhs,
+        if own.contains(out.dimension_at(out.rank() - 1)) {
+            Side::Rhs
+        } else {
+            Side::Lhs
         }
     }
 }

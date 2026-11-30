@@ -184,9 +184,10 @@ pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
         let decoded_in_runs = |packing: Packing, words: bool| !packing.as_stored() && !words;
         let packed_codes =
             decoded_in_runs(lhs_packing, lhs_words) || decoded_in_runs(rhs_packing, rhs_words);
-        match lhs_window && rhs_window && (!(lhs_shared && rhs_shared) || packed_codes) {
-            true => DeepLoad::LaneRuns,
-            false => DeepLoad::Steps,
+        if lhs_window && rhs_window && (!(lhs_shared && rhs_shared) || packed_codes) {
+            DeepLoad::LaneRuns
+        } else {
+            DeepLoad::Steps
         }
     })
 }
@@ -194,16 +195,20 @@ pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
 /// Each factor's window layout: `A` row-major and `B` col-major when its trailing dimension is
 /// contracted, the opposite otherwise.
 pub fn window_layouts(lhs: &Space, rhs: &Space) -> (MatrixLayout, MatrixLayout) {
-    let trailing = |space: &Space| space.dimension_at(space.rank() - 1);
-    let lhs_layout = match rhs.contains(trailing(lhs)) {
-        true => MatrixLayout::RowMajor,
-        false => MatrixLayout::ColMajor,
-    };
-    let rhs_layout = match lhs.contains(trailing(rhs)) {
-        true => MatrixLayout::ColMajor,
-        false => MatrixLayout::RowMajor,
-    };
-    (lhs_layout, rhs_layout)
+    (
+        window_layout(lhs, rhs, [MatrixLayout::RowMajor, MatrixLayout::ColMajor]),
+        window_layout(rhs, lhs, [MatrixLayout::ColMajor, MatrixLayout::RowMajor]),
+    )
+}
+
+/// The layout of a factor spanning `own` against one spanning `other`: the first of `layouts`
+/// where `other` spans its trailing dimension, the contracted one, the second otherwise.
+fn window_layout(own: &Space, other: &Space, layouts: [MatrixLayout; 2]) -> MatrixLayout {
+    if other.contains(own.dimension_at(own.rank() - 1)) {
+        layouts[0]
+    } else {
+        layouts[1]
+    }
 }
 
 #[cfg(test)]

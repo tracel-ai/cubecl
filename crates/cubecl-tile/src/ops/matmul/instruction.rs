@@ -630,7 +630,7 @@ struct Offered {
 /// `e4m3`. The held cells are cast to the values' element, and `e5m2`'s two bits of mantissa are
 /// too coarse for an attention's probabilities. An `A` is a run of them where the target's
 /// registers lay the two alike ([`rereads`]). A run of RDNA4's held cells is one cell deep
-/// ([`deepest_run`]).
+/// ([`deepest_run_of_width`]).
 fn held_run(
     device: &DeviceProperties,
     target: &TargetProperties,
@@ -658,7 +658,7 @@ fn held_run(
         .filter(|s| s.m as usize == held_rows && m.is_multiple_of(held_rows))
         .filter(|s| n.is_multiple_of(s.n as usize))
         .filter(|s| (s.k as usize).is_multiple_of(held_width) && k.is_multiple_of(s.k as usize))
-        .filter(|s| s.k as usize <= deepest_run(held_width))
+        .filter(|s| s.k as usize <= deepest_run_of_width(held_width))
         .filter(|s| rereads(target, [held_rows, held_width], s))
         .collect();
     let depth = runs
@@ -714,7 +714,7 @@ const RDNA_WMMA_WIDTH: usize = 16;
 /// the whole run; its held cells hold a half of each cell's columns instead, so two of them side
 /// by side are not that `A`. There a run is one cell deep, an instruction a cell; elsewhere
 /// (`mma.sync`'s `16 × 8`, whose `A` holds its cells' columns in order) any depth.
-fn deepest_run(held_width: usize) -> usize {
+fn deepest_run_of_width(held_width: usize) -> usize {
     match held_width {
         RDNA_WMMA_WIDTH => held_width,
         _ => usize::MAX,
@@ -1100,7 +1100,7 @@ pub(crate) mod tests {
 
     /// An RDNA4-like device offering `e4m3` products at `16 × 16 × 16` through the manual mma, and
     /// through the fragment API where `cmma` says.
-    fn fp8_device(cmma: bool) -> DeviceProperties {
+    fn fp8_device_with_cmma(cmma: bool) -> DeviceProperties {
         let mut device = plain();
         let fp8 = MmaConfig {
             a_type: E4M3,
@@ -1132,7 +1132,10 @@ pub(crate) mod tests {
     /// where the fragment API's call fills the leaf as well.
     #[test]
     fn an_8_bit_float_sum_takes_the_manual_mma_over_a_whole_leaf_cmma_call() {
-        assert_eq!(fp8_sum(&fp8_device(true), [16, 16, 16]), Some(mma()));
+        assert_eq!(
+            fp8_sum(&fp8_device_with_cmma(true), [16, 16, 16]),
+            Some(mma())
+        );
     }
 
     /// Where only the fragment API multiplies `e4m3`, an `e4m3` sum has no instruction: its cells

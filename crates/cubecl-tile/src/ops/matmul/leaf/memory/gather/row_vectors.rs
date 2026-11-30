@@ -20,6 +20,27 @@ enum RowReads {
     Anchored,
 }
 
+impl RowReads {
+    /// How an lhs of `role` reads its row vectors, where its run along the fastest contracted
+    /// dimension advances by an add or not (`advanceable`).
+    fn of(role: LhsRole, advanceable: bool) -> Self {
+        match role {
+            LhsRole::PerCell => RowReads::PerCell,
+            LhsRole::FreeOfColumn => RowReads::of_advanceable_run(advanceable),
+        }
+    }
+
+    /// How an lhs free of the columns reads its row vectors, where its run advances by an add or
+    /// not (`advanceable`).
+    fn of_advanceable_run(advanceable: bool) -> Self {
+        if advanceable {
+            RowReads::Anchored
+        } else {
+            RowReads::Checked
+        }
+    }
+}
+
 /// The lhs vectors one contracted step reads for an lhs free of the columns.
 #[derive(CubeType)]
 pub struct RowVectors<'a, EL: Numeric, L: Size> {
@@ -38,11 +59,7 @@ pub struct RowVectors<'a, EL: Numeric, L: Size> {
 impl<'a, EL: Numeric, L: Size> RowVectors<'a, EL, L> {
     pub fn new(lhs: &'a Tile, #[comptime] problem: &GatherProblem) -> RowVectors<'a, EL, L> {
         let advanceable = lhs.run_advanceable(problem.block.fastest_dimension());
-        let reads = comptime!(match (problem.lhs, advanceable) {
-            (LhsRole::PerCell, _) => RowReads::PerCell,
-            (LhsRole::FreeOfColumn, false) => RowReads::Checked,
-            (LhsRole::FreeOfColumn, true) => RowReads::Anchored,
-        });
+        let reads = comptime!(RowReads::of(problem.lhs, advanceable));
         let anchored = comptime!(reads == RowReads::Anchored);
         let projection = lhs.projection();
         let rank = comptime!(projection.physical_rank());

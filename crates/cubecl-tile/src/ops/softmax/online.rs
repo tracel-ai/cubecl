@@ -92,9 +92,10 @@ impl<E: Float> OnlineSoftmax<E> {
     pub fn along(score: &Tile, #[comptime] dimension: Dimension) -> OnlineSoftmax<E> {
         let slices = score.slices_per_unit(dimension);
         let slots = comptime!(
-            match slices == score.placement().space.slices_along(dimension) {
-                true => SliceSlots::Every,
-                false => SliceSlots::Held,
+            if slices == score.placement().space.slices_along(dimension) {
+                SliceSlots::Every
+            } else {
+                SliceSlots::Held
             }
         );
         OnlineSoftmax::<E>::empty(slices, dimension, slots)
@@ -147,39 +148,11 @@ impl<E: Float> OnlineSoftmax<E> {
     pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
         let scale = scale * E::cast_from(score.carried_scales().whole());
         let unbiased = bias.is_zero();
-        match comptime!(unbiased) {
-            true => self.step_unbiased(score, scale),
-            false => self.step_biased(score, bias, scale),
+        if comptime!(unbiased) {
+            self.step_unbiased(score, scale)
+        } else {
+            self.step_biased(score, bias, scale)
         }
-    }
-
-    /// [`step`](OnlineSoftmax::step) with a bias read at each cell.
-    fn step_biased(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
-        let mut slices = score.along(self.dimension);
-        slices.scale_add::<E>(scale, bias);
-        let max = self.followed(&slices.maxima::<E>(&self.m));
-        self.exp_minus(&mut slices, E::from_int(1), &max);
-        self.take_in(&slices, &max)
-    }
-
-    /// [`step`](OnlineSoftmax::step) with no bias. `scale` is positive, so the raw scores' max
-    /// scales to the scaled scores' max.
-    fn step_unbiased(&mut self, score: &Tile, scale: E) -> Rescale<E> {
-        let mut slices = score.along(self.dimension);
-        let mut floor = Array::<E>::new(self.slices);
-        #[unroll]
-        for i in 0..self.slices {
-            floor[i] = E::min_value();
-        }
-        let raw = slices.maxima::<E>(&floor);
-        let mut max = Array::<E>::new(self.slices);
-        #[unroll]
-        for i in 0..self.slices {
-            max[i] = self.m[i].max(raw[i] * scale);
-        }
-        let max = self.followed(&max);
-        self.exp_minus(&mut slices, scale, &max);
-        self.take_in(&slices, &max)
     }
 
     /// What this plane's sum against the values is multiplied by once its last block is taken in:
@@ -208,22 +181,6 @@ impl<E: Float> OnlineSoftmax<E> {
         } else {
             self.merged_normalizer(plane.coord(dimension), planes)
         }
-    }
-
-    /// Merge this state with those of the `planes` planes, this one at `plane`, that took in other
-    /// parts of the same slices: every plane leaves holding the merged max and sum. Returns each
-    /// slice's `exp(max before − max after)`. The first unit of each plane writes its maxima, and
-    /// then its corrected sums beside them rather than over them, so the cube meets once before
-    /// each read and never to let a read finish before a write.
-    fn merge_planes(&mut self, plane: usize, #[comptime] planes: usize) -> Array<E> {
-        self.refuse_merging("OnlineSoftmax::normalizer");
-        let slices = self.slices;
-        let mut maxima = Shared::<[E]>::new_slice(comptime!(planes * slices));
-        let mut sums = Shared::<[E]>::new_slice(comptime!(planes * slices));
-        let writes = UNIT_POS_PLANE == 0;
-        let own = plane * slices;
-        let max = self.merged_max(&mut maxima, writes, own, planes);
-        self.merge_sums(&mut sums, &max, writes, own, planes)
     }
 
     /// Every slice's running max and sum as they stand, copied out: nothing is divided and the
@@ -272,6 +229,66 @@ impl<E: Float> OnlineSoftmax<E> {
         }))
     }
 
+    /// Each slice's `1 / l`, what its sum of probabilities times values is normalized by; zero
+    /// for a slice whose every cell was masked.
+    pub fn recip_l(&self) -> Array<E> {
+        let mut recip = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            let live = self.l[i] > E::from_int(0);
+            recip[i] = select(live, self.l[i].recip(), E::from_int(0));
+        }
+        recip
+    }
+}
+
+#[cube]
+impl<E: Float> OnlineSoftmax<E> {
+    /// [`step`](OnlineSoftmax::step) with a bias read at each cell.
+    fn step_biased(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
+        let mut slices = score.along(self.dimension);
+        slices.scale_add::<E>(scale, bias);
+        let max = self.followed(&slices.maxima::<E>(&self.m));
+        self.exp_minus(&mut slices, E::from_int(1), &max);
+        self.take_in(&slices, &max)
+    }
+
+    /// [`step`](OnlineSoftmax::step) with no bias. `scale` is positive, so the raw scores' max
+    /// scales to the scaled scores' max.
+    fn step_unbiased(&mut self, score: &Tile, scale: E) -> Rescale<E> {
+        let mut slices = score.along(self.dimension);
+        let mut floor = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            floor[i] = E::min_value();
+        }
+        let raw = slices.maxima::<E>(&floor);
+        let mut max = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            max[i] = self.m[i].max(raw[i] * scale);
+        }
+        let max = self.followed(&max);
+        self.exp_minus(&mut slices, scale, &max);
+        self.take_in(&slices, &max)
+    }
+
+    /// Merge this state with those of the `planes` planes, this one at `plane`, that took in other
+    /// parts of the same slices: every plane leaves holding the merged max and sum. Returns each
+    /// slice's `exp(max before − max after)`. The first unit of each plane writes its maxima, and
+    /// then its corrected sums beside them rather than over them, so the cube meets once before
+    /// each read and never to let a read finish before a write.
+    fn merge_planes(&mut self, plane: usize, #[comptime] planes: usize) -> Array<E> {
+        self.refuse_merging("OnlineSoftmax::normalizer");
+        let slices = self.slices;
+        let mut maxima = Shared::<[E]>::new_slice(comptime!(planes * slices));
+        let mut sums = Shared::<[E]>::new_slice(comptime!(planes * slices));
+        let writes = UNIT_POS_PLANE == 0;
+        let own = plane * slices;
+        let max = self.merged_max(&mut maxima, writes, own, planes);
+        self.merge_sums(&mut sums, &max, writes, own, planes)
+    }
+
     /// [`store_logsumexp`](OnlineSoftmax::store_logsumexp)'s write, as tracing writes it inside
     /// the op.
     #[allow(
@@ -292,18 +309,6 @@ impl<E: Float> OnlineSoftmax<E> {
                 .along(self.dimension)
                 .store_held::<E>(&values, logsumexp);
         }
-    }
-
-    /// Each slice's `1 / l`, what its sum of probabilities times values is normalized by; zero
-    /// for a slice whose every cell was masked.
-    pub fn recip_l(&self) -> Array<E> {
-        let mut recip = Array::<E>::new(self.slices);
-        #[unroll]
-        for i in 0..self.slices {
-            let live = self.l[i] > E::from_int(0);
-            recip[i] = select(live, self.l[i].recip(), E::from_int(0));
-        }
-        recip
     }
 
     /// `slices[i, s] = exp(slices[i, s] · scale − max[i])`, zero along a slice whose max is

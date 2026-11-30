@@ -186,10 +186,11 @@ impl StepCost {
     /// ([`Instruction::widest_line`]).
     fn drained(call: ShapedInstruction, target: &TargetProperties, sum: ElemType) -> Self {
         Self {
-            bounced_cell: call
-                .instruction
-                .hides_cell_positions(target)
-                .then_some(call.cell()),
+            bounced_cell: if call.instruction.hides_cell_positions(target) {
+                Some(call.cell())
+            } else {
+                None
+            },
             widest_line: call.instruction.widest_line(target, call.cell(), sum),
         }
     }
@@ -199,7 +200,11 @@ impl StepCost {
     /// through it, a call's cell at a time, wherever its cells' positions are stated.
     fn rescaled(call: ShapedInstruction) -> Self {
         Self {
-            bounced_cell: call.instruction.takes_scratch().then_some(call.cell()),
+            bounced_cell: if call.instruction.takes_scratch() {
+                Some(call.cell())
+            } else {
+                None
+            },
             widest_line: [1, 1],
         }
     }
