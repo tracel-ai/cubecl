@@ -124,7 +124,7 @@ fn read_packed_line<O: Float, W: Size>(
     let words_per_line = comptime!(width / fields);
     let size!(NF) = fields;
     let mem = window.mem("Tile::decoded");
-    let looks_up = mem.codebook.present();
+    let looks_up = mem.codebook().present();
     let scaled = window.carried_scales().scaled();
     let words = window.nd_words::<Const<1>>(guard);
     // The row's coordinates, every dimension but the innermost; then where the line starts along
@@ -228,7 +228,7 @@ fn insert_entries<W: Size, NF: Size>(
     let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
     #[unroll]
     for j in 0..fields {
-        values.insert(w * fields + j, mem.codebook.entry(indices.extract(j)));
+        values.insert(w * fields + j, mem.codebook().entry(indices.extract(j)));
     }
 }
 

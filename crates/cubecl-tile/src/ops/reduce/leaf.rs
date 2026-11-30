@@ -146,7 +146,7 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
     let layout = comptime!(ReduceLayout::new(&in_space, acc_space));
     let total_acc = layout.total_acc;
 
-    let ws = comptime!(acc.store.vector_size());
+    let ws = comptime!(acc.store().vector_size());
     // Preserve the native store width: retyping it as another vector width cannot lower on WGSL.
     let size!(W) = ws;
     comptime!(assert!(

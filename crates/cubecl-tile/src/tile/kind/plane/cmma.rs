@@ -126,7 +126,7 @@ impl CmmaData {
              unpack a packed source as it reads; contract it, which lands it, or decode it into a \
              stage (`stage.dequantize_from(&w.mul(&scales))`)"
         ));
-        let laid = comptime!(laid_fragment_read(self.ident, space, mem.layout.order));
+        let laid = comptime!(laid_fragment_read(self.ident, space, mem.layout().order));
         let row = comptime!(laid.map_or(row, |(_, row)| row));
         let stride = mem.row_stride_at(row);
         match comptime!((self.ident, laid)) {
@@ -212,7 +212,7 @@ impl CmmaData {
     ) {
         let scratch = self.scratch_slot::<T>();
         let (m, n) = comptime!(self.shape);
-        let width = comptime!(mem.store.vector_size());
+        let width = comptime!(mem.store().vector_size());
         comptime!(assert!(
             n.is_multiple_of(width),
             "CmmaData::add_from_scratch: the store's lines ({width}) should divide the \
@@ -316,11 +316,11 @@ impl CmmaData {
     /// Drain this fragment into `mem`, whose window lies over `space`, the way
     /// [`FragmentDrain::of`] picks for the destination.
     pub fn drain_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] space: &Space) {
-        let addressed = mem.store.addressed();
-        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size()));
+        let addressed = mem.store().addressed();
+        let lines = self.cell_lines::<T>(comptime!(mem.store().vector_size()));
         let from_registers = comptime!(lines.is_some());
         match comptime!(FragmentDrain::of(
-            &mem.access,
+            &mem.access(),
             addressed,
             true,
             from_registers
@@ -340,13 +340,13 @@ impl CmmaData {
         mem: &mut Memory,
         #[comptime] space: &Space,
     ) {
-        let addressed = mem.store.addressed();
+        let addressed = mem.store().addressed();
         let (m, n) = comptime!(self.shape);
         let in_place = casts_in_place::<T, Out>(m, n);
-        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size()));
+        let lines = self.cell_lines::<T>(comptime!(mem.store().vector_size()));
         let from_registers = comptime!(lines.is_some());
         match comptime!(FragmentDrain::of(
-            &mem.access,
+            &mem.access(),
             addressed,
             in_place,
             from_registers

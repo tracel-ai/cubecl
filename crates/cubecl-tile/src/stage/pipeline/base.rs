@@ -492,8 +492,8 @@ fn stage_fetched_lines(
     #[comptime] bits: usize,
     #[comptime] width: usize,
 ) -> comptime_type!(Option<(usize, usize)>) {
-    let order = comptime!(stage.layout.order);
-    let fill = comptime!(stage.access.copy.clone());
+    let order = comptime!(stage.layout().order);
+    let fill = comptime!(stage.access().copy.clone());
     comptime!(match order {
         StageOrder::AsSource => None,
         order => RunBlocks::new(space, order, width, bits, &fill)

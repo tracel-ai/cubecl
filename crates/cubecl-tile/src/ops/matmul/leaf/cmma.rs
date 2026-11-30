@@ -339,7 +339,7 @@ pub fn load_into<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] out:
 #[cube]
 fn load_from_shared<E: Numeric>(m: &Memory, frag: &mut Matrix<E>, #[comptime] cols: u32) {
     comptime!(assert!(
-        m.address == AddressSpace::Shared,
+        m.address() == AddressSpace::Shared,
         "mma: a fragment loads from a shared window"
     ));
     cmma::load(frag, m.window_slice::<E>(), cols)

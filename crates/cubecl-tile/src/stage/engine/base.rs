@@ -35,7 +35,7 @@ pub fn move_lines<I2: Numeric, W: Size>(
 /// readers.
 #[cube]
 pub fn load_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
-    match comptime!(src.access.delivery.landing()) {
+    match comptime!(src.access().delivery.landing()) {
         Landing::OnReturn => fill_from::<T>(dest, src, space),
         Landing::Arrivals => load_on_arrivals::<T>(dest, src, space),
         Landing::Bytes => comptime!(panic!(
@@ -52,7 +52,7 @@ fn load_on_arrivals<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] spa
     // The wait is the cube's: a stage one plane fills on its own would leave the
     // others' arrivals missing.
     comptime!(assert!(
-        dest.access.copy.copied_within() == ComputeScope::Cube,
+        dest.access().copy.copied_within() == ComputeScope::Cube,
         "Tile::copy_from: an async copy into a stage should wait on a barrier the whole \
          cube arrives at, and this stage is filled by one plane"
     ));

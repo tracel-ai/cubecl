@@ -279,7 +279,7 @@ impl Memory {
     /// The `count` cells of this window in order, every unit of its holder reading them all: a
     /// window holding one value a slice of something else, as the rows of a softmax.
     pub fn cells<E: Float>(&self, #[comptime] count: usize) -> Array<E> {
-        let width = comptime!(self.store.vector_size());
+        let width = comptime!(self.store().vector_size());
         comptime!(assert!(
             width == 1,
             "Tile::cells reads one value a load, and this window loads {width}"
@@ -302,7 +302,7 @@ impl Memory {
         #[comptime] count: usize,
         #[comptime] holder: ComputeScope,
     ) {
-        let width = comptime!(self.store.vector_size());
+        let width = comptime!(self.store().vector_size());
         comptime!(assert!(
             width == 1,
             "Tile::set_cells reads one value a load, and this window loads {width}"

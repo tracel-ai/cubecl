@@ -210,20 +210,20 @@ pub fn separable_physical_tap_in_bounds(
 /// filled from.
 #[cube]
 fn window_tap_in_bounds(data: &Memory, pos: &CoordsDyn, #[comptime] dimension: Dimension) -> bool {
-    let projection = comptime!(data.projection.clone());
+    let projection = comptime!(data.projection().clone());
     if !projection.addresses(dimension) {
         true.runtime()
     } else {
         #[comptime]
-        match &data.source_window {
+        match &data.source_window() {
             ComptimeOption::Some(source) => source.axes_in_bounds(
-                &data.window.origin,
+                &data.window().origin,
                 pos,
                 projection.carriers(dimension).to_vec(),
             ),
-            ComptimeOption::None => match comptime!(data.address) {
+            ComptimeOption::None => match comptime!(data.address()) {
                 AddressSpace::Global => data
-                    .window
+                    .window()
                     .axes_in_bounds(pos, projection.carriers(dimension).to_vec()),
                 AddressSpace::Shared => true.runtime(),
             },

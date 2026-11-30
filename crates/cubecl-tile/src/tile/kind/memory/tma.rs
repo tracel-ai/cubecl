@@ -110,16 +110,16 @@ impl TmaData {
         // swizzled; the launch built the descriptor off the same answer
         // (`StageStorage::tma_swizzle`).
         comptime!(
-            dst.layout
+            dst.layout()
                 .rows
                 .tma_swizzle()
                 .unwrap_or_else(|why| panic!("TmaData::stage_into: a TMA box cannot land {why}"))
         );
         // A packed stage holds the words the box moves, which the descriptor names at `T`.
-        match comptime!(dst.store.packing()) {
+        match comptime!(dst.store().packing()) {
             Packing::Plain | Packing::Words { .. } => self.view::<T>().tensor_map_load(
                 barrier,
-                dst.store.buffer_mut::<T>(),
+                dst.store_mut().buffer_mut::<T>(),
                 self.pos.clone(),
             ),
             Packing::Packed { .. } => self.load_words::<T>(dst, barrier),
@@ -134,11 +134,11 @@ impl TmaData {
     pub fn store_from<T: Numeric>(&self, src: &Memory) {
         comptime!(assert!(self.writable, "TmaData::store_from: {READ_ONLY}"));
         comptime!(assert!(
-            src.address == AddressSpace::Shared,
+            src.address() == AddressSpace::Shared,
             "TmaData::store_from: a tensor map bulk-copies out of shared memory only"
         ));
         comptime!(
-            src.layout
+            src.layout()
                 .rows
                 .assert_in_order("TmaData::store_from", "a descriptor stores a box dense")
         );
@@ -153,10 +153,10 @@ impl TmaData {
     /// Issue the store of `src` into this box and wait until the engine has read it.
     fn store_box<T: Numeric>(&self, src: &Memory) {
         // As `stage_into`: a packed stage holds words the descriptor names at `T`.
-        match comptime!(src.store.packing()) {
+        match comptime!(src.store().packing()) {
             Packing::Plain | Packing::Words { .. } => self
                 .view::<T>()
-                .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
+                .tensor_map_store(src.store().buffer::<T>(), self.pos.clone())
                 .wait(),
             Packing::Packed { .. } => self.store_words::<T>(src),
         }
@@ -164,7 +164,11 @@ impl TmaData {
 
     /// Issue the load of the words a packed `dst` holds, named at `T` by the descriptor.
     fn load_words<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
-        let words = unsafe { dst.store.buffer_mut::<u32>().downcast_mut_unchecked::<T>() };
+        let words = unsafe {
+            dst.store_mut()
+                .buffer_mut::<u32>()
+                .downcast_mut_unchecked::<T>()
+        };
         self.view::<T>()
             .tensor_map_load(barrier, words, self.pos.clone())
     }
@@ -172,7 +176,7 @@ impl TmaData {
     /// Issue the store of the words a packed `src` holds, named at `T` by the descriptor, and
     /// wait until the engine has read them.
     fn store_words<T: Numeric>(&self, src: &Memory) {
-        let words = unsafe { src.store.buffer::<u32>().downcast_unchecked::<T>() };
+        let words = unsafe { src.store().buffer::<u32>().downcast_unchecked::<T>() };
         self.view::<T>()
             .tensor_map_store(words, self.pos.clone())
             .wait()

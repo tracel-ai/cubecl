@@ -37,7 +37,7 @@ pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until:
 pub fn read_page_entry(this: &Tile, region: &Region) -> PageEntry {
     let cut = this.at(region);
     match &cut.kind() {
-        TileKind::Memory(g) => g.layout.pinned_entry(),
+        TileKind::Memory(g) => g.layout().pinned_entry(),
         TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_)

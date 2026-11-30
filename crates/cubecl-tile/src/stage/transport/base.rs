@@ -171,38 +171,38 @@ impl TransportKind {
 /// its readers.
 #[cube]
 pub fn fill_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
-    let size!(W) = comptime!(dest.store.vector_size());
+    let size!(W) = comptime!(dest.store().vector_size());
     // A gathered stage records where it read from: nothing in the staged window says which taps
     // took the boundary value.
     #[comptime]
-    match &mut dest.source_window {
-        ComptimeOption::Some(source) => record_source_window(source, &src.window),
+    match dest.source_window_mut() {
+        ComptimeOption::Some(source) => record_source_window(source, src.window()),
         ComptimeOption::None => {}
     }
-    let addressed = dest.store.addressed();
-    let src_addressed = src.store.addressed();
+    let addressed = dest.store().addressed();
+    let src_addressed = src.store().addressed();
     let transport = comptime!(TransportKind::new(
         StoreForm {
-            packing: dest.store.packing(),
-            vector_size: dest.store.vector_size(),
-            gathered: !dest.projection.is_direct(),
-            overlaps: dest.projection.composition() != Composition::Disjoint,
-            masks: dest.access.overhang.masks(),
+            packing: dest.store().packing(),
+            vector_size: dest.store().vector_size(),
+            gathered: !dest.projection().is_direct(),
+            overlaps: dest.projection().composition() != Composition::Disjoint,
+            masks: dest.access().overhang.masks(),
             addressed,
-            delivery: dest.access.delivery,
-            order: dest.layout.order,
+            delivery: dest.access().delivery,
+            order: dest.layout().order,
         },
         StoreForm {
-            packing: src.store.packing(),
-            vector_size: src.store.vector_size(),
-            gathered: !src.projection.is_direct(),
-            overlaps: src.projection.composition() != Composition::Disjoint,
-            masks: src.access.overhang.masks(),
+            packing: src.store().packing(),
+            vector_size: src.store().vector_size(),
+            gathered: !src.projection().is_direct(),
+            overlaps: src.projection().composition() != Composition::Disjoint,
+            masks: src.access().overhang.masks(),
             addressed: src_addressed,
-            delivery: src.access.delivery,
-            order: src.layout.order,
+            delivery: src.access().delivery,
+            order: src.layout().order,
         },
-        &dest.access,
+        &dest.access(),
         space
     ));
     match transport {
@@ -224,7 +224,7 @@ fn record_source_window(source: &mut SourceWindow, window: &Window) {
 /// [`fill_from`] of a packed stage: its words, straight, at their physical width.
 #[cube]
 fn fill_packed_words(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
-    let size!(WP) = comptime!(dest.store.packing().physical(dest.store.vector_size()));
+    let size!(WP) = comptime!(dest.store().packing().physical(dest.store().vector_size()));
     dest.fill_straight::<u32, WP>(src, space);
 }
 
@@ -235,7 +235,7 @@ fn fill_transposed_at_source_width<T: Numeric>(
     src: &Memory,
     #[comptime] space: &Space,
 ) {
-    let size!(SW) = comptime!(src.store.vector_size());
+    let size!(SW) = comptime!(src.store().vector_size());
     dest.fill_transposed::<T, SW>(src, space);
 }
 

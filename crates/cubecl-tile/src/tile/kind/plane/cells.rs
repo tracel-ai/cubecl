@@ -179,7 +179,7 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     #[comptime] layout: MatrixLayout,
     #[comptime] space: &Space,
 ) {
-    let width = comptime!(mem.store.vector_size());
+    let width = comptime!(mem.store().vector_size());
     let lanes = comptime::target_properties()
         .comptime()
         .mma

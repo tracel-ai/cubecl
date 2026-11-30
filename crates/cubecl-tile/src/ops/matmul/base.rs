@@ -561,7 +561,7 @@ fn read_col_major(factor: &Tile, #[comptime] window: MatrixLayout) -> comptime_t
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
         },
         TileKind::Memory(m) => {
-            comptime!(m.address == AddressSpace::Shared && window == MatrixLayout::ColMajor)
+            comptime!(m.address() == AddressSpace::Shared && window == MatrixLayout::ColMajor)
         }
         TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)

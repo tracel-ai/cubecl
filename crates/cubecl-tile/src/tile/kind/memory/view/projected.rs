@@ -71,7 +71,7 @@ pub fn nd_mut<T: Numeric, W: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<T, W
     let space = comptime!(this.placement().space.clone());
     let g = this.mem_mut("nd_mut");
     comptime!(assert!(
-        g.projection.composition() != Composition::Overlapping,
+        g.projection().composition() != Composition::Overlapping,
         "Tile::nd_mut: an overlapping operand aliases under a write"
     ));
     let layout = g.dimension_projection(&space);
@@ -124,7 +124,7 @@ pub fn nd_words_mut<WP: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<u32, WP>,
     let space = comptime!(this.placement().space.clone());
     let g = this.mem_mut("nd_words_mut");
     comptime!(assert!(
-        g.projection.composition() != Composition::Overlapping,
+        g.projection().composition() != Composition::Overlapping,
         "Tile::nd_words_mut: an overlapping operand aliases under a write"
     ));
     let layout = g.dimension_projection(&space);
@@ -136,9 +136,9 @@ pub fn guard_provable(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
         TileKind::Memory(data) => {
             comptime!(
-                !data.window.boundaries.contains(&Some(Boundary::Clamp))
-                    && !data.projection.has_negative_scale()
-                    && data.projection.digit_dimensions().is_empty()
+                !data.window().boundaries.contains(&Some(Boundary::Clamp))
+                    && !data.projection().has_negative_scale()
+                    && data.projection().digit_dimensions().is_empty()
             )
         }
         TileKind::PlaneTile(_)
@@ -154,9 +154,9 @@ pub fn run_advanceable(this: &Tile, #[comptime] dimension: Dimension) -> comptim
     match &this.kind() {
         TileKind::Memory(data) => {
             comptime!(
-                matches!(data.store.packing(), Packing::Plain)
-                    && !data.window.boundaries.contains(&Some(Boundary::Clamp))
-                    && data.projection.advances_forward_by_add(dimension)
+                matches!(data.store().packing(), Packing::Plain)
+                    && !data.window().boundaries.contains(&Some(Boundary::Clamp))
+                    && data.projection().advances_forward_by_add(dimension)
             )
         }
         TileKind::PlaneTile(_)
@@ -218,7 +218,7 @@ pub fn nd_split<T: Numeric, W: Size>(this: &Tile) -> Gathered<'_, T, W> {
                 g.physical_box(),
                 comptime!(Guard::Checked),
             ),
-            comptime!(g.projection.physical_rank()),
+            comptime!(g.projection().physical_rank()),
         ),
         TileKind::Procedural(_) | TileKind::Lines(_) => Gathered::new(
             dimension_projection(

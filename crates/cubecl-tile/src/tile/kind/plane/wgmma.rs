@@ -111,10 +111,10 @@ impl WgmmaData {
         #[comptime] space: &Space,
     ) {
         comptime!(assert!(
-            mem.store.vector_size() == 1,
+            mem.store().vector_size() == 1,
             "WgmmaData: an accumulator drained cell by cell writes one element at a time, and \
              its destination is bound {} wide; bind it one element wide",
-            mem.store.vector_size()
+            mem.store().vector_size()
         ));
         let acc = self.acc.downcast::<T>().wait();
         let unit = ComputeScope::unit(ComputeScope::MMA_PLANE_GROUP) as u32;
@@ -179,7 +179,7 @@ fn descriptor<E: Numeric>(
 ) -> MatrixDescriptor<E> {
     let elem_size = E::size().comptime();
     let mem = tile.mem("wgmma");
-    let swizzle = comptime!(stage_swizzle(&mem.layout.rows));
+    let swizzle = comptime!(stage_swizzle(&mem.layout().rows));
     let row = swizzle.width() / elem_size;
     comptime!(assert!(
         k <= row,

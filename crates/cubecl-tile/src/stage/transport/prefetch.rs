@@ -20,7 +20,7 @@ impl Memory {
     #[allow(dead_code)] // Reached through its expand, from `turns` and `fetched_scalars`.
     fn known_turns(&self) -> comptime_type!(Option<usize>) {
         let stage_lines = self.stage_lines().constant();
-        let fill = comptime!(self.access.copy.clone());
+        let fill = comptime!(self.access().copy.clone());
         comptime!(stage_lines.and_then(|lines| fill.copy_turns(lines as usize)))
     }
 
@@ -37,7 +37,7 @@ impl Memory {
     #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
     pub fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         let turns = self.known_turns();
-        comptime!(turns.map(|turns| turns * self.store.vector_size()))
+        comptime!(turns.map(|turns| turns * self.store().vector_size()))
     }
 
     /// Whether this stage is filled from `src` by copying its lines as they lie, each unit's share
@@ -47,21 +47,21 @@ impl Memory {
         let turns = self.known_turns();
         comptime!(
             turns.is_some()
-                && self.layout.order == StageOrder::AsSource
-                && self.store.packing().as_stored()
-                && src.store.packing().as_stored()
-                && self.access.whole
-                && !self.access.overhang.masks()
-                && self.access.write == Write::Replace
-                && self.store.vector_size() == src.store.vector_size()
-                && self.projection.is_direct()
-                && src.projection.is_direct()
+                && self.layout().order == StageOrder::AsSource
+                && self.store().packing().as_stored()
+                && src.store().packing().as_stored()
+                && self.access().whole
+                && !self.access().overhang.masks()
+                && self.access().write == Write::Replace
+                && self.store().vector_size() == src.store().vector_size()
+                && self.projection().is_direct()
+                && src.projection().is_direct()
         )
     }
 
     /// This stage's line count.
     pub fn stage_lines(&self) -> usize {
-        let shape = self.layout.physical_shape.clone();
+        let shape = self.layout().physical_shape.clone();
         let plen = shape.len().comptime();
         shape
             .product(comptime!((0..plen).collect::<Vec<_>>()))
@@ -84,17 +84,17 @@ impl Memory {
             "Memory::fetch_straight: only a plain, direct, whole stage of a known share, filled \
              at its source's width, should be fetched into registers"
         ));
-        let w = comptime!(self.store.vector_size());
+        let w = comptime!(self.store().vector_size());
         let fetched_width = W::value();
         comptime!(assert_eq!(
             fetched_width, w,
             "Memory::fetch_straight: registers of one width fetch a stage of another"
         ));
-        let check = comptime!(src.access.overhang.masks());
+        let check = comptime!(src.access().overhang.masks());
         comptime!(fill_extent(space, w, w, check));
-        let layout = self.layout.clone();
+        let layout = self.layout().clone();
         let turns = self.turns();
-        let lines = Walk::copy(&comptime!(self.access.copy.clone()), self.stage_lines());
+        let lines = Walk::copy(&comptime!(self.access().copy.clone()), self.stage_lines());
         let s = src.edged(
             src.window_view_storage::<T, W>(comptime!(Guard::Checked)),
             check,
@@ -118,8 +118,8 @@ impl Memory {
     #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
     pub fn store_fetched<T: Numeric, W: Size>(&mut self, fetched: &Array<Vector<T, W>>) {
         let turns = self.turns();
-        let lines = Walk::copy(&comptime!(self.access.copy.clone()), self.stage_lines());
-        let layout = self.layout.clone();
+        let lines = Walk::copy(&comptime!(self.access().copy.clone()), self.stage_lines());
+        let layout = self.layout().clone();
         let d = self.lines_storage_mut::<T, W>();
         #[unroll]
         for t in 0..turns {

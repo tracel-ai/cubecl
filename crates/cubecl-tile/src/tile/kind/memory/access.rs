@@ -17,7 +17,7 @@ use crate::*;
 #[cube]
 pub fn view<T: Numeric, W: Size>(this: &Tile) -> View<'_, Vector<T, W>, CoordsDyn> {
     let g = this.mem("view");
-    if comptime!(!g.store.packing().as_stored()) {
+    if comptime!(!g.store().packing().as_stored()) {
         panic!(
             "Tile::view: a packed tile only serves values its read unpacks (Tile::copy_from, \
              Tile::matrix_packed)"
@@ -40,7 +40,7 @@ pub fn fetched_scalars(this: &Tile) -> comptime_type!(Option<usize>) {
 
 #[cube]
 pub fn free_stage(this: &Tile) {
-    this.mem("free_stage").store.free();
+    this.mem("free_stage").store().free();
     this.free_scales();
 }
 
@@ -60,7 +60,7 @@ pub fn store_fetched<T: Numeric, W: Size>(this: &mut Tile, fetched: &Array<Vecto
 pub fn view_mut<T: Numeric, W: Size>(this: &mut Tile) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
     let g = this.mem_mut("view_mut");
     comptime!({
-        if !g.store.packing().as_stored() {
+        if !g.store().packing().as_stored() {
             panic!("Tile::view_mut: a packed tile's words are not the values a write means")
         }
     });
@@ -70,20 +70,6 @@ pub fn view_mut<T: Numeric, W: Size>(this: &mut Tile) -> ViewMut<'_, Vector<T, W
 
 #[cube]
 impl Memory {
-    /// State what the accumulation being lowered starts from.
-    pub fn set_init_from(&mut self, #[comptime] init_from: InitFrom) {
-        comptime!({
-            self.init_from = init_from;
-        });
-    }
-
-    /// State how a contraction into this window runs.
-    pub fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
-        comptime!({
-            self.contraction = Some(contraction);
-        });
-    }
-
     /// Zero this window; a checked window skips cells past the logical bound.
     pub fn zero<T: Numeric>(&mut self) {
         self.init::<T>(T::from_int(0));
@@ -91,7 +77,7 @@ impl Memory {
 
     /// Initialize this window with `val`; a checked window skips cells past the logical bound.
     pub fn init<T: Numeric>(&mut self, val: T) {
-        let size!(W) = comptime!(self.store.vector_size());
+        let size!(W) = comptime!(self.store().vector_size());
         let mut d = self.flat_mut::<T, W>();
         let total = d.shape();
         for i in 0..total {
@@ -104,7 +90,7 @@ impl Memory {
     /// would; a field as wide as its word takes the same either way, so it is staged decoded, as
     /// the values a reader asks for, which a matrix fragment can load where words it cannot.
     pub fn stage_element(&self) -> comptime_type!(StageElement) {
-        comptime!(match self.store.packing() {
+        comptime!(match self.store().packing() {
             Packing::Plain | Packing::Words { .. } => StageElement::Served,
             Packing::Packed { field } if field.per_word() == 1 => StageElement::Decoded,
             Packing::Packed { .. } => StageElement::Stored,
@@ -113,39 +99,35 @@ impl Memory {
 
     /// How this store's values sit in memory, as stated at construction.
     pub fn packing(&self) -> comptime_type!(Packing) {
-        comptime!(self.store.packing())
+        comptime!(self.store().packing())
     }
 
     /// This buffer's byte length: the transaction count a TMA fill into it lands.
     pub fn size_bytes<T: Numeric>(&self) -> u32 {
-        let wp = comptime!(self.store.packing().physical(self.store.vector_size()) as u32);
-        match comptime!(self.store.packing()) {
+        let wp = comptime!(self.store().packing().physical(self.store().vector_size()) as u32);
+        match comptime!(self.store().packing()) {
             Packing::Plain | Packing::Words { .. } => {
-                self.store.buffer::<T>().len() as u32 * T::size().comptime() as u32 * wp
+                self.store().buffer::<T>().len() as u32 * T::size().comptime() as u32 * wp
             }
             Packing::Packed { field: _ } => {
-                self.store.buffer::<u32>().len() as u32 * u32::size().comptime() as u32 * wp
+                self.store().buffer::<u32>().len() as u32 * u32::size().comptime() as u32 * wp
             }
         }
     }
 
     /// The base layout: a `[grid…, tile…]` split (`levels > 0`) or plain strided (`levels = 0`).
     pub fn base(&self) -> BufferLayout {
-        self.layout.clone()
-    }
-
-    fn window(&self) -> Window {
-        self.window.clone()
+        self.layout().clone()
     }
 
     /// The window extent, for shape-only readers that must not regroup the buffer.
     fn extent(&self) -> Coords<u32> {
-        self.window.extent.clone()
+        self.window().extent.clone()
     }
 
     /// The buffer re-grouped into `Vector<T, W>` lines, mutably; buffers only.
     fn lines_mut<T: Numeric, W: Size>(&mut self) -> &mut [Vector<T, W>] {
-        self.store
+        self.store_mut()
             .buffer_mut::<T>()
             .as_vectorized_mut()
             .with_vector_size_mut::<W>()
@@ -162,7 +144,7 @@ impl Memory {
             "Memory::write_view: a pool of pages is read through its table, never written \
              through it; write the pool where it lies"
         ));
-        self.store.write_view::<T, W>(layout)
+        self.store_mut().write_view::<T, W>(layout)
     }
 
     /// The backing as a [`View`] addressed by `layout`: the read path.
@@ -170,15 +152,15 @@ impl Memory {
         &self,
         layout: BufferLayout,
     ) -> View<'_, Vector<T, W>, CoordsDyn> {
-        self.store.read_view::<T, W>(layout)
+        self.store().read_view::<T, W>(layout)
     }
 
     /// What a checked read past this window's edge does: a launched source's read runs its
     /// caller's code ([`GlobalOperand::source`]), so it runs only where it has a value to give.
     /// A source over shared memory is this crate's, and only loads.
     fn past_edge(&self) -> comptime_type!(PastEdge) {
-        let backing = self.store.past_edge();
-        comptime!(match self.address {
+        let backing = self.store().past_edge();
+        comptime!(match self.address() {
             AddressSpace::Global => backing,
             AddressSpace::Shared => PastEdge::Clamp,
         })
@@ -189,11 +171,11 @@ impl Memory {
         &self,
         #[comptime] guard: Guard,
     ) -> View<'_, Vector<T, W>, CoordsDyn> {
-        match comptime!(self.access.storage) {
+        match comptime!(self.access().storage) {
             WindowStorage::Contiguous => self.contiguous_view::<T, W>(),
             WindowStorage::Stored(_) => WindowedView::new(
                 self.read_view::<T, W>(self.base()),
-                self.window().with_guard(guard),
+                self.window().clone().with_guard(guard),
                 self.past_edge(),
             )
             .view(),
@@ -205,11 +187,11 @@ impl Memory {
         &self,
         #[comptime] guard: Guard,
     ) -> View<'_, Vector<I, WP>, CoordsDyn> {
-        match comptime!(self.access.storage) {
+        match comptime!(self.access().storage) {
             WindowStorage::Contiguous => self.contiguous_view::<I, WP>(),
             WindowStorage::Stored(_) => WindowedView::new(
                 self.lines_storage::<I, WP>().view(self.base()),
-                self.window().with_guard(guard),
+                self.window().clone().with_guard(guard),
                 comptime!(PastEdge::Clamp),
             )
             .view(),
@@ -221,7 +203,7 @@ impl Memory {
         &mut self,
         #[comptime] guard: Guard,
     ) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
-        match comptime!(self.access.storage) {
+        match comptime!(self.access().storage) {
             WindowStorage::Contiguous => self.contiguous_view_mut::<T, W>(),
             WindowStorage::Stored(_) => self.stored_view_mut::<T, W>(guard),
         }
@@ -230,14 +212,14 @@ impl Memory {
     /// A window inside one storage tile as a view over its own coordinates, at `E` grouped `W`
     /// wide: the run from its origin on.
     fn contiguous_view<E: Numeric, W: Size>(&self) -> View<'_, Vector<E, W>, CoordsDyn> {
-        let start = self.window_start.cast::<usize>();
+        let start = self.window_start().cast::<usize>();
         let all = self.lines_storage::<E, W>();
         all.slice(start, all.len()).view(self.contiguous_layout())
     }
 
     /// The mutable twin of [`contiguous_view`](Memory::contiguous_view).
     fn contiguous_view_mut<T: Numeric, W: Size>(&mut self) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
-        let start = self.window_start.cast::<usize>();
+        let start = self.window_start().cast::<usize>();
         let layout = self.contiguous_layout();
         let all = self.lines_mut::<T, W>();
         let len = all.len();
@@ -250,32 +232,32 @@ impl Memory {
         #[comptime] guard: Guard,
     ) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
         let base = self.base();
-        let window = self.window().with_guard(guard);
+        let window = self.window().clone().with_guard(guard);
         WindowedViewMut::new(self.write_view::<T, W>(base), window).view_mut()
     }
 
     /// The layout of a window inside one storage tile, relative to its origin.
     fn contiguous_layout(&self) -> BufferLayout {
         comptime!(assert!(
-            !self.access.overhang.masks(),
+            !self.access().overhang.masks(),
             "Memory: a window inside one storage tile reads unmasked; a storage-tiled tensor is \
              padded to whole storage tiles"
         ));
-        comptime!(self.layout.rows.assert_in_order(
+        comptime!(self.layout().rows.assert_in_order(
             "Memory::contiguous_layout",
             "a window inside one storage tile is addressed as one run"
         ));
-        let positional = comptime!(self.layout.projection.clone());
+        let positional = comptime!(self.layout().projection.clone());
         let rank = positional.coordinate_rank();
         let mut strides = Coords::<u32>::new();
         #[unroll]
         for c in 0..rank {
             let dimension = comptime!(positional.dimensions()[c]);
             let inner = comptime!(*positional.carriers(dimension).last().unwrap());
-            strides.push(self.layout.physical_strides.at(inner));
+            strides.push(self.layout().physical_strides.at(inner));
         }
         BufferLayout {
-            physical_shape: self.window.extent.clone(),
+            physical_shape: self.window().extent.clone(),
             physical_strides: strides,
             projection: comptime!(Projection::direct(positional.dimensions())),
             rows: RowArrangement::InOrder,
@@ -287,7 +269,7 @@ impl Memory {
     /// The buffer re-grouped into `Vector<I, W>` lines at the storage element `I` (`u32` words when
     /// packed); buffers only.
     fn lines_storage<I: Numeric, W: Size>(&self) -> &[Vector<I, W>] {
-        self.store
+        self.store()
             .buffer::<I>()
             .as_vectorized()
             .with_vector_size::<W>()
@@ -295,7 +277,7 @@ impl Memory {
 
     /// The mutable twin of [`lines_storage`](Memory::lines_storage).
     pub fn lines_storage_mut<I: Numeric, W: Size>(&mut self) -> &mut [Vector<I, W>] {
-        self.store
+        self.store_mut()
             .buffer_mut::<I>()
             .as_vectorized_mut()
             .with_vector_size_mut::<W>()
@@ -304,16 +286,16 @@ impl Memory {
     /// The buffer from the window origin on, rows stepping by [`row_stride`](Memory::row_stride).
     pub fn window_slice<T: Numeric>(&self) -> &[T] {
         let offset = self.window_offset();
-        self.store
+        self.store()
             .buffer::<T>()
-            .slice(offset, self.store.buffer::<T>().len())
+            .slice(offset, self.store().buffer::<T>().len())
     }
 
     /// The mutable twin of [`window_slice`](Memory::window_slice).
     pub fn window_slice_mut<T: Numeric>(&mut self) -> &mut [T] {
         let offset = self.window_offset();
-        let end = self.store.buffer::<T>().len();
-        self.store.buffer_mut::<T>().slice_mut(offset, end)
+        let end = self.store().buffer::<T>().len();
+        self.store_mut().buffer_mut::<T>().slice_mut(offset, end)
     }
 
     /// Line offset of the window origin; the window must be one contiguous region.
@@ -321,16 +303,16 @@ impl Memory {
         // A base and a row stride step past a page into whichever page lies next in the pool.
         // Ahead of the overhang's: a pool's table-set extents always mask.
         comptime!(assert!(
-            self.layout.paging.is_none(),
+            self.layout().paging.is_none(),
             "Memory::window_offset: a pool of pages is read through its table one line at a \
              time, never as one raw run; stage it"
         ));
         comptime!(assert!(
-            !self.access.overhang.masks(),
+            !self.access().overhang.masks(),
             "Memory::window_offset: cmma cannot mask an overhang"
         ));
         // A base and row stride above a storage tile would silently read another tile's cells.
-        match comptime!(self.access.storage) {
+        match comptime!(self.access().storage) {
             WindowStorage::Stored(Storage::Strided) => {}
             WindowStorage::Contiguous => {}
             WindowStorage::Stored(Storage::Tiled(Some(level))) => panic!(
@@ -346,28 +328,28 @@ impl Memory {
         }
         // A raw window addresses a row as a base and a stride, which a swizzled row is not.
         comptime!(
-            self.layout
+            self.layout()
                 .rows
                 .assert_rows_are_runs("Memory::window_slice")
         );
         // A raw window would hand a packed store's words over as served values.
-        if comptime!(!self.store.packing().as_stored()) {
+        if comptime!(!self.store().packing().as_stored()) {
             panic!(
                 "Memory::window_slice: a packed store has no raw element window; a fragment \
                  load reads it through Tile::matrix_packed"
             )
         }
-        self.window_start.cast::<usize>()
+        self.window_start().cast::<usize>()
     }
 
     /// Scalar stride between matrix rows, `row` the coordinate a direct window's rows step along:
     /// its axis in an untiled store, its innermost carrier in a tiled one. A gathered window steps
     /// along its second-to-last axis.
     pub fn row_stride_at(&self, #[comptime] row: usize) -> u32 {
-        let rank = comptime!(self.layout.projection.physical_rank());
+        let rank = comptime!(self.layout().projection.physical_rank());
         let row = comptime!({
-            let positional = &self.layout.projection;
-            match (self.projection.is_direct(), positional.is_tiled()) {
+            let positional = &self.layout().projection;
+            match (self.projection().is_direct(), positional.is_tiled()) {
                 (true, true) => *positional
                     .carriers(positional.dimensions()[row])
                     .last()
@@ -376,10 +358,10 @@ impl Memory {
                 (false, _) => rank - 2,
             }
         });
-        self.layout
+        self.layout()
             .physical_strides
             .at(row)
-            .times(comptime!(self.store.vector_size() as u32).runtime())
+            .times(comptime!(self.store().vector_size() as u32).runtime())
     }
 
     /// Whether each row of this window is one run of cells, the next row a fixed stride on: a
@@ -390,14 +372,14 @@ impl Memory {
     pub fn rows_step_by_stride(&self, #[comptime] space: &Space) -> comptime_type!(bool) {
         comptime!({
             let rank = space.rank();
-            self.access.storage == WindowStorage::Stored(Storage::Strided)
-                && self.projection.is_direct()
-                && !self.layout.projection.is_tiled()
-                && self.layout.paging.is_none()
-                && self.layout.rows.rows_are_runs()
-                && self.layout.order == StageOrder::AsSource
-                && !self.access.overhang.masks()
-                && self.store.packing() == Packing::Plain
+            self.access().storage == WindowStorage::Stored(Storage::Strided)
+                && self.projection().is_direct()
+                && !self.layout().projection.is_tiled()
+                && self.layout().paging.is_none()
+                && self.layout().rows.rows_are_runs()
+                && self.layout().order == StageOrder::AsSource
+                && !self.access().overhang.masks()
+                && self.store().packing() == Packing::Plain
                 && rank >= 2
                 && (0..rank - 2)
                     .all(|p| !space.is_dynamic(space.dimension_at(p)) && space.extent_at(p) == 1)
@@ -410,7 +392,7 @@ impl Memory {
         layout: L,
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<T, W>, C> {
-        if comptime!(!self.store.packing().as_stored()) {
+        if comptime!(!self.store().packing().as_stored()) {
             panic!(
                 "Tile::matrix: a packed tile only serves values its read unpacks \
                  (Tile::matrix_packed)"
@@ -418,7 +400,7 @@ impl Memory {
         }
         self.edged::<T, W, C>(
             self.window_view::<T, W>(guard).view(layout),
-            comptime!(guard.checks() && self.access.overhang.masks()),
+            comptime!(guard.checks() && self.access().overhang.masks()),
         )
     }
 
@@ -431,7 +413,7 @@ impl Memory {
         view: View<'b, Vector<T, W>, C>,
         #[comptime] check: bool,
     ) -> Masked<'b, Vector<T, W>, C> {
-        let identity = comptime!(Boundary::edge_identity(&self.window.boundaries));
+        let identity = comptime!(Boundary::edge_identity(&self.window().boundaries));
         match identity {
             Some(monoid) => Masked::filled(
                 view,
@@ -446,11 +428,11 @@ impl Memory {
     fn write_check(&self) -> comptime_type!(bool) {
         // Whole-operand on purpose: one clamped dimension already lands two cells on one.
         comptime!(assert!(
-            !self.window.boundaries.contains(&Some(Boundary::Clamp))
-                || !self.access.overhang.masks(),
+            !self.window().boundaries.contains(&Some(Boundary::Clamp))
+                || !self.access().overhang.masks(),
             "Memory: a Boundary::Clamp operand is read-only, a clamped write aliases the edge cell"
         ));
-        comptime!(self.access.overhang.masks())
+        comptime!(self.access().overhang.masks())
     }
 
     /// The mutable twin of [`masked`](Memory::masked).
@@ -458,7 +440,7 @@ impl Memory {
         &mut self,
         layout: L,
     ) -> MaskedMut<'_, Vector<T, W>, C> {
-        if comptime!(!self.store.packing().as_stored()) {
+        if comptime!(!self.store().packing().as_stored()) {
             panic!("Tile::matrix_mut: writing a packed tile requires repacking")
         }
         let check = self.write_check();
@@ -471,18 +453,18 @@ impl Memory {
 
     /// Re-view this buffer as a flat 1-D [`FlatView`] over its [`Window`] extent.
     pub fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
-        comptime!(self.projection.refuse_backward("Memory::flat"));
+        comptime!(self.projection().refuse_backward("Memory::flat"));
         self.edged::<T, W, Coords1d>(
             self.window_view::<T, W>(comptime!(Guard::Checked))
-                .view(FlatLayout::new(self.window.extent.clone())),
-            comptime!(self.access.overhang.masks()),
+                .view(FlatLayout::new(self.window().extent.clone())),
+            comptime!(self.access().overhang.masks()),
         )
     }
 
     /// [`flat`](Memory::flat) unpacked through [`Packing`]; `WP` is the physical line.
     pub fn flat_unpacked<T: Numeric, WP: Size, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
         self.unpacked::<T, WP, W, Coords1d, FlatLayout>(
-            FlatLayout::new(self.window.extent.clone()),
+            FlatLayout::new(self.window().extent.clone()),
             comptime!(Guard::Checked),
         )
     }
@@ -510,7 +492,7 @@ impl Memory {
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<T, W>, C> {
         let packing = self.packing();
-        let physical = comptime!(packing.physical(self.store.vector_size()));
+        let physical = comptime!(packing.physical(self.store().vector_size()));
         // `size!` binds inside each arm: hoisted, a packed read lands on the wrong field.
         match comptime!(packing) {
             Packing::Plain | Packing::Words { .. } => {
@@ -540,7 +522,7 @@ impl Memory {
         let values = PackedView::<WP, T, W, C>::new(words, comptime!(field));
         self.edged::<T, W, C>(
             values.view(),
-            comptime!(guard.checks() && self.access.overhang.masks()),
+            comptime!(guard.checks() && self.access().overhang.masks()),
         )
     }
 
@@ -572,13 +554,13 @@ impl Memory {
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<I, WP>, CoordsDyn> {
         comptime!(assert!(
-            matches!(self.store.packing(), Packing::Packed { .. }),
+            matches!(self.store().packing(), Packing::Packed { .. }),
             "Memory::nd_words: only a packed store holds words"
         ));
         let words = self.window_view_storage::<I, WP>(guard).view(layout);
         Masked::new(
             words,
-            comptime!(guard.checks() && self.access.overhang.masks()),
+            comptime!(guard.checks() && self.access().overhang.masks()),
         )
     }
 
@@ -589,7 +571,7 @@ impl Memory {
         layout: ProjectionInKernel,
     ) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
         comptime!(assert!(
-            matches!(self.store.packing(), Packing::Packed { .. }),
+            matches!(self.store().packing(), Packing::Packed { .. }),
             "Memory::nd_words_mut: only a packed store holds words"
         ));
         let check = self.write_check();
@@ -604,9 +586,9 @@ impl Memory {
     /// themselves. It masks against the physical box only: the caller owes in-range logical
     /// coordinates.
     pub fn physical_box(&self) -> CompactionStep {
-        comptime!(self.projection.refuse_backward("Memory::physical_box"));
-        let rank = comptime!(self.projection.physical_rank());
-        CompactionStep::new(self.window.extent.clone(), comptime!(vec![1; rank]))
+        comptime!(self.projection().refuse_backward("Memory::physical_box"));
+        let rank = comptime!(self.projection().physical_rank());
+        CompactionStep::new(self.window().extent.clone(), comptime!(vec![1; rank]))
     }
 
     /// The `i`-th batch matrix of this window over `dimensions`, through the operand's mapping.
@@ -622,7 +604,7 @@ impl Memory {
             TileMatrix::batch(
                 &bound,
                 space,
-                comptime!(self.projection.composition()),
+                comptime!(self.projection().composition()),
                 comptime!(&load),
                 dimensions,
                 i,
@@ -638,13 +620,14 @@ impl Memory {
         #[comptime] rows: usize,
         #[comptime] cols: usize,
     ) -> ProjectedMatrix {
-        let vector_size = comptime!(self.store.vector_size());
+        let vector_size = comptime!(self.store().vector_size());
+        let projection = comptime!(self.projection().clone());
         ProjectedMatrix::new(
             TileMatrix::whole(space, vector_size, rows, cols),
             dimension_projection(
                 comptime!(space),
-                &self.projection,
-                self.map.clone(),
+                &projection,
+                self.map().clone(),
                 vector_size,
             ),
         )
@@ -656,20 +639,20 @@ impl Memory {
         let load = self.vector_tile(space);
         ProjectionInKernel::new(
             Coords::constant(comptime!(load.counts(space))),
-            self.map.clone(),
+            self.map().clone(),
             space.clone(),
-            comptime!(self.projection.clone()),
+            comptime!(self.projection().clone()),
             comptime!(load.values()),
         )
     }
 
     /// The mutable twin of [`flat`](Memory::flat).
     pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
-        comptime!(self.projection.refuse_backward("Memory::flat_mut"));
-        if comptime!(!self.store.packing().as_stored()) {
+        comptime!(self.projection().refuse_backward("Memory::flat_mut"));
+        if comptime!(!self.store().packing().as_stored()) {
             panic!("Tile::flat_mut: writing a packed tile requires repacking")
         }
-        let extent = self.window.extent.clone();
+        let extent = self.window().extent.clone();
         let check = self.write_check();
         FlatViewMut::new(
             self.window_view_mut::<T, W>(comptime!(Guard::Checked))
@@ -687,7 +670,7 @@ impl Memory {
     ) -> MatrixViewMut<'_, Vector<T, W>> {
         // Only an overlapping map aliases a cell under a write.
         comptime!(assert!(
-            self.projection.composition() != Composition::Overlapping,
+            self.projection().composition() != Composition::Overlapping,
             "Memory::matrix_mut: an overlapping operand aliases under a write"
         ));
         let layout = self.batch_matrix(space, dimensions, i);
@@ -702,10 +685,10 @@ impl Memory {
         #[comptime] space: &Space,
         #[comptime] monoid: Monoid,
     ) -> AccumulateView<'_, T, W> {
-        let unit_share = comptime!(self.unit_share);
-        let split_share = comptime!(self.split_share);
-        let write = comptime!(self.access.write);
-        let init_from = comptime!(self.init_from);
+        let unit_share = comptime!(self.unit_share());
+        let split_share = comptime!(self.split_share());
+        let write = comptime!(self.access().write);
+        let init_from = comptime!(self.init_from());
         AccumulateView::new(
             self.matrix_mut::<T, W>(i, dimensions, space),
             unit_share,
@@ -723,17 +706,17 @@ impl Memory {
     ) -> AccumulateView<'_, T, W, Coords1d> {
         // Only under a direct, untiled mapping is the flat logical index the physical cell.
         comptime!(assert!(
-            !self.layout.projection.is_tiled(),
+            !self.layout().projection.is_tiled(),
             "Memory::flat_accumulate: a storage-tiled window has no flat logical accumulator view"
         ));
         comptime!(assert!(
-            self.projection.is_direct(),
+            self.projection().is_direct(),
             "Memory::flat_accumulate: a gathered window has no flat logical accumulator view"
         ));
-        let unit_share = comptime!(self.unit_share);
-        let split_share = comptime!(self.split_share);
-        let write = comptime!(self.access.write);
-        let init_from = comptime!(self.init_from);
+        let unit_share = comptime!(self.unit_share());
+        let split_share = comptime!(self.split_share());
+        let write = comptime!(self.access().write);
+        let init_from = comptime!(self.init_from());
         AccumulateView::new(
             self.flat_mut::<T, W>(),
             unit_share,
@@ -746,28 +729,28 @@ impl Memory {
 
     /// Window down to the region `step` names, re-boxing the same buffer; `bound` carries through.
     pub fn at(&self, step: &Step, #[comptime] space: &Space) -> Memory {
-        let rank = comptime!(self.projection.physical_rank());
-        let (origin, extent, advances, map) = if comptime!(self.projection.is_direct()) {
+        let rank = comptime!(self.projection().physical_rank());
+        let (origin, extent, advances, map) = if comptime!(self.projection().is_direct()) {
             self.direct_descent(step, space)
         } else {
             self.gathered_descent(step)
         };
         let start = self
-            .window_start
+            .window_start()
             .plus(advances.sum(comptime!((0..rank).collect::<Vec<_>>())));
         // The window's extent along each axis in loads where the level fixes it; it is direct, so
         // these are the edges `direct_descent` cut.
-        let edges = comptime!(match self.projection.is_direct() {
+        let edges = comptime!(match self.projection().is_direct() {
             true => Some(level_edges(
-                &self.store.stored_tiles(),
-                self.store.vector_size(),
+                &self.store().stored_tiles(),
+                self.store().vector_size(),
                 &step.level,
                 space,
                 rank,
             )),
             false => None,
         });
-        let paged = comptime!(self.layout.paging.is_some());
+        let paged = comptime!(self.layout().paging.is_some());
         let cut = comptime!(match edges {
             None => shifted_cut(paged),
             Some(edges) => level_cut(edges, paged, &step.level, space, rank),
@@ -777,9 +760,9 @@ impl Memory {
             Window::new(
                 origin,
                 extent,
-                self.window.bound.clone(),
-                comptime!(self.window.signed),
-                comptime!(self.window.boundaries.clone()),
+                self.window().bound.clone(),
+                comptime!(self.window().signed),
+                comptime!(self.window().boundaries.clone()),
             ),
             comptime!(cut),
             start,
@@ -787,15 +770,15 @@ impl Memory {
             // No longer covers the buffer, so no straight-through fill.
             comptime!(Access {
                 whole: false,
-                overhang: self.access.overhang,
-                write: self.access.write,
-                copy: self.access.copy.clone(),
-                storage: self.access.storage.below(step.depth, &step.level, space),
-                delivery: self.access.delivery,
+                overhang: self.access().overhang,
+                write: self.access().write,
+                copy: self.access().copy.clone(),
+                storage: self.access().storage.below(step.depth, &step.level, space),
+                delivery: self.access().delivery,
             }),
-            comptime!(UnitShare::new(&step.level, space).under(self.unit_share)),
+            comptime!(UnitShare::new(&step.level, space).under(self.unit_share())),
             // Per level: the level's space still has the dimension the projection dropped.
-            comptime!(SplitShare::new(&step.level, &step.space, space).under(self.split_share)),
+            comptime!(SplitShare::new(&step.level, &step.space, space).under(self.split_share())),
         )
     }
 
@@ -809,7 +792,7 @@ impl Memory {
         let mut origin = Coords::<i32>::new();
         let mut extent = Coords::<u32>::new();
         let mut advances = Coords::<u32>::new();
-        let rank = comptime!(self.projection.physical_rank());
+        let rank = comptime!(self.projection().physical_rank());
         let load = self.vector_tile(space);
 
         #[unroll]
@@ -834,7 +817,7 @@ impl Memory {
     /// Axis `p` of a window carried through a descent unmoved: its origin, its extent and no
     /// advance.
     fn carried_axis(&self, #[comptime] p: usize) -> (i32, u32, u32) {
-        (self.window.origin.at(p), self.window.extent.at(p), 0u32)
+        (self.window().origin.at(p), self.window().extent.at(p), 0u32)
     }
 
     /// Axis `p` of a window cut down to the tile `step` names, `load` a load of this memory over
@@ -854,7 +837,7 @@ impl Memory {
             space.extent_raw(dimension)
         ));
         let index = step.coord(dimension);
-        let from = self.window.origin.at(p);
+        let from = self.window().origin.at(p);
         let moved = index.times(edge).cast::<u32>();
 
         let start = from.plus(moved.cast::<i32>());
@@ -872,7 +855,7 @@ impl Memory {
         #[comptime] edge: usize,
         #[comptime] p: usize,
     ) -> u32 {
-        let projection = comptime!(self.layout.projection.clone());
+        let projection = comptime!(self.layout().projection.clone());
         let coordinate = comptime!(Dimension(p as u8));
         // Over a storage-tiled dimension the offset is not linear in the coordinate: a step
         // into the next stored tile lands at that tile's stride, so the advance is the
@@ -884,8 +867,8 @@ impl Memory {
                 &projection,
                 coordinate,
                 comptime!(edge as u32).runtime(),
-                &self.layout.physical_shape,
-                &self.layout.physical_strides,
+                &self.layout().physical_shape,
+                &self.layout().physical_strides,
             ))
         }
     }
@@ -893,9 +876,9 @@ impl Memory {
     /// [`advance_along`](Memory::advance_along) over a storage-tiled `coordinate`: the difference
     /// of the offsets of the start moved and unmoved.
     fn tiled_advance(&self, from: i32, moved: u32, #[comptime] coordinate: Dimension) -> u32 {
-        let projection = comptime!(self.layout.projection.clone());
-        let shape = &self.layout.physical_shape;
-        let strides = &self.layout.physical_strides;
+        let projection = comptime!(self.layout().projection.clone());
+        let shape = &self.layout().physical_shape;
+        let strides = &self.layout().physical_strides;
         let from = from.cast::<u32>();
         dimension_offset(&projection, coordinate, from.plus(moved), shape, strides).minus(
             dimension_offset(&projection, coordinate, from, shape, strides),
@@ -908,24 +891,25 @@ impl Memory {
         let mut extent = Coords::<u32>::new();
         let mut advances = Coords::<u32>::new();
         let mut residues = Coords::<u32>::new();
-        let rank = comptime!(self.projection.physical_rank());
-        let w = comptime!(self.store.vector_size());
+        let projection = comptime!(self.projection().clone());
+        let rank = comptime!(projection.physical_rank());
+        let w = comptime!(self.store().vector_size());
 
         #[unroll]
         for pa in 0..rank {
             let (moved, residue, span) =
-                gathered_dimension_descent(&self.projection, step, &self.map, w, pa);
-            origin.push(self.window.origin.at(pa).plus(moved.cast::<i32>()));
+                gathered_dimension_descent(&projection, step, self.map(), w, pa);
+            origin.push(self.window().origin.at(pa).plus(moved.cast::<i32>()));
             residues.push(residue);
             extent.push(span);
             // `Projection::validate` keeps a gathered operand untiled: one dimension step is one
             // stride.
-            advances.push(moved.times(self.layout.physical_strides.at(pa)));
+            advances.push(moved.times(self.layout().physical_strides.at(pa)));
         }
         let map = RuntimeMap {
-            coefficients: self.map.coefficients.clone(),
+            coefficients: self.map().coefficients.clone(),
             residues,
-            digit_starts: digit_starts_descent(&self.projection, step, &self.map),
+            digit_starts: digit_starts_descent(&projection, step, self.map()),
         };
         (origin, extent, advances, map)
     }
@@ -943,7 +927,7 @@ impl Memory {
         #[comptime] unit_share: UnitShare,
         #[comptime] split_share: SplitShare,
     ) -> Memory {
-        let layout = self.layout.pinned_at(&window.origin, cut);
+        let layout = self.layout().pinned_at(&window.origin, cut);
         self.relaid(
             layout,
             window,
@@ -959,63 +943,31 @@ impl Memory {
     /// ([`Tile::with_page_entry`]).
     pub fn with_page_entry(&self, entry: &PageEntry) -> Memory {
         self.relaid(
-            self.layout.with_page_entry(entry),
-            self.window.clone(),
-            self.window_start,
-            self.map.clone(),
-            comptime!(self.access.clone()),
-            comptime!(self.unit_share),
-            comptime!(self.split_share),
+            self.layout().with_page_entry(entry),
+            self.window().clone(),
+            self.window_start(),
+            self.map().clone(),
+            comptime!(self.access().clone()),
+            comptime!(self.unit_share()),
+            comptime!(self.split_share()),
         )
-    }
-
-    /// This store over `layout`, `window` and the rest given, the buffer unchanged.
-    #[allow(clippy::too_many_arguments)]
-    fn relaid(
-        &self,
-        layout: BufferLayout,
-        window: Window,
-        window_start: u32,
-        map: RuntimeMap,
-        #[comptime] access: Access,
-        #[comptime] unit_share: UnitShare,
-        #[comptime] split_share: SplitShare,
-    ) -> Memory {
-        Memory {
-            address: comptime!(self.address),
-            store: self.store.clone(),
-            layout,
-            window,
-            projection: comptime!(self.projection.clone()),
-            source_window: self.source_window.clone(),
-            map,
-            offsets: self.offsets.clone(),
-            window_start,
-            access,
-            unit_share,
-            split_share,
-            init_from: comptime!(self.init_from),
-            contraction: comptime!(self.contraction),
-            codebook: self.codebook.clone(),
-            index: self.index.clone(),
-        }
     }
 
     /// This window filled by the units of `holder` where they are fewer than the ones that fill
     /// its buffer: a plane's window of a buffer the cube fills is the plane's to fill.
     pub fn filled_by(&self, #[comptime] holder: ComputeScope) -> Memory {
-        let fill = comptime!(self.access.copy.clone().held_by(holder));
+        let fill = comptime!(self.access().copy.clone().held_by(holder));
         self.moved_to(
-            self.window.clone(),
+            self.window().clone(),
             comptime!(WindowCut::Unmoved),
-            self.window_start,
-            self.map.clone(),
+            self.window_start(),
+            self.map().clone(),
             comptime!(Access {
                 copy: fill,
-                ..self.access.clone()
+                ..self.access().clone()
             }),
-            comptime!(self.unit_share),
-            comptime!(self.split_share),
+            comptime!(self.unit_share()),
+            comptime!(self.split_share()),
         )
     }
 
@@ -1026,11 +978,11 @@ impl Memory {
     /// the window moves by its stride.
     #[allow(dead_code)] // Reached through its expand, from [`Tile::indexed_at`](crate::Tile::indexed_at).
     pub fn placed_at(&self, #[comptime] dimension: Dimension, coord: u32) -> Memory {
-        let proj = comptime!(self.projection.clone());
+        let proj = comptime!(self.projection().clone());
         let rank = proj.physical_rank();
         let at = comptime!(
             placed_axis(&proj, dimension)
-                .filter(|&at| self.layout.projection.carriers(Dimension(at as u8)).len() == 1)
+                .filter(|&at| self.layout().projection.carriers(Dimension(at as u8)).len() == 1)
                 .unwrap_or_else(|| panic!("{}", Decline::IndexOfAStatedLayout))
         );
 
@@ -1040,41 +992,41 @@ impl Memory {
         for p in 0..rank {
             let (start, size) = if p == at {
                 (
-                    self.window.origin.at(p).plus(coord.cast::<i32>()),
+                    self.window().origin.at(p).plus(coord.cast::<i32>()),
                     1u32.runtime(),
                 )
             } else {
-                (self.window.origin.at(p), self.window.extent.at(p))
+                (self.window().origin.at(p), self.window().extent.at(p))
             };
             origin.push(start);
             extent.push(size);
         }
 
-        let start = self.window_start.plus(coord.times(dimension_offset(
-            &self.layout.projection,
+        let start = self.window_start().plus(coord.times(dimension_offset(
+            &self.layout().projection,
             comptime!(Dimension(at as u8)),
             1u32.runtime(),
-            &self.layout.physical_shape,
-            &self.layout.physical_strides,
+            &self.layout().physical_shape,
+            &self.layout().physical_strides,
         )));
 
         self.moved_to(
             Window::new(
                 origin,
                 extent,
-                self.window.bound.clone(),
-                comptime!(self.window.signed),
-                comptime!(self.window.boundaries.clone()),
+                self.window().bound.clone(),
+                comptime!(self.window().signed),
+                comptime!(self.window().boundaries.clone()),
             ),
             comptime!(WindowCut::Shifted),
             start,
-            self.map.clone(),
+            self.map().clone(),
             comptime!(Access {
                 whole: false,
-                ..self.access.clone()
+                ..self.access().clone()
             }),
-            comptime!(self.unit_share),
-            comptime!(self.split_share),
+            comptime!(self.unit_share()),
+            comptime!(self.split_share()),
         )
     }
 
@@ -1083,7 +1035,7 @@ impl Memory {
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Memory {
         let first = from.constant();
         let moved = comptime!(first != Some(0));
-        let proj = comptime!(self.projection.clone());
+        let proj = comptime!(self.projection().clone());
         comptime!(assert!(
             proj.untiled().is_direct() && !proj.is_tiled(),
             "Memory::within: placing a window at an element needs a direct, untiled mapping"
@@ -1091,10 +1043,10 @@ impl Memory {
         let rank = proj.physical_rank();
         let at = proj.position(dimension);
         comptime!(assert!(
-            !moved || at + 1 < rank || self.store.vector_size() == 1,
+            !moved || at + 1 < rank || self.store().vector_size() == 1,
             "Memory::within: a window moves along {dimension:?} by elements, and this operand is read \
              {} a line along it",
-            self.store.vector_size()
+            self.store().vector_size()
         ));
 
         let mut origin = Coords::<i32>::new();
@@ -1103,55 +1055,55 @@ impl Memory {
         for p in 0..rank {
             let (start, edge) = if p == at {
                 (
-                    self.window.origin.at(p).plus(from.cast::<i32>()),
-                    self.window.bound.at(p).min_with(until.cast::<u32>()),
+                    self.window().origin.at(p).plus(from.cast::<i32>()),
+                    self.window().bound.at(p).min_with(until.cast::<u32>()),
                 )
             } else {
-                (self.window.origin.at(p), self.window.bound.at(p))
+                (self.window().origin.at(p), self.window().bound.at(p))
             };
             origin.push(start);
             bound.push(edge);
         }
 
         let start = self
-            .window_start
+            .window_start()
             .plus(from.cast::<u32>().times(dimension_offset(
-                &self.layout.projection,
+                &self.layout().projection,
                 comptime!(Dimension(at as u8)),
                 1u32.runtime(),
-                &self.layout.physical_shape,
-                &self.layout.physical_strides,
+                &self.layout().physical_shape,
+                &self.layout().physical_strides,
             )));
 
         self.moved_to(
             Window::new(
                 origin,
-                self.window.extent.clone(),
+                self.window().extent.clone(),
                 bound,
-                comptime!(self.window.signed),
-                comptime!(zeroed_along(&self.window.boundaries, rank, at)),
+                comptime!(self.window().signed),
+                comptime!(zeroed_along(&self.window().boundaries, rank, at)),
             ),
             comptime!(match moved {
                 true => WindowCut::Shifted,
                 false => WindowCut::Unmoved,
             }),
             start,
-            self.map.clone(),
+            self.map().clone(),
             // `until` is a runtime bound, so the window masks from here down; where it masked
             // nothing before, only the run's end needs it.
             comptime!(Access {
                 whole: false,
-                overhang: match self.access.overhang {
+                overhang: match self.access().overhang {
                     Overhang::Never | Overhang::Fits => Overhang::Run,
                     overhang => overhang,
                 },
-                write: self.access.write,
-                copy: self.access.copy.clone(),
-                storage: self.access.storage,
-                delivery: self.access.delivery,
+                write: self.access().write,
+                copy: self.access().copy.clone(),
+                storage: self.access().storage,
+                delivery: self.access().delivery,
             }),
-            comptime!(self.unit_share),
-            comptime!(self.split_share),
+            comptime!(self.unit_share()),
+            comptime!(self.split_share()),
         )
     }
 }

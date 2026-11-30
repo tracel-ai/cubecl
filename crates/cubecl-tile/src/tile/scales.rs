@@ -149,7 +149,7 @@ fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f
 pub fn expand_served_as(this: &TileExpand, _scope: &Scope, packing: Packing) -> TileExpand {
     let mut out = this.clone();
     match out.kind_mut() {
-        TileKindExpand::Memory(memory) => memory.store.set_packing(packing),
+        TileKindExpand::Memory(memory) => memory.store_mut().set_packing(packing),
         _ => panic!("Tile::served_as: only memory holds its values in a packing"),
     }
     out
@@ -158,7 +158,7 @@ pub fn expand_served_as(this: &TileExpand, _scope: &Scope, packing: Packing) -> 
 pub fn expand_placed(this: &TileExpand, _scope: &Scope) -> TileExpand {
     let mut out = this.clone();
     if let TileKindExpand::Memory(memory) = out.kind_mut() {
-        memory.store.set_packing(memory.store.packing().placed());
+        memory.store_mut().serve_placed();
     }
     out
 }
@@ -166,7 +166,7 @@ pub fn expand_placed(this: &TileExpand, _scope: &Scope) -> TileExpand {
 /// Whether these values index a table ([`Tile::lookup`]).
 pub fn looks_up(this: &TileExpand) -> bool {
     match &this.kind() {
-        TileKindExpand::Memory(memory) => memory.codebook.present(),
+        TileKindExpand::Memory(memory) => memory.codebook().present(),
         _ => false,
     }
 }
@@ -318,7 +318,7 @@ pub fn expand_lookup(this: &TileExpand, _scope: &Scope, table: &TileExpand) -> T
 
 /// [`expand_lookup`] of values in `memory`: they index `table` through their index field.
 fn index_table(memory: &mut MemoryExpand, table: &TileExpand) {
-    let packing = memory.store.packing();
+    let packing = memory.store().packing();
     let Packing::Packed {
         field: Field::Index { bits },
     } = packing
@@ -335,10 +335,10 @@ fn index_table(memory: &mut MemoryExpand, table: &TileExpand) {
         table.placement().space.extent_at(0)
     );
     assert!(
-        !memory.codebook.present(),
+        !memory.codebook().present(),
         "Tile::lookup: these values already index a table"
     );
-    memory.codebook = CodebookExpand::of(table);
+    memory.set_codebook(CodebookExpand::of(table));
 }
 
 pub fn expand_refuse_factor(this: &TileExpand, _scope: &Scope, site: &str) {
@@ -355,7 +355,7 @@ pub fn expand_refuse_factor(this: &TileExpand, _scope: &Scope, site: &str) {
 pub fn refuse_codebook(this: &TileExpand, site: &str) {
     if let TileKindExpand::Memory(memory) = &this.kind() {
         assert!(
-            !memory.codebook.present(),
+            !memory.codebook().present(),
             "{site}: these values are indices into a codebook (`TileTensorLaunch::codebook`), \
              which only a copy or a decoded read decodes; copy them into a stage first \
              (`stage.dequantize_from(&w)`), or read them `decoded`"

@@ -302,10 +302,10 @@ impl Memory {
         let bound = extent.clone();
         let gmem_projection = form.positional.clone();
         Tile::from_parts(
-            TileKind::new_Memory(Memory {
-                address: comptime!(AddressSpace::Shared),
-                store: Store::untiled(backing, vector_size, packing),
-                layout: BufferLayout {
+            TileKind::new_Memory(Memory::new(
+                comptime!(AddressSpace::Shared),
+                Store::untiled(backing, vector_size, packing),
+                BufferLayout {
                     physical_shape,
                     physical_strides,
                     projection: gmem_projection,
@@ -314,12 +314,11 @@ impl Memory {
                     paging: ComptimeOption::new_None(),
                 },
                 // Empty: a list over the buffer's own axes would misalign one level down.
-                window: Window::new(origin, extent, bound, false, comptime!(SmallVec::new())),
-                projection: form.projection,
+                Window::new(origin, extent, bound, false, comptime!(SmallVec::new())),
+                form.projection,
                 map,
-                offsets: Coords::<i32>::new(),
-                window_start: 0u32,
-                access: comptime!(Access {
+                Coords::<i32>::new(),
+                comptime!(Access {
                     whole: true,
                     overhang,
                     write,
@@ -328,14 +327,9 @@ impl Memory {
                     // Read as a source, a stage is copied out by the units that read it.
                     delivery: Delivery::SyncPerUnit,
                 }),
-                unit_share: comptime!(UnitShare::Repeated),
-                split_share: comptime!(SplitShare::Whole),
-                init_from: comptime!(InitFrom::Cell),
-                contraction: comptime!(None),
-                codebook: Codebook::none(),
-                index: ComptimeOption::new_None(),
-                source_window: source,
-            }),
+                comptime!(SplitShare::Whole),
+                source,
+            )),
             Factor::none(),
             comptime!(Placement::new(space.clone(), 0usize, Vec::new())),
             elem_type_of::<T>(),

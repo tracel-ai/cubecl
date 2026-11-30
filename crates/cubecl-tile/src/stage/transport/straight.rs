@@ -17,20 +17,20 @@ impl Memory {
         #[comptime] space: &Space,
     ) {
         self.carry_source_map(src);
-        let check = comptime!(src.access.overhang.masks());
-        let sw = comptime!(src.store.vector_size());
-        let w = comptime!(self.store.vector_size());
+        let check = comptime!(src.access().overhang.masks());
+        let sw = comptime!(src.store().vector_size());
+        let w = comptime!(self.store().vector_size());
         // A direct stage with no source window holds its logical box, whatever the source gathers.
-        let dense = comptime!(self.projection.is_direct() && self.source_window.is_none());
+        let dense = comptime!(self.projection().is_direct() && self.source_window().is_none());
         let compaction = comptime!(match dense {
             true => None,
-            false => stage_compaction(&src.projection, &self.projection, w, space),
+            false => stage_compaction(&src.projection(), &self.projection(), w, space),
         });
         comptime!(assert!(
             !dense
-                || src.projection.is_direct()
-                || src.projection.composition() == Composition::Disjoint
-                || (sw == w && !src.projection.is_rational()),
+                || src.projection().is_direct()
+                || src.projection().composition() == Composition::Disjoint
+                || (sw == w && !src.projection().is_rational()),
             "Memory::fill_straight: a dense stage reads its gathered source through the source's \
              map, which a padded or rational fill does not"
         ));
@@ -39,12 +39,12 @@ impl Memory {
             Some(c) if !c.is_dense() => c.steps().to_vec(),
             _ => Vec::new(),
         });
-        let shape = self.layout.physical_shape.clone();
+        let shape = self.layout().physical_shape.clone();
         let plen = shape.len().comptime();
         let total = self.stage_lines();
-        let layout = self.layout.clone();
+        let layout = self.layout().clone();
         let extent = comptime!(fill_extent(space, sw, w, check));
-        let src_rank = comptime!(src.projection.physical_rank());
+        let src_rank = comptime!(src.projection().physical_rank());
         let padding = comptime!((sw != w).then(|| {
             // `source_component` only addresses the source when both boxes share a rank.
             assert!(
@@ -58,7 +58,7 @@ impl Memory {
                 rank: src_rank,
             }
         }));
-        let fill = comptime!(self.access.copy.clone());
+        let fill = comptime!(self.access().copy.clone());
         let total_c = total.constant();
         // A gathered destination's line count must equal the compacted window's.
         let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
@@ -75,9 +75,9 @@ impl Memory {
         // the stage's coordinates name its dimensions, not the source's physical ones.
         let through_projection = comptime!(
             compaction.is_none()
-                && !src.projection.is_direct()
-                && !src.projection.is_rational()
-                && (src_rank != plen || src.projection.composition() != Composition::Disjoint)
+                && !src.projection().is_direct()
+                && !src.projection().is_rational()
+                && (src_rank != plen || src.projection().composition() != Composition::Disjoint)
         );
         let d = self.lines_storage_mut::<I2, WP2>();
         if sw == w {
@@ -105,8 +105,8 @@ impl Memory {
 impl Memory {
     /// A gathered stage carries the source window's map in its own registers.
     fn carry_source_map(&mut self, src: &Memory) {
-        if comptime!(self.projection.is_rational() || self.projection.has_dynamic_scales()) {
-            self.map.store_from(&src.map);
+        if comptime!(self.projection().is_rational() || self.projection().has_dynamic_scales()) {
+            self.map_mut().store_from(src.map());
         }
     }
 }
@@ -129,7 +129,7 @@ fn fill_whole_lines<I2: Numeric, WP2: Size>(
     let s = whole_line_source::<I2, WP2>(src, space, shape, steps, through_projection, check);
     // Only an equal-width fill moves each line whole, which is what an engine moving memory
     // to memory does ([`TransportKind::new`] refuses it any other).
-    move_lines::<I2, WP2>(d, &s, layout, total, comptime!(src.access.delivery), fill);
+    move_lines::<I2, WP2>(d, &s, layout, total, comptime!(src.access().delivery), fill);
 }
 
 /// [`fill_straight`](Memory::fill_straight) where each stage line is wider than the source's.

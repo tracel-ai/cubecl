@@ -197,7 +197,7 @@ impl LoadDecode {
 #[cube]
 fn reads_products<O: Numeric>(#[comptime] load: LoadDecode, mem: &Memory) -> comptime_type!(bool) {
     let into_fp8 = is_fp8::<O>();
-    comptime!(into_fp8 && load.holds_e2m1_words() && !mem.codebook.present())
+    comptime!(into_fp8 && load.holds_e2m1_words() && !mem.codebook().present())
 }
 
 /// The values under one scale as their codes decode: the scale, and, for `e2m1` codes decoded into
@@ -653,7 +653,7 @@ fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let packing = stored_as.placed();
     let lift = comptime!(packing.lift() as f32);
     let values = values_at::<S, I, WP, VW>(held, offset, packing);
-    let scaled = Vector::<f32, VW>::cast_from(mem.codebook.entries(values))
+    let scaled = Vector::<f32, VW>::cast_from(mem.codebook().entries(values))
         * Vector::<f32, VW>::cast_from(scale * lift);
     Vector::<O, VW>::cast_from(scaled)
 }

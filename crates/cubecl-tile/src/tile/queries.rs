@@ -65,7 +65,7 @@ pub fn mem_mut<'a>(this: &'a mut Tile, #[comptime] site: &str) -> &'a mut Memory
 #[cube]
 pub fn delivery(this: &Tile) -> comptime_type!(Delivery) {
     match &this.kind() {
-        TileKind::Memory(d) => comptime!(d.access.delivery),
+        TileKind::Memory(d) => comptime!(d.access().delivery),
         TileKind::TmaGmem(_) => comptime!(Delivery::Tma),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::delivery: a resident fragment is not a stage source")
@@ -143,16 +143,17 @@ fn window_bounces(
     #[comptime] in_place: bool,
     #[comptime] from_registers: bool,
 ) -> comptime_type!(bool) {
-    let addressed = m.store.addressed();
+    let addressed = m.store().addressed();
     comptime!(
-        FragmentDrain::of(&m.access, addressed, in_place, from_registers) == FragmentDrain::Bounce
+        FragmentDrain::of(&m.access(), addressed, in_place, from_registers)
+            == FragmentDrain::Bounce
     )
 }
 
 #[cube]
 pub fn store_vector_size(this: &Tile) -> comptime_type!(usize) {
     match &this.kind() {
-        TileKind::Memory(m) => comptime!(m.store.vector_size()),
+        TileKind::Memory(m) => comptime!(m.store().vector_size()),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
@@ -164,7 +165,7 @@ pub fn store_vector_size(this: &Tile) -> comptime_type!(usize) {
 #[cube]
 pub fn runtime_map(this: &Tile) -> RuntimeMap {
     match &this.kind() {
-        TileKind::Memory(g) => g.map.clone(),
+        TileKind::Memory(g) => g.map().clone(),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
@@ -182,7 +183,7 @@ pub fn units(this: &Tile) -> comptime_type!(usize) {
 #[cube]
 pub fn copy_level(this: &Tile) -> comptime_type!(Level) {
     match &this.kind() {
-        TileKind::Memory(d) => comptime!(d.access.copy.clone()),
+        TileKind::Memory(d) => comptime!(d.access().copy.clone()),
         TileKind::TmaGmem(t) => comptime!(Level::copied_by_cube(t.units())),
         TileKind::Procedural(_)
         | TileKind::Lines(_)
@@ -239,7 +240,7 @@ fn innermost_run(this: &Tile, #[comptime] space: &Space) -> comptime_type!(Vecto
 /// what it holds.
 #[cube]
 fn window_init_from(d: &mut Memory, #[comptime] init_from: InitFrom) -> comptime_type!(InitFrom) {
-    let init_from = comptime!(match d.access.write {
+    let init_from = comptime!(match d.access().write {
         Write::Accumulate | Write::Exclusive(_) => InitFrom::Identity,
         Write::Replace => init_from,
     });
@@ -407,7 +408,7 @@ pub fn rhs_keys(this: &Tile) -> comptime_type!(KeyOrder) {
 #[cube]
 pub fn stage_order(this: &Tile) -> comptime_type!(StageOrder) {
     match &this.kind() {
-        TileKind::Memory(m) => comptime!(m.layout.order),
+        TileKind::Memory(m) => comptime!(m.layout().order),
         TileKind::Procedural(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -419,7 +420,7 @@ pub fn stage_order(this: &Tile) -> comptime_type!(StageOrder) {
 #[cube]
 pub fn is_shared(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::Memory(m) => comptime!(m.address == AddressSpace::Shared),
+        TileKind::Memory(m) => comptime!(m.address() == AddressSpace::Shared),
         TileKind::Procedural(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -455,7 +456,7 @@ pub fn factors(this: &Tile) -> comptime_type!(Option<usize>) {
 #[cube]
 pub fn window_signed(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::Memory(d) => comptime!(d.window.signed),
+        TileKind::Memory(d) => comptime!(d.window().signed),
         _ => comptime!(false),
     }
 }
@@ -463,7 +464,7 @@ pub fn window_signed(this: &Tile) -> comptime_type!(bool) {
 #[cube]
 pub fn window_boundaries(this: &Tile) -> comptime_type!(SmallVec<[Option<Boundary>; MAX_RANK]>) {
     match &this.kind() {
-        TileKind::Memory(d) => comptime!(d.window.boundaries.clone()),
+        TileKind::Memory(d) => comptime!(d.window().boundaries.clone()),
         _ => comptime!(SmallVec::new()),
     }
 }
@@ -474,10 +475,10 @@ pub fn separable_boundaries(this: &Tile) -> comptime_type!(SmallVec<[Option<Boun
         TileKind::Memory(d) =>
         {
             #[comptime]
-            match &d.source_window {
+            match &d.source_window() {
                 ComptimeOption::Some(source) => comptime!(source.boundaries.clone()),
-                ComptimeOption::None => comptime!(match d.address {
-                    AddressSpace::Global => d.window.boundaries.clone(),
+                ComptimeOption::None => comptime!(match d.address() {
+                    AddressSpace::Global => d.window().boundaries.clone(),
                     AddressSpace::Shared => SmallVec::new(),
                 }),
             }
@@ -536,7 +537,7 @@ pub fn witnesses(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type
 #[cube]
 pub fn projection(this: &Tile) -> comptime_type!(Projection) {
     match &this.kind() {
-        TileKind::Memory(g) => comptime!(g.projection.clone()),
+        TileKind::Memory(g) => comptime!(g.projection().clone()),
         TileKind::Lines(c) => c.projection(),
         TileKind::TmaGmem(t) => comptime!(t.projection().clone()),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {

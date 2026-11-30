@@ -16,46 +16,46 @@ use crate::*;
 pub struct Memory {
     /// Which memory the bytes sit in.
     #[cube(comptime)]
-    pub address: AddressSpace,
+    address: AddressSpace,
     /// What the bytes are and mean.
-    pub store: Store,
+    store: Store,
     /// How a logical coordinate becomes a buffer offset; fixed at construction.
-    pub layout: BufferLayout,
+    layout: BufferLayout,
     /// The region of the physical buffer this tile covers; narrowed by [`at`](Tile::at).
-    pub window: Window,
+    window: Window,
     /// How the tile's dimensions address the buffer's physical ones; fixed at construction.
     #[cube(comptime)]
-    pub projection: Projection,
+    projection: Projection,
     /// The runtime half of [`projection`](Self::projection): its coefficients and window phase.
-    pub map: RuntimeMap,
+    map: RuntimeMap,
     /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension.
-    pub offsets: Coords<i32>,
+    offsets: Coords<i32>,
     /// The window origin's line offset, accumulated across [`at`](Tile::at)s.
-    pub window_start: u32,
+    window_start: u32,
     /// How this store may be touched; decided at construction.
     #[cube(comptime)]
-    pub access: Access,
+    access: Access,
     /// What the plane's units are to these cells, stamped across [`at`](Tile::at)s.
     #[cube(comptime)]
-    pub unit_share: UnitShare,
+    unit_share: UnitShare,
     /// What one instance holds of these cells; read by accumulators only.
     #[cube(comptime)]
-    pub split_share: SplitShare,
+    split_share: SplitShare,
     /// What the accumulation being lowered starts from ([`InitFrom`]).
     #[cube(comptime)]
-    pub init_from: InitFrom,
+    init_from: InitFrom,
     /// How a contraction into this window runs ([`Tile::accumulating`](crate::Tile::accumulating));
     /// `None` until stated.
     #[cube(comptime)]
-    pub contraction: Option<WindowContraction>,
+    contraction: Option<WindowContraction>,
     /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a gathered
     /// stage.
-    pub source_window: ComptimeOption<SourceWindow>,
+    source_window: ComptimeOption<SourceWindow>,
     /// The table these values index ([`Tile::lookup`](crate::Tile::lookup)); empty when none.
-    pub codebook: Codebook,
+    codebook: Codebook,
     /// The table that places this window ([`Indexing`]); `None` for an operand read where its
     /// windows are cut.
-    pub index: ComptimeOption<IndexTable>,
+    index: ComptimeOption<IndexTable>,
 }
 
 /// How a contraction into a memory window runs: the software matmul a unit's share is contracted
@@ -119,6 +119,187 @@ pub struct Store {
 
 #[cube]
 impl Memory {
+    /// A window over the whole of a buffer in `address`, its values `store`, laid by `layout` and
+    /// addressed through `projection` and its runtime half `map` past the constant `offsets`,
+    /// touched as `access` says and held as `split_share` says; `source_window` places a gathered
+    /// stage's cells in the buffer they were filled from. Its units repeat its cells, it starts at
+    /// its buffer's first line, an accumulation into it starts from its cells, and it states no
+    /// contraction, codebook or index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        #[comptime] address: AddressSpace,
+        store: Store,
+        layout: BufferLayout,
+        window: Window,
+        #[comptime] projection: Projection,
+        map: RuntimeMap,
+        offsets: Coords<i32>,
+        #[comptime] access: Access,
+        #[comptime] split_share: SplitShare,
+        source_window: ComptimeOption<SourceWindow>,
+    ) -> Memory {
+        Memory {
+            address,
+            store,
+            layout,
+            window,
+            projection,
+            map,
+            offsets,
+            window_start: 0u32,
+            access,
+            unit_share: comptime!(UnitShare::Repeated),
+            split_share,
+            init_from: comptime!(InitFrom::Cell),
+            contraction: comptime!(None),
+            source_window,
+            codebook: Codebook::none(),
+            index: ComptimeOption::new_None(),
+        }
+    }
+
+    /// This store over `layout`, `window` and the rest given, the buffer unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relaid(
+        &self,
+        layout: BufferLayout,
+        window: Window,
+        window_start: u32,
+        map: RuntimeMap,
+        #[comptime] access: Access,
+        #[comptime] unit_share: UnitShare,
+        #[comptime] split_share: SplitShare,
+    ) -> Memory {
+        Memory {
+            address: comptime!(self.address),
+            store: self.store.clone(),
+            layout,
+            window,
+            projection: comptime!(self.projection.clone()),
+            source_window: self.source_window.clone(),
+            map,
+            offsets: self.offsets.clone(),
+            window_start,
+            access,
+            unit_share,
+            split_share,
+            init_from: comptime!(self.init_from),
+            contraction: comptime!(self.contraction),
+            codebook: self.codebook.clone(),
+            index: self.index.clone(),
+        }
+    }
+
+    /// Which memory the bytes sit in.
+    pub fn address(&self) -> comptime_type!(AddressSpace) {
+        comptime!(self.address)
+    }
+
+    /// What the bytes are and mean.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// What the bytes are and mean, to write through.
+    pub fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
+    /// How a logical coordinate becomes a buffer offset.
+    pub fn layout(&self) -> &BufferLayout {
+        &self.layout
+    }
+
+    /// The region of the physical buffer this tile covers.
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    /// How the tile's dimensions address the buffer's physical ones.
+    pub fn projection(&self) -> comptime_type!(Projection) {
+        comptime!(self.projection.clone())
+    }
+
+    /// The runtime half of the projection: its coefficients and window phase.
+    pub fn map(&self) -> &RuntimeMap {
+        &self.map
+    }
+
+    /// The runtime half of the projection, to change.
+    pub fn map_mut(&mut self) -> &mut RuntimeMap {
+        &mut self.map
+    }
+
+    /// The runtime constant terms of the projection, one signed value per dynamic-offset dimension.
+    pub fn offsets(&self) -> &Coords<i32> {
+        &self.offsets
+    }
+
+    /// The window origin's line offset.
+    pub fn window_start(&self) -> u32 {
+        self.window_start
+    }
+
+    /// How this store may be touched.
+    pub fn access(&self) -> comptime_type!(Access) {
+        comptime!(self.access.clone())
+    }
+
+    /// What the plane's units are to these cells.
+    pub fn unit_share(&self) -> comptime_type!(UnitShare) {
+        comptime!(self.unit_share)
+    }
+
+    /// What one instance holds of these cells.
+    pub fn split_share(&self) -> comptime_type!(SplitShare) {
+        comptime!(self.split_share)
+    }
+
+    /// What the accumulation being lowered starts from.
+    pub fn init_from(&self) -> comptime_type!(InitFrom) {
+        comptime!(self.init_from)
+    }
+
+    /// How a contraction into this window runs, where stated.
+    pub fn contraction(&self) -> comptime_type!(Option<WindowContraction>) {
+        comptime!(self.contraction)
+    }
+
+    /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a
+    /// gathered stage.
+    pub fn source_window(&self) -> &ComptimeOption<SourceWindow> {
+        &self.source_window
+    }
+
+    /// Where this tile's cells sit in the buffer they were filled from, to move.
+    pub fn source_window_mut(&mut self) -> &mut ComptimeOption<SourceWindow> {
+        &mut self.source_window
+    }
+
+    /// The table these values index; empty when none.
+    pub fn codebook(&self) -> &Codebook {
+        &self.codebook
+    }
+
+    /// The table that places this window; `None` for an operand read where its windows are cut.
+    pub fn index(&self) -> &ComptimeOption<IndexTable> {
+        &self.index
+    }
+
+    /// State what the accumulation being lowered starts from.
+    pub fn set_init_from(&mut self, #[comptime] init_from: InitFrom) {
+        comptime!({
+            self.init_from = init_from;
+        });
+    }
+
+    /// State how a contraction into this window runs.
+    pub fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
+        comptime!({
+            self.contraction = Some(contraction);
+        });
+    }
+
     /// What one vector load of this memory covers over a window spanning `space`: the stored tiles
     /// that hold [`vector_size`](Store::vector_size) values, a run along the innermost dimension
     /// where none are stated ([`VectorTile::new`]).
@@ -153,6 +334,101 @@ impl Memory {
             "Tile::mma: a memory window contracts under the register block and semiring it is \
              stated with; state them with Tile::accumulating(block, semiring)"
         )))
+    }
+}
+
+impl MemoryExpand {
+    /// Which memory the bytes sit in, readable as the kernel expands.
+    pub fn address(&self) -> AddressSpace {
+        self.address
+    }
+
+    /// What the bytes are and mean, readable as the kernel expands.
+    pub fn store(&self) -> &StoreExpand {
+        &self.store
+    }
+
+    /// What the bytes are and mean, to change as the kernel expands.
+    pub fn store_mut(&mut self) -> &mut StoreExpand {
+        &mut self.store
+    }
+
+    /// How a logical coordinate becomes a buffer offset, readable as the kernel expands.
+    pub fn layout(&self) -> &BufferLayoutExpand {
+        &self.layout
+    }
+
+    /// The region of the physical buffer this tile covers, readable as the kernel expands.
+    pub fn window(&self) -> &WindowExpand {
+        &self.window
+    }
+
+    /// Where this tile's cells sit in the buffer they were filled from, readable as the kernel
+    /// expands.
+    pub fn source_window(&self) -> &ComptimeOptionExpand<SourceWindow> {
+        &self.source_window
+    }
+
+    /// Where this tile's cells sit in the buffer they were filled from, to move as the kernel
+    /// expands.
+    pub fn source_window_mut(&mut self) -> &mut ComptimeOptionExpand<SourceWindow> {
+        &mut self.source_window
+    }
+
+    /// The table that places this window, readable as the kernel expands.
+    pub fn index(&self) -> &ComptimeOptionExpand<IndexTable> {
+        &self.index
+    }
+
+    /// How the tile's dimensions address the buffer's physical ones, readable as the kernel
+    /// expands.
+    pub fn projection(&self) -> &Projection {
+        &self.projection
+    }
+
+    /// How this store may be touched, readable as the kernel expands.
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// How this store may be touched, to change as the kernel expands.
+    pub fn access_mut(&mut self) -> &mut Access {
+        &mut self.access
+    }
+
+    /// What the plane's units are to these cells, readable as the kernel expands.
+    pub fn unit_share(&self) -> UnitShare {
+        self.unit_share
+    }
+
+    /// What one instance holds of these cells, readable as the kernel expands.
+    pub fn split_share(&self) -> SplitShare {
+        self.split_share
+    }
+
+    /// What the accumulation being lowered starts from, readable as the kernel expands.
+    pub fn init_from(&self) -> InitFrom {
+        self.init_from
+    }
+
+    /// How a contraction into this window runs, readable as the kernel expands.
+    pub fn contraction(&self) -> Option<WindowContraction> {
+        self.contraction
+    }
+
+    /// The table these values index, readable as the kernel expands.
+    pub fn codebook(&self) -> &CodebookExpand {
+        &self.codebook
+    }
+
+    /// Gives these values `codebook` to index.
+    pub fn set_codebook(&mut self, codebook: CodebookExpand) {
+        self.codebook = codebook;
+    }
+
+    /// Places this window through `index`.
+    pub fn set_index(&mut self, index: ComptimeOptionExpand<IndexTable>) {
+        self.index = index;
     }
 }
 
@@ -327,6 +603,11 @@ impl StoreExpand {
     /// Serves the buffer's values as sitting in it by `packing`.
     pub fn set_packing(&mut self, packing: Packing) {
         self.packing = packing;
+    }
+
+    /// Serves the buffer's values placed ([`Packing::placed`]).
+    pub fn serve_placed(&mut self) {
+        self.packing = self.packing.placed();
     }
 }
 

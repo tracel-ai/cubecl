@@ -442,7 +442,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 ) {
     let lw = lhs.vector_size();
     let rw = rhs.vector_size();
-    let aw = comptime!(acc.store.vector_size());
+    let aw = comptime!(acc.store().vector_size());
     // Anything but a matched pair or a scalar sink is refused, so this divides exactly.
     comptime!(assert!(
         rw == aw || aw == 1,

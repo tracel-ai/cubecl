@@ -515,8 +515,8 @@ impl RegisterData {
         #[comptime] space: &Space,
     ) {
         let data = self.data.at::<T>();
-        let mem_write = comptime!(mem.access.write);
-        let unit_share = comptime!(mem.unit_share);
+        let mem_write = comptime!(mem.access().write);
+        let unit_share = comptime!(mem.unit_share());
         let monoid = comptime!(self.accumulation.monoid());
         let mut sink = mem.matrix_mut::<Out, A>(0usize, comptime!(self.dimensions), space);
 

@@ -319,8 +319,8 @@ impl Memory {
         #[comptime] width: usize,
         #[comptime] elem_bits: usize,
     ) -> comptime_type!(RunBlocks) {
-        let fill = comptime!(self.access.copy.clone());
-        let order = comptime!(self.layout.order);
+        let fill = comptime!(self.access().copy.clone());
+        let order = comptime!(self.layout().order);
         comptime!(RunBlocks::new(space, order, width, elem_bits, &fill))
     }
 
@@ -335,14 +335,14 @@ impl Memory {
         src: &Memory,
         #[comptime] space: &Space,
     ) {
-        let check = comptime!(src.access.overhang.masks());
+        let check = comptime!(src.access().overhang.masks());
         let sw = SW::value();
         comptime!(fill_extent(space, sw, sw, check));
         let elem = elem_type_of::<T>();
         let bits = comptime!(elem.size_bits());
         let blocks = self.run_blocks(space, sw, bits);
-        let fill = comptime!(self.access.copy.clone());
-        let layout = self.layout.clone();
+        let fill = comptime!(self.access().copy.clone());
+        let layout = self.layout().clone();
         let s = src.edged(
             src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
             check,
@@ -383,20 +383,20 @@ impl Memory {
         #[comptime] space: &Space,
         #[comptime] elem_bits: usize,
     ) -> comptime_type!(bool) {
-        let order = comptime!(self.layout.order);
-        let fill = comptime!(self.access.copy.clone());
-        let width = comptime!(src.store.vector_size());
+        let order = comptime!(self.layout().order);
+        let fill = comptime!(self.access().copy.clone());
+        let width = comptime!(src.store().vector_size());
         comptime!(
             order != StageOrder::AsSource
-                && self.store.packing().as_stored()
-                && src.store.packing().as_stored()
-                && self.access.whole
-                && !self.access.overhang.masks()
-                && self.access.write == Write::Replace
-                && self.store.vector_size() == 1
-                && self.projection.is_direct()
-                && src.projection.is_direct()
-                && src.access.delivery == Delivery::SyncPerUnit
+                && self.store().packing().as_stored()
+                && src.store().packing().as_stored()
+                && self.access().whole
+                && !self.access().overhang.masks()
+                && self.access().write == Write::Replace
+                && self.store().vector_size() == 1
+                && self.projection().is_direct()
+                && src.projection().is_direct()
+                && src.access().delivery == Delivery::SyncPerUnit
                 && RunBlocks::new(space, order, width, elem_bits, &fill)
                     .turns(&fill)
                     .is_some()
@@ -421,16 +421,16 @@ impl Memory {
             "Memory::fetch_blocks: only a whole stage laid along a run, filled from a plain, \
              direct source of a known share, should be fetched into registers by blocks"
         ));
-        let check = comptime!(src.access.overhang.masks());
+        let check = comptime!(src.access().overhang.masks());
         let w = W::value();
         comptime!(fill_extent(space, w, w, check));
         let blocks = self.run_blocks(space, w, bits);
-        let fill = comptime!(self.access.copy.clone());
+        let fill = comptime!(self.access().copy.clone());
         let s = src.edged(
             src.window_view_storage::<T, W>(comptime!(Guard::Checked)),
             check,
         );
-        let layout = self.layout.clone();
+        let layout = self.layout().clone();
         fetch_blocks::<T, W>(&s, &layout, blocks, &fill, fetched);
     }
 
@@ -444,8 +444,8 @@ impl Memory {
     ) {
         let elem = elem_type_of::<T>();
         let blocks = self.run_blocks(space, W::value(), comptime!(elem.size_bits()));
-        let fill = comptime!(self.access.copy.clone());
-        let layout = self.layout.clone();
+        let fill = comptime!(self.access().copy.clone());
+        let layout = self.layout().clone();
         let size!(R) = comptime!(blocks.run);
         let d = self.lines_storage_mut::<T, R>();
         store_blocks::<T, R, W>(d, &layout, blocks, &fill, fetched);

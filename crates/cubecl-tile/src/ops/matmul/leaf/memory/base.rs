@@ -29,7 +29,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     // One column's run of a rhs load: the whole load unless it is stored across columns.
     let rhs_load = rhs.vector_tile();
     let rw = comptime!(rhs_load.run_length());
-    let aw = comptime!(acc.store.vector_size());
+    let aw = comptime!(acc.store().vector_size());
     // One value at a time along the contraction, the rhs reads as no matrix: the N-D nest
     // addresses it at the cell.
     let rhs_along_k = comptime!(

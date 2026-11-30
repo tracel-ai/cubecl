@@ -60,7 +60,7 @@ impl MemoryValues {
         coordinates: &Coords<u32>,
     ) -> T {
         let define!(Stored) = self.element;
-        let logical = comptime!(self.memory.projection.dimensions().to_vec());
+        let logical = comptime!(self.memory.projection().dimensions().to_vec());
         let mut position = Coords::<u32>::new();
         #[allow(
             clippy::needless_range_loop,
@@ -71,7 +71,7 @@ impl MemoryValues {
             let dimension = comptime!(logical[p]);
             match comptime!(dimensions.iter().position(|&named| named == dimension)) {
                 Some(named) => position.push(coordinates.at(named)),
-                None => position.push(u32::cast_from(self.memory.window.origin.at(p))),
+                None => position.push(u32::cast_from(self.memory.window().origin.at(p))),
             }
         }
         let size!(One) = 1usize;
@@ -95,6 +95,6 @@ impl<T: Numeric> Recipe<T> for MemoryValues {
 
 impl Reads for MemoryValuesExpand {
     fn reads(&self, _scope: &Scope, dimension: Dimension) -> bool {
-        self.memory.projection.dimensions().contains(&dimension)
+        self.memory.projection().dimensions().contains(&dimension)
     }
 }

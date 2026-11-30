@@ -325,15 +325,15 @@ impl Memory {
             load.clone(),
             &coords,
         );
-        Memory {
-            address: comptime!(AddressSpace::Global),
-            store: Store::new(
+        Memory::new(
+            comptime!(AddressSpace::Global),
+            Store::new(
                 backing,
                 comptime!(vector_size),
                 comptime!(packing),
                 comptime!(spec.stored_tiles().to_vec()),
             ),
-            layout: BufferLayout {
+            BufferLayout {
                 physical_shape,
                 physical_strides,
                 projection: gmem_projection,
@@ -341,19 +341,17 @@ impl Memory {
                 order: StageOrder::AsSource,
                 paging,
             },
-            window: Window::new(
+            Window::new(
                 origin,
                 extent,
                 bound,
                 coords.may_underflow(),
                 comptime!(cubecl::zspace::SmallVec::from_slice(spec.boundary_modes())),
             ),
-            source_window: ComptimeOption::new_None(),
-            projection: comptime!(coords),
+            comptime!(coords),
             map,
             offsets,
-            window_start: 0u32,
-            access: comptime!(Access {
+            comptime!(Access {
                 whole: true,
                 overhang: overhang_of(&spec),
                 write,
@@ -361,13 +359,9 @@ impl Memory {
                 storage: WindowStorage::Stored(spec.storage()),
                 delivery: spec.delivered_by(),
             }),
-            unit_share: comptime!(UnitShare::Repeated),
             split_share,
-            init_from: comptime!(InitFrom::Cell),
-            contraction: comptime!(None),
-            codebook: Codebook::none(),
-            index: ComptimeOption::new_None(),
-        }
+            ComptimeOption::new_None(),
+        )
     }
 }
 

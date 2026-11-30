@@ -46,7 +46,7 @@ fn announce_and_issue_box<T: Numeric>(dest: &mut Memory, src: &TmaData, full: &S
 #[cube]
 pub fn load_box<T: Numeric>(dest: &mut Memory, src: &TmaData) {
     comptime!(assert!(
-        dest.address == AddressSpace::Shared,
+        dest.address() == AddressSpace::Shared,
         "load_box: a tensor map should bulk-copy into shared memory only"
     ));
     let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
