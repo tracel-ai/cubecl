@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::algebra::indexed::{nan_lanes, ordered_only, wins};
+use crate::algebra::indexed::{nan_lanes, ordered_only, step_cursor, wins};
 use crate::space::UnitShare;
 use crate::{Carrier, Indexed, Monoid};
 
@@ -412,9 +412,9 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     /// [`across_by_cursor`](Self::across_by_cursor)'s step past a taken `head`: `cursor` moves on
     /// along this list, and `head` becomes its entry there, `none` past its end.
     fn advance_cursor(&self, cursor: &mut usize, head: &mut Indexed<E, N>, none: Indexed<E, N>) {
-        *cursor += 1;
+        let more = step_cursor(cursor, K::value());
         *head = none;
-        if *cursor < K::value() {
+        if more {
             *head = self.entry_at(*cursor);
         }
     }
