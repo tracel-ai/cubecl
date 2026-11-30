@@ -128,6 +128,7 @@ fn vulkan_options_hash(vulkan: &cubecl_core::VulkanCompilationOptions) -> u128 {
     let cubecl_core::VulkanCompilationOptions {
         supports_fp_fast_math,
         supports_f64_signed_zero_inf_nan_preserve,
+        supports_signed_zero_inf_nan_preserve_f16,
         supports_explicit_smem,
         supports_long_vectors,
         supports_arbitrary_bitwise,
@@ -144,6 +145,7 @@ fn vulkan_options_hash(vulkan: &cubecl_core::VulkanCompilationOptions) -> u128 {
         [
             supports_fp_fast_math,
             supports_f64_signed_zero_inf_nan_preserve,
+            supports_signed_zero_inf_nan_preserve_f16,
             supports_explicit_smem,
             supports_long_vectors,
             supports_arbitrary_bitwise,

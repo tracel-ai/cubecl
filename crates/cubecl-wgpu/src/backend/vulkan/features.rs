@@ -46,6 +46,7 @@ pub struct ExtendedFeatures<'a> {
 
     // Properties
     pub long_vector_properties: Option<PhysicalDeviceShaderLongVectorPropertiesEXT<'a>>,
+    /// Core in Vulkan 1.2, otherwise `VK_KHR_shader_float_controls`.
     pub float_controls_properties: Option<PhysicalDeviceFloatControlsProperties<'a>>,
     pub external_memory_host: Option<PhysicalDeviceExternalMemoryHostPropertiesEXT<'a>>,
 
@@ -116,9 +117,15 @@ impl<'a> ExtendedFeatures<'a> {
             self.max_spirv_version = (1, 0);
         }
 
-        // SPIR-V 1.4 comes with float controls: core from Vulkan 1.2, else enabled above.
+        // SPIR-V 1.4 comes with float controls: core from Vulkan 1.2, else enabled above. Older
+        // devices may still offer the extension on its own.
         if self.max_spirv_version >= (1, 4) {
-            self.float_controls_properties = Some(PhysicalDeviceFloatControlsProperties::default());
+            self.float_controls_properties = Some(Default::default());
+        } else if phys_caps.supports_extension(KHR_SHADER_FLOAT_CONTROLS_NAME) {
+            if !self.extensions.contains(&KHR_SHADER_FLOAT_CONTROLS_NAME) {
+                self.extensions.push(KHR_SHADER_FLOAT_CONTROLS_NAME);
+            }
+            self.float_controls_properties = Some(Default::default());
         }
 
         fill_core!(
