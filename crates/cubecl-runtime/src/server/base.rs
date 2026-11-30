@@ -1195,6 +1195,12 @@ pub trait ServerStorage: Server {
     /// launch never filled reports the failure rather than handing back a
     /// pointer to whatever was there before. It costs a field read on a slice
     /// the resolution walks anyway.
+    ///
+    /// # Errors
+    ///
+    /// An implementation refuses a binding the device may not write, such as
+    /// read-only [imported](crate::client::Client::import_host_memory) host
+    /// memory, since whoever holds the raw resource could write it.
     fn get_resource(
         &mut self,
         binding: BufferBinding,

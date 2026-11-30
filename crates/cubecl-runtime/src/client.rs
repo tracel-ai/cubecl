@@ -588,7 +588,6 @@ impl Client {
         let stream_id = self.stream_id();
         let binding = handle.binding();
         self.local(&binding)?;
-        binding.ensure_device_writable().map_err(ServerError::Io)?;
         if !self.is_service::<S>() {
             return Err(ServerError::ServiceMismatch {
                 client: format!("{}", self.service_id()),
@@ -952,11 +951,6 @@ impl Client {
     /// [`HOST_MEMORY_ALIGNMENT_BYTES`](crate::storage::HOST_MEMORY_ALIGNMENT_BYTES). On a host
     /// with several sockets, a device reading memory of the other socket crosses the link between
     /// them: one memory per socket, each device importing the nearest, avoids it.
-    ///
-    /// # Assumptions
-    ///
-    /// No [resource](Self::get_resource) of the handle outlives its device's service, which lets go
-    /// of the import as it closes.
     ///
     /// # Guarantees
     ///
