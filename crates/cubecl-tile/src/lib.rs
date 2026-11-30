@@ -5,8 +5,8 @@
 //! The space and how it is cut: [`Space`] and its [`Shape`], [`Levels`] stating
 //! [`Level`]s from the leaf up, [`Partitioning`] and its [`LevelTable`], the
 //! [`PlaneOrder`] a launch's planes take, the [`BaseRegion`] and
-//! [`VectorRegion`] it counts in, and the [`Region`]s, [`Leaves`], [`Planes`], [`Walk`]s,
-//! [`Portion`]s and [`Coords`] its loops hand out.
+//! [`VectorRegion`] it counts in, and the [`Region`]s, [`Leaves`], [`Planes`], [`Walk`]s
+//! and [`Portion`]s its loops hand out.
 //!
 //! A launch: the [`Launcher`], an [`Arg`] building each operand into a
 //! [`Bound`] under its [`TileSpec`] and [`Vectorization`],
@@ -32,8 +32,8 @@
 //! cut into [`DimensionSlices`], summed into a [`PlanesOutput`](kind::PlanesOutput),
 //! [`SmemAccumulation`](kind::SmemAccumulation) or
 //! [`SmemSlotsAccumulation`](kind::SmemSlotsAccumulation), its lanes placed by a [`LaneMap`]; the
-//! [`Stages`] and [`Slot`]s a walk fills; an
-//! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax) and its [`Rescale`](ops::softmax::Rescale); and
+//! [`Stages`] a walk fills; an
+//! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax); and
 //! the [`TopK`] and [`TopValues`] lists a reduction keeps.
 //!
 //! # Examples

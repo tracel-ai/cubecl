@@ -18,4 +18,4 @@ pub use pipeline::async_stage::{AsyncStage, AsyncStageExpand};
 pub use pipeline::base::Role;
 pub use pipeline::payload::pair::{OperandPair, StagedOperands};
 pub use pipeline::schedule::Prefetch;
-pub use pipeline::slot::Slot;
+pub(crate) use pipeline::slot::Slot;

@@ -3,7 +3,5 @@
 
 pub(crate) mod online;
 
-pub use online::{
-    OnlineSoftmax, OnlineSoftmaxExpand, OnlineSoftmaxState, OnlineSoftmaxStateExpand, Rescale,
-    RescaleExpand,
-};
+pub(crate) use online::Rescale;
+pub use online::{OnlineSoftmax, OnlineSoftmaxExpand};

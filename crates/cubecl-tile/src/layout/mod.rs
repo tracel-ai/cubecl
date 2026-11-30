@@ -16,7 +16,8 @@ pub(crate) use projection::*;
 pub(crate) use row_arrangement::*;
 
 pub use compaction::Compaction;
-pub use paging::{PageEntry, Paging};
+pub use paging::PageEntry;
+pub(crate) use paging::Paging;
 pub use projection::{AxesBuilder, Divisor, Offset, PhysicalAxisMap, Scale};
 pub use storage::{
     ElemAlignment, LineMisfit, Run, RuntimeGeometry, Stagger, StorageLevels, StoragePartitioning,
