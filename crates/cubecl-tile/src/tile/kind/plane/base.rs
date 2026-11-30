@@ -13,10 +13,6 @@ use crate::*;
 /// One plane-level tile, by encoding ([`Instruction`]). A plane group MMA's is a plane group's
 /// rather than one plane's: the group's planes hold it between them, as one plane's units hold a
 /// fragment.
-#[expect(
-    dead_code,
-    reason = "built through the expand type's generated constructors"
-)]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub enum PlaneTile {

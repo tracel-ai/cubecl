@@ -55,10 +55,6 @@ pub enum DeepLoad {
 /// [`Array`] copies it, so a grid's fragment loaded through a handle to it
 /// ([`PlanePartition::fill_from`]) would fill the copy and leave the fragment's own registers
 /// unwritten.
-#[expect(
-    dead_code,
-    reason = "built through the expand type's generated constructors"
-)]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub enum MmaFragment {
