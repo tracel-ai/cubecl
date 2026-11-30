@@ -133,7 +133,7 @@ impl Partitioning {
         );
         let mut space = self.space.clone();
         for level in &self.levels {
-            if level.overhangs(&space, dimension) {
+            if level.overhangs(&space, &space, dimension) {
                 return true;
             }
             space = level.child(&space);
@@ -317,7 +317,7 @@ impl Partitioning {
         let mut space = self.space.clone();
         for level in &self.levels {
             for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
-                *hangs |= level.overhangs(&space, dimension);
+                *hangs |= level.overhangs(&space, &space, dimension);
             }
             space = level.child(&space);
         }

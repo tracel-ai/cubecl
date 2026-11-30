@@ -289,7 +289,7 @@ impl Procedural {
             let mut dimensions = self.bounded_dimensions.clone();
             for dimension in space.dimensions() {
                 if !space.is_dynamic(dimension)
-                    && step.level.overhangs(space, dimension)
+                    && step.level.overhangs(&step.space, space, dimension)
                     && !dimensions.contains(&dimension)
                 {
                     dimensions.push(dimension);
