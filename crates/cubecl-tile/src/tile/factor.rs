@@ -10,7 +10,7 @@ use cubecl::ir::{ExpandValue, Scope, types::Fp8Format};
 use cubecl::prelude::*;
 use cubecl::quant::scheme::QuantValue;
 use cubecl::unexpanded;
-use cubecl_std::tensor::layout::Coords2d;
+use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec, stage_one};
 use crate::*;
@@ -583,17 +583,32 @@ pub fn write_scales<N: Size>(this: &mut Tile, start: &Coords<u32>, scales: Vecto
     let at = load.index(start, &space);
     let packing = this.packing();
     match comptime!(packing) {
-        Packing::Plain | Packing::Words { .. } => {
-            let define!(Stored) = this.element();
-            let mut out = this.nd_mut::<Stored, N>();
-            out.write(at, Vector::<Stored, N>::cast_from(scales));
-        }
-        Packing::Packed { field } => {
-            let size!(WP) = comptime!(packing.physical(n));
-            let mut words = this.nd_words_mut::<WP>();
-            words.write(at, pack_line::<WP, N>(scales, field));
-        }
+        Packing::Plain | Packing::Words { .. } => write_stored_scales::<N>(this, at, scales),
+        Packing::Packed { field } => write_packed_scales::<N>(this, at, scales, field),
     }
+}
+
+/// [`write_scales`] into scales stored one to a value.
+#[cube]
+fn write_stored_scales<N: Size>(this: &mut Tile, at: CoordsDyn, scales: Vector<f32, N>) {
+    let define!(Stored) = this.element();
+    let mut out = this.nd_mut::<Stored, N>();
+    out.write(at, Vector::<Stored, N>::cast_from(scales));
+}
+
+/// [`write_scales`] into scales packed into words as `field`.
+#[cube]
+fn write_packed_scales<N: Size>(
+    this: &mut Tile,
+    at: CoordsDyn,
+    scales: Vector<f32, N>,
+    #[comptime] field: Field,
+) {
+    let n = N::value();
+    let packing = this.packing();
+    let size!(WP) = comptime!(packing.physical(n));
+    let mut words = this.nd_words_mut::<WP>();
+    words.write(at, pack_line::<WP, N>(scales, field));
 }
 
 /// The field of the words `scale` holds rather than scales: each `u32` the scales of the blocks
@@ -670,19 +685,24 @@ impl FactorReader {
         pos: Coords2d,
     ) -> Vector<E, V> {
         if comptime!(self.scaled) {
-            let (row, col) = pos;
-            let coords = TileMatrix::value_coords(
-                row,
-                col,
-                self.matrix,
-                comptime!(&self.values),
-                comptime!(self.dimensions),
-                comptime!(self.vector_size),
-            );
-            self.apply_at::<E, V>(value, &coords)
+            self.scaled_at_pos::<E, V>(value, pos)
         } else {
             value
         }
+    }
+
+    /// [`apply`](Self::apply) of a scaled factor.
+    fn scaled_at_pos<E: Numeric, V: Size>(&self, value: Vector<E, V>, pos: Coords2d) -> Vector<E, V> {
+        let (row, col) = pos;
+        let coords = TileMatrix::value_coords(
+            row,
+            col,
+            self.matrix,
+            comptime!(&self.values),
+            comptime!(self.dimensions),
+            comptime!(self.vector_size),
+        );
+        self.apply_at::<E, V>(value, &coords)
     }
 
     /// `value`, the line whose first value lies at `coords`, under the scale covering it.
@@ -692,20 +712,25 @@ impl FactorReader {
         coords: &Coords<u32>,
     ) -> Vector<E, V> {
         if comptime!(self.scaled) {
-            let scale = self.inner.at_coords(
-                coords,
-                comptime!(self.values.clone()),
-                comptime!(Guard::Checked),
-            );
-            // Multiplied in `f32`, rounded to `E` once: a placed `e2m1` value is a lift short,
-            // which the factor carries, and the lift times a scale is past a half's range where its
-            // product with the value is not.
-            let scaled = Vector::<f32, V>::cast_from(value)
-                * Vector::<f32, V>::cast_from(scale * self.coarse);
-            Vector::<E, V>::cast_from(scaled)
+            self.scaled_at::<E, V>(value, coords)
         } else {
             value
         }
+    }
+
+    /// [`apply_at`](Self::apply_at) of a scaled factor.
+    fn scaled_at<E: Numeric, V: Size>(&self, value: Vector<E, V>, coords: &Coords<u32>) -> Vector<E, V> {
+        let scale = self.inner.at_coords(
+            coords,
+            comptime!(self.values.clone()),
+            comptime!(Guard::Checked),
+        );
+        // Multiplied in `f32`, rounded to `E` once: a placed `e2m1` value is a lift short,
+        // which the factor carries, and the lift times a scale is past a half's range where its
+        // product with the value is not.
+        let scaled =
+            Vector::<f32, V>::cast_from(value) * Vector::<f32, V>::cast_from(scale * self.coarse);
+        Vector::<E, V>::cast_from(scaled)
     }
 }
 

@@ -43,26 +43,27 @@ pub fn dequantize_from(this: &mut Tile, src: &Tile) {
 #[cube]
 pub fn decode_from(this: &mut Tile, src: &Tile) {
     match &src.kind() {
-        TileKind::Memory(_) => {
-            let into_memory = this.is_memory();
-            comptime!(assert!(
-                into_memory,
-                "Tile::dequantize_from: values are decoded into memory; to load them into \
-                 fragments, contract them: the fragment lands them"
-            ));
-            let define!(Served) = this.element();
-            let define!(Source) = src.read_element();
-            this.copy_scaled_from::<Served, Source>(src);
-        }
-        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
-            let dest = this.clone();
-            src.drained_into(&dest);
-        }
+        TileKind::Memory(_) => decode_into_memory(this, src),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => src.drained_into(&this.clone()),
         TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => panic!(
             "Tile::dequantize_from: values are decoded from memory, and a sum from its \
              fragments; a tensor-map source lands bytes as they lie, so stage it first"
         ),
     }
+}
+
+/// [`decode_from`] of a source in memory.
+#[cube]
+fn decode_into_memory(this: &mut Tile, src: &Tile) {
+    let into_memory = this.is_memory();
+    comptime!(assert!(
+        into_memory,
+        "Tile::dequantize_from: values are decoded into memory; to load them into \
+         fragments, contract them: the fragment lands them"
+    ));
+    let define!(Served) = this.element();
+    let define!(Source) = src.read_element();
+    this.copy_scaled_from::<Served, Source>(src);
 }
 
 #[cube]
@@ -102,10 +103,11 @@ pub fn copy_unscaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
             (TileKind::PlanePartition(d), TileKind::Memory(_)) => {
                 d.fill_from::<S>(src, DeepLoad::Steps)
             }
-            (TileKind::PlaneTile(d), TileKind::Memory(_)) => {
-                let row = comptime!(MatrixDimensions::edges(&src.placement().space).row_split);
-                d.load_window::<S>(src, DeepLoad::Steps, row)
-            }
+            (TileKind::PlaneTile(d), TileKind::Memory(_)) => d.load_window::<S>(
+                src,
+                DeepLoad::Steps,
+                comptime!(MatrixDimensions::edges(&src.placement().space).row_split),
+            ),
             (TileKind::Memory(d), TileKind::PlaneTile(s)) => s.store_window::<S>(d, &held),
             (TileKind::Memory(d), TileKind::TmaGmem(s)) => load_box::<S>(d, s),
             (TileKind::TmaGmem(d), TileKind::Memory(s)) => d.store_from::<S>(s),
@@ -191,27 +193,7 @@ pub fn separable_physical_tap_in_bounds(
 ) -> bool {
     match &this.kind() {
         // A stage answers against the window it was filled from.
-        TileKind::Memory(data) => {
-            let projection = comptime!(data.projection.clone());
-            if !projection.addresses(dimension) {
-                true.runtime()
-            } else {
-                #[comptime]
-                match &data.source_window {
-                    ComptimeOption::Some(source) => source.axes_in_bounds(
-                        &data.window.origin,
-                        pos,
-                        projection.carriers(dimension).to_vec(),
-                    ),
-                    ComptimeOption::None => match comptime!(data.address) {
-                        AddressSpace::Global => data
-                            .window
-                            .axes_in_bounds(pos, projection.carriers(dimension).to_vec()),
-                        AddressSpace::Shared => true.runtime(),
-                    },
-                }
-            }
-        }
+        TileKind::Memory(data) => window_tap_in_bounds(data, pos, dimension),
         TileKind::Procedural(data) => data.dimension_in_bounds(pos, dimension),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -220,6 +202,31 @@ pub fn separable_physical_tap_in_bounds(
             panic!(
                 "Tile::separable_physical_tap_in_bounds: a separable gather needs an addressable rhs"
             )
+        }
+    }
+}
+
+/// [`separable_physical_tap_in_bounds`] of a window, answered against the window a stage was
+/// filled from.
+#[cube]
+fn window_tap_in_bounds(data: &Memory, pos: &CoordsDyn, #[comptime] dimension: Dimension) -> bool {
+    let projection = comptime!(data.projection.clone());
+    if !projection.addresses(dimension) {
+        true.runtime()
+    } else {
+        #[comptime]
+        match &data.source_window {
+            ComptimeOption::Some(source) => source.axes_in_bounds(
+                &data.window.origin,
+                pos,
+                projection.carriers(dimension).to_vec(),
+            ),
+            ComptimeOption::None => match comptime!(data.address) {
+                AddressSpace::Global => data
+                    .window
+                    .axes_in_bounds(pos, projection.carriers(dimension).to_vec()),
+                AddressSpace::Shared => true.runtime(),
+            },
         }
     }
 }
