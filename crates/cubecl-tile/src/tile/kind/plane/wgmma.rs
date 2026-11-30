@@ -111,10 +111,10 @@ impl WgmmaData {
         #[comptime] space: &Space,
     ) {
         comptime!(assert!(
-            mem.store.vector_size == 1,
+            mem.store.vector_size() == 1,
             "WgmmaData: an accumulator drained cell by cell writes one element at a time, and \
              its destination is bound {} wide; bind it one element wide",
-            mem.store.vector_size
+            mem.store.vector_size()
         ));
         let acc = self.acc.downcast::<T>().wait();
         let unit = ComputeScope::unit(ComputeScope::MMA_PLANE_GROUP) as u32;

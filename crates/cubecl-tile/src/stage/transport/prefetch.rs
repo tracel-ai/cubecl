@@ -37,7 +37,7 @@ impl Memory {
     #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
     pub fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         let turns = self.known_turns();
-        comptime!(turns.map(|turns| turns * self.store.vector_size))
+        comptime!(turns.map(|turns| turns * self.store.vector_size()))
     }
 
     /// Whether this stage is filled from `src` by copying its lines as they lie, each unit's share
@@ -48,12 +48,12 @@ impl Memory {
         comptime!(
             turns.is_some()
                 && self.layout.order == StageOrder::AsSource
-                && self.store.packing.as_stored()
-                && src.store.packing.as_stored()
+                && self.store.packing().as_stored()
+                && src.store.packing().as_stored()
                 && self.access.whole
                 && !self.access.overhang.masks()
                 && self.access.write == Write::Replace
-                && self.store.vector_size == src.store.vector_size
+                && self.store.vector_size() == src.store.vector_size()
                 && self.projection.is_direct()
                 && src.projection.is_direct()
         )
@@ -84,7 +84,7 @@ impl Memory {
             "Memory::fetch_straight: only a plain, direct, whole stage of a known share, filled \
              at its source's width, should be fetched into registers"
         ));
-        let w = comptime!(self.store.vector_size);
+        let w = comptime!(self.store.vector_size());
         let fetched_width = W::value();
         comptime!(assert_eq!(
             fetched_width, w,

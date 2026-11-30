@@ -18,8 +18,8 @@ impl Memory {
     ) {
         self.carry_source_map(src);
         let check = comptime!(src.access.overhang.masks());
-        let sw = comptime!(src.store.vector_size);
-        let w = comptime!(self.store.vector_size);
+        let sw = comptime!(src.store.vector_size());
+        let w = comptime!(self.store.vector_size());
         // A direct stage with no source window holds its logical box, whatever the source gathers.
         let dense = comptime!(self.projection.is_direct() && self.source_window.is_none());
         let compaction = comptime!(match dense {

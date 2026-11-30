@@ -624,7 +624,7 @@ impl Tile {
     }
 
     /// A read [`View`] over `Vector<T, W>` lines through the base layout and `Window`.
-    /// `W` is the line width (`self.store.vector_size`).
+    /// `W` is the line width (`self.store.vector_size()`).
     pub fn view<T: Numeric, W: Size>(&self) -> View<'_, Vector<T, W>, CoordsDyn> {
         access::view::<T, W>(self)
     }

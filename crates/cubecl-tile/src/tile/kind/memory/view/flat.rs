@@ -61,7 +61,7 @@ pub fn flat<T: Numeric, W: Size>(this: &Tile) -> FlatView<'_, Vector<T, W>> {
         )
     }
     let g = this.mem("flat");
-    if comptime!(!g.store.packing.as_stored()) {
+    if comptime!(!g.store.packing().as_stored()) {
         panic!("Tile::flat: a packed tile unpacks under Tile::copy_from or Tile::decoded")
     }
     g.flat::<T, W>()

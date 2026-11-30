@@ -212,7 +212,7 @@ impl CmmaData {
     ) {
         let scratch = self.scratch_slot::<T>();
         let (m, n) = comptime!(self.shape);
-        let width = comptime!(mem.store.vector_size);
+        let width = comptime!(mem.store.vector_size());
         comptime!(assert!(
             n.is_multiple_of(width),
             "CmmaData::add_from_scratch: the store's lines ({width}) should divide the \
@@ -317,7 +317,7 @@ impl CmmaData {
     /// [`FragmentDrain::of`] picks for the destination.
     pub fn drain_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] space: &Space) {
         let addressed = mem.store.addressed();
-        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size));
+        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size()));
         let from_registers = comptime!(lines.is_some());
         match comptime!(FragmentDrain::of(
             &mem.access,
@@ -343,7 +343,7 @@ impl CmmaData {
         let addressed = mem.store.addressed();
         let (m, n) = comptime!(self.shape);
         let in_place = casts_in_place::<T, Out>(m, n);
-        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size));
+        let lines = self.cell_lines::<T>(comptime!(mem.store.vector_size()));
         let from_registers = comptime!(lines.is_some());
         match comptime!(FragmentDrain::of(
             &mem.access,

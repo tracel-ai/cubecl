@@ -286,12 +286,12 @@ impl StageStorage {
             LineBytes(vector_size * elem_bits / 8),
         );
         let swizzle = form
-            .rows
+            .rows()
             .tma_swizzle()
             .map_err(|why| Decline::RowsNoDescriptorLands { why })?;
         let rank = space.rank();
         // A row spans the innermost dimension and those its swizzle merges beside it.
-        let span = form.rows.swizzle().map_or(1, |swizzle| swizzle.span());
+        let span = form.rows().swizzle().map_or(1, |swizzle| swizzle.span());
         let row = space.dimension_at(rank - 1);
         let period = match swizzle {
             TensorMapSwizzle::None => 1,

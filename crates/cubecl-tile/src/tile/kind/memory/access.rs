@@ -8,7 +8,7 @@ use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
 use cubecl_std::tensor::{
-    AsView, AsViewExpand, AsViewMut, AsViewMutExpand, ErasedTensor, View, ViewMut, WriteOnly,
+    AsView, AsViewExpand, AsViewMut, AsViewMutExpand, View, ViewMut,
     layout::{Coordinates, Coords1d, Coords2d, CoordsDyn},
 };
 
@@ -17,7 +17,7 @@ use crate::*;
 #[cube]
 pub fn view<T: Numeric, W: Size>(this: &Tile) -> View<'_, Vector<T, W>, CoordsDyn> {
     let g = this.mem("view");
-    if comptime!(!g.store.packing.as_stored()) {
+    if comptime!(!g.store.packing().as_stored()) {
         panic!(
             "Tile::view: a packed tile only serves values its read unpacks (Tile::copy_from, \
              Tile::matrix_packed)"
@@ -60,7 +60,7 @@ pub fn store_fetched<T: Numeric, W: Size>(this: &mut Tile, fetched: &Array<Vecto
 pub fn view_mut<T: Numeric, W: Size>(this: &mut Tile) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
     let g = this.mem_mut("view_mut");
     comptime!({
-        if !g.store.packing.as_stored() {
+        if !g.store.packing().as_stored() {
             panic!("Tile::view_mut: a packed tile's words are not the values a write means")
         }
     });
@@ -91,7 +91,7 @@ impl Memory {
 
     /// Initialize this window with `val`; a checked window skips cells past the logical bound.
     pub fn init<T: Numeric>(&mut self, val: T) {
-        let size!(W) = comptime!(self.store.vector_size);
+        let size!(W) = comptime!(self.store.vector_size());
         let mut d = self.flat_mut::<T, W>();
         let total = d.shape();
         for i in 0..total {
@@ -104,7 +104,7 @@ impl Memory {
     /// would; a field as wide as its word takes the same either way, so it is staged decoded, as
     /// the values a reader asks for, which a matrix fragment can load where words it cannot.
     pub fn stage_element(&self) -> comptime_type!(StageElement) {
-        comptime!(match self.store.packing {
+        comptime!(match self.store.packing() {
             Packing::Plain | Packing::Words { .. } => StageElement::Served,
             Packing::Packed { field } if field.per_word() == 1 => StageElement::Decoded,
             Packing::Packed { .. } => StageElement::Stored,
@@ -113,13 +113,13 @@ impl Memory {
 
     /// How this store's values sit in memory, as stated at construction.
     pub fn packing(&self) -> comptime_type!(Packing) {
-        comptime!(self.store.packing)
+        comptime!(self.store.packing())
     }
 
     /// This buffer's byte length: the transaction count a TMA fill into it lands.
     pub fn size_bytes<T: Numeric>(&self) -> u32 {
-        let wp = comptime!(self.store.packing.physical(self.store.vector_size) as u32);
-        match comptime!(self.store.packing) {
+        let wp = comptime!(self.store.packing().physical(self.store.vector_size()) as u32);
+        match comptime!(self.store.packing()) {
             Packing::Plain | Packing::Words { .. } => {
                 self.store.buffer::<T>().len() as u32 * T::size().comptime() as u32 * wp
             }
@@ -162,22 +162,7 @@ impl Memory {
             "Memory::write_view: a pool of pages is read through its table, never written \
              through it; write the pool where it lies"
         ));
-        match &mut self.store.backing {
-            Backing::Buffer(buffer) => buffer
-                .at_mut::<T>()
-                .as_vectorized_mut()
-                .with_vector_size_mut::<W>()
-                .view_mut(layout),
-            Backing::ReadBuffer(_) => panic!("{}", READ_ONLY),
-            Backing::WriteCall(destination) => ViewMut::new::<
-                &mut ErasedTensor<T, WriteOnly>,
-                Coords1d,
-            >(destination.call_mut::<T>(), layout),
-            Backing::ReadCall(_) => panic!(
-                "Memory::write_view: this tile's backing is read through a call, which is \
-                 read-only"
-            ),
-        }
+        self.store.write_view::<T, W>(layout)
     }
 
     /// The backing as a [`View`] addressed by `layout`: the read path.
@@ -185,32 +170,14 @@ impl Memory {
         &self,
         layout: BufferLayout,
     ) -> View<'_, Vector<T, W>, CoordsDyn> {
-        match &self.store.backing {
-            Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer
-                .at::<T>()
-                .as_vectorized()
-                .with_vector_size::<W>()
-                .view(layout),
-            Backing::ReadCall(producer) => {
-                View::new::<&ErasedTensor<T, ReadOnly>, Coords1d>(producer.call::<T>(), layout)
-            }
-            Backing::WriteCall(_) => panic!(
-                "Memory::read_view: this tile's backing is written through a call, and is never \
-                 read"
-            ),
-        }
+        self.store.read_view::<T, W>(layout)
     }
 
     /// What a checked read past this window's edge does: a launched source's read runs its
     /// caller's code ([`GlobalOperand::source`]), so it runs only where it has a value to give.
     /// A source over shared memory is this crate's, and only loads.
     fn past_edge(&self) -> comptime_type!(PastEdge) {
-        let backing = match &self.store.backing {
-            Backing::Buffer(_) | Backing::ReadBuffer(_) | Backing::WriteCall(_) => {
-                comptime!(PastEdge::Clamp)
-            }
-            Backing::ReadCall(_) => comptime!(PastEdge::Skip),
-        };
+        let backing = self.store.past_edge();
         comptime!(match self.address {
             AddressSpace::Global => backing,
             AddressSpace::Shared => PastEdge::Clamp,
@@ -384,7 +351,7 @@ impl Memory {
                 .assert_rows_are_runs("Memory::window_slice")
         );
         // A raw window would hand a packed store's words over as served values.
-        if comptime!(!self.store.packing.as_stored()) {
+        if comptime!(!self.store.packing().as_stored()) {
             panic!(
                 "Memory::window_slice: a packed store has no raw element window; a fragment \
                  load reads it through Tile::matrix_packed"
@@ -412,7 +379,7 @@ impl Memory {
         self.layout
             .physical_strides
             .at(row)
-            .times(comptime!(self.store.vector_size as u32).runtime())
+            .times(comptime!(self.store.vector_size() as u32).runtime())
     }
 
     /// Whether each row of this window is one run of cells, the next row a fixed stride on: a
@@ -430,7 +397,7 @@ impl Memory {
                 && self.layout.rows.rows_are_runs()
                 && self.layout.order == StageOrder::AsSource
                 && !self.access.overhang.masks()
-                && self.store.packing == Packing::Plain
+                && self.store.packing() == Packing::Plain
                 && rank >= 2
                 && (0..rank - 2)
                     .all(|p| !space.is_dynamic(space.dimension_at(p)) && space.extent_at(p) == 1)
@@ -443,7 +410,7 @@ impl Memory {
         layout: L,
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<T, W>, C> {
-        if comptime!(!self.store.packing.as_stored()) {
+        if comptime!(!self.store.packing().as_stored()) {
             panic!(
                 "Tile::matrix: a packed tile only serves values its read unpacks \
                  (Tile::matrix_packed)"
@@ -491,7 +458,7 @@ impl Memory {
         &mut self,
         layout: L,
     ) -> MaskedMut<'_, Vector<T, W>, C> {
-        if comptime!(!self.store.packing.as_stored()) {
+        if comptime!(!self.store.packing().as_stored()) {
             panic!("Tile::matrix_mut: writing a packed tile requires repacking")
         }
         let check = self.write_check();
@@ -543,7 +510,7 @@ impl Memory {
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<T, W>, C> {
         let packing = self.packing();
-        let physical = comptime!(packing.physical(self.store.vector_size));
+        let physical = comptime!(packing.physical(self.store.vector_size()));
         // `size!` binds inside each arm: hoisted, a packed read lands on the wrong field.
         match comptime!(packing) {
             Packing::Plain | Packing::Words { .. } => {
@@ -605,7 +572,7 @@ impl Memory {
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<I, WP>, CoordsDyn> {
         comptime!(assert!(
-            matches!(self.store.packing, Packing::Packed { .. }),
+            matches!(self.store.packing(), Packing::Packed { .. }),
             "Memory::nd_words: only a packed store holds words"
         ));
         let words = self.window_view_storage::<I, WP>(guard).view(layout);
@@ -622,7 +589,7 @@ impl Memory {
         layout: ProjectionInKernel,
     ) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
         comptime!(assert!(
-            matches!(self.store.packing, Packing::Packed { .. }),
+            matches!(self.store.packing(), Packing::Packed { .. }),
             "Memory::nd_words_mut: only a packed store holds words"
         ));
         let check = self.write_check();
@@ -671,7 +638,7 @@ impl Memory {
         #[comptime] rows: usize,
         #[comptime] cols: usize,
     ) -> ProjectedMatrix {
-        let vector_size = comptime!(self.store.vector_size);
+        let vector_size = comptime!(self.store.vector_size());
         ProjectedMatrix::new(
             TileMatrix::whole(space, vector_size, rows, cols),
             dimension_projection(
@@ -699,7 +666,7 @@ impl Memory {
     /// The mutable twin of [`flat`](Memory::flat).
     pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
         comptime!(self.projection.refuse_backward("Memory::flat_mut"));
-        if comptime!(!self.store.packing.as_stored()) {
+        if comptime!(!self.store.packing().as_stored()) {
             panic!("Tile::flat_mut: writing a packed tile requires repacking")
         }
         let extent = self.window.extent.clone();
@@ -792,8 +759,8 @@ impl Memory {
         // these are the edges `direct_descent` cut.
         let edges = comptime!(match self.projection.is_direct() {
             true => Some(level_edges(
-                &self.store.stored_tiles,
-                self.store.vector_size,
+                &self.store.stored_tiles(),
+                self.store.vector_size(),
                 &step.level,
                 space,
                 rank,
@@ -942,7 +909,7 @@ impl Memory {
         let mut advances = Coords::<u32>::new();
         let mut residues = Coords::<u32>::new();
         let rank = comptime!(self.projection.physical_rank());
-        let w = comptime!(self.store.vector_size);
+        let w = comptime!(self.store.vector_size());
 
         #[unroll]
         for pa in 0..rank {
@@ -1124,10 +1091,10 @@ impl Memory {
         let rank = proj.physical_rank();
         let at = proj.position(dimension);
         comptime!(assert!(
-            !moved || at + 1 < rank || self.store.vector_size == 1,
+            !moved || at + 1 < rank || self.store.vector_size() == 1,
             "Memory::within: a window moves along {dimension:?} by elements, and this operand is read \
              {} a line along it",
-            self.store.vector_size
+            self.store.vector_size()
         ));
 
         let mut origin = Coords::<i32>::new();

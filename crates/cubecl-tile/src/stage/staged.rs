@@ -30,9 +30,9 @@ impl Memory {
     /// Every unit its fill's level names ([`Level::copied_by`]) must own this window.
     pub fn fill_procedural<T: Numeric>(&mut self, src: &Procedural, #[comptime] space: &Space) {
         comptime!(assert!(
-            self.store.packing.as_stored()
+            self.store.packing().as_stored()
                 && self.projection.is_direct()
-                && self.store.vector_size == 1,
+                && self.store.vector_size() == 1,
             "Memory::fill_procedural: procedural sources require a plain, direct scalar destination"
         ));
         // Runtime window, so a Dynamic extent witnessed by another operand still works.
@@ -261,8 +261,8 @@ impl Memory {
         let units = operand.units();
         // A box lands where the descriptor's swizzle span starts.
         let (packing, alignment) = match &operand.kind() {
-            TileKind::Memory(g) => comptime!((g.store.packing, 0usize)),
-            TileKind::TmaGmem(t) => comptime!((t.packing, Delivery::TMA_STAGE_ALIGNMENT)),
+            TileKind::Memory(g) => comptime!((g.store.packing(), 0usize)),
+            TileKind::TmaGmem(t) => comptime!((t.packing(), Delivery::TMA_STAGE_ALIGNMENT)),
             TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
                 panic!("Memory::smem_stored: a fragment is not a stage source")
             }

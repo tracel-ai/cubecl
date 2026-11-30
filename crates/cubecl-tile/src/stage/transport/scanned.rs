@@ -18,7 +18,7 @@ impl Memory {
 
     /// [`fill_scanned`](Memory::fill_scanned) of a packed source, read as words and unpacked.
     fn scan_words<T: Numeric, W: Size>(&mut self, src: &Memory) {
-        let size!(WP) = comptime!(src.store.packing.physical(src.store.vector_size));
+        let size!(WP) = comptime!(src.store.packing().physical(src.store.vector_size()));
         self.scan_unpacked::<T, WP, W>(src)
     }
 
@@ -49,9 +49,9 @@ impl Memory {
         #[comptime] space: &Space,
     ) {
         comptime!(assert!(
-            src.store.packing.as_stored()
-                && self.store.packing.as_stored()
-                && src.store.vector_size == self.store.vector_size
+            src.store.packing().as_stored()
+                && self.store.packing().as_stored()
+                && src.store.vector_size() == self.store.vector_size()
                 && src.projection.is_direct()
                 && self.projection.is_direct(),
             "Memory::fill_cast_from: a cast copy moves plain lines between two boxes served at \
@@ -61,12 +61,12 @@ impl Memory {
         // this path would notice the last line the source cannot fill.
         comptime!(fill_extent(
             space,
-            src.store.vector_size,
-            self.store.vector_size,
+            src.store.vector_size(),
+            self.store.vector_size(),
             src.access.overhang.masks()
         ));
         let fill = comptime!(self.access.copy.clone());
-        let size!(W) = comptime!(self.store.vector_size);
+        let size!(W) = comptime!(self.store.vector_size());
         let s = src.flat_unpacked::<S, W, W>();
         let mut d = self.flat_mut::<T, W>();
         let total = d.shape();

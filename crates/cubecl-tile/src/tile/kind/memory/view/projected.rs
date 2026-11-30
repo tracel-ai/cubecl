@@ -154,7 +154,7 @@ pub fn run_advanceable(this: &Tile, #[comptime] dimension: Dimension) -> comptim
     match &this.kind() {
         TileKind::Memory(data) => {
             comptime!(
-                matches!(data.store.packing, Packing::Plain)
+                matches!(data.store.packing(), Packing::Plain)
                     && !data.window.boundaries.contains(&Some(Boundary::Clamp))
                     && data.projection.advances_forward_by_add(dimension)
             )

@@ -29,7 +29,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     let lw = lhs.vector_size();
     let rhs_load = rhs.vector_tile();
     let rw = comptime!(rhs_load.run_length());
-    let aw = comptime!(acc.store.vector_size);
+    let aw = comptime!(acc.store.vector_size());
     comptime!(assert!(
         rw == aw || contracted_per_step > 1,
         "contract direct: a padded rhs staged wider than its {aw}-wide sink must use the N-D nest"

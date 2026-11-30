@@ -151,7 +151,7 @@ pub fn runtime_extent(this: &Tile, #[comptime] dimension: Dimension) -> usize {
     );
     let raw = match &this.kind() {
         TileKind::Memory(g) => g.walked_bound(p).cast::<usize>(),
-        TileKind::TmaGmem(t) => t.bound[p].cast::<usize>(),
+        TileKind::TmaGmem(t) => t.bound()[p].cast::<usize>(),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::runtime_extent: a plane tile has no extent")
         }

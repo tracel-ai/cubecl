@@ -327,12 +327,12 @@ impl Memory {
         );
         Memory {
             address: comptime!(AddressSpace::Global),
-            store: Store {
+            store: Store::new(
                 backing,
-                vector_size: comptime!(vector_size),
-                packing: comptime!(packing),
-                stored_tiles: spec.stored_tiles().to_vec(),
-            },
+                comptime!(vector_size),
+                comptime!(packing),
+                comptime!(spec.stored_tiles().to_vec()),
+            ),
             layout: BufferLayout {
                 physical_shape,
                 physical_strides,

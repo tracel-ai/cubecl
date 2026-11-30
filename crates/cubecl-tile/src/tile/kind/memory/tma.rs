@@ -23,21 +23,21 @@ pub struct TmaData {
     /// Where a position in the operand's space lands in the map.
     layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
     pos: CoordsDyn,
-    pub bound: CoordsDyn,
+    bound: CoordsDyn,
     /// The launch's cube size, `0` when unknown ([`TileSpec::units`](crate::TileSpec)).
     #[cube(comptime)]
-    pub units: usize,
+    units: usize,
     /// How the values sit in the cells the descriptor moves.
     #[cube(comptime)]
-    pub packing: Packing,
+    packing: Packing,
     /// The cells a line of a stage it fills holds ([`TileTensorLaunch::served_wide`]).
     #[cube(comptime)]
-    pub width: usize,
+    width: usize,
     /// How the operand's dimensions lie in what the descriptor moves: direct, or a gather's,
     /// whose stage is the compacted window it reads
     /// ([`TileTensorLaunch::tensor_map_with_coordinates_through`]).
     #[cube(comptime)]
-    pub projection: Projection,
+    projection: Projection,
     /// Whether a box may be stored into the map: one served from a `TileTensor` taken by `&` is
     /// read-only ([`READ_ONLY`]).
     #[cube(comptime)]
@@ -78,6 +78,31 @@ impl TmaData {
         }
     }
 
+    /// The logical bound of the operand, one extent a dimension.
+    pub fn bound(&self) -> &CoordsDyn {
+        &self.bound
+    }
+
+    /// The launch's cube size, `0` when unknown.
+    pub fn units(&self) -> comptime_type!(usize) {
+        comptime!(self.units)
+    }
+
+    /// How the values sit in the cells the descriptor moves.
+    pub fn packing(&self) -> comptime_type!(Packing) {
+        comptime!(self.packing)
+    }
+
+    /// The cells a line of a stage it fills holds.
+    pub fn width(&self) -> comptime_type!(usize) {
+        comptime!(self.width)
+    }
+
+    /// How the operand's dimensions lie in what the descriptor moves.
+    pub fn projection(&self) -> comptime_type!(Projection) {
+        comptime!(self.projection.clone())
+    }
+
     /// Issue the `tensor_map_load` into `dst` on `barrier` without arriving or waiting; who issues
     /// it, and when, is the TMA engine's ([`issue_box`](crate::stage::issue_box)).
     pub fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
@@ -91,7 +116,7 @@ impl TmaData {
                 .unwrap_or_else(|why| panic!("TmaData::stage_into: a TMA box cannot land {why}"))
         );
         // A packed stage holds the words the box moves, which the descriptor names at `T`.
-        match comptime!(dst.store.packing) {
+        match comptime!(dst.store.packing()) {
             Packing::Plain | Packing::Words { .. } => self.view::<T>().tensor_map_load(
                 barrier,
                 dst.store.buffer_mut::<T>(),
@@ -128,7 +153,7 @@ impl TmaData {
     /// Issue the store of `src` into this box and wait until the engine has read it.
     fn store_box<T: Numeric>(&self, src: &Memory) {
         // As `stage_into`: a packed stage holds words the descriptor names at `T`.
-        match comptime!(src.store.packing) {
+        match comptime!(src.store.packing()) {
             Packing::Plain | Packing::Words { .. } => self
                 .view::<T>()
                 .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
@@ -186,6 +211,29 @@ impl TmaData {
     /// The view a box is moved through, the map named at `T`, the element it holds.
     fn view<T: Numeric>(&self) -> ViewMut<'static, T, CoordsDyn> {
         unexpanded!()
+    }
+}
+
+impl TmaDataExpand {
+    /// The launch's cube size, readable as the kernel expands.
+    pub fn units(&self) -> usize {
+        self.units
+    }
+
+    /// How the values sit in the cells the descriptor moves, readable as the kernel expands.
+    pub fn packing(&self) -> Packing {
+        self.packing
+    }
+
+    /// The cells a line of a stage it fills holds, readable as the kernel expands.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// How the operand's dimensions lie in what the descriptor moves, readable as the kernel
+    /// expands.
+    pub fn projection(&self) -> &Projection {
+        &self.projection
     }
 }
 

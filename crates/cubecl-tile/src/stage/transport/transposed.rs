@@ -385,15 +385,15 @@ impl Memory {
     ) -> comptime_type!(bool) {
         let order = comptime!(self.layout.order);
         let fill = comptime!(self.access.copy.clone());
-        let width = comptime!(src.store.vector_size);
+        let width = comptime!(src.store.vector_size());
         comptime!(
             order != StageOrder::AsSource
-                && self.store.packing.as_stored()
-                && src.store.packing.as_stored()
+                && self.store.packing().as_stored()
+                && src.store.packing().as_stored()
                 && self.access.whole
                 && !self.access.overhang.masks()
                 && self.access.write == Write::Replace
-                && self.store.vector_size == 1
+                && self.store.vector_size() == 1
                 && self.projection.is_direct()
                 && src.projection.is_direct()
                 && src.access.delivery == Delivery::SyncPerUnit

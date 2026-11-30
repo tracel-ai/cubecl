@@ -152,7 +152,7 @@ fn window_bounces(
 #[cube]
 pub fn store_vector_size(this: &Tile) -> comptime_type!(usize) {
     match &this.kind() {
-        TileKind::Memory(m) => comptime!(m.store.vector_size),
+        TileKind::Memory(m) => comptime!(m.store.vector_size()),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
@@ -183,7 +183,7 @@ pub fn units(this: &Tile) -> comptime_type!(usize) {
 pub fn copy_level(this: &Tile) -> comptime_type!(Level) {
     match &this.kind() {
         TileKind::Memory(d) => comptime!(d.access.copy.clone()),
-        TileKind::TmaGmem(t) => comptime!(Level::copied_by_cube(t.units)),
+        TileKind::TmaGmem(t) => comptime!(Level::copied_by_cube(t.units())),
         TileKind::Procedural(_)
         | TileKind::Lines(_)
         | TileKind::PlaneTile(_)
@@ -197,7 +197,7 @@ pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
         TileKind::Memory(d) => window_vector_size(d, &this.placement().space),
         TileKind::Lines(c) => c.line(),
         // The cells a line its readers take: words of a packed field's values.
-        TileKind::TmaGmem(t) => comptime!(t.packing.served(t.width)),
+        TileKind::TmaGmem(t) => comptime!(t.packing().served(t.width())),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {
             comptime!(1usize)
         }
@@ -269,7 +269,7 @@ pub fn stage_element(this: &Tile) -> comptime_type!(StageElement) {
     let decodes = this.decodes();
     let staged = match &this.kind() {
         TileKind::Memory(d) => d.stage_element(),
-        TileKind::TmaGmem(t) => comptime!(match t.packing {
+        TileKind::TmaGmem(t) => comptime!(match t.packing() {
             Packing::Plain | Packing::Words { .. } => StageElement::Served,
             Packing::Packed { .. } => StageElement::Stored,
         }),
@@ -338,7 +338,7 @@ pub fn packing(this: &Tile) -> comptime_type!(Packing) {
     match &this.kind() {
         TileKind::Memory(d) => d.packing(),
         TileKind::Lines(c) => c.packing(),
-        TileKind::TmaGmem(t) => comptime!(t.packing),
+        TileKind::TmaGmem(t) => comptime!(t.packing()),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {
             comptime!(Packing::Plain)
         }
@@ -538,7 +538,7 @@ pub fn projection(this: &Tile) -> comptime_type!(Projection) {
     match &this.kind() {
         TileKind::Memory(g) => comptime!(g.projection.clone()),
         TileKind::Lines(c) => c.projection(),
-        TileKind::TmaGmem(t) => comptime!(t.projection.clone()),
+        TileKind::TmaGmem(t) => comptime!(t.projection().clone()),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {
             comptime!(Projection::direct_over(&this.placement().space))
         }

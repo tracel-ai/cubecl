@@ -2,7 +2,10 @@
 
 use cubecl::prelude::*;
 
-use cubecl_std::tensor::WriteOnly;
+use cubecl_std::tensor::{
+    AsView, AsViewExpand, AsViewMut, AsViewMutExpand, ErasedTensor, View, ViewMut, WriteOnly,
+    layout::{Coords1d, CoordsDyn},
+};
 
 use crate::*;
 
@@ -100,18 +103,18 @@ pub const READ_ONLY: &str = "a tile served from a `TileTensor` taken by `&` is r
 #[expand(derive(Clone))]
 pub struct Store {
     /// What backs the values.
-    pub backing: Backing,
+    backing: Backing,
     /// Physical line size of the destination, `1` when unvectorized.
     #[cube(comptime)]
-    pub vector_size: usize,
+    vector_size: usize,
     /// How the buffer's values sit in it, from [`TileSpec::packed`].
     #[cube(comptime)]
-    pub packing: Packing,
+    packing: Packing,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
     /// covers follows from these and the width ([`Tile::vector_tile`]).
     #[cube(comptime)]
-    pub stored_tiles: Vec<(Dimension, usize)>,
+    stored_tiles: Vec<(Dimension, usize)>,
 }
 
 #[cube]
@@ -155,17 +158,98 @@ impl Memory {
 
 #[cube]
 impl Store {
+    /// A store of `backing`'s values, `vector_size` a line, sitting in it by `packing`, its
+    /// buffer stored in `stored_tiles`, finest first.
+    pub fn new(
+        backing: Backing,
+        #[comptime] vector_size: usize,
+        #[comptime] packing: Packing,
+        #[comptime] stored_tiles: Vec<(Dimension, usize)>,
+    ) -> Store {
+        Store {
+            backing,
+            vector_size,
+            packing,
+            stored_tiles,
+        }
+    }
+
     /// A store whose buffer is laid down in rows, stored in no tiles: every stage.
     pub fn untiled(
         backing: Backing,
         #[comptime] vector_size: usize,
         #[comptime] packing: Packing,
     ) -> Store {
-        Store {
-            backing,
-            vector_size,
-            packing,
-            stored_tiles: comptime!(Vec::new()),
+        Store::new(backing, vector_size, packing, comptime!(Vec::new()))
+    }
+
+    /// Physical line size of the destination, `1` when unvectorized.
+    pub fn vector_size(&self) -> comptime_type!(usize) {
+        comptime!(self.vector_size)
+    }
+
+    /// How the buffer's values sit in it.
+    pub fn packing(&self) -> comptime_type!(Packing) {
+        comptime!(self.packing)
+    }
+
+    /// The buffer's stated storage tiles, finest first; empty for a plain buffer and every stage.
+    pub fn stored_tiles(&self) -> comptime_type!(Vec<(Dimension, usize)>) {
+        comptime!(self.stored_tiles.clone())
+    }
+
+    /// The backing as a [`ViewMut`] addressed by `layout`: the write path.
+    pub fn write_view<T: Numeric, W: Size>(
+        &mut self,
+        layout: BufferLayout,
+    ) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
+        match &mut self.backing {
+            Backing::Buffer(buffer) => buffer
+                .at_mut::<T>()
+                .as_vectorized_mut()
+                .with_vector_size_mut::<W>()
+                .view_mut(layout),
+            Backing::ReadBuffer(_) => panic!("{}", READ_ONLY),
+            Backing::WriteCall(destination) => ViewMut::new::<
+                &mut ErasedTensor<T, WriteOnly>,
+                Coords1d,
+            >(destination.call_mut::<T>(), layout),
+            Backing::ReadCall(_) => panic!(
+                "Memory::write_view: this tile's backing is read through a call, which is \
+                 read-only"
+            ),
+        }
+    }
+
+    /// The backing as a [`View`] addressed by `layout`: the read path.
+    pub fn read_view<T: Numeric, W: Size>(
+        &self,
+        layout: BufferLayout,
+    ) -> View<'_, Vector<T, W>, CoordsDyn> {
+        match &self.backing {
+            Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer
+                .at::<T>()
+                .as_vectorized()
+                .with_vector_size::<W>()
+                .view(layout),
+            Backing::ReadCall(producer) => {
+                View::new::<&ErasedTensor<T, ReadOnly>, Coords1d>(producer.call::<T>(), layout)
+            }
+            Backing::WriteCall(_) => panic!(
+                "Memory::read_view: this tile's backing is written through a call, and is never \
+                 read"
+            ),
+        }
+    }
+
+    /// What a checked read past the edge of a global window over these values does: a launched
+    /// source's read runs its caller's code, so it runs only where it has a value to give.
+    pub fn past_edge(&self) -> comptime_type!(PastEdge) {
+        match &self.backing {
+            Backing::Buffer(_) | Backing::ReadBuffer(_) | Backing::WriteCall(_) => {
+                comptime!(PastEdge::Clamp)
+            }
+            Backing::ReadCall(_) => comptime!(PastEdge::Skip),
         }
     }
 
@@ -221,6 +305,28 @@ impl Store {
                  read-only"
             ),
         }
+    }
+}
+
+impl StoreExpand {
+    /// Physical line size of the destination, readable as the kernel expands.
+    pub fn vector_size(&self) -> usize {
+        self.vector_size
+    }
+
+    /// How the buffer's values sit in it, readable as the kernel expands.
+    pub fn packing(&self) -> Packing {
+        self.packing
+    }
+
+    /// The buffer's stated storage tiles, finest first, readable as the kernel expands.
+    pub fn stored_tiles(&self) -> &[(Dimension, usize)] {
+        &self.stored_tiles
+    }
+
+    /// Serves the buffer's values as sitting in it by `packing`.
+    pub fn set_packing(&mut self, packing: Packing) {
+        self.packing = packing;
     }
 }
 

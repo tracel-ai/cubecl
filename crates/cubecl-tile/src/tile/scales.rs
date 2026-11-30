@@ -149,7 +149,7 @@ fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f
 pub fn expand_served_as(this: &TileExpand, _scope: &Scope, packing: Packing) -> TileExpand {
     let mut out = this.clone();
     match out.kind_mut() {
-        TileKindExpand::Memory(memory) => memory.store.packing = packing,
+        TileKindExpand::Memory(memory) => memory.store.set_packing(packing),
         _ => panic!("Tile::served_as: only memory holds its values in a packing"),
     }
     out
@@ -158,7 +158,7 @@ pub fn expand_served_as(this: &TileExpand, _scope: &Scope, packing: Packing) -> 
 pub fn expand_placed(this: &TileExpand, _scope: &Scope) -> TileExpand {
     let mut out = this.clone();
     if let TileKindExpand::Memory(memory) = out.kind_mut() {
-        memory.store.packing = memory.store.packing.placed();
+        memory.store.set_packing(memory.store.packing().placed());
     }
     out
 }
@@ -318,7 +318,7 @@ pub fn expand_lookup(this: &TileExpand, _scope: &Scope, table: &TileExpand) -> T
 
 /// [`expand_lookup`] of values in `memory`: they index `table` through their index field.
 fn index_table(memory: &mut MemoryExpand, table: &TileExpand) {
-    let packing = memory.store.packing;
+    let packing = memory.store.packing();
     let Packing::Packed {
         field: Field::Index { bits },
     } = packing

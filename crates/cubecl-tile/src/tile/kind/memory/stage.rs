@@ -489,7 +489,7 @@ pub struct StageForm {
     /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
     steps: SmallVec<[usize; MAX_RANK]>,
     /// Where each line of a block row is kept.
-    pub rows: RowArrangement,
+    rows: RowArrangement,
     /// The order the buffer lays its axes down in.
     order: StageOrder,
     /// The physical axis laid innermost, which carries the buffer's rows and their padding: the
@@ -564,6 +564,11 @@ impl StageForm {
                     .product()
             })
             .collect()
+    }
+
+    /// Where each line of a block row is kept.
+    pub fn rows(&self) -> &RowArrangement {
+        &self.rows
     }
 
     /// The buffer's rank: how many physical axes its layout addresses.
