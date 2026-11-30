@@ -13,7 +13,7 @@ use crate::*;
 )]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) enum DimensionSlicesKind {
+pub enum DimensionSlicesKind {
     /// A register block a unit holds whole: a slice runs along its columns, in its registers.
     Registers(RegisterData),
     /// A window of shared memory a plane holds: its units take a slice's cells in turns and meet
@@ -410,12 +410,12 @@ impl DimensionSlices {
 /// some of its dimensions, which it broadcasts over: the read cell is an offset for each slice plus
 /// one step for each position along the slice.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Broadcast {
+pub struct Broadcast {
     /// The cell of the broadcast tile each slice's first position reads.
-    pub(crate) slice: Vec<usize>,
+    pub slice: Vec<usize>,
     /// Cells of the broadcast tile one position along a slice moves: zero where the slices run
     /// along an omitted dimension.
-    pub(crate) position: usize,
+    pub position: usize,
 }
 
 impl Broadcast {
@@ -425,7 +425,7 @@ impl Broadcast {
     /// # Panics
     ///
     /// Where a dimension of `broadcast` is neither.
-    pub(crate) fn new(space: &Space, broadcast: &Space) -> Self {
+    pub fn new(space: &Space, broadcast: &Space) -> Self {
         assert!(
             broadcast
                 .dimensions()
@@ -468,7 +468,7 @@ impl Broadcast {
     }
 
     /// The broadcast tile's cell that position `position` of slice `slice` reads.
-    pub(crate) fn at(&self, slice: usize, position: usize) -> usize {
+    pub fn at(&self, slice: usize, position: usize) -> usize {
         self.slice[slice] + position * self.position
     }
 
@@ -480,7 +480,7 @@ impl Broadcast {
     /// # Panics
     ///
     /// Where the slices do not step evenly.
-    pub(crate) fn strides(&self) -> (usize, usize, usize) {
+    pub fn strides(&self) -> (usize, usize, usize) {
         let first = self.slice[0];
         let per_slice = self.slice.get(1).map_or(0, |second| second - first);
         assert!(

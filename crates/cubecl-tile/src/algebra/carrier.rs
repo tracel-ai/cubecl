@@ -127,7 +127,7 @@ fn plane_keeping_nan<T: CubePrimitive<Scalar: Numeric> + Cast + Carrier>(
 /// whose element is known only at expansion can call it; `cubecl`'s own `max_nan` asks the type
 /// for a float element.
 #[cube]
-pub(crate) fn max_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
+pub fn max_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
     intrinsic!(|scope| {
         let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
         let op = FMaxNanOp::new(scope.ctx_mut(), lhs, rhs);
@@ -137,7 +137,7 @@ pub(crate) fn max_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
 
 /// The smaller of two float carriers, NaN on either side kept ([`max_keeping_nan`]).
 #[cube]
-pub(crate) fn min_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
+pub fn min_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
     intrinsic!(|scope| {
         let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
         let op = FMinNanOp::new(scope.ctx_mut(), lhs, rhs);

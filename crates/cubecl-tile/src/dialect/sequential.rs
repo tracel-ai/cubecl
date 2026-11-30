@@ -113,7 +113,7 @@ impl PositionCount {
 /// Wraps the block holding `level` in `if position == 0 { for position in 0..count { .. } }`, one
 /// per position the regions of the block's levels read, each read then standing for its loop's
 /// index.
-pub(super) fn run_on_first_instance(
+pub fn run_on_first_instance(
     ctx: &mut Context,
     rewriter: &mut MatchRewriter,
     level: &LevelOp,

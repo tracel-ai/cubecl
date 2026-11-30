@@ -9,7 +9,7 @@ use cubecl::prelude::*;
 use cubecl::unexpanded;
 
 /// Arithmetic on an integer kernel value that a constant survives.
-pub(crate) trait Integer: Sized {
+pub trait Integer: Sized {
     /// `self + rhs`; `x + 0` passes through.
     fn plus(self, _rhs: Self) -> Self {
         unexpanded!()
@@ -53,7 +53,7 @@ impl Integer for usize {}
 impl Integer for i32 {}
 
 /// Constant-keeping sums over the elements at comptime `picks`.
-pub(crate) trait IntegerSeq<C: Int>: Sized {
+pub trait IntegerSeq<C: Int>: Sized {
     /// Sum of the picked elements (empty picks give `0`).
     fn sum(&self, _picks: Vec<usize>) -> C {
         unexpanded!()
@@ -63,7 +63,7 @@ pub(crate) trait IntegerSeq<C: Int>: Sized {
 impl<C: Int + Integer> IntegerSeq<C> for Sequence<C> {}
 
 /// The constant a non-negative integer expand element holds, if any.
-pub(crate) fn constant<C: Int>(e: &NativeExpand<C>) -> Option<u64> {
+pub fn constant<C: Int>(e: &NativeExpand<C>) -> Option<u64> {
     match e.expand.as_const() {
         Some(ConstantValue::UInt(v)) => Some(v),
         Some(ConstantValue::Int(v)) if v >= 0 => Some(v as u64),
@@ -83,7 +83,7 @@ fn constant_like<C: Int>(scope: &Scope, v: u64, e: &NativeExpand<C>) -> NativeEx
     ExpandValue::constant(v.into(), ty).into()
 }
 
-pub(crate) fn simplified_add<C: Int>(
+pub fn simplified_add<C: Int>(
     scope: &Scope,
     lhs: NativeExpand<C>,
     rhs: NativeExpand<C>,
@@ -108,7 +108,7 @@ fn simplified_sub<C: Int>(
     }
 }
 
-pub(crate) fn simplified_mul<C: Int>(
+pub fn simplified_mul<C: Int>(
     scope: &Scope,
     lhs: NativeExpand<C>,
     rhs: NativeExpand<C>,
@@ -175,7 +175,7 @@ fn simplified_max<C: Int>(
 }
 
 /// Expand twin of [`Integer`]; blanket on integer expand elements.
-pub(crate) trait IntegerExpand<C: Int>: Sized {
+pub trait IntegerExpand<C: Int>: Sized {
     fn __expand_plus_method(self, scope: &Scope, rhs: Self) -> Self;
     fn __expand_minus_method(self, scope: &Scope, rhs: Self) -> Self;
     fn __expand_times_method(self, scope: &Scope, rhs: Self) -> Self;
@@ -221,7 +221,7 @@ impl<C: Int> IntegerExpand<C> for NativeExpand<C> {
 }
 
 /// Expand twin of [`IntegerSeq`]; blanket on integer sequences.
-pub(crate) trait IntegerSeqExpand<C: Int>: Sized {
+pub trait IntegerSeqExpand<C: Int>: Sized {
     fn __expand_sum_method(&self, scope: &Scope, picks: Vec<usize>) -> NativeExpand<C>;
 }
 

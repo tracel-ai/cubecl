@@ -9,7 +9,7 @@ use crate::*;
 
 /// What an accumulation starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum InitFrom {
+pub enum InitFrom {
     /// Combine with the cell's existing value.
     Cell,
     /// Start from the monoid's identity; the cell is never read.
@@ -18,7 +18,7 @@ pub(crate) enum InitFrom {
 
 /// Where the cell's own value enters the result: at most one site reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum CellRead {
+pub enum CellRead {
     /// This unit owns the cell whole, so the block starts from it.
     AtSeed,
     /// The units each hold a partial, so the elected writer combines the cell in once.
@@ -47,7 +47,7 @@ impl CellRead {
 /// The view a register block accumulates through: [`seed`](AccumulateView::seed) it, contract into
 /// it, [`commit`](AccumulateView::commit) it back.
 #[derive(CubeType)]
-pub(crate) struct AccumulateView<'a, E: Numeric, V: Size, C: Coordinates + 'a = Coords2d> {
+pub struct AccumulateView<'a, E: Numeric, V: Size, C: Coordinates + 'a = Coords2d> {
     values: MaskedMut<'a, Vector<E, V>, C>,
     #[cube(comptime)]
     units: UnitShare,
@@ -61,7 +61,7 @@ pub(crate) struct AccumulateView<'a, E: Numeric, V: Size, C: Coordinates + 'a = 
 
 #[cube]
 impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
-    pub(crate) fn new(
+    pub fn new(
         values: MaskedMut<'a, Vector<E, V>, C>,
         #[comptime] units: UnitShare,
         #[comptime] split_share: SplitShare,
@@ -80,28 +80,28 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     }
 
     /// The underlying overhang-mask flag.
-    pub(crate) fn check(&self) -> comptime_type!(bool) {
+    pub fn check(&self) -> comptime_type!(bool) {
         comptime!(self.values.check())
     }
 
     /// How these cells are shared across the plane's units. Past `Whole`,
     /// [`commit`](Self::commit) is a plane op and must not run under divergent control flow.
-    pub(crate) fn unit_share(&self) -> comptime_type!(UnitShare) {
+    pub fn unit_share(&self) -> comptime_type!(UnitShare) {
         comptime!(self.units)
     }
 
     /// The monoid these cells combine under.
-    pub(crate) fn monoid(&self) -> comptime_type!(Monoid) {
+    pub fn monoid(&self) -> comptime_type!(Monoid) {
         comptime!(self.monoid)
     }
 
     /// Whether a non-empty output block is wholly valid for unchecked seed/commit accesses.
-    pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
+    pub fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         self.values.block_in_bounds(pos, extent)
     }
 
     /// A block's starting value: the cell where this site reads it, else the monoid's identity.
-    pub(crate) fn seed(&self, pos: C) -> Vector<E, V> {
+    pub fn seed(&self, pos: C) -> Vector<E, V> {
         match comptime!(self.cell_read) {
             CellRead::AtSeed => self.values.read(pos),
             CellRead::AtCommit | CellRead::Never => {
@@ -111,7 +111,7 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     }
 
     /// Reduce a finished block across the plane; one unit writes the total.
-    pub(crate) fn commit(&mut self, pos: C, value: Vector<E, V>) {
+    pub fn commit(&mut self, pos: C, value: Vector<E, V>) {
         match comptime!(self.drain) {
             Drain::PlaneReduce => {
                 let combined = self.units.reduce::<Vector<E, V>>(value, self.monoid);

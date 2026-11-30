@@ -52,7 +52,7 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
 
 /// The `NF` values starting at `offset` of one stored line, read as `packing` lays them.
 #[cube]
-pub(crate) fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
+pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
     #[comptime] packing: Packing,
@@ -120,7 +120,7 @@ pub fn pack_line<NQ: Size, NF: Size>(
 /// `line` with the `NF` values starting at its `offset` written as `packing` lays them, the
 /// mirror of [`values_at`]: a packed line's fields there are taken to be zero, and are set.
 #[cube]
-pub(crate) fn place_at<I: Numeric, WP: Size, NF: Size>(
+pub fn place_at<I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     values: Vector<f32, NF>,
     #[comptime] offset: usize,
@@ -484,7 +484,7 @@ fn unpack_float_line<F: Numeric, NQ: Size, NF: Size>(
 /// A [`View`] over stored words serving `Vector<F, NF>` lines, `NF = NQ * factor`.
 #[expect(dead_code, reason = "read through the expand impls below")]
 #[derive(CubeType, Clone)]
-pub(crate) struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> {
+pub struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> {
     words: View<'a, Vector<u32, NQ>, C>,
     #[cube(comptime)]
     field: Field,
@@ -494,7 +494,7 @@ pub(crate) struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates 
 
 #[cube]
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
-    pub(crate) fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
+    pub fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
         PackedView::<'a, NQ, F, NF, C> {
             words,
             field,
@@ -505,11 +505,11 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a
 
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
     /// This view as a plain [`View`] of served values.
-    pub(crate) fn view(self) -> View<'a, Vector<F, NF>, C> {
+    pub fn view(self) -> View<'a, Vector<F, NF>, C> {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_view(
+    pub fn __expand_view(
         scope: &Scope,
         this: PackedViewExpand<'a, NQ, F, NF, C>,
     ) -> ViewExpand<'a, Vector<F, NF>, C> {
@@ -538,7 +538,7 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         unpack_line::expand::<F, NQ, NF>(scope, words, self.field)
     }
 
-    pub(crate) fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, Vector<F, NF>, C> {
+    pub fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, Vector<F, NF>, C> {
         ViewExpand::new(scope, self)
     }
 }

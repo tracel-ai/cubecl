@@ -154,7 +154,7 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
 }
 
 /// The erased tensors over a shared buffer of plain values.
-pub(crate) trait SmemCyclicSink<E: Numeric> {
+pub trait SmemCyclicSink<E: Numeric> {
     /// The sink that writes into `values` in lines `W` scalars wide, replacing each cell where
     /// `first` and adding into it otherwise.
     fn of_smem_cyclic<W: Size>(_values: &Shared<[E]>, _first: bool) -> ErasedTensor<E, WriteOnly> {
@@ -177,7 +177,7 @@ pub(crate) trait SmemCyclicSink<E: Numeric> {
 impl<E: Numeric> SmemCyclicSink<E> for ErasedTensor<E, WriteOnly> {}
 
 /// The source that loads out of a shared buffer of plain `A`, served as `T`.
-pub(crate) trait SmemPlainLoadSource<T: Numeric> {
+pub trait SmemPlainLoadSource<T: Numeric> {
     /// The source that loads `values`, cast to `T`, in lines `W` scalars wide.
     fn of_smem_plain_load<A: Numeric, W: Size>(_values: &Shared<[A]>) -> ErasedTensor<T, ReadOnly> {
         unexpanded!()

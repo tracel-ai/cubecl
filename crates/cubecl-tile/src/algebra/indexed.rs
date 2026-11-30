@@ -118,7 +118,7 @@ impl<E: Numeric, N: Size> Carrier for Indexed<E, N> {
 
 /// Where `lhs` wins over `rhs` under `monoid`: by value, then by the lower index.
 #[cube]
-pub(crate) fn wins<E: Numeric, N: Size>(
+pub fn wins<E: Numeric, N: Size>(
     lhs: Indexed<E, N>,
     rhs: Indexed<E, N>,
     #[comptime] monoid: Monoid,
@@ -132,7 +132,7 @@ pub(crate) fn wins<E: Numeric, N: Size>(
 
 /// Refuses `Sum` and `Prod`, which an index has no meaning under.
 #[cube]
-pub(crate) fn ordered_only(#[comptime] monoid: Monoid) {
+pub fn ordered_only(#[comptime] monoid: Monoid) {
     comptime!(assert!(
         matches!(monoid, Monoid::Max | Monoid::Min),
         "Indexed: {monoid:?} has no meaning on an index; an Indexed combines under Max or Min"
@@ -160,7 +160,7 @@ fn ahead<E: Numeric, N: Size>(
 
 /// Where `lhs` and `rhs` tie by value: equal, or both NaN.
 #[cube(harness)]
-pub(crate) fn same_value<E: Numeric, N: Size>(
+pub fn same_value<E: Numeric, N: Size>(
     lhs: Vector<E, N>,
     rhs: Vector<E, N>,
 ) -> Vector<bool, N> {
@@ -176,7 +176,7 @@ pub(crate) fn same_value<E: Numeric, N: Size>(
 /// Where `value` is NaN. `cubecl`'s `is_nan` asks the type for a float element; this one takes any
 /// element and is called only once the element is known to be a float.
 #[cube]
-pub(crate) fn nan_lanes<E: Numeric, N: Size>(value: Vector<E, N>) -> Vector<bool, N> {
+pub fn nan_lanes<E: Numeric, N: Size>(value: Vector<E, N>) -> Vector<bool, N> {
     intrinsic!(|scope| {
         let value = value.read_value(scope);
         let op = IsNanOp::new(scope.ctx_mut(), value);

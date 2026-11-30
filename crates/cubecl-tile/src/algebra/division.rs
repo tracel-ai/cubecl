@@ -5,7 +5,7 @@ use cubecl::prelude::*;
 use super::constant::{Integer, IntegerExpand};
 
 /// Greatest common divisor.
-pub(crate) fn gcd(a: usize, b: usize) -> usize {
+pub fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
@@ -18,7 +18,7 @@ fn floor_div(n: i32, d: i32) -> i32 {
 
 /// [`floor_div`] with its non-negative remainder `n - d * floor(n/d)`.
 #[cube]
-pub(crate) fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
+pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
     let q = floor_div(n, d);
     (q, n.minus(q.times(d)))
 }

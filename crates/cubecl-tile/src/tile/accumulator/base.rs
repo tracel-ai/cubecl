@@ -10,16 +10,16 @@ use crate::*;
 
 /// The shape a plane-resident accumulator is opened at: `tiles` per plane, each `m × n`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct GridShape {
-    pub(crate) tiles: (usize, usize),
-    pub(crate) m: usize,
-    pub(crate) n: usize,
-    pub(crate) k: usize,
+pub struct GridShape {
+    pub tiles: (usize, usize),
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
 }
 
 impl GridShape {
     /// The grid an accumulator at `place` contracting `lhs` holds.
-    pub(crate) fn new(place: &Placement, lhs: &Space) -> Self {
+    pub fn new(place: &Placement, lhs: &Space) -> Self {
         let levels = place.below();
         let tiles = partition_shape(&place.space, levels);
         let leaf = place.space.leaf(levels);
@@ -96,7 +96,7 @@ impl Scratch {
 ///
 /// A plane level spanning the launch deals its tiles to the launch's planes, not to the cube's,
 /// so the cube holds the planes its order groups in one, whatever the tiles.
-pub(crate) fn plane_windows(space: &Space, levels: &[Level]) -> usize {
+pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
     let mut handed = space.clone();
     let mut planes = 1;
     for level in levels {
