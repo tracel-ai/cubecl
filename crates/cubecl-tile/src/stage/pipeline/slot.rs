@@ -10,6 +10,16 @@ use crate::*;
 
 pub const FIRST_SLOT: usize = 0;
 
+/// The slot after `slot` in a ring of `depth` slots: the first after the last.
+pub fn slot_after(slot: usize, depth: usize) -> usize {
+    (slot + 1) % depth
+}
+
+/// The slot before `slot` in a ring of `depth` slots: the last before the first.
+pub fn slot_before(slot: usize, depth: usize) -> usize {
+    (slot + depth - 1) % depth
+}
+
 /// One slot of a buffered walk: payload `T` and the rendezvous sequencing fill against read.
 #[derive(CubeType)]
 pub struct Slot<T: CubeType> {
@@ -143,5 +153,28 @@ impl<T: CubeType> SlotExpand<T> {
 
     pub(crate) fn refills(&self) -> &Vec<Refill> {
         &self.refills
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_slot_after_the_last_is_the_first() {
+        assert_eq!(slot_after(0, 3), 1);
+        assert_eq!(slot_after(2, 3), 0);
+    }
+
+    #[test]
+    fn the_slot_before_the_first_is_the_last() {
+        assert_eq!(slot_before(1, 3), 0);
+        assert_eq!(slot_before(0, 3), 2);
+    }
+
+    #[test]
+    fn a_ring_of_one_slot_is_its_own_neighbour() {
+        assert_eq!(slot_after(0, 1), 0);
+        assert_eq!(slot_before(0, 1), 0);
     }
 }

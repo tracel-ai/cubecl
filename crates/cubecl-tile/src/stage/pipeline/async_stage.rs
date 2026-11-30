@@ -120,7 +120,7 @@ fn release_previous(
     #[comptime] slot: usize,
 ) {
     let depth = comptime!(this.depth());
-    let previous = (slot + depth - 1) % depth;
+    let previous = comptime!(slot_before(slot, depth));
     issued.index(previous).wait();
     // The first stage has no slot before it to free.
     if index > 0 {
