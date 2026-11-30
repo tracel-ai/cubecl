@@ -537,8 +537,8 @@ impl ShapedInstruction {
 /// One transport's call over a leaf: the cell it fills and the depth of the contraction it takes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Call {
-    cell: [usize; 2],
-    depth: usize,
+    pub cell: [usize; 2],
+    pub depth: usize,
 }
 
 impl Call {
@@ -555,8 +555,8 @@ impl Call {
 /// The calls the fragment API and the crate's own transport each offer over a leaf, `[cmma, mma]`:
 /// those that take its whole depth, and those the tile walks along `K` in steps of their own.
 struct Offered {
-    whole: [Option<Call>; 2],
-    walked: [Option<Call>; 2],
+    pub whole: [Option<Call>; 2],
+    pub walked: [Option<Call>; 2],
 }
 
 /// The calls of a product whose `A` is held in fragments of `held`, each an `m × n` cell of a sum

@@ -414,14 +414,11 @@ fn read_or_identity<In: Numeric, V: Size>(
 ) -> Vector<In, V> {
     match monoid {
         Monoid::Sum => in_view.read(in_coords),
-        Monoid::Prod | Monoid::Max | Monoid::Min => {
-            let valid = in_view.is_in_bounds(in_coords.clone());
-            select(
-                valid,
-                in_view.read(in_coords),
-                Vector::<In, V>::cast_from(Monoid::identity::<In>(monoid)),
-            )
-        }
+        Monoid::Prod | Monoid::Max | Monoid::Min => select(
+            in_view.is_in_bounds(in_coords.clone()),
+            in_view.read(in_coords),
+            Vector::<In, V>::cast_from(Monoid::identity::<In>(monoid)),
+        ),
     }
 }
 
@@ -699,11 +696,11 @@ fn dot_components<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
 /// Comptime bookkeeping: the dimensions of `in_space` contracted against `acc_space`, and extents.
 #[derive(Clone)]
 struct ReduceLayout {
-    reduce_dimensions: Vec<Dimension>,
-    reduce_extents: Vec<usize>,
-    kc: usize,
-    acc_extents: Vec<usize>,
-    total_acc: usize,
+    pub reduce_dimensions: Vec<Dimension>,
+    pub reduce_extents: Vec<usize>,
+    pub kc: usize,
+    pub acc_extents: Vec<usize>,
+    pub total_acc: usize,
 }
 
 impl ReduceLayout {
