@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::{num::NonZeroU64, ptr::NonNull};
 
 use ash::vk::{
@@ -328,20 +328,65 @@ pub(crate) fn import_host_memory(
     let hal_device = unsafe { wgpu_device.as_hal::<hal::api::Vulkan>() }
         .expect("a Vulkan storage should be on a Vulkan device");
     let instance = hal_device.shared_instance().raw_instance();
+    let phys_device = hal_device.raw_physical_device();
     let device = hal_device.raw_device().clone();
     let size = host.len();
-    let refused = |op: &str, err: vk::Result| IoError::HostMemoryRefused {
-        reason: alloc::format!("{op} of {size} bytes of host memory: {err}").into(),
+    let refused = |reason: String| IoError::HostMemoryRefused {
+        reason: alloc::format!("{size} bytes of host memory: {reason}").into(),
         backtrace: BackTrace::capture(),
     };
     let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+    let usage_flags = wgpu::hal::vulkan::conv::map_buffer_usage(map_buffer_usage(usage))
+        | BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+
+    let max_size = wgpu_device.limits().max_buffer_size;
+    if size > max_size {
+        return Err(refused(alloc::format!(
+            "past the device's largest buffer, {max_size} bytes"
+        )));
+    }
+    // A device opened by the caller rather than by this runtime may lack the extension, and ash
+    // aborts on a command the device does not have.
+    // SAFETY: the device is live and the name is a valid command name.
+    let enabled = unsafe {
+        instance.get_device_proc_addr(
+            device.handle(),
+            c"vkGetMemoryHostPointerPropertiesEXT".as_ptr(),
+        )
+    };
+    if enabled.is_none() {
+        return Err(refused(
+            "the device was opened without VK_EXT_external_memory_host".into(),
+        ));
+    }
+    let buffer_info = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(usage_flags)
+        .handle_type(handle_type);
+    let mut buffer_props = vk::ExternalBufferProperties::default();
+    // SAFETY: the physical device is live and both structures are complete.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(
+            phys_device,
+            &buffer_info,
+            &mut buffer_props,
+        )
+    };
+    let importable = buffer_props
+        .external_memory_properties
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
+    if !importable {
+        return Err(refused(
+            "the driver imports no host allocation as a storage buffer".into(),
+        ));
+    }
+
     let pointer = host
         .memory()
         .as_ptr()
         .wrapping_add(host.offset() as usize)
         .cast_mut()
         .cast();
-
     let host_api = ash::ext::external_memory_host::Device::new(instance, &device);
     let mut pointer_props = vk::MemoryHostPointerPropertiesEXT::default();
     // SAFETY: `pointer` is the start of `size` bytes the host owns, aligned as the device imports.
@@ -354,24 +399,24 @@ pub(crate) fn import_host_memory(
         )
     }
     .result()
-    .map_err(|err| refused("vkGetMemoryHostPointerPropertiesEXT", err))?;
+    .map_err(|err| refused(alloc::format!("vkGetMemoryHostPointerPropertiesEXT: {err}")))?;
 
-    let usage_flags = wgpu::hal::vulkan::conv::map_buffer_usage(map_buffer_usage(usage));
     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
     let info = vk::BufferCreateInfo::default()
         .size(size)
-        .usage(usage_flags | BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        .usage(usage_flags)
         .sharing_mode(SharingMode::EXCLUSIVE)
         .push_next(&mut external);
     // SAFETY: the create info is complete, and the buffer is destroyed on every path below.
     let buffer = unsafe { device.create_buffer(&info, None) }
-        .map_err(|err| refused("vkCreateBuffer", err))?;
-    let memory = match bind_host_memory(&device, buffer, pointer, size, pointer_props) {
+        .map_err(|err| refused(alloc::format!("vkCreateBuffer: {err}")))?;
+    let coherent = coherent_types(instance, phys_device) & pointer_props.memory_type_bits;
+    let memory = match bind_host_memory(&device, buffer, pointer, size, coherent) {
         Ok(memory) => memory,
-        Err(err) => {
+        Err(reason) => {
             // SAFETY: the buffer was created above, and nothing else holds it.
             unsafe { device.destroy_buffer(buffer, None) };
-            return Err(refused("importing", err));
+            return Err(refused(reason));
         }
     };
 
@@ -405,19 +450,39 @@ pub(crate) fn import_host_memory(
     })
 }
 
-/// `size` bytes of host memory at `pointer`, imported and bound to `buffer` with a device address.
+/// The memory types whose bytes the host and the device see alike, with no flush: an import of
+/// any other type may hold undefined bytes.
+fn coherent_types(instance: &ash::Instance, phys_device: PhysicalDevice) -> u32 {
+    let coherent = MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_COHERENT;
+    // SAFETY: the physical device is live.
+    let props = unsafe { instance.get_physical_device_memory_properties(phys_device) };
+    props.memory_types[..props.memory_type_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, memory_type)| memory_type.property_flags.contains(coherent))
+        .fold(0, |types, (index, _)| types | 1 << index)
+}
+
+/// `size` bytes of host memory at `pointer`, imported as one of the memory types `types` names and
+/// bound to `buffer` with a device address.
 fn bind_host_memory(
     device: &ash::Device,
     buffer: vk::Buffer,
     pointer: *mut core::ffi::c_void,
     size: u64,
-    pointer_props: vk::MemoryHostPointerPropertiesEXT,
-) -> Result<vk::DeviceMemory, vk::Result> {
+    types: u32,
+) -> Result<vk::DeviceMemory, String> {
     // SAFETY: `buffer` is a live buffer of `device`.
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let types = requirements.memory_type_bits & pointer_props.memory_type_bits;
-    if types == 0 || requirements.size > size {
-        return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
+    let types = requirements.memory_type_bits & types;
+    if types == 0 {
+        return Err("no host-coherent memory type imports it as this buffer".into());
+    }
+    if requirements.size > size {
+        return Err(alloc::format!(
+            "the buffer needs {} bytes",
+            requirements.size
+        ));
     }
     let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
@@ -429,12 +494,13 @@ fn bind_host_memory(
         .push_next(&mut import)
         .push_next(&mut flags);
     // SAFETY: the host owns `size` bytes at `pointer` for as long as the memory lives.
-    let memory = unsafe { device.allocate_memory(&alloc_info, None) }?;
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+        .map_err(|err| alloc::format!("vkAllocateMemory: {err}"))?;
     // SAFETY: both are live, and the memory is as large as the buffer requires.
     if let Err(err) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
         // SAFETY: the memory was allocated above, and nothing else holds it.
         unsafe { device.free_memory(memory, None) };
-        return Err(err);
+        return Err(alloc::format!("vkBindBufferMemory: {err}"));
     }
     Ok(memory)
 }
