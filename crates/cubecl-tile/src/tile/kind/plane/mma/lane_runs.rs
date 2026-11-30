@@ -145,7 +145,7 @@ impl LaneMap {
     ) -> comptime_type!(Option<LaneMap>) {
         intrinsic!(|scope| {
             let map = LaneMap::try_from(&scope.state().target_properties).ok()?;
-            (map.edges == (m, n) && map.depths.contains(&depth)).then_some(map)
+            Some(map).filter(|map| map.edges == (m, n) && map.depths.contains(&depth))
         })
     }
 }
@@ -235,7 +235,7 @@ pub fn lane_runs_decline<T: Numeric>(
     // exactly.
     let plain = comptime!(packing.as_stored() && levels == 0);
     // Each refusal, in the order they are checked: the first that holds is the one named.
-    comptime!(
+    comptime!(first_refusal(
         [
             (
                 k <= depth,
@@ -260,9 +260,18 @@ pub fn lane_runs_decline<T: Numeric>(
                  whose product with a code is exact in 16 bits",
             ),
         ]
+    ))
+}
+
+/// Why the first of `refusals` that holds refuses, in the order they are listed; `None` where
+/// none holds.
+pub fn first_refusal(
+    refusals: impl IntoIterator<Item = (bool, &'static str)>,
+) -> Option<&'static str> {
+    refusals
         .into_iter()
-        .find_map(|(refused, why)| refused.then_some(why))
-    )
+        .find(|(refused, _)| *refused)
+        .map(|(_, why)| why)
 }
 
 /// A unit's run of a lane-run window: how long it is, which window it reads, and the register

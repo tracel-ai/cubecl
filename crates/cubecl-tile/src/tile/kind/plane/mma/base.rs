@@ -240,50 +240,29 @@ impl MmaData {
         let io = comptime!(self.io);
         let form = comptime!(self.operands.block_scaled());
         let def = MmaDefinition::<T, T, T>::new(m, n, k);
-        let steps = lane_run_steps::<T>(m, n, k);
         match &mut self.fragment {
-            MmaFragment::Lhs(f) => match comptime!(steps > 1) {
-                true => load_deep(
-                    src,
-                    f.at_mut::<T>(),
-                    MatrixIdent::A,
-                    layout,
-                    io,
-                    (m, n, k),
-                    load,
-                ),
-                false => load_fragment(
-                    src,
-                    f.at_mut::<T>(),
-                    &def,
-                    MatrixIdent::A,
-                    layout,
-                    io,
-                    (m, k),
-                    0usize,
-                ),
-            },
-            MmaFragment::Rhs(f) => match comptime!(steps > 1) {
-                true => load_deep(
-                    src,
-                    f.at_mut::<T>(),
-                    MatrixIdent::B,
-                    layout,
-                    io,
-                    (m, n, k),
-                    load,
-                ),
-                false => load_fragment(
-                    src,
-                    f.at_mut::<T>(),
-                    &def,
-                    MatrixIdent::B,
-                    layout,
-                    io,
-                    (k, n),
-                    0usize,
-                ),
-            },
+            MmaFragment::Lhs(f) => load_operand(
+                src,
+                f.at_mut::<T>(),
+                &def,
+                MatrixIdent::A,
+                layout,
+                io,
+                (m, n, k),
+                (m, k),
+                load,
+            ),
+            MmaFragment::Rhs(f) => load_operand(
+                src,
+                f.at_mut::<T>(),
+                &def,
+                MatrixIdent::B,
+                layout,
+                io,
+                (m, n, k),
+                (k, n),
+                load,
+            ),
             MmaFragment::Acc(f) => load_fragment(
                 src,
                 f.at_mut::<T>(),
@@ -1182,6 +1161,31 @@ fn loads_matrix<T: Numeric>() -> comptime_type!(bool) {
     })
 }
 
+/// Operand `ident` of an `m × n × k` fragment, its window `edges`, out of `src`: as `load` says
+/// where the fragment is deeper than its instruction ([`load_deep`]), else as one fragment
+/// ([`load_fragment`]).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_operand<T: Numeric, N: Size>(
+    src: &Tile,
+    fragment: &mut Array<Vector<T, N>>,
+    def: &MmaDefinition<T, T, T>,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] io: MmaIo,
+    #[comptime] shape: (usize, usize, usize),
+    #[comptime] edges: (usize, usize),
+    #[comptime] load: DeepLoad,
+) {
+    let (m, n, k) = comptime!(shape);
+    let steps = lane_run_steps::<T>(m, n, k);
+    if comptime!(steps > 1) {
+        load_deep(src, fragment, ident, layout, io, shape, load)
+    } else {
+        load_fragment(src, fragment, def, ident, layout, io, edges, 0usize)
+    }
+}
+
 /// A fragment deeper than its instruction, out of `src`, as `load` says ([`load_in_steps`],
 /// [`load_lane_runs`]).
 #[cube]
@@ -1904,14 +1908,27 @@ fn read_cast_run<T: Numeric, R: Numeric, W: Size>(
         let start = cell % comptime!(width as u32);
         #[unroll]
         for e in 0..run {
-            let value = match width > run {
-                true => line.extract_dynamic((start + e as u32).cast::<usize>()),
-                false => line.extract(e),
-            };
+            let value = run_cell(line, start, e, run, width);
             vector.insert(l * run + e, T::cast_from(value));
         }
     }
     vector
+}
+
+/// Cell `e` of a run starting at cell `start` of `line`, `width` cells wide, `run` cells a line.
+#[cube]
+fn run_cell<R: Numeric, W: Size>(
+    line: Vector<R, W>,
+    start: u32,
+    #[comptime] e: usize,
+    #[comptime] run: usize,
+    #[comptime] width: usize,
+) -> R {
+    if comptime!(width > run) {
+        line.extract_dynamic((start + e as u32).cast::<usize>())
+    } else {
+        line.extract(e)
+    }
 }
 
 impl MmaDataExpand {

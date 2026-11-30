@@ -331,10 +331,7 @@ impl Procedural {
             let sources: Vec<Option<usize>> = self
                 .space
                 .dimensions()
-                .map(|dimension| match space.contains(dimension) {
-                    true => Some(space.position(dimension)),
-                    false => None,
-                })
+                .map(|dimension| position_in(space, dimension))
                 .collect();
             (extents, sources)
         });
@@ -496,6 +493,15 @@ impl ProceduralExpand {
 
     pub(crate) fn normalization(&self) -> &Option<Normalization> {
         &self.normalization
+    }
+}
+
+/// Where `space` holds `dimension`, or `None` where it omits it.
+fn position_in(space: &Space, dimension: Dimension) -> Option<usize> {
+    if space.contains(dimension) {
+        Some(space.position(dimension))
+    } else {
+        None
     }
 }
 

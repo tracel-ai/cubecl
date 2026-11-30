@@ -18,7 +18,7 @@ use cubecl::{
     prelude::*,
 };
 
-use super::lane_runs::{E2M1_PER_WORD, LaneMap, instruction_depth};
+use super::lane_runs::{E2M1_PER_WORD, LaneMap, first_refusal, instruction_depth};
 use crate::*;
 
 /// `e4m3` block scales one word of them holds.
@@ -58,7 +58,7 @@ pub fn steps_decline<T: Numeric>(
     // A plain window loads a step at a time as it lies; a packed one only as NVFP4's weight.
     let plain = comptime!(packing.as_stored() && levels == 0);
     // Each refusal, in the order they are checked: the first that holds is the one named.
-    comptime!(
+    comptime!(first_refusal(
         [
             (
                 k <= depth,
@@ -81,9 +81,7 @@ pub fn steps_decline<T: Numeric>(
                 "a window under words of block scales is a whole number of words deep",
             ),
         ]
-        .into_iter()
-        .find_map(|(refused, why)| refused.then_some(why))
-    )
+    ))
 }
 
 /// Fill `fragment`, `ident`'s registers of every step one after another, from `src`, a

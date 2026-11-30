@@ -180,38 +180,16 @@ impl Lines {
     #[allow(dead_code)] // Reached through its expand, from [`Tile::scale_at`].
     pub fn read<E: Numeric>(&self, coords: &Coords<u32>) -> E {
         let rank = comptime!(self.loaded.rank());
-        let mut line = 0u32.runtime();
-        #[unroll]
-        for p in 0..rank - 1 {
-            let stride = comptime!(self.strides[p] as u32);
-            if stride > 0 {
-                line = line.plus(self.origin.at(p).plus(coords.at(p)).times(stride));
-            }
-        }
+        let line = self.line_at(coords);
         let byte = self.origin.at(rank - 1).plus(coords.at(rank - 1));
         let per_word = comptime!(self.field.per_word());
-        let words = comptime!(self.words);
         let word = byte.divided_by(comptime!(per_word as u32));
         let field = byte.remainder(comptime!(per_word as u32));
         let held = match comptime!(self.read) {
             UnitRead::Shuffle => self.shuffled_word(line, word),
-            UnitRead::PlaneShared =>
-            {
-                #[comptime]
-                match &self.window {
-                    ComptimeOption::Some(window) => {
-                        window[(line.times(comptime!(words as u32)).plus(word)) as usize]
-                    }
-                    ComptimeOption::None => panic!("Lines: no window was opened"),
-                }
-            }
+            UnitRead::PlaneShared => self.window_word(line, word),
         };
-        // Shift the wanted field down first: decoding the whole word costs `per_word` decodes.
-        let bits = comptime!(self.field.size_bits() as u32);
-        let only = match per_word > 1 {
-            true => held >> field.times(bits),
-            false => held,
-        };
+        let only = self.field_shifted_down(held, field);
         unpack_line::<E, Const<1>, Const<1>>(
             Vector::<u32, Const<1>>::new(only),
             comptime!(self.field),
@@ -292,6 +270,44 @@ impl Lines {
 
     /// The word `word` of the line unit `line` holds, shuffled across the plane: `word` is
     /// runtime, so every word is shuffled and one kept.
+    /// The line of the box that `coords` of this window fall in.
+    fn line_at(&self, coords: &Coords<u32>) -> u32 {
+        let rank = comptime!(self.loaded.rank());
+        let mut line = 0u32.runtime();
+        #[unroll]
+        for p in 0..rank - 1 {
+            let stride = comptime!(self.strides[p] as u32);
+            if stride > 0 {
+                line = line.plus(self.origin.at(p).plus(coords.at(p)).times(stride));
+            }
+        }
+        line
+    }
+
+    /// Word `word` of line `line`, read from the window the plane shares.
+    fn window_word(&self, line: u32, word: u32) -> u32 {
+        let words = comptime!(self.words);
+        #[comptime]
+        match &self.window {
+            ComptimeOption::Some(window) => {
+                window[(line.times(comptime!(words as u32)).plus(word)) as usize]
+            }
+            ComptimeOption::None => panic!("Lines: no window was opened"),
+        }
+    }
+
+    /// `held` with its field `field` shifted down to its lowest bits, where a word holds several.
+    fn field_shifted_down(&self, held: u32, field: u32) -> u32 {
+        // Shift the wanted field down first: decoding the whole word costs `per_word` decodes.
+        let per_word = comptime!(self.field.per_word());
+        let bits = comptime!(self.field.size_bits() as u32);
+        if comptime!(per_word > 1) {
+            held >> field.times(bits)
+        } else {
+            held
+        }
+    }
+
     fn shuffled_word(&self, line: u32, word: u32) -> u32 {
         let words = comptime!(self.words);
         let mine = self.line[0usize];
