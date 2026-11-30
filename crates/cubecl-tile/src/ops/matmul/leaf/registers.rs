@@ -7,7 +7,7 @@ use crate::*;
 /// `c += lhs · rhs` over the block, one line of the contraction at a time, each factor times its
 /// scales.
 #[cube]
-pub(crate) fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
     rhs: &MatrixView<'_, Vector<ER, RL>>,
@@ -262,14 +262,14 @@ fn assert_spread(contracted_per_step: usize, spread: usize, accumulator_width: u
 }
 
 /// Whether a spread block's units must be bounds-checked against the sink's `cols`.
-pub(crate) fn spread_guard(spread: usize, cols: usize) -> bool {
+pub fn spread_guard(spread: usize, cols: usize) -> bool {
     spread > 1 && !cols.is_multiple_of(spread)
 }
 
 /// Seed the `mr × nr` register block from the accumulator. Summed partials seed unit 0 and start
 /// the rest at the identity; at `spread > 1` each block column gathers `spread` sink cells.
 #[cube]
-pub(crate) fn seed<E: Numeric, V: Size, A: Size>(
+pub fn seed<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
     #[comptime] contracted_per_step: usize,
     #[comptime] spread: usize,
@@ -326,7 +326,7 @@ pub(crate) fn seed<E: Numeric, V: Size, A: Size>(
 /// Commit the block back through the accumulator, collapsing summed partials or scattering
 /// spread units.
 #[cube]
-pub(crate) fn commit<E: Numeric, V: Size, A: Size>(
+pub fn commit<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
     c: Array<Vector<E, V>>,
     #[comptime] contracted_per_step: usize,

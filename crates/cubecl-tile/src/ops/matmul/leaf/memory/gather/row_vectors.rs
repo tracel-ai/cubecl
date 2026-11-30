@@ -22,7 +22,7 @@ enum RowReads {
 
 /// The lhs vectors one contracted step reads for an lhs free of the columns.
 #[derive(CubeType)]
-pub(super) struct RowVectors<'a, EL: Numeric, L: Size> {
+pub struct RowVectors<'a, EL: Numeric, L: Size> {
     /// Split only on the anchored path: a split refuses a backward window, which never anchors.
     lhs: &'a Tile,
     vectors: Array<Vector<EL, L>>,

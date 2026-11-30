@@ -8,7 +8,7 @@ use crate::ops::contraction::{AccCoords, resolve_nd_coords};
 use crate::*;
 
 #[cube]
-pub(crate) fn register_data<Acc: Numeric, In: Numeric>(
+pub fn register_data<Acc: Numeric, In: Numeric>(
     acc: &mut RegisterData,
     input: &Tile,
     #[comptime] acc_space: &Space,
@@ -86,7 +86,7 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
 }
 
 #[cube]
-pub(crate) fn memory<Acc: Numeric, In: Numeric>(
+pub fn memory<Acc: Numeric, In: Numeric>(
     acc: &mut Memory,
     input: &Tile,
     #[comptime] acc_space: &Space,
@@ -411,7 +411,7 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
 /// value axis, each line read is summed whole, its components in turn; otherwise each cell reads
 /// one component of each line it meets.
 #[cube]
-pub(crate) fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
+pub fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] acc_space: &Space,

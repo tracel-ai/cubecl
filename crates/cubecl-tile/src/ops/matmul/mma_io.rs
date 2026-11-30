@@ -31,7 +31,7 @@ pub enum KeyOrder {
 
 /// The vectors a lane holds its cells of one operand of a call in.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
-pub(crate) struct LaneVectors {
+pub struct LaneVectors {
     pub width: usize,
     pub count: usize,
 }
@@ -43,7 +43,7 @@ impl KeyOrder {
     /// a 16-bit one of longer vectors. An 8-bit `A` of vectors twice as long holds two accumulators'
     /// vectors of one row side by side: the `mma.sync` layouts', two accumulator vectors a lane
     /// beside four `A` vectors. `None` for any other.
-    pub(crate) fn rereading(bytes: usize, acc: LaneVectors, a: LaneVectors) -> Option<Self> {
+    pub fn rereading(bytes: usize, acc: LaneVectors, a: LaneVectors) -> Option<Self> {
         match (
             bytes,
             a.width.is_multiple_of(acc.width),

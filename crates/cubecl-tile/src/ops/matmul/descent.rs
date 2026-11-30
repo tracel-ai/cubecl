@@ -10,7 +10,7 @@ use crate::*;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Descent {
+pub enum Descent {
     /// `acc` holds one fragment or block, or is a memory window: its instruction runs here.
     Here,
     /// `acc` is a grid of fragments and the level below steps the contraction, or one cmma
@@ -32,7 +32,7 @@ impl Descent {
     /// where the target lays out no lane runs to load deeper ones in, so one such fragment under a
     /// level that walks the contraction steps it: run here, it would ask the device for a
     /// fragment as deep as the whole walk.
-    pub(crate) fn of(
+    pub fn of(
         grid: Option<Instruction>,
         fragment: Instruction,
         loads_deep: bool,
@@ -96,7 +96,7 @@ fn steps_contraction_only(acc: &Placement) -> bool {
 #[cube]
 impl Descent {
     /// The descent a contraction into `acc` takes.
-    pub(crate) fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
+    fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
         match &acc.kind() {
             TileKind::PlanePartition(p) => {
                 let grid = p.grid();
@@ -131,7 +131,7 @@ impl Descent {
     }
 
     /// The leaf contraction `acc += lhs · rhs`, dispatched on the accumulator's form.
-    pub(crate) fn contract<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+    pub fn contract<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &mut Tile,
         lhs: &Tile,
         rhs: &Tile,

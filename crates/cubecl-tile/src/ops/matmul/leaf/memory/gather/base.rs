@@ -97,7 +97,7 @@ impl LhsVectorDimension {
 
 /// Whether the lhs varies over the accumulator's innermost dimension.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum LhsRole {
+pub enum LhsRole {
     /// Free of the column: one read serves every cell of a row.
     FreeOfColumn,
     /// Spans the column: read per cell.
@@ -106,7 +106,7 @@ pub(crate) enum LhsRole {
 
 /// How the rhs varies over the accumulator's row.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum RhsRole {
+pub enum RhsRole {
     /// Free of the row: its `nr` vectors are reused down every row.
     FreeOfRow,
     /// Varies down the rows but holds for a whole row of cells.
@@ -117,7 +117,7 @@ pub(crate) enum RhsRole {
 
 /// The accumulator scope at which one factor's complete tap walk is computed and cached.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum FactorReuse {
+pub enum FactorReuse {
     /// Once for the entire accumulator block.
     Block,
     /// Once for each accumulator row.
@@ -130,7 +130,7 @@ pub(crate) enum FactorReuse {
 
 impl FactorReuse {
     /// The scope a factor varying over these two dimensions can be cached at.
-    pub(crate) fn of(varies_row: bool, varies_col: bool) -> Self {
+    pub fn of(varies_row: bool, varies_col: bool) -> Self {
         match (varies_row, varies_col) {
             (false, false) => FactorReuse::Block,
             (true, false) => FactorReuse::Row,
@@ -142,7 +142,7 @@ impl FactorReuse {
 
 /// The gather-specific comptime geometry over the shared [`ContractShape`].
 #[derive(Clone, Debug)]
-pub(crate) struct GatherProblem {
+pub struct GatherProblem {
     pub block: ContractShape,
     pub lhs_space: Space,
     pub rhs_space: Space,
@@ -166,7 +166,7 @@ pub(crate) struct GatherProblem {
 impl GatherProblem {
     /// How many accumulator rows one lhs vector serves: its components when vectorized along the
     /// rows.
-    pub(crate) fn rows_per_vector(&self) -> usize {
+    pub fn rows_per_vector(&self) -> usize {
         match self.lhs_vector_dimension {
             LhsVectorDimension::Rows => self.block.lw,
             LhsVectorDimension::Contracted | LhsVectorDimension::Columns => 1,
@@ -174,7 +174,7 @@ impl GatherProblem {
     }
 
     /// The space `side` spans.
-    pub(crate) fn space(&self, side: Side) -> &Space {
+    pub fn space(&self, side: Side) -> &Space {
         match side {
             Side::Lhs => &self.lhs_space,
             Side::Rhs => &self.rhs_space,
@@ -182,7 +182,7 @@ impl GatherProblem {
     }
 
     /// The vector width `side` is read at.
-    pub(crate) fn width(&self, side: Side) -> usize {
+    pub fn width(&self, side: Side) -> usize {
         match side {
             Side::Lhs => self.block.lw,
             Side::Rhs => self.block.vw,
@@ -190,7 +190,7 @@ impl GatherProblem {
     }
 
     /// The lhs vectors one contracted step reads.
-    pub(crate) fn row_vector_count(&self) -> usize {
+    pub fn row_vector_count(&self) -> usize {
         self.block.mr / self.rows_per_vector()
     }
 
@@ -389,7 +389,7 @@ fn masked_bound_depends_on(
 /// N-D variant of [`direct::contract`](super::direct::contract) for multiple contracted dimensions
 /// or projected operands; a separable lhs takes its own schedule.
 #[cube]
-pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
+pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,

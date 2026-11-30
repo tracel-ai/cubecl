@@ -3,7 +3,7 @@
 use crate::*;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ContractShape {
+pub struct ContractShape {
     /// The accumulator's space.
     pub space: Space,
     /// The accumulator's matrix edges.
@@ -34,7 +34,7 @@ pub(crate) struct ContractShape {
 
 impl ContractShape {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         lhs: &Space,
         rhs: &Space,
         space: Space,
@@ -80,7 +80,7 @@ impl ContractShape {
     }
 
     /// The dimensions a 2-D reading takes both operands over, if one describes them.
-    pub(crate) fn matrix_dimensions(
+    pub fn matrix_dimensions(
         &self,
         lhs: &Space,
         rhs: &Space,
@@ -94,12 +94,12 @@ impl ContractShape {
     }
 
     /// The lhs's `mr x kc` matrix dimensions for the 2-D nest.
-    pub(crate) fn lhs_dimensions(&self, lhs: &Space) -> MatrixDimensions {
+    pub fn lhs_dimensions(&self, lhs: &Space) -> MatrixDimensions {
         MatrixDimensions::new(lhs, self.mr, self.kc).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// The rhs's matrix dimensions: `(col, k)` at a summing step, `(k, col)` otherwise.
-    pub(crate) fn rhs_dimensions(&self, rhs: &Space) -> MatrixDimensions {
+    pub fn rhs_dimensions(&self, rhs: &Space) -> MatrixDimensions {
         match self.contracted_per_step > 1 {
             true => {
                 MatrixDimensions::new(rhs, self.cols, self.kc).unwrap_or_else(|e| panic!("{e}"))
@@ -111,12 +111,12 @@ impl ContractShape {
     }
 
     /// How many of the accumulator's innermost scalars one block column holds.
-    pub(crate) fn cell_width(&self) -> usize {
+    pub fn cell_width(&self) -> usize {
         column_cell_width(self.contracted_per_step, self.spread, self.vw)
     }
 
     /// The extents `row` unravels over.
-    pub(crate) fn row_extents(&self) -> Vec<usize> {
+    pub fn row_extents(&self) -> Vec<usize> {
         line_extents(
             &self.space,
             1,
@@ -126,7 +126,7 @@ impl ContractShape {
     }
 
     /// The extents `col` unravels over, the innermost counted in block-column cells.
-    pub(crate) fn column_line_extents(&self) -> Vec<usize> {
+    pub fn column_line_extents(&self) -> Vec<usize> {
         line_extents(
             &self.space,
             self.cell_width(),
@@ -136,34 +136,34 @@ impl ContractShape {
     }
 
     /// The accumulator's batch extents.
-    pub(crate) fn batch_extents(&self) -> Vec<usize> {
+    pub fn batch_extents(&self) -> Vec<usize> {
         (0..self.acc_dimensions.row_split)
             .map(|p| self.space.extent_at(p))
             .collect()
     }
 
     /// How many batch matrices a nest walks.
-    pub(crate) fn matrices(&self) -> usize {
+    pub fn matrices(&self) -> usize {
         self.batch_extents().iter().product()
     }
 
     /// The block's size in scalars, as [`SoftwareMatmul::budget`] counts it.
-    pub(crate) fn scalars(&self) -> usize {
+    pub fn scalars(&self) -> usize {
         self.mr * self.nr * self.contracted_per_step * self.aw * self.spread
     }
 
     /// The fastest contracted dimension, the one a walk steps innermost.
-    pub(crate) fn fastest_dimension(&self) -> Dimension {
+    pub fn fastest_dimension(&self) -> Dimension {
         self.reduce[self.reduce.len() - 1]
     }
 
     /// The fastest contracted dimension's extent, in scalars.
-    pub(crate) fn fastest_extent(&self) -> usize {
+    pub fn fastest_extent(&self) -> usize {
         self.reduce_extents[self.reduce_extents.len() - 1]
     }
 
     /// Whether the unit fan-out's fixed extracts stay in step with the flat walk's coordinate.
-    pub(crate) fn component_index_exact(&self) -> bool {
+    pub fn component_index_exact(&self) -> bool {
         self.reduce.len() == 1 || self.fastest_extent().is_multiple_of(self.lw)
     }
 }

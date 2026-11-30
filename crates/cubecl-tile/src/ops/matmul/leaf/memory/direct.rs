@@ -10,7 +10,7 @@ use crate::*;
 /// The 2-D contraction nest: over each batch matrix, the `mr × nr` accumulator block lives in
 /// registers.
 #[cube]
-pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
+pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,

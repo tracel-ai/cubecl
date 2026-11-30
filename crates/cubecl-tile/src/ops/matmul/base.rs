@@ -299,7 +299,7 @@ pub fn accumulating(
 #[cube]
 impl PlaneTile {
     /// Contract this plane tile, each factor times whatever scales it carries.
-    pub(crate) fn mma<E: Numeric, EL: Numeric, ER: Numeric>(
+    pub fn mma<E: Numeric, EL: Numeric, ER: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,

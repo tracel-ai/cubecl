@@ -14,7 +14,7 @@ use crate::ops::matmul::leaf::Side;
 /// The nest at fixed vector widths: `L` the lhs's, `V` the rhs's and block's, `A` the
 /// accumulator's.
 #[cube]
-pub(super) fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
+pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,

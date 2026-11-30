@@ -13,7 +13,7 @@ use crate::ops::matmul::leaf::Side;
 /// Contract a separable procedural rhs, caching each factor's 1-D tap walk at its maximal reuse
 /// level (block, row, column or cell).
 #[cube]
-pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
+pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,

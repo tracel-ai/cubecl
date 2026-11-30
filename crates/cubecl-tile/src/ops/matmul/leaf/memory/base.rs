@@ -9,7 +9,7 @@ use crate::*;
 
 /// Run the register instruction over each batch matrix. A scaled factor requires the 2-D nest.
 #[cube]
-pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
+pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,
@@ -87,7 +87,7 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 
 /// How many contracted values one step consumes, reconciled across both operands and the
 /// accumulator.
-pub(crate) fn contracted_per_step(
+pub fn contracted_per_step(
     lhs: &Space,
     rhs: &Space,
     acc: &Space,

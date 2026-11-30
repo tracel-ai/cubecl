@@ -9,7 +9,7 @@ use crate::*;
 /// What the output's coordinates handed to [`resolve_nd_coords`] count along the innermost
 /// dimension.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum AccCoords {
+pub enum AccCoords {
     /// Cells, divided by the operand's width there.
     Cells,
     /// Lines already, read as they are.
@@ -24,7 +24,7 @@ pub(crate) enum AccCoords {
 // `#[cube]` converts each comptime argument with `From`, which gives no `&[Dimension]` from a
 // `&Vec`.
 #[allow(clippy::ptr_arg)]
-pub(crate) fn resolve_nd_coords(
+pub fn resolve_nd_coords(
     #[comptime] operand: &Space,
     #[comptime] acc: &Space,
     #[comptime] reduce: &Vec<Dimension>,

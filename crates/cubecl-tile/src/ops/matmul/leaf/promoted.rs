@@ -12,7 +12,7 @@ impl RegisterData {
     /// `self += lhs · rhs` over the block, one rank-1 update per `K` step, with scales multiplied
     /// in. The block must be opened against the rhs it contracts (width and values a step).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
+    pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
@@ -141,7 +141,7 @@ impl RegisterData {
     /// contraction into its cells is one value wide. This block's lines are neighbours along the
     /// columns `rhs` is lined along. `rhs` is read as its values lie: values under scales are
     /// refused, since the contraction would read them without.
-    pub(crate) fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
+    pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         &mut self,
         lhs: &RegisterData,
         rhs: &Tile,

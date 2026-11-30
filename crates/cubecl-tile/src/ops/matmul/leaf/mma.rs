@@ -10,7 +10,7 @@ use crate::*;
 impl MmaData {
     /// `acc += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
     /// accumulators its left factor holds ([`PlaneTile::mma`]).
-    pub(crate) fn mma<A: Numeric, L: Numeric, R: Numeric>(
+    pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
@@ -133,7 +133,7 @@ pub fn mma_operand<T: Numeric>(
 /// it loads; else a step at a time, which `ldmatrix` reads out of shared memory and a factor
 /// already in fragments holds.
 #[cube]
-pub(crate) fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
+pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
     let (lhs_window, rhs_window) = (lhs.is_memory(), rhs.is_memory());
     let (lhs_shared, rhs_shared) = (lhs.is_shared(), rhs.is_shared());
     let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
@@ -152,7 +152,7 @@ pub(crate) fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
 
 /// Each factor's window layout: `A` row-major and `B` col-major when its trailing dimension is
 /// contracted, the opposite otherwise.
-pub(crate) fn window_layouts(lhs: &Space, rhs: &Space) -> (MatrixLayout, MatrixLayout) {
+pub fn window_layouts(lhs: &Space, rhs: &Space) -> (MatrixLayout, MatrixLayout) {
     let trailing = |space: &Space| space.dimension_at(space.rank() - 1);
     let lhs_layout = match rhs.contains(trailing(lhs)) {
         true => MatrixLayout::RowMajor,

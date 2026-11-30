@@ -12,7 +12,7 @@ use crate::*;
 #[cube]
 impl CmmaData {
     /// Tensor-core contraction `self += lhs · rhs`, each factor times its scales.
-    pub(crate) fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
+    pub fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
         &self,
         lhs: &Tile,
         rhs: &Tile,
@@ -83,7 +83,7 @@ fn loaded_fragment<E: Numeric>(
 
 /// How one factor of a tensor-core contraction is read into its fragment.
 #[derive(Clone)]
-pub(crate) struct FragmentRead {
+pub struct FragmentRead {
     /// The fragment's edges.
     pub m: usize,
     pub n: usize,
@@ -100,7 +100,7 @@ pub(crate) struct FragmentRead {
 impl FragmentRead {
     /// How the `side` factor spanning `own`, laid down in `order`, is read for a contraction into
     /// `out`, from it alone.
-    pub(crate) fn new(side: Side, own: &Space, out: &Space, order: StageOrder) -> Self {
+    pub fn new(side: Side, own: &Space, out: &Space, order: StageOrder) -> Self {
         let acc_dimensions = accumulator_dimensions(side, out, own);
         let m = acc_dimensions.rows(out);
         let n = acc_dimensions.cols(out);
@@ -150,7 +150,7 @@ fn innermost_run_in_space_order(window: &Space, out: &Space) -> (bool, Option<Di
 /// not its Space's: the layout its lanes' runs of the contraction lie contiguous in, and the
 /// position of the dimension its rows step along. `None` for a window in its Space's order, which
 /// a fragment reads in the layout it was opened with.
-pub(crate) fn laid_fragment_read(
+pub fn laid_fragment_read(
     ident: MatrixIdent,
     space: &Space,
     order: StageOrder,
