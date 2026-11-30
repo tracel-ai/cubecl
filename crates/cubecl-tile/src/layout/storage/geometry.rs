@@ -477,14 +477,12 @@ impl RuntimeGeometry {
 }
 
 /// The dimension each of `pieces` is a piece of.
-pub(crate) fn names_of_pieces(
-    pieces: impl IntoIterator<Item = (Dimension, usize)>,
-) -> Vec<Dimension> {
+pub fn names_of_pieces(pieces: impl IntoIterator<Item = (Dimension, usize)>) -> Vec<Dimension> {
     pieces.into_iter().map(|(dimension, _)| dimension).collect()
 }
 
 /// The [`pieces`](Geometry::pieces) of an untiled buffer's axes, which `labels` name.
-pub(crate) fn pieces_named(labels: &[Dimension]) -> Vec<(Dimension, usize)> {
+pub fn pieces_named(labels: &[Dimension]) -> Vec<(Dimension, usize)> {
     let named = |(axis, &label): (usize, &Dimension)| {
         let coarser = labels[..axis].iter().filter(|&&other| other == label);
         (label, coarser.count())
@@ -494,9 +492,7 @@ pub(crate) fn pieces_named(labels: &[Dimension]) -> Vec<(Dimension, usize)> {
 
 /// A broadcast axis steps nowhere and belongs outside a vector read. Order the remaining axes
 /// by decreasing stride, with singleton axes first on ties so the line runs along a varying axis.
-pub(crate) fn stride_order(
-    (extent, stride): (usize, usize),
-) -> (bool, core::cmp::Reverse<usize>, bool) {
+pub fn stride_order((extent, stride): (usize, usize)) -> (bool, core::cmp::Reverse<usize>, bool) {
     (stride != 0, core::cmp::Reverse(stride), extent != 1)
 }
 

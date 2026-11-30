@@ -6,11 +6,11 @@ use crate::*;
 
 /// Bytes one physical line of a buffer holds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct LineBytes(pub(crate) usize);
+pub struct LineBytes(pub usize);
 
 /// Where a stage keeps each line of its innermost block's rows, resolved from [`RowChunks`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum RowArrangement {
+pub enum RowArrangement {
     /// Each row one run, the next right after it: line `i` sits at offset `i`.
     InOrder,
     /// In order, each row's chunks permuted ([`ChunkSwizzle`]).
@@ -23,12 +23,7 @@ impl RowArrangement {
     /// Resolves `chunks` for a stage of line `extents`, its innermost block's `block_axes` last:
     /// swizzled rows span the block's innermost axis and those [`ChunkSwizzle`] merges beside it,
     /// padded ones its innermost axis.
-    pub(crate) fn new(
-        chunks: RowChunks,
-        extents: &[usize],
-        line: LineBytes,
-        block_axes: usize,
-    ) -> Self {
+    pub fn new(chunks: RowChunks, extents: &[usize], line: LineBytes, block_axes: usize) -> Self {
         let row_bytes = extents.last().copied().unwrap_or(0) * line.0;
         let one_chunk = row_bytes <= RowChunks::CHUNK_BYTES.max(line.0);
         match (chunks, one_chunk) {
@@ -45,7 +40,7 @@ impl RowArrangement {
     }
 
     /// Whether a row is followed by padding, so line `i` is not at offset `i`.
-    pub(crate) fn is_pitched(&self) -> bool {
+    pub fn is_pitched(&self) -> bool {
         match self {
             Self::InOrder | Self::Swizzled(_) => false,
             Self::Padded { .. } => true,
@@ -53,7 +48,7 @@ impl RowArrangement {
     }
 
     /// Whether each row is one run a stride after the previous one.
-    pub(crate) fn rows_are_runs(&self) -> bool {
+    pub fn rows_are_runs(&self) -> bool {
         match self {
             Self::InOrder | Self::Padded { .. } => true,
             Self::Swizzled(_) => false,
@@ -67,7 +62,7 @@ impl RowArrangement {
     /// # Errors
     ///
     /// Padded rows, which a box lands dense, and a swizzled row longer than the engine swizzles.
-    pub(crate) fn tma_swizzle(&self) -> Result<TensorMapSwizzle, &'static str> {
+    pub fn tma_swizzle(&self) -> Result<TensorMapSwizzle, &'static str> {
         match self {
             Self::InOrder => Ok(TensorMapSwizzle::None),
             Self::Swizzled(swizzle) => swizzle
@@ -78,7 +73,7 @@ impl RowArrangement {
     }
 
     /// Panics unless the rows are in order; `reader` and `why` go in the message.
-    pub(crate) fn assert_in_order(&self, reader: &str, why: &str) {
+    pub fn assert_in_order(&self, reader: &str, why: &str) {
         assert!(
             *self == Self::InOrder,
             "{reader}: {why}, so a {self:?} stage cannot be read by it; stage it RowChunks::InOrder"
@@ -86,7 +81,7 @@ impl RowArrangement {
     }
 
     /// Panics if the rows are swizzled; `reader` goes in the message.
-    pub(crate) fn assert_rows_are_runs(&self, reader: &str) {
+    pub fn assert_rows_are_runs(&self, reader: &str) {
         assert!(
             self.rows_are_runs(),
             "{reader}: a swizzled stage keeps a row's chunks out of order, so a fragment API \
@@ -96,7 +91,7 @@ impl RowArrangement {
     }
 
     /// Lines of padding after each row.
-    pub(crate) fn padding(&self) -> usize {
+    pub fn padding(&self) -> usize {
         match self {
             Self::InOrder | Self::Swizzled(_) => 0,
             Self::Padded { lines } => *lines,
@@ -104,7 +99,7 @@ impl RowArrangement {
     }
 
     /// The swizzle moving a block row's lines, if any.
-    pub(crate) fn swizzle(&self) -> Option<ChunkSwizzle> {
+    pub fn swizzle(&self) -> Option<ChunkSwizzle> {
         match self {
             Self::Swizzled(swizzle) => Some(*swizzle),
             Self::InOrder | Self::Padded { .. } => None,
