@@ -31,7 +31,7 @@ use super::widths::*;
 use crate::*;
 
 /// `e2m1` values one stored word holds.
-pub(crate) const E2M1_PER_WORD: usize = 8;
+pub const E2M1_PER_WORD: usize = 8;
 
 /// How a target's 16-bit manual-mma instruction lays `k` out across a plane's units: unit `u`
 /// holds part `u % units_per_row` of the instruction's `k` along row
@@ -156,7 +156,7 @@ impl LaneMap {
 // `T` is read by the expansion, which is where a type has its element.
 #[allow(clippy::extra_unused_type_parameters)]
 #[cube]
-pub(crate) fn instruction_depth<T: Numeric>(
+pub fn instruction_depth<T: Numeric>(
     #[comptime] m: usize,
     #[comptime] n: usize,
     #[comptime] k: usize,
@@ -192,7 +192,7 @@ pub(crate) fn instruction_depth<T: Numeric>(
 /// Instructions one `m × n × k` fragment of `T` holds along `k`: one, unless it is deeper than its
 /// instruction, when it holds `k` in lane runs.
 #[cube]
-pub(crate) fn lane_run_steps<T: Numeric>(
+pub fn lane_run_steps<T: Numeric>(
     #[comptime] m: usize,
     #[comptime] n: usize,
     #[comptime] k: usize,
@@ -209,7 +209,7 @@ pub(crate) fn lane_run_steps<T: Numeric>(
 /// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
 /// of two. A coarser level is the product's to apply to the accumulator.
 #[cube]
-pub(crate) fn lane_runs_decline<T: Numeric>(
+pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
@@ -231,27 +231,38 @@ pub(crate) fn lane_runs_decline<T: Numeric>(
     // Packed as fields or read one apiece alike: what makes the product exact is the scales'
     // format.
     let exact_scales = comptime!(matches!(scales, Some(Fp8Format::E4M3 | Fp8Format::UE8M0)));
-    comptime!(if k <= depth {
-        Some("the fragment is one instruction deep, which keeps the instruction's own order")
-    } else if bytes != 2 || map.is_none() {
-        Some(
-            "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
-             element is not",
-        )
-    } else if !along_k {
-        Some("a window loads in lane runs along `k`: an A row-major, a B col-major")
-    } else if packing.as_stored() && levels == 0 {
-        None
-    } else if !e2m1 {
-        Some("a packed or scaled window loads in lane runs only as e2m1 codes")
-    } else if levels != 1 || !exact_scales {
-        Some(
-            "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, whose \
-             product with a code is exact in 16 bits",
-        )
-    } else {
-        None
-    })
+    // A plain window loads as it lies; a packed or scaled one is refused unless it decodes
+    // exactly.
+    let plain = comptime!(packing.as_stored() && levels == 0);
+    // Each refusal, in the order they are checked: the first that holds is the one named.
+    comptime!(
+        [
+            (
+                k <= depth,
+                "the fragment is one instruction deep, which keeps the instruction's own order",
+            ),
+            (
+                bytes != 2 || map.is_none(),
+                "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
+                 element is not",
+            ),
+            (
+                !along_k,
+                "a window loads in lane runs along `k`: an A row-major, a B col-major",
+            ),
+            (
+                !plain && !e2m1,
+                "a packed or scaled window loads in lane runs only as e2m1 codes",
+            ),
+            (
+                !plain && (levels != 1 || !exact_scales),
+                "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
+                 whose product with a code is exact in 16 bits",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(refused, why)| refused.then_some(why))
+    )
 }
 
 /// A unit's run of a lane-run window: how long it is, which window it reads, and the register
@@ -259,24 +270,24 @@ pub(crate) fn lane_runs_decline<T: Numeric>(
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct LaneRun {
     /// The fragment's role.
-    ident: MatrixIdent,
+    pub ident: MatrixIdent,
     /// The target's layout of one instruction.
-    map: LaneMap,
+    pub map: LaneMap,
     /// The instruction's depth along `k`.
-    depth: usize,
+    pub depth: usize,
     /// Values of `k` the run holds: [`LaneMap::slots_per_unit`] of each instruction.
-    len: usize,
+    pub len: usize,
     /// Registers one instruction holds in this role.
-    registers_per_step: usize,
+    pub registers_per_step: usize,
     /// Adjacent cells of `k` one register holds: a pair on `m16n8k16`, eight on RDNA3.
-    cells_per_register: usize,
+    pub cells_per_register: usize,
     /// The window's rows, its free edge: fewer than the units cover where a product of fewer rows
     /// leaves it short, the units past them reading its last row again
     /// ([`LaneRun::window_row`]). What they read lands in accumulator cells past the product's
     /// edge, which hold no value of it.
-    rows: usize,
+    pub rows: usize,
     /// The window's `k`, however many dimensions spell it.
-    k: usize,
+    pub k: usize,
 }
 
 impl LaneRun {
@@ -368,17 +379,22 @@ impl LaneRun {
     /// the block the contraction issues from. A row of the instruction meets only its own row of
     /// the accumulator, which lies past the product's rows too ([`LaneRun::rows`]).
     fn window_row(#[comptime] run: LaneRun, #[comptime] held_row: usize) -> u32 {
-        let row = UNIT_POS_PLANE / comptime!(run.map.units_per_row as u32);
-        let row = if run.map.duplicated() {
-            row % comptime!(run.map.rows_spanned as u32)
-        } else {
-            row
-        };
-        let at = row + comptime!((held_row * run.map.rows_spanned) as u32);
+        let at = LaneRun::unit_row(run) + comptime!((held_row * run.map.rows_spanned) as u32);
         if run.short() {
             at.min(comptime!(run.rows as u32 - 1))
         } else {
             at
+        }
+    }
+
+    /// The first row this unit holds: its group of units sharing a row, wrapped onto the rows the
+    /// units span where the plane's later units hold what its first ones do.
+    fn unit_row(#[comptime] run: LaneRun) -> u32 {
+        let row = UNIT_POS_PLANE / comptime!(run.map.units_per_row as u32);
+        if run.map.duplicated() {
+            row % comptime!(run.map.rows_spanned as u32)
+        } else {
+            row
         }
     }
 }
@@ -386,7 +402,7 @@ impl LaneRun {
 /// Load `fragment`, an `m × n × k` fragment of role `ident` deeper than its instruction, from
 /// `src` in lane runs: each unit reads its run along each of its rows of the window.
 #[cube]
-pub(crate) fn load_lane_runs<T: Numeric, N: Size>(
+pub fn load_lane_runs<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
@@ -550,7 +566,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
 /// `acc += lhs · rhs` over fragments `steps` instructions of `def` deep, issued in turn into the
 /// one accumulator.
 #[cube]
-pub(crate) fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
+pub fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
     def: &MmaDefinition<L, R, A>,
     lhs: &Array<Vector<L, NL>>,
     rhs: &Array<Vector<R, NR>>,

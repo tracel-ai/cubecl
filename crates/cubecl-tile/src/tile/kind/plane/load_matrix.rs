@@ -12,7 +12,7 @@ use super::mma::key_row;
 use crate::*;
 
 /// Bytes one row of an `ldmatrix` 8×8 matrix holds, which one unit addresses.
-pub(super) const LDMATRIX_ROW_BYTES: usize = 16;
+pub const LDMATRIX_ROW_BYTES: usize = 16;
 
 /// `ldmatrix` load: each unit hands the instruction the address of one 16-byte row of one of the
 /// fragment's 8×8 matrices, and the instruction hands every unit its cells. Unit `l` addresses
@@ -30,7 +30,7 @@ pub(super) const LDMATRIX_ROW_BYTES: usize = 16;
 /// stage's 16-byte alignment ([`Memory::smem_owned`]) keeps every row's address aligned in: the
 /// manual-mma fragment load reads any other window a cell at a time.
 #[cube]
-pub(super) fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
+pub fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
@@ -43,18 +43,8 @@ pub(super) fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric
     let elem_size = T::size().comptime();
     let row_cells = comptime!(LDMATRIX_ROW_BYTES / elem_size);
     let (rows, cols) = comptime!(edges);
-    let col_major_window = comptime!(match layout {
-        MatrixLayout::RowMajor => false,
-        MatrixLayout::ColMajor => true,
-        MatrixLayout::Undefined => {
-            panic!("MmaData::load: an ldmatrix load reads a row- or col-major window")
-        }
-    });
-    let view = if col_major_window {
-        src.fragment_matrix_packed::<T, W>(cols, rows)
-    } else {
-        src.fragment_matrix_packed::<T, W>(rows, cols)
-    };
+    let col_major_window = comptime!(col_major(layout, "an ldmatrix load"));
+    let view = window_view::<T, W>(src, rows, cols, col_major_window);
 
     let num_regs = def.vectors_per_lane(ident);
     let vector_size = def.vector_size(ident);
@@ -68,12 +58,8 @@ pub(super) fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric
     let (row, col) = def.position_of_nth(0, nth_matrix * comptime!(vector_size as u32), ident);
     // The step this fragment loads, where the window is several instructions deep.
     let (row, col) = along_k(row, col, ident, k_offset);
-    // The unit's row runs along the window's lines, and the next unit's starts a line-row on.
-    let (line_row, cell) = if col_major_window {
-        (col + row_in_matrix, row)
-    } else {
-        (row + row_in_matrix, col)
-    };
+    let (line_row, cell) = window_cell(row, col, col_major_window);
+    let line_row = line_row + row_in_matrix;
     let row_slice = view.line_slice(
         (line_row, cell / comptime!(width as u32)),
         (
@@ -89,10 +75,48 @@ pub(super) fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric
     }
 }
 
+/// Whether `load`, a fragment load, reads a window laid out as `layout` col-major.
+pub fn col_major(layout: MatrixLayout, load: &str) -> bool {
+    match layout {
+        MatrixLayout::RowMajor => false,
+        MatrixLayout::ColMajor => true,
+        MatrixLayout::Undefined => {
+            panic!("MmaData::load: {load} reads a row- or col-major window")
+        }
+    }
+}
+
+/// The `rows × cols` window of `src` a fragment loads from, viewed in the window's own order:
+/// transposed where it lies col-major.
+#[cube]
+pub fn window_view<'a, T: Numeric, W: Size>(
+    src: &'a Tile,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+    #[comptime] col_major_window: bool,
+) -> MatrixView<'a, Vector<T, W>> {
+    if col_major_window {
+        src.fragment_matrix_packed::<T, W>(cols, rows)
+    } else {
+        src.fragment_matrix_packed::<T, W>(rows, cols)
+    }
+}
+
+/// The line-row and cell of a window, in its own order, at the fragment's `(row, col)`: a unit's
+/// row runs along the window's lines.
+#[cube]
+pub fn window_cell(row: u32, col: u32, #[comptime] col_major_window: bool) -> (u32, u32) {
+    if col_major_window {
+        (col, row)
+    } else {
+        (row, col)
+    }
+}
+
 /// The edge of a window two fragments loaded together lie side by side along, in the window's own
 /// order: its rows, or its columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PairAxis {
+pub enum PairAxis {
     Rows,
     Cols,
 }
@@ -105,14 +129,7 @@ pub(crate) enum PairAxis {
 /// most one `ldmatrix` reads. Units past the pair's matrices wrap onto them, as in
 /// [`load_ldmatrix`], since every unit hands the instruction an address it may read.
 #[cube]
-pub(super) fn load_ldmatrix_pair<
-    T: Numeric,
-    W: Size,
-    N: Size,
-    A: Numeric,
-    B: Numeric,
-    CD: Numeric,
->(
+pub fn load_ldmatrix_pair<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     first: &mut Array<Vector<T, N>>,
     second: &mut Array<Vector<T, N>>,
@@ -126,13 +143,7 @@ pub(super) fn load_ldmatrix_pair<
     let elem_size = T::size().comptime();
     let row_cells = comptime!(LDMATRIX_ROW_BYTES / elem_size);
     let (rows, cols) = comptime!(edges);
-    let col_major_window = comptime!(match layout {
-        MatrixLayout::RowMajor => false,
-        MatrixLayout::ColMajor => true,
-        MatrixLayout::Undefined => {
-            panic!("MmaData::load: an ldmatrix load reads a row- or col-major window")
-        }
-    });
+    let col_major_window = comptime!(col_major(layout, "an ldmatrix load"));
     // One fragment's extent in the window's own order, then the pair's.
     let (frag_rows, frag_cols) = comptime!(match col_major_window {
         true => (cols, rows),
@@ -159,11 +170,8 @@ pub(super) fn load_ldmatrix_pair<
     let fragment = matrix / comptime!(num_regs as u32);
     let nth_matrix = matrix % comptime!(num_regs as u32);
     let (row, col) = def.position_of_nth(0, nth_matrix * comptime!(vector_size as u32), ident);
-    let (line_row, cell) = if col_major_window {
-        (col + row_in_matrix, row)
-    } else {
-        (row + row_in_matrix, col)
-    };
+    let (line_row, cell) = window_cell(row, col, col_major_window);
+    let line_row = line_row + row_in_matrix;
     // The second fragment lies one fragment on along the pair's edge.
     let (line_row, cell) = match along {
         PairAxis::Rows => (line_row + fragment * comptime!(frag_rows as u32), cell),
@@ -198,14 +206,7 @@ pub(super) fn load_ldmatrix_pair<
 /// register holds the first fragment's columns and the second the second's, and the matrices are
 /// the fragments' two halves of `k`.
 #[cube]
-pub(super) fn load_ldmatrix_b8_pair<
-    T: Numeric,
-    W: Size,
-    N: Size,
-    A: Numeric,
-    B: Numeric,
-    CD: Numeric,
->(
+pub fn load_ldmatrix_b8_pair<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
     first: &mut Array<Vector<T, N>>,
     second: &mut Array<Vector<T, N>>,
@@ -239,7 +240,7 @@ pub(super) fn load_ldmatrix_b8_pair<
 /// `(row, col)`, a cell of an `ident` operand one instruction deep, moved `k_offset` along `k`:
 /// where it lies in a window several instructions deep, at the step `k_offset` starts.
 #[cube]
-pub(crate) fn along_k(
+pub fn along_k(
     row: u32,
     col: u32,
     #[comptime] ident: MatrixIdent,

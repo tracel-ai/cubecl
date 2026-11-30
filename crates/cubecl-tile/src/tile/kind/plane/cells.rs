@@ -214,23 +214,51 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     let first = (0u32.runtime(), 0u32.runtime());
     let one = (1u32.runtime(), 1u32.runtime());
     if sink.block_in_bounds(first, one) {
-        regroup_cells::<T>(&mut cells, elems, lines.holders);
+        write_lines::<T, Out, A, B, CD, W>(
+            &mut sink,
+            &mut cells,
+            def,
+            first_holder,
+            place,
+            elems,
+            lines,
+            layout,
+        );
+    }
+}
+
+/// [`store_cells`] of a window the problem's edge does not cut: `cells`, regrouped among the
+/// units that hold each line, written a line of `lines.width` at a time, this unit `place` in its
+/// group led by unit `first_holder`.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W: Size>(
+    sink: &mut MatrixViewMut<'_, Vector<Out, W>>,
+    cells: &mut Array<T>,
+    def: &MmaDefinition<A, B, CD>,
+    first_holder: u32,
+    place: u32,
+    #[comptime] elems: usize,
+    #[comptime] lines: CellLines,
+    #[comptime] layout: MatrixLayout,
+) {
+    let width = comptime!(lines.width);
+    regroup_cells::<T>(cells, elems, lines.holders);
+    #[unroll]
+    for line in 0..comptime!(elems / width) {
+        // The line starts where the group's first unit holds the block's cell this unit took.
+        let (row, col) = def.position_of_nth(
+            first_holder,
+            (line * width) as u32 + place,
+            MatrixIdent::Accumulator,
+        );
+        let (row, col) = laid_out(row, col, layout);
+        let mut value = Vector::<Out, W>::empty();
         #[unroll]
-        for line in 0..comptime!(elems / width) {
-            // The line starts where the group's first unit holds the block's cell this unit took.
-            let (row, col) = def.position_of_nth(
-                first_holder,
-                (line * width) as u32 + place,
-                MatrixIdent::Accumulator,
-            );
-            let (row, col) = laid_out(row, col, layout);
-            let mut value = Vector::<Out, W>::empty();
-            #[unroll]
-            for e in 0..width {
-                value.insert(e, Out::cast_from(cells[line * width + e]));
-            }
-            sink.write((row, col / comptime!(width as u32)), value);
+        for e in 0..width {
+            value.insert(e, Out::cast_from(cells[line * width + e]));
         }
+        sink.write((row, col / comptime!(width as u32)), value);
     }
 }
 
