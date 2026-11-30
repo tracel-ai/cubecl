@@ -115,7 +115,11 @@ pub fn window_cell(row: u32, col: u32, #[comptime] col_major_window: bool) -> (u
 
 /// A fragment's `(rows, cols)` in the window's own order: exchanged where it lies col-major.
 fn edges_in_window_order((rows, cols): (usize, usize), col_major_window: bool) -> (usize, usize) {
-    if col_major_window { (cols, rows) } else { (rows, cols) }
+    if col_major_window {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    }
 }
 
 /// The edge of a window two fragments loaded together lie side by side along, in the window's own

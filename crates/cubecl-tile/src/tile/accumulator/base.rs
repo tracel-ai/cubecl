@@ -884,7 +884,9 @@ fn drain_chunk_as_opened<A: Numeric, Out: Numeric>(
 ) {
     let bounces = bounces_into::<A, Out>(this, dest);
     let scratch_backed = takes_scratch(this);
-    let one_tile = comptime!(DrainPass::for_one_tile_where_bounces(scratch_backed && bounces));
+    let one_tile = comptime!(DrainPass::for_one_tile_where_bounces(
+        scratch_backed && bounces
+    ));
     match &this.kind() {
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,

@@ -58,30 +58,26 @@ pub fn steps_decline<T: Numeric>(
     // A plain window loads a step at a time as it lies; a packed one only as NVFP4's weight.
     let plain = comptime!(packing.as_stored() && levels == 0);
     // Each refusal, in the order they are checked: the first that holds is the one named.
-    comptime!(first_refusal(
-        [
-            (
-                k <= depth,
-                "the fragment is one instruction deep, which loads as one",
-            ),
-            (
-                !plain && (bytes != 2 || map != Some(super::lane_runs::NVIDIA_M16N8K16)),
-                "a step's registers are read off the 16-bit m16n8k16 layout, which this is not",
-            ),
-            (
-                !plain
-                    && (!e2m1_weight
-                        || levels != 1
-                        || word_field != Some(Field::Fp8(Fp8Format::E4M3))),
-                "a packed window loads a step at a time only as a B of e2m1 codes along `k` \
+    comptime!(first_refusal([
+        (
+            k <= depth,
+            "the fragment is one instruction deep, which loads as one",
+        ),
+        (
+            !plain && (bytes != 2 || map != Some(super::lane_runs::NVIDIA_M16N8K16)),
+            "a step's registers are read off the 16-bit m16n8k16 layout, which this is not",
+        ),
+        (
+            !plain
+                && (!e2m1_weight || levels != 1 || word_field != Some(Field::Fp8(Fp8Format::E4M3))),
+            "a packed window loads a step at a time only as a B of e2m1 codes along `k` \
                  under words of e4m3 block scales",
-            ),
-            (
-                !plain && !k.is_multiple_of(E2M1_SCALE_BLOCK * SCALES_PER_WORD),
-                "a window under words of block scales is a whole number of words deep",
-            ),
-        ]
-    ))
+        ),
+        (
+            !plain && !k.is_multiple_of(E2M1_SCALE_BLOCK * SCALES_PER_WORD),
+            "a window under words of block scales is a whole number of words deep",
+        ),
+    ]))
 }
 
 /// Fill `fragment`, `ident`'s registers of every step one after another, from `src`, a
