@@ -95,6 +95,10 @@ pub fn assert_block_scaled<T: Numeric>(
 }
 
 /// [`assert_block_scaled`] of an operand still in memory.
+/// One refusal of a block-scaled load: whether it holds, and the reason it names, each
+/// evaluated only once the refusals before it have not held.
+type Refusal<'a> = (&'a dyn Fn() -> bool, &'a dyn Fn() -> String);
+
 #[cube]
 fn refuse_unless_block_scaled<T: Numeric>(
     src: &Tile,
@@ -120,71 +124,70 @@ fn refuse_unless_block_scaled<T: Numeric>(
         let scale_field = Field::of_float(form.scales);
         let step_scales = k / form.block;
         // Each refusal, in the order they are checked: the first that holds is the one named.
-        let refusals = [
-            (
-                !offered,
+        let refusals: [Refusal<'_>; 10] = [
+            (&|| !offered, &|| {
                 format!(
                     "the device offers no block-scaled instruction of {m}x{n}x{k} over {form:?}"
-                ),
-            ),
-            (
-                ElemType::Float(held).size_bits() != 8,
+                )
+            }),
+            (&|| ElemType::Float(held).size_bits() != 8, &|| {
                 format!(
                     "a register of the instruction holds its {held:?} codes one a byte, which no \
                      packed word stores"
-                ),
-            ),
+                )
+            }),
+            (&|| stored.map(|(code, _)| code) != code_of(held), &|| {
+                format!("the operand is stored as {packing:?}, not packed {held:?} codes")
+            }),
             (
-                stored.map(|(code, _)| code) != code_of(held),
-                format!("the operand is stored as {packing:?}, not packed {held:?} codes"),
-            ),
-            (
-                stored.map(|(_, per_word)| per_word) != Some(registers),
-                format!(
-                    "the operand stores {packing:?} words, and a register of the instruction \
+                &|| stored.map(|(_, per_word)| per_word) != Some(registers),
+                &|| {
+                    format!(
+                        "the operand stores {packing:?} words, and a register of the instruction \
                      holds {registers} {held:?} codes"
-                ),
+                    )
+                },
             ),
-            (
-                !as_stored,
+            (&|| !as_stored, &|| {
                 "the operand is served at a 16-bit float, which a fragment decodes the codes into \
                  as it loads; state the instruction's operands `MmaOperands::Plain`"
-                    .to_string(),
-            ),
-            (
-                !shared,
-                "the operand is not in shared memory; stage it as stored".to_string(),
-            ),
-            (
-                levels != 1,
+                    .to_string()
+            }),
+            (&|| !shared, &|| {
+                "the operand is not in shared memory; stage it as stored".to_string()
+            }),
+            (&|| levels != 1, &|| {
                 format!(
                     "the operand carries {levels} levels of scales and the instruction reads \
                      one; take the coarser ones out for the sum (`Tile::factor`)"
-                ),
+                )
+            }),
+            (&|| !k.is_multiple_of(form.block), &|| {
+                format!("a depth of {k} is not whole blocks of {}", form.block)
+            }),
+            (
+                &|| word_field.is_some_and(|field| field != scale_field),
+                &|| {
+                    format!(
+                        "the scales are words of {word_field:?}, and the instruction reads {:?}",
+                        form.scales
+                    )
+                },
             ),
             (
-                !k.is_multiple_of(form.block),
-                format!("a depth of {k} is not whole blocks of {}", form.block),
-            ),
-            (
-                word_field.is_some_and(|field| field != scale_field),
-                format!(
-                    "the scales are words of {word_field:?}, and the instruction reads {:?}",
-                    form.scales
-                ),
-            ),
-            (
-                word_field.is_some_and(|field| field.per_word() != step_scales),
-                format!(
-                    "a word holds {} scales, and one step of the instruction reads \
+                &|| word_field.is_some_and(|field| field.per_word() != step_scales),
+                &|| {
+                    format!(
+                        "a word holds {} scales, and one step of the instruction reads \
                      {step_scales}",
-                    scale_field.per_word()
-                ),
+                        scale_field.per_word()
+                    )
+                },
             ),
         ];
         let decline = refusals
             .into_iter()
-            .find_map(|(refused, why)| refused.then_some(why));
+            .find_map(|(refused, why)| refused().then(why));
         if let Some(decline) = decline {
             panic!("MmaOperands::BlockScaled: {decline}");
         }
