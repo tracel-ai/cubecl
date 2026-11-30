@@ -74,13 +74,13 @@ impl StoragePartitioning {
     /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
     /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
     ///
-    /// For a folded broadcast, the retained [`order`](Self::order) must contain exactly the
-    /// requested dimensions, each once, or this returns [`Decline::StorageOrderUnmatched`].
     /// Successful materialization uses the full requested extents.
     ///
     /// # Errors
     ///
-    /// [`Decline::StorageOrderUnmatched`] as said above, [`Decline::StoredTileUnwhole`] where a
+    /// [`Decline::StorageOrderUnmatched`] for a folded broadcast whose retained
+    /// [`order`](Self::order) does not hold the requested dimensions exactly, each once,
+    /// [`Decline::StoredTileUnwhole`] where a
     /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
     /// the pieces cannot be recorded as a tiling.
     pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
