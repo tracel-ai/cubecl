@@ -68,6 +68,45 @@ pub struct PageList {
     unit: usize,
 }
 
+/// The strides and extents of a page table read as `[sequences, pages_per_sequence]`.
+#[derive(CubeType, CubeTypeMut, Clone, Copy)]
+#[expand(derive(Clone, Copy))]
+struct TableShape {
+    pub sequence_stride: u32,
+    pub page_stride: u32,
+    pub sequences: u32,
+    pub pages_per_sequence: u32,
+}
+
+#[cube]
+impl TableShape {
+    /// The shape of a table of no rows.
+    fn empty() -> TableShape {
+        TableShape {
+            sequence_stride: 0u32,
+            page_stride: 0u32,
+            sequences: 0u32,
+            pages_per_sequence: 0u32,
+        }
+    }
+
+    /// The shape of `table`, a rank-2 tensor.
+    fn of(table: &Tensor<u32>) -> TableShape {
+        TableShape {
+            sequence_stride: table.stride(0) as u32,
+            page_stride: table.stride(1) as u32,
+            sequences: table.shape(0) as u32,
+            pages_per_sequence: table.shape(1) as u32,
+        }
+    }
+}
+
+/// Positions one step of a page's position axis covers: a line's `width` where the axis is the
+/// `innermost`, which is addressed in lines; one elsewhere.
+fn position_unit(innermost: bool, width: usize) -> usize {
+    if innermost { width } else { 1 }
+}
+
 #[cube]
 impl PageTable {
     /// `table` resolving `paging`'s dimensions, which `projection` carries, over a pool of
@@ -84,23 +123,21 @@ impl PageTable {
                 .axes(projection)
                 .unwrap_or_else(|decline| panic!("PageTable: {decline}"))
         );
-        let unit = comptime!(match position_axis == projection.physical_rank() - 1 {
-            true => width,
-            false => 1,
-        });
+        let unit = comptime!(position_unit(
+            position_axis == projection.physical_rank() - 1,
+            width
+        ));
         // Only `[sequences, pages_per_sequence]` names a page per sequence and column; any other
         // rank reads as a table of no rows, so every line is masked rather than an axis past the
         // table's rank read for its extent.
-        let mut sequence_stride = 0u32;
-        let mut page_stride = 0u32;
-        let mut sequences = 0u32;
-        let mut pages_per_sequence = 0u32;
+        let mut shape = TableShape::empty();
         if table.rank() == 2 {
-            sequence_stride = table.stride(0) as u32;
-            page_stride = table.stride(1) as u32;
-            sequences = table.shape(0) as u32;
-            pages_per_sequence = table.shape(1) as u32;
+            shape = TableShape::of(table);
         }
+        let sequence_stride = shape.sequence_stride;
+        let page_stride = shape.page_stride;
+        let sequences = shape.sequences;
+        let pages_per_sequence = shape.pages_per_sequence;
         let last_entry = sequences
             .max_with(1u32)
             .minus(1u32)
@@ -207,11 +244,7 @@ impl PageTable {
     /// affine, and adds its page's base; any other is resolved line by line.
     pub fn located(&self, physical: &Coords<u32>) -> (Coords<u32>, u32) {
         match comptime!(self.spans) {
-            Spans::Pages { .. } => {
-                let pinned = self.pinned_coords(physical);
-                let base = self.pinned_base(&pinned);
-                (pinned, base)
-            }
+            Spans::Pages { .. } => self.located_in_pinned_pages(physical),
             Spans::Any => (self.resolve(physical), 0u32),
         }
     }
@@ -343,6 +376,14 @@ impl PageTable {
             spans: comptime!(self.spans),
             origin_alignment,
         }
+    }
+
+    /// [`located`](Self::located) in a window over pinned pages: one sequence's coordinates and the
+    /// base of the page `physical` lies in.
+    fn located_in_pinned_pages(&self, physical: &Coords<u32>) -> (Coords<u32>, u32) {
+        let pinned = self.pinned_coords(physical);
+        let base = self.pinned_base(&pinned);
+        (pinned, base)
     }
 
     /// The base of the pinned page `physical` lies in, picked without a branch or an indexed read,

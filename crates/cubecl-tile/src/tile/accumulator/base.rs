@@ -1190,19 +1190,27 @@ fn drain_dealt<A: Numeric, O: Numeric>(
 /// `place` moved by `region`'s coordinates along `dimensions` where a drain is dealt into
 /// several chunks; a whole drain, its one chunk, places nothing.
 #[cube]
-#[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
 fn fragment_place(
     place: usize,
     region: &Region,
     #[comptime] dimensions: Vec<Dimension>,
     #[comptime] chunks: usize,
 ) -> usize {
-    let mut here = place;
     if chunks > 1 {
-        #[unroll]
-        for a in 0..dimensions.len() {
-            here += region.coord(comptime!(dimensions[a]));
-        }
+        place_moved_by(place, region, dimensions)
+    } else {
+        place
+    }
+}
+
+/// `place` moved by `region`'s coordinates along `dimensions`.
+#[cube]
+#[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
+fn place_moved_by(place: usize, region: &Region, #[comptime] dimensions: Vec<Dimension>) -> usize {
+    let mut here = place;
+    #[unroll]
+    for a in 0..dimensions.len() {
+        here += region.coord(comptime!(dimensions[a]));
     }
     here
 }

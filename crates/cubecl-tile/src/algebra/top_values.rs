@@ -197,16 +197,22 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
                 Vector::new(u32::MAX),
             ));
             if every_lane::<N>(unit.equal(&holder)) {
-                cursor += 1;
-                head = none;
-                if cursor < k {
-                    head = value.values[cursor];
-                }
+                value.advance_cursor(&mut cursor, &mut head, none);
             }
         }
         TopValues::<E, N, K> {
             values,
             k: comptime!(PhantomData),
+        }
+    }
+
+    /// [`across_plane_by_cursor`](Self::across_plane_by_cursor)'s step past a taken `head`:
+    /// `cursor` moves on along this list, and `head` becomes its value there, `none` past its end.
+    fn advance_cursor(&self, cursor: &mut usize, head: &mut Vector<E, N>, none: Vector<E, N>) {
+        *cursor += 1;
+        *head = none;
+        if *cursor < K::value() {
+            *head = self.values[*cursor];
         }
     }
 }

@@ -1248,19 +1248,34 @@ fn gathered_dimension_descent(
     if !axis_map.is_rational() {
         whole_descent(projection, cut, &spans, advance, lined, vector_size, pa)
     } else {
-        // No `/ vector_size`: `Projection::validate` forces width `1` on a rational innermost
-        // dimension.
-        let numerator = advance.plus(map.residues.at(pa));
-        let field = spans.sum(picks.clone());
-        match axis_map.divisor() {
-            Divisor::Static(d) => divided_descent(numerator, field, comptime!(d as u32)),
-            Divisor::Dynamic { .. } => divided_descent(
-                numerator,
-                field,
-                map.coefficients
-                    .at(projection.dynamic_divisor_index(pa).unwrap()),
-            ),
-        }
+        rational_descent(projection, map, &spans, advance, pa)
+    }
+}
+
+/// The descent of a rational axis `pa`, whose divisor divides its `advance` past its residue,
+/// and the receptive field its `spans` reach from the phase left.
+#[cube]
+fn rational_descent(
+    #[comptime] projection: &Projection,
+    map: &RuntimeMap,
+    spans: &Coords<u32>,
+    advance: u32,
+    #[comptime] pa: usize,
+) -> (u32, u32, u32) {
+    let axis_map = projection.physical_axis(pa);
+    let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
+    // No `/ vector_size`: `Projection::validate` forces width `1` on a rational innermost
+    // dimension.
+    let numerator = advance.plus(map.residues.at(pa));
+    let field = spans.sum(picks);
+    match axis_map.divisor() {
+        Divisor::Static(d) => divided_descent(numerator, field, comptime!(d as u32)),
+        Divisor::Dynamic { .. } => divided_descent(
+            numerator,
+            field,
+            map.coefficients
+                .at(projection.dynamic_divisor_index(pa).unwrap()),
+        ),
     }
 }
 

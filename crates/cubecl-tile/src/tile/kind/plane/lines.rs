@@ -143,14 +143,7 @@ impl Lines {
         }
         match comptime!(self.read) {
             UnitRead::Shuffle => self.line[0usize] = held,
-            UnitRead::PlaneShared =>
-            {
-                #[comptime]
-                match &mut self.window {
-                    ComptimeOption::Some(window) => share_line(window, held, unit, lines, words),
-                    ComptimeOption::None => {}
-                }
-            }
+            UnitRead::PlaneShared => self.share_held(held, unit, lines, words),
         }
     }
 
@@ -232,6 +225,22 @@ impl Lines {
     /// Lines the box holds.
     fn lines(&self) -> comptime_type!(usize) {
         comptime!(self.lines)
+    }
+
+    /// `held`, the line unit `unit` loaded, shared through the plane's window, which a
+    /// plane-shared read holds.
+    fn share_held(
+        &mut self,
+        held: Vector<u32, LW>,
+        unit: u32,
+        #[comptime] lines: usize,
+        #[comptime] words: usize,
+    ) {
+        #[comptime]
+        match &mut self.window {
+            ComptimeOption::Some(window) => share_line(window, held, unit, lines, words),
+            ComptimeOption::None => {}
+        }
     }
 
     /// Read line `unit` of the box out of `src` into `held`, in `reads` reads of `served` values,

@@ -399,20 +399,31 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
             values[round] = best.value;
             indices[round] = best.index;
             if any_lane::<N>(head.index.equal(&best.index)) {
-                cursor += 1;
-                head = none;
-                if cursor < k {
-                    head = Indexed::<E, N> {
-                        value: value.values[cursor],
-                        index: value.indices[cursor],
-                    };
-                }
+                value.advance_cursor(&mut cursor, &mut head, none);
             }
         }
         TopK::<E, N, K> {
             values,
             indices,
             k: comptime!(PhantomData),
+        }
+    }
+
+    /// [`across_by_cursor`](Self::across_by_cursor)'s step past a taken `head`: `cursor` moves on
+    /// along this list, and `head` becomes its entry there, `none` past its end.
+    fn advance_cursor(&self, cursor: &mut usize, head: &mut Indexed<E, N>, none: Indexed<E, N>) {
+        *cursor += 1;
+        *head = none;
+        if *cursor < K::value() {
+            *head = self.entry_at(*cursor);
+        }
+    }
+
+    /// The entry of this list at `position`.
+    fn entry_at(&self, position: usize) -> Indexed<E, N> {
+        Indexed::<E, N> {
+            value: self.values[position],
+            index: self.indices[position],
         }
     }
 
