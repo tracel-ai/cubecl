@@ -12,26 +12,26 @@ use crate::*;
 /// A cell of a sum's window.
 #[allow(dead_code)] // Read through its expand.
 #[derive(CubeType, Clone)]
-pub(crate) struct HeldCell {
-    pub(crate) row: u32,
-    pub(crate) col: u32,
+pub struct HeldCell {
+    pub row: u32,
+    pub col: u32,
     /// Where the cell lies in the window for the holder's first unit, where that is known as the
     /// kernel expands: two cells in one row or column for that unit are in one for every unit.
     #[cube(comptime)]
-    pub(crate) first_unit: Option<(usize, usize)>,
+    pub first_unit: Option<(usize, usize)>,
 }
 
 /// The scales a sum's cells are under, read for the cells one unit holds. A scale is read once for
 /// all the cells it Broadcasts to among those whose places are known as the kernel expands.
 #[derive(Clone)]
-pub(crate) struct CellScales;
+pub struct CellScales;
 
 /// The cells a scale value Broadcasts to: their row, where the scale varies along the rows, and
 /// their column.
 type Broadcasting = (Option<usize>, Option<usize>);
 
 #[derive(Clone)]
-pub(crate) struct CellScalesExpand {
+pub struct CellScalesExpand {
     /// Each scale, read alone, by its index (Position).
     scales: Vec<TileExpand>,
     /// The sum's window and the dimensions its rows and columns lie along.
@@ -39,6 +39,46 @@ pub(crate) struct CellScalesExpand {
     dimensions: MatrixDimensions,
     /// What was read of each scale, by the scale and the cells it Broadcasts to (Keyed).
     read: HashMap<(usize, Broadcasting), NativeExpand<f32>>,
+}
+
+#[cube]
+impl CellScales {
+    /// `line`, which holds `cells` a lane each, or one cell in every lane, under the scales.
+    pub fn applied<T: Numeric, N: Size>(
+        &mut self,
+        line: Vector<T, N>,
+        cells: &Sequence<HeldCell>,
+    ) -> Vector<T, N> {
+        let mut scaled = line;
+        #[unroll]
+        for s in 0..self.len() {
+            let broadcasts = self.broadcasts(s, cells);
+            let mut scale = Vector::<T, N>::empty();
+            if broadcasts {
+                scale = Vector::cast_from(self.at(s, cells.index(0usize)));
+            } else {
+                self.insert_each(&mut scale, s, cells);
+            }
+            scaled *= scale;
+        }
+        scaled
+    }
+}
+
+#[cube]
+impl CellScales {
+    /// Scale `s` of each of `cells` into its lane of `scale`.
+    fn insert_each<T: Numeric, N: Size>(
+        &mut self,
+        scale: &mut Vector<T, N>,
+        #[comptime] s: usize,
+        cells: &Sequence<HeldCell>,
+    ) {
+        #[unroll]
+        for e in 0..cells.len() {
+            scale.insert(e, T::cast_from(self.at(s, cells.index(e))));
+        }
+    }
 }
 
 impl CellScales {
@@ -58,47 +98,10 @@ impl CellScales {
     }
 }
 
-#[cube]
-impl CellScales {
-    /// `line`, which holds `cells` a lane each, or one cell in every lane, under the scales.
-    pub(crate) fn applied<T: Numeric, N: Size>(
-        &mut self,
-        line: Vector<T, N>,
-        cells: &Sequence<HeldCell>,
-    ) -> Vector<T, N> {
-        let mut scaled = line;
-        #[unroll]
-        for s in 0..self.len() {
-            let broadcasts = self.broadcasts(s, cells);
-            let mut scale = Vector::<T, N>::empty();
-            if broadcasts {
-                scale = Vector::cast_from(self.at(s, cells.index(0usize)));
-            } else {
-                self.insert_each(&mut scale, s, cells);
-            }
-            scaled *= scale;
-        }
-        scaled
-    }
-
-    /// Scale `s` of each of `cells` into its lane of `scale`.
-    fn insert_each<T: Numeric, N: Size>(
-        &mut self,
-        scale: &mut Vector<T, N>,
-        #[comptime] s: usize,
-        cells: &Sequence<HeldCell>,
-    ) {
-        #[unroll]
-        for e in 0..cells.len() {
-            scale.insert(e, T::cast_from(self.at(s, cells.index(e))));
-        }
-    }
-}
-
 impl CellScalesExpand {
     /// The scales of `factor`, for cells of a sum over `sum` whose rows and columns lie along
     /// `dimensions`. A scale with one value for every cell is read now.
-    pub(crate) fn new(
+    pub fn new(
         scope: &Scope,
         factor: &FactorExpand,
         sum: Space,
@@ -111,15 +114,17 @@ impl CellScalesExpand {
             read: HashMap::new(),
         };
         for scale in 0..scales.scales.len() {
-            if scales.varies(scope, scale) == (false, false) {
-                scales.read_at_origin(scope, scale);
+            if scales.scale_varies(scope, scale) == (false, false) {
+                scales.read_scale_at_origin(scope, scale);
             }
         }
         scales
     }
+}
 
+impl CellScalesExpand {
     /// Reads scale `scale` at the window's first cell, which holds it for every cell.
-    fn read_at_origin(&mut self, scope: &Scope, scale: usize) {
+    fn read_scale_at_origin(&mut self, scope: &Scope, scale: usize) {
         let first = HeldCellExpand {
             row: 0u32.into_expand(scope),
             col: 0u32.into_expand(scope),
@@ -129,7 +134,7 @@ impl CellScalesExpand {
     }
 
     /// Whether scale `scale` varies along the rows, and along the columns.
-    fn varies(&self, scope: &Scope, scale: usize) -> (bool, bool) {
+    fn scale_varies(&self, scope: &Scope, scale: usize) -> (bool, bool) {
         let scale = &self.scales[scale];
         let addressed = |p: usize| scale.varies_along(scope, self.sum.dimension_at(p));
         let MatrixDimensions {
@@ -149,10 +154,10 @@ impl CellScalesExpand {
         scale: usize,
         cell: &HeldCellExpand,
     ) -> Option<Broadcasting> {
-        let (along_rows, along_columns) = self.varies(scope, scale);
+        let (along_rows, along_columns) = self.scale_varies(scope, scale);
         let place = cell.first_unit;
-        let row = along_rows.then_some(place.map(|(row, _)| row));
-        let col = along_columns.then_some(place.map(|(_, col)| col));
+        let row = place_if_varying(along_rows, place.map(|(row, _)| row));
+        let col = place_if_varying(along_columns, place.map(|(_, col)| col));
         match (row, col) {
             (Some(None), _) | (_, Some(None)) => None,
             (row, col) => Some((row.flatten(), col.flatten())),
@@ -204,6 +209,12 @@ impl CellScalesExpand {
         }
         value
     }
+}
+
+/// `place` where a scale varies along its axis: `None` where it does not, which reads it alike
+/// along that axis.
+fn place_if_varying(varies: bool, place: Option<usize>) -> Option<Option<usize>> {
+    if varies { Some(place) } else { None }
 }
 
 /// The value of `scale` at the cell `(row, col)` of a sum over `sum`.
@@ -274,7 +285,7 @@ mod tests {
         let scale = Tile::__expand_shared::<f32>(scope, Space::new(scale), StageStorage::STRIDED);
         let scaled = values.__expand_mul_method(scope, &scale);
         let dimensions = MatrixDimensions::trailing(&sum);
-        CellScalesExpand::new(scope, &scaled.factor, sum, dimensions)
+        CellScalesExpand::new(scope, scaled.carried_scales(), sum, dimensions)
     }
 
     /// A cell whose place for the holder's first unit is `first_unit`.

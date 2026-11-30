@@ -39,59 +39,84 @@ pub struct SmemCyclicAccumulation<A: Numeric> {
     /// The box the accumulator was opened over, which every round's sink is shaped like.
     like: Tile,
     /// Reads the sum back at the opened tile's element; valid only once every writer has drained.
-    pub source: Tile,
+    source: Tile,
     #[cube(comptime)]
     writers: usize,
 }
 
 #[cube]
-impl Tile {
-    /// A shared-memory accumulator over this tile's box, summing in `A`, that `writers` writers
-    /// reach exclusively, one chunk each a round. Nothing is zeroed: every cell's first writer
-    /// replaces it. It is served in lines as wide as this tile's, so a partial drains into it and
-    /// its sum lands in this tile line for line.
-    #[doc(hidden)] // Public for its test only; `PlanesOutput` opens it.
-    pub fn smem_cyclic_accumulation<A: Numeric>(
-        &self,
-        #[comptime] writers: usize,
-    ) -> SmemCyclicAccumulation<A> {
-        let define!(Served) = self.element;
-        let space = comptime!(self.place.space.clone());
-        let width = self.vector_size();
-        let size!(W) = width;
-        let form = comptime!(StageForm::dense(
-            &space,
-            width,
-            StageStorage::STRIDED,
-            LineBytes(A::size().comptime() * width)
-        ));
-        // The previous open from this call site may still be read; let it finish first. Met
-        // before the declaration, the barrier lets the accumulator take the bytes of shared memory
-        // freed before it, which the compiler reuses only past a barrier ahead of the first use.
-        sync_cube();
-        let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width));
+pub fn smem_cyclic_accumulation<A: Numeric>(
+    this: &Tile,
+    #[comptime] writers: usize,
+) -> SmemCyclicAccumulation<A> {
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
+    let width = this.vector_size();
+    let size!(W) = width;
+    let form = comptime!(StageForm::dense(
+        &space,
+        width,
+        StageStorage::STRIDED,
+        LineBytes(A::size().comptime() * width)
+    ));
+    // The previous open from this call site may still be read; let it finish first. Met
+    // before the declaration, the barrier lets the accumulator take the bytes of shared memory
+    // freed before it, which the compiler reuses only past a barrier ahead of the first use.
+    sync_cube();
+    let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width));
 
-        let units = self.units();
-        let source = Memory::smem_backed::<Served>(
-            &space,
-            width,
-            comptime!(Level::copied_by_cube(units)),
-            Backing::new_ReadCall(RawCall::of::<Served>(
-                ErasedTensor::<Served, ReadOnly>::of_smem_plain_load::<A, W>(&values),
-            )),
-            comptime!(Packing::Plain),
-            form.clone(),
-            RuntimeMap::integral(form.physical_rank()),
-            ComptimeOption::new_None(),
-            comptime!(Write::Replace),
-            comptime!(Overhang::Never),
-        );
-        SmemCyclicAccumulation::<A> {
-            values,
-            like: self.clone(),
-            source: source.nested_like(self),
-            writers,
+    let units = this.units();
+    let source = Memory::smem_backed::<Served>(
+        &space,
+        width,
+        comptime!(Level::copied_by_cube(units)),
+        Backing::new_ReadCall(RawCall::of::<Served>(
+            ErasedTensor::<Served, ReadOnly>::of_smem_plain_load::<A, W>(&values),
+        )),
+        comptime!(Packing::Plain),
+        form.clone(),
+        RuntimeMap::integral(form.physical_rank()),
+        ComptimeOption::new_None(),
+        comptime!(Write::Replace),
+        comptime!(Overhang::Never),
+    );
+    SmemCyclicAccumulation::<A> {
+        values,
+        like: this.clone(),
+        source: source.nested_like(this),
+        writers,
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemCyclicAccumulation<A> {
+    /// Drain `partial`, an accumulator over one `window` of the box, as a kernel that walks its
+    /// planes itself holds one, every round of the schedule, the cube synchronized after each: each
+    /// unit lands its plane's fragments of the round's chunk as `writer`, its plane's place among
+    /// the writers. Once every writer of the cube has, the sum is in
+    /// [`source`](SmemCyclicAccumulation::source).
+    #[doc(hidden)] // Public for its test only.
+    pub fn drain_at(&self, partial: &Tile, window: &Region, writer: usize) {
+        let define!(Served) = partial.element();
+        let partial = partial.with_scales_applied();
+        #[unroll]
+        for round in 0..self.writers {
+            let turn = (writer + round) % comptime!(self.writers);
+            partial.drained_chunk_into::<Served, A>(
+                &self.sink_of_round(round).at(window),
+                turn,
+                comptime!(self.writers),
+            );
+            sync_cube();
         }
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemCyclicAccumulation<A> {
+    /// The tile the sum is read from once every writer has written.
+    pub fn source(&self) -> &Tile {
+        &self.source
     }
 }
 
@@ -99,8 +124,8 @@ impl Tile {
 impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// The sink every writer drains into in `round`: it replaces each cell it is handed in round
     /// zero and adds into it after.
-    fn sink(&self, round: usize) -> Tile {
-        let space = comptime!(self.like.place.space.clone());
+    fn sink_of_round(&self, round: usize) -> Tile {
+        let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
         let size!(W) = width;
         let form = comptime!(StageForm::dense(
@@ -126,31 +151,10 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
         );
         sink.nested_like(&self.like)
     }
-
-    /// Drain `partial`, an accumulator over one `window` of the box, as a kernel that walks its
-    /// planes itself holds one, every round of the schedule, the cube synchronized after each: each
-    /// unit lands its plane's fragments of the round's chunk as `writer`, its plane's place among
-    /// the writers. Once every writer of the cube has, the sum is in
-    /// [`source`](SmemCyclicAccumulation::source).
-    #[doc(hidden)] // Public for its test only.
-    pub fn drain_at(&self, partial: &Tile, window: &Region, writer: usize) {
-        let define!(Served) = partial.element;
-        let partial = partial.with_scales_applied();
-        #[unroll]
-        for round in 0..self.writers {
-            let turn = (writer + round) % comptime!(self.writers);
-            partial.drained_chunk_into::<Served, A>(
-                &self.sink(round).at(window),
-                turn,
-                comptime!(self.writers),
-            );
-            sync_cube();
-        }
-    }
 }
 
 /// The erased tensors over a shared buffer of plain values.
-pub(crate) trait SmemCyclicSink<E: Numeric> {
+pub trait SmemCyclicSink<E: Numeric> {
     /// The sink that writes into `values` in lines `W` scalars wide, replacing each cell where
     /// `first` and adding into it otherwise.
     fn of_smem_cyclic<W: Size>(_values: &Shared<[E]>, _first: bool) -> ErasedTensor<E, WriteOnly> {
@@ -173,7 +177,7 @@ pub(crate) trait SmemCyclicSink<E: Numeric> {
 impl<E: Numeric> SmemCyclicSink<E> for ErasedTensor<E, WriteOnly> {}
 
 /// The source that loads out of a shared buffer of plain `A`, served as `T`.
-pub(crate) trait SmemPlainLoadSource<T: Numeric> {
+pub trait SmemPlainLoadSource<T: Numeric> {
     /// The source that loads `values`, cast to `T`, in lines `W` scalars wide.
     fn of_smem_plain_load<A: Numeric, W: Size>(_values: &Shared<[A]>) -> ErasedTensor<T, ReadOnly> {
         unexpanded!()

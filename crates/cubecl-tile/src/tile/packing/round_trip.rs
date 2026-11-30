@@ -1,13 +1,18 @@
-//! A field's codes in and out of words: every field reads back the values it packs.
+//! A field's codes in and out of words, on the test device: every field reads back the values
+//! it packs.
 
-use cubecl::e2m1x2;
-use cubecl::ir::features::TypeUsage;
-use cubecl::ir::{FloatKind, types::Fp8Format};
-use cubecl::post_processing::fp4::E2M1_F16_LIFT;
-use cubecl::post_processing::minifloat::fp8_f16_lift;
+extern crate cubecl as test_cubecl;
+
 use cubecl::prelude::*;
-use cubecl::quant::scheme::QuantValue;
-use cubecl_tile::kind::{Field, pack_line, unpack_line};
+use test_cubecl::e2m1x2;
+use test_cubecl::ir::features::TypeUsage;
+use test_cubecl::ir::{FloatKind, types::Fp8Format};
+use test_cubecl::post_processing::fp4::E2M1_F16_LIFT;
+use test_cubecl::post_processing::minifloat::fp8_f16_lift;
+use test_cubecl::quant::scheme::QuantValue;
+
+use super::Field;
+use super::view::{pack_line, unpack_line};
 
 /// Two words of `field`'s codes packed from `values` and unpacked into `out`.
 #[allow(clippy::needless_range_loop)]
@@ -112,7 +117,7 @@ fn lift(field: Field) -> f32 {
 /// `unpack_line(pack_line(x)) == x` for every field, two words of it.
 #[test]
 fn every_field_reads_back_what_it_packs() {
-    let client = cubecl::test_device().client();
+    let client = test_cubecl::test_device().client();
     let converts = e2m1x2::supported_uses(&client).contains(TypeUsage::Conversion);
     let mut fields = vec![
         Field::Quant(QuantValue::Q8S),

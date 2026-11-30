@@ -21,6 +21,6 @@ pub(crate) use runtime_map::*;
 pub(crate) use walk_units::*;
 pub(crate) use witness::Witness;
 
-pub use axes_builder::{AxesBuilder, split};
+pub use axes_builder::AxesBuilder;
 pub use axis_map::{Divisor, Offset, PhysicalAxisMap, Scale};
 pub use base::Projection;

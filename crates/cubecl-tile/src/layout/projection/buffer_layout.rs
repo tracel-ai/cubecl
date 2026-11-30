@@ -20,20 +20,20 @@ use crate::*;
 ///   [`cell_offset`](BufferLayout::cell_offset) and the copy engines do.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct BufferLayout {
-    pub(crate) physical_shape: Coords<u32>,
-    pub(crate) physical_strides: Coords<u32>,
+pub struct BufferLayout {
+    pub physical_shape: Coords<u32>,
+    pub physical_strides: Coords<u32>,
     #[cube(comptime)]
-    pub(crate) projection: Projection,
+    pub projection: Projection,
     /// Where a stage keeps each line of a block row.
     #[cube(comptime)]
-    pub(crate) rows: RowArrangement,
+    pub rows: RowArrangement,
     /// The order a stage lays its axes down in; the source's for every other buffer.
     #[cube(comptime)]
-    pub(crate) order: StageOrder,
+    pub order: StageOrder,
     /// The table a pool of pages is read as sequences through ([`Paging`]); `None` for a buffer
     /// read where it lies.
-    pub(crate) paging: ComptimeOption<PageTable>,
+    pub paging: ComptimeOption<PageTable>,
 }
 
 #[cube]
@@ -138,27 +138,9 @@ impl BufferLayout {
         dynamic
     }
 
-    /// One radix `read` names: an axis's extent, or its place value.
-    fn radix_of_axis(&self, #[comptime] read: (usize, bool)) -> u32 {
-        let (pa, is_extent) = comptime!(read);
-        if is_extent {
-            self.physical_shape.at(pa)
-        } else {
-            self.place_value_of_axis(pa)
-        }
-    }
-
-    /// Physical axis `pa`'s place value: the product of the extents of the finer pieces of its
-    /// coordinate.
-    fn place_value_of_axis(&self, #[comptime] pa: usize) -> u32 {
-        self.physical_shape.product(comptime!(
-            self.projection.finer_pieces_of_axis(pa).collect::<Vec<_>>()
-        ))
-    }
-
     /// The logical coordinate line `i` of this buffer holds: a coordinate, which a read of the
     /// buffer splits into its pieces first ([`split`](BufferLayout::split)).
-    pub(crate) fn line_coords(&self, i: usize) -> CoordsDyn {
+    pub fn line_coords(&self, i: usize) -> CoordsDyn {
         let physical = self.placed(&self.line_physical(i));
         self.logical_of_physical(&physical)
     }
@@ -167,7 +149,7 @@ impl BufferLayout {
     /// logical extents, the innermost in lines of `width` values: the source's order, whatever
     /// order the buffer lays its axes down in. What a fill reads its source by, a wider line at a
     /// time, where the buffer lays each source line's values apart.
-    pub(crate) fn source_line_coords(&self, j: usize, #[comptime] width: usize) -> CoordsDyn {
+    pub fn source_line_coords(&self, j: usize, #[comptime] width: usize) -> CoordsDyn {
         let extent = logical_extent(&self.projection, &self.physical_shape);
         let rank = comptime!(self.projection.logical_rank());
         let mut lines = Coords::<u32>::new();
@@ -184,7 +166,7 @@ impl BufferLayout {
 
     /// Where value `v` of the `width`-wide line at the logical coordinates `line` sits, split into
     /// this layout's pieces first ([`split`](BufferLayout::split)).
-    pub(crate) fn cell_offset(
+    pub fn cell_offset(
         &self,
         line: &CoordsDyn,
         #[comptime] width: usize,
@@ -210,7 +192,7 @@ impl BufferLayout {
     /// Where the buffer's own coordinate `coords` lies: split into its pieces
     /// ([`split`](BufferLayout::split)), then placed. What a reader holding a coordinate of the
     /// buffer's box, rather than a window over it, reads it at.
-    pub(crate) fn coordinate_offset(&self, coords: CoordsDyn) -> usize {
+    pub fn coordinate_offset(&self, coords: CoordsDyn) -> usize {
         self.to_source_pos(self.split().to_source_pos(coords))
     }
 
@@ -219,7 +201,7 @@ impl BufferLayout {
     /// within one block along it and that block's extent and stride are constants: then a line's
     /// values sit that far apart from its first. `None` elsewhere, a swizzled or paged buffer
     /// among them.
-    pub(crate) fn line_cell_step(&self, #[comptime] width: usize) -> comptime_type!(Option<usize>) {
+    pub fn line_cell_step(&self, #[comptime] width: usize) -> comptime_type!(Option<usize>) {
         let rank = comptime!(self.projection.logical_rank());
         let finest =
             comptime!({
@@ -241,15 +223,9 @@ impl BufferLayout {
 
     /// Where line `i` of this buffer sits: `i` itself unless rows are padded or the axes are laid
     /// down in another order than the source's.
-    pub(crate) fn line_offset(&self, i: usize) -> usize {
+    pub fn line_offset(&self, i: usize) -> usize {
         if comptime!(self.rows.is_pitched() || self.order != StageOrder::AsSource) {
-            let physical = self.line_physical(i);
-            let mut offset = 0u32;
-            #[unroll]
-            for pa in 0..physical.len() {
-                offset = offset.plus(physical.at(pa).times(self.physical_strides.at(pa)));
-            }
-            offset.cast::<usize>()
+            self.strided_line_offset(i)
         } else {
             i
         }
@@ -257,7 +233,7 @@ impl BufferLayout {
 
     /// The logical coordinate of line `i` counted row-major over the logical extents: the
     /// source's order, whatever blocking or swizzle places the line here.
-    pub(crate) fn row_major_coords(&self, i: usize) -> CoordsDyn {
+    pub fn row_major_coords(&self, i: usize) -> CoordsDyn {
         let rank = comptime!(self.projection.logical_rank());
         let extent = logical_extent(&self.projection, &self.physical_shape);
         let x = i.cast::<u32>();
@@ -274,6 +250,73 @@ impl BufferLayout {
             coords.push(coord);
         }
         coords
+    }
+
+    /// This layout for a window whose origin is `origin`, cut as `cut` says
+    /// ([`PageTable::pinned_at`]): the pages the window reads resolved once where the buffer is a
+    /// pool of pages, unchanged elsewhere.
+    pub fn pinned_at(&self, origin: &Coords<i32>, #[comptime] cut: WindowCut) -> BufferLayout {
+        #[comptime]
+        match &self.paging {
+            ComptimeOption::Some(table) => self.with_paging(ComptimeOption::new_Some(
+                table.pinned_at(origin, cut, &self.physical_strides),
+            )),
+            ComptimeOption::None => self.clone(),
+        }
+    }
+
+    /// The entry this layout's window was cut with, [`PageEntry::unlisted`] where the buffer is not
+    /// a pool of pages.
+    pub fn pinned_entry(&self) -> PageEntry {
+        #[comptime]
+        match &self.paging {
+            ComptimeOption::Some(table) => table.pinned_entry(),
+            ComptimeOption::None => PageEntry::unlisted(),
+        }
+    }
+
+    /// This layout taking its pages from `entry` where a cut names its cell; unchanged where the
+    /// buffer is not a pool of pages.
+    pub fn with_page_entry(&self, entry: &PageEntry) -> BufferLayout {
+        #[comptime]
+        match &self.paging {
+            ComptimeOption::Some(table) => {
+                self.with_paging(ComptimeOption::new_Some(table.with_page_entry(entry)))
+            }
+            ComptimeOption::None => self.clone(),
+        }
+    }
+}
+
+#[cube]
+impl BufferLayout {
+    /// One radix `read` names: an axis's extent, or its place value.
+    fn radix_of_axis(&self, #[comptime] read: (usize, bool)) -> u32 {
+        let (pa, is_extent) = comptime!(read);
+        if is_extent {
+            self.physical_shape.at(pa)
+        } else {
+            self.place_value_of_axis(pa)
+        }
+    }
+
+    /// Physical axis `pa`'s place value: the product of the extents of the finer pieces of its
+    /// coordinate.
+    fn place_value_of_axis(&self, #[comptime] pa: usize) -> u32 {
+        self.physical_shape.product(comptime!(
+            self.projection.finer_pieces_of_axis(pa).collect::<Vec<_>>()
+        ))
+    }
+
+    /// Where line `i` of this buffer sits, its physical coordinates dotted with the strides.
+    fn strided_line_offset(&self, i: usize) -> usize {
+        let physical = self.line_physical(i);
+        let mut offset = 0u32;
+        #[unroll]
+        for pa in 0..physical.len() {
+            offset = offset.plus(physical.at(pa).times(self.physical_strides.at(pa)));
+        }
+        offset.cast::<usize>()
     }
 
     /// The physical coordinates line `i` sits at, one per physical axis, row-major over its
@@ -327,52 +370,6 @@ impl BufferLayout {
         out
     }
 
-    /// This layout for a window whose origin is `origin`, cut as `cut` says
-    /// ([`PageTable::pinned_at`]): the pages the window reads resolved once where the buffer is a
-    /// pool of pages, unchanged elsewhere.
-    pub(crate) fn pinned_at(
-        &self,
-        origin: &Coords<i32>,
-        #[comptime] cut: WindowCut,
-    ) -> BufferLayout {
-        #[comptime]
-        match &self.paging {
-            ComptimeOption::Some(table) => self.with_paging(ComptimeOption::new_Some(
-                table.pinned_at(
-                    origin,
-                    cut,
-                    self.physical_strides
-                        .at(comptime!(table.list.sequence_axis)),
-                    self.physical_strides
-                        .at(comptime!(table.list.position_axis)),
-                ),
-            )),
-            ComptimeOption::None => self.clone(),
-        }
-    }
-
-    /// The entry this layout's window was cut with, [`PageEntry::unlisted`] where the buffer is not
-    /// a pool of pages.
-    pub(crate) fn pinned_entry(&self) -> PageEntry {
-        #[comptime]
-        match &self.paging {
-            ComptimeOption::Some(table) => table.pinned_entry(),
-            ComptimeOption::None => PageEntry::unlisted(),
-        }
-    }
-
-    /// This layout taking its pages from `entry` where a cut names its cell; unchanged where the
-    /// buffer is not a pool of pages.
-    pub(crate) fn with_page_entry(&self, entry: &PageEntry) -> BufferLayout {
-        #[comptime]
-        match &self.paging {
-            ComptimeOption::Some(table) => {
-                self.with_paging(ComptimeOption::new_Some(table.with_page_entry(entry)))
-            }
-            ComptimeOption::None => self.clone(),
-        }
-    }
-
     /// This layout over `paging`, the rest unchanged.
     fn with_paging(&self, paging: ComptimeOption<PageTable>) -> BufferLayout {
         BufferLayout {
@@ -399,33 +396,42 @@ impl BufferLayout {
     /// coordinates along the axes it spans name, read as one index and split back.
     fn placed(&self, physical: &Coords<u32>) -> Coords<u32> {
         match comptime!(self.rows.swizzle()) {
-            Some(swizzle) => {
-                let (first, span) = comptime!((swizzle.line_axis(), swizzle.span()));
-                let mut line = 0u32;
-                #[unroll]
-                for s in 0..span {
-                    line = line * comptime!(swizzle.span_lines(s) as u32) + physical.at(first + s);
-                }
-                let moved =
-                    swizzled_line(swizzle, line, physical.at(comptime!(swizzle.row_axis())));
-                let mut placed = Coords::<u32>::new();
-                #[unroll]
-                for pa in 0..physical.len() {
-                    if pa >= first && pa < first + span {
-                        let inner = comptime!(
-                            (pa + 1 - first..span)
-                                .map(|s| swizzle.span_lines(s))
-                                .product::<usize>() as u32
-                        );
-                        let lines = comptime!(swizzle.span_lines(pa - first) as u32);
-                        placed.push(moved / inner % lines);
-                    } else {
-                        placed.push(physical.at(pa));
-                    }
-                }
-                placed
-            }
+            Some(swizzle) => swizzled(physical, swizzle),
             None => physical.clone(),
         }
     }
+}
+
+/// `physical` in a stage swizzled as `swizzle` says, its line `XORed` by its row's key.
+#[cube]
+fn swizzled(physical: &Coords<u32>, #[comptime] swizzle: ChunkSwizzle) -> Coords<u32> {
+    let (first, span) = comptime!((swizzle.line_axis(), swizzle.span()));
+    let mut line = 0u32;
+    #[unroll]
+    for s in 0..span {
+        line = line * comptime!(swizzle.span_lines(s) as u32) + physical.at(first + s);
+    }
+    let moved = swizzled_line(swizzle, line, physical.at(swizzle.row_axis()));
+    let mut placed = Coords::<u32>::new();
+    #[unroll]
+    for pa in 0..physical.len() {
+        if pa >= first && pa < first + span {
+            placed.push(spanned_coord(moved, swizzle, pa - first));
+        } else {
+            placed.push(physical.at(pa));
+        }
+    }
+    placed
+}
+
+/// The coordinate along the `s`-th axis a swizzled block row spans of the line `moved` names.
+#[cube]
+fn spanned_coord(moved: u32, #[comptime] swizzle: ChunkSwizzle, #[comptime] s: usize) -> u32 {
+    let inner = comptime!(
+        (s + 1..swizzle.span())
+            .map(|s| swizzle.span_lines(s))
+            .product::<usize>() as u32
+    );
+    let lines = comptime!(swizzle.span_lines(s) as u32);
+    moved / inner % lines
 }

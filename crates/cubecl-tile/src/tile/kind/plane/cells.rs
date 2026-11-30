@@ -79,32 +79,7 @@ impl CellLines {
         if !fits || layout == MatrixLayout::Undefined {
             return None;
         }
-        let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
-        let blocks = || (0..elems).step_by(width);
-        let held = (0..lanes).all(|lane| {
-            blocks().all(|first| {
-                let (row, col) = laid(lane, first);
-                col.is_multiple_of(width)
-                    && (0..width).all(|e| laid(lane, first + e) == (row, col + e))
-            })
-        });
-        if held {
-            return Some(Self { width, holders: 1 });
-        }
-        let shared = (0..lanes).step_by(width).all(|lane| {
-            blocks().all(|first| {
-                let col = laid(lane, first).1;
-                col.is_multiple_of(width)
-                    && (0..width).all(|e| {
-                        let row = laid(lane, first + e).0;
-                        (0..width).all(|p| laid(lane + p, first + e) == (row, col + p))
-                    })
-            })
-        });
-        shared.then_some(Self {
-            width,
-            holders: width,
-        })
+        line_holders(positions, lanes, elems, layout, width).map(|holders| Self { width, holders })
     }
 
     /// The widest line [`of`](Self::of) accepts for `lanes` units each holding `elems` cells
@@ -128,6 +103,76 @@ impl CellLines {
             .last()
             .unwrap_or(1)
     }
+}
+
+/// The units that hold a line `width` cells wide between them, as [`CellLines::of`] reads
+/// `positions`: one where each unit holds its lines whole, `width` where neighbouring units each
+/// hold one of its cells, `None` where neither holds.
+fn line_holders(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> Option<usize> {
+    if holds_whole_lines(positions, lanes, elems, layout, width) {
+        Some(1)
+    } else {
+        shared_line_holders(positions, lanes, elems, layout, width)
+    }
+}
+
+/// `width` where `width` neighbouring units each hold one cell of every line, `None` otherwise.
+fn shared_line_holders(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> Option<usize> {
+    if holds_shared_lines(positions, lanes, elems, layout, width) {
+        Some(width)
+    } else {
+        None
+    }
+}
+
+/// Whether each unit holds every line `width` cells wide of its cells whole, as it lies.
+fn holds_whole_lines(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> bool {
+    let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
+    (0..lanes).all(|lane| {
+        (0..elems).step_by(width).all(|first| {
+            let (row, col) = laid(lane, first);
+            col.is_multiple_of(width) && (0..width).all(|e| laid(lane, first + e) == (row, col + e))
+        })
+    })
+}
+
+/// Whether `width` neighbouring units each hold one cell of every line `width` cells wide.
+fn holds_shared_lines(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> bool {
+    let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
+    (0..lanes).step_by(width).all(|lane| {
+        (0..elems).step_by(width).all(|first| {
+            let col = laid(lane, first).1;
+            col.is_multiple_of(width)
+                && (0..width).all(|e| {
+                    let row = laid(lane, first + e).0;
+                    (0..width).all(|p| laid(lane + p, first + e) == (row, col + p))
+                })
+        })
+    })
 }
 
 /// `(row, col)` of a sum as a destination laid out as `layout` holds it.
@@ -179,7 +224,7 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     #[comptime] layout: MatrixLayout,
     #[comptime] space: &Space,
 ) {
-    let width = comptime!(mem.store.vector_size);
+    let width = comptime!(mem.store().vector_size());
     let lanes = comptime::target_properties()
         .comptime()
         .mma
@@ -214,23 +259,50 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     let first = (0u32.runtime(), 0u32.runtime());
     let one = (1u32.runtime(), 1u32.runtime());
     if sink.block_in_bounds(first, one) {
-        regroup_cells::<T>(&mut cells, elems, lines.holders);
+        write_lines::<T, Out, A, B, CD, W>(
+            &mut sink,
+            &mut cells,
+            def,
+            first_holder,
+            place,
+            elems,
+            lines,
+            layout,
+        );
+    }
+}
+
+/// [`store_cells`] of a window the problem's edge does not cut: `cells`, regrouped among the
+/// units that hold each line, written a line of `lines.width` at a time, this unit `place` in its
+/// group led by unit `first_holder`.
+#[cube]
+fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W: Size>(
+    sink: &mut MatrixViewMut<'_, Vector<Out, W>>,
+    cells: &mut Array<T>,
+    def: &MmaDefinition<A, B, CD>,
+    first_holder: u32,
+    place: u32,
+    #[comptime] elems: usize,
+    #[comptime] lines: CellLines,
+    #[comptime] layout: MatrixLayout,
+) {
+    let width = lines.width;
+    regroup_cells::<T>(cells, elems, lines.holders);
+    #[unroll]
+    for line in 0..elems / width {
+        // The line starts where the group's first unit holds the block's cell this unit took.
+        let (row, col) = def.position_of_nth(
+            first_holder,
+            (line * width) as u32 + place,
+            MatrixIdent::Accumulator,
+        );
+        let (row, col) = laid_out(row, col, layout);
+        let mut value = Vector::<Out, W>::empty();
         #[unroll]
-        for line in 0..comptime!(elems / width) {
-            // The line starts where the group's first unit holds the block's cell this unit took.
-            let (row, col) = def.position_of_nth(
-                first_holder,
-                (line * width) as u32 + place,
-                MatrixIdent::Accumulator,
-            );
-            let (row, col) = laid_out(row, col, layout);
-            let mut value = Vector::<Out, W>::empty();
-            #[unroll]
-            for e in 0..width {
-                value.insert(e, Out::cast_from(cells[line * width + e]));
-            }
-            sink.write((row, col / comptime!(width as u32)), value);
+        for e in 0..width {
+            value.insert(e, Out::cast_from(cells[line * width + e]));
         }
+        sink.write((row, col / comptime!(width as u32)), value);
     }
 }
 

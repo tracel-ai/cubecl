@@ -21,7 +21,7 @@ use super::super::Window;
 /// [`PastEdge::Skip`].
 #[expect(dead_code, reason = "read through the expand impls below")]
 #[derive(CubeType, Clone)]
-pub(crate) struct WindowedView<'a, T: CubePrimitive> {
+pub struct WindowedView<'a, T: CubePrimitive> {
     buffer: View<'a, T, CoordsDyn>,
     window: Window,
     #[cube(comptime)]
@@ -30,7 +30,7 @@ pub(crate) struct WindowedView<'a, T: CubePrimitive> {
 
 /// What a checked read past the window's edge does with the buffer behind it, whose value it drops.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum PastEdge {
+pub enum PastEdge {
     /// Reads the cell the position clamps onto: a load, which nothing sees.
     Clamp,
     /// Reads nothing: a read runs a caller's code, which may write as it produces its value, and
@@ -41,14 +41,14 @@ pub(crate) enum PastEdge {
 /// The mutable twin of [`WindowedView`]: a checked write lands only inside the window's bounds.
 #[expect(dead_code, reason = "written through the expand impls below")]
 #[derive(CubeType, Clone)]
-pub(crate) struct WindowedViewMut<'a, T: CubePrimitive> {
+pub struct WindowedViewMut<'a, T: CubePrimitive> {
     buffer: ViewMut<'a, T, CoordsDyn>,
     window: Window,
 }
 
 #[cube]
 impl<'a, T: CubePrimitive> WindowedView<'a, T> {
-    pub(crate) fn new(
+    pub fn new(
         buffer: View<'a, T, CoordsDyn>,
         window: Window,
         #[comptime] past_edge: PastEdge,
@@ -63,18 +63,18 @@ impl<'a, T: CubePrimitive> WindowedView<'a, T> {
 
 #[cube]
 impl<'a, T: CubePrimitive> WindowedViewMut<'a, T> {
-    pub(crate) fn new(buffer: ViewMut<'a, T, CoordsDyn>, window: Window) -> Self {
+    pub fn new(buffer: ViewMut<'a, T, CoordsDyn>, window: Window) -> Self {
         WindowedViewMut::<'a, T> { buffer, window }
     }
 }
 
 impl<'a, T: CubePrimitive> WindowedView<'a, T> {
     /// This view as a plain [`View`].
-    pub(crate) fn view(self) -> View<'a, T, CoordsDyn> {
+    pub fn view(self) -> View<'a, T, CoordsDyn> {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_view(
+    pub fn __expand_view(
         scope: &Scope,
         this: WindowedViewExpand<'a, T>,
     ) -> ViewExpand<'a, T, CoordsDyn> {
@@ -83,18 +83,18 @@ impl<'a, T: CubePrimitive> WindowedView<'a, T> {
 }
 
 impl<'a, T: CubePrimitive> WindowedViewExpand<'a, T> {
-    pub(crate) fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, T, CoordsDyn> {
+    pub fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, T, CoordsDyn> {
         ViewExpand::new(scope, self)
     }
 }
 
 impl<'a, T: CubePrimitive> WindowedViewMut<'a, T> {
     /// This view as a plain [`ViewMut`].
-    pub(crate) fn view_mut(self) -> ViewMut<'a, T, CoordsDyn> {
+    pub fn view_mut(self) -> ViewMut<'a, T, CoordsDyn> {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_view_mut(
+    pub fn __expand_view_mut(
         scope: &Scope,
         this: WindowedViewMutExpand<'a, T>,
     ) -> ViewMutExpand<'a, T, CoordsDyn> {
@@ -103,7 +103,7 @@ impl<'a, T: CubePrimitive> WindowedViewMut<'a, T> {
 }
 
 impl<'a, T: CubePrimitive> WindowedViewMutExpand<'a, T> {
-    pub(crate) fn __expand_view_mut_method(self, scope: &Scope) -> ViewMutExpand<'a, T, CoordsDyn> {
+    pub fn __expand_view_mut_method(self, scope: &Scope) -> ViewMutExpand<'a, T, CoordsDyn> {
         ViewMutExpand::new(scope, self)
     }
 }

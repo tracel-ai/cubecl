@@ -1,5 +1,6 @@
 //! Where the [`Arg`](super::Arg) builder lands the bounds-check ([`Boundaries`]).
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::BoundaryPolicy;
@@ -7,40 +8,16 @@ use crate::{Boundary, Decline, Dimension, Projection, Space};
 
 /// Where the bounds-check lands: on the coordinate dimensions that can leave the buffer, only
 /// those.
-pub(crate) struct Boundaries {
+pub struct Boundaries {
     /// One mode per coordinate dimension; empty when nothing is checked.
-    pub(crate) modes: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+    pub modes: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
 
 impl Boundaries {
-    /// The mode: the stated policy, else, where the operand overhangs or underflows, the boundary
-    /// [`AnyExtent`](BoundaryPolicy::AnyExtent) states or [`Boundary::Zero`].
-    fn mode(
-        policy: Option<BoundaryPolicy>,
-        projection: &Projection,
-        addressed: &[Dimension],
-        concrete: &Space,
-        overhangs: &[Dimension],
-    ) -> Option<Boundary> {
-        let boundary = match policy {
-            Some(BoundaryPolicy::Unchecked) => return None,
-            Some(BoundaryPolicy::Every(boundary)) => return Some(boundary),
-            Some(BoundaryPolicy::AnyExtent(boundary) | BoundaryPolicy::Overhanging(boundary)) => {
-                boundary
-            }
-            None => Boundary::Zero,
-        };
-        let overhangs = addressed
-            .iter()
-            .filter(|&&dimension| concrete.contains(dimension))
-            .any(|dimension| overhangs.contains(dimension));
-        (overhangs || projection.may_underflow()).then_some(boundary)
-    }
-
     /// `concrete` is the launch's real-extent space and `overhangs` the dimensions its tiles reach
     /// past: this launch's, or under [`AnyExtent`](BoundaryPolicy::AnyExtent) those any extent
     /// could.
-    pub(crate) fn new(
+    pub fn new(
         policy: Option<BoundaryPolicy>,
         projection: &Projection,
         addressed: &[Dimension],
@@ -99,16 +76,62 @@ impl Boundaries {
             return Err(Decline::UncheckableVectorEdge);
         }
 
-        let modes: SmallVec<[Option<Boundary>; Space::MAX_RANK]> = (0..coord_rank)
-            .map(|pa| (!settled(pa)).then_some(boundary))
+        let modes: SmallVec<[Option<Boundary>; MAX_RANK]> = (0..coord_rank)
+            .map(|pa| if settled(pa) { None } else { Some(boundary) })
             .collect();
-        // "Nothing is checked" has one form: the empty list.
-        Ok(match modes.iter().any(Option::is_some) {
-            true => Boundaries { modes },
-            false => Boundaries {
+        Ok(Self::of_modes(modes))
+    }
+}
+
+impl Boundaries {
+    /// The mode: the stated policy, else, where the operand overhangs or underflows, the boundary
+    /// [`AnyExtent`](BoundaryPolicy::AnyExtent) states or [`Boundary::Zero`].
+    fn mode(
+        policy: Option<BoundaryPolicy>,
+        projection: &Projection,
+        addressed: &[Dimension],
+        concrete: &Space,
+        overhangs: &[Dimension],
+    ) -> Option<Boundary> {
+        match policy {
+            Some(BoundaryPolicy::Unchecked) => None,
+            Some(BoundaryPolicy::Every(boundary)) => Some(boundary),
+            Some(BoundaryPolicy::AnyExtent(boundary) | BoundaryPolicy::Overhanging(boundary)) => {
+                Self::where_reached(boundary, projection, addressed, concrete, overhangs)
+            }
+            None => Self::where_reached(Boundary::Zero, projection, addressed, concrete, overhangs),
+        }
+    }
+
+    /// `boundary` where the operand overhangs or underflows, no mode otherwise.
+    fn where_reached(
+        boundary: Boundary,
+        projection: &Projection,
+        addressed: &[Dimension],
+        concrete: &Space,
+        overhangs: &[Dimension],
+    ) -> Option<Boundary> {
+        let overhangs = addressed
+            .iter()
+            .filter(|&&dimension| concrete.contains(dimension))
+            .any(|dimension| overhangs.contains(dimension));
+        if overhangs || projection.may_underflow() {
+            Some(boundary)
+        } else {
+            None
+        }
+    }
+
+    /// The boundaries of one mode per coordinate dimension in `modes`; "nothing is checked" has
+    /// one form: the empty list.
+    fn of_modes(modes: SmallVec<[Option<Boundary>; MAX_RANK]>) -> Self {
+        if modes.iter().any(Option::is_some) {
+            Boundaries { modes }
+        } else {
+            Boundaries {
                 modes: SmallVec::new(),
-            },
-        })
+            }
+        }
     }
 }
 

@@ -20,17 +20,7 @@ pub enum Grid {
     FromLevels,
 }
 
-/// Whether a device of `hardware` spawns `cube_count` cubes of `cube_dim` units, or the
-/// [`Decline`] saying why not.
-///
-/// Three caps, and a launch clears all of them: the cube's unit product, the cube's per-dimension
-/// shape, and the grid's per-dimension extent. Checking only the product passes a cube legal in
-/// size and illegal in shape: a CPU runtime reports its core count on every dimension, and a cube
-/// of many planes overruns `max_cube_dim.1` long before the product notices.
-///
-/// A zero dimension is no launch rather than a small grid: cubecl's CUDA server returns before
-/// dispatching one, so the outputs keep what they held and the call is timed as though it ran.
-/// A dynamic count lives on the device, and the kernel reading one owns its bound.
+/// Whether the device spawns `cube_count` cubes of `cube_dim` ([`Launcher::spawnable`]).
 pub fn spawnable(
     hardware: &HardwareProperties,
     cube_dim: CubeDim,
@@ -53,19 +43,40 @@ pub fn spawnable(
             most: hardware.max_cube_dim,
         });
     }
-    if let CubeCount::Static(x, y, z) = *cube_count {
-        if x == 0 || y == 0 || z == 0 {
-            return Err(Decline::NoCubes);
-        }
-        let (most_x, most_y, most_z) = hardware.max_cube_count;
-        if x > most_x || y > most_y || z > most_z {
-            return Err(Decline::GridPastDevice {
-                count: (x, y, z),
-                most: hardware.max_cube_count,
-            });
-        }
+    let CubeCount::Static(x, y, z) = *cube_count else {
+        return Ok(());
+    };
+    if x == 0 || y == 0 || z == 0 {
+        return Err(Decline::NoCubes);
+    }
+    let (most_x, most_y, most_z) = hardware.max_cube_count;
+    if x > most_x || y > most_y || z > most_z {
+        return Err(Decline::GridPastDevice {
+            count: (x, y, z),
+            most: hardware.max_cube_count,
+        });
     }
     Ok(())
+}
+
+/// The grid `over_concrete`'s levels read off, where its planes are one unit or the device's
+/// plane wide.
+fn grid_of_levels(
+    client: &Client,
+    over_concrete: &Partitioning,
+) -> Result<(CubeCount, CubeDim), Decline> {
+    let plane_size = client.properties().hardware.plane_size_max;
+    let plane_units = over_concrete.units();
+    if plane_units != 1 && plane_units != plane_size {
+        return Err(Decline::GridNotReadOffLevels {
+            units: plane_units,
+            plane: plane_size,
+        });
+    }
+    Ok((
+        over_concrete.cube_count(),
+        over_concrete.cube_dim(plane_size),
+    ))
 }
 
 /// One launch: a kernel-form partitioning, the concrete space with real extents, and the grid.
@@ -85,8 +96,40 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// Whether a device of `hardware` spawns `cube_count` cubes of `cube_dim` units, or the
+    /// [`Decline`] saying why not.
+    ///
+    /// Three caps, and a launch clears all of them: the cube's unit product, the cube's per-dimension
+    /// shape, and the grid's per-dimension extent. Checking only the product passes a cube legal in
+    /// size and illegal in shape: a CPU runtime reports its core count on every dimension, and a cube
+    /// of many planes overruns `max_cube_dim.1` long before the product notices.
+    ///
+    /// A zero dimension is no launch rather than a small grid: cubecl's CUDA server returns before
+    /// dispatching one, so the outputs keep what they held and the call is timed as though it ran.
+    /// A dynamic count lives on the device, and the kernel reading one owns its bound.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::CubePastDevice`], [`Decline::CubeShapePastDevice`] or
+    /// [`Decline::GridPastDevice`] for the cap the launch passes, and [`Decline::NoUnits`] or
+    /// [`Decline::NoCubes`] for a zero dimension.
+    pub fn spawnable(
+        hardware: &HardwareProperties,
+        cube_dim: CubeDim,
+        cube_count: &CubeCount,
+    ) -> Result<(), Decline> {
+        spawnable(hardware, cube_dim, cube_count)
+    }
+
     /// `partitioning` over `concrete`'s real extents, on `grid`, or the [`Decline`] saying why the
     /// device cannot run it.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::GridNotReadOffLevels`] where `grid` reads the grid off levels whose planes are
+    /// neither one unit nor the device's plane wide, a decline of
+    /// [`spawnable`](Self::spawnable) for a grid the device cannot spawn, and
+    /// [`Decline::FillersWithoutBarriers`] for filler planes on a device with no barrier.
     pub fn new(
         client: &Client,
         partitioning: Partitioning,
@@ -100,20 +143,7 @@ impl Launcher {
                 cube_count,
                 cube_dim,
             } => (cube_count, cube_dim),
-            Grid::FromLevels => {
-                let plane_size = client.properties().hardware.plane_size_max;
-                let plane_units = over_concrete.units();
-                if plane_units != 1 && plane_units != plane_size {
-                    return Err(Decline::GridNotReadOffLevels {
-                        units: plane_units,
-                        plane: plane_size,
-                    });
-                }
-                (
-                    over_concrete.cube_count(),
-                    over_concrete.cube_dim(plane_size),
-                )
-            }
+            Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
         };
         spawnable(&client.properties().hardware, cube_dim, &cube_count)?;
         let fillers = partitioning.fillers();
@@ -141,14 +171,19 @@ impl Launcher {
     /// This launch, each cube holding `bytes` of shared memory, or the [`Decline`] saying the
     /// device gives one less: what the device gives a cube, less what it reserves for cube-scoped
     /// matrices.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::SharedMemoryPastDevice`] past what the device gives.
     pub fn holding(self, bytes: usize) -> Result<Self, Decline> {
         let hardware = &self.client.properties().hardware;
         let most = hardware
             .max_shared_memory_size
             .saturating_sub(hardware.cube_mma_reserved_shared_memory);
-        match bytes > most {
-            true => Err(Decline::SharedMemoryPastDevice { bytes, most }),
-            false => Ok(self),
+        if bytes > most {
+            Err(Decline::SharedMemoryPastDevice { bytes, most })
+        } else {
+            Ok(self)
         }
     }
 
@@ -177,57 +212,6 @@ impl Launcher {
     /// The kernel's partitioning argument, dynamic extents sized by this launch.
     pub fn partitioning_arg(&self) -> PartitioningLaunch {
         PartitioningLaunch::new(self.space_arg(), self.partitioning.levels().to_vec())
-    }
-
-    /// The kernel-form space as a kernel argument.
-    fn space_arg(&self) -> SpaceLaunch {
-        let kernel = self.partitioning.space();
-        let mut sizes = SequenceArg::new();
-        if !kernel.is_static() {
-            for dimension in kernel.dimensions() {
-                sizes.push(self.concrete.extent(dimension));
-            }
-        }
-        SpaceLaunch::new(kernel.shape().clone(), sizes)
-    }
-
-    /// The dimensions some tile reaches past the end of, whose accesses are masked.
-    pub(crate) fn overhangs(&self) -> &[Dimension] {
-        &self.overhanging
-    }
-
-    /// The dimensions some tile reaches past the end of at some extent: this launch's
-    /// [`overhangs`](Self::overhangs), and every dimension the kernel-form space leaves dynamic
-    /// that a level cuts in tiles wider than one or launches in an order that can overrun it. A
-    /// tile of one divides every extent.
-    pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
-        let kernel = self.partitioning.space();
-        let levels = self.partitioning.levels();
-        let mut dimensions = self.overhanging.to_vec();
-        for dimension in kernel
-            .dimensions()
-            .filter(|&dimension| kernel.is_dynamic(dimension))
-        {
-            let cut_short = levels.iter().any(|level| {
-                level
-                    .tile(dimension)
-                    .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
-            });
-            if cut_short && !dimensions.contains(&dimension) {
-                dimensions.push(dimension);
-            }
-        }
-        dimensions
-    }
-
-    /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was.
-    fn leaf_edge(&self, dimension: Dimension) -> usize {
-        self.leaf
-            .extents()
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map(|&(_, edge)| edge)
-            .unwrap_or_else(|| self.concrete.extent(dimension))
     }
 
     /// Bind `binding`, whose buffer holds `element`, as an operand of this launch: for a
@@ -276,6 +260,67 @@ impl Launcher {
             })
             .max()
             .unwrap_or(1)
+    }
+}
+
+impl Launcher {
+    /// The kernel-form space as a kernel argument.
+    fn space_arg(&self) -> SpaceLaunch {
+        let kernel = self.partitioning.space();
+        let sizes = if kernel.is_static() {
+            SequenceArg::new()
+        } else {
+            self.dynamic_sizes()
+        };
+        SpaceLaunch::new(kernel.shape().clone(), sizes)
+    }
+
+    /// The concrete extent of every dimension of the kernel-form space, in its order.
+    fn dynamic_sizes(&self) -> SequenceArg<usize> {
+        let mut sizes = SequenceArg::new();
+        for dimension in self.partitioning.space().dimensions() {
+            sizes.push(self.concrete.extent(dimension));
+        }
+        sizes
+    }
+
+    /// The dimensions some tile reaches past the end of, whose accesses are masked.
+    pub(crate) fn overhangs(&self) -> &[Dimension] {
+        &self.overhanging
+    }
+
+    /// The dimensions some tile reaches past the end of at some extent: this launch's
+    /// [`overhangs`](Self::overhangs), and every dimension the kernel-form space leaves dynamic
+    /// that a level cuts in tiles wider than one or launches in an order that can overrun it. A
+    /// tile of one divides every extent.
+    pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
+        let kernel = self.partitioning.space();
+        let levels = self.partitioning.levels();
+        let mut dimensions = self.overhanging.to_vec();
+        for dimension in kernel
+            .dimensions()
+            .filter(|&dimension| kernel.is_dynamic(dimension))
+        {
+            let cut_short = levels.iter().any(|level| {
+                level
+                    .tile(dimension)
+                    .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
+            });
+            if cut_short && !dimensions.contains(&dimension) {
+                dimensions.push(dimension);
+            }
+        }
+        dimensions
+    }
+
+    /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was.
+    fn leaf_edge(&self, dimension: Dimension) -> usize {
+        self.leaf
+            .extents()
+            .iter()
+            .find(|&&(a, _)| a == dimension)
+            .map(|&(_, edge)| edge)
+            .unwrap_or_else(|| self.concrete.extent(dimension))
     }
 }
 

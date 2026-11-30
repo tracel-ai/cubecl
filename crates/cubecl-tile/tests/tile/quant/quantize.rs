@@ -8,7 +8,7 @@ use cubecl_tile::{
     TileTensorLaunch,
     kind::Field,
     launch::Grid,
-    layout::{PhysicalAxisMap, split},
+    layout::PhysicalAxisMap,
     space::{CubeOrder, PlaneOrder},
 };
 
@@ -183,7 +183,7 @@ fn check_quantize_as(
     let projection = Projection::new(
         &[MB, M, KB, KI],
         &[
-            split(&[(MB, 1), (M, rows)]),
+            PhysicalAxisMap::split(&[(MB, 1), (M, rows)]),
             PhysicalAxisMap::disjoint(&[(KB, block), (KI, 1)]),
         ],
     );

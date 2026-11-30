@@ -1,16 +1,17 @@
 //! The smallest physical box a gathered operand's sub-tile can be staged in, and its mapping.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::algebra::gcd;
-use crate::{Dimension, Divisor, Offset, PhysicalAxisMap, Projection, Scale, Space};
+use crate::{Dimension, DimensionTerm, Divisor, Offset, PhysicalAxisMap, Projection, Scale};
 
 /// The compacted stage of a [`Projection`]: per physical axis, its cell count and source step,
 /// plus the projection addressing it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Compaction {
-    steps: SmallVec<[usize; Space::MAX_RANK]>,
-    extents: SmallVec<[usize; Space::MAX_RANK]>,
+    steps: SmallVec<[usize; MAX_RANK]>,
+    extents: SmallVec<[usize; MAX_RANK]>,
     projection: Projection,
 }
 
@@ -41,83 +42,14 @@ impl Compaction {
                 .map(|t| (t.dimension, t.scale))
                 .collect();
             let stage_map = PhysicalAxisMap::scaled(&scaled).over(axis_map.divisor());
-            let terms = stage_map.terms();
-
-            if stage_map.is_rational() {
-                // A rational dimension has no single step: dense, sized at its widest bounds.
-                let d = stage_map.divisor().bound();
-                let moving: Vec<_> = terms
-                    .iter()
-                    .filter(|t| extent_of(t.dimension) > 1)
-                    .collect();
-                let field: usize = moving
-                    .iter()
-                    .map(|t| (extent_of(t.dimension) - 1) * t.scale.bound())
-                    .sum();
-                // A window starts on a multiple of its own extent, the windows tiling the
-                // dimension: one dimension at coefficient one, whole cells of a static divisor wide
-                // and shifted by whole cells alone, starts on a cell and reads its extent's cells.
-                // Otherwise it may
-                // start partway into one and straddle one more; a dynamic divisor's cells are wider
-                // than its bound, so they may too.
-                let shifted_by_cells =
-                    terms
-                        .iter()
-                        .filter(|t| extent_of(t.dimension) == 1)
-                        .all(|t| match t.scale {
-                            Scale::Static(s) => s.unsigned_abs().is_multiple_of(d),
-                            Scale::Dynamic { .. } => false,
-                        });
-                let whole_cells = match moving.as_slice() {
-                    [term] => {
-                        term.scale.bound() == 1
-                            && shifted_by_cells
-                            && matches!(stage_map.divisor(), Divisor::Static(_))
-                            && extent_of(term.dimension).is_multiple_of(d)
-                            && axis_map.offset() == Offset::Static(0)
-                    }
-                    _ => false,
-                };
-                extents.push(match whole_cells {
-                    true => field.div_ceil(d).max(1),
-                    false => 1 + field.div_ceil(d),
-                });
-                steps.push(1);
-                physical.push(stage_map);
+            let (extent, step, map) = if stage_map.is_rational() {
+                rational_axis(axis_map, stage_map, &extent_of)
             } else {
-                // Only moving terms constrain the step; a moving Dynamic coefficient forces step 1.
-                let step = terms
-                    .iter()
-                    .filter(|t| extent_of(t.dimension) > 1)
-                    .try_fold(0, |g, t| match t.scale {
-                        Scale::Static(s) => Some(gcd(g, s.unsigned_abs())),
-                        Scale::Dynamic { .. } => None,
-                    })
-                    .unwrap_or(1);
-                let step = step.max(1);
-                // Non-moving static terms pin to 1; Dynamic ones keep their coefficient-array slot.
-                let scaled: Vec<(Dimension, Scale)> = terms
-                    .iter()
-                    .map(|t| {
-                        let scale = match t.scale {
-                            Scale::Static(s) if extent_of(t.dimension) > 1 => {
-                                Scale::Static(s / step as isize)
-                            }
-                            Scale::Static(_) => Scale::Static(1),
-                            dynamic => dynamic,
-                        };
-                        (t.dimension, scale)
-                    })
-                    .collect();
-                extents.push(
-                    1 + scaled
-                        .iter()
-                        .map(|&(dimension, scale)| (extent_of(dimension) - 1) * scale.bound())
-                        .sum::<usize>(),
-                );
-                steps.push(step);
-                physical.push(PhysicalAxisMap::scaled(&scaled));
-            }
+                integral_axis(&stage_map, &extent_of)
+            };
+            extents.push(extent);
+            steps.push(step);
+            physical.push(map);
         }
 
         let projection = Projection::new(projection.dimensions(), &physical);
@@ -148,6 +80,13 @@ impl Compaction {
         &self.extents
     }
 
+    /// How many cells the stage allocates, in lines.
+    pub fn cells(&self, vector_size: usize) -> usize {
+        self.line_extents(vector_size).iter().product()
+    }
+}
+
+impl Compaction {
     /// Whether the window has no holes, so a fill reads the source box straight through.
     pub(crate) fn is_dense(&self) -> bool {
         self.steps.iter().all(|&g| g == 1)
@@ -167,11 +106,107 @@ impl Compaction {
         lines[last] = lines[last].div_ceil(vector_size);
         lines
     }
+}
 
-    /// How many cells the stage allocates, in lines.
-    pub fn cells(&self, vector_size: usize) -> usize {
-        self.line_extents(vector_size).iter().product()
+/// A rational axis of the stage: dense, one cell step, sized at its widest bounds; its cell count,
+/// step and map.
+fn rational_axis(
+    axis_map: &PhysicalAxisMap,
+    stage_map: PhysicalAxisMap,
+    extent_of: &impl Fn(Dimension) -> usize,
+) -> (usize, usize, PhysicalAxisMap) {
+    let terms = stage_map.terms();
+    let d = stage_map.divisor().bound();
+    let moving: Vec<_> = terms
+        .iter()
+        .filter(|t| extent_of(t.dimension) > 1)
+        .collect();
+    let field: usize = moving
+        .iter()
+        .map(|t| (extent_of(t.dimension) - 1) * t.scale.bound())
+        .sum();
+    // A window that starts on a cell reads its extent's cells. Otherwise it may start partway
+    // into one and straddle one more.
+    let extent = if starts_on_cells(axis_map, &stage_map, &moving, extent_of) {
+        field.div_ceil(d).max(1)
+    } else {
+        1 + field.div_ceil(d)
+    };
+    (extent, 1, stage_map)
+}
+
+/// Whether every window of a rational axis mapped by `stage_map`, `moving` its terms along
+/// dimensions of more than one value, starts on a cell. A window starts on a multiple of its own
+/// extent, the windows tiling the dimension: one dimension at coefficient one, whole cells of a
+/// static divisor wide and shifted by whole cells alone, starts on a cell; a dynamic divisor's
+/// cells are wider than its bound, so its windows may not.
+fn starts_on_cells(
+    axis_map: &PhysicalAxisMap,
+    stage_map: &PhysicalAxisMap,
+    moving: &[&DimensionTerm],
+    extent_of: &impl Fn(Dimension) -> usize,
+) -> bool {
+    let d = stage_map.divisor().bound();
+    match moving {
+        [term] => {
+            term.scale.bound() == 1
+                && shifted_by_cells(stage_map, extent_of)
+                && matches!(stage_map.divisor(), Divisor::Static(_))
+                && extent_of(term.dimension).is_multiple_of(d)
+                && axis_map.offset() == Offset::Static(0)
+        }
+        _ => false,
     }
+}
+
+/// Whether `stage_map` shifts by whole cells alone: every term along a dimension of one value has
+/// a static coefficient its divisor's bound divides.
+fn shifted_by_cells(stage_map: &PhysicalAxisMap, extent_of: &impl Fn(Dimension) -> usize) -> bool {
+    let d = stage_map.divisor().bound();
+    stage_map
+        .terms()
+        .iter()
+        .filter(|t| extent_of(t.dimension) == 1)
+        .all(|t| match t.scale {
+            Scale::Static(s) => s.unsigned_abs().is_multiple_of(d),
+            Scale::Dynamic { .. } => false,
+        })
+}
+
+/// An integral axis of the stage: its cell count, its step, the gcd of its moving static
+/// coefficients, and its map.
+fn integral_axis(
+    stage_map: &PhysicalAxisMap,
+    extent_of: &impl Fn(Dimension) -> usize,
+) -> (usize, usize, PhysicalAxisMap) {
+    let terms = stage_map.terms();
+    // Only moving terms constrain the step; a moving Dynamic coefficient forces step 1.
+    let step = terms
+        .iter()
+        .filter(|t| extent_of(t.dimension) > 1)
+        .try_fold(0, |g, t| match t.scale {
+            Scale::Static(s) => Some(gcd(g, s.unsigned_abs())),
+            Scale::Dynamic { .. } => None,
+        })
+        .unwrap_or(1);
+    let step = step.max(1);
+    // Non-moving static terms pin to 1; Dynamic ones keep their coefficient-array slot.
+    let scaled: Vec<(Dimension, Scale)> = terms
+        .iter()
+        .map(|t| {
+            let scale = match t.scale {
+                Scale::Static(s) if extent_of(t.dimension) > 1 => Scale::Static(s / step as isize),
+                Scale::Static(_) => Scale::Static(1),
+                dynamic => dynamic,
+            };
+            (t.dimension, scale)
+        })
+        .collect();
+    let extent = 1 + scaled
+        .iter()
+        .map(|&(dimension, scale)| (extent_of(dimension) - 1) * scale.bound())
+        .sum::<usize>();
+    (extent, step, PhysicalAxisMap::scaled(&scaled))
 }
 
 #[cfg(test)]

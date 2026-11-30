@@ -19,13 +19,44 @@ pub enum CubeOrder {
 
 impl CubeOrder {
     /// A strip one box wide is [`RowMajor`](CubeOrder::RowMajor).
+    ///
+    /// # Assumptions
+    ///
+    /// A swizzle's strips are at least one box wide.
+    ///
+    /// # Panics
+    ///
+    /// On a swizzle zero boxes wide.
     pub fn canonicalize(self) -> Self {
+        assert!(
+            !matches!(self, CubeOrder::SwizzleRow(0) | CubeOrder::SwizzleCol(0)),
+            "CubeOrder: a swizzle's strip should be at least one box wide"
+        );
         match self {
             CubeOrder::SwizzleRow(1) | CubeOrder::SwizzleCol(1) => CubeOrder::RowMajor,
             other => other,
         }
     }
+}
 
+#[cube]
+impl CubeOrder {
+    /// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
+    /// of `step_length` elements each; the last strip is ragged.
+    ///
+    /// # Assumptions
+    ///
+    /// `step_length` is at least one.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `step_length` is zero.
+    pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
+        swizzle(index, num_steps, step_length)
+    }
+}
+
+impl CubeOrder {
     /// Whether this order permutes anything.
     pub(crate) fn swizzles(self) -> bool {
         !matches!(self.canonicalize(), CubeOrder::RowMajor)
@@ -34,7 +65,7 @@ impl CubeOrder {
 
 /// The two in-plane positions this order gives the cube at flat dispatch index `flat`.
 #[cube]
-pub(crate) fn cube_positions(
+pub fn cube_positions(
     flat: usize,
     cubes: (usize, usize),
     #[comptime] order: CubeOrder,
@@ -42,21 +73,39 @@ pub(crate) fn cube_positions(
     let (count_x, count_y) = cubes;
     match order.canonicalize() {
         CubeOrder::RowMajor => (flat.remainder(count_x), flat.divided_by(count_x)),
-        CubeOrder::SwizzleRow(width) => {
-            let (step, along) = swizzle_ragged(flat, count_y, comptime!(width as u32), count_x);
-            (along as usize, step as usize)
-        }
-        CubeOrder::SwizzleCol(width) => {
-            let (step, along) = swizzle_ragged(flat, count_x, comptime!(width as u32), count_y);
-            (step as usize, along as usize)
-        }
+        CubeOrder::SwizzleRow(width) => along_first(swizzle_ragged(
+            flat,
+            count_y,
+            comptime!(width as u32),
+            count_x,
+        )),
+        CubeOrder::SwizzleCol(width) => step_first(swizzle_ragged(
+            flat,
+            count_x,
+            comptime!(width as u32),
+            count_y,
+        )),
     }
+}
+
+/// A swizzle's `(step, along)` as positions, in that order.
+#[cube]
+fn step_first(swizzled: Coords2d) -> (usize, usize) {
+    let (step, along) = swizzled;
+    (step as usize, along as usize)
+}
+
+/// A swizzle's `(step, along)` as positions, `along` first.
+#[cube]
+fn along_first(swizzled: Coords2d) -> (usize, usize) {
+    let (step, along) = swizzled;
+    (along as usize, step as usize)
 }
 
 /// [`swizzle`](fn@swizzle) over strips cut from a dimension of `strip_dimension` elements that
 /// `step_length` need not divide; the last strip holds what is left.
 #[cube]
-pub(crate) fn swizzle_ragged(
+fn swizzle_ragged(
     index: usize,
     num_steps: usize,
     #[comptime] step_length: u32,
@@ -86,9 +135,8 @@ pub(crate) fn swizzle_ragged(
     )
 }
 
+/// [`CubeOrder::swizzle`].
 #[cube]
-/// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
-/// of `step_length` (> 0) elements each.
 pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
     comptime!(assert!(
         step_length > 0,
@@ -214,12 +262,10 @@ mod tests {
         match order.canonicalize() {
             CubeOrder::RowMajor => (flat % count_x, flat / count_x),
             CubeOrder::SwizzleRow(width) => {
-                let (step, along) = swizzle_ragged(flat, count_y, width as u32, count_x);
-                (along as usize, step as usize)
+                along_first(swizzle_ragged(flat, count_y, width as u32, count_x))
             }
             CubeOrder::SwizzleCol(width) => {
-                let (step, along) = swizzle_ragged(flat, count_x, width as u32, count_y);
-                (step as usize, along as usize)
+                step_first(swizzle_ragged(flat, count_x, width as u32, count_y))
             }
         }
     }

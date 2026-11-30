@@ -9,7 +9,9 @@ use cubecl::unexpanded;
 use super::payload::base::{Payload, PayloadExpand, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
-use super::schedule::Prefetch;
+use super::schedule::{Prefetch, StagesFill};
+use crate::stage::pipeline::async_stage;
+use crate::stage::pipeline::schedule;
 use crate::stage::transport::transposed::RunBlocks;
 use crate::*;
 
@@ -26,45 +28,24 @@ pub enum Role {
 /// The `depth` slots of one buffered walk and the operands they are filled from.
 #[derive(CubeType)]
 pub struct Stages<T: CubeType> {
-    pub(crate) slots: Sequence<Slot<T>>,
-    pub(crate) sources: T,
+    slots: Sequence<Slot<T>>,
+    sources: T,
     #[allow(dead_code)]
     #[cube(comptime)]
-    pub(crate) depth: usize,
+    depth: usize,
     /// Planes that only fill these slots.
     #[cube(comptime)]
-    pub(crate) fillers: usize,
+    fillers: usize,
 }
 
 #[cube]
 impl<T: CubeType> Stages<T> {
-    /// Wrap already-built slots over the operands they stage.
-    pub(crate) fn wrap(
-        slots: Sequence<Slot<T>>,
-        sources: T,
-        #[comptime] depth: usize,
-        #[comptime] fillers: usize,
-    ) -> Stages<T> {
-        comptime!(assert!(
-            depth > 0,
-            "Stages: a pipeline needs at least one slot"
-        ));
-        Stages::<T> {
-            slots,
-            sources,
-            depth,
-            fillers,
-        }
-    }
-
     /// What this plane does with the stages' slots; filler planes sit at the end of the cube.
     pub fn role(&self) -> Role {
         if comptime!(self.fillers == 0) {
             Role::new_Compute()
-        } else if UNIT_POS >= Meeting::consumers(comptime!(self.fillers)) {
-            Role::new_Fill()
         } else {
-            Role::new_Compute()
+            self.role_beside_fillers()
         }
     }
 
@@ -76,68 +57,6 @@ impl<T: CubeType> Stages<T> {
 
 #[cube]
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
-    /// Build the `depth` slots staging `sources` into shared memory laid out as `storage`.
-    ///
-    /// `width` overrides the stage's line width; the operand must then be scalar and unpacked.
-    /// `decoded` is the element a stage whose fill decodes its operand holds, `f32` where `None`.
-    /// `contracted` is the Dimension a contraction sums the staged operands along, where the
-    /// caller states one.
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        walk: &Walk,
-        sources: &P,
-        #[comptime] storage: StageStorage,
-        #[comptime] width: Option<usize>,
-        #[comptime] contracted: Option<Dimension>,
-        #[comptime] depth: usize,
-        #[comptime] decoded: Option<ElemType>,
-    ) -> Stages<P> {
-        let operands = sources.operands();
-        let owner = walk.stage_owner();
-        let plan = comptime!(StagePlan::new(&operands, &walk.space, &walk.level, owner));
-        let spec = comptime!(StageSpec {
-            level: walk.level.clone(),
-            depth: walk.depth(),
-            storage,
-            width,
-            contracted,
-            decoded,
-            owner: plan.owner(),
-        });
-
-        // Every slot's barriers are declared before any slot's data: the barriers stay in use to
-        // the end, while the data is what `free` hands to what the kernel declares after the walk,
-        // which takes it only as one run.
-        let mut meetings = Sequence::<Meeting>::new();
-        #[unroll]
-        for _ in 0..depth {
-            meetings.push(Meeting::new(
-                plan.sync(),
-                plan.collective_full(),
-                plan.commits(),
-                plan.fences(),
-                plan.fillers(),
-            ));
-        }
-        // Later slots share buffers the first slot owns, so it is built first.
-        let first = sources.staged(sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
-        let mut slots = Sequence::<Slot<P>>::new();
-        #[unroll]
-        for slot in 0..depth {
-            let data = if comptime!(slot == FIRST_SLOT) {
-                first.clone()
-            } else {
-                sources.staged(&first, spec.clone(), plan.refills(slot))
-            };
-            slots.push(Slot::wrap(
-                data,
-                meetings.index(slot).clone(),
-                plan.refills(slot),
-            ));
-        }
-        Stages::wrap(slots, sources.clone(), depth, plan.fillers())
-    }
-
     /// Free the shared memory every slot holds, for what the kernel declares after it to take:
     /// once the walk is over, nothing reads a stage again. Every unit of the cube reaches it, and
     /// a cube barrier comes before any unit touches what is declared in its place, as
@@ -147,8 +66,8 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     pub fn free(&self) {
         #[unroll]
         for slot in 0..comptime!(self.depth) {
-            self.slots.index(slot).meeting.end();
-            self.slots.index(slot).data.free();
+            self.slots.index(slot).meeting().end();
+            self.slots.index(slot).data().free();
         }
     }
 
@@ -231,38 +150,6 @@ impl Stages<OperandPair> {
 }
 
 #[cube]
-impl Stages<OperandPair> {
-    /// The slots staging the operands `staged` names, `contracted` the Dimension a contraction
-    /// sums them along where the caller states one.
-    #[allow(clippy::too_many_arguments)]
-    fn pair(
-        walk: &Walk,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] staged: StagedOperands,
-        #[comptime] contracted: Option<Dimension>,
-        #[comptime] storage: StageStorage,
-        #[comptime] depth: usize,
-        #[comptime] decoded: Option<ElemType>,
-    ) -> Stages<OperandPair> {
-        let sources = OperandPair {
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            staged,
-        };
-        Stages::new(
-            walk,
-            &sources,
-            storage,
-            comptime!(None),
-            contracted,
-            depth,
-            decoded,
-        )
-    }
-}
-
-#[cube]
 impl Stages<Tile> {
     /// [`smem`](Stages::smem) for the sole operand `input`.
     pub fn smem_single(
@@ -296,13 +183,205 @@ impl Stages<Tile> {
     }
 }
 
+#[cube]
+impl Stages<OperandPair> {
+    /// Whether `prefetched` holds the next stage in registers; false in the
+    /// cases [`Prefetch::InRegisters`] lists.
+    pub fn prefetches_in_registers(&self) -> comptime_type!(bool) {
+        let fills = self.fills_through_registers();
+        comptime!(fills && self.depth <= 2)
+    }
+}
+
+// `consume` is spelled per payload shape, as [`Slot::consume`] is.
+impl Stages<OperandPair> {
+    /// Consume slot `slot`, filled for `region`: one step of a [`Compute`](Role::Compute) plane's
+    /// walk.
+    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile, &Tile)) {
+        unexpanded!()
+    }
+}
+
+impl Stages<Tile> {
+    /// [`consume`](Stages::consume) for the sole operand.
+    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile)) {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl Stages<OperandPair> {
+    /// A compute plane's side of `walk`, whose stages the filling planes fill by TMA: each stage
+    /// issued through `stage`, and its slot freed only once what it issued completes. That is a
+    /// stage later, so the reads of the previous stage run on beside the ones just issued, where
+    /// the ring holds more than one slot; a ring of one waits for them at once.
+    pub fn consume_async<S: AsyncStage>(&mut self, walk: &Walk, stage: &S) {
+        async_stage::consume_async::<S>(self, walk, stage)
+    }
+}
+
+impl<T: CubeType> Stages<T> {
+    /// Walk `walk`'s regions, filling slots from the stages' sources and `compute` consuming each
+    /// through [`consume`](Slot::consume).
+    pub fn pipelined<F>(&mut self, _walk: Walk, _compute: F)
+    where
+        F: FnMut(&mut Slot<T>, &Region),
+    {
+        unexpanded!()
+    }
+}
+
+impl Stages<OperandPair> {
+    /// Walk `walk`'s stages with the schedule `prefetch` selects.
+    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
+    where
+        F: FnMut(&mut Slot<OperandPair>, &Region),
+    {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl<T: CubeType> Stages<T> {
+    /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
+    /// that read the slots.
+    fn role_beside_fillers(&self) -> Role {
+        if UNIT_POS >= Meeting::consumers(comptime!(self.fillers)) {
+            Role::new_Fill()
+        } else {
+            Role::new_Compute()
+        }
+    }
+
+    /// Wrap already-built slots over the operands they stage.
+    fn wrap(
+        slots: Sequence<Slot<T>>,
+        sources: T,
+        #[comptime] depth: usize,
+        #[comptime] fillers: usize,
+    ) -> Stages<T> {
+        comptime!(assert!(
+            depth > 0,
+            "Stages: a pipeline needs at least one slot"
+        ));
+        Stages::<T> {
+            slots,
+            sources,
+            depth,
+            fillers,
+        }
+    }
+}
+
+#[cube]
+impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
+    /// Build the `depth` slots staging `sources` into shared memory laid out as `storage`.
+    ///
+    /// `width` overrides the stage's line width; the operand must then be scalar and unpacked.
+    /// `decoded` is the element a stage whose fill decodes its operand holds, `f32` where `None`.
+    /// `contracted` is the Dimension a contraction sums the staged operands along, where the
+    /// caller states one.
+    #[allow(dead_code)]
+    fn new(
+        walk: &Walk,
+        sources: &P,
+        #[comptime] storage: StageStorage,
+        #[comptime] width: Option<usize>,
+        #[comptime] contracted: Option<Dimension>,
+        #[comptime] depth: usize,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Stages<P> {
+        let operands = sources.operands();
+        let owner = walk.stage_owner();
+        let plan = comptime!(StagePlan::new(
+            &operands,
+            &walk.space(),
+            &walk.level(),
+            owner
+        ));
+        let spec = comptime!(StageSpec {
+            level: walk.level().clone(),
+            depth: walk.depth(),
+            storage,
+            width,
+            contracted,
+            decoded,
+            owner: plan.owner(),
+        });
+
+        // Every slot's barriers are declared before any slot's data: the barriers stay in use to
+        // the end, while the data is what `free` hands to what the kernel declares after the walk,
+        // which takes it only as one run.
+        let mut meetings = Sequence::<Meeting>::new();
+        #[unroll]
+        for _ in 0..depth {
+            meetings.push(Meeting::new(
+                plan.sync(),
+                plan.collective_full(),
+                plan.commits(),
+                plan.fences(),
+                plan.fillers(),
+            ));
+        }
+        // Later slots share buffers the first slot owns, so it is built first.
+        let first = sources.staged(sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
+        let mut slots = Sequence::<Slot<P>>::new();
+        #[unroll]
+        for slot in 0..depth {
+            let data = if comptime!(slot == FIRST_SLOT) {
+                first.clone()
+            } else {
+                sources.staged(&first, spec.clone(), plan.refills(slot))
+            };
+            slots.push(Slot::wrap(
+                data,
+                meetings.index(slot).clone(),
+                plan.refills(slot),
+            ));
+        }
+        Stages::wrap(slots, sources.clone(), depth, plan.fillers())
+    }
+}
+
+#[cube]
+impl Stages<OperandPair> {
+    /// The slots staging the operands `staged` names, `contracted` the Dimension a contraction
+    /// sums them along where the caller states one.
+    #[allow(clippy::too_many_arguments)]
+    fn pair(
+        walk: &Walk,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] staged: StagedOperands,
+        #[comptime] contracted: Option<Dimension>,
+        #[comptime] storage: StageStorage,
+        #[comptime] depth: usize,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Stages<OperandPair> {
+        let sources = OperandPair {
+            lhs: lhs.clone(),
+            rhs: rhs.clone(),
+            staged,
+        };
+        Stages::new(
+            walk,
+            &sources,
+            storage,
+            comptime!(None),
+            contracted,
+            depth,
+            decoded,
+        )
+    }
+}
+
 // Line widths of a register-staged fill, bound by `fetch_buffers`.
-define_size!(pub(crate) FL);
-define_size!(pub(crate) FR);
+define_size!(pub FL);
+define_size!(pub FR);
 
 /// Registers holding one unit's register-staged fill of both operands: each operand's lines, and
 /// the scales of the lines a decoded operand lands (one unused scale for a straight one).
-pub(crate) type FetchBuffers<Lhs, Rhs> = (
+pub type FetchBuffers<Lhs, Rhs> = (
     Array<Vector<Lhs, FL>>,
     Array<Vector<Rhs, FR>>,
     Array<u32>,
@@ -311,7 +390,7 @@ pub(crate) type FetchBuffers<Lhs, Rhs> = (
 
 /// How a register fetch holds one operand's fill between the fetch and the store.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum FetchedFill {
+pub enum FetchedFill {
     /// The source's lines as they lie, stored as they were read.
     Straight,
     /// The packed source's loads as stored and the scale of every line they land, decoded at the
@@ -332,204 +411,239 @@ fn register_fetched_widths(#[comptime] lhs: usize, #[comptime] rhs: usize) {
 }
 
 #[cube]
-impl Tile {
-    /// How a register fetch holds this stage's fill from `src`, unless it cannot.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
-    pub(crate) fn register_fetch(&self, src: &Tile) -> comptime_type!(Option<FetchedFill>) {
-        let straight = self.fetches_straight_from(src);
-        let transposed = self.fetches_transposed_from(src);
-        let staged = self.packing();
-        let decodes = src.decodes_into(staged);
-        let turns = self.decoded_fetch_turns(src);
-        comptime!(match (straight, transposed, decodes && turns.is_some()) {
-            (true, _, _) => Some(FetchedFill::Straight),
-            (false, true, _) => Some(FetchedFill::Transposed),
-            (false, false, true) => Some(FetchedFill::Decoded),
-            (false, false, false) => None,
-        })
-    }
+pub fn register_fetch(this: &Tile, src: &Tile) -> comptime_type!(Option<FetchedFill>) {
+    let straight = this.fetches_straight_from(src);
+    let transposed = fetches_transposed_from(this, src);
+    let staged = this.packing();
+    let decodes = src.decodes_into(staged);
+    let turns = this.decoded_fetch_turns(src);
+    // The first fill that applies, in order of preference.
+    comptime!(
+        [
+            (straight, FetchedFill::Straight),
+            (transposed, FetchedFill::Transposed),
+            (decodes && turns.is_some(), FetchedFill::Decoded),
+        ]
+        .into_iter()
+        .find(|(fills, _)| *fills)
+        .map(|(_, fill)| fill)
+    )
+}
 
-    /// Whether this stage, laid along a run, is filled from `src` by blocks of its lines as they
-    /// lie, which a register fetch can hold ([`Memory::fetches_transposed`]).
-    #[allow(dead_code)] // Reached through its expand, from `register_fetch`.
-    fn fetches_transposed_from(&self, src: &Tile) -> comptime_type!(bool) {
-        let space = comptime!(self.place.space.clone());
-        let bits = comptime!(self.element.size_bits());
-        let same = comptime!(self.element == src.element);
-        let decodes = src.decodes();
-        match &self.kind {
-            TileKind::Memory(stage) => match &src.kind {
-                TileKind::Memory(source) => {
-                    let blocks = stage.fetches_transposed(source, &space, bits);
-                    comptime!(same && !decodes && blocks)
-                }
-                TileKind::TmaGmem(_)
-                | TileKind::PlaneTile(_)
-                | TileKind::PlanePartition(_)
-                | TileKind::Procedural(_)
-                | TileKind::Lines(_) => comptime!(false),
-            },
-            TileKind::TmaGmem(_)
-            | TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(false),
-        }
-    }
+/// Whether this stage, laid along a run, is filled from `src` by blocks of its lines as they
+/// lie, which a register fetch can hold ([`Memory::fetches_transposed`]).
+#[cube]
+fn fetches_transposed_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
+    let space = comptime!(this.placement().space.clone());
+    let bits = comptime!(this.element().size_bits());
+    let same = comptime!(this.element() == src.element());
+    let decodes = src.decodes();
+    let blocks = match &this.kind() {
+        TileKind::Memory(stage) => stage_fetches_blocks_from(stage, src, &space, bits),
+        TileKind::TmaGmem(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    };
+    comptime!(same && !decodes && blocks)
+}
 
-    /// The source lines one unit holds of this stage's fill from `src` by blocks, and their
-    /// width, where this stage is laid along a run and each unit's share is known.
-    #[allow(dead_code)] // Reached through its expand, from the register fetch's counts.
-    fn transposed_fetched_lines(&self, src: &Tile) -> comptime_type!(Option<(usize, usize)>) {
-        let space = comptime!(self.place.space.clone());
-        let bits = comptime!(self.element.size_bits());
-        let width = src.vector_size();
-        match &self.kind {
-            TileKind::Memory(stage) => {
-                let order = comptime!(stage.layout.order);
-                let fill = comptime!(stage.access.copy.clone());
-                comptime!(match order {
-                    StageOrder::AsSource => None,
-                    order => RunBlocks::new(&space, order, width, bits, &fill)
-                        .fetched_lines(&fill)
-                        .map(|lines| (lines, width)),
-                })
-            }
-            TileKind::TmaGmem(_)
-            | TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(None),
-        }
+/// Whether the stage `stage` over `space`, of `bits`-bit values, is filled from `src` by blocks
+/// of its lines as they lie ([`Memory::fetches_transposed`]): only from memory.
+#[cube]
+fn stage_fetches_blocks_from(
+    stage: &Memory,
+    src: &Tile,
+    #[comptime] space: &Space,
+    #[comptime] bits: usize,
+) -> comptime_type!(bool) {
+    match &src.kind() {
+        TileKind::Memory(source) => stage.fetches_transposed(source, space, bits),
+        TileKind::TmaGmem(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
     }
+}
 
-    /// 32-bit registers one unit holds between the fetch and the store of this stage's fill from
-    /// `src`, counted as [`Prefetch`] counts them for a caller that plans before expanding.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
-    pub(crate) fn register_fetched_registers(&self, src: &Tile) -> comptime_type!(Option<usize>) {
-        let fill = self.register_fetch(src);
-        let straight = self.fetched_scalars();
-        let width = self.vector_size();
-        let decoded = self.decoded_fetched_registers(src);
-        let transposed = self.transposed_fetched_lines(src);
-        comptime!(match fill {
-            Some(FetchedFill::Straight) => straight.map(|scalars| {
-                Prefetch::straight_registers(scalars / width, width, src.element.size_bits())
-            }),
-            Some(FetchedFill::Transposed) => transposed.map(|(lines, width)| {
-                Prefetch::straight_registers(lines, width, src.element.size_bits())
-            }),
-            Some(FetchedFill::Decoded) => decoded,
-            None => None,
-        })
+/// The source lines one unit holds of this stage's fill from `src` by blocks, and their
+/// width, where this stage is laid along a run and each unit's share is known.
+#[cube]
+fn transposed_fetched_lines(this: &Tile, src: &Tile) -> comptime_type!(Option<(usize, usize)>) {
+    let space = comptime!(this.placement().space.clone());
+    let bits = comptime!(this.element().size_bits());
+    let width = src.vector_size();
+    match &this.kind() {
+        TileKind::Memory(stage) => stage_fetched_lines(stage, &space, bits, width),
+        TileKind::TmaGmem(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(None),
     }
+}
 
-    /// The element a register fetch holds this stage's fill from `src` at: the source's own, or
-    /// the words a decoded one is stored in.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::fetched_elements`.
-    pub(crate) fn register_fetched_element(&self, src: &Tile) -> comptime_type!(ElemType) {
-        let fill = self.register_fetch(src);
-        comptime!(match fill {
-            Some(FetchedFill::Decoded) => ElemType::UInt(cubecl::ir::UIntKind::U32),
-            Some(FetchedFill::Straight) | Some(FetchedFill::Transposed) | None => src.element,
-        })
-    }
+/// [`transposed_fetched_lines`] of the stage `stage` over `space`, of `bits`-bit values, filled
+/// from `width`-wide source lines.
+#[cube]
+fn stage_fetched_lines(
+    stage: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] bits: usize,
+    #[comptime] width: usize,
+) -> comptime_type!(Option<(usize, usize)>) {
+    let order = comptime!(stage.layout().order);
+    let fill = comptime!(stage.access().copy.clone());
+    comptime!(match order {
+        StageOrder::AsSource => None,
+        order => RunBlocks::new(space, order, width, bits, &fill)
+            .fetched_lines(&fill)
+            .map(|lines| (lines, width)),
+    })
+}
 
-    /// The width of a register fetch's lines, and its count of lines and of scales, for this
-    /// stage's fill from `src`.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::fetch_buffers`.
-    fn register_fetched_shape(&self, src: &Tile) -> comptime_type!((usize, usize, usize)) {
-        let fill = self.register_fetch(src);
-        let straight = self.fetched_scalars();
-        let straight_width = self.vector_size();
-        let turns = self.decoded_fetch_turns(src);
-        let decoded_width = self.decoded_fetch_width(src);
-        let per_load = self.decoded_scales_per_load(src);
-        let transposed = self.transposed_fetched_lines(src);
-        comptime!(match fill {
-            Some(FetchedFill::Straight) => {
-                let scalars = straight.expect("Stages: a register-staged fill has a known share");
-                (straight_width, scalars / straight_width, 1)
-            }
-            Some(FetchedFill::Transposed) => {
-                let (lines, width) =
-                    transposed.expect("Stages: a register-staged fill has a known share");
-                (width, lines, 1)
-            }
-            Some(FetchedFill::Decoded) => {
-                let turns = turns.expect("Stages: a register-staged fill has a known share");
-                (decoded_width, turns, turns * per_load)
-            }
-            None => panic!("Stages: a register-staged fill on a stage that cannot fetch"),
-        })
-    }
+#[cube]
+pub fn register_fetched_registers(this: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
+    let fill = this.register_fetch(src);
+    let straight = this.fetched_scalars();
+    let width = this.vector_size();
+    let decoded = this.decoded_fetched_registers(src);
+    let transposed = transposed_fetched_lines(this, src);
+    comptime!(match fill {
+        Some(FetchedFill::Straight) => straight.map(|scalars| {
+            Prefetch::straight_registers(scalars / width, width, src.element().size_bits())
+        }),
+        Some(FetchedFill::Transposed) => transposed.map(|(lines, width)| {
+            Prefetch::straight_registers(lines, width, src.element().size_bits())
+        }),
+        Some(FetchedFill::Decoded) => decoded,
+        None => None,
+    })
+}
 
-    /// Read this unit's share of this stage's fill from `src` into `lines` and `scales`.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::fetch`.
-    fn register_fetch_from<T: Numeric, W: Size>(
-        &self,
-        src: &Tile,
-        lines: &mut Array<Vector<T, W>>,
-        scales: &mut Array<u32>,
-    ) {
-        let fill = self.register_fetch(src);
-        match comptime!(fill) {
-            Some(FetchedFill::Decoded) => self.fetch_decoded_from(src, lines, scales),
-            Some(FetchedFill::Transposed) => {
-                let space = comptime!(self.place.space.clone());
-                self.mem("fetch_from")
-                    .fetch_blocks(src.mem("fetch_from"), &space, lines)
-            }
-            Some(FetchedFill::Straight) | None => self.fetch_from(src, lines),
-        }
-    }
+#[cube]
+pub fn register_fetched_element(this: &Tile, src: &Tile) -> comptime_type!(ElemType) {
+    let fill = this.register_fetch(src);
+    comptime!(match fill {
+        Some(FetchedFill::Decoded) => ElemType::UInt(cubecl::ir::UIntKind::U32),
+        Some(FetchedFill::Straight) | Some(FetchedFill::Transposed) | None => src.element(),
+    })
+}
 
-    /// Write what [`register_fetch_from`](Tile::register_fetch_from) read of `src` into this stage.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::store`.
-    fn register_store<T: Numeric, W: Size>(
-        &mut self,
-        src: &Tile,
-        lines: &Array<Vector<T, W>>,
-        scales: &Array<u32>,
-    ) {
-        let fill = self.register_fetch(src);
-        match comptime!(fill) {
-            Some(FetchedFill::Decoded) => self.store_decoded(src, lines, scales),
-            Some(FetchedFill::Transposed) => {
-                let space = comptime!(self.place.space.clone());
-                self.mem_mut("store_fetched").store_blocks(&space, lines)
-            }
-            Some(FetchedFill::Straight) | None => self.store_fetched(lines),
-        }
+/// The width of a register fetch's lines, and its count of lines and of scales, for this
+/// stage's fill from `src`.
+#[cube]
+fn register_fetched_shape(this: &Tile, src: &Tile) -> comptime_type!((usize, usize, usize)) {
+    let fill = this.register_fetch(src);
+    let straight = this.fetched_scalars();
+    let straight_width = this.vector_size();
+    let turns = this.decoded_fetch_turns(src);
+    let decoded_width = this.decoded_fetch_width(src);
+    let per_load = this.decoded_scales_per_load(src);
+    let transposed = transposed_fetched_lines(this, src);
+    comptime!(match fill {
+        Some(FetchedFill::Straight) => straight_fetched_shape(straight, straight_width),
+        Some(FetchedFill::Transposed) => transposed_fetched_shape(transposed),
+        Some(FetchedFill::Decoded) => decoded_fetched_shape(turns, decoded_width, per_load),
+        None => panic!("Stages: a register-staged fill on a stage that cannot fetch"),
+    })
+}
+
+/// [`register_fetched_shape`] of a straight fetch of `scalars` values in `width`-wide lines.
+fn straight_fetched_shape(scalars: Option<usize>, width: usize) -> (usize, usize, usize) {
+    let scalars = scalars.expect("Stages: a register-staged fill has a known share");
+    (width, scalars / width, 1)
+}
+
+/// [`register_fetched_shape`] of a fetch by blocks of `lines` lines `width` wide.
+fn transposed_fetched_shape(lines: Option<(usize, usize)>) -> (usize, usize, usize) {
+    let (lines, width) = lines.expect("Stages: a register-staged fill has a known share");
+    (width, lines, 1)
+}
+
+/// [`register_fetched_shape`] of a decoded fetch of `turns` loads `width` wide, each landing
+/// `per_load` scales.
+fn decoded_fetched_shape(
+    turns: Option<usize>,
+    width: usize,
+    per_load: usize,
+) -> (usize, usize, usize) {
+    let turns = turns.expect("Stages: a register-staged fill has a known share");
+    (width, turns, turns * per_load)
+}
+
+/// Read this unit's share of this stage's fill from `src` into `lines` and `scales`.
+#[cube]
+fn register_fetch_from<T: Numeric, W: Size>(
+    this: &Tile,
+    src: &Tile,
+    lines: &mut Array<Vector<T, W>>,
+    scales: &mut Array<u32>,
+) {
+    let fill = this.register_fetch(src);
+    match comptime!(fill) {
+        Some(FetchedFill::Decoded) => this.fetch_decoded_from(src, lines, scales),
+        Some(FetchedFill::Transposed) => register_fetch_blocks_from(this, src, lines),
+        Some(FetchedFill::Straight) | None => this.fetch_from(src, lines),
     }
+}
+
+/// [`register_fetch_from`] by blocks of `src`'s lines as they lie, for a stage laid along a run.
+#[cube]
+fn register_fetch_blocks_from<T: Numeric, W: Size>(
+    this: &Tile,
+    src: &Tile,
+    lines: &mut Array<Vector<T, W>>,
+) {
+    let space = comptime!(this.placement().space.clone());
+    this.mem("fetch_from")
+        .fetch_blocks(src.mem("fetch_from"), &space, lines)
+}
+
+/// Write what [`register_fetch_from`](Tile::register_fetch_from) read of `src` into this stage.
+#[cube]
+fn register_store<T: Numeric, W: Size>(
+    this: &mut Tile,
+    src: &Tile,
+    lines: &Array<Vector<T, W>>,
+    scales: &Array<u32>,
+) {
+    let fill = this.register_fetch(src);
+    match comptime!(fill) {
+        Some(FetchedFill::Decoded) => this.store_decoded(src, lines, scales),
+        Some(FetchedFill::Transposed) => register_store_blocks(this, lines),
+        Some(FetchedFill::Straight) | None => this.store_fetched(lines),
+    }
+}
+
+/// [`register_store`] of blocks fetched as they lie, transposed into a stage laid along a run.
+#[cube]
+fn register_store_blocks<T: Numeric, W: Size>(this: &mut Tile, lines: &Array<Vector<T, W>>) {
+    let space = comptime!(this.placement().space.clone());
+    this.mem_mut("store_fetched").store_blocks(&space, lines)
 }
 
 #[cube]
 impl Stages<OperandPair> {
-    /// Whether `prefetched` holds the next stage in registers; false in the
-    /// cases [`Prefetch::InRegisters`] lists.
-    pub fn prefetches_in_registers(&self) -> comptime_type!(bool) {
-        let fills = self.fills_through_registers();
-        comptime!(fills && self.depth <= 2)
-    }
-
     /// Whether every unit can hold its share of both operands' fill of a slot in registers
     /// between the fill's loads and its stores: the cases [`Prefetch::InRegisters`] lists, but
     /// for the depth.
     pub(crate) fn fills_through_registers(&self) -> comptime_type!(bool) {
         let staged = self.slots.index(FIRST_SLOT);
-        let operands = comptime!(staged.data.staged);
+        let operands = comptime!(staged.data().staged);
         let fixed = staged.has_fixed();
         let lhs_beside = self.sources.lhs.scales_beside();
         let rhs_beside = self.sources.rhs.scales_beside();
         let lhs_delivery = self.sources.lhs.delivery();
         let rhs_delivery = self.sources.rhs.delivery();
         let lhs_registers = staged
-            .data
+            .data()
             .lhs
             .register_fetched_registers(&self.sources.lhs);
         let rhs_registers = staged
-            .data
+            .data()
             .rhs
             .register_fetched_registers(&self.sources.rhs);
         comptime!(
@@ -551,8 +665,14 @@ impl Stages<OperandPair> {
     #[allow(dead_code)] // Reached through its expand, from `prefetched`.
     pub(crate) fn fetched_elements(&self) -> comptime_type!((ElemType, ElemType)) {
         let staged = self.slots.index(FIRST_SLOT);
-        let lhs = staged.data.lhs.register_fetched_element(&self.sources.lhs);
-        let rhs = staged.data.rhs.register_fetched_element(&self.sources.rhs);
+        let lhs = staged
+            .data()
+            .lhs
+            .register_fetched_element(&self.sources.lhs);
+        let rhs = staged
+            .data()
+            .rhs
+            .register_fetched_element(&self.sources.rhs);
         comptime!((lhs, rhs))
     }
 
@@ -561,8 +681,8 @@ impl Stages<OperandPair> {
     #[allow(dead_code)] // Reached through its expand, from `prefetched`.
     pub(crate) fn fetch_buffers<Lhs: Numeric, Rhs: Numeric>(&self) -> FetchBuffers<Lhs, Rhs> {
         let staged = self.slots.index(FIRST_SLOT);
-        let lhs_shape = staged.data.lhs.register_fetched_shape(&self.sources.lhs);
-        let rhs_shape = staged.data.rhs.register_fetched_shape(&self.sources.rhs);
+        let lhs_shape = register_fetched_shape(&staged.data().lhs, &self.sources.lhs);
+        let rhs_shape = register_fetched_shape(&staged.data().rhs, &self.sources.rhs);
         register_fetched_widths(comptime!(lhs_shape.0), comptime!(rhs_shape.0));
         (
             Array::<Vector<Lhs, FL>>::new(comptime!(lhs_shape.1)),
@@ -586,14 +706,8 @@ impl Stages<OperandPair> {
         rhs_scales: &mut Array<u32>,
     ) {
         let staged = self.slots.index(slot);
-        staged
-            .data
-            .lhs
-            .register_fetch_from(&sources.lhs.at(region), lhs, lhs_scales);
-        staged
-            .data
-            .rhs
-            .register_fetch_from(&sources.rhs.at(region), rhs, rhs_scales);
+        register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
+        register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -611,12 +725,18 @@ impl Stages<OperandPair> {
         rhs_scales: &Array<u32>,
     ) {
         let slot = self.slot_mut(slot);
-        slot.data
-            .lhs
-            .register_store(&sources.lhs.at(region), lhs, lhs_scales);
-        slot.data
-            .rhs
-            .register_store(&sources.rhs.at(region), rhs, rhs_scales);
+        register_store(
+            &mut slot.data_mut().lhs,
+            &sources.lhs.at(region),
+            lhs,
+            lhs_scales,
+        );
+        register_store(
+            &mut slot.data_mut().rhs,
+            &sources.rhs.at(region),
+            rhs,
+            rhs_scales,
+        );
     }
 
     /// Fill slot `slot` from `sources` at `region` through registers: every unit issues its
@@ -644,19 +764,22 @@ impl Stages<OperandPair> {
         // the work between loads and stores (a transpose): a scheduler would otherwise sink the
         // later loads past the first ones' stores, and the wait past the loads' arrival.
         schedule_barrier();
-        self.slot_mut(slot).meeting.acquire_write();
+        self.slot_mut(slot).meeting().acquire_write();
         schedule_barrier();
         self.store::<Lhs, Rhs>(slot, sources, region, &lhs, &rhs, &lhs_scales, &rhs_scales);
-        self.slot_mut(slot).meeting.release_write();
+        self.slot_mut(slot).meeting_mut().release_write();
     }
 }
 
-// `consume` is spelled per payload shape, as [`Slot::consume`] is.
-impl Stages<OperandPair> {
-    /// Consume slot `slot`, filled for `region`: one step of a [`Compute`](Role::Compute) plane's
-    /// walk.
-    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile, &Tile)) {
-        unexpanded!()
+impl<T: CubeType> StagesExpand<T>
+where
+    StagesExpand<T>: StagesFill,
+{
+    pub fn __expand_pipelined_method<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
+    where
+        F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
+    {
+        schedule::expand_pipelined::<T, F>(self, scope, walk, compute)
     }
 }
 
@@ -675,10 +798,17 @@ impl StagesExpand<OperandPair> {
     }
 }
 
-impl Stages<Tile> {
-    /// [`consume`](Stages::consume) for the sole operand.
-    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile)) {
-        unexpanded!()
+impl StagesExpand<OperandPair> {
+    pub fn __expand_walk_method<F>(
+        &mut self,
+        scope: &Scope,
+        walk: WalkExpand,
+        prefetch: Prefetch,
+        compute: F,
+    ) where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        schedule::expand_walk::<F>(self, scope, walk, prefetch, compute)
     }
 }
 
@@ -694,5 +824,75 @@ impl StagesExpand<Tile> {
     {
         self.placed_slot(scope, slot, region)
             .__expand_consume_method(scope, compute);
+    }
+}
+
+impl<T: CubeType> StagesExpand<T>
+where
+    StagesExpand<T>: StagesFill,
+{
+    /// Slot `slot` as it is read for `region`.
+    pub(crate) fn placed_slot(
+        &mut self,
+        scope: &Scope,
+        slot: usize,
+        region: &RegionExpand,
+    ) -> &mut SlotExpand<T> {
+        schedule::placed_slot::<T>(self, scope, slot, region)
+    }
+}
+
+impl StagesExpand<OperandPair> {
+    /// [`pipelined`](Stages::pipelined) with the next region's loads held in registers across the
+    /// current contraction: [`Prefetch::InRegisters`].
+    ///
+    /// Falls back to [`pipelined`](Stages::pipelined) in the cases
+    /// [`Prefetch::InRegisters`] lists.
+    pub(crate) fn __expand_prefetched_method<F>(
+        &mut self,
+        scope: &Scope,
+        walk: WalkExpand,
+        compute: F,
+    ) where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        schedule::expand_prefetched::<F>(self, scope, walk, compute)
+    }
+}
+
+#[cube]
+impl<T: CubeType> Stages<T> {
+    pub(crate) fn depth(&self) -> comptime_type!(usize) {
+        comptime!(self.depth)
+    }
+
+    pub(crate) fn fillers(&self) -> comptime_type!(usize) {
+        comptime!(self.fillers)
+    }
+
+    pub(crate) fn slots_mut(&mut self) -> &mut Sequence<Slot<T>> {
+        &mut self.slots
+    }
+
+    pub(crate) fn sources(&self) -> &T {
+        &self.sources
+    }
+}
+
+impl<T: CubeType> StagesExpand<T> {
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(crate) fn fillers(&self) -> usize {
+        self.fillers
+    }
+
+    pub(crate) fn slots(&self) -> &<Sequence<Slot<T>> as CubeType>::ExpandType {
+        &self.slots
+    }
+
+    pub(crate) fn sources(&self) -> &<T as CubeType>::ExpandType {
+        &self.sources
     }
 }

@@ -5,6 +5,8 @@
 pub(crate) mod arg;
 pub(crate) mod base;
 pub(crate) mod binding;
+#[cfg(test)]
+mod bindings;
 pub(crate) mod decline;
 pub(crate) mod spec;
 pub(crate) mod vectorization;
@@ -21,7 +23,7 @@ pub use arg::relay::Relay;
 pub use arg::stored_tile_operand::StoredTileOperand;
 pub use arg::tile_operand::TileOperand;
 pub use arg::tma::{TmaBox, TmaCoordinates, TmaLanding, TmaTerm};
-pub use base::{Grid, spawnable};
+pub use base::Grid;
 pub use binding::{Arg, Bound, Labelled, Unbound, Unlabelled};
 pub use decline::Decline;
 pub use spec::{BoundaryPolicy, Delivery};

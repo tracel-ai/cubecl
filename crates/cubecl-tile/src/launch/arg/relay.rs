@@ -3,7 +3,6 @@
 use cubecl::prelude::*;
 
 use crate::launch::arg::adding::adding_tile;
-use crate::launch::arg::tensor::TileTensorExpand;
 use crate::space::partition::GridCount;
 use crate::*;
 
@@ -39,35 +38,30 @@ pub struct Relay<'a> {
 }
 
 #[cube]
-impl<'a> TileTensor<'a> {
-    /// This operand as the carry of a [`Relay`]: the box the cubes splitting the contraction along
-    /// its [`across`](Levels::across) dimension take their turns at, under `partitioning`, whose
-    /// first level is the cube level. `turns` arrives holding zero and is left holding zero.
-    pub fn relay<'t, V: Size>(
-        &mut self,
-        partitioning: &Partitioning,
-        turns: &'t [Atomic<u32>],
-    ) -> Relay<'t> {
-        let space = comptime!(partitioning.clone());
-        let split = comptime!(Relay::split(&space, &self.spec));
-        let walk = partitioning.walk();
-        let counter = Relay::counter(partitioning, &walk, split);
-        let turn = walk.position_at(split);
-        let holders = Relay::holders(partitioning, split);
+pub fn relay<'a, 't, V: Size>(
+    this: &mut TileTensor<'a>,
+    partitioning: &Partitioning,
+    turns: &'t [Atomic<u32>],
+) -> Relay<'t> {
+    let space = comptime!(partitioning.clone());
+    let split = comptime!(Relay::split(&space, &this.spec()));
+    let walk = partitioning.walk();
+    let counter = Relay::counter(partitioning, &walk, split);
+    let turn = walk.position_at(split);
+    let holders = Relay::holders(partitioning, split);
 
-        let carry = self.tile(partitioning);
-        let define!(Served) = self.element;
-        let sink = adding_tile::<Served, V>(self, partitioning, turn == 0usize);
+    let carry = this.tile(partitioning);
+    let define!(Served) = this.element();
+    let sink = adding_tile::<Served, V>(this, partitioning, turn == 0usize);
 
-        Relay::<'t> {
-            carry,
-            sink,
-            turns,
-            walk,
-            counter,
-            turn,
-            holders,
-        }
+    Relay::<'t> {
+        carry,
+        sink,
+        turns,
+        walk,
+        counter,
+        turn,
+        holders,
     }
 }
 
@@ -86,12 +80,6 @@ impl<'a> Relay<'a> {
         self.sink.at(&self.walk.region(0usize))
     }
 
-    /// Whether this cube takes its box's last turn, whose carry [`pass`](Relay::pass) hands on to
-    /// the output. Uniform across the cube.
-    pub(crate) fn is_last(&self) -> bool {
-        self.turn + 1 == self.holders
-    }
-
     /// Wait for this cube's turn at its box, and acquire what the turns before it wrote. Every
     /// unit of the cube reaches it.
     ///
@@ -101,11 +89,7 @@ impl<'a> Relay<'a> {
     /// backend's atomic load reads the counter coherently on every spin.
     pub fn take(&self) {
         if UNIT_POS == 0 {
-            loop {
-                if self.turns[self.counter].fetch_add(0u32) == self.turn as u32 {
-                    break;
-                }
-            }
+            self.wait_for_turn();
         }
         sync_storage();
     }
@@ -117,17 +101,50 @@ impl<'a> Relay<'a> {
         // Publishes this turn's lines before the next turn, or the last's copy, reads them.
         sync_storage();
         if last {
-            let region = self.walk.region(0usize);
-            let mut out_box = out.at(&region);
-            out_box.copy_cast_from(&self.carry.at(&region));
+            self.copy_out(out);
         }
-        if UNIT_POS == 0 {
-            // The last turn leaves the counter at zero, ready for the next launch.
-            if last {
-                self.turns[self.counter].store(0u32);
-            } else {
-                self.turns[self.counter].store(self.turn as u32 + 1);
+        self.pass_turn_or_reset_on_last(last);
+    }
+}
+
+#[cube]
+impl<'a> Relay<'a> {
+    /// Whether this cube takes its box's last turn, whose carry [`pass`](Relay::pass) hands on to
+    /// the output. Uniform across the cube.
+    fn is_last(&self) -> bool {
+        self.turn + 1 == self.holders
+    }
+
+    /// Spin on the box's counter until it reaches this cube's turn.
+    fn wait_for_turn(&self) {
+        loop {
+            if self.turns[self.counter].fetch_add(0u32) == self.turn as u32 {
+                break;
             }
+        }
+    }
+
+    /// Copy this cube's box of the carry into `out`, with a cast.
+    fn copy_out(&self, out: &mut Tile) {
+        let region = self.walk.region(0usize);
+        let mut out_box = out.at(&region);
+        out_box.copy_cast_from(&self.carry.at(&region));
+    }
+
+    /// Hand the box's counter on to the next turn, from one unit; the `last` turn leaves it at
+    /// zero, ready for the next launch.
+    fn pass_turn_or_reset_on_last(&self, last: bool) {
+        if UNIT_POS == 0 {
+            self.store_next_turn_or_reset_on_last(last);
+        }
+    }
+
+    /// Store the turn after this cube's in the box's counter, zero after the `last`.
+    fn store_next_turn_or_reset_on_last(&self, last: bool) {
+        if last {
+            self.turns[self.counter].store(0u32);
+        } else {
+            self.turns[self.counter].store(self.turn as u32 + 1);
         }
     }
 
@@ -142,15 +159,29 @@ impl<'a> Relay<'a> {
         for p in 0..space.space().rank() {
             let dimension = space.space().dimension_at(p);
             if level.distributes(dimension) {
-                let radix = Self::radix(partitioning, &level, p);
-                let position = match p == split {
-                    true => 0usize.runtime(),
-                    false => walk.position_at(p),
-                };
-                counter = counter.times(radix).plus(position);
+                counter = Self::counted(partitioning, walk, counter, &level, p, split);
             }
         }
         counter
+    }
+
+    /// `counter` with dimension `p` counted in, as its next mixed-radix digit: the cube's position
+    /// along it, or zero along the `split` one.
+    fn counted(
+        partitioning: &Partitioning,
+        walk: &Walk,
+        counter: usize,
+        #[comptime] level: &Level,
+        #[comptime] p: usize,
+        #[comptime] split: usize,
+    ) -> usize {
+        let radix = Self::radix(partitioning, level, p);
+        let position = if p == split {
+            0usize.runtime()
+        } else {
+            walk.position_at(p)
+        };
+        counter.times(radix).plus(position)
     }
 
     /// The turns along `split` whose run holds a tile: the leading ones, a run being
@@ -165,15 +196,19 @@ impl<'a> Relay<'a> {
         });
         let grid = Self::grid(partitioning, &level, split);
         match level.cut(dimension).spread {
-            Spread::Contiguous => {
-                let run = grid
-                    .plus((workers - 1).runtime())
-                    .divided_by(workers.runtime())
-                    .max_with(1usize.runtime());
-                grid.plus(run.minus(1usize.runtime())).divided_by(run)
-            }
+            Spread::Contiguous => Self::contiguous_holders(grid, workers),
             Spread::Interleaved => grid.min_with(workers.runtime()),
         }
+    }
+
+    /// The runs of `grid` tiles cut contiguously among `workers` that hold a tile, a run being
+    /// `ceil(grid / workers)` tiles.
+    fn contiguous_holders(grid: usize, #[comptime] workers: usize) -> usize {
+        let run = grid
+            .plus((workers - 1).runtime())
+            .divided_by(workers.runtime())
+            .max_with(1usize.runtime());
+        grid.plus(run.minus(1usize.runtime())).divided_by(run)
     }
 
     /// The instances the cube level distributes dimension `p` to: its workers where spread across
@@ -195,7 +230,7 @@ impl<'a> Relay<'a> {
         let dimension = comptime!(partitioning.space().dimension_at(p));
         match level.grid(dimension) {
             GridCount::Const(n) => n.runtime(),
-            GridCount::Extent(tile) => partitioning.space.count(p, tile),
+            GridCount::Extent(tile) => partitioning.space().count(p, tile),
         }
     }
 }
@@ -228,10 +263,6 @@ impl Relay<'_> {
     }
 }
 
-impl Partitioning {
-    /// The turn counters a [`Relay`] under this partitioning passes its boxes on through: one
-    /// `u32` a cube, holding zero.
-    pub fn relay_counters(&self) -> usize {
-        self.instances(Coverage::Distribute(ComputeScope::Cube)) as usize
-    }
+pub fn relay_counters(this: &Partitioning) -> usize {
+    this.instances(Coverage::Distribute(ComputeScope::Cube)) as usize
 }

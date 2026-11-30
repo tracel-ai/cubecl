@@ -113,7 +113,7 @@ impl PositionCount {
 /// Wraps the block holding `level` in `if position == 0 { for position in 0..count { .. } }`, one
 /// per position the regions of the block's levels read, each read then standing for its loop's
 /// index.
-pub(super) fn run_on_first_instance(
+pub fn run_on_first_instance(
     ctx: &mut Context,
     rewriter: &mut MatchRewriter,
     level: &LevelOp,
@@ -129,15 +129,7 @@ pub(super) fn run_on_first_instance(
     if reads.is_empty() {
         return Ok(());
     }
-    // A plane's instances meet at the cube, a cube's at the device.
-    let meet = if reads
-        .iter()
-        .any(|(_, builtin)| *builtin == Builtin::UnitPosY)
-    {
-        SyncScope::Cube
-    } else {
-        SyncScope::Device
-    };
+    let meet = meeting_scope(&reads);
     initialize_again(ctx, block);
     // Everything but the block's terminator, its last op.
     let mut ops = block.deref(ctx).iter(ctx).collect::<Vec<_>>();
@@ -177,6 +169,19 @@ pub(super) fn run_on_first_instance(
     Ok(())
 }
 
+/// The scope the instances `reads` tell apart meet at: a plane's at the cube, a cube's at the
+/// device.
+fn meeting_scope(reads: &[(ReadBuiltinOp, Builtin)]) -> SyncScope {
+    if reads
+        .iter()
+        .any(|(_, builtin)| *builtin == Builtin::UnitPosY)
+    {
+        SyncScope::Cube
+    } else {
+        SyncScope::Device
+    }
+}
+
 /// Stores each local variable `block` declares its initial value right after the declaration. A
 /// declaration initializes once per kernel, and the block is about to run once per position.
 fn initialize_again(ctx: &mut Context, block: Ptr<BasicBlock>) {
@@ -184,11 +189,9 @@ fn initialize_again(ctx: &mut Context, block: Ptr<BasicBlock>) {
         .deref(ctx)
         .iter(ctx)
         .filter_map(|op| op.dyn_op(ctx).downcast_ref::<DeclareVariableOp>().copied())
+        .filter(|declaration| declaration.addr_space(ctx).0 == AddressSpace::Local)
         .collect::<Vec<_>>();
     for declaration in declarations {
-        if declaration.addr_space(ctx).0 != AddressSpace::Local {
-            continue;
-        }
         let Some(init) = declaration.initializer(ctx).map(|init| init.clone()) else {
             continue;
         };
@@ -214,20 +217,24 @@ fn check_alone(ctx: &Context, root: Ptr<Operation>, meet: SyncScope) -> Result<(
         root,
         |ctx, widest, node| {
             if let IRNode::Operation(op) = node {
-                let scope = match op_cast::<dyn Synchronizes>(&*op.dyn_op(ctx)) {
-                    Some(sync) => Some(sync.maximum_scope(ctx)),
-                    None if Operation::get_opid(op, ctx).dialect.to_string() == "barrier" => {
-                        Some(SyncScope::Cube)
-                    }
-                    None => None,
-                };
-                *widest = (*widest).max(scope);
+                *widest = (*widest).max(sync_scope(ctx, op));
             }
         },
     );
     match widest {
         Some(scope) if scope >= meet => verify_err_noloc!(InstancesMeet(scope)),
         _ => Ok(()),
+    }
+}
+
+/// The widest scope `op` syncs at, a barrier's wait syncing the cube; `None` where it syncs none.
+fn sync_scope(ctx: &Context, op: Ptr<Operation>) -> Option<SyncScope> {
+    match op_cast::<dyn Synchronizes>(&*op.dyn_op(ctx)) {
+        Some(sync) => Some(sync.maximum_scope(ctx)),
+        None if Operation::get_opid(op, ctx).dialect.to_string() == "barrier" => {
+            Some(SyncScope::Cube)
+        }
+        None => None,
     }
 }
 

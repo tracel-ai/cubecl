@@ -1,5 +1,6 @@
 //! One physical axis of a buffer as an affine combination of dimensions, and its coefficients.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::space::extent::Extent;
@@ -35,12 +36,14 @@ impl Scale {
         }
     }
 
-    pub(crate) fn is_negative(self) -> bool {
-        matches!(self, Scale::Static(n) if n < 0)
-    }
-
     pub fn is_dynamic(self) -> bool {
         matches!(self, Scale::Dynamic { .. })
+    }
+}
+
+impl Scale {
+    fn is_negative(self) -> bool {
+        matches!(self, Scale::Static(n) if n < 0)
     }
 }
 
@@ -93,7 +96,9 @@ impl Divisor {
             Divisor::Dynamic { min } => min,
         }
     }
+}
 
+impl Divisor {
     /// Whether this divides by `1`; a `Dynamic` divisor never is.
     pub(crate) fn is_unit(self) -> bool {
         self == Divisor::Static(1)
@@ -113,7 +118,7 @@ impl From<usize> for Divisor {
 /// and so is a coordinate a buffer stores as several pieces
 /// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Digit {
+pub struct Digit {
     /// The product of the extents of the digits inside this one.
     pub place_value: Radix,
     pub extent: Radix,
@@ -185,7 +190,7 @@ impl Radix {
 
 /// What a [`Digit`] keeps of `coordinate / place_value`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Quotient {
+pub enum Quotient {
     /// Its remainder by the digit's extent: a dimension folded inside another.
     Modulo,
     /// All of it: the outermost dimension of the fold.
@@ -195,7 +200,7 @@ pub(crate) enum Quotient {
 /// One dimension's contribution to one physical axis: its coordinate, or one [`Digit`] of it,
 /// times `scale`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct DimensionTerm {
+pub struct DimensionTerm {
     pub dimension: Dimension,
     pub scale: Scale,
     pub digit: Option<Digit>,
@@ -205,7 +210,7 @@ impl DimensionTerm {
     /// The largest coordinate the term takes over a region `extent` long. For a digit this is
     /// its own `extent - 1`, an upper bound whatever extent and start the region has, since a
     /// window is never moved along a digit.
-    pub(crate) fn largest_coordinate(&self, extent: usize) -> usize {
+    pub fn largest_coordinate(&self, extent: usize) -> usize {
         match self.digit.map(|digit| digit.extent) {
             Some(Radix::Static(digits)) => digits - 1,
             Some(Radix::Dynamic) => panic!(
@@ -220,7 +225,7 @@ impl DimensionTerm {
 
 /// Whether a physical axis's terms can land on the same cell, as stated by the caller.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Composition {
+pub enum Composition {
     /// No two logical positions share a cell: the terms partition the dimension.
     Disjoint,
     /// No two logical positions share a cell, but the cells start at an offset: a partition
@@ -232,10 +237,21 @@ pub(crate) enum Composition {
     Overlapping,
 }
 
+impl Composition {
+    /// What these terms are once moved by an offset: a partition stays one cell a position,
+    /// translated.
+    pub fn shifted(self) -> Composition {
+        match self {
+            Composition::Disjoint | Composition::Translated => Composition::Translated,
+            Composition::Overlapping => Composition::Overlapping,
+        }
+    }
+}
+
 /// One buffer axis as `(Σ coordinate(dimension) * scale + offset) / divisor`, floored.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PhysicalAxisMap {
-    terms: SmallVec<[DimensionTerm; Space::MAX_RANK]>,
+    terms: SmallVec<[DimensionTerm; MAX_RANK]>,
     offset: Offset,
     divisor: Divisor,
     composition: Composition,
@@ -245,7 +261,7 @@ pub struct PhysicalAxisMap {
 
 /// What a physical axis is addressed by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Addressed {
+pub enum Addressed {
     /// The leading dimension of this map's terms, naming its coordinate group.
     By(Dimension),
     /// A digit of a folded dimension: a coordinate of its own, never grouped with another axis.
@@ -255,6 +271,20 @@ pub(crate) enum Addressed {
 }
 
 impl PhysicalAxisMap {
+    /// One axis cut into blocks, stated in extents, coarsest first:
+    /// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`.
+    ///
+    /// # Assumptions
+    ///
+    /// `extents` names at least one dimension, each at least one wide.
+    ///
+    /// # Panics
+    ///
+    /// On no extents, or an extent of zero.
+    pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
+        super::axes_builder::split(extents)
+    }
+
     /// A map addressing no dimension: every position resolves to the same element.
     pub fn broadcast() -> Self {
         PhysicalAxisMap::scaled(&[])
@@ -263,38 +293,6 @@ impl PhysicalAxisMap {
     /// `dimension` whole, or the coarsest of the pieces it is stored as.
     pub fn of(dimension: Dimension) -> Self {
         PhysicalAxisMap::piece_of(dimension, 0)
-    }
-
-    /// One of the pieces `dimension` is stored as, an axis each, `piece` of them coarser.
-    pub fn piece_of(dimension: Dimension, piece: usize) -> Self {
-        PhysicalAxisMap {
-            terms: SmallVec::from_slice(&[DimensionTerm {
-                dimension,
-                scale: Scale::Static(1),
-                digit: None,
-            }]),
-            offset: Offset::Static(0),
-            divisor: Divisor::Static(1),
-            composition: Composition::Disjoint,
-            piece,
-        }
-    }
-
-    /// One `digit` of `dimension`'s coordinate at coefficient `1`: a buffer axis storing a piece
-    /// of the coordinate, read as the digit it is
-    /// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
-    pub(crate) fn digit_of(dimension: Dimension, digit: Digit) -> Self {
-        PhysicalAxisMap {
-            terms: SmallVec::from_slice(&[DimensionTerm {
-                dimension,
-                scale: Scale::Static(1),
-                digit: Some(digit),
-            }]),
-            offset: Offset::Static(0),
-            divisor: Divisor::Static(1),
-            composition: Composition::Overlapping,
-            piece: 0,
-        }
     }
 
     /// This physical axis partitioned by several logical ones, coarsest first:
@@ -307,7 +305,7 @@ impl PhysicalAxisMap {
 
     /// An affine combination, e.g. `affine(&[(Oh, stride), (Rh, dilation)])`.
     pub fn affine(terms: &[(Dimension, usize)]) -> Self {
-        let terms: SmallVec<[(Dimension, Scale); Space::MAX_RANK]> = terms
+        let terms: SmallVec<[(Dimension, Scale); MAX_RANK]> = terms
             .iter()
             .map(|&(dimension, scale)| {
                 (
@@ -359,15 +357,89 @@ impl PhysicalAxisMap {
             "PhysicalAxisMap::shifted: shift once, before `over`"
         );
         if offset != Offset::Static(0) {
-            self.composition = match self.composition {
-                Composition::Disjoint | Composition::Translated => Composition::Translated,
-                Composition::Overlapping => Composition::Overlapping,
-            };
+            self.composition = self.composition.shifted();
         }
         self.offset = offset;
         self
     }
 
+    /// The same combination divided by `divisor`, floored; a divisor every coefficient cancels
+    /// is reduced away.
+    pub fn over(mut self, divisor: impl Into<Divisor>) -> Self {
+        let divisor = divisor.into();
+        assert!(
+            divisor.bound() > 0,
+            "PhysicalAxisMap::over: a divisor of 0 does not map anywhere"
+        );
+        assert!(
+            self.divisor.is_unit(),
+            "PhysicalAxisMap::over: this map already divides by {:?}; state the whole divisor once",
+            self.divisor
+        );
+        assert!(
+            divisor.is_unit() || !self.has_negative_scale(),
+            "PhysicalAxisMap::over: a negative coefficient under a division floors the wrong way \
+             and is refused"
+        );
+        assert!(
+            divisor.is_unit() || self.digit_dimension().is_none(),
+            "PhysicalAxisMap::over: a digit under a division is refused"
+        );
+        self.divisor = divisor;
+        self.composition = Composition::Overlapping;
+        self.reduced()
+    }
+
+    /// The offset of this physical axis.
+    pub fn offset(&self) -> Offset {
+        self.offset
+    }
+
+    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
+    /// dynamic.
+    pub fn scale(&self, dimension: Dimension) -> isize {
+        self.terms
+            .iter()
+            .find(|t| t.dimension == dimension)
+            .map_or(0, |t| t.scale.get())
+    }
+}
+
+impl PhysicalAxisMap {
+    /// One of the pieces `dimension` is stored as, an axis each, `piece` of them coarser.
+    pub(crate) fn piece_of(dimension: Dimension, piece: usize) -> Self {
+        PhysicalAxisMap {
+            terms: SmallVec::from_slice(&[DimensionTerm {
+                dimension,
+                scale: Scale::Static(1),
+                digit: None,
+            }]),
+            offset: Offset::Static(0),
+            divisor: Divisor::Static(1),
+            composition: Composition::Disjoint,
+            piece,
+        }
+    }
+
+    /// One `digit` of `dimension`'s coordinate at coefficient `1`: a buffer axis storing a piece
+    /// of the coordinate, read as the digit it is
+    /// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
+    pub(crate) fn digit_of(dimension: Dimension, digit: Digit) -> Self {
+        PhysicalAxisMap {
+            terms: SmallVec::from_slice(&[DimensionTerm {
+                dimension,
+                scale: Scale::Static(1),
+                digit: Some(digit),
+            }]),
+            offset: Offset::Static(0),
+            divisor: Divisor::Static(1),
+            composition: Composition::Overlapping,
+            piece: 0,
+        }
+    }
+}
+
+impl PhysicalAxisMap {
     /// The same map with each term on a dimension of `fold` read as its digit of `into`
     /// ([`Projection::folded`](crate::Projection::folded)), `fold` outermost first.
     pub(crate) fn folded(mut self, into: Dimension, fold: &[(Dimension, usize)]) -> Self {
@@ -402,41 +474,17 @@ impl PhysicalAxisMap {
                 }),
             };
         }
-        if read {
-            assert!(
-                self.divisor.is_unit(),
-                "PhysicalAxisMap::folded: a digit under a division is refused"
-            );
-            self.composition = Composition::Overlapping;
-        }
-        self
+        if read { self.reading_a_digit() } else { self }
     }
 
-    /// The same combination divided by `divisor`, floored; a divisor every coefficient cancels
-    /// is reduced away.
-    pub fn over(mut self, divisor: impl Into<Divisor>) -> Self {
-        let divisor = divisor.into();
-        assert!(
-            divisor.bound() > 0,
-            "PhysicalAxisMap::over: a divisor of 0 does not map anywhere"
-        );
+    /// The same map once a term reads a digit: such a map overlaps.
+    fn reading_a_digit(mut self) -> Self {
         assert!(
             self.divisor.is_unit(),
-            "PhysicalAxisMap::over: this map already divides by {:?}; state the whole divisor once",
-            self.divisor
+            "PhysicalAxisMap::folded: a digit under a division is refused"
         );
-        assert!(
-            divisor.is_unit() || !self.has_negative_scale(),
-            "PhysicalAxisMap::over: a negative coefficient under a division floors the wrong way \
-             and is refused"
-        );
-        assert!(
-            divisor.is_unit() || self.digit_dimension().is_none(),
-            "PhysicalAxisMap::over: a digit under a division is refused"
-        );
-        self.divisor = divisor;
         self.composition = Composition::Overlapping;
-        self.reduced()
+        self
     }
 
     /// The same mapping without a divisor, when every static coefficient is divisible by it.
@@ -462,12 +510,10 @@ impl PhysicalAxisMap {
 
     /// What this physical axis is addressed by.
     pub(crate) fn addressed(&self) -> Addressed {
-        if self.digit_dimension().is_some() {
-            return Addressed::ByDigit;
-        }
-        match self.terms().first() {
-            Some(term) => Addressed::By(term.dimension),
-            None => Addressed::Broadcast,
+        match (self.digit_dimension(), self.terms().first()) {
+            (Some(_), _) => Addressed::ByDigit,
+            (None, Some(term)) => Addressed::By(term.dimension),
+            (None, None) => Addressed::Broadcast,
         }
     }
 
@@ -501,7 +547,7 @@ impl PhysicalAxisMap {
 
     /// The `(dimension, coefficient)` radices a disjoint map claims, coarsest first; empty
     /// otherwise.
-    pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); Space::MAX_RANK]> {
+    pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); MAX_RANK]> {
         match self.composition {
             Composition::Overlapping | Composition::Translated => SmallVec::new(),
             Composition::Disjoint => self
@@ -510,11 +556,6 @@ impl PhysicalAxisMap {
                 .map(|t| (t.dimension, t.scale.bound()))
                 .collect(),
         }
-    }
-
-    /// The offset of this physical axis.
-    pub fn offset(&self) -> Offset {
-        self.offset
     }
 
     /// The divisor, [`Static(1)`](Divisor::Static) unless [`over`](Self::over) made it rational.
@@ -628,15 +669,6 @@ impl PhysicalAxisMap {
         self.terms.iter().any(|t| t.dimension == dimension)
     }
 
-    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
-    /// dynamic.
-    pub fn scale(&self, dimension: Dimension) -> isize {
-        self.terms
-            .iter()
-            .find(|t| t.dimension == dimension)
-            .map_or(0, |t| t.scale.get())
-    }
-
     /// The one [`Dimension`] this map is the identity of, `None` otherwise.
     pub(crate) fn identity_dimension(&self) -> Option<Dimension> {
         match self.terms.as_slice() {
@@ -661,7 +693,7 @@ impl PhysicalAxisMap {
     pub(crate) fn flattened_dimensions(
         &self,
         space: &Space,
-    ) -> Option<SmallVec<[Dimension; Space::MAX_RANK]>> {
+    ) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
         if self.terms.is_empty()
             || self.offset != Offset::Static(0)
             || !self.divisor.is_unit()
@@ -676,7 +708,7 @@ impl PhysicalAxisMap {
                 Scale::Static(scale) => usize::try_from(scale).ok().map(|s| (term.dimension, s)),
                 Scale::Dynamic { .. } => None,
             })
-            .collect::<Option<SmallVec<[(Dimension, usize); Space::MAX_RANK]>>>()?;
+            .collect::<Option<SmallVec<[(Dimension, usize); MAX_RANK]>>>()?;
         terms.sort_by_key(|&(_, scale)| scale);
         let mut next_scale = Some(1);
         for &(dimension, scale) in &terms {

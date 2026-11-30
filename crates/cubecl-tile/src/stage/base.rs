@@ -49,7 +49,7 @@ pub enum StageOrder {
 impl StageOrder {
     /// The bytes one store of a fill transposing into a stage laid along a run writes, widest
     /// first: a chunk ([`RowChunks::CHUNK_BYTES`]), then half and a quarter of one.
-    pub(crate) const STORED_RUN_BYTES: [usize; 3] = [16, 8, 4];
+    const STORED_RUN_BYTES: [usize; 3] = [16, 8, 4];
 
     /// The values one line of a stage laid in this order holds, its source served `source_width`
     /// wide: the source's width in the source's order, one value where each source line's values
@@ -66,7 +66,7 @@ impl StageOrder {
     /// that holds at least two values and divides the row, so no store crosses a row or its
     /// padding. `None` where none does: the fill would store values one at a time, so the stage
     /// keeps its source's order.
-    pub(crate) fn stored_run(elem_bits: usize, edge: usize) -> Option<usize> {
+    fn stored_run(elem_bits: usize, edge: usize) -> Option<usize> {
         Self::STORED_RUN_BYTES
             .into_iter()
             .map(|bytes| bytes * 8 / elem_bits)
@@ -90,7 +90,7 @@ impl StageOrder {
     /// - The source's order for swizzled rows: a swizzle permutes the chunks of the source's rows.
     /// - The source's order on every target whose fragment load reads a strided run as fast as
     ///   a contiguous one.
-    pub(crate) fn for_fragments(
+    fn for_fragments(
         stage: &FactorStage,
         block: &[(Dimension, usize)],
         chunks: RowChunks,
@@ -144,7 +144,7 @@ pub struct FactorStage {
 }
 
 /// What a stage's fill does with its operand's values: the facts that decide whether it copies
-/// them as they lie ([`copied_as_it_lies`](Self::copied_as_it_lies)).
+/// them as they lie.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct StageSource {
     /// The stage holds the values the operand serves, neither decoded by its fill nor kept as
@@ -162,7 +162,7 @@ pub struct StageSource {
 
 impl StageSource {
     /// Whether the stage's fill copies the operand's values as they lie: every fact holds.
-    pub fn copied_as_it_lies(&self) -> bool {
+    pub(crate) fn copied_as_it_lies(&self) -> bool {
         self.served && self.plain && self.own_width && self.memory && self.direct
     }
 }
@@ -194,7 +194,7 @@ impl RowChunks {
     /// rows off a pointer and a stride (cmma) reads no swizzled row, so a swizzle becomes the
     /// other arrangement that keeps rows on distinct banks, padding; a TMA box lands rows dense,
     /// so padding becomes rows in order.
-    pub(crate) fn read_by(self, instruction: Instruction, delivery: Delivery) -> Self {
+    fn read_by(self, instruction: Instruction, delivery: Delivery) -> Self {
         let read = match (self, instruction) {
             (Self::Swizzled, Instruction::Cmma) => Self::Padded,
             (chunks, _) => chunks,
@@ -286,21 +286,22 @@ impl StageStorage {
             LineBytes(vector_size * elem_bits / 8),
         );
         let swizzle = form
-            .rows
+            .rows()
             .tma_swizzle()
             .map_err(|why| Decline::RowsNoDescriptorLands { why })?;
         let rank = space.rank();
         // A row spans the innermost dimension and those its swizzle merges beside it.
-        let span = form.rows.swizzle().map_or(1, |swizzle| swizzle.span());
+        let span = form.rows().swizzle().map_or(1, |swizzle| swizzle.span());
         let row = space.dimension_at(rank - 1);
         let period = match swizzle {
             TensorMapSwizzle::None => 1,
             _ => ChunkSwizzle::ROWS_PER_PERIOD,
         };
         for block in self.nesting(space).iter() {
-            let rows = match rank > span {
-                true => block.extent_at(rank - 1 - span),
-                false => 1,
+            let rows = if rank > span {
+                block.extent_at(rank - 1 - span)
+            } else {
+                1
             };
             let splits_row = (rank - span..rank).any(|p| block.extent_at(p) < space.extent_at(p));
             if splits_row || !rows.is_multiple_of(period) {
@@ -355,20 +356,7 @@ impl StageStorage {
                 block,
                 chunks,
                 order: StageOrder::AsSource,
-            } => {
-                let order = StageOrder::for_fragments(stage, block, *chunks, mma);
-                // A fragment's lanes read neighbouring rows of the run a row apart, and so do the
-                // fill's stores: rows of a whole number of bank passes would put them on one bank.
-                let chunks = match order {
-                    StageOrder::AlongRun { .. } => RowChunks::Padded,
-                    StageOrder::AsSource => *chunks,
-                };
-                Self::Tiled {
-                    block: block.clone(),
-                    chunks,
-                    order,
-                }
-            }
+            } => Self::tiled_for_fragments(block, *chunks, stage, mma),
             other => other.clone(),
         }
     }
@@ -423,6 +411,28 @@ impl StageStorage {
             StageStorage::Strided { .. } => None,
         }
     }
+
+    /// A tiled stage in the source's order, blocks of `block` whose rows are arranged as
+    /// `chunks`, as [`ordered_for_fragments`](Self::ordered_for_fragments) lays it out.
+    fn tiled_for_fragments(
+        block: &[(Dimension, usize)],
+        chunks: RowChunks,
+        stage: &FactorStage,
+        mma: &MmaProperties,
+    ) -> Self {
+        let order = StageOrder::for_fragments(stage, block, chunks, mma);
+        // A fragment's lanes read neighbouring rows of the run a row apart, and so do the
+        // fill's stores: rows of a whole number of bank passes would put them on one bank.
+        let chunks = match order {
+            StageOrder::AlongRun { .. } => RowChunks::Padded,
+            StageOrder::AsSource => chunks,
+        };
+        Self::Tiled {
+            block: block.to_vec(),
+            chunks,
+            order,
+        }
+    }
 }
 
 /// The block of edges `block` over `space`, `None` where it covers the whole of `space`.
@@ -444,7 +454,7 @@ fn block_space(block: &[(Dimension, usize)], space: &Space) -> Option<Space> {
             })
             .collect::<Vec<_>>(),
     );
-    (&nested != space).then_some(nested)
+    if &nested != space { Some(nested) } else { None }
 }
 
 #[cfg(test)]

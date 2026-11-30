@@ -9,30 +9,23 @@
 //!     .build()
 //! ```
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 #[cfg(test)]
 use crate::Composition;
-use crate::{Dimension, PhysicalAxisMap, Projection, Space};
+use crate::{Dimension, PhysicalAxisMap, Projection};
 
 /// A [`Projection`] under construction.
 #[derive(Clone, Debug)]
 pub struct AxesBuilder {
-    physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
-    spanning: SmallVec<[Dimension; Space::MAX_RANK]>,
+    physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
+    spanning: SmallVec<[Dimension; MAX_RANK]>,
 }
 
 impl AxesBuilder {
-    /// No axis stated yet.
-    pub(crate) fn new() -> Self {
-        AxesBuilder {
-            physical: SmallVec::new(),
-            spanning: SmallVec::new(),
-        }
-    }
-
     /// The next buffer axis, coarsest first: a [`Dimension`], one of the pieces it is stored as, or
-    /// a [`split`].
+    /// a [`split`](PhysicalAxisMap::split).
     pub fn axis(mut self, axis: impl Into<PhysicalAxisMap>) -> Self {
         self.physical.push(axis.into());
         self
@@ -59,13 +52,12 @@ impl AxesBuilder {
             .physical
             .split_last()
             .expect("the axes should be non-empty, as checked");
-        let mut dimensions: SmallVec<[Dimension; Space::MAX_RANK]> = SmallVec::new();
-        let mention =
-            |dimension: Dimension, dimensions: &mut SmallVec<[Dimension; Space::MAX_RANK]>| {
-                if !dimensions.contains(&dimension) {
-                    dimensions.push(dimension);
-                }
-            };
+        let mut dimensions: SmallVec<[Dimension; MAX_RANK]> = SmallVec::new();
+        let mention = |dimension: Dimension, dimensions: &mut SmallVec<[Dimension; MAX_RANK]>| {
+            if !dimensions.contains(&dimension) {
+                dimensions.push(dimension);
+            }
+        };
         for map in outer {
             for term in map.terms() {
                 mention(term.dimension, &mut dimensions);
@@ -87,6 +79,16 @@ impl AxesBuilder {
     }
 }
 
+impl AxesBuilder {
+    /// No axis stated yet.
+    pub(crate) fn new() -> Self {
+        AxesBuilder {
+            physical: SmallVec::new(),
+            spanning: SmallVec::new(),
+        }
+    }
+}
+
 /// An axis that *is* one coordinate: `.axis(K)`.
 impl From<Dimension> for PhysicalAxisMap {
     fn from(dimension: Dimension) -> Self {
@@ -94,14 +96,13 @@ impl From<Dimension> for PhysicalAxisMap {
     }
 }
 
-/// One axis cut into blocks, stated in extents, coarsest first:
-/// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`. Panics on no terms or extent 0.
+/// One axis cut into blocks ([`PhysicalAxisMap::split`]).
 pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
     assert!(
         !extents.is_empty(),
         "split: an axis is cut by at least one dimension"
     );
-    let mut terms: SmallVec<[(Dimension, usize); Space::MAX_RANK]> = SmallVec::new();
+    let mut terms: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
     let mut coefficient = 1;
     for &(dimension, extent) in extents.iter().rev() {
         assert!(extent > 0, "split: {dimension:?} has extent 0");
@@ -114,7 +115,7 @@ pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
 
 /// One axis several dimensions slide over, in coefficients: `oh·stride + rh·dilation`.
 #[cfg(test)]
-pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
+pub fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
     StencilAxis {
         coefficients: SmallVec::from_slice(coefficients),
         pad: 0,
@@ -124,15 +125,15 @@ pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
 /// A [`stencil`] before its padding is stated.
 #[cfg(test)]
 #[derive(Clone, Debug)]
-pub(crate) struct StencilAxis {
-    coefficients: SmallVec<[(Dimension, usize); Space::MAX_RANK]>,
+pub struct StencilAxis {
+    coefficients: SmallVec<[(Dimension, usize); MAX_RANK]>,
     pad: usize,
 }
 
 #[cfg(test)]
 impl StencilAxis {
     /// How many cells before the buffer's first the window's origin sits.
-    pub(crate) fn pad(mut self, pad: usize) -> Self {
+    pub fn pad(mut self, pad: usize) -> Self {
         self.pad = pad;
         self
     }

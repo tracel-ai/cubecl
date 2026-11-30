@@ -19,7 +19,7 @@ use crate::*;
 /// a [`LastArrival`](crate::launch::LastArrival)'s slot, which the last run to arrive adds the
 /// others' parts into.
 #[cube]
-pub(crate) fn adding_tile<E: Numeric, V: Size>(
+pub fn adding_tile<E: Numeric, V: Size>(
     arg: &mut TileTensor<'_>,
     partitioning: &Partitioning,
     first: bool,
@@ -28,14 +28,14 @@ pub(crate) fn adding_tile<E: Numeric, V: Size>(
     let lines = arg.lines::<E, V>();
     let geometry = RuntimeGeometry::of_tensor::<Vector<E, V>>(
         lines,
-        comptime!(arg.spec.projection.physical_rank()),
+        comptime!(arg.spec().projection().physical_rank()),
     );
     GlobalOperand::sink(
         adding_sink::<E, V>(lines, first),
         geometry,
         V::value(),
         space.space().clone(),
-        comptime!(arg.spec.clone()),
+        comptime!(arg.spec().clone()),
         comptime!(Write::Exclusive(Schedule::Sequential)),
     )
     .tile::<E>(space.levels().to_vec())

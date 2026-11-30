@@ -27,25 +27,11 @@ pub enum Monoid {
 impl Monoid {
     /// This monoid's identity element; a masked read past an operand's extent must return it.
     pub fn identity<E: Numeric>(#[comptime] monoid: Monoid) -> E {
-        let elem = elem_type_of::<E>();
-        let float = comptime!(elem.is_float());
         match monoid {
             Monoid::Sum => E::from_int(0),
             Monoid::Prod => E::from_int(1),
-            Monoid::Max => {
-                if float {
-                    E::cast_from(f32::NEG_INFINITY)
-                } else {
-                    E::min_value()
-                }
-            }
-            Monoid::Min => {
-                if float {
-                    E::cast_from(f32::INFINITY)
-                } else {
-                    E::max_value()
-                }
-            }
+            Monoid::Max => lowest::<E>(),
+            Monoid::Min => highest::<E>(),
         }
     }
 
@@ -61,6 +47,28 @@ impl Monoid {
             acc = monoid.combine::<E>(acc, v.extract(j));
         }
         acc
+    }
+}
+
+/// The lowest value of `E`: `-inf` on floats, the lowest value on integers.
+#[cube]
+fn lowest<E: Numeric>() -> E {
+    let elem = elem_type_of::<E>();
+    if comptime!(elem.is_float()) {
+        E::cast_from(f32::NEG_INFINITY)
+    } else {
+        E::min_value()
+    }
+}
+
+/// The highest value of `E`: `+inf` on floats, the highest value on integers.
+#[cube]
+fn highest<E: Numeric>() -> E {
+    let elem = elem_type_of::<E>();
+    if comptime!(elem.is_float()) {
+        E::cast_from(f32::INFINITY)
+    } else {
+        E::max_value()
     }
 }
 

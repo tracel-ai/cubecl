@@ -21,7 +21,6 @@ mod indexed;
 mod lane_runs;
 mod launch_planes;
 mod launch_units;
-mod launcher;
 mod leaf;
 mod leaves;
 mod matmul;

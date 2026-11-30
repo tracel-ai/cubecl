@@ -1,11 +1,13 @@
 //! Where a loop is: the box a kernel's loops reached ([`Region`]), and the leaves and planes below
 //! it.
 
-use super::{Level, Partitioning, Space};
+use super::{COPIED_LINE_DIMENSION, Level, Partitioning, Space};
+use crate::tile::index;
 use crate::{
     ComputeScope, Coords, Coverage, Dimension, Integer, IntegerExpand, MatrixDimensions, Path,
     Step, Walk,
 };
+use crate::{Tile, TileExpand, WalkExpand};
 use cubecl::{prelude::*, unexpanded};
 
 /// The path a kernel's loops took to a box, with the coordinates each loop handed out.
@@ -17,49 +19,11 @@ pub struct Region {
     /// The runtime sizes of the root's dynamic dimensions, positional.
     sizes: Sequence<usize>,
     #[cube(comptime)]
-    pub(crate) path: Path,
+    path: Path,
 }
 
 #[cube]
 impl Region {
-    pub(crate) fn new(
-        step_coords: Sequence<Coords<u32>>,
-        sizes: Sequence<usize>,
-        #[comptime] path: Path,
-    ) -> Region {
-        Region {
-            step_coords,
-            sizes,
-            path,
-        }
-    }
-
-    /// The empty path at the partitioning's space.
-    pub(crate) fn root(partitioning: &Partitioning) -> Region {
-        Region::rooted(
-            &partitioning.space,
-            comptime!(partitioning.levels.clone()),
-            0usize,
-        )
-    }
-
-    /// The empty path at `space`, which sits at `depth` in a partitioning of `levels`.
-    pub(crate) fn rooted(
-        space: &Space,
-        #[comptime] levels: Vec<Level>,
-        #[comptime] depth: usize,
-    ) -> Region {
-        Region::new(
-            Sequence::new(),
-            space.sizes.clone(),
-            comptime!(Path::new(
-                depth,
-                Partitioning::new(space.clone(), levels),
-                Vec::new()
-            )),
-        )
-    }
-
     /// The regions of the level below this one.
     pub fn walk(&self) -> Walk {
         Walk::of(&self.child(), comptime!(self.path.next()), self.clone())
@@ -95,6 +59,85 @@ impl Region {
         Region::cell(depth, &space, &level, edges, c0, c1)
     }
 
+    /// The innermost level's coordinate along `dimension`; `0` when the dimension is absent.
+    pub fn coord(&self, #[comptime] dimension: Dimension) -> usize {
+        let last = comptime!(self.path.len() - 1);
+        self.step_at(last).coord(dimension)
+    }
+
+    /// The first coordinate along `dimension` of the box this region covers, counted from its
+    /// root's: every level's coordinate along `dimension` times the tile it cuts there. What a
+    /// kernel bounds a walk of its own by, as an attention's causal queries bound the keys they
+    /// read.
+    pub fn origin(&self, #[comptime] dimension: Dimension) -> usize {
+        let mut origin = 0usize;
+        #[unroll]
+        for i in 0..comptime!(self.path.len()) {
+            if let Some(tile) = comptime!(self.path.level(i).tile(dimension)) {
+                origin += self.step_at(i).coord(dimension) * tile;
+            }
+        }
+        origin
+    }
+
+    /// The regions of `level` over this region's own box.
+    pub fn over(&self, #[comptime] level: &Level) -> Walk {
+        Walk::of(&self.child(), level.clone(), self.clone())
+    }
+}
+
+impl Region {
+    /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
+    /// an index placed a run of `tile` along ([`Indexing::Run`](crate::Indexing::Run)), the run's tiles alone; along
+    /// every other, this region's box. A tile whose entry names nothing, a coordinate past its
+    /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
+    /// group's rows by, every operand it holds windowed by the same regions, and what a routine
+    /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
+    pub fn walk_within(&self, _tile: &Tile) -> Walk {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl Region {
+    fn new(
+        step_coords: Sequence<Coords<u32>>,
+        sizes: Sequence<usize>,
+        #[comptime] path: Path,
+    ) -> Region {
+        Region {
+            step_coords,
+            sizes,
+            path,
+        }
+    }
+
+    /// The empty path at the partitioning's space.
+    pub(crate) fn root(partitioning: &Partitioning) -> Region {
+        Region::rooted(
+            partitioning.space(),
+            comptime!(partitioning.levels().to_vec()),
+            0usize,
+        )
+    }
+
+    /// The empty path at `space`, which sits at `depth` in a partitioning of `levels`.
+    pub(crate) fn rooted(
+        space: &Space,
+        #[comptime] levels: Vec<Level>,
+        #[comptime] depth: usize,
+    ) -> Region {
+        Region::new(
+            Sequence::new(),
+            space.sizes().clone(),
+            comptime!(Path::new(
+                depth,
+                Partitioning::new(space.clone(), levels),
+                Vec::new()
+            )),
+        )
+    }
+
     /// The region one level below the root at coordinates `(c0, c1)` along the first dimension of
     /// each of `edges`' two groups under `level`, `0` elsewhere, for a tile at `depth`.
     pub(crate) fn cell(
@@ -112,10 +155,8 @@ impl Region {
             // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
             let c = if p == edges.row_split {
                 c0.cast::<u32>()
-            } else if p == edges.col_split {
-                c1.cast::<u32>()
             } else {
-                0u32.runtime()
+                col_coordinate(c1, p == edges.col_split)
             };
             coords.push(c);
         }
@@ -133,7 +174,7 @@ impl Region {
     }
 
     /// The `i`-th step of the path.
-    pub(crate) fn step(&self, #[comptime] i: usize) -> Step {
+    pub(crate) fn step_at(&self, #[comptime] i: usize) -> Step {
         Step::new(
             self.step_coords.index(i).clone(),
             comptime!(self.path.space_at(i)),
@@ -147,31 +188,10 @@ impl Region {
         Space::with_sizes(&comptime!(self.path.child()), self.sizes.clone())
     }
 
-    /// The innermost level's coordinate along `dimension`; `0` when the dimension is absent.
-    pub fn coord(&self, #[comptime] dimension: Dimension) -> usize {
-        let last = comptime!(self.path.len() - 1);
-        self.step(last).coord(dimension)
-    }
-
     /// The line of a copy walk ([`Walk::copy`]) this region is: its coordinate along the walk's
     /// one dimension.
     pub(crate) fn copied_line(&self) -> usize {
-        self.coord(Level::COPIED)
-    }
-
-    /// The first coordinate along `dimension` of the box this region covers, counted from its
-    /// root's: every level's coordinate along `dimension` times the tile it cuts there. What a
-    /// kernel bounds a walk of its own by, as an attention's causal queries bound the keys they
-    /// read.
-    pub fn origin(&self, #[comptime] dimension: Dimension) -> usize {
-        let mut origin = 0usize;
-        #[unroll]
-        for i in 0..comptime!(self.path.len()) {
-            if let Some(tile) = comptime!(self.path.level(i).tile(dimension)) {
-                origin += self.step(i).coord(dimension) * tile;
-            }
-        }
-        origin
+        self.coord(COPIED_LINE_DIMENSION)
     }
 
     /// This path with one more level's coordinates below it.
@@ -189,10 +209,23 @@ impl Region {
             comptime!(self.path.below(level.clone())),
         )
     }
+}
 
-    /// The regions of `level` over this region's own box.
-    pub fn over(&self, #[comptime] level: &Level) -> Walk {
-        Walk::of(&self.child(), level.clone(), self.clone())
+/// [`Region::cell`]'s coordinate at a position that does not lead the row group: `c1` where it
+/// `leads` the column group, `0` elsewhere.
+#[cube]
+fn col_coordinate(c1: usize, #[comptime] leads: bool) -> u32 {
+    // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
+    if leads {
+        c1.cast::<u32>()
+    } else {
+        0u32.runtime()
+    }
+}
+
+impl RegionExpand {
+    pub fn __expand_walk_within_method(&self, scope: &Scope, tile: &TileExpand) -> WalkExpand {
+        index::expand_walk_within(self, scope, tile)
     }
 }
 
@@ -313,16 +346,8 @@ impl RegionExpand {
     /// walk, so each walk between is read at its first step.
     fn each_plane(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
         match self.path.next().coverage() {
-            Coverage::Distribute(ComputeScope::Plane) => match unroll {
-                true => self.expand_unroll(scope, body),
-                false => self.expand(scope, body),
-            },
-            Coverage::Walk => {
-                let first = self
-                    .__expand_walk_method(scope)
-                    .__expand_region_method(scope, 0usize.into_expand(scope));
-                first.each_plane(scope, body, unroll)
-            }
+            Coverage::Distribute(ComputeScope::Plane) => self.each_below(scope, body, unroll),
+            Coverage::Walk => self.first_below(scope).each_plane(scope, body, unroll),
             Coverage::Distribute(other) => panic!(
                 "Region::planes: a level dealt to each {other:?} lies below this region before any \
                  plane level, so this region has no planes of its own"
@@ -333,13 +358,49 @@ impl RegionExpand {
     /// `body` over every region at the bottom of this region's partitioning below it.
     fn each_leaf(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
         if self.path.at_bottom() {
-            body(scope, self);
-            return;
+            body(scope, self)
+        } else {
+            self.each_leaf_below(scope, body, unroll)
         }
+    }
+
+    /// `body` over every region at the bottom of the partitioning below each region of the level
+    /// below this one.
+    fn each_leaf_below(
+        self,
+        scope: &Scope,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+        unroll: bool,
+    ) {
         let mut below = |scope: &Scope, child: RegionExpand| child.each_leaf(scope, body, unroll);
-        match unroll {
-            true => self.expand_unroll(scope, &mut below),
-            false => self.expand(scope, &mut below),
+        self.each_below(scope, &mut below, unroll)
+    }
+
+    /// `body` over the regions of the level below this region, unrolled where `unroll` says.
+    fn each_below(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
+        if unroll {
+            self.expand_unroll(scope, body)
+        } else {
+            self.expand(scope, body)
         }
+    }
+
+    /// The first region of the level below this one.
+    fn first_below(self, scope: &Scope) -> RegionExpand {
+        self.__expand_walk_method(scope)
+            .__expand_region_method(scope, 0usize.into_expand(scope))
+    }
+}
+
+#[cube]
+impl Region {
+    pub(crate) fn path(&self) -> comptime_type!(Path) {
+        comptime!(self.path.clone())
+    }
+}
+
+impl RegionExpand {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 }

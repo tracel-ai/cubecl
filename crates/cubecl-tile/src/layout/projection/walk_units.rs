@@ -2,7 +2,7 @@
 
 use cubecl::zspace::SmallVec;
 
-use crate::{Dimension, Space};
+use crate::{Dimension, MAX_RANK, Space};
 
 /// One dimension a walk moves along, and how far one count of it moves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -25,7 +25,7 @@ pub struct WalkedDimension {
 /// - A walk's counts are read in the order of `dimensions`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct WalkUnits {
-    pub dimensions: SmallVec<[WalkedDimension; Space::MAX_RANK]>,
+    pub dimensions: SmallVec<[WalkedDimension; MAX_RANK]>,
 }
 
 impl WalkUnits {

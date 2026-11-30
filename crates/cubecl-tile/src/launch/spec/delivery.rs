@@ -28,27 +28,27 @@ pub enum Delivery {
 /// What an engine states about itself: everything a stage, its slot and a routine choosing a
 /// delivery ask of it. One per engine, in the engine's own file.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Engine {
+pub struct Engine {
     /// Who issues one move.
-    pub(crate) issuer: Issuer,
+    pub issuer: Issuer,
     /// The route a line takes.
-    pub(crate) route: Route,
+    pub route: Route,
     /// Whether a device has the engine. A landing after the fill returns also needs the barrier
     /// it lands on, which [`Delivery::runs_on`] asks for every engine.
-    pub(crate) present: fn(&DeviceProperties) -> bool,
+    pub present: fn(&DeviceProperties) -> bool,
     /// The line lengths it moves whole, in bytes; `None` for any.
-    pub(crate) line_bytes: Option<&'static [usize]>,
+    pub line_bytes: Option<&'static [usize]>,
     /// The most cells a box it moves holds along one dimension; `None` for no bound.
-    pub(crate) box_edge: Option<usize>,
+    pub box_edge: Option<usize>,
     /// The byte alignment a stage it lands in starts on; `0` for none.
-    pub(crate) stage_alignment: usize,
+    pub stage_alignment: usize,
 }
 
 /// Who issues one move of an engine: the granularity it moves at. Not which units share a fill's
 /// moves, which the level the stage's copies deal their lines by says
 /// ([`Level::copied_by`](crate::Level::copied_by)).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Issuer {
+pub enum Issuer {
     /// Each unit moves its own lines.
     Unit,
     /// One elected unit moves the whole stage of the cube that owns it.
@@ -57,7 +57,7 @@ pub(crate) enum Issuer {
 
 /// The route a line takes from its source to its stage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Route {
+pub enum Route {
     /// Through a unit's registers, where it can be decoded, padded, scanned or summed.
     Registers,
     /// Memory to memory, as it lies, without a unit touching it.
@@ -66,7 +66,7 @@ pub(crate) enum Route {
 
 /// When what a delivery moved has landed in its stage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Landing {
+pub enum Landing {
     /// When the fill returns: the units wrote the stage themselves.
     OnReturn,
     /// After the fill returns, once each unit's committed copies arrive on the slot's barrier.
@@ -80,7 +80,7 @@ impl Engine {
     /// When what this engine moved has landed: when the fill returns where the units wrote it
     /// themselves; after, on what the slot's barrier counts, where it went memory to memory: each
     /// unit's arrivals where every unit issued, the bytes the one issuer announced otherwise.
-    pub(crate) fn landing(&self) -> Landing {
+    pub fn landing(&self) -> Landing {
         match (self.route, self.issuer) {
             (Route::Registers, _) => Landing::OnReturn,
             (Route::MemoryToMemory, Issuer::Unit) => Landing::Arrivals,
@@ -96,16 +96,11 @@ impl Delivery {
     /// counts what aligning a stage to it can cost.
     pub const TMA_STAGE_ALIGNMENT: usize = TMA.stage_alignment;
 
-    /// What this delivery's engine states.
-    pub(crate) fn engine(self) -> &'static Engine {
-        match self {
-            Delivery::SyncPerUnit => &SYNC_PER_UNIT,
-            Delivery::AsyncPerUnit => &ASYNC_PER_UNIT,
-            Delivery::Tma => &TMA,
-        }
-    }
-
     /// Whether this delivery moves `stage` in one transfer, and why not where it cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::BoxPastDescriptor`] where an edge of `stage` is past the engine's box limit.
     pub fn moves(self, stage: &Space) -> Result<(), Decline> {
         let Some(most) = self.engine().box_edge else {
             return Ok(());
@@ -122,21 +117,25 @@ impl Delivery {
 
     /// Whether `device` has what this delivery runs on: its engine, and the barrier what it moves
     /// lands on where that is after the fill returns.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::DeliveryNotOnDevice`] where `device` lacks either.
     pub fn runs_on(self, device: &DeviceProperties) -> Result<(), Decline> {
-        let barriers = match self.landing() {
-            Landing::OnReturn => true,
-            Landing::Arrivals | Landing::Bytes => {
-                device.features.types.opaque.contains(&OpaqueType::Barrier)
-            }
-        };
-        match (self.engine().present)(device) && barriers {
-            true => Ok(()),
-            false => Err(Decline::DeliveryNotOnDevice(self)),
+        if (self.engine().present)(device) && self.lands_on(device) {
+            Ok(())
+        } else {
+            Err(Decline::DeliveryNotOnDevice(self))
         }
     }
 
     /// Whether this delivery fills a ring that holds its next stage as `prefetch` says: a stage
     /// held in the units' registers is one the units load and store themselves.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::PrefetchPastDelivery`] for a stage in registers this delivery moves without the
+    /// units.
     pub fn holds(self, prefetch: Prefetch) -> Result<(), Decline> {
         match (prefetch, self.landing()) {
             (Prefetch::InSlots, _) | (Prefetch::InRegisters, Landing::OnReturn) => Ok(()),
@@ -146,24 +145,39 @@ impl Delivery {
         }
     }
 
-    /// Whether this delivery fills a stage from an operand whose edge reads as `boundary` says: an
-    /// engine moving memory to memory fills past the edge with zero, never a monoid's identity.
-    pub fn reads_edge(self, boundary: Boundary) -> Result<(), Decline> {
-        match (self.route(), boundary) {
-            (Route::MemoryToMemory, Boundary::Identity(_)) => {
-                Err(Decline::IdentityEdgePastDelivery(self))
-            }
-            (Route::Registers, _) | (_, Boundary::Zero | Boundary::Clamp) => Ok(()),
-        }
-    }
-
     /// Whether this delivery moves lines `bits` long whole.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::LineNotCopied`] where its engine moves no line of that length.
     pub fn moves_lines(self, bits: usize) -> Result<(), Decline> {
         match self.engine().line_bytes {
             Some(lengths) if !lengths.iter().any(|&bytes| bytes * 8 == bits) => {
                 Err(Decline::LineNotCopied { bits })
             }
             Some(_) | None => Ok(()),
+        }
+    }
+}
+
+impl Delivery {
+    /// What this delivery's engine states.
+    pub(crate) fn engine(self) -> &'static Engine {
+        match self {
+            Delivery::SyncPerUnit => &SYNC_PER_UNIT,
+            Delivery::AsyncPerUnit => &ASYNC_PER_UNIT,
+            Delivery::Tma => &TMA,
+        }
+    }
+
+    /// Whether this delivery fills a stage from an operand whose edge reads as `boundary` says: an
+    /// engine moving memory to memory fills past the edge with zero, never a monoid's identity.
+    pub(crate) fn reads_edge(self, boundary: Boundary) -> Result<(), Decline> {
+        match (self.route(), boundary) {
+            (Route::MemoryToMemory, Boundary::Identity(_)) => {
+                Err(Decline::IdentityEdgePastDelivery(self))
+            }
+            (Route::Registers, _) | (_, Boundary::Zero | Boundary::Clamp) => Ok(()),
         }
     }
 
@@ -188,6 +202,17 @@ impl Delivery {
         match self.landing() {
             Landing::OnReturn => Rendezvous::Cube,
             Landing::Arrivals | Landing::Bytes => Rendezvous::Barrier,
+        }
+    }
+
+    /// Whether `device` has what this delivery's landing waits on: a barrier, unless the copy has
+    /// landed when it returns.
+    fn lands_on(self, device: &DeviceProperties) -> bool {
+        match self.landing() {
+            Landing::OnReturn => true,
+            Landing::Arrivals | Landing::Bytes => {
+                device.features.types.opaque.contains(&OpaqueType::Barrier)
+            }
         }
     }
 }

@@ -1,9 +1,10 @@
 //! The block and depth a contraction is cut to, shared by every nest schedule.
 
+use crate::ops::matmul::base::contracted_matrix;
 use crate::*;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ContractShape {
+pub struct ContractShape {
     /// The accumulator's space.
     pub space: Space,
     /// The accumulator's matrix edges.
@@ -34,7 +35,7 @@ pub(crate) struct ContractShape {
 
 impl ContractShape {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         lhs: &Space,
         rhs: &Space,
         space: Space,
@@ -51,14 +52,9 @@ impl ContractShape {
             .map(|&dimension| merged.extent(dimension))
             .collect::<Vec<_>>();
         let cols = acc_dimensions.cols(&space);
-        let spread = if contracted_per_step > 1 { 1 } else { vw / aw };
-        // A spread column rounds up: its last cell may be short.
+        let spread = column_spread(contracted_per_step, vw, aw);
         let cell = column_cell_width(contracted_per_step, spread, vw);
-        let nr = if spread > 1 {
-            cols.div_ceil(cell)
-        } else {
-            cols / cell
-        };
+        let nr = block_columns(cols, cell, spread);
 
         let mr = acc_dimensions.rows(&space);
 
@@ -80,43 +76,33 @@ impl ContractShape {
     }
 
     /// The dimensions a 2-D reading takes both operands over, if one describes them.
-    pub(crate) fn matrix_dimensions(
+    pub fn matrix_dimensions(
         &self,
         lhs: &Space,
         rhs: &Space,
     ) -> Option<(MatrixDimensions, MatrixDimensions)> {
         let lhs_dimensions = MatrixDimensions::new(lhs, self.mr, self.kc).ok()?;
-        let rhs_dimensions = match self.contracted_per_step > 1 {
-            true => MatrixDimensions::new(rhs, self.cols, self.kc).ok()?,
-            false => MatrixDimensions::new(rhs, self.kc, self.cols).ok()?,
-        };
+        let rhs_dimensions = self.rhs_matrix(rhs).ok()?;
         Some((lhs_dimensions, rhs_dimensions))
     }
 
     /// The lhs's `mr x kc` matrix dimensions for the 2-D nest.
-    pub(crate) fn lhs_dimensions(&self, lhs: &Space) -> MatrixDimensions {
+    pub fn lhs_dimensions(&self, lhs: &Space) -> MatrixDimensions {
         MatrixDimensions::new(lhs, self.mr, self.kc).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// The rhs's matrix dimensions: `(col, k)` at a summing step, `(k, col)` otherwise.
-    pub(crate) fn rhs_dimensions(&self, rhs: &Space) -> MatrixDimensions {
-        match self.contracted_per_step > 1 {
-            true => {
-                MatrixDimensions::new(rhs, self.cols, self.kc).unwrap_or_else(|e| panic!("{e}"))
-            }
-            false => {
-                MatrixDimensions::new(rhs, self.kc, self.cols).unwrap_or_else(|e| panic!("{e}"))
-            }
-        }
+    pub fn rhs_dimensions(&self, rhs: &Space) -> MatrixDimensions {
+        self.rhs_matrix(rhs).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// How many of the accumulator's innermost scalars one block column holds.
-    pub(crate) fn cell_width(&self) -> usize {
+    pub fn cell_width(&self) -> usize {
         column_cell_width(self.contracted_per_step, self.spread, self.vw)
     }
 
     /// The extents `row` unravels over.
-    pub(crate) fn row_extents(&self) -> Vec<usize> {
+    pub fn row_extents(&self) -> Vec<usize> {
         line_extents(
             &self.space,
             1,
@@ -126,7 +112,7 @@ impl ContractShape {
     }
 
     /// The extents `col` unravels over, the innermost counted in block-column cells.
-    pub(crate) fn column_line_extents(&self) -> Vec<usize> {
+    pub fn column_line_extents(&self) -> Vec<usize> {
         line_extents(
             &self.space,
             self.cell_width(),
@@ -136,24 +122,24 @@ impl ContractShape {
     }
 
     /// The accumulator's batch extents.
-    pub(crate) fn batch_extents(&self) -> Vec<usize> {
+    pub fn batch_extents(&self) -> Vec<usize> {
         (0..self.acc_dimensions.row_split)
             .map(|p| self.space.extent_at(p))
             .collect()
     }
 
     /// How many batch matrices a nest walks.
-    pub(crate) fn matrices(&self) -> usize {
+    pub fn matrices(&self) -> usize {
         self.batch_extents().iter().product()
     }
 
     /// The block's size in scalars, as [`SoftwareMatmul::budget`] counts it.
-    pub(crate) fn scalars(&self) -> usize {
+    pub fn scalars(&self) -> usize {
         self.mr * self.nr * self.contracted_per_step * self.aw * self.spread
     }
 
     /// The fastest contracted dimension, the one a walk steps innermost.
-    pub(crate) fn fastest_dimension(&self) -> Dimension {
+    pub fn fastest_dimension(&self) -> Dimension {
         self.reduce[self.reduce.len() - 1]
     }
 
@@ -169,13 +155,20 @@ impl ContractShape {
     }
 
     /// The fastest contracted dimension's extent, in scalars.
-    pub(crate) fn fastest_extent(&self) -> usize {
+    pub fn fastest_extent(&self) -> usize {
         self.reduce_extents[self.reduce_extents.len() - 1]
     }
 
     /// Whether the unit fan-out's fixed extracts stay in step with the flat walk's coordinate.
-    pub(crate) fn component_index_exact(&self) -> bool {
+    pub fn component_index_exact(&self) -> bool {
         self.reduce.len() == 1 || self.fastest_extent().is_multiple_of(self.lw)
+    }
+}
+
+impl ContractShape {
+    /// The rhs read as one matrix: `(col, k)` at a summing step, `(k, col)` otherwise.
+    fn rhs_matrix(&self, rhs: &Space) -> Result<MatrixDimensions, NoMatrix> {
+        contracted_matrix(rhs, self.kc, self.cols, self.contracted_per_step <= 1)
     }
 }
 
@@ -183,10 +176,29 @@ impl ContractShape {
 fn column_cell_width(contracted_per_step: usize, spread: usize, vw: usize) -> usize {
     if contracted_per_step > 1 {
         1
-    } else if spread > 1 {
-        spread
     } else {
-        vw
+        lane_cell_width(spread, vw)
+    }
+}
+
+/// [`column_cell_width`] past a summing step: `spread` scalars when spread, else the rhs width.
+fn lane_cell_width(spread: usize, vw: usize) -> usize {
+    if spread > 1 { spread } else { vw }
+}
+
+/// How many accumulator values one rhs line spreads across: one at a summing step, the rhs
+/// width over the accumulator's otherwise.
+fn column_spread(contracted_per_step: usize, vw: usize, aw: usize) -> usize {
+    if contracted_per_step > 1 { 1 } else { vw / aw }
+}
+
+/// How many block columns of `cell` scalars cover `cols`: a spread column rounds up, its last
+/// cell may be short.
+fn block_columns(cols: usize, cell: usize, spread: usize) -> usize {
+    if spread > 1 {
+        cols.div_ceil(cell)
+    } else {
+        cols / cell
     }
 }
 

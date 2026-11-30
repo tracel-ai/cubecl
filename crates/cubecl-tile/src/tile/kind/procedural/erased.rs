@@ -17,14 +17,14 @@ use crate::tile::held::read_as;
 
 /// A recipe as a tile holds it: its values, at the element it computes them in.
 #[doc(hidden)]
-pub(crate) trait RecipeCall {
+trait RecipeCall {
     fn call(&self, scope: &Scope, coordinates: &RecipeCoordsExpand) -> ExpandValue;
     fn element(&self, scope: &Scope) -> ElemType;
 }
 
 /// A separable recipe as a tile holds it.
 #[doc(hidden)]
-pub(crate) trait SeparableCall: RecipeCall {
+trait SeparableCall: RecipeCall {
     fn call_factors(&self, scope: &Scope) -> usize;
     fn call_factor_reads(&self, scope: &Scope, factor: usize, dimension: Dimension) -> bool;
     fn call_factor(
@@ -77,20 +77,20 @@ where
 /// Expansion-time type erasure for a [`Recipe`]: it computes at its own element, and a read names
 /// the element it wants. It is never a GPU virtual call.
 #[derive(Clone)]
-pub(crate) struct ErasedRecipe;
+pub struct ErasedRecipe;
 
 #[derive(Clone)]
-pub(crate) struct ErasedRecipeExpand {
+pub struct ErasedRecipeExpand {
     state: Arc<dyn RecipeCall>,
     separable: Option<Arc<dyn SeparableCall>>,
     /// The identity the recipe is everywhere, where it is one: what an op it is handed to may
     /// skip.
-    pub(crate) identity: Option<Identity>,
+    identity: Option<Identity>,
 }
 
 /// A value an operation leaves its other operand unchanged by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Identity {
+pub enum Identity {
     /// Of a sum ([`Procedural::zero`](super::Procedural::zero)).
     Zero,
     /// Of a product ([`Procedural::one`](super::Procedural::one)).
@@ -107,7 +107,7 @@ impl Identity {
 }
 
 impl ErasedRecipe {
-    pub(crate) fn __expand_new<T: Numeric, R: Recipe<T> + 'static>(
+    pub fn __expand_new<T: Numeric, R: Recipe<T> + 'static>(
         _scope: &Scope,
         recipe: R::ExpandType,
     ) -> ErasedRecipeExpand {
@@ -122,10 +122,7 @@ impl ErasedRecipe {
     }
 
     /// A recipe that is `identity` everywhere, computing at `T`, and says so.
-    pub(crate) fn __expand_identity<T: Numeric>(
-        scope: &Scope,
-        identity: Identity,
-    ) -> ErasedRecipeExpand {
+    pub fn __expand_identity<T: Numeric>(scope: &Scope, identity: Identity) -> ErasedRecipeExpand {
         let everywhere = ConstantExpand::<T> {
             value: T::from_int(identity.value()).into_expand(scope),
         };
@@ -135,7 +132,7 @@ impl ErasedRecipe {
         }
     }
 
-    pub(crate) fn __expand_new_separable<T: Numeric, R: super::Separable<T> + 'static>(
+    pub fn __expand_new_separable<T: Numeric, R: super::Separable<T> + 'static>(
         _scope: &Scope,
         recipe: R::ExpandType,
     ) -> ErasedRecipeExpand
@@ -154,38 +151,40 @@ impl ErasedRecipe {
     }
 
     /// The value at `coordinates`, as `E`.
-    pub(crate) fn evaluate<E: Numeric>(&self, _coordinates: &RecipeCoords) -> E {
+    pub fn evaluate<E: Numeric>(&self, _coordinates: &RecipeCoords) -> E {
         unexpanded!()
     }
 
     /// One factor per contracted dimension if the recipe is separable, else `None`.
-    pub(crate) fn factorization(&self) -> comptime_type!(Option<usize>) {
+    pub fn factorization(&self) -> comptime_type!(Option<usize>) {
         unexpanded!()
     }
 
     /// The identity this recipe is everywhere, where it is one.
-    pub(crate) fn identity(&self) -> comptime_type!(Option<Identity>) {
+    pub fn identity(&self) -> comptime_type!(Option<Identity>) {
         unexpanded!()
     }
 
     /// Factor `factor` at `coordinates`, as `E`.
-    pub(crate) fn factor<E: Numeric>(&self, _coordinates: &RecipeCoords, _factor: usize) -> E {
+    pub fn factor<E: Numeric>(&self, _coordinates: &RecipeCoords, _factor: usize) -> E {
         unexpanded!()
     }
 
     /// Whether one separable factor reads `dimension` from its recipe coordinates.
     #[allow(dead_code)] // Reached through its expand, from [`Procedural::factor_reads`].
-    pub(crate) fn factor_reads(
-        &self,
-        _factor: usize,
-        _dimension: Dimension,
-    ) -> comptime_type!(bool) {
+    pub fn factor_reads(&self, _factor: usize, _dimension: Dimension) -> comptime_type!(bool) {
         unexpanded!()
     }
 }
 
 impl ErasedRecipeExpand {
-    pub(crate) fn __expand_evaluate_method<E: Numeric>(
+    /// The identity this recipe is everywhere, where it is one: what an op it is handed to may
+    /// skip.
+    pub fn identity(&self) -> Option<Identity> {
+        self.identity
+    }
+
+    pub fn __expand_evaluate_method<E: Numeric>(
         &self,
         scope: &Scope,
         coordinates: &RecipeCoordsExpand,
@@ -194,17 +193,17 @@ impl ErasedRecipeExpand {
         read_as::<E>(scope, value, self.state.element(scope))
     }
 
-    pub(crate) fn __expand_factorization_method(&self, scope: &Scope) -> Option<usize> {
+    pub fn __expand_factorization_method(&self, scope: &Scope) -> Option<usize> {
         self.separable
             .as_ref()
             .map(|separable| separable.call_factors(scope))
     }
 
-    pub(crate) fn __expand_identity_method(&self, _scope: &Scope) -> Option<Identity> {
-        self.identity
+    pub fn __expand_identity_method(&self, _scope: &Scope) -> Option<Identity> {
+        self.identity()
     }
 
-    pub(crate) fn __expand_factor_method<E: Numeric>(
+    pub fn __expand_factor_method<E: Numeric>(
         &self,
         scope: &Scope,
         coordinates: &RecipeCoordsExpand,
@@ -212,16 +211,12 @@ impl ErasedRecipeExpand {
     ) -> NativeExpand<E> {
         let value = match &self.separable {
             Some(separable) => separable.call_factor(scope, coordinates, factor),
-            // An unfactorized recipe is its own factor zero.
-            None => {
-                assert_eq!(factor, 0, "recipe states no factorization beyond itself");
-                self.state.call(scope, coordinates)
-            }
+            None => self.own_factor(scope, coordinates, factor),
         };
         read_as::<E>(scope, value, self.state.element(scope))
     }
 
-    pub(crate) fn __expand_factor_reads_method(
+    pub fn __expand_factor_reads_method(
         &self,
         scope: &Scope,
         factor: usize,
@@ -231,6 +226,19 @@ impl ErasedRecipeExpand {
             Some(separable) => separable.call_factor_reads(scope, factor, dimension),
             None => true,
         }
+    }
+}
+
+impl ErasedRecipeExpand {
+    /// Factor `factor` of an unfactorized recipe, which is its own factor zero.
+    fn own_factor(
+        &self,
+        scope: &Scope,
+        coordinates: &RecipeCoordsExpand,
+        factor: usize,
+    ) -> ExpandValue {
+        assert_eq!(factor, 0, "recipe states no factorization beyond itself");
+        self.state.call(scope, coordinates)
     }
 }
 

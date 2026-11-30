@@ -59,7 +59,7 @@ pub fn async_lines<I2: Numeric, W: Size>(
          one of those, and this one's are {bytes}: serve the operand in lines one copy moves"
     ));
     for line in Walk::copy(&fill, total) {
-        copy_line_async::<I2, W>(d, s, layout, line.coord(Level::COPIED));
+        copy_line_async::<I2, W>(d, s, layout, line.coord(COPIED_LINE_DIMENSION));
     }
 }
 
@@ -78,7 +78,7 @@ fn copy_line_async<I2: Numeric, W: Size>(
     let run = s.item_run(coords);
     let width = W::value();
     let dst = &mut d[offset..offset + 1];
-    if comptime!(s.check) {
+    if comptime!(s.check()) {
         copy_async_checked(run, dst, comptime!(width as u32));
     } else {
         copy_async(run, dst, comptime!(width as u32));

@@ -12,7 +12,7 @@ use crate::*;
 /// `K` side by side as one row, as a box over the matrix it splits lands them, and its rows are
 /// keyed on the axis before them, the rows a fragment reads together.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ChunkSwizzle {
+pub struct ChunkSwizzle {
     /// The first of the physical axes a block row's lines span, the last of them the innermost.
     line_axis: usize,
     /// Physical axes a block row's lines span: the innermost, and those merged before it.
@@ -40,12 +40,12 @@ impl ChunkSwizzle {
 
     /// Rows the keys repeat within, whatever the row's length: every row's period of keys divides
     /// it.
-    pub(crate) const ROWS_PER_PERIOD: usize = Self::BANK_PERIOD_BYTES / RowChunks::CHUNK_BYTES;
+    pub const ROWS_PER_PERIOD: usize = Self::BANK_PERIOD_BYTES / RowChunks::CHUNK_BYTES;
 
     /// The swizzle of a stage with line `extents`, its innermost block's `block_axes` last, `None`
     /// where there is nothing to permute. A row spans the innermost axis, and each axis before it
     /// whose lines fit one bank period with the row's, leaving the block an axis of rows.
-    pub(crate) fn new(extents: &[usize], line: LineBytes, block_axes: usize) -> Option<Self> {
+    pub fn new(extents: &[usize], line: LineBytes, block_axes: usize) -> Option<Self> {
         let LineBytes(line_bytes) = line;
         let rank = extents.len();
         assert!(
@@ -104,7 +104,7 @@ impl ChunkSwizzle {
     /// (the TMA stage alignment). A longer row has no descriptor
     /// swizzle: the engine's spans stop at 128 bytes. Neither has one of lines wider than the 16
     /// bytes the engine moves together.
-    pub(crate) fn tma(&self) -> Option<TensorMapSwizzle> {
+    pub fn tma(&self) -> Option<TensorMapSwizzle> {
         if self.chunk_bytes != RowChunks::CHUNK_BYTES {
             return None;
         }
@@ -118,26 +118,28 @@ impl ChunkSwizzle {
 
     /// The physical axis holding a block's rows, whose coordinate keys the swizzle: the one
     /// before the row's lines.
-    pub(crate) fn row_axis(&self) -> usize {
+    pub fn row_axis(&self) -> usize {
         self.line_axis - 1
     }
 
     /// The first of the physical axes a block row's lines span, whose coordinates the swizzle
     /// moves.
-    pub(crate) fn line_axis(&self) -> usize {
+    pub fn line_axis(&self) -> usize {
         self.line_axis
     }
 
     /// Physical axes a block row's lines span: the innermost, and those merged before it.
-    pub(crate) fn span(&self) -> usize {
+    pub fn span(&self) -> usize {
         self.span
     }
 
     /// Lines a block row holds along the `s`-th axis it spans, outermost first.
-    pub(crate) fn span_lines(&self, s: usize) -> usize {
+    pub fn span_lines(&self, s: usize) -> usize {
         self.span_lines[s]
     }
+}
 
+impl ChunkSwizzle {
     /// Host twin of [`swizzled_line`].
     #[cfg(test)]
     fn line_of(&self, line: usize, row: usize) -> usize {
@@ -147,7 +149,7 @@ impl ChunkSwizzle {
 
 /// Where line `line` of block row `row` is kept under `swizzle`; its own inverse.
 #[cube]
-pub(crate) fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> u32 {
+pub fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> u32 {
     let key = row
         .divided_by(comptime!(swizzle.rows_per_key as u32).runtime())
         .remainder(comptime!(swizzle.keys as u32).runtime());

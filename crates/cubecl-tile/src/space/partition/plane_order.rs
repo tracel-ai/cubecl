@@ -76,11 +76,6 @@ impl PlaneOrder {
         }
     }
 
-    /// The most cubes the launch holds, where [`capped`](Self::capped).
-    pub(crate) fn cap(&self) -> Option<usize> {
-        self.cubes
-    }
-
     /// This order with the launch's cubes holding `planes` planes each, which need not be a
     /// block's: a block then spans several cubes, or a cube several blocks.
     pub fn cubes_of(self, planes: usize) -> Self {
@@ -108,6 +103,13 @@ impl PlaneOrder {
 
     pub fn block_order(&self) -> CubeOrder {
         self.block_order
+    }
+}
+
+impl PlaneOrder {
+    /// The most cubes the launch holds, where [`capped`](Self::capped).
+    pub(crate) fn cap(&self) -> Option<usize> {
+        self.cubes
     }
 
     pub(crate) fn block_dimensions(&self) -> impl Iterator<Item = Dimension> + '_ {
@@ -246,7 +248,9 @@ impl UnitCube {
     pub fn units(&self) -> usize {
         self.plane_width * self.planes
     }
+}
 
+impl UnitCube {
     /// The order the launch's units take a level's tiles in: one tile a unit, the tiles in row
     /// order, [`units`](Self::units) a cube.
     pub(crate) fn order(&self) -> PlaneOrder {
@@ -272,7 +276,7 @@ mod tests {
     }
 
     /// One plane a tile of two along `N`, one plane a cube, over `columns`.
-    fn one_plane_a_cube(columns: usize) -> Partitioning {
+    fn one_plane_a_cube_over_columns(columns: usize) -> Partitioning {
         Partitioning::new(
             Space::new(&[(N, columns)]),
             Levels::leaf(&[(N, 2)])
@@ -316,11 +320,11 @@ mod tests {
     /// one dimension, still spills into a row it does not fill, and overruns it.
     #[test]
     fn a_spill_divides_the_cubes_where_it_can() {
-        let vocabulary = one_plane_a_cube(151_936);
+        let vocabulary = one_plane_a_cube_over_columns(151_936);
         assert_eq!(counts(&vocabulary), (37_984, 2, 1));
         assert!(!vocabulary.overhangs(N));
 
-        let prime = one_plane_a_cube(2 * 65_537);
+        let prime = one_plane_a_cube_over_columns(2 * 65_537);
         assert_eq!(counts(&prime), (CUBES_PER_GRID_DIMENSION as u32, 2, 1));
         assert!(prime.overhangs(N));
     }
@@ -328,6 +332,9 @@ mod tests {
     /// A grid one dimension holds stays one row.
     #[test]
     fn a_grid_one_dimension_holds_is_one_row() {
-        assert_eq!(counts(&one_plane_a_cube(2 * 1000)), (1000, 1, 1));
+        assert_eq!(
+            counts(&one_plane_a_cube_over_columns(2 * 1000)),
+            (1000, 1, 1)
+        );
     }
 }

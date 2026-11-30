@@ -10,308 +10,503 @@ use super::scaled::check_scaled_copy;
 use crate::*;
 
 #[cube]
-impl Tile {
-    /// [`quantize_from`](Tile::quantize_from) a float source in memory, written in this tile's
-    /// own loads ([`vector_tile`](Tile::vector_tile)), each read as whole lines of the source.
-    /// The source may leave out a dimension of the values only if it is one wide.
-    ///
-    /// The block scales are calibrated first ([`Factor::calibrate_from`]), and the window's
-    /// holder meets before its units encode the values under them. Where one load is one block,
-    /// alone under its scale, each load calibrates its block as it encodes it, with no meeting.
-    pub(crate) fn copy_quantized_from<F: Float>(&mut self, src: &Tile) {
-        let coarse = self.factor.coarse();
-        let packing = self.packing();
-        let value = comptime!(packing.quantized_value(self.element));
-        let scales = self.factor.innermost_scale();
-        let space = comptime!(self.place.space.clone());
-        let (load, scale_load) = (self.vector_tile(), scales.vector_tile());
-        let fused = comptime!(one_block_a_load(
-            &load,
-            &space,
-            &scales.place.space,
-            &scale_load
-        ));
-        if !fused {
-            self.factor.calibrate_from::<F>(src, coarse, value);
-            // The scales are read back from wherever they are stored, global memory included.
-            match comptime!(self.place.holder()) {
-                ComputeScope::Plane => sync_plane_storage(),
-                _ => sync_storage(),
-            }
+pub fn copy_quantized_from<F: Float>(this: &mut Tile, src: &Tile) {
+    let coarse = this.carried_scales().coarse();
+    let packing = this.packing();
+    let value = comptime!(packing.quantized_value(this.element()));
+    let scales = this.carried_scales().innermost_scale();
+    let space = comptime!(this.placement().space.clone());
+    let (load, scale_load) = (this.vector_tile(), scales.vector_tile());
+    let fused = comptime!(one_block_a_load(
+        &load,
+        &space,
+        &scales.placement().space,
+        &scale_load
+    ));
+    if !fused {
+        calibrate_and_publish::<F>(this, src, coarse, value);
+    }
+    let sw = comptime!(load.values());
+    // The written view borrows its own handle on this tile, which the copy still reads.
+    let mut into = this.clone();
+    match comptime!(packing) {
+        Packing::Plain | Packing::Words { .. } => {
+            copy_encoded_as_stored::<F>(&*this, src, &mut into, coarse, sw)
         }
-        let sw = comptime!(load.values());
-        // The written view borrows its own handle on this tile, which the copy still reads.
-        let mut into = self.clone();
-        match comptime!(packing) {
-            Packing::Plain | Packing::Words { .. } => {
-                let define!(Stored) = self.element;
-                let size!(SW) = sw;
-                self.copy_encoded::<F, Stored, SW>(src, into.nd_mut::<Stored, SW>(), coarse);
-            }
-            Packing::Packed { field: _ } => {
-                let size!(WP) = comptime!(packing.physical(sw));
-                self.copy_encoded::<F, u32, WP>(src, into.nd_words_mut::<WP>(), coarse);
-            }
+        Packing::Packed { field: _ } => copy_encoded_as_words::<F>(
+            &*this,
+            src,
+            &mut into,
+            coarse,
+            comptime!(packing.physical(sw)),
+        ),
+    }
+}
+
+/// Calibrate this tile's scales from `src`, then publish them to every unit that reads them
+/// back, from wherever they are stored, global memory included.
+#[cube]
+fn calibrate_and_publish<F: Float>(
+    this: &mut Tile,
+    src: &Tile,
+    coarse: f32,
+    #[comptime] value: QuantValue,
+) {
+    this.carried_scales()
+        .calibrate_from::<F>(src, coarse, value);
+    match comptime!(this.placement().holder()) {
+        ComputeScope::Plane => sync_plane_storage(),
+        _ => sync_storage(),
+    }
+}
+
+/// [`copy_encoded`] into `into` read as its stored element, `sw` values a load.
+#[cube]
+fn copy_encoded_as_stored<F: Float>(
+    this: &Tile,
+    src: &Tile,
+    into: &mut Tile,
+    coarse: f32,
+    #[comptime] sw: usize,
+) {
+    let define!(Stored) = this.element();
+    let size!(SW) = sw;
+    copy_encoded::<F, Stored, SW>(this, src, into.nd_mut::<Stored, SW>(), coarse);
+}
+
+/// [`copy_encoded`] into `into` read as `wp` words a load.
+#[cube]
+fn copy_encoded_as_words<F: Float>(
+    this: &Tile,
+    src: &Tile,
+    into: &mut Tile,
+    coarse: f32,
+    #[comptime] wp: usize,
+) {
+    let size!(WP) = wp;
+    copy_encoded::<F, u32, WP>(this, src, into.nd_words_mut::<WP>(), coarse);
+}
+
+/// The copy, into `out`: this tile's loads as its buffer holds them, cyclically across the
+/// units that fill it.
+#[cube]
+fn copy_encoded<F: Float, I: Numeric, WP: Size>(
+    this: &Tile,
+    src: &Tile,
+    out: MaskedMut<'_, Vector<I, WP>, CoordsDyn>,
+    coarse: f32,
+) {
+    let (load, line) = (this.vector_tile(), src.vector_tile());
+    let lw = comptime!(line.values());
+    let size!(LW) = lw;
+    let space = comptime!(this.placement().space.clone());
+    let from = comptime!(src.placement().space.clone());
+    let along = from.dimension_at(from.rank() - 1);
+    let varies = this.carried_scales().varies_along(comptime!(along));
+    comptime!(check_scaled_copy(
+        "Tile::quantize_from",
+        &space,
+        &from,
+        &load,
+        lw,
+        varies
+    ));
+    let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
+    let mut out = out;
+    // A window its holder shares is the holder's units' to fill, as a plain copy's is.
+    let holder = comptime!(this.placement().holder());
+    let fill = this.copy_level();
+    let fill = comptime!(fill.held_by(holder));
+    let loads = comptime!(load.counts(&space).iter().product::<usize>());
+    // The loads dealt to the units that fill, as a straight fill's lines are.
+    for load in Walk::copy(&fill, comptime!(loads).runtime()) {
+        encode_load_into::<F, I, WP, LW>(
+            this,
+            &read,
+            &mut out,
+            load.coord(COPIED_LINE_DIMENSION) as u32,
+            coarse,
+            &from,
+            line.clone(),
+        );
+    }
+}
+
+/// This tile's `at_load`-th load, its lines read out of `read`, a source spanning `from` read
+/// in `line`s, encoded under their scales and written into `out`. Where the load is one block
+/// alone under its scale, the scale is calibrated here, from the load's lines, and written
+/// beside it; elsewhere it was, and is read back.
+#[cube]
+fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
+    this: &Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    out: &mut MaskedMut<'_, Vector<I, WP>, CoordsDyn>,
+    at_load: u32,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+) {
+    let load = this.vector_tile();
+    let (sw, lw) = comptime!((load.values(), line.values()));
+    let lines = sw / lw;
+    let packing = this.packing();
+    let value = comptime!(packing.quantized_value(this.element()));
+    let two_levels = comptime!(this.carried_scales().depth() > 1);
+    let scales = this.carried_scales().innermost_scale();
+    let space = comptime!(this.placement().space.clone());
+    let scale_load = scales.vector_tile();
+    let fused = comptime!(one_block_a_load(
+        &load,
+        &space,
+        &scales.placement().space,
+        &scale_load
+    ));
+    let rank = space.rank();
+    let start = load.start(at_load, &space);
+    // The source lines this load holds, `offset` their place in it, where each is read, and
+    // the scale it is over.
+    let mut held = Array::<Vector<F, LW>>::new(lines);
+    let mut over = Array::<f32>::new(lines);
+    let mut most = F::new(0.0);
+    #[unroll]
+    for c in 0..lines {
+        let offset = c * lw;
+        let mut at = Coords::<u32>::new();
+        let mut to = Coords::<u32>::new();
+        #[unroll]
+        for p in 0..rank {
+            let inner = comptime!(load.offset_along(offset, space.dimension_at(p)) as u32);
+            let coord = start.at(p) + inner;
+            at.push(coord);
+            push_where_spanned(&mut to, coord, from.contains(space.dimension_at(p)));
+        }
+        held[c] = read.read(line.index(&to, from));
+        if fused {
+            most = max(most, largest::<F, LW>(held[c]));
+        } else {
+            over[c] =
+                this.carried_scales()
+                    .at_coords(&at, space.clone(), comptime!(Guard::Checked));
         }
     }
+    write_fused_scale::<F>(
+        this, &scales, &mut over, most, coarse, &start, &space, value, two_levels, fused, lines,
+    );
+    let mut words = Vector::<I, WP>::new(I::from_int(0));
+    #[unroll]
+    for c in 0..lines {
+        let values = encoded::<F, LW>(held[c], over[c], value, two_levels);
+        words = place_at::<I, WP, LW>(words, values, c * lw, packing);
+    }
+    out.write(load.index(&start, &space), words);
+}
 
-    /// The copy, into `out`: this tile's loads as its buffer holds them, cyclically across the
-    /// units that fill it.
-    fn copy_encoded<F: Float, I: Numeric, WP: Size>(
-        &self,
-        src: &Tile,
-        out: MaskedMut<'_, Vector<I, WP>, CoordsDyn>,
-        coarse: f32,
-    ) {
-        let (load, line) = (self.vector_tile(), src.vector_tile());
-        let lw = comptime!(line.values());
-        let size!(LW) = lw;
-        let space = comptime!(self.place.space.clone());
-        let from = comptime!(src.place.space.clone());
-        let along = from.dimension_at(from.rank() - 1);
-        let varies = self.factor.varies_along(comptime!(along));
-        comptime!(check_scaled_copy(
-            "Tile::quantize_from",
-            &space,
+/// Push `coord` onto `to` where the source spans its dimension, `spanned`.
+#[cube]
+fn push_where_spanned(to: &mut Coords<u32>, coord: u32, #[comptime] spanned: bool) {
+    if spanned {
+        to.push(coord);
+    }
+}
+
+/// Where each load is one block alone under its scale, `fused`, calibrate the scale of the load
+/// starting at `start` from `most`, its largest magnitude, write it beside the load into
+/// `scales`, and set it as every one of its `lines` lines' scale in `over`.
+#[cube]
+fn write_fused_scale<F: Float>(
+    this: &Tile,
+    scales: &Tile,
+    over: &mut Array<f32>,
+    most: F,
+    coarse: f32,
+    start: &Coords<u32>,
+    #[comptime] space: &Space,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+    #[comptime] fused: bool,
+    #[comptime] lines: usize,
+) {
+    if fused {
+        write_load_scale::<F>(
+            this, scales, over, most, coarse, start, space, value, two_levels, lines,
+        );
+    }
+}
+
+/// [`write_fused_scale`] once the load is one block alone under its scale.
+#[cube]
+fn write_load_scale<F: Float>(
+    this: &Tile,
+    scales: &Tile,
+    over: &mut Array<f32>,
+    most: F,
+    coarse: f32,
+    start: &Coords<u32>,
+    #[comptime] space: &Space,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+    #[comptime] lines: usize,
+) {
+    let scale_packing = scales.packing();
+    let dtype = comptime!(scale_packing.scale_dtype(scales.element()));
+    let inner = f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels));
+    this.carried_scales()
+        .write_at::<Const<1>>(start, space.clone(), Vector::new(inner));
+    let effective = if two_levels { inner * coarse } else { inner };
+    #[unroll]
+    for c in 0..lines {
+        over[c] = effective;
+    }
+}
+
+#[cube]
+pub fn calibrate<F: Float>(
+    this: &mut Tile,
+    src: &Tile,
+    coarse: f32,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) {
+    let (load, line) = (this.vector_tile(), src.vector_tile());
+    let n = comptime!(load.values());
+    let size!(N) = n;
+    let size!(LW) = comptime!(line.values());
+    let space = comptime!(this.placement().space.clone());
+    let from = comptime!(src.placement().space.clone());
+    let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
+    let holder = comptime!(this.placement().holder());
+    let fill = this.copy_level();
+    let fill = comptime!(fill.held_by(holder));
+    let blocks = comptime!((load.counts(&space).iter().product::<usize>() * n) as u32);
+    // Lanes share a word's blocks where the plane is a word wide; a unit alone, or a plane
+    // narrower than a word, takes a word at a time. The plane's width is the launch's, the
+    // same for every unit, so the shuffles below are the whole plane's.
+    let lanes = lanes_share_words(n, holder);
+    let per = select(lanes, 1u32, comptime!(n as u32));
+    let shares = blocks.runtime() / per;
+    let (within, units, fillers) = fill.copied_units();
+    let unit = DimensionDistribution::unit_within(within, fillers) as u32;
+    let width = DimensionDistribution::units_within(within, units, fillers) as u32;
+    for turn in 0..shares.div_ceil(width) {
+        let at = turn * width + unit;
+        let held = at < shares;
+        // A unit past the scales calibrates the first blocks again, and writes nothing.
+        let at = select(held, at, 0u32);
+        let block = at * per;
+        let start = load.start(block / comptime!(n as u32), &space);
+        let c = block % comptime!(n as u32);
+        let mut scales = Vector::<f32, N>::empty();
+        calibrate_word::<F, N, LW>(
+            &mut scales,
+            &*this,
+            &read,
+            &start,
+            c,
+            per,
+            coarse,
             &from,
-            &load,
-            lw,
-            varies
-        ));
-        let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
-        let mut out = out;
-        // A window its holder shares is the holder's units' to fill, as a plain copy's is.
-        let holder = comptime!(self.place.holder());
-        let fill = self.copy_level();
-        let fill = comptime!(fill.held_by(holder));
-        let loads = comptime!(load.counts(&space).iter().product::<usize>());
-        // The loads dealt to the units that fill, as a straight fill's lines are.
-        for load in Walk::copy(&fill, comptime!(loads).runtime()) {
-            self.encode_load_into::<F, I, WP, LW>(
-                &read,
-                &mut out,
-                load.coord(Level::COPIED) as u32,
-                coarse,
-                &from,
-                line.clone(),
+            line.clone(),
+            value,
+            two_levels,
+        );
+        share_across_lanes::<N>(&mut scales, c, lanes);
+        if held && c == 0 {
+            this.write_scales::<N>(&start, scales);
+        }
+    }
+}
+
+/// Whether a plane's lanes share the blocks of a word of `n` scales, its holder `holder`: where
+/// the word holds several and a plane, a word wide, holds the scales; a unit alone, or a plane
+/// narrower than a word, takes a word at a time.
+#[cube]
+fn lanes_share_words(#[comptime] n: usize, #[comptime] holder: ComputeScope) -> bool {
+    if comptime!(n > 1 && holder != ComputeScope::Unit) {
+        CUBE_DIM_X >= comptime!(n as u32)
+    } else {
+        false.runtime()
+    }
+}
+
+/// Calibrate into `scales` the first `per` of the word of `N` scales starting at the `c`-th
+/// block of this tile's load of scales starting at `start` ([`calibrate_block`]).
+#[cube]
+fn calibrate_word<F: Float, N: Size, LW: Size>(
+    scales: &mut Vector<f32, N>,
+    this: &Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    c: u32,
+    per: u32,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) {
+    #[unroll]
+    for k in 0..N::value() {
+        if comptime!(k as u32) < per {
+            scales.insert(
+                k,
+                calibrate_block::<F, LW>(
+                    this,
+                    read,
+                    start,
+                    c + comptime!(k as u32),
+                    coarse,
+                    from,
+                    line.clone(),
+                    value,
+                    two_levels,
+                ),
             );
         }
     }
+}
 
-    /// This tile's `at_load`-th load, its lines read out of `read`, a source spanning `from` read
-    /// in `line`s, encoded under their scales and written into `out`. Where the load is one block
-    /// alone under its scale, the scale is calibrated here, from the load's lines, and written
-    /// beside it; elsewhere it was, and is read back.
-    fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
-        &self,
-        read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
-        out: &mut MaskedMut<'_, Vector<I, WP>, CoordsDyn>,
-        at_load: u32,
-        coarse: f32,
-        #[comptime] from: &Space,
-        #[comptime] line: VectorTile,
-    ) {
-        let load = self.vector_tile();
-        let (sw, lw) = comptime!((load.values(), line.values()));
-        let lines = sw / lw;
-        let packing = self.packing();
-        let value = comptime!(packing.quantized_value(self.element));
-        let two_levels = comptime!(self.factor.depth() > 1);
-        let scales = self.factor.innermost_scale();
-        let space = comptime!(self.place.space.clone());
-        let scale_load = scales.vector_tile();
-        let fused = comptime!(one_block_a_load(
-            &load,
-            &space,
-            &scales.place.space,
-            &scale_load
-        ));
-        let rank = space.rank();
-        let start = load.start(at_load, &space);
-        // The source lines this load holds, `offset` their place in it, where each is read, and
-        // the scale it is over.
-        let mut held = Array::<Vector<F, LW>>::new(lines);
-        let mut over = Array::<f32>::new(lines);
-        let mut most = F::new(0.0);
-        #[unroll]
-        for c in 0..lines {
-            let offset = c * lw;
-            let mut at = Coords::<u32>::new();
-            let mut to = Coords::<u32>::new();
-            #[unroll]
-            for p in 0..rank {
-                let inner = comptime!(load.offset_along(offset, space.dimension_at(p)) as u32);
-                let coord = start.at(p) + inner;
-                at.push(coord);
-                if from.contains(space.dimension_at(p)) {
-                    to.push(coord);
-                }
-            }
-            held[c] = read.read(line.index(&to, from));
-            if fused {
-                most = max(most, largest::<F, LW>(held[c]));
-            } else {
-                over[c] = self
-                    .factor
-                    .at_coords(&at, space.clone(), comptime!(Guard::Checked));
-            }
-        }
-        if fused {
-            let scale_packing = scales.packing();
-            let dtype = comptime!(scale_packing.scale_dtype(scales.element));
-            let inner = f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels));
-            self.factor
-                .write_at::<Const<1>>(&start, space.clone(), Vector::new(inner));
-            let effective = if two_levels { inner * coarse } else { inner };
-            #[unroll]
-            for c in 0..lines {
-                over[c] = effective;
-            }
-        }
-        let mut words = Vector::<I, WP>::new(I::from_int(0));
-        #[unroll]
-        for c in 0..lines {
-            let values = encoded::<F, LW>(held[c], over[c], value, two_levels);
-            words = place_at::<I, WP, LW>(words, values, c * lw, packing);
-        }
-        out.write(load.index(&start, &space), words);
+/// Where the plane's `lanes` share a word, hand each lane the word's scales, the one the lane
+/// `c` blocks into it calibrated first.
+#[cube]
+fn share_across_lanes<N: Size>(scales: &mut Vector<f32, N>, c: u32, lanes: bool) {
+    if lanes {
+        gather_lane_scales::<N>(scales, c);
     }
+}
 
-    /// This tile's scales, the innermost of a factor, calibrated from `src`, the float values
-    /// they scale, for values written as `value` ([`Factor::calibrate_from`]): its scales
-    /// cyclically across the units that fill it, each block's largest magnitude taken over
-    /// `src`'s lines. Where the units are lanes, they take a block each, and a word's scales meet
-    /// in its first unit through the plane, which writes the word; the units take as many turns
-    /// as the next, so each meeting is the whole plane's. Otherwise a unit takes a word at a time.
-    /// `two_levels` is whether `coarse` sits over the scales.
-    #[allow(dead_code)] // Reached through its expand, from [`Factor::calibrate_from`].
-    pub(crate) fn calibrate<F: Float>(
-        &mut self,
-        src: &Tile,
-        coarse: f32,
-        #[comptime] value: QuantValue,
-        #[comptime] two_levels: bool,
-    ) {
-        let (load, line) = (self.vector_tile(), src.vector_tile());
-        let n = comptime!(load.values());
-        let size!(N) = n;
-        let size!(LW) = comptime!(line.values());
-        let space = comptime!(self.place.space.clone());
-        let from = comptime!(src.place.space.clone());
-        let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
-        let holder = comptime!(self.place.holder());
-        let fill = self.copy_level();
-        let fill = comptime!(fill.held_by(holder));
-        let blocks = comptime!((load.counts(&space).iter().product::<usize>() * n) as u32);
-        // Lanes share a word's blocks where the plane is a word wide; a unit alone, or a plane
-        // narrower than a word, takes a word at a time. The plane's width is the launch's, the
-        // same for every unit, so the shuffles below are the whole plane's.
-        let lanes = if comptime!(n > 1 && holder != ComputeScope::Unit) {
-            CUBE_DIM_X >= comptime!(n as u32)
-        } else {
-            false.runtime()
-        };
-        let per = select(lanes, 1u32, comptime!(n as u32));
-        let shares = blocks.runtime() / per;
-        let (within, units, fillers) = fill.copied_units();
-        let unit = DimensionDistribution::unit_within(within, fillers) as u32;
-        let width = DimensionDistribution::units_within(within, units, fillers) as u32;
-        for turn in 0..shares.div_ceil(width) {
-            let at = turn * width + unit;
-            let held = at < shares;
-            // A unit past the scales calibrates the first blocks again, and writes nothing.
-            let at = select(held, at, 0u32);
-            let block = at * per;
-            let start = load.start(block / comptime!(n as u32), &space);
-            let c = block % comptime!(n as u32);
-            let mut scales = Vector::<f32, N>::empty();
-            #[unroll]
-            for k in 0..n {
-                if comptime!(k as u32) < per {
-                    let scale = self.calibrate_block::<F, LW>(
-                        &read,
-                        &start,
-                        c + comptime!(k as u32),
-                        coarse,
-                        &from,
-                        line.clone(),
-                        value,
-                        two_levels,
-                    );
-                    scales.insert(k, scale);
-                }
-            }
-            if lanes {
-                let scale = scales.extract(0usize);
-                let first = UNIT_POS_PLANE - c;
-                #[unroll]
-                for k in 0..n {
-                    scales.insert(k, plane_shuffle(scale, first + comptime!(k as u32)));
-                }
-            }
-            if held && c == 0 {
-                self.write_scales::<N>(&start, scales);
-            }
-        }
+/// [`share_across_lanes`] once the lanes share the word.
+#[cube]
+fn gather_lane_scales<N: Size>(scales: &mut Vector<f32, N>, c: u32) {
+    let scale = scales.extract(0usize);
+    let first = UNIT_POS_PLANE - c;
+    #[unroll]
+    for k in 0..N::value() {
+        scales.insert(k, plane_shuffle(scale, first + comptime!(k as u32)));
     }
+}
 
-    /// The scale of the `c`-th block of this tile's load of scales starting at `start`,
-    /// calibrated: the block read out of `read`, a source spanning `from` in `line`s, every value
-    /// at its scale's coordinates along the dimensions the scales span and every position along the
-    /// ones they omit.
-    #[allow(clippy::too_many_arguments)]
-    fn calibrate_block<F: Float, LW: Size>(
-        &self,
-        read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
-        start: &Coords<u32>,
-        c: u32,
-        coarse: f32,
-        #[comptime] from: &Space,
-        #[comptime] line: VectorTile,
-        #[comptime] value: QuantValue,
-        #[comptime] two_levels: bool,
-    ) -> f32 {
-        let load = self.vector_tile();
-        let packing = self.packing();
-        let dtype = comptime!(packing.scale_dtype(self.element));
-        let space = comptime!(self.place.space.clone());
-        let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
-        let block = from.subspace(&from.difference(&space));
-        let lines = block.tiles(&line.space());
-        let mut most = F::new(0.0);
-        if comptime!(lines <= UNROLLED_BLOCK_LINES) {
-            #[unroll]
-            for l in 0..lines {
-                let at = block_line_at(
-                    start,
-                    c,
-                    along,
-                    comptime!(Some(l)),
-                    0u32,
-                    &space,
-                    from,
-                    &block,
-                    line.clone(),
-                );
-                most = max(most, largest::<F, LW>(read.read(line.index(&at, from))));
-            }
-        } else {
-            for l in 0..comptime!(lines as u32) {
-                let at = block_line_at(
-                    start,
-                    c,
-                    along,
-                    comptime!(None),
-                    l,
-                    &space,
-                    from,
-                    &block,
-                    line.clone(),
-                );
-                most = max(most, largest::<F, LW>(read.read(line.index(&at, from))));
-            }
-        }
-        f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
+/// The scale of the `c`-th block of this tile's load of scales starting at `start`,
+/// calibrated: the block read out of `read`, a source spanning `from` in `line`s, every value
+/// at its scale's coordinates along the dimensions the scales span and every position along the
+/// ones they omit.
+#[cube]
+fn calibrate_block<F: Float, LW: Size>(
+    this: &Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    c: u32,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) -> f32 {
+    let load = this.vector_tile();
+    let packing = this.packing();
+    let dtype = comptime!(packing.scale_dtype(this.element()));
+    let space = comptime!(this.placement().space.clone());
+    let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
+    let block = from.subspace(&from.difference(&space));
+    let lines = block.tiles(&line.space());
+    let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
+        block_largest_unrolled::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+    } else {
+        block_largest_looped::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+    };
+    f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
+}
+
+/// The largest magnitude of the `lines` lines of the `c`-th block, scanned unrolled
+/// ([`block_line_at`] says where each lies).
+#[cube]
+fn block_largest_unrolled<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    c: u32,
+    #[comptime] along: Dimension,
+    #[comptime] space: &Space,
+    #[comptime] from: &Space,
+    #[comptime] block: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] lines: usize,
+) -> F {
+    let mut most = F::new(0.0);
+    #[unroll]
+    for l in 0..lines {
+        let at = block_line_at(
+            start,
+            c,
+            along,
+            comptime!(Some(l)),
+            0u32,
+            space,
+            from,
+            block,
+            line.clone(),
+        );
+        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
+    }
+    most
+}
+
+/// [`block_largest_unrolled`] scanned in a loop, each line's place unravelled at run time.
+#[cube]
+fn block_largest_looped<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    c: u32,
+    #[comptime] along: Dimension,
+    #[comptime] space: &Space,
+    #[comptime] from: &Space,
+    #[comptime] block: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] lines: usize,
+) -> F {
+    let mut most = F::new(0.0);
+    for l in 0..comptime!(lines as u32) {
+        let at = block_line_at(
+            start,
+            c,
+            along,
+            comptime!(None),
+            l,
+            space,
+            from,
+            block,
+            line.clone(),
+        );
+        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
+    }
+    most
+}
+
+/// The largest magnitude of the line at `at` of `read`, a source spanning `from` in `line`s.
+#[cube]
+fn line_largest<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    at: &Coords<u32>,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+) -> F {
+    largest::<F, LW>(read.read(line.index(at, from)))
+}
+
+/// Push onto `at` the scale's coordinate along `dimension`, one the scales over `space` span,
+/// read off `start`: `c` blocks past it along `along`, the dimension the blocks step along.
+#[cube]
+fn push_scale_coord(
+    at: &mut Coords<u32>,
+    start: &Coords<u32>,
+    c: u32,
+    #[comptime] space: &Space,
+    #[comptime] dimension: Dimension,
+    #[comptime] along: Dimension,
+) {
+    let coord = start.at(space.position(dimension));
+    if dimension == along {
+        at.push(coord + c);
+    } else {
+        at.push(coord);
     }
 }
 
@@ -342,20 +537,29 @@ fn block_line_at(
     for p in 0..from.rank() {
         let dimension = from.dimension_at(p);
         if space.contains(dimension) {
-            let coord = start.at(space.position(dimension));
-            if dimension == along {
-                at.push(coord + c);
-            } else {
-                at.push(coord);
-            }
+            push_scale_coord(&mut at, start, c, space, dimension, along);
         } else {
-            match fixed {
-                Some(l) => at.push(comptime!(line.offset_in(l, block, dimension) as u32).runtime()),
-                None => at.push(line_offset_in(l, line.clone(), block, dimension)),
-            }
+            push_line_coord(&mut at, fixed, l, line.clone(), block, dimension);
         }
     }
     at
+}
+
+/// Push onto `at` the line's own place along `dimension`, one the block spans: the `fixed`-th
+/// line's where it is known at expansion, otherwise the `l`-th's, unravelled at run time.
+#[cube]
+fn push_line_coord(
+    at: &mut Coords<u32>,
+    #[comptime] fixed: Option<usize>,
+    l: u32,
+    #[comptime] line: VectorTile,
+    #[comptime] block: &Space,
+    #[comptime] dimension: Dimension,
+) {
+    match fixed {
+        Some(fixed) => at.push(comptime!(line.offset_in(fixed, block, dimension) as u32).runtime()),
+        None => at.push(line_offset_in(l, line.clone(), block, dimension)),
+    }
 }
 
 /// [`VectorTile::offset_in`] of a line counted at run time: its number unravelled over the order
@@ -432,11 +636,7 @@ fn encoded<F: Float, N: Size>(
             scale == 0.0,
         )
     } else {
-        let scale = F::cast_from(scale);
-        (
-            Vector::<f32, N>::cast_from(line / Vector::new(scale)),
-            scale == F::new(0.0),
-        )
+        scaled_in_source::<F, N>(line, scale)
     };
     let (low, high) = value.range();
     let on_grid = match value {
@@ -446,6 +646,17 @@ fn encoded<F: Float, N: Size>(
         _ => clamp(Vector::round(scaled), Vector::new(low), Vector::new(high)),
     };
     select(zero, Vector::new(0.0), on_grid)
+}
+
+/// [`encoded`]'s `line` over `scale` divided in the source's element, and whether the scale is
+/// zero.
+#[cube]
+fn scaled_in_source<F: Float, N: Size>(line: Vector<F, N>, scale: f32) -> (Vector<f32, N>, bool) {
+    let scale = F::cast_from(scale);
+    (
+        Vector::<f32, N>::cast_from(line / Vector::new(scale)),
+        scale == F::new(0.0),
+    )
 }
 
 /// Whether each `load` of values spanning `values` is one block alone under its scale, the

@@ -157,11 +157,11 @@ fn check(tiles: Tiles) {
                 .arg()
         }
         Tiles::Unstated => {
-            let mut spec = TileSpec::new(Projection::tiled(
+            let spec = TileSpec::new(Projection::tiled(
                 &[M, K],
                 &[(M, 0), (K, 0), (M, 1), (K, 1)],
-            ));
-            spec.storage = Storage::Tiled(None);
+            ))
+            .with_storage(Storage::Tiled(None));
             TileTensorLaunch::new(
                 TensorHandle::new(a_handle, shape.to_vec(), strides.to_vec(), fp8)
                     .binding()

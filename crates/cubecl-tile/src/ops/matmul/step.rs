@@ -99,26 +99,6 @@ impl ProductStep {
             .map(StepCost::rescaled)
     }
 
-    /// What computing `next` spends where it reads this Step's sum as its `A` where the sum lies,
-    /// in the registers of the units that hold it, as attention's value reads its score
-    /// ([`Tile::stage_accumulator`](crate::Tile::stage_accumulator)). `None` where the sum cannot
-    /// stay there for `next`, which then reads it through shared memory.
-    pub fn kept_for(
-        &self,
-        next: &ProductStep,
-        device: &DeviceProperties,
-        target: &TargetProperties,
-    ) -> Option<StepCost> {
-        let kept = self.call(device, target, OpenedBy::StageAccumulator)?;
-        let held = FragmentSource::Fragments {
-            instruction: kept.instruction,
-            cell: kept.cell(),
-        };
-        ProductStep { lhs: held, ..*next }
-            .call(device, target, OpenedBy::Accumulator)
-            .map(|call| StepCost::drained(call, target, next.sum))
-    }
-
     /// How a stage its operands are staged through lays its cells out, asked for as `stated` and
     /// filled by `delivery`, where this Step's sum is drained into an output: the arrangement asked
     /// for, made one the instruction computing the Step reads and the fill writes
@@ -206,10 +186,11 @@ impl StepCost {
     /// ([`Instruction::widest_line`]).
     fn drained(call: ShapedInstruction, target: &TargetProperties, sum: ElemType) -> Self {
         Self {
-            bounced_cell: call
-                .instruction
-                .hides_cell_positions(target)
-                .then_some(call.cell()),
+            bounced_cell: if call.instruction.hides_cell_positions(target) {
+                Some(call.cell())
+            } else {
+                None
+            },
             widest_line: call.instruction.widest_line(target, call.cell(), sum),
         }
     }
@@ -219,7 +200,11 @@ impl StepCost {
     /// through it, a call's cell at a time, wherever its cells' positions are stated.
     fn rescaled(call: ShapedInstruction) -> Self {
         Self {
-            bounced_cell: call.instruction.takes_scratch().then_some(call.cell()),
+            bounced_cell: if call.instruction.takes_scratch() {
+                Some(call.cell())
+            } else {
+                None
+            },
             widest_line: [1, 1],
         }
     }
@@ -248,7 +233,7 @@ impl core::fmt::Display for ProductStep {
 mod tests {
     use super::*;
     use crate::ops::matmul::instruction::tests::{
-        F32, HALF, cuda, metal, plain, shape, sum_is_next_a, sum_is_not_next_a,
+        F32, HALF, cuda, metal, plain, shape, sum_is_next_a,
     };
     use crate::stage::RowChunks;
     use crate::{Dimension, StageOrder};
@@ -345,33 +330,6 @@ mod tests {
     #[test]
     fn a_step_the_device_cannot_compute_has_no_cost() {
         assert_eq!(step([16, 16, 16]).cost(&plain(), &sum_is_next_a()), None);
-    }
-
-    /// A sum stays in its registers for the next product where the crate's transport computes its
-    /// Step and its `A` lies like its accumulator: on an `sm_80` a `16 × 8 × 16` Step, which only
-    /// the crate's transport offers, not a `16 × 16 × 16` one a single cmma call fills; not on an
-    /// M2, whose one `8 × 8 × 8` both offer, nor on a target laying its `A` otherwise.
-    #[test]
-    fn a_kept_sum_stays_in_registers_only_where_its_a_lies_alike() {
-        let narrow = step([16, 8, 16]);
-        assert_eq!(
-            narrow.kept_for(&narrow, &cuda(), &sum_is_next_a()),
-            Some(StepCost {
-                bounced_cell: None,
-                widest_line: [1, 1],
-            })
-        );
-        let wide = step([16, 16, 16]);
-        assert_eq!(wide.kept_for(&wide, &cuda(), &sum_is_next_a()), None);
-        let metal_step = step([8, 8, 8]);
-        assert_eq!(
-            metal_step.kept_for(&metal_step, &metal(), &sum_is_next_a()),
-            None
-        );
-        assert_eq!(
-            narrow.kept_for(&narrow, &cuda(), &sum_is_not_next_a()),
-            None
-        );
     }
 
     fn tiled(chunks: RowChunks) -> StageStorage {

@@ -24,7 +24,6 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::layout::split;
 use cubecl_tile::stage::{Prefetch, RowChunks, UnitRead};
 use cubecl_tile::*;
 use half::f16;
@@ -2448,7 +2447,10 @@ impl TileOrdered {
             .gathered(
                 Projection::axes()
                     .axis(M)
-                    .axis(split(&[(KB, self.k_tiles), (KI, self.tile)]))
+                    .axis(PhysicalAxisMap::split(&[
+                        (KB, self.k_tiles),
+                        (KI, self.tile),
+                    ]))
                     .build(),
             )
             .vectorize(32 / Self::FIELD.size_bits())
@@ -2581,7 +2583,10 @@ impl TileOrdered {
             .gathered(
                 Projection::axes()
                     .axis(M)
-                    .axis(split(&[(NB, self.n_tiles), (NI, self.tile)]))
+                    .axis(PhysicalAxisMap::split(&[
+                        (NB, self.n_tiles),
+                        (NI, self.tile),
+                    ]))
                     .build(),
             )
             .build()

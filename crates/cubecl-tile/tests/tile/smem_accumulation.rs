@@ -48,7 +48,7 @@ fn smem_split_matmul<E: Numeric>(
         for plane in cube {
             let a_plane = a.at(&plane);
             let b_plane = b.at(&plane);
-            let sink_plane = sum.sink.at(&plane);
+            let sink_plane = sum.sink().at(&plane);
             let mut partial = sink_plane.register_accumulator::<E>(
                 &a_plane,
                 &b_plane,
@@ -59,7 +59,7 @@ fn smem_split_matmul<E: Numeric>(
             partial.drained_into(&sink_plane);
         }
         sync_cube();
-        c_cube.copy_from(&sum.source);
+        c_cube.copy_from(sum.source());
     }
 }
 
@@ -92,7 +92,7 @@ fn smem_cyclic_split_matmul<E: Numeric>(
             partial.mma(&a_plane, &b_plane);
             sum.drain_at(&partial, &plane, plane.coord(K));
         }
-        c_cube.copy_from(&sum.source);
+        c_cube.copy_from(sum.source());
     }
 }
 
@@ -116,7 +116,7 @@ fn smem_consumed_matmul<E: Numeric, O: Destination>(
         for plane in &cube {
             let a_plane = a.at(&plane);
             let b_plane = b.at(&plane);
-            let sink_plane = sum.sink.at(&plane);
+            let sink_plane = sum.sink().at(&plane);
             let mut partial = sink_plane.register_accumulator::<E>(
                 &a_plane,
                 &b_plane,
@@ -127,7 +127,7 @@ fn smem_consumed_matmul<E: Numeric, O: Destination>(
             partial.drained_into(&sink_plane);
         }
         sync_cube();
-        sum.source.consumed_by::<O::Served<E>>(&dest, &cube);
+        sum.source().consumed_by::<O::Served<E>>(&dest, &cube);
     }
     dest.finish();
 }
@@ -782,14 +782,14 @@ fn smem_split_fragment_matmul<E: Numeric>(
         for plane in cube {
             let a_plane = a.at(&plane);
             let b_plane = b.at(&plane);
-            let sink_plane = sum.sink.at(&plane);
+            let sink_plane = sum.sink().at(&plane);
             let mut partial = sink_plane.accumulator::<E>(&a_plane, &b_plane, Semiring::SumProd);
             partial.zero();
             partial.mma(&a_plane, &b_plane);
             partial.drained_into(&sink_plane);
         }
         sync_cube();
-        c_cube.copy_from(&sum.source);
+        c_cube.copy_from(sum.source());
         if UNIT_POS == 0 {
             let mut turned = 0.0f32;
             for cell in 0..CANARY {

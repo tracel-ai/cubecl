@@ -21,25 +21,18 @@ pub struct MemoryValues {
 }
 
 #[cube]
-impl Tile {
-    /// This tile's values, read one at a time ([`MemoryValues`]).
-    ///
-    /// # Panics
-    ///
-    /// At expansion, on a tile that is not memory.
-    pub fn values(&self) -> MemoryValues {
-        match &self.kind {
-            TileKind::Memory(memory) => MemoryValues {
-                memory: memory.clone(),
-                element: comptime!(self.element),
-            },
-            TileKind::TmaGmem(_)
-            | TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!("Tile::values: only a memory tile is read one value at a time")
-            }
+pub fn values(this: &Tile) -> MemoryValues {
+    match &this.kind() {
+        TileKind::Memory(memory) => MemoryValues {
+            memory: memory.clone(),
+            element: comptime!(this.element()),
+        },
+        TileKind::TmaGmem(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::values: only a memory tile is read one value at a time")
         }
     }
 }
@@ -59,7 +52,10 @@ impl MemoryValues {
         }
         self.read_at::<T>(dimensions, &at)
     }
+}
 
+#[cube]
+impl MemoryValues {
     /// [`read`](Self::read) at coordinates that keep their constness.
     pub(crate) fn read_at<T: Numeric>(
         &self,
@@ -67,7 +63,7 @@ impl MemoryValues {
         coordinates: &Coords<u32>,
     ) -> T {
         let define!(Stored) = self.element;
-        let logical = comptime!(self.memory.projection.dimensions().to_vec());
+        let logical = comptime!(self.memory.projection().dimensions().to_vec());
         let mut position = Coords::<u32>::new();
         #[allow(
             clippy::needless_range_loop,
@@ -78,7 +74,7 @@ impl MemoryValues {
             let dimension = comptime!(logical[p]);
             match comptime!(dimensions.iter().position(|&named| named == dimension)) {
                 Some(named) => position.push(coordinates.at(named)),
-                None => position.push(u32::cast_from(self.memory.window.origin.at(p))),
+                None => position.push(u32::cast_from(self.memory.window().origin.at(p))),
             }
         }
         let size!(One) = 1usize;
@@ -90,7 +86,7 @@ impl MemoryValues {
 #[cube]
 impl<T: Numeric> Recipe<T> for MemoryValues {
     fn evaluate(&self, coordinates: &RecipeCoords) -> T {
-        let dimensions = comptime!(coordinates.space.dimensions().collect::<Vec<_>>());
+        let dimensions = comptime!(coordinates.space().dimensions().collect::<Vec<_>>());
         let mut at = Coords::<u32>::new();
         #[unroll]
         for p in 0..dimensions.len() {
@@ -102,6 +98,6 @@ impl<T: Numeric> Recipe<T> for MemoryValues {
 
 impl Reads for MemoryValuesExpand {
     fn reads(&self, _scope: &Scope, dimension: Dimension) -> bool {
-        self.memory.projection.dimensions().contains(&dimension)
+        self.memory.projection().dimensions().contains(&dimension)
     }
 }

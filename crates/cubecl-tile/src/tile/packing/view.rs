@@ -52,7 +52,7 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
 
 /// The `NF` values starting at `offset` of one stored line, read as `packing` lays them.
 #[cube]
-pub(crate) fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
+pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
     #[comptime] packing: Packing,
@@ -63,28 +63,44 @@ pub(crate) fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
         Packing::Plain | Packing::Words { .. } if comptime!(offset == 0 && wp == nf) => {
             Vector::<F, NF>::cast_from(line)
         }
-        Packing::Plain | Packing::Words { .. } => {
-            let mut out = Vector::<F, NF>::empty();
-            #[unroll]
-            for j in 0..nf {
-                out.insert(j, F::cast_from(line.extract(offset + j)));
-            }
-            out
-        }
-        Packing::Packed { field } => {
-            let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
-            let nq = comptime!((nf / per_word).max(1));
-            let size!(NQ) = nq;
-            let (first, shift) =
-                comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
-            let mut words = Vector::<u32, NQ>::empty();
-            #[unroll]
-            for w in 0..nq {
-                words.insert(w, u32::cast_from(line.extract(first + w)) >> shift);
-            }
-            unpack_line::<F, NQ, NF>(words, field)
-        }
+        Packing::Plain | Packing::Words { .. } => stored_values_at::<F, I, WP, NF>(line, offset),
+        Packing::Packed { field } => packed_values_at::<F, I, WP, NF>(line, offset, field),
     }
+}
+
+/// [`values_at`] of a line storing its values as they are, cast one by one.
+#[cube]
+fn stored_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
+    line: Vector<I, WP>,
+    #[comptime] offset: usize,
+) -> Vector<F, NF> {
+    let nf = NF::value();
+    let mut out = Vector::<F, NF>::empty();
+    #[unroll]
+    for j in 0..nf {
+        out.insert(j, F::cast_from(line.extract(offset + j)));
+    }
+    out
+}
+
+/// [`values_at`] of a line packing its values into words as `field`.
+#[cube]
+fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
+    line: Vector<I, WP>,
+    #[comptime] offset: usize,
+    #[comptime] field: Field,
+) -> Vector<F, NF> {
+    let nf = NF::value();
+    let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
+    let nq = comptime!((nf / per_word).max(1));
+    let size!(NQ) = nq;
+    let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
+    let mut words = Vector::<u32, NQ>::empty();
+    #[unroll]
+    for w in 0..nq {
+        words.insert(w, u32::cast_from(line.extract(first + w)) >> shift);
+    }
+    unpack_line::<F, NQ, NF>(words, field)
 }
 
 /// Pack `NF` values into one line of `NQ` words, the mirror of `unpack_line`: each value as
@@ -120,35 +136,55 @@ pub fn pack_line<NQ: Size, NF: Size>(
 /// `line` with the `NF` values starting at its `offset` written as `packing` lays them, the
 /// mirror of [`values_at`]: a packed line's fields there are taken to be zero, and are set.
 #[cube]
-pub(crate) fn place_at<I: Numeric, WP: Size, NF: Size>(
+pub fn place_at<I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     values: Vector<f32, NF>,
     #[comptime] offset: usize,
     #[comptime] packing: Packing,
 ) -> Vector<I, WP> {
+    match packing {
+        Packing::Plain | Packing::Words { .. } => {
+            stored_placed_at::<I, WP, NF>(line, values, offset)
+        }
+        Packing::Packed { field } => packed_placed_at::<I, WP, NF>(line, values, offset, field),
+    }
+}
+
+/// [`place_at`] into a line storing its values as they are, cast one by one.
+#[cube]
+fn stored_placed_at<I: Numeric, WP: Size, NF: Size>(
+    line: Vector<I, WP>,
+    values: Vector<f32, NF>,
+    #[comptime] offset: usize,
+) -> Vector<I, WP> {
     let nf = NF::value();
     let mut line = line;
-    match packing {
-        Packing::Plain | Packing::Words { .. } =>
-        {
-            #[unroll]
-            for j in 0..nf {
-                line.insert(offset + j, I::cast_from(values.extract(j)));
-            }
-        }
-        Packing::Packed { field } => {
-            let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
-            let nq = comptime!((nf / per_word).max(1));
-            let size!(NQ) = nq;
-            let (first, shift) =
-                comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
-            let words = pack_line::<NQ, NF>(values, field);
-            #[unroll]
-            for w in 0..nq {
-                let word = u32::cast_from(line.extract(first + w)) | (words.extract(w) << shift);
-                line.insert(first + w, I::cast_from(word));
-            }
-        }
+    #[unroll]
+    for j in 0..nf {
+        line.insert(offset + j, I::cast_from(values.extract(j)));
+    }
+    line
+}
+
+/// [`place_at`] into a line packing its values into words as `field`.
+#[cube]
+fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
+    line: Vector<I, WP>,
+    values: Vector<f32, NF>,
+    #[comptime] offset: usize,
+    #[comptime] field: Field,
+) -> Vector<I, WP> {
+    let nf = NF::value();
+    let mut line = line;
+    let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
+    let nq = comptime!((nf / per_word).max(1));
+    let size!(NQ) = nq;
+    let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
+    let words = pack_line::<NQ, NF>(values, field);
+    #[unroll]
+    for w in 0..nq {
+        let word = u32::cast_from(line.extract(first + w)) | (words.extract(w) << shift);
+        line.insert(first + w, I::cast_from(word));
     }
     line
 }
@@ -169,23 +205,34 @@ fn codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] field: Field) -> Vect
         FieldDecode::Byte(format)
         | FieldDecode::PlacedByte { format, .. }
         | FieldDecode::ConvertedByte(format) => f32_to_fp8_bits::<NF>(values, format),
-        FieldDecode::Bits(kind) => {
-            let bits = Vector::<u32, NF>::reinterpret(values);
-            match comptime!(kind) {
-                FloatKind::F32 => bits,
-                FloatKind::F16 => {
-                    let mut codes = Vector::<u32, NF>::empty();
-                    #[unroll]
-                    for j in 0..NF::value() {
-                        codes.insert(j, f32_bits_to_f16(bits.extract(j)));
-                    }
-                    codes
-                }
-                // `bf16` is a truncated `f32`, and the value already lies on its grid.
-                _ => bits >> Vector::new(16u32),
-            }
-        }
+        FieldDecode::Bits(kind) => float_codes_of::<NF>(values, kind),
     }
+}
+
+/// [`codes_of`] a field holding floats of `kind` as their bits.
+#[cube]
+fn float_codes_of<NF: Size>(
+    values: Vector<f32, NF>,
+    #[comptime] kind: FloatKind,
+) -> Vector<u32, NF> {
+    let bits = Vector::<u32, NF>::reinterpret(values);
+    match kind {
+        FloatKind::F32 => bits,
+        FloatKind::F16 => f16_codes_of::<NF>(bits),
+        // `bf16` is a truncated `f32`, and the value already lies on its grid.
+        _ => bits >> Vector::new(16u32),
+    }
+}
+
+/// The `f16` codes of the `f32` values whose bits are `bits`.
+#[cube]
+fn f16_codes_of<NF: Size>(bits: Vector<u32, NF>) -> Vector<u32, NF> {
+    let mut codes = Vector::<u32, NF>::empty();
+    #[unroll]
+    for j in 0..NF::value() {
+        codes.insert(j, f32_bits_to_f16(bits.extract(j)));
+    }
+    codes
 }
 
 /// Fields one word contributes to an `nf`-wide line of `nq` words.
@@ -303,14 +350,16 @@ fn unpack_e2m1_line<F: Numeric, NQ: Size, NF: Size>(
     #[unroll]
     for w in 0..words.vector_size() {
         let word = Vector::<u32, Const<1>>::new(words.extract(w));
-        let values = if comptime!(decode == FieldDecode::Placed { lifted: true }) {
-            Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16::<Const<1>, Const<8>>(word))
-        } else if comptime!(decode == FieldDecode::Placed { lifted: false }) {
-            Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16_placed::<Const<1>, Const<8>>(word))
-        } else {
-            Vector::<F, Const<8>>::cast_from(Vector::<e2m1x2, Const<4>>::reinterpret(
+        let values = match decode {
+            FieldDecode::Placed { lifted: true } => {
+                Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16::<Const<1>, Const<8>>(word))
+            }
+            FieldDecode::Placed { lifted: false } => Vector::<F, Const<8>>::cast_from(
+                e2m1_words_to_f16_placed::<Const<1>, Const<8>>(word),
+            ),
+            _ => Vector::<F, Const<8>>::cast_from(Vector::<e2m1x2, Const<4>>::reinterpret(
                 words.extract(w),
-            ))
+            )),
         };
         #[unroll]
         for j in 0..fields {
@@ -484,7 +533,7 @@ fn unpack_float_line<F: Numeric, NQ: Size, NF: Size>(
 /// A [`View`] over stored words serving `Vector<F, NF>` lines, `NF = NQ * factor`.
 #[expect(dead_code, reason = "read through the expand impls below")]
 #[derive(CubeType, Clone)]
-pub(crate) struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> {
+pub struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> {
     words: View<'a, Vector<u32, NQ>, C>,
     #[cube(comptime)]
     field: Field,
@@ -494,7 +543,7 @@ pub(crate) struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates 
 
 #[cube]
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
-    pub(crate) fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
+    pub fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
         PackedView::<'a, NQ, F, NF, C> {
             words,
             field,
@@ -505,11 +554,11 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a
 
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
     /// This view as a plain [`View`] of served values.
-    pub(crate) fn view(self) -> View<'a, Vector<F, NF>, C> {
+    pub fn view(self) -> View<'a, Vector<F, NF>, C> {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_view(
+    pub fn __expand_view(
         scope: &Scope,
         this: PackedViewExpand<'a, NQ, F, NF, C>,
     ) -> ViewExpand<'a, Vector<F, NF>, C> {
@@ -538,7 +587,7 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         unpack_line::expand::<F, NQ, NF>(scope, words, self.field)
     }
 
-    pub(crate) fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, Vector<F, NF>, C> {
+    pub fn __expand_view_method(self, scope: &Scope) -> ViewExpand<'a, Vector<F, NF>, C> {
         ViewExpand::new(scope, self)
     }
 }

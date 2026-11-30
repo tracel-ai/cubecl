@@ -1,0 +1,554 @@
+//! The scales a [`Tile`] carries: multiplied in, read, staged and freed.
+
+use cubecl::prelude::*;
+
+use crate::ops::matmul::instruction::FragmentSource;
+use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
+use crate::*;
+
+pub fn expand_mul(this: &TileExpand, scope: &Scope, scale: &TileExpand) -> TileExpand {
+    let mut out = this.clone();
+    let carried = out.carried_scales().clone().and(scale);
+    *out.carried_scales_mut() = carried;
+    if scale.is_one() {
+        return out;
+    }
+    let values = this.placement().space.clone();
+    let projection = scale.clone().__expand_projection_method(scope);
+    // A dimension the scales span without varying along it is read at its origin
+    // ([`scale_for`](Tile::scale_for)): a scale broadcasts by omission.
+    let varied: Vec<Dimension> = scale
+        .placement()
+        .space
+        .dimensions()
+        .filter(|&dimension| projection.addresses(dimension))
+        .collect();
+    assert!(
+        varied.iter().all(|&dimension| values.contains(dimension)),
+        "Tile::mul: the scales vary along {varied:?} where the values span {:?}; a scale is \
+         looked up at the value's coordinates, so every dimension the scales vary along is one of \
+         the values'",
+        values.dimensions().collect::<Vec<_>>()
+    );
+    out
+}
+
+pub fn expand_factor(this: &TileExpand, scope: &Scope) -> (TileExpand, TileExpand) {
+    if looks_up(this) {
+        return (this.clone(), Procedural::__expand_one_tile(scope));
+    }
+    let mut values = this.clone();
+    let (inner, outermost) = this.carried_scales().clone().split();
+    *values.carried_scales_mut() = inner;
+    (
+        values,
+        outermost.unwrap_or_else(|| Procedural::__expand_one_tile(scope)),
+    )
+}
+
+pub fn with_factor(this: &TileExpand, factor: FactorExpand) -> TileExpand {
+    let mut under = this.clone();
+    *under.carried_scales_mut() = factor;
+    under
+}
+
+pub fn varies_along(this: &TileExpand, scope: &Scope, dimension: Dimension) -> bool {
+    this.placement().space.contains(dimension)
+        && this
+            .clone()
+            .__expand_projection_method(scope)
+            .addresses(dimension)
+}
+
+pub fn is_one(this: &TileExpand) -> bool {
+    match &this.kind() {
+        TileKindExpand::Procedural(recipe) => recipe.states(Identity::One),
+        TileKindExpand::Memory(_)
+        | TileKindExpand::PlaneTile(_)
+        | TileKindExpand::PlanePartition(_)
+        | TileKindExpand::TmaGmem(_)
+        | TileKindExpand::Lines(_) => false,
+    }
+}
+
+pub fn expand_reader(
+    this: &TileExpand,
+    scope: &Scope,
+    dimensions: MatrixDimensions,
+    matrix: NativeExpand<usize>,
+    side: Side,
+    out: Space,
+    acc_dimensions: MatrixDimensions,
+) -> FactorReaderExpand {
+    refuse_codebook(this, "a leaf's read");
+    let values = this.placement().space.clone();
+    // A line is the run of a load along the innermost dimension; a load stored across several
+    // columns is read as their runs, each placed at its own column.
+    let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
+    let factor = this.carried_scales().clone();
+    if let Some(inner) = factor.innermost_tile() {
+        check_innermost_scales(
+            &inner,
+            scope,
+            side,
+            &values,
+            &out,
+            acc_dimensions,
+            vector_size,
+        );
+    }
+    // A tile read placed carries its values' lift in its factor: one multiply of the coarse
+    // levels, met once, and every value read under the factor even where it has no scale.
+    let lift = this.__expand_packing_method(scope).lift();
+    let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
+    FactorReaderExpand {
+        coarse,
+        inner: factor.innermost(),
+        scaled: factor.scaled() || lift != 1.0,
+        values,
+        dimensions,
+        vector_size,
+        matrix,
+    }
+}
+
+/// Refuses innermost scales `inner` a leaf cannot read under `values`: scales that divide a
+/// dimension, that do not ride `side` of `out`, or that one line of `vector_size` values spans
+/// several of.
+fn check_innermost_scales(
+    inner: &TileExpand,
+    scope: &Scope,
+    side: Side,
+    values: &Space,
+    out: &Space,
+    acc_dimensions: MatrixDimensions,
+    vector_size: usize,
+) {
+    let projection = inner.clone().__expand_projection_method(scope);
+    check_scales_omit_rather_than_divide(&projection);
+    check_scales_ride(side, &inner.placement().space, out, acc_dimensions);
+    let innermost = values.dimension_at(values.rank() - 1);
+    assert!(
+        vector_size == 1 || !projection.addresses(innermost),
+        "Tile::mul: a line runs {vector_size} values along {innermost:?}, which its \
+         scales address, so one line lies under several scales; serve the factor one \
+         value a line, or omit {innermost:?} from the scales"
+    );
+}
+
+/// `coarse` under the values' `lift`: as it is where the lift is one.
+fn coarse_under_lift(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+    if lift == 1.0 {
+        coarse
+    } else {
+        lifted(scope, coarse, lift)
+    }
+}
+
+/// `coarse` times the values' `lift`.
+fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+    let lift: NativeExpand<f32> =
+        cubecl::ir::ExpandValue::constant((lift as u64).into(), f32::elem_type(scope)).into();
+    MulExpand::__expand_mul_method(coarse, scope, lift)
+}
+
+pub fn expand_served_as(this: &TileExpand, _scope: &Scope, packing: Packing) -> TileExpand {
+    let mut out = this.clone();
+    match out.kind_mut() {
+        TileKindExpand::Memory(memory) => memory.store_mut().set_packing(packing),
+        _ => panic!("Tile::served_as: only memory holds its values in a packing"),
+    }
+    out
+}
+
+pub fn expand_placed(this: &TileExpand, _scope: &Scope) -> TileExpand {
+    let mut out = this.clone();
+    if let TileKindExpand::Memory(memory) = out.kind_mut() {
+        memory.store_mut().serve_placed();
+    }
+    out
+}
+
+/// Whether these values index a table ([`Tile::lookup`]).
+pub fn looks_up(this: &TileExpand) -> bool {
+    match &this.kind() {
+        TileKindExpand::Memory(memory) => memory.codebook().present(),
+        _ => false,
+    }
+}
+
+pub fn expand_quantized(this: &TileExpand, _scope: &Scope) -> bool {
+    looks_up(this) || this.carried_scales().scaled()
+}
+
+pub fn expand_unscaled(this: &TileExpand, _scope: &Scope) -> TileExpand {
+    let mut out = this.clone();
+    *out.carried_scales_mut() = FactorExpand::default();
+    out
+}
+
+pub fn expand_decodes(this: &TileExpand, scope: &Scope) -> bool {
+    this.__expand_quantized_method(scope) && !this.__expand_scales_beside_method(scope)
+}
+
+pub fn expand_scales_beside(this: &TileExpand, scope: &Scope) -> bool {
+    !looks_up(this) && this.carried_scales().staged_beside(scope)
+}
+
+pub fn expand_fragment_source(this: &TileExpand, scope: &Scope) -> FragmentSource {
+    match &this.kind() {
+        TileKindExpand::PlaneTile(tile) => return fragment_of_tile(this, scope, tile),
+        TileKindExpand::PlanePartition(partition) => {
+            return fragments_of_partition(scope, partition);
+        }
+        _ => {}
+    }
+    let landed = matches!(&this.kind(), TileKindExpand::TmaGmem(_));
+    match this.__expand_packing_method(scope) {
+        Packing::Plain | Packing::Words { .. } if landed => FragmentSource::Landed(this.element()),
+        Packing::Plain | Packing::Words { .. } => FragmentSource::Values(this.element()),
+        Packing::Packed { field } => match field.code() {
+            Some(code) if this.__expand_scales_beside_method(scope) => FragmentSource::Codes {
+                code,
+                scales: this
+                    .__expand_innermost_factor_method(scope)
+                    .__expand_word_field_method(scope),
+            },
+            Some(code) if this.carried_scales().is_kept_beside() => {
+                FragmentSource::StoredCodes(code)
+            }
+            // Decoded by the fill: the element its stage holds where the reader stated it,
+            // which then names the fragments whatever the other operand is.
+            _ => match this.carried_scales().decoded_element() {
+                Some(element) => FragmentSource::Values(element),
+                None => FragmentSource::Decoded,
+            },
+        },
+    }
+}
+
+/// [`expand_fragment_source`] of one fragment of a plane's.
+fn fragment_of_tile(this: &TileExpand, scope: &Scope, tile: &PlaneTileExpand) -> FragmentSource {
+    let edges = MatrixDimensions::edges(&this.placement().space);
+    FragmentSource::Fragments {
+        instruction: tile.__expand_instruction_method(scope),
+        cell: [
+            edges.rows(&this.placement().space),
+            edges.cols(&this.placement().space),
+        ],
+    }
+}
+
+/// [`expand_fragment_source`] of a plane's grid of fragments, laid as its first.
+fn fragments_of_partition(scope: &Scope, partition: &PlanePartitionExpand) -> FragmentSource {
+    let (rows, cols) = partition.edges();
+    FragmentSource::Fragments {
+        instruction: partition.__expand_fragment_instruction_method(scope),
+        cell: [rows, cols],
+    }
+}
+
+pub fn expand_scales_kept_beside(this: &TileExpand, _scope: &Scope) -> TileExpand {
+    let mut kept = this.clone();
+    *kept.carried_scales_mut() = this.carried_scales().clone().kept_beside();
+    kept
+}
+
+pub fn expand_with_scales_staged(
+    this: &TileExpand,
+    scope: &Scope,
+    operand: &TileExpand,
+    spec: StageSpec,
+) -> TileExpand {
+    let mut stage = this.clone();
+    if operand.__expand_scales_beside_method(scope) {
+        *stage.carried_scales_mut() = operand.carried_scales().staged(scope, &spec);
+    }
+    stage
+}
+
+pub fn expand_fill_scales_from(
+    this: &TileExpand,
+    scope: &Scope,
+    src: &TileExpand,
+    meeting: &MeetingExpand,
+) {
+    if this.carried_scales().staged_beside(scope) {
+        this.carried_scales()
+            .fill_from(scope, src.carried_scales(), meeting);
+    }
+}
+
+pub fn expand_scale_operands(this: &TileExpand, scope: &Scope) -> Vec<StageOperand> {
+    // A table the values have yet to read places the scales beside them too.
+    let keys = this.pending_keys();
+    if this.__expand_scales_beside_method(scope) {
+        this.carried_scales()
+            .stage_operands(scope)
+            .into_iter()
+            .map(|scale| StageOperand {
+                keys: keys.clone(),
+                ..scale
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn expand_free_scales(this: &TileExpand, scope: &Scope) {
+    if this.carried_scales().staged_beside(scope) {
+        this.carried_scales().free_stage(scope);
+    }
+}
+
+pub fn expand_lookup(this: &TileExpand, _scope: &Scope, table: &TileExpand) -> TileExpand {
+    assert!(
+        table.placement().space.rank() == 1,
+        "Tile::lookup: a table is a tile of one dimension, its positions; this one spans {:?}",
+        table.placement().space.dimensions().collect::<Vec<_>>()
+    );
+    let mut out = this.clone();
+    match out.kind_mut() {
+        TileKindExpand::Memory(memory) => index_table(memory, table),
+        TileKindExpand::PlaneTile(_)
+        | TileKindExpand::PlanePartition(_)
+        | TileKindExpand::TmaGmem(_)
+        | TileKindExpand::Procedural(_)
+        | TileKindExpand::Lines(_) => {
+            panic!("Tile::lookup: a table is indexed by values stored in memory")
+        }
+    }
+    out
+}
+
+/// [`expand_lookup`] of values in `memory`: they index `table` through their index field.
+fn index_table(memory: &mut MemoryExpand, table: &TileExpand) {
+    let packing = memory.store().packing();
+    let Packing::Packed {
+        field: Field::Index { bits },
+    } = packing
+    else {
+        panic!(
+            "Tile::lookup: the values index a table through an index field \
+             (`Field::Index`), and these are stored as {packing:?}"
+        )
+    };
+    assert!(
+        table.placement().space.extent_at(0) >= 1 << bits,
+        "Tile::lookup: a {bits}-bit index names {} positions; the table holds {}",
+        1usize << bits,
+        table.placement().space.extent_at(0)
+    );
+    assert!(
+        !memory.codebook().present(),
+        "Tile::lookup: these values already index a table"
+    );
+    memory.set_codebook(CodebookExpand::of(table));
+}
+
+pub fn expand_refuse_factor(this: &TileExpand, _scope: &Scope, site: &str) {
+    refuse_codebook(this, site);
+    if let TileKindExpand::Memory(_) = &this.kind() {
+        assert!(
+            !this.carried_scales().scaled(),
+            "{site}: this leaf takes its operands from registers, where scales have nowhere                  to land; contract through a fragment or in memory"
+        );
+    }
+}
+
+/// Refuses values that index a table ([`Tile::lookup`]) at `site`.
+pub fn refuse_codebook(this: &TileExpand, site: &str) {
+    if let TileKindExpand::Memory(memory) = &this.kind() {
+        assert!(
+            !memory.codebook().present(),
+            "{site}: these values are indices into a codebook (`TileTensorLaunch::codebook`), \
+             which only a copy or a decoded read decodes; copy them into a stage first \
+             (`stage.dequantize_from(&w)`), or read them `decoded`"
+        );
+    }
+}
+
+#[cube]
+pub fn scale_at<S: Numeric>(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> S {
+    match &this.kind() {
+        TileKind::Lines(lines) => lines.read::<S>(coords),
+        TileKind::Memory(_) => value_in_line::<S>(this, coords, guard),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_) => {
+            panic!("Tile::scale_at: a scale is read from memory or from the plane's units")
+        }
+    }
+}
+
+#[cube]
+pub fn scale_for<S: Numeric>(
+    this: &Tile,
+    coords: &Coords<u32>,
+    #[comptime] values: &Space,
+    #[comptime] guard: Guard,
+) -> S {
+    let own = this.scale_coords(coords, values);
+    this.scale_at::<S>(&own, guard)
+}
+
+#[cube]
+pub fn scale_coords(this: &Tile, coords: &Coords<u32>, #[comptime] values: &Space) -> Coords<u32> {
+    let rank = comptime!(this.placement().space.rank());
+    let projection = this.projection();
+    let mut own = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        let dimension = comptime!(this.placement().space.dimension_at(p));
+        if values.contains(dimension) {
+            own.push(coords.at(values.position(dimension)));
+        } else {
+            push_unspanned(&mut own, comptime!(&projection), dimension);
+        }
+    }
+    own
+}
+
+/// The coordinate of scales along `dimension`, which the values they scale do not span: the
+/// first, the scales `projection` lays out not varying along it.
+#[cube]
+fn push_unspanned(
+    own: &mut Coords<u32>,
+    #[comptime] projection: &Projection,
+    #[comptime] dimension: Dimension,
+) {
+    comptime!(assert!(
+        !projection.addresses(dimension),
+        "Tile::scale_for: these scales vary along {dimension:?}, which the values they \
+         scale do not span"
+    ));
+    own.push(0u32);
+}
+
+/// Where the value at `coords` sits in the load holding it: its place counted across every
+/// axis the load spans ([`value_in_line`](Tile::value_in_line)).
+#[cube]
+pub fn position_in_load(this: &Tile, coords: &Coords<u32>) -> u32 {
+    let space = comptime!(this.placement().space.clone());
+    let rank = space.rank();
+    let load = this.vector_tile();
+    let mut position = 0u32.runtime();
+    #[unroll]
+    for p in 0..rank {
+        let axis = space.dimension_at(p);
+        let extent = comptime!(load.extent_along(axis) as u32);
+        if extent > 1 {
+            position += coords
+                .at(p)
+                .remainder(extent)
+                .times(comptime!(load.step_along(axis) as u32));
+        }
+    }
+    position
+}
+
+#[cube]
+pub fn scale_word_at(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> u32 {
+    let space = comptime!(this.placement().space.clone());
+    let load = this.vector_tile();
+    let width = comptime!(load.values());
+    let packing = this.packing();
+    let per_word = comptime!(match packing {
+        Packing::Packed { field } => field.per_word() as u32,
+        Packing::Plain | Packing::Words { .. } => {
+            panic!("Tile::scale_word_at: only a packed tile holds its values in words")
+        }
+    });
+    let words_wide = comptime!(packing.physical(width));
+    let size!(WP) = words_wide;
+    let words = this.nd_words::<WP>(guard).read(load.index(coords, &space));
+    if words_wide > 1 {
+        words.extract_dynamic((position_in_load(this, coords) / per_word).cast::<usize>())
+    } else {
+        words.extract(0usize)
+    }
+}
+
+#[cube]
+pub fn scale_in_word<S: Numeric>(this: &Tile, word: u32, coords: &Coords<u32>) -> S {
+    let packing = this.packing();
+    let field = comptime!(match packing {
+        Packing::Packed { field } => field,
+        Packing::Plain | Packing::Words { .. } => {
+            panic!("Tile::scale_in_word: only a packed tile holds its values in words")
+        }
+    });
+    let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
+    let position = position_in_load(this, coords);
+    let shifted = word >> ((position % per_word) * bits);
+    unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
+}
+
+/// The one value at `coords` of a tile that serves lines: the load holding it, read whole, and
+/// the value's place in it, whatever dimensions the load spans. A packed load decodes only the
+/// field that value is, not the whole line.
+#[cube]
+pub fn value_in_line<S: Numeric>(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> S {
+    let define!(Served) = this.element();
+    let packing = this.packing();
+    let position = position_in_load(this, coords);
+    match comptime!(packing) {
+        Packing::Plain | Packing::Words { .. } => {
+            stored_value_in_line::<S, Served>(this, coords, guard, position)
+        }
+        Packing::Packed { field } => {
+            packed_value_in_line::<S>(this, coords, guard, position, field)
+        }
+    }
+}
+
+/// [`value_in_line`] of a tile storing its values as they are served.
+#[cube]
+fn stored_value_in_line<S: Numeric, Served: Numeric>(
+    this: &Tile,
+    coords: &Coords<u32>,
+    #[comptime] guard: Guard,
+    position: u32,
+) -> S {
+    let space = comptime!(this.placement().space.clone());
+    let load = this.vector_tile();
+    let width = comptime!(load.values());
+    let size!(W) = width;
+    let line = this
+        .nd_packed::<Served, W>(guard)
+        .read(load.index(coords, &space));
+    let value = if width > 1 {
+        line.extract_dynamic(position.cast::<usize>())
+    } else {
+        line.extract(0usize)
+    };
+    S::cast_from(value)
+}
+
+/// [`value_in_line`] of a tile packing its values into words as `field`.
+#[cube]
+fn packed_value_in_line<S: Numeric>(
+    this: &Tile,
+    coords: &Coords<u32>,
+    #[comptime] guard: Guard,
+    position: u32,
+    #[comptime] field: Field,
+) -> S {
+    let space = comptime!(this.placement().space.clone());
+    let load = this.vector_tile();
+    let width = comptime!(load.values());
+    let packing = this.packing();
+    let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
+    let words_wide = comptime!(packing.physical(width));
+    let size!(WP) = words_wide;
+    let words = this.nd_words::<WP>(guard).read(load.index(coords, &space));
+    let word = if words_wide > 1 {
+        words.extract_dynamic((position / per_word).cast::<usize>())
+    } else {
+        words.extract(0usize)
+    };
+    let shifted = word >> ((position % per_word) * bits);
+    unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
+}

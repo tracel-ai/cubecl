@@ -35,24 +35,29 @@ pub fn move_lines<I2: Numeric, W: Size>(
 /// readers.
 #[cube]
 pub fn load_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
-    match comptime!(src.access.delivery.landing()) {
+    match comptime!(src.access().delivery.landing()) {
         Landing::OnReturn => fill_from::<T>(dest, src, space),
-        Landing::Arrivals => {
-            // The wait is the cube's: a stage one plane fills on its own would leave the
-            // others' arrivals missing.
-            comptime!(assert!(
-                dest.access.copy.copied_within() == ComputeScope::Cube,
-                "Tile::copy_from: an async copy into a stage should wait on a barrier the whole \
-                 cube arrives at, and this stage is filled by one plane"
-            ));
-            let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
-            fill_from::<T>(dest, src, space);
-            landed.commit_copy_async();
-            landed.arrive_and_wait();
-        }
+        Landing::Arrivals => load_on_arrivals::<T>(dest, src, space),
         Landing::Bytes => comptime!(panic!(
             "Tile::copy_from: a stage counted in bytes should be filled from a tensor map's box, \
              by load_box"
         )),
     }
+}
+
+/// [`load_from`] where the lines land as each unit's copies arrive: the cube waits on a barrier
+/// they arrive at.
+#[cube]
+fn load_on_arrivals<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
+    // The wait is the cube's: a stage one plane fills on its own would leave the
+    // others' arrivals missing.
+    comptime!(assert!(
+        dest.access().copy.copied_within() == ComputeScope::Cube,
+        "Tile::copy_from: an async copy into a stage should wait on a barrier the whole \
+         cube arrives at, and this stage is filled by one plane"
+    ));
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    fill_from::<T>(dest, src, space);
+    landed.commit_copy_async();
+    landed.arrive_and_wait();
 }

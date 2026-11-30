@@ -34,12 +34,33 @@ pub struct OnlineSoftmax<E: Float> {
 /// in ([`OnlineSoftmax::step`]), each slice by its own factor ([`DimensionSlices::rescale`]).
 #[derive(CubeType)]
 pub struct Rescale<E: Float> {
-    pub(crate) factors: Array<E>,
+    factors: Array<E>,
     /// Whether any slice's factor is not 1.
-    pub(crate) moved: bool,
+    moved: bool,
     /// Whether `moved` is worth a branch: the softmax rescales only past a headroom.
     #[cube(comptime)]
-    pub(crate) lazy: bool,
+    lazy: bool,
+}
+
+#[cube]
+impl<E: Float> Rescale<E> {
+    pub(crate) fn factors(&self) -> &Array<E> {
+        &self.factors
+    }
+
+    pub(crate) fn moved(&self) -> bool {
+        self.moved
+    }
+
+    pub(crate) fn lazy(&self) -> comptime_type!(bool) {
+        comptime!(self.lazy)
+    }
+}
+
+impl<E: Float> RescaleExpand<E> {
+    pub(crate) fn lazy(&self) -> bool {
+        self.lazy
+    }
 }
 
 /// Which slice slot `i` of an [`OnlineSoftmax`]'s state keeps.
@@ -70,10 +91,13 @@ impl<E: Float> OnlineSoftmax<E> {
     /// is taken in: each unit keeps the slices it holds cells of.
     pub fn along(score: &Tile, #[comptime] dimension: Dimension) -> OnlineSoftmax<E> {
         let slices = score.slices_per_unit(dimension);
-        let slots = comptime!(match slices == score.place.space.slices_along(dimension) {
-            true => SliceSlots::Every,
-            false => SliceSlots::Held,
-        });
+        let slots = comptime!(
+            if slices == score.placement().space.slices_along(dimension) {
+                SliceSlots::Every
+            } else {
+                SliceSlots::Held
+            }
+        );
         OnlineSoftmax::<E>::empty(slices, dimension, slots)
     }
 
@@ -122,14 +146,104 @@ impl<E: Float> OnlineSoftmax<E> {
     /// unit of the plane calls it, and the caller meets the plane before it and before the
     /// probabilities are read.
     pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
-        let scale = scale * E::cast_from(score.factor.whole());
+        let scale = scale * E::cast_from(score.carried_scales().whole());
         let unbiased = bias.is_zero();
-        match comptime!(unbiased) {
-            true => self.step_unbiased(score, scale),
-            false => self.step_biased(score, bias, scale),
+        if comptime!(unbiased) {
+            self.step_unbiased(score, scale)
+        } else {
+            self.step_biased(score, bias, scale)
         }
     }
 
+    /// What this plane's sum against the values is multiplied by once its last block is taken in:
+    /// each slice's `1 / l`, or, where the cube's planes split this dimension, each holding part of
+    /// the same slices, the correction to the merged max times `1 / L` of the merged sum, so the
+    /// planes' products only remain to be added ([`PlanesOutput`](crate::kind::PlanesOutput)).
+    /// `plane` is this plane's region of the cube; the partitioning it was cut by says how many
+    /// planes share its slices.
+    ///
+    /// Where planes split the dimension it is a meeting of the cube: every unit of every plane
+    /// calls it, each holding its plane's state as a plane's window or fragments keep it, and it
+    /// meets the cube twice through shared memory. The planes' values are read in plane order, so
+    /// the merged sum is the same bits from run to run. A slice every plane masked stays at zero.
+    pub fn normalizer(&mut self, plane: &Region) -> Array<E> {
+        let dimension = self.dimension;
+        let planes = comptime!(
+            plane
+                .path()
+                .planes_along(|along| along == dimension)
+                .iter()
+                .map(|&(_, count)| count)
+                .product::<usize>()
+        );
+        if planes == 1 {
+            self.recip_l()
+        } else {
+            self.merged_normalizer(plane.coord(dimension), planes)
+        }
+    }
+
+    /// Every slice's running max and sum as they stand, copied out: nothing is divided and the
+    /// state walks on unchanged.
+    pub fn state(&self) -> OnlineSoftmaxState<E> {
+        self.refuse_merging("OnlineSoftmax::state");
+        let mut max = Array::<E>::new(self.slices);
+        let mut sum = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            max[i] = self.m[i];
+            sum[i] = self.l[i];
+        }
+        OnlineSoftmaxState::<E> { max, sum }
+    }
+
+    /// Every slice's running max and sum as they stand, written into `max` and `sum`, a plane's
+    /// windows of one cell a slice in slice order: what a holder leaves beside its undivided sum
+    /// where its slices merge with other holders' parts of them, and the one way to read out a
+    /// state taken in from a manual-mma grid, whose units each keep the rows they hold cells of.
+    ///
+    /// `score` is the tile the state was taken in from ([`along`](OnlineSoftmax::along)), which
+    /// says which unit holds which row: each writes its own, one cell a row. A state every unit
+    /// holds whole is written by the plane's first unit. Every unit of the plane calls it, and the
+    /// caller meets the plane before the windows are read.
+    pub fn store_rows(&self, score: &Tile, max: &mut Tile, sum: &mut Tile) {
+        if comptime!(self.slots == SliceSlots::Every) {
+            self.store_every_row(max, sum);
+        } else {
+            self.store_held_rows(score, max, sum);
+        }
+    }
+
+    /// Every slice's logsumexp, `m + ln(l)`, written into `logsumexp`, a window of one cell a
+    /// slice in slice order that a unit or a plane holds: what a pass that walks the slices again
+    /// reads its probabilities back from ([`DimensionSlices::probabilities`]). A slice whose every
+    /// cell was masked keeps the minimum value, which reads back as probabilities of zero.
+    ///
+    /// `score` is the tile the state was taken in from, which says which unit holds which slice,
+    /// as [`store_rows`](OnlineSoftmax::store_rows) reads it. Every unit of the holder calls it.
+    ///
+    /// It reaches the IR as one `tile.logsumexp` op.
+    pub fn store_logsumexp(&self, score: &Tile, logsumexp: &mut Tile) {
+        intrinsic!(|scope| LogsumexpOp::trace(scope, |scope| {
+            self.__expand_write_logsumexp_method(scope, score, logsumexp)
+        }))
+    }
+
+    /// Each slice's `1 / l`, what its sum of probabilities times values is normalized by; zero
+    /// for a slice whose every cell was masked.
+    pub fn recip_l(&self) -> Array<E> {
+        let mut recip = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            let live = self.l[i] > E::from_int(0);
+            recip[i] = select(live, self.l[i].recip(), E::from_int(0));
+        }
+        recip
+    }
+}
+
+#[cube]
+impl<E: Float> OnlineSoftmax<E> {
     /// [`step`](OnlineSoftmax::step) with a bias read at each cell.
     fn step_biased(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
         let mut slices = score.along(self.dimension);
@@ -159,41 +273,6 @@ impl<E: Float> OnlineSoftmax<E> {
         self.take_in(&slices, &max)
     }
 
-    /// What this plane's sum against the values is multiplied by once its last block is taken in:
-    /// each slice's `1 / l`, or, where the cube's planes split this dimension, each holding part of
-    /// the same slices, the correction to the merged max times `1 / L` of the merged sum, so the
-    /// planes' products only remain to be added ([`PlanesOutput`](crate::kind::PlanesOutput)).
-    /// `plane` is this plane's region of the cube; the partitioning it was cut by says how many
-    /// planes share its slices.
-    ///
-    /// Where planes split the dimension it is a meeting of the cube: every unit of every plane
-    /// calls it, each holding its plane's state as a plane's window or fragments keep it, and it
-    /// meets the cube twice through shared memory. The planes' values are read in plane order, so
-    /// the merged sum is the same bits from run to run. A slice every plane masked stays at zero.
-    pub fn normalizer(&mut self, plane: &Region) -> Array<E> {
-        let dimension = self.dimension;
-        let planes = comptime!(
-            plane
-                .path
-                .planes_along(|along| along == dimension)
-                .iter()
-                .map(|&(_, count)| count)
-                .product::<usize>()
-        );
-        let mut factor = Array::<E>::new(self.slices);
-        if planes == 1 {
-            factor = self.recip_l();
-        } else {
-            let correction = self.merge_planes(plane.coord(dimension), planes);
-            let recip = self.recip_l();
-            #[unroll]
-            for i in 0..self.slices {
-                factor[i] = correction[i] * recip[i];
-            }
-        }
-        factor
-    }
-
     /// Merge this state with those of the `planes` planes, this one at `plane`, that took in other
     /// parts of the same slices: every plane leaves holding the merged max and sum. Returns each
     /// slice's `exp(max before − max after)`. The first unit of each plane writes its maxima, and
@@ -206,96 +285,8 @@ impl<E: Float> OnlineSoftmax<E> {
         let mut sums = Shared::<[E]>::new_slice(comptime!(planes * slices));
         let writes = UNIT_POS_PLANE == 0;
         let own = plane * slices;
-
-        if writes {
-            #[unroll]
-            for i in 0..slices {
-                maxima[own + i] = self.m[i];
-            }
-        }
-        sync_cube();
-        let mut max = Array::<E>::new(slices);
-        #[unroll]
-        for i in 0..slices {
-            max[i] = E::min_value();
-            #[unroll]
-            for p in 0..planes {
-                max[i] = max[i].max(maxima[p * slices + i]);
-            }
-        }
-
-        let mut correction = Array::<E>::new(slices);
-        #[unroll]
-        for i in 0..slices {
-            correction[i] = (self.m[i] - max[i]).exp();
-        }
-        if writes {
-            #[unroll]
-            for i in 0..slices {
-                sums[own + i] = correction[i] * self.l[i];
-            }
-        }
-        sync_cube();
-        #[unroll]
-        for i in 0..slices {
-            let mut sum = E::from_int(0);
-            #[unroll]
-            for p in 0..planes {
-                sum += sums[p * slices + i];
-            }
-            self.l[i] = sum;
-            self.m[i] = max[i];
-        }
-        correction
-    }
-
-    /// Every slice's running max and sum as they stand, copied out: nothing is divided and the
-    /// state walks on unchanged.
-    pub fn state(&self) -> OnlineSoftmaxState<E> {
-        self.refuse_merging("OnlineSoftmax::state");
-        let mut max = Array::<E>::new(self.slices);
-        let mut sum = Array::<E>::new(self.slices);
-        #[unroll]
-        for i in 0..self.slices {
-            max[i] = self.m[i];
-            sum[i] = self.l[i];
-        }
-        OnlineSoftmaxState::<E> { max, sum }
-    }
-
-    /// Every slice's running max and sum as they stand, written into `max` and `sum`, a plane's
-    /// windows of one cell a slice in slice order: what a holder leaves beside its undivided sum
-    /// where its slices merge with other holders' parts of them, and the one way to read out a
-    /// state taken in from a manual-mma grid, whose units each keep the rows they hold cells of.
-    ///
-    /// `score` is the tile the state was taken in from ([`along`](OnlineSoftmax::along)), which
-    /// says which unit holds which row: each writes its own, one cell a row. A state every unit
-    /// holds whole is written by the plane's first unit. Every unit of the plane calls it, and the
-    /// caller meets the plane before the windows are read.
-    pub fn store_rows(&self, score: &Tile, max: &mut Tile, sum: &mut Tile) {
-        if comptime!(self.slots == SliceSlots::Every) {
-            max.set_cells(&self.m, self.slices);
-            sum.set_cells(&self.l, self.slices);
-        } else {
-            let slices = score.along(self.dimension);
-            slices.store_held::<E>(&self.m, max);
-            slices.store_held::<E>(&self.l, sum);
-        }
-    }
-
-    /// Every slice's logsumexp, `m + ln(l)`, written into `logsumexp`, a window of one cell a
-    /// slice in slice order that a unit or a plane holds: what a pass that walks the slices again
-    /// reads its probabilities back from ([`DimensionSlices::probabilities`]). A slice whose every
-    /// cell was masked keeps the minimum value, which reads back as probabilities of zero.
-    ///
-    /// `score` is the tile the state was taken in from, which says which unit holds which slice,
-    /// as [`store_rows`](OnlineSoftmax::store_rows) reads it. Every unit of the holder calls it.
-    ///
-    /// It reaches the IR as one `tile.logsumexp` op.
-    pub fn store_logsumexp(&self, score: &Tile, logsumexp: &mut Tile) {
-        intrinsic!(|scope| LogsumexpOp::trace(scope, |scope| {
-            self.__expand_write_logsumexp_method(scope, score, logsumexp)
-        }))
+        let max = self.merged_max(&mut maxima, writes, own, planes);
+        self.merge_sums(&mut sums, &max, writes, own, planes)
     }
 
     /// [`store_logsumexp`](OnlineSoftmax::store_logsumexp)'s write, as tracing writes it inside
@@ -318,18 +309,6 @@ impl<E: Float> OnlineSoftmax<E> {
                 .along(self.dimension)
                 .store_held::<E>(&values, logsumexp);
         }
-    }
-
-    /// Each slice's `1 / l`, what its sum of probabilities times values is normalized by; zero
-    /// for a slice whose every cell was masked.
-    pub fn recip_l(&self) -> Array<E> {
-        let mut recip = Array::<E>::new(self.slices);
-        #[unroll]
-        for i in 0..self.slices {
-            let live = self.l[i] > E::from_int(0);
-            recip[i] = select(live, self.l[i].recip(), E::from_int(0));
-        }
-        recip
     }
 
     /// `slices[i, s] = exp(slices[i, s] · scale − max[i])`, zero along a slice whose max is
@@ -368,21 +347,9 @@ impl<E: Float> OnlineSoftmax<E> {
         let sum = slices.sums::<E>();
         let lazy = comptime!(self.headroom > 0);
         let mut factors = Array::<E>::new(self.slices);
-        let mut moved = false;
-        if lazy {
-            #[unroll]
-            for i in 0..self.slices {
-                moved = moved || max[i] > self.m[i];
-                factors[i] = E::from_int(1);
-            }
-        }
+        let moved = self.moved_where_lazy(&mut factors, max, lazy);
         if comptime!(!lazy) || moved {
-            #[unroll]
-            for i in 0..self.slices {
-                factors[i] = (self.m[i] - max[i]).exp();
-                self.l[i] *= factors[i];
-                self.m[i] = max[i];
-            }
+            self.move_on(&mut factors, max);
         }
         #[unroll]
         for i in 0..self.slices {
@@ -427,5 +394,147 @@ impl<E: Float> OnlineSoftmax<E> {
              holds cells of; a state merged with another holder's is taken in from a window or a \
              cmma grid, or written out row by row first (OnlineSoftmax::store_rows)"
         ));
+    }
+}
+
+#[cube]
+impl<E: Float> OnlineSoftmax<E> {
+    /// [`normalizer`](OnlineSoftmax::normalizer) where `planes` planes split this dimension, this
+    /// one at `plane`.
+    fn merged_normalizer(&mut self, plane: usize, #[comptime] planes: usize) -> Array<E> {
+        let mut factor = Array::<E>::new(self.slices);
+        let correction = self.merge_planes(plane, planes);
+        let recip = self.recip_l();
+        #[unroll]
+        for i in 0..self.slices {
+            factor[i] = correction[i] * recip[i];
+        }
+        factor
+    }
+
+    /// The max of every plane's maxima, each plane's first unit (`writes`) writing its own into
+    /// `maxima` at `own`.
+    fn merged_max(
+        &self,
+        maxima: &mut Shared<[E]>,
+        writes: bool,
+        own: usize,
+        #[comptime] planes: usize,
+    ) -> Array<E> {
+        let slices = self.slices;
+        if writes {
+            self.write_maxima(maxima, own);
+        }
+        sync_cube();
+        let mut max = Array::<E>::new(slices);
+        #[unroll]
+        for i in 0..slices {
+            max[i] = E::min_value();
+            #[unroll]
+            for p in 0..planes {
+                max[i] = max[i].max(maxima[p * slices + i]);
+            }
+        }
+        max
+    }
+
+    /// This plane's maxima written into `maxima` at `own`.
+    fn write_maxima(&self, maxima: &mut Shared<[E]>, own: usize) {
+        #[unroll]
+        for i in 0..self.slices {
+            maxima[own + i] = self.m[i];
+        }
+    }
+
+    /// Every plane's sums, corrected to the merged `max`, summed into this state, each plane's
+    /// first unit (`writes`) writing its own into `sums` at `own`. Returns each slice's
+    /// correction.
+    fn merge_sums(
+        &mut self,
+        sums: &mut Shared<[E]>,
+        max: &Array<E>,
+        writes: bool,
+        own: usize,
+        #[comptime] planes: usize,
+    ) -> Array<E> {
+        let slices = self.slices;
+        let mut correction = Array::<E>::new(slices);
+        #[unroll]
+        for i in 0..slices {
+            correction[i] = (self.m[i] - max[i]).exp();
+        }
+        if writes {
+            self.write_corrected_sums(sums, own, &correction);
+        }
+        sync_cube();
+        #[unroll]
+        for i in 0..slices {
+            let mut sum = E::from_int(0);
+            #[unroll]
+            for p in 0..planes {
+                sum += sums[p * slices + i];
+            }
+            self.l[i] = sum;
+            self.m[i] = max[i];
+        }
+        correction
+    }
+
+    /// This plane's sums under `correction` written into `sums` at `own`.
+    fn write_corrected_sums(&self, sums: &mut Shared<[E]>, own: usize, correction: &Array<E>) {
+        #[unroll]
+        for i in 0..self.slices {
+            sums[own + i] = correction[i] * self.l[i];
+        }
+    }
+
+    /// [`store_rows`](OnlineSoftmax::store_rows) of a state every unit holds whole.
+    fn store_every_row(&self, max: &mut Tile, sum: &mut Tile) {
+        max.set_cells(&self.m, self.slices);
+        sum.set_cells(&self.l, self.slices);
+    }
+
+    /// [`store_rows`](OnlineSoftmax::store_rows) of a state each unit holds its own rows of.
+    fn store_held_rows(&self, score: &Tile, max: &mut Tile, sum: &mut Tile) {
+        let slices = score.along(self.dimension);
+        slices.store_held::<E>(&self.m, max);
+        slices.store_held::<E>(&self.l, sum);
+    }
+
+    /// Whether any slice's `max` rose past its `m`, every factor set to one, where the state is
+    /// `lazy`; `false` otherwise.
+    fn moved_where_lazy(
+        &self,
+        factors: &mut Array<E>,
+        max: &Array<E>,
+        #[comptime] lazy: bool,
+    ) -> bool {
+        let mut moved = false;
+        if lazy {
+            moved = self.moved_past(factors, max);
+        }
+        moved
+    }
+
+    /// Whether any slice's `max` rose past its `m`, every factor set to one.
+    fn moved_past(&self, factors: &mut Array<E>, max: &Array<E>) -> bool {
+        let mut moved = false;
+        #[unroll]
+        for i in 0..self.slices {
+            moved = moved || max[i] > self.m[i];
+            factors[i] = E::from_int(1);
+        }
+        moved
+    }
+
+    /// Every slice's sum and max moved on to `max`, `factors` set to each slice's
+    /// `exp(max before − max after)`.
+    fn move_on(&mut self, factors: &mut Array<E>, max: &Array<E>) {
+        #[unroll]
+        for i in 0..self.slices {
+            factors[i] = (self.m[i] - max[i]).exp();
+            self.l[i] *= factors[i];
+            self.m[i] = max[i];
+        }
     }
 }

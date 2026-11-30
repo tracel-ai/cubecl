@@ -53,15 +53,9 @@ impl MicroTile {
     ///
     /// Where the tile would reach along a third dimension.
     pub fn times(mut self, dimension: Dimension, count: usize) -> Self {
-        if let Some((_, extent)) = self.0.iter_mut().flatten().find(|(a, _)| *a == dimension) {
-            *extent *= count;
-        } else if count > 1 {
-            let free = self
-                .0
-                .iter_mut()
-                .find(|entry| entry.is_none())
-                .expect("a microtile reaches along at most two dimensions");
-            *free = Some((dimension, count));
+        match self.0.iter_mut().flatten().find(|(a, _)| *a == dimension) {
+            Some((_, extent)) => *extent *= count,
+            None => self.reach_along(dimension, count),
         }
         self
     }
@@ -92,6 +86,24 @@ impl MicroTile {
         self.entries()
             .find(|&(_, extent)| extent > 1)
             .map(|(a, _)| a)
+    }
+}
+
+impl MicroTile {
+    /// Names `dimension`, which the tile does not name yet, as reached `count` values along,
+    /// where `count` reaches past one value.
+    fn reach_along(&mut self, dimension: Dimension, count: usize) {
+        if count > 1 {
+            *self.free_entry() = Some((dimension, count));
+        }
+    }
+
+    /// The first entry the tile leaves unnamed.
+    fn free_entry(&mut self) -> &mut Option<(Dimension, usize)> {
+        self.0
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .expect("a microtile reaches along at most two dimensions")
     }
 }
 
@@ -139,11 +151,6 @@ impl OperandReads {
             scale: Some(MicroTile::along(tiled, scale)),
             scale_read: MicroTile::along(tiled, scales_per_word),
         }
-    }
-
-    /// Whether one read brings one value and no scale: a float tensor.
-    pub fn is_plain(&self) -> bool {
-        self.read.values() == 1 && self.scale.is_none()
     }
 
     /// These reads with their dimension `from` named `to`: the same reads and scales, over a matrix
@@ -204,11 +211,9 @@ mod tests {
         assert_eq!(reads.read_space(), Space::new(&[(K, 8)]));
     }
 
-    /// A float operand is plain; a packed one, or one read several values at a time, is not.
+    /// A float operand reads no scale.
     #[test]
-    fn a_float_operand_is_plain() {
-        assert!(OperandReads::plain().is_plain());
-        assert!(!OperandReads::packed(K, 8, K, 16, 4).is_plain());
+    fn a_float_operand_reads_no_scale() {
         assert_eq!(OperandReads::plain().scale_read_space(), None);
     }
 }

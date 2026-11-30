@@ -41,7 +41,9 @@ impl Indexing {
             Indexing::Coordinate(dimension) | Indexing::Run(dimension) => *dimension,
         }
     }
+}
 
+impl Indexing {
     /// What an operand of `values` owes an index keyed by `keys`, checked as the table is bound.
     ///
     /// # Errors
@@ -78,26 +80,17 @@ impl Indexing {
     ///
     /// The [`Decline`] naming the first rule `spec` breaks.
     pub(crate) fn places(&self, spec: &TileSpec, width: usize) -> Result<(), Decline> {
-        let projection = &spec.projection;
-        let tiled = projection.is_tiled() || !spec.stored_tiles.is_empty();
-        let stated = spec.paging.is_some()
-            || match self {
-                Indexing::Coordinate(dimension) => {
-                    spec.stored_tiles.iter().any(|&(d, _)| d == *dimension)
-                }
-                Indexing::Run(_) => tiled || !projection.is_direct(),
-            };
-        let axis = placed_axis(projection, self.dimension());
-        match axis {
-            _ if stated => Err(Decline::IndexOfAStatedLayout),
-            None => Err(Decline::IndexOfAStatedLayout),
-            Some(axis)
-                if axis + 1 == projection.physical_rank()
-                    && (width > 1 || !spec.packing.as_stored()) =>
-            {
-                Err(Decline::IndexAlongALine(self.dimension()))
-            }
-            Some(_) => Ok(()),
+        let projection = &spec.projection();
+        if spec.paging().is_some() || self.meets_stated_layout(spec) {
+            return Err(Decline::IndexOfAStatedLayout);
+        }
+        let Some(axis) = placed_axis(projection, self.dimension()) else {
+            return Err(Decline::IndexOfAStatedLayout);
+        };
+        if axis + 1 == projection.physical_rank() && (width > 1 || !spec.packing().as_stored()) {
+            Err(Decline::IndexAlongALine(self.dimension()))
+        } else {
+            Ok(())
         }
     }
 
@@ -123,22 +116,52 @@ impl Indexing {
             return Err(Decline::IndexKeysCutApart(keys.to_vec()));
         }
         let dimension = self.dimension();
-        let placed_by_a_level = match (self, at) {
-            (Indexing::Coordinate(_), _) => levels.iter().any(|level| cuts(level, dimension)),
-            (Indexing::Run(_), Some(at)) => {
-                levels[..=at].iter().any(|level| cuts(level, dimension))
+        if self.placed_by_a_level(levels, at) {
+            Err(Decline::IndexedDimensionCut(dimension))
+        } else {
+            Ok(at)
+        }
+    }
+}
+
+impl Indexing {
+    /// Whether `spec` states a layout of its own along what this places: a stored tile spanning
+    /// the placed dimension for a coordinate; for a run, any storage tiling or gather.
+    fn meets_stated_layout(&self, spec: &TileSpec) -> bool {
+        let projection = &spec.projection();
+        match self {
+            Indexing::Coordinate(dimension) => {
+                spec.stored_tiles().iter().any(|&(d, _)| d == *dimension)
             }
+            Indexing::Run(_) => {
+                projection.is_tiled() || !spec.stored_tiles().is_empty() || !projection.is_direct()
+            }
+        }
+    }
+
+    /// The dimension a run places, none for a coordinate.
+    fn run_dimension(&self) -> Option<Dimension> {
+        match self {
+            Indexing::Run(dimension) => Some(*dimension),
+            Indexing::Coordinate(_) => None,
+        }
+    }
+
+    /// Whether a level of `levels` cuts the placed dimension: any for a coordinate, for a run one
+    /// at or above `at`, the level the table is read at.
+    fn placed_by_a_level(&self, levels: &[Level], at: Option<usize>) -> bool {
+        let dimension = self.dimension();
+        let cuts = |level: &Level| level.count(dimension).is_some();
+        match (self, at) {
+            (Indexing::Coordinate(_), _) => levels.iter().any(cuts),
+            (Indexing::Run(_), Some(at)) => levels[..=at].iter().any(cuts),
             (Indexing::Run(_), None) => false,
-        };
-        match placed_by_a_level {
-            true => Err(Decline::IndexedDimensionCut(dimension)),
-            false => Ok(at),
         }
     }
 }
 
 /// The buffer axis that is `dimension` alone, which an entry moves the window along.
-pub(crate) fn placed_axis(projection: &Projection, dimension: Dimension) -> Option<usize> {
+pub fn placed_axis(projection: &Projection, dimension: Dimension) -> Option<usize> {
     Witness::new(projection, dimension).map(|witness| witness.axis())
 }
 
@@ -148,18 +171,18 @@ pub(crate) fn placed_axis(projection: &Projection, dimension: Dimension) -> Opti
 #[allow(dead_code)]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct IndexTable {
+pub struct IndexTable {
     entries: Box<[u32]>,
     /// The table's stride along each key, in entries.
     strides: Coords<u32>,
     #[cube(comptime)]
-    pub(crate) indexing: Indexing,
+    indexing: Indexing,
     /// The table's axes, in order.
     #[cube(comptime)]
-    pub(crate) keys: Vec<Dimension>,
+    keys: Vec<Dimension>,
     /// Whether the entry is read and the window placed: a placed table is never read again.
     #[cube(comptime)]
-    pub(crate) placed: bool,
+    placed: bool,
     /// Whether the entry read names a coordinate of the dimension, or a run of at least one; `true`
     /// until it is read. A walk within a tile whose entry is out of range takes no step.
     in_range: bool,
@@ -169,7 +192,7 @@ pub(crate) struct IndexTable {
 impl IndexTable {
     /// `table`, its axes the `keys`, placing as `indexing` says.
     #[allow(dead_code)] // Reached through its expand, from `TileTensor::tile`.
-    pub(crate) fn new(
+    pub fn new(
         table: &Tensor<u32>,
         #[comptime] keys: Vec<Dimension>,
         #[comptime] indexing: Indexing,
@@ -192,15 +215,15 @@ impl IndexTable {
     /// The run whose end is the entry at `at`, `(start, end)`: its start the entry before it
     /// along the one key, or `0` for the first.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub(crate) fn run(&self, at: u32) -> (u32, u32) {
+    pub fn run_ending_at(&self, at: u32) -> (u32, u32) {
         let stride = self.strides.at(0usize);
-        let previous = self.entry(at.max_with(stride).minus(stride));
-        (select(at == 0u32, 0u32, previous), self.entry(at))
+        let previous = self.entry_at(at.max_with(stride).minus(stride));
+        (select(at == 0u32, 0u32, previous), self.entry_at(at))
     }
 
     /// Where the entry of `step`'s tile of the keys lies in the table.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub(crate) fn position(&self, step: &Step) -> u32 {
+    pub fn position(&self, step: &Step) -> u32 {
         let mut at = 0u32;
         #[unroll]
         for i in 0..comptime!(self.keys.len()) {
@@ -213,7 +236,7 @@ impl IndexTable {
     /// The entry at `at`, or the table's last past it: the table is device data a launch sized,
     /// and a read past it would land outside the buffer.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub(crate) fn entry(&self, at: u32) -> u32 {
+    pub fn entry_at(&self, at: u32) -> u32 {
         let last = (self.entries.len() as u32).max_with(1u32).minus(1u32);
         self.entries[at.min_with(last).cast::<usize>()]
     }
@@ -221,7 +244,7 @@ impl IndexTable {
     /// This table with its entry read and placed, `in_range` saying whether the entry named a
     /// coordinate of the dimension, or a run of at least one.
     #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub(crate) fn read(&self, in_range: bool) -> IndexTable {
+    pub fn read_in_range(&self, in_range: bool) -> IndexTable {
         IndexTable {
             entries: self.entries.clone(),
             strides: self.strides.clone(),
@@ -245,209 +268,185 @@ fn first_entry() -> u32 {
     0u32
 }
 
-impl Tile {
-    /// This tile with its table read where `step` cuts the table's keys: its window, and the
-    /// windows of the scales it carries that span the dimension the entry places, placed by the
-    /// entry. Any other tile, or step, as it is.
-    pub(crate) fn indexed_at(self, _step: &Step) -> Tile {
-        cubecl::unexpanded!()
+pub fn expand_indexed_at(this: TileExpand, scope: &Scope, step: &StepExpand) -> TileExpand {
+    let TileKindExpand::Memory(memory) = &this.kind() else {
+        return this;
+    };
+    let ComptimeOptionExpand::Some(table) = &memory.index() else {
+        return this;
+    };
+    let cuts = |key: &Dimension| step.level.count(*key).is_some();
+    if table.placed || !table.keys.iter().any(cuts) {
+        return this;
     }
+    assert!(
+        table.keys.iter().all(cuts),
+        "{}",
+        Decline::IndexKeysCutApart(table.keys.clone())
+    );
+    let at = table.__expand_position_method(scope, step);
+    read_index(this, scope, at)
+}
 
-    /// This tile with `table` to read where a step cuts its keys.
-    #[allow(dead_code)] // Reached through its expand, from `TileTensor::tile`.
-    pub(crate) fn with_index(self, _table: IndexTable) -> Tile {
-        cubecl::unexpanded!()
-    }
+pub fn expand_indexed_whole(this: TileExpand, scope: &Scope) -> TileExpand {
+    let at = first_entry::expand(scope);
+    read_index(this, scope, at)
+}
 
-    /// This tile with its table read at its first entry: what a table whose keys no level cuts
-    /// holds, the keys being one tile.
-    #[allow(dead_code)] // Reached through its expand, from `TileTensor::tile`.
-    pub(crate) fn indexed_whole(self) -> Tile {
-        cubecl::unexpanded!()
+/// The table `this` holds, where it is a memory window that holds one.
+fn held_table(this: &TileExpand) -> Option<&IndexTableExpand> {
+    let TileKindExpand::Memory(memory) = this.kind() else {
+        return None;
+    };
+    match memory.index() {
+        ComptimeOptionExpand::Some(table) => Some(table),
+        ComptimeOptionExpand::None => None,
     }
 }
 
-impl TileExpand {
-    pub(crate) fn __expand_indexed_at_method(self, scope: &Scope, step: &StepExpand) -> TileExpand {
-        let TileKindExpand::Memory(memory) = &self.kind else {
-            return self;
-        };
-        let ComptimeOptionExpand::Some(table) = &memory.index else {
-            return self;
-        };
-        let cuts = |key: &Dimension| step.level.count(*key).is_some();
-        if table.placed || !table.keys.iter().any(cuts) {
-            return self;
-        }
-        assert!(
-            table.keys.iter().all(cuts),
-            "{}",
-            Decline::IndexKeysCutApart(table.keys.clone())
-        );
-        let at = table.__expand_position_method(scope, step);
-        self.read_index(scope, at)
-    }
+/// This tile placed by the entry at `at` of the table it holds, which is then read.
+fn read_index(this: TileExpand, scope: &Scope, at: NativeExpand<u32>) -> TileExpand {
+    let Some(table) = held_table(&this) else {
+        unreachable!("only a tile holding a table reads it")
+    };
+    let table = table.clone();
+    let (placed, in_range) = match table.indexing {
+        Indexing::Coordinate(dimension) => placed_at_entry(&this, scope, &table, at, dimension),
+        Indexing::Run(dimension) => placed_within_run(&this, scope, &table, at, dimension),
+    };
+    let read = table.__expand_read_in_range_method(scope, in_range);
+    placed.__expand_with_index_method(scope, read)
+}
 
-    pub(crate) fn __expand_indexed_whole_method(self, scope: &Scope) -> TileExpand {
-        let at = first_entry::expand(scope);
-        self.read_index(scope, at)
-    }
+/// This tile placed at the coordinate the entry at `at` names along `dimension`, and whether it
+/// names one of the dimension.
+fn placed_at_entry(
+    this: &TileExpand,
+    scope: &Scope,
+    table: &IndexTableExpand,
+    at: NativeExpand<u32>,
+    dimension: Dimension,
+) -> (TileExpand, NativeExpand<bool>) {
+    let entry = table.__expand_entry_at_method(scope, at);
+    let in_range = names_coordinate::expand(scope, this, dimension, entry);
+    let entry = clamped::expand(scope, this, dimension, entry);
+    (
+        this.__expand_placed_at_method(scope, dimension, entry),
+        in_range,
+    )
+}
 
-    /// This tile placed by the entry at `at` of the table it holds, which is then read.
-    fn read_index(self, scope: &Scope, at: NativeExpand<u32>) -> TileExpand {
-        let TileKindExpand::Memory(MemoryExpand {
-            index: ComptimeOptionExpand::Some(table),
-            ..
-        }) = &self.kind
-        else {
-            unreachable!("only a tile holding a table reads it")
-        };
-        let table = table.clone();
-        let (placed, in_range) = match table.indexing {
-            Indexing::Coordinate(dimension) => {
-                let entry = table.__expand_entry_method(scope, at);
-                let in_range = self.__expand_names_coordinate_method(scope, dimension, entry);
-                let entry = self.__expand_clamped_method(scope, dimension, entry);
-                (
-                    self.__expand_placed_at_method(scope, dimension, entry),
-                    in_range,
-                )
-            }
-            Indexing::Run(dimension) => {
-                let (start, end) = table.__expand_run_method(scope, at);
-                (
-                    self.__expand_run_within_method(scope, dimension, start, end),
-                    nonempty::expand(scope, start, end),
-                )
-            }
-        };
-        let read = table.__expand_read_method(scope, in_range);
-        placed.__expand_with_index_method(scope, read)
-    }
+/// This tile placed within the run whose end is the entry at `at` along `dimension`, and whether
+/// the run holds a position.
+fn placed_within_run(
+    this: &TileExpand,
+    scope: &Scope,
+    table: &IndexTableExpand,
+    at: NativeExpand<u32>,
+    dimension: Dimension,
+) -> (TileExpand, NativeExpand<bool>) {
+    let (start, end) = table.__expand_run_ending_at_method(scope, at);
+    (
+        this.__expand_run_within_method(scope, dimension, start, end),
+        nonempty::expand(scope, start, end),
+    )
+}
 
-    pub(crate) fn __expand_with_index_method(
-        mut self,
-        _scope: &Scope,
-        table: IndexTableExpand,
-    ) -> TileExpand {
-        match &mut self.kind {
-            TileKindExpand::Memory(memory) => memory.index = ComptimeOptionExpand::Some(table),
-            _ => panic!("{}", Decline::IndexOfAStatedLayout),
-        }
-        self
+pub fn expand_with_index(
+    mut this: TileExpand,
+    _scope: &Scope,
+    table: IndexTableExpand,
+) -> TileExpand {
+    match this.kind_mut() {
+        TileKindExpand::Memory(memory) => memory.set_index(ComptimeOptionExpand::Some(table)),
+        _ => panic!("{}", Decline::IndexOfAStatedLayout),
+    }
+    this
+}
+
+/// Whether `coord`, an entry naming a coordinate along `dimension`, lies within the dimension.
+#[cube]
+fn names_coordinate(this: &Tile, #[comptime] dimension: Dimension, coord: u32) -> bool {
+    let memory = this.mem("indexed_at");
+    let p = comptime!(placed_axis(&memory.projection(), dimension).unwrap());
+    coord < memory.window().bound.at(p)
+}
+
+/// `coord`, an entry naming a coordinate along `dimension`, clamped to the dimension unless the
+/// operand reads zero past it.
+#[cube]
+fn clamped(this: &Tile, #[comptime] dimension: Dimension, coord: u32) -> u32 {
+    let memory = this.mem("indexed_at");
+    let p = comptime!(placed_axis(&memory.projection(), dimension).unwrap());
+    let zero = comptime!(
+        memory
+            .window()
+            .boundaries
+            .get(p)
+            .copied()
+            .flatten()
+            .is_some_and(Boundary::masks)
+    );
+    if zero {
+        coord
+    } else {
+        coord.min_with(memory.window().bound.at(p).max_with(1u32).minus(1u32))
     }
 }
 
 #[cube]
-impl Tile {
-    /// Whether `coord`, an entry naming a coordinate along `dimension`, lies within the dimension.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    fn names_coordinate(&self, #[comptime] dimension: Dimension, coord: u32) -> bool {
-        let memory = self.mem("indexed_at");
-        let p = comptime!(placed_axis(&memory.projection, dimension).unwrap());
-        coord < memory.window.bound.at(p)
-    }
-
-    /// `coord`, an entry naming a coordinate along `dimension`, clamped to the dimension unless the
-    /// operand reads zero past it.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    fn clamped(&self, #[comptime] dimension: Dimension, coord: u32) -> u32 {
-        let memory = self.mem("indexed_at");
-        let p = comptime!(placed_axis(&memory.projection, dimension).unwrap());
-        let zero = comptime!(
-            memory
-                .window
-                .boundaries
-                .get(p)
-                .copied()
-                .flatten()
-                .is_some_and(Boundary::masks)
-        );
-        if zero {
-            coord
-        } else {
-            coord.min_with(memory.window.bound.at(p).max_with(1u32).minus(1u32))
-        }
-    }
-
-    /// This tile one wide at `coord` along `dimension`, and so are the scales it carries that span
-    /// it.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub(crate) fn placed_at(&self, #[comptime] dimension: Dimension, coord: u32) -> Tile {
-        Tile {
-            kind: TileKind::new_Memory(self.mem("placed_at").placed_at(dimension, coord)),
-            factor: self.factor.placed_at(dimension, coord),
-            place: comptime!(Placement::new(
-                Level::every(&[(dimension, 1)]).child(&self.place.space),
-                self.place.depth,
-                self.place.levels.clone()
-            )),
-            element: comptime!(self.element),
-        }
-    }
-
-    /// This tile reading the run `[from, until)` along `dimension`, zero past it, and so are the
-    /// scales it carries that span it. An `until` before `from` is an empty run, never a negative
-    /// one.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::indexed_at`.
-    pub(crate) fn run_within(
-        &self,
-        #[comptime] dimension: Dimension,
-        from: u32,
-        until: u32,
-    ) -> Tile {
-        let until = until.max_with(from);
-        Tile {
-            kind: TileKind::new_Memory(self.mem("run_within").within(
-                dimension,
-                from.cast::<usize>(),
-                until.cast::<usize>(),
-            )),
-            factor: self.factor.run_within(dimension, from, until),
-            place: comptime!(self.place.clone()),
-            element: comptime!(self.element),
-        }
-    }
+pub fn placed_at(this: &Tile, #[comptime] dimension: Dimension, coord: u32) -> Tile {
+    Tile::from_parts(
+        TileKind::new_Memory(this.mem("placed_at").placed_at(dimension, coord)),
+        this.carried_scales().placed_at(dimension, coord),
+        comptime!(Placement::new(
+            Level::every(&[(dimension, 1)]).child(&this.placement().space),
+            this.placement().depth,
+            this.placement().levels.clone()
+        )),
+        comptime!(this.element()),
+    )
 }
 
-impl Region {
-    /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
-    /// an index placed a run of `tile` along ([`Indexing::Run`]), the run's tiles alone; along
-    /// every other, this region's box. A tile whose entry names nothing, a coordinate past its
-    /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
-    /// group's rows by, every operand it holds windowed by the same regions, and what a routine
-    /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
-    pub fn walk_within(&self, _tile: &Tile) -> Walk {
-        cubecl::unexpanded!()
-    }
+#[cube]
+pub fn run_within(this: &Tile, #[comptime] dimension: Dimension, from: u32, until: u32) -> Tile {
+    let until = until.max_with(from);
+    Tile::from_parts(
+        TileKind::new_Memory(this.mem("run_within").within(
+            dimension,
+            from.cast::<usize>(),
+            until.cast::<usize>(),
+        )),
+        this.carried_scales().run_within(dimension, from, until),
+        comptime!(this.placement().clone()),
+        comptime!(this.element()),
+    )
 }
 
-impl RegionExpand {
-    pub fn __expand_walk_within_method(&self, scope: &Scope, tile: &TileExpand) -> WalkExpand {
-        let child = self.__expand_child_method(scope);
-        let box_space = SpaceExpand::comptime(&child);
-        let run = tile
-            .run_dimension()
-            .filter(|&dimension| box_space.contains(dimension) && box_space.is_dynamic(dimension));
-        let sized = match run {
-            Some(dimension) => {
-                let extent = tile
-                    .clone()
-                    .__expand_runtime_extent_method(scope, dimension);
-                with_extent::expand(scope, &child, box_space.position(dimension), extent)
-            }
-            None => child,
-        };
-        let level = self.path.next();
-        let mut walk = Walk::__expand_of(scope, &sized, level.clone(), self.clone());
-        walk.run = run.filter(|&dimension| {
-            level.dimensions() == [dimension] && !level.is_reversed(dimension)
-        });
-        // A walk stepping the run itself is as long as the run, empty for an empty one.
-        match (tile.read_entry_in_range(), walk.run) {
-            (Some(in_range), None) => over_what_is_held::expand(scope, walk, in_range),
-            _ => walk,
-        }
+pub fn expand_walk_within(this: &RegionExpand, scope: &Scope, tile: &TileExpand) -> WalkExpand {
+    let child = this.__expand_child_method(scope);
+    let box_space = SpaceExpand::comptime(&child);
+    let run = tile
+        .run_dimension()
+        .filter(|&dimension| box_space.contains(dimension) && box_space.is_dynamic(dimension));
+    let sized = match run {
+        Some(dimension) => with_extent::expand(
+            scope,
+            &child,
+            box_space.position(dimension),
+            tile.clone()
+                .__expand_runtime_extent_method(scope, dimension),
+        ),
+        None => child,
+    };
+    let level = this.path().next();
+    let mut walk = Walk::__expand_of(scope, &sized, level.clone(), this.clone());
+    *walk.run_mut() =
+        run.filter(|&dimension| level.dimensions() == [dimension] && !level.is_reversed(dimension));
+    // A walk stepping the run itself is as long as the run, empty for an empty one.
+    match (read_entry_in_range(tile), walk.run()) {
+        (Some(in_range), None) => over_what_is_held::expand(scope, walk, in_range),
+        _ => walk,
     }
 }
 
@@ -473,158 +472,91 @@ fn with_extent(space: &Space, #[comptime] p: usize, extent: usize) -> Space {
     Space::with_sizes(&comptime!(space.clone()), sizes)
 }
 
-impl TileExpand {
-    /// Whether the entry this tile's table placed it with names something, where it holds a
-    /// table it has read.
-    fn read_entry_in_range(&self) -> Option<NativeExpand<bool>> {
-        match &self.kind {
-            TileKindExpand::Memory(MemoryExpand {
-                index: ComptimeOptionExpand::Some(table),
-                ..
-            }) if table.placed => Some(table.in_range),
-            _ => None,
-        }
-    }
-
-    /// The dimension an index placed a run of this tile along, where it holds one.
-    pub(crate) fn run_dimension(&self) -> Option<Dimension> {
-        match &self.kind {
-            TileKindExpand::Memory(MemoryExpand {
-                index: ComptimeOptionExpand::Some(table),
-                ..
-            }) if table.placed => match table.indexing {
-                Indexing::Run(dimension) => Some(dimension),
-                Indexing::Coordinate(_) => None,
-            },
-            _ => None,
-        }
-    }
+/// Whether the entry this tile's table placed it with names something, where it holds a
+/// table it has read.
+fn read_entry_in_range(this: &TileExpand) -> Option<NativeExpand<bool>> {
+    held_table(this)
+        .filter(|table| table.placed)
+        .map(|table| table.in_range)
 }
 
-impl Tile {
-    /// This tile read where a walk proved it inside its run: a window masked only past the run's
-    /// end ([`Overhang::Run`]) reads unchecked, any other tile as it is. Its scales are read as
-    /// they are.
-    #[allow(dead_code)] // Reached through its expand, from `Payload::inside_runs`.
-    pub(crate) fn inside_run(&self) -> Tile {
-        cubecl::unexpanded!()
-    }
+pub fn run_dimension(this: &TileExpand) -> Option<Dimension> {
+    held_table(this)
+        .filter(|table| table.placed)
+        .and_then(|table| table.indexing.run_dimension())
 }
 
-impl TileExpand {
-    pub(crate) fn __expand_inside_run_method(&self, _scope: &Scope) -> TileExpand {
-        let mut tile = self.clone();
-        if let TileKindExpand::Memory(memory) = &mut tile.kind
-            && memory.access.overhang == Overhang::Run
-        {
-            memory.access.overhang = Overhang::Fits;
-        }
-        tile
+pub fn expand_inside_run(this: &TileExpand, _scope: &Scope) -> TileExpand {
+    let mut tile = this.clone();
+    if let TileKindExpand::Memory(memory) = tile.kind_mut()
+        && memory.access().overhang == Overhang::Run
+    {
+        memory.access_mut().overhang = Overhang::Fits;
     }
+    tile
 }
 
 #[cube]
-impl Memory {
-    /// The bound a walk reads off axis `p`: the window's, or its run's length where an index placed
-    /// a run along it, so a walk over the window steps the run alone.
-    pub(crate) fn walked_bound(&self, #[comptime] p: usize) -> u32 {
-        let bound = self.window.bound.at(p);
-        let runs = self.runs_along(p);
-        if comptime!(runs) {
-            bound.minus(self.window.origin.at(p).cast::<u32>())
-        } else {
-            bound
-        }
+pub fn walked_bound(this: &Memory, #[comptime] p: usize) -> u32 {
+    let bound = this.window().bound.at(p);
+    let runs = this.runs_along(p);
+    if comptime!(runs) {
+        bound.minus(this.window().origin.at(p).cast::<u32>())
+    } else {
+        bound
     }
 }
 
-impl Memory {
-    /// Whether an index placed a run along axis `p` of this window.
-    pub(crate) fn runs_along(&self, _p: usize) -> comptime_type!(bool) {
-        cubecl::unexpanded!()
+pub fn expand_runs_along(this: &MemoryExpand, p: usize) -> bool {
+    match &this.index() {
+        ComptimeOptionExpand::Some(table) => {
+            table.placed
+                && matches!(table.indexing, Indexing::Run(dimension)
+                    if placed_axis(this.projection(), dimension) == Some(p))
+        }
+        ComptimeOptionExpand::None => false,
     }
 }
 
-impl MemoryExpand {
-    pub(crate) fn __expand_runs_along_method(&self, _scope: &Scope, p: usize) -> bool {
-        match &self.index {
-            ComptimeOptionExpand::Some(table) => {
-                table.placed
-                    && matches!(table.indexing, Indexing::Run(dimension)
-                        if placed_axis(&self.projection, dimension) == Some(p))
-            }
-            ComptimeOptionExpand::None => false,
-        }
+pub fn expand_stage_operand(this: &TileExpand, scope: &Scope) -> StageOperand {
+    StageOperand {
+        delivery: this.clone().__expand_delivery_method(scope),
+        space: this.placement().space.clone(),
+        keys: this.pending_keys(),
     }
 }
 
-impl Tile {
-    /// This operand as a slot plans its stage: who moves it, the dimensions it spans, and the keys
-    /// of a table it has yet to read.
-    pub(crate) fn stage_operand(&self) -> comptime_type!(StageOperand) {
-        cubecl::unexpanded!()
-    }
+pub fn pending_keys(this: &TileExpand) -> Vec<Dimension> {
+    held_table(this)
+        .filter(|table| !table.placed)
+        .map(|table| table.keys.clone())
+        .unwrap_or_default()
 }
 
-impl TileExpand {
-    pub(crate) fn __expand_stage_operand_method(&self, scope: &Scope) -> StageOperand {
-        StageOperand {
-            delivery: self.clone().__expand_delivery_method(scope),
-            space: self.place.space.clone(),
-            keys: self.pending_keys(),
-        }
+pub fn expand_shaped_for(this: &TileExpand, _scope: &Scope, level: Level) -> TileExpand {
+    let Some(table) = held_table(this) else {
+        return this.clone();
+    };
+    let Indexing::Coordinate(dimension) = table.indexing else {
+        return this.clone();
+    };
+    if table.placed || !table.keys.iter().any(|key| level.count(*key).is_some()) {
+        return this.clone();
     }
-
-    /// The keys of a table this tile has yet to read; none where it has none, or has read it.
-    pub(crate) fn pending_keys(&self) -> Vec<Dimension> {
-        match &self.kind {
-            TileKindExpand::Memory(MemoryExpand {
-                index: ComptimeOptionExpand::Some(table),
-                ..
-            }) if !table.placed => table.keys.clone(),
-            _ => Vec::new(),
-        }
-    }
+    one_wide(this, dimension)
 }
 
-impl Tile {
-    /// This tile shaped as one region of `level` holds it, for a stage: one wide along the
-    /// dimension its table places where `level` cuts the table's keys, and so are the scales it
-    /// carries that span it. Its window is not moved; the fill of each region places it.
-    pub(crate) fn shaped_for(&self, _level: Level) -> Tile {
-        cubecl::unexpanded!()
+/// This tile's place, and its spanning scales', one wide along `dimension`; its window unmoved.
+fn one_wide(this: &TileExpand, dimension: Dimension) -> TileExpand {
+    let mut shaped = this.clone();
+    if shaped.placement().space.contains(dimension) {
+        shaped.placement_mut().space =
+            Level::every(&[(dimension, 1)]).child(&shaped.placement().space);
     }
-}
-
-impl TileExpand {
-    pub(crate) fn __expand_shaped_for_method(&self, _scope: &Scope, level: Level) -> TileExpand {
-        let TileKindExpand::Memory(MemoryExpand {
-            index: ComptimeOptionExpand::Some(table),
-            ..
-        }) = &self.kind
-        else {
-            return self.clone();
-        };
-        let Indexing::Coordinate(dimension) = table.indexing else {
-            return self.clone();
-        };
-        if table.placed || !table.keys.iter().any(|key| level.count(*key).is_some()) {
-            return self.clone();
-        }
-        self.one_wide(dimension)
-    }
-
-    /// This tile's place, and its spanning scales', one wide along `dimension`; its window unmoved.
-    fn one_wide(&self, dimension: Dimension) -> TileExpand {
-        let mut shaped = self.clone();
-        if shaped.place.space.contains(dimension) {
-            shaped.place.space = Level::every(&[(dimension, 1)]).child(&shaped.place.space);
-        }
-        shaped.factor = self
-            .factor
-            .spanning(dimension, &|scale| scale.one_wide(dimension));
-        shaped
-    }
+    *shaped.carried_scales_mut() = this
+        .carried_scales()
+        .spanning(dimension, &|scale| one_wide(scale, dimension));
+    shaped
 }
 
 #[cfg(test)]
@@ -636,13 +568,13 @@ mod tests {
     const K: Dimension = Dimension(2);
     const EXPERT: Dimension = Dimension(3);
 
-    fn rows(tile: usize) -> Level {
+    fn rows_per_tile(tile: usize) -> Level {
         Level::every(&[(M, tile)])
     }
 
     #[test]
     fn a_table_is_read_at_the_first_level_cutting_its_keys() {
-        let levels = [Level::every(&[(N, 4)]), rows(2), rows(1)];
+        let levels = [Level::every(&[(N, 4)]), rows_per_tile(2), rows_per_tile(1)];
         let read = Indexing::Coordinate(EXPERT).read_at(&[M], &levels);
         assert_eq!(read, Ok(Some(1)));
     }
@@ -660,14 +592,14 @@ mod tests {
 
     #[test]
     fn keys_cut_at_two_levels_are_refused() {
-        let levels = [rows(1), Level::every(&[(N, 1)])];
+        let levels = [rows_per_tile(1), Level::every(&[(N, 1)])];
         let read = Indexing::Coordinate(EXPERT).read_at(&[M, N], &levels);
         assert_eq!(read, Err(Decline::IndexKeysCutApart(vec![M, N])));
     }
 
     #[test]
     fn a_coordinate_a_level_cuts_is_refused() {
-        let levels = [rows(1), Level::every(&[(EXPERT, 1)])];
+        let levels = [rows_per_tile(1), Level::every(&[(EXPERT, 1)])];
         let read = Indexing::Coordinate(EXPERT).read_at(&[M], &levels);
         assert_eq!(read, Err(Decline::IndexedDimensionCut(EXPERT)));
     }
@@ -677,8 +609,8 @@ mod tests {
     #[test]
     fn a_run_cut_before_it_is_placed_is_refused() {
         let group = Level::every(&[(EXPERT, 1)]);
-        let above = [rows(2), group.clone()];
-        let below = [group, rows(2)];
+        let above = [rows_per_tile(2), group.clone()];
+        let below = [group, rows_per_tile(2)];
         let run = Indexing::Run(M);
         assert_eq!(
             run.read_at(&[EXPERT], &above),
@@ -699,7 +631,7 @@ mod tests {
     #[test]
     fn a_paged_operand_is_refused() {
         let mut spec = TileSpec::direct(&[EXPERT, K, N]);
-        spec.paging = Some(Paging {
+        *spec.paging_mut() = Some(Paging {
             sequence: EXPERT,
             position: K,
             page_size: 4,
@@ -737,7 +669,7 @@ mod tests {
             TileSpec::new(Projection::tiled(&[EXPERT, N, K], pieces))
         };
         let mut slabs = stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
-        slabs.stored_tiles = vec![(K, 8), (N, 8)];
+        *slabs.stored_tiles_mut() = vec![(K, 8), (N, 8)];
         assert_eq!(
             Indexing::Coordinate(EXPERT).validate(&slabs, 1, &[M]),
             Ok(())
@@ -752,7 +684,7 @@ mod tests {
             Err(Decline::IndexOfAStatedLayout)
         );
         let mut spanned = stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
-        spanned.stored_tiles = vec![(EXPERT, 2)];
+        *spanned.stored_tiles_mut() = vec![(EXPERT, 2)];
         assert_eq!(
             Indexing::Coordinate(EXPERT).validate(&spanned, 1, &[M]),
             Err(Decline::IndexOfAStatedLayout)

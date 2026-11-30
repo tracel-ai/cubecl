@@ -42,7 +42,10 @@ impl<O: Float, W: Size> Decoded<O, W> {
         ));
         self.read_under(row, line, comptime!(Guard::Proved))
     }
+}
 
+#[cube]
+impl<O: Float, W: Size> Decoded<O, W> {
     fn read_under(&self, row: usize, line: usize, #[comptime] guard: Guard) -> Vector<O, W> {
         let packing = self.window.packing();
         match comptime!(packing) {
@@ -55,30 +58,15 @@ impl<O: Float, W: Size> Decoded<O, W> {
 }
 
 #[cube]
-impl Tile {
-    /// This tile's window read into registers a line at a time, `W` values a line, each served
-    /// at `O` decoded as [`dequantize_from`](Tile::dequantize_from) writes it: its fields
-    /// unpacked, looked up in the table they index, under the scales they carry. What a unit
-    /// reading the lines it needs straight out of memory takes, with no stage to decode into.
-    ///
-    /// Plain values under no scale read as [`flat`](Tile::flat) reads them. Packed values are read
-    /// a word a load, so they are bound one word wide; a line takes the words it spans, or the
-    /// fields it needs of one, and their scale, which must not vary along the line.
-    ///
-    /// # Panics
-    ///
-    /// As the kernel expands: plain values under scales, which only a copy decodes; packed ones
-    /// bound wider than a word, or whose scales vary along a line.
-    pub fn decoded<O: Float, W: Size>(&self) -> Decoded<O, W> {
-        let (packing, scaled) = (self.packing(), self.factor.scaled());
-        comptime!(assert!(
-            !packing.as_stored() || !scaled,
-            "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
-        ));
-        Decoded::<O, W> {
-            window: self.clone(),
-            line: PhantomData,
-        }
+pub fn decoded<O: Float, W: Size>(this: &Tile) -> Decoded<O, W> {
+    let (packing, scaled) = (this.packing(), this.carried_scales().scaled());
+    comptime!(assert!(
+        !packing.as_stored() || !scaled,
+        "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
+    ));
+    Decoded::<O, W> {
+        window: this.clone(),
+        line: PhantomData,
     }
 }
 
@@ -90,7 +78,7 @@ fn read_plain_line<O: Float, W: Size>(
     line: usize,
     #[comptime] guard: Guard,
 ) -> Vector<O, W> {
-    let space = comptime!(window.place.space.clone());
+    let space = comptime!(window.placement().space.clone());
     let lines = space.extent_at(space.rank() - 1) / W::value();
     let values = window.flat::<O, W>();
     match guard {
@@ -110,7 +98,7 @@ fn read_packed_line<O: Float, W: Size>(
     line: usize,
     #[comptime] guard: Guard,
 ) -> Vector<O, W> {
-    let space = comptime!(window.place.space.clone());
+    let space = comptime!(window.placement().space.clone());
     let rank = space.rank();
     let along = space.dimension_at(rank - 1);
     let packing = window.packing();
@@ -128,7 +116,7 @@ fn read_packed_line<O: Float, W: Size>(
          {:?}. Bind it one word wide",
         load.extents()
     ));
-    let varies = window.factor.varies_along(comptime!(along));
+    let varies = window.carried_scales().varies_along(comptime!(along));
     comptime!(assert!(
         width == 1 || !varies,
         "Tile::decoded: a {width}-wide line runs along {along:?}, which the scales vary along, so \
@@ -139,8 +127,8 @@ fn read_packed_line<O: Float, W: Size>(
     let words_per_line = comptime!(width / fields);
     let size!(NF) = fields;
     let mem = window.mem("Tile::decoded");
-    let looks_up = mem.codebook.present();
-    let scaled = window.factor.scaled();
+    let looks_up = mem.codebook().present();
+    let scaled = window.carried_scales().scaled();
     let words = window.nd_words::<Const<1>>(guard);
     // The row's coordinates, every dimension but the innermost; then where the line starts along
     // it.
@@ -158,37 +146,108 @@ fn read_packed_line<O: Float, W: Size>(
     let mut values = Vector::<f32, W>::empty();
     #[unroll]
     for w in 0..words_per_line {
-        let mut at = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..rank {
-            if p == rank - 1 {
-                at.push(first.at(p) + comptime!((w * per_word) as u32));
-            } else {
-                at.push(first.at(p));
-            }
-        }
-        let mut word = words.read(load.index(&at, &space)).extract(0usize);
-        if fields < per_word {
-            word >>= shift;
-        }
-        let word = Vector::<u32, Const<1>>::new(word);
-        if comptime!(looks_up) {
-            let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
-            #[unroll]
-            for j in 0..fields {
-                values.insert(w * fields + j, mem.codebook.entry(indices.extract(j)));
-            }
-        } else {
-            let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
-            #[unroll]
-            for j in 0..fields {
-                values.insert(w * fields + j, fields_of_word.extract(j));
-            }
-        }
+        let at = word_coords(&first, w, per_word, rank);
+        let word = words.read(load.index(&at, &space)).extract(0usize);
+        let word = Vector::<u32, Const<1>>::new(word_fields(word, shift, fields, per_word));
+        insert_word::<W, NF>(&mut values, word, mem, w, fields, field, looks_up);
     }
     if comptime!(scaled) {
-        let scale = window.factor.at_coords(&first, space.clone(), guard);
-        values *= Vector::<f32, W>::cast_from(scale);
+        values *= Vector::<f32, W>::cast_from(window.carried_scales().at_coords(
+            &first,
+            space.clone(),
+            guard,
+        ));
     }
     Vector::<O, W>::cast_from(values)
+}
+
+/// Where word `w` of a line starting at `first` lies: `first` moved `w` words along the innermost
+/// of its `rank` dimensions.
+#[cube]
+fn word_coords(
+    first: &Coords<u32>,
+    #[comptime] w: usize,
+    #[comptime] per_word: usize,
+    #[comptime] rank: usize,
+) -> Coords<u32> {
+    let mut at = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        if p == rank - 1 {
+            at.push(first.at(p) + comptime!((w * per_word) as u32));
+        } else {
+            at.push(first.at(p));
+        }
+    }
+    at
+}
+
+/// `word` with the fields a line needs moved down to its low bits: shifted by `shift` where the
+/// line sits inside one word, as it lies where it spans whole words.
+#[cube]
+fn word_fields(
+    word: u32,
+    shift: u32,
+    #[comptime] fields: usize,
+    #[comptime] per_word: usize,
+) -> u32 {
+    if fields < per_word {
+        word >> shift
+    } else {
+        word
+    }
+}
+
+/// Insert the `fields` fields of `word`, word `w` of a line, into `values`: each looked up in
+/// the codebook of `mem` where it `looks_up`, as the numbers they are where not.
+#[cube]
+fn insert_word<W: Size, NF: Size>(
+    values: &mut Vector<f32, W>,
+    word: Vector<u32, Const<1>>,
+    mem: &Memory,
+    #[comptime] w: usize,
+    #[comptime] fields: usize,
+    #[comptime] field: Field,
+    #[comptime] looks_up: bool,
+) {
+    if looks_up {
+        insert_entries::<W, NF>(values, word, mem, w, fields, field);
+    } else {
+        insert_fields::<W, NF>(values, word, w, fields, field);
+    }
+}
+
+/// Insert the `fields` fields of `word`, word `w` of a line, into `values`, each looked up in the
+/// codebook of `mem`.
+#[cube]
+fn insert_entries<W: Size, NF: Size>(
+    values: &mut Vector<f32, W>,
+    word: Vector<u32, Const<1>>,
+    mem: &Memory,
+    #[comptime] w: usize,
+    #[comptime] fields: usize,
+    #[comptime] field: Field,
+) {
+    let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
+    #[unroll]
+    for j in 0..fields {
+        values.insert(w * fields + j, mem.codebook().entry(indices.extract(j)));
+    }
+}
+
+/// Insert the `fields` fields of `word`, word `w` of a line, into `values` as the numbers they
+/// are.
+#[cube]
+fn insert_fields<W: Size, NF: Size>(
+    values: &mut Vector<f32, W>,
+    word: Vector<u32, Const<1>>,
+    #[comptime] w: usize,
+    #[comptime] fields: usize,
+    #[comptime] field: Field,
+) {
+    let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
+    #[unroll]
+    for j in 0..fields {
+        values.insert(w * fields + j, fields_of_word.extract(j));
+    }
 }

@@ -17,7 +17,7 @@ use crate::*;
 /// and one add, so a count known where the kernel is written leaves the start plus a constant.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct ProjectionInKernel {
+pub struct ProjectionInKernel {
     /// Per-logical-dimension extents in space order, the innermost in lines.
     shape: Coords<u32>,
     /// The runtime coefficients, division residues, digit starts and digit radices.
@@ -289,7 +289,10 @@ impl ProjectionInKernel {
         let at = comptime!(walk.positions_in(&self.space).collect::<Vec<_>>());
         self.advance(anchor, &Coords::picked(pos, at), walk)
     }
+}
 
+#[cube]
+impl ProjectionInKernel {
     /// Physical axis `pa` where the walk lands: the anchor's word, each term's move, and the
     /// floor taken again.
     fn advanced_axis(
@@ -491,15 +494,22 @@ impl ProjectionInKernel {
             slots.floor_slot_of_axis(pa).is_some()
                 && self.projection.physical_axis(pa).kept_in_floor(t)
         );
+        // A term inside a floor taken again moves through the numerator alone.
+        let step = comptime!(step.filter(|_| !through_floor));
+        comptime!(assert!(
+            step != Some(TermStep::Reevaluates) || term.digit.is_some(),
+            "ProjectionInKernel::advance: a plain term outside its floor should move by a \
+             constant, its coefficient read in whole lines"
+        ));
         let i = walk.position(term.dimension);
-        match comptime!((step, through_floor, term.digit.is_some())) {
-            (None, _, _) | (Some(TermStep::Holds), _, _) | (_, true, _) => 0u32.runtime(),
-            (Some(TermStep::Adds(c)), false, _) => counts.at(i.unwrap()).times(comptime!(c as u32)),
-            (Some(TermStep::AddsCoefficient(coordinates)), false, _) => counts
+        match step {
+            None | Some(TermStep::Holds) => 0u32.runtime(),
+            Some(TermStep::Adds(c)) => counts.at(i.unwrap()).times(comptime!(c as u32)),
+            Some(TermStep::AddsCoefficient(coordinates)) => counts
                 .at(i.unwrap())
                 .times(comptime!(coordinates as u32))
                 .times(self.coefficient(pa, t)),
-            (Some(TermStep::Reevaluates), false, true) => self.digit_term(
+            Some(TermStep::Reevaluates) => self.digit_term(
                 anchor.words.at(slots.origin_slot(term.dimension)).plus(
                     counts.at(i.unwrap()).times(comptime!(
                         walk.dimensions[i.unwrap()].coords_per_count as u32
@@ -508,10 +518,6 @@ impl ProjectionInKernel {
                 pa,
                 t,
             ),
-            (Some(TermStep::Reevaluates), false, false) => comptime!(panic!(
-                "ProjectionInKernel::advance: a plain term outside its floor should move by a \
-                 constant, its coefficient read in whole lines"
-            )),
         }
     }
 
