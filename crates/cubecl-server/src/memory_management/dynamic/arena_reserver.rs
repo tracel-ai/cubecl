@@ -124,10 +124,11 @@ impl ArenaReserver {
         self.sizing.fit(size_bytes, self.current_page_size) == Fit::Fits
     }
 
-    /// Whether the current pool is pinned (see
-    /// [`PagedView::is_pinned`](crate::memory_management::memory_pool::PagedView::is_pinned)).
-    pub fn is_pinned(&self) -> bool {
-        self.current().view().is_pinned()
+    /// Whether a graph guards a page of the current pool or of an outdated one.
+    pub fn has_guarded_page(&self) -> bool {
+        core::iter::once(self.current())
+            .chain(self.outdated())
+            .any(|pool| pool.view().has_guarded_page())
     }
 
     /// Whether emptying the outdated pools is wanted, on a device that holds

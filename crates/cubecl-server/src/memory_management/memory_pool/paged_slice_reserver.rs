@@ -627,10 +627,11 @@ mod tests {
         assert_eq!(pool.view().report().unmapped_page_count, 1);
     }
 
-    /// A pool holding no page is not pinned.
+    /// A pool holding no page is not pinned, and has no guarded page.
     #[test_log::test]
     fn a_pool_without_pages_is_not_pinned() {
         assert!(!pool().view().is_pinned());
+        assert!(!pool().view().has_guarded_page());
     }
 
     /// A pool is pinned once graphs guard every page it holds.
@@ -642,5 +643,24 @@ mod tests {
         let _guard = pool.guard(first.descriptor().location());
 
         assert!(pool.view().is_pinned());
+    }
+
+    /// A pool has a guarded page once a graph guards one of its pages, though others are not.
+    #[test_log::test]
+    fn a_pool_has_a_guarded_page_once_any_page_is_guarded() {
+        let mut storage = BytesStorage::default();
+        let mut pool = pool();
+        // Nine 8 KiB slices fill the 64 KiB first page and open a second.
+        let slices: Vec<_> = (0..9)
+            .map(|_| reserve(&mut pool, &mut storage, 8 * KIB))
+            .collect();
+        assert!(pool.view().pages().len() > 1);
+        assert!(!pool.view().has_guarded_page());
+        let first = &slices[0];
+
+        let _guard = pool.guard(first.descriptor().location());
+
+        assert!(pool.view().has_guarded_page());
+        assert!(!pool.view().is_pinned());
     }
 }
