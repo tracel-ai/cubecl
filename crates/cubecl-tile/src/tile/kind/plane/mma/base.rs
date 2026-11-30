@@ -1024,7 +1024,7 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
         MatrixIdent::A | MatrixIdent::Accumulator => KeyOrder::AsLaid,
     });
     let size!(W) = src.vector_size();
-    match comptime!(method) {
+    match method {
         LoadMethod::Manual => load_by_units::<T, W, N, A, B, CD>(
             src, fragment, def, ident, layout, edges, k_offset, keys, strided,
         ),
@@ -1046,7 +1046,6 @@ fn load_method(ldmatrix_serves: bool, io: MmaIo, ident: MatrixIdent) -> LoadMeth
 
 /// [`load_fragment`]'s manual load: at offsets each unit finds once where the window is
 /// `strided`, each cell through the window's view otherwise.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn load_by_units<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
@@ -1165,7 +1164,6 @@ fn loads_matrix<T: Numeric>() -> comptime_type!(bool) {
 /// where the fragment is deeper than its instruction ([`load_deep`]), else as one fragment
 /// ([`load_fragment`]).
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn load_operand<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
@@ -1279,7 +1277,6 @@ fn memory_row_stride(src: &Tile, #[comptime] rank: usize) -> u32 {
 
 /// [`load_strided`]'s register vector `i` of an `ident` fragment, read whole out of `step`, the
 /// window's lines from the step's first cell, its rows `stride` cells apart.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn strided_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     step: &[Vector<T, W>],
@@ -1299,7 +1296,6 @@ fn strided_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Nume
 
 /// [`load_strided`]'s register vector `i` of an `ident` fragment, read a cell at a time out of
 /// `step`, its rows in the order `keys` reads them.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn strided_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     step: &[Vector<T, W>],
@@ -1436,7 +1432,6 @@ fn load_manual<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric
 /// [`load_manual`]'s register vector `i` of an `ident` fragment, lying along the window's lines:
 /// zeros where a `short` window does not cover its row or column, else read out of `view` a line
 /// at a time.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn manual_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     view: &MatrixView<'_, Vector<T, W>>,
@@ -1497,7 +1492,7 @@ fn covered_vector<T: Numeric, W: Size, N: Size>(
     #[comptime] as_stored: bool,
     #[comptime] width: usize,
 ) -> Vector<T, N> {
-    if comptime!(width > vector_size) {
+    if width > vector_size {
         inside_line_vector::<T, W, N>(vector, view, line_row, cell, vector_size, as_stored, width)
     } else {
         lined_vector::<T, W, N>(vector, view, line_row, cell, vector_size, width)
@@ -1578,7 +1573,7 @@ fn lined_vector<T: Numeric, W: Size, N: Size>(
 ) -> Vector<T, N> {
     let mut vector = vector;
     #[unroll]
-    for l in 0..comptime!(vector_size / width) {
+    for l in 0..vector_size / width {
         let line = view.read((
             line_row,
             cell / comptime!(width as u32) + comptime!(l as u32),
@@ -1593,7 +1588,6 @@ fn lined_vector<T: Numeric, W: Size, N: Size>(
 
 /// [`load_manual`]'s register vector `i` of an `ident` fragment, read a cell at a time, its rows
 /// in the order `keys` reads them: zero where a `short` window does not cover a cell.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn manual_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     view: &MatrixView<'_, Vector<T, W>>,
@@ -1845,7 +1839,7 @@ fn mma_execute_steps<L: Numeric, R: Numeric, A: Numeric>(
     #[comptime] k: usize,
 ) {
     let def = MmaDefinition::<L, R, A>::new(m, n, depth);
-    mma_execute_lane_runs::<L, R, A>(&def, lhs, rhs, acc, comptime!(k / depth));
+    mma_execute_lane_runs::<L, R, A>(&def, lhs, rhs, acc, k / depth);
 }
 
 /// [`mma_execute`] of fragments one instruction deep.
@@ -1902,7 +1896,7 @@ fn read_cast_run<T: Numeric, R: Numeric, W: Size>(
 ) -> Vector<T, NL> {
     let mut vector = vector;
     #[unroll]
-    for l in 0..comptime!(vector_size / run) {
+    for l in 0..vector_size / run {
         let cell = col + comptime!((l * run) as u32);
         let line = view.read((row, cell / comptime!(width as u32)));
         let start = cell % comptime!(width as u32);
@@ -1924,7 +1918,7 @@ fn run_cell<R: Numeric, W: Size>(
     #[comptime] run: usize,
     #[comptime] width: usize,
 ) -> R {
-    if comptime!(width > run) {
+    if width > run {
         line.extract_dynamic((start + e as u32).cast::<usize>())
     } else {
         line.extract(e)

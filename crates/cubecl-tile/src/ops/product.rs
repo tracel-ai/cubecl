@@ -116,7 +116,7 @@ fn group_line(at: &Coords<u32>, #[comptime] split: GroupWalk) -> CoordsDyn {
     let mut out = CoordsDyn::new();
     #[unroll]
     for p in 0..split.groups.len() {
-        let coord = if comptime!(p == split.at) {
+        let coord = if p == split.at {
             at.at(p).times(comptime!(split.per_read as u32))
         } else {
             at.at(p)
@@ -167,7 +167,7 @@ fn stepped(base: &CoordsDyn, #[comptime] at: usize, #[comptime] f: usize) -> Coo
     let mut out = CoordsDyn::new();
     #[unroll]
     for p in 0..comptime!(base.len()) {
-        let coord = if comptime!(p == at) {
+        let coord = if p == at {
             base[p] + comptime!(f as u32)
         } else {
             base[p]

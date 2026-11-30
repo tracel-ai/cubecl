@@ -275,7 +275,6 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
 /// [`store_cells`] of a window the problem's edge does not cut: `cells`, regrouped among the
 /// units that hold each line, written a line of `lines.width` at a time, this unit `place` in its
 /// group led by unit `first_holder`.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W: Size>(
     sink: &mut MatrixViewMut<'_, Vector<Out, W>>,
@@ -287,10 +286,10 @@ fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W:
     #[comptime] lines: CellLines,
     #[comptime] layout: MatrixLayout,
 ) {
-    let width = comptime!(lines.width);
+    let width = lines.width;
     regroup_cells::<T>(cells, elems, lines.holders);
     #[unroll]
-    for line in 0..comptime!(elems / width) {
+    for line in 0..elems / width {
         // The line starts where the group's first unit holds the block's cell this unit took.
         let (row, col) = def.position_of_nth(
             first_holder,

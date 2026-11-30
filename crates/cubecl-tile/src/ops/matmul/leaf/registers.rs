@@ -87,7 +87,6 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
 /// The update of the block off whole line `line`: one step off it where the rhs lines along the
 /// contraction (`along_k`), one step for each of its units along the lhs's width otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -144,7 +143,6 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
 /// multiplies that sum, one product a cell rather than one a value, since a run lies inside one
 /// scale.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -190,7 +188,6 @@ fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
 /// [`rank1_update`] of one line of each operand for the units of `line` along the lhs's
 /// width: each unit picked at comptime where `fixed`, at runtime otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -219,7 +216,6 @@ fn units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
 
 /// [`units_update`] with each unit picked at comptime.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -257,7 +253,6 @@ fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL
 
 /// [`units_update`] with each unit picked at runtime.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -294,7 +289,6 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
 
 /// [`rank1_update`] of an rhs lined along the contraction.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -370,7 +364,6 @@ fn scaled_where<E: Numeric, W: Size>(
 /// `cell` after one step of the run `a · values`: their sum combined in, under the rhs's scale
 /// where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_step<E: Numeric, L: Size, V: Size>(
     cell: Vector<E, V>,
     a: Vector<E, L>,
@@ -404,7 +397,6 @@ fn run_step<E: Numeric, L: Size, V: Size>(
 
 /// [`run_step`] into a cell that takes the run's sum.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn summed_run_step<E: Numeric, L: Size, V: Size>(
     cell: Vector<E, V>,
     a: Vector<E, L>,
@@ -431,7 +423,6 @@ fn summed_run_step<E: Numeric, L: Size, V: Size>(
 /// [`rank1_update`] of an rhs lined along the accumulator: the `k`-th value of each lhs line,
 /// `fixed` at comptime or `unit` at runtime, times the rhs's `k`-th row.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,

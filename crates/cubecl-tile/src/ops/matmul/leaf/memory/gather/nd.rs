@@ -112,7 +112,6 @@ fn operands_inside<EL: Numeric, L: Size, ER: Numeric, V: Size>(
 /// The split implies the block is in budget, and a proved walk reads no operand check, so only
 /// the checked fallback stays rolled.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn walk_split_at_box<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     lhs: &Tile,
     rhs: &Tile,
@@ -344,7 +343,6 @@ fn read_steps<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
 /// One gathered rank-1 update over the row vectors already read, each other read hoisted to the
 /// coarsest cell its operand is invariant over.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
@@ -425,7 +423,6 @@ fn read_rhs_row<E: Numeric, ER: Numeric, V: Size>(
 /// [`rank1_update`] of the block row the `component`-th row of row vector `row_vector` is, its
 /// row-invariant reads taken once.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn row_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
@@ -442,7 +439,7 @@ fn row_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     #[comptime] semiring: Semiring,
 ) {
     let nr = problem.block.nr;
-    let i = row_vector * comptime!(problem.rows_per_vector()) + component;
+    let i = row_vector * problem.rows_per_vector() + component;
     let a_row = row_lhs::<E, EL, L, V>(
         row_vectors,
         reduce_coords,
@@ -533,7 +530,6 @@ fn row_rhs<E: Numeric, ER: Numeric, V: Size>(
 /// The lhs value of the cell at row `i`, column `n`: read for the cell where each column is a
 /// different value, the row's `a_row` otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn cell_lhs<E: Numeric, EL: Numeric, L: Size, V: Size>(
     lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
     batch: &Coords<u32>,
@@ -570,7 +566,6 @@ fn cell_lhs<E: Numeric, EL: Numeric, L: Size, V: Size>(
 /// The rhs value of the cell at row `i`, column `n`, from where the rhs varies: the column's
 /// shared `b`, the row's `b_row`, or read for the cell.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn cell_rhs<E: Numeric, ER: Numeric, V: Size>(
     rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
     b: &Array<Vector<E, V>>,
@@ -581,7 +576,7 @@ fn cell_rhs<E: Numeric, ER: Numeric, V: Size>(
     n: usize,
     #[comptime] problem: GatherProblem,
 ) -> Vector<E, V> {
-    match comptime!(problem.rhs) {
+    match problem.rhs {
         RhsRole::FreeOfRow => b[n],
         RhsRole::PerRow => b_row,
         RhsRole::PerCell => Vector::<E, V>::cast_from(cell_read::<ER, V>(

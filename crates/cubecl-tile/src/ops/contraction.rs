@@ -68,7 +68,7 @@ pub fn coord_along(
 ) -> u32 {
     let in_acc = acc.contains(dimension);
     if in_acc {
-        acc_coords.at(comptime!(acc.position(dimension)))
+        acc_coords.at(acc.position(dimension))
     } else {
         reduce_coord(reduce, dimension, reduce_coords)
     }

@@ -324,7 +324,7 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
         let mut total = value;
         #[unroll]
         for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-            if comptime!(unit_bits & (1 << bit) != 0) {
+            if unit_bits & (1 << bit) != 0 {
                 total = TopValues::<E, N, K>::combined_across_bit(total, bit, monoid);
             }
         }

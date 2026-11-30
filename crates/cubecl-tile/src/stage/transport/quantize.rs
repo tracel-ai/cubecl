@@ -178,11 +178,7 @@ fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
             let inner = comptime!(load.offset_along(offset, space.dimension_at(p)) as u32);
             let coord = start.at(p) + inner;
             at.push(coord);
-            push_where_spanned(
-                &mut to,
-                coord,
-                comptime!(from.contains(space.dimension_at(p))),
-            );
+            push_where_spanned(&mut to, coord, from.contains(space.dimension_at(p)));
         }
         held[c] = read.read(line.index(&to, from));
         if fused {
@@ -217,7 +213,6 @@ fn push_where_spanned(to: &mut Coords<u32>, coord: u32, #[comptime] spanned: boo
 /// starting at `start` from `most`, its largest magnitude, write it beside the load into
 /// `scales`, and set it as every one of its `lines` lines' scale in `over`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_fused_scale<F: Float>(
     this: &Tile,
     scales: &Tile,
@@ -240,7 +235,6 @@ fn write_fused_scale<F: Float>(
 
 /// [`write_fused_scale`] once the load is one block alone under its scale.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_load_scale<F: Float>(
     this: &Tile,
     scales: &Tile,
@@ -337,7 +331,6 @@ fn lanes_share_words(#[comptime] n: usize, #[comptime] holder: ComputeScope) -> 
 /// Calibrate into `scales` the first `per` of the word of `N` scales starting at the `c`-th
 /// block of this tile's load of scales starting at `start` ([`calibrate_block`]).
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn calibrate_word<F: Float, N: Size, LW: Size>(
     scales: &mut Vector<f32, N>,
     this: &Tile,
@@ -397,7 +390,6 @@ fn gather_lane_scales<N: Size>(scales: &mut Vector<f32, N>, c: u32) {
 /// at its scale's coordinates along the dimensions the scales span and every position along the
 /// ones they omit.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn calibrate_block<F: Float, LW: Size>(
     this: &Tile,
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
@@ -427,7 +419,6 @@ fn calibrate_block<F: Float, LW: Size>(
 /// The largest magnitude of the `lines` lines of the `c`-th block, scanned unrolled
 /// ([`block_line_at`] says where each lies).
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn block_largest_unrolled<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,
@@ -460,7 +451,6 @@ fn block_largest_unrolled<F: Float, LW: Size>(
 
 /// [`block_largest_unrolled`] scanned in a loop, each line's place unravelled at run time.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn block_largest_looped<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,

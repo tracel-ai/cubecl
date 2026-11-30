@@ -281,7 +281,7 @@ fn fill_held_blocks<T: Numeric, R: Size, SW: Size>(
     #[comptime] lines: usize,
 ) {
     let mut rows = Array::<Vector<T, SW>>::new(lines);
-    fetch_blocks::<T, SW>(s, layout, comptime!(blocks.clone()), fill, &mut rows);
+    fetch_blocks::<T, SW>(s, layout, blocks.clone(), fill, &mut rows);
     store_blocks::<T, R, SW>(d, layout, blocks, fill, &rows);
 }
 
@@ -294,18 +294,11 @@ fn fill_block_by_block<T: Numeric, R: Size, SW: Size>(
     #[comptime] blocks: RunBlocks,
     #[comptime] fill: &Level,
 ) {
-    let mut rows = Array::<Vector<T, SW>>::new(comptime!(blocks.run));
-    for step in Walk::copy(fill, comptime!(blocks.count).runtime()) {
+    let mut rows = Array::<Vector<T, SW>>::new(blocks.run);
+    for step in Walk::copy(fill, blocks.count.runtime()) {
         let block = step.copied_line();
-        fetch_block::<T, SW>(
-            s,
-            layout,
-            comptime!(blocks.clone()),
-            block,
-            &mut rows,
-            0usize,
-        );
-        store_block::<T, R, SW>(d, layout, comptime!(blocks.clone()), block, &rows, 0usize);
+        fetch_block::<T, SW>(s, layout, blocks.clone(), block, &mut rows, 0usize);
+        store_block::<T, R, SW>(d, layout, blocks.clone(), block, &rows, 0usize);
     }
 }
 
@@ -358,7 +351,6 @@ pub fn fill_transposed<T: Numeric, SW: Size>(
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Tile::fetches_transposed_from`.
 pub fn fetches_transposed(
     this: &Memory,
     src: &Memory,
@@ -386,7 +378,6 @@ pub fn fetches_transposed(
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Tile::fetch_transposed_from`.
 pub fn fetch_blocks_from<T: Numeric, W: Size>(
     this: &Memory,
     src: &Memory,
@@ -415,7 +406,6 @@ pub fn fetch_blocks_from<T: Numeric, W: Size>(
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Tile::store_transposed`.
 pub fn store_fetched_blocks<T: Numeric, W: Size>(
     this: &mut Memory,
     #[comptime] space: &Space,

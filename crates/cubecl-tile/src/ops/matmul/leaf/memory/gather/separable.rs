@@ -132,7 +132,7 @@ fn block_weights<EL: Numeric>(
     #[comptime] caches_block: bool,
     #[comptime] problem: GatherProblem,
 ) -> Array<EL> {
-    let mut weights = Array::<EL>::new(comptime!(problem.taps));
+    let mut weights = Array::<EL>::new(problem.taps);
     if caches_block {
         walk_block::<EL>(&mut weights, lhs, rhs, rhs_map, batch, factors, problem);
     }
@@ -179,7 +179,7 @@ fn column_weights<EL: Numeric>(
     #[comptime] unroll: bool,
     #[comptime] problem: GatherProblem,
 ) -> Array<EL> {
-    let mut weights = Array::<EL>::new(comptime!(problem.taps * problem.block.nr));
+    let mut weights = Array::<EL>::new(problem.taps * problem.block.nr);
     if caches_column {
         walk_columns::<EL>(
             &mut weights,
@@ -209,7 +209,7 @@ fn walk_columns<EL: Numeric>(
 ) {
     let taps = problem.taps;
     #[unroll(unroll)]
-    for n in 0..comptime!(problem.block.nr) {
+    for n in 0..problem.block.nr {
         let anchor = rhs_anchor(rhs_map, batch, 0u32, n as u32, problem.clone());
         walk_factors_reused_at::<EL>(
             weights,
@@ -231,7 +231,6 @@ fn walk_columns<EL: Numeric>(
 /// The tap walk of every factor cached at `reuse`, walked into `weights` from `at` on, at the
 /// accumulator cell `row`, `col`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn walk_factors_reused_at<EL: Numeric>(
     weights: &mut Array<EL>,
     at: usize,
@@ -268,7 +267,6 @@ fn walk_factors_reused_at<EL: Numeric>(
 
 /// Block row `i` contracted: its factors' row walks, then each cell's taps.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_row<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
     c: &mut Array<Vector<E, V>>,
     lhs: &Tile,
@@ -285,7 +283,7 @@ fn contract_row<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
     #[comptime] semiring: Semiring,
     #[comptime] problem: GatherProblem,
 ) {
-    let mut row_weights = Array::<EL>::new(comptime!(problem.taps));
+    let mut row_weights = Array::<EL>::new(problem.taps);
     let row_anchor = rhs_anchor(&rhs_reader.map, batch, i as u32, 0u32, problem.clone());
     walk_factors_reused_at::<EL>(
         &mut row_weights,
@@ -338,7 +336,6 @@ fn contract_row<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
 
 /// [`contract_row`] where a factor moves along the columns: each cell its own taps.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_row_by_cell<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
     c: &mut Array<Vector<E, V>>,
     lhs: &Tile,
@@ -418,7 +415,6 @@ fn contract_row_by_cell<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
 /// [`contract_row`] where only the taps move under the row: the map's floors are taken once for
 /// the row, each tap then read along its cells.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_row_by_tap<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
     c: &mut Array<Vector<E, V>>,
     rhs_reader: &Gathered<'_, ER, V>,
@@ -531,7 +527,6 @@ fn factor_walk<EL: Numeric>(
 
 /// [`factor_walk`] of a factor read as it is.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn plain_walk<EL: Numeric>(
     weights: &mut Array<EL>,
     offset: usize,
@@ -558,7 +553,6 @@ fn plain_walk<EL: Numeric>(
 
 /// [`factor_walk`] of a factor under `normalization`: its taps scaled to sum to one.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn normalized_walk<EL: Numeric>(
     weights: &mut Array<EL>,
     offset: usize,
@@ -586,7 +580,7 @@ fn normalized_walk<EL: Numeric>(
             problem.clone(),
         );
         let weight = lhs.separable_factor::<EL>(lhs_pos, factor);
-        let weight = match comptime!(normalization.taps) {
+        let weight = match normalization.taps {
             TapSupport::InBounds => in_bounds_weight::<EL>(
                 weight,
                 rhs,
@@ -605,7 +599,7 @@ fn normalized_walk<EL: Numeric>(
         sum += weight;
     }
 
-    let reciprocal = guarded_recip::<EL>(sum, comptime!(normalization.guard));
+    let reciprocal = guarded_recip::<EL>(sum, normalization.guard);
     #[unroll]
     for k in 0..comptime!(problem.block.reduce_extents[factor]) {
         weights[offset + comptime!(k)] *= reciprocal;
@@ -614,7 +608,6 @@ fn normalized_walk<EL: Numeric>(
 
 /// `weight` where the rhs tap at `reduce_coords` lies in bounds, zero where it does not.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn in_bounds_weight<EL: Numeric>(
     weight: EL,
     rhs: &Tile,

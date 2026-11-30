@@ -153,10 +153,10 @@ impl Region {
         #[unroll]
         for p in 0..rank {
             // `cast`, not `as`, and `runtime` on the `0`: both keep a comptime coordinate constant.
-            let c = if comptime!(p == edges.row_split) {
+            let c = if p == edges.row_split {
                 c0.cast::<u32>()
             } else {
-                col_coordinate(c1, comptime!(p == edges.col_split))
+                col_coordinate(c1, p == edges.col_split)
             };
             coords.push(c);
         }

@@ -157,7 +157,7 @@ fn cmma_fragment_for<T: Numeric>(this: &Tile, #[comptime] out: &Space) -> PlaneT
     PlaneTile::new_Cmma(CmmaData::holding::<T>(
         fragment,
         ident,
-        comptime!(read.layout),
+        read.layout,
         comptime!((read.m, read.n)),
     ))
 }
@@ -226,7 +226,7 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
 /// instruction, which takes its factors by position.
 #[cube]
 fn refuse_misplaced_for_mma(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] mma: bool) {
-    if comptime!(mma) {
+    if mma {
         comptime!(Side::refuse_misplaced(
             &lhs.placement().space,
             &rhs.placement().space,
@@ -471,7 +471,7 @@ fn assert_block_scaled_in_memory<F: Numeric>(
 /// Refuses scaled factors into a manual-mma fragment where `refuses`.
 #[cube]
 fn refuse_factors_for_mma_where(lhs: &Tile, rhs: &Tile, #[comptime] refuses: bool) {
-    if comptime!(refuses) {
+    if refuses {
         refuse_factors_for_mma(lhs, rhs)
     }
 }

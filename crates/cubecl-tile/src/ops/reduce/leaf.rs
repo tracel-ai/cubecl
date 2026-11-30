@@ -79,8 +79,8 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     for a in 0..total_acc {
         let acc_coords = Coords::constant(layout.acc_extents.clone()).unravel(comptime!(a as u32));
 
-        let line_idx = comptime!(a / vector_size);
-        let component_idx = comptime!(a % vector_size);
+        let line_idx = a / vector_size;
+        let component_idx = a % vector_size;
         let seed = data[line_idx].extract(comptime!(component_idx));
 
         let curr_val: Acc = element::<Acc, In, V>(
@@ -326,7 +326,6 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
 /// The scale of the value `reduce_coords` brings to the cell at `acc_coords`: its scale times
 /// `lift` where `scaled`, `lift` alone otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn value_scale(
     factor: &Factor,
     lift: f32,
@@ -521,7 +520,6 @@ fn in_value<In: Numeric, V: Size>(
 
 /// `value` under its scale where it is `scaled` or read `placed`, as it is otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn scaled_value<Acc: Numeric>(
     value: Acc,
     factor: &Factor,
@@ -634,8 +632,8 @@ fn dot_whole_lines<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
 ) -> E {
     let mut sum = E::from_int(0);
     // The innermost run counted in lines: its coordinate is already the line's.
-    let line_extents = comptime!(layout.line_extents(vw));
-    for p in 0..comptime!(layout.kc / vw) {
+    let line_extents = layout.line_extents(vw);
+    for p in 0..layout.kc / vw {
         let reduce_coords = Coords::constant(line_extents.clone()).unravel(p.cast::<u32>());
         let coords = resolve_nd_coords(
             in_space,
@@ -763,7 +761,7 @@ fn resolve_reduce_component(
     let in_rank = in_space.rank();
     let fastest_dimension = in_space.dimension_at(in_rank - 1);
     let raw_coord = if acc_space.contains(fastest_dimension) {
-        acc_coords.at(comptime!(acc_space.position(fastest_dimension)))
+        acc_coords.at(acc_space.position(fastest_dimension))
     } else {
         reduce_coords.at(comptime!(
             reduce_dimensions

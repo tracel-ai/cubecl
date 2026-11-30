@@ -213,7 +213,6 @@ fn stage_values<S: Numeric>(
 
 /// [`stage_values`](Memory::stage_values) of an operand whose projection gathers its cells.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn stage_gathered<S: Numeric>(
     operand: &Tile,
     #[comptime] space: &Space,

@@ -301,7 +301,7 @@ impl Lines {
         // Shift the wanted field down first: decoding the whole word costs `per_word` decodes.
         let per_word = comptime!(self.field.per_word());
         let bits = comptime!(self.field.size_bits() as u32);
-        if comptime!(per_word > 1) {
+        if per_word > 1 {
             held >> field.times(bits)
         } else {
             held

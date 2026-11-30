@@ -210,7 +210,7 @@ fn insert_word<W: Size, NF: Size>(
     #[comptime] field: Field,
     #[comptime] looks_up: bool,
 ) {
-    if comptime!(looks_up) {
+    if looks_up {
         insert_entries::<W, NF>(values, word, mem, w, fields, field);
     } else {
         insert_fields::<W, NF>(values, word, w, fields, field);

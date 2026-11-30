@@ -546,8 +546,8 @@ fn separable_contract<E: Numeric, EL: Numeric, ER: Numeric>(
         contracted_per_step == 1 && lw == 1,
         "contract gather: a separable lhs needs scalar weights, one value a step"
     ));
-    let size!(V) = comptime!(problem.block.vw);
-    let size!(A) = comptime!(problem.block.aw);
+    let size!(V) = problem.block.vw;
+    let size!(A) = problem.block.aw;
     separable::contract::<E, EL, ER, V, A>(acc, lhs, rhs, problem, config, semiring);
 }
 
@@ -561,7 +561,7 @@ fn nd_contract<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    if comptime!(problem.block.contracted_per_step > 1) {
+    if problem.block.contracted_per_step > 1 {
         summing_nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
     } else {
         lined_nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
@@ -578,7 +578,7 @@ fn summing_nd_contract<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let size!(W) = comptime!(problem.block.contracted_per_step);
+    let size!(W) = problem.block.contracted_per_step;
     let size!(A) = 1usize;
     nd::nest::<E, EL, W, ER, W, A>(acc, lhs, rhs, problem, config, semiring);
 }
@@ -593,9 +593,9 @@ fn lined_nd_contract<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let size!(W) = comptime!(problem.block.lw);
-    let size!(V) = comptime!(problem.block.vw);
-    let size!(A) = comptime!(problem.block.aw);
+    let size!(W) = problem.block.lw;
+    let size!(V) = problem.block.vw;
+    let size!(A) = problem.block.aw;
     nd::nest::<E, EL, W, ER, V, A>(acc, lhs, rhs, problem, config, semiring);
 }
 

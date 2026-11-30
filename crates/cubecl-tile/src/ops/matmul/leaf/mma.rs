@@ -67,7 +67,6 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn mma_operand<T: Numeric>(
     this: &Tile,
     #[comptime] ident: MatrixIdent,
@@ -130,7 +129,6 @@ fn accumulator_as_a<T: Numeric>(
 /// The grid of accumulators `partition`, one along `m`, reread as the `A` operand of one
 /// instruction.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn grid_as_a<T: Numeric>(
     partition: &PlanePartition,
     #[comptime] ident: MatrixIdent,
@@ -151,7 +149,6 @@ fn grid_as_a<T: Numeric>(
 
 /// A new `ident` fragment loaded from the memory window `this` is.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn loaded_operand<T: Numeric>(
     this: &Tile,
     #[comptime] ident: MatrixIdent,

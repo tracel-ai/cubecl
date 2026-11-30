@@ -80,7 +80,7 @@ pub fn launch_tiles(
                 &mut scales,
             ),
             Some(i) => push_dealt(
-                tile_of_block(local, &at, i, comptime!(alongs.clone())),
+                tile_of_block(local, &at, i, alongs.clone()),
                 grid.at(p),
                 comptime!(alongs[i]),
                 capped,

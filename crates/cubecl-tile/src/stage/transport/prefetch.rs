@@ -16,7 +16,6 @@ pub const MOST_FETCHED_REGISTERS: usize = 64;
 /// The turns one unit takes over this stage's lines, unless its shape is not static or its
 /// fill does not state the units it deals them to.
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `turns` and `fetched_scalars`.
 fn known_turns(this: &Memory) -> comptime_type!(Option<usize>) {
     let stage_lines = this.stage_lines().constant();
     let fill = comptime!(this.access().copy.clone());
@@ -26,21 +25,18 @@ fn known_turns(this: &Memory) -> comptime_type!(Option<usize>) {
 /// The turns one unit takes over this stage's lines; known wherever
 /// [`fetches_straight`](Memory::fetches_straight) holds.
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `fetch_straight` and `store_fetched`.
 fn turns(this: &Memory) -> comptime_type!(usize) {
     let turns = known_turns(this);
     comptime!(turns.expect("Memory: a stage fetched into registers should have a known share"))
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
 pub fn fetched_scalars(this: &Memory) -> comptime_type!(Option<usize>) {
     let turns = known_turns(this);
     comptime!(turns.map(|turns| turns * this.store().vector_size()))
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Tile::fetches_straight_from`.
 pub fn fetches_straight(this: &Memory, src: &Memory) -> comptime_type!(bool) {
     let turns = known_turns(this);
     comptime!(
@@ -67,7 +63,6 @@ pub fn stage_lines(this: &Memory) -> usize {
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
 pub fn fetch_straight<T: Numeric, W: Size>(
     this: &Memory,
     src: &Memory,
@@ -110,7 +105,6 @@ pub fn fetch_straight<T: Numeric, W: Size>(
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
 pub fn store_fetched<T: Numeric, W: Size>(this: &mut Memory, fetched: &Array<Vector<T, W>>) {
     let turns = turns(&*this);
     let lines = Walk::copy(&comptime!(this.access().copy.clone()), this.stage_lines());

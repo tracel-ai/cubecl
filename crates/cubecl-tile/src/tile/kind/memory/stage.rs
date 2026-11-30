@@ -128,7 +128,6 @@ pub fn smem_owned<T: Numeric>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn smem_gathered<T: Numeric>(
     #[comptime] space: &Space,
     #[comptime] vector_size: usize,
@@ -179,7 +178,6 @@ pub fn smem_gathered<T: Numeric>(
 /// windowed out by its position on the launch's `y` ([`Partitioning::cube_dim`]), each copy
 /// starting on the whole buffer's alignment.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn smem_with_form<T: Numeric>(
     #[comptime] space: &Space,
     #[comptime] vector_size: usize,
@@ -244,7 +242,6 @@ pub fn smem_packed<T: Numeric>(
 /// The body every smem constructor shares: scalar-erases `smem` and windows the whole buffer,
 /// filled by the units `fill` names.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn smem_over<T: Numeric, H: Numeric, S: CubePrimitive<Scalar = H>>(
     #[comptime] space: &Space,
     #[comptime] vector_size: usize,
@@ -276,7 +273,6 @@ fn smem_over<T: Numeric, H: Numeric, S: CubePrimitive<Scalar = H>>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn smem_backed<T: Numeric>(
     #[comptime] space: &Space,
     #[comptime] vector_size: usize,
@@ -416,7 +412,7 @@ fn plane_copy<T: Numeric, W: Size>(
     let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
     let start = UNIT_POS_Y as usize * copy;
     let end = start + cells;
-    shared_lines::<T, W>(comptime!(copy * planes), alignment).map(|all| &all[start..end])
+    shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[start..end])
 }
 
 /// The whole-buffer window of a stage: zero origin, its extents along the dimensions its buffer is

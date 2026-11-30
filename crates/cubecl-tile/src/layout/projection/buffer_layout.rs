@@ -411,12 +411,12 @@ fn swizzled(physical: &Coords<u32>, #[comptime] swizzle: ChunkSwizzle) -> Coords
     for s in 0..span {
         line = line * comptime!(swizzle.span_lines(s) as u32) + physical.at(first + s);
     }
-    let moved = swizzled_line(swizzle, line, physical.at(comptime!(swizzle.row_axis())));
+    let moved = swizzled_line(swizzle, line, physical.at(swizzle.row_axis()));
     let mut placed = Coords::<u32>::new();
     #[unroll]
     for pa in 0..physical.len() {
         if pa >= first && pa < first + span {
-            placed.push(spanned_coord(moved, swizzle, comptime!(pa - first)));
+            placed.push(spanned_coord(moved, swizzle, pa - first));
         } else {
             placed.push(physical.at(pa));
         }

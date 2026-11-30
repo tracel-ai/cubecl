@@ -122,7 +122,6 @@ pub fn load_in_steps<T: Numeric, N: Size>(
 
 /// [`load_in_steps`] of a plain window: each of the `k / depth` steps loaded as a fragment of its
 /// own, at its offset along `k`.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn load_plain_steps<T: Numeric, N: Size>(
     src: &Tile,
@@ -137,9 +136,9 @@ fn load_plain_steps<T: Numeric, N: Size>(
     let (depth, k) = comptime!(depths);
     let per_step = def.vectors_per_lane(ident);
     #[unroll]
-    for s in 0..comptime!(k / depth) {
+    for s in 0..k / depth {
         let mut step = Array::<Vector<T, N>>::new(per_step);
-        let offset = comptime!(s * depth);
+        let offset = s * depth;
         load_fragment(src, &mut step, def, ident, layout, io, edges, offset);
         #[unroll]
         for i in 0..per_step {

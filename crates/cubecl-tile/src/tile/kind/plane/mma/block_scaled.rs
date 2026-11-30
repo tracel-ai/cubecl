@@ -350,7 +350,6 @@ fn words_load_method(io: MmaIo, ident: MatrixIdent, ldmatrix_serves: bool) -> Lo
 /// register serves, its scales along `k` one a block: a word's load where they are stored as
 /// words, one scale at a time otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn load_block_scales<NS: Size>(
     src: &Tile,
     scales: &mut Array<Vector<BlockScale, NS>>,
@@ -381,7 +380,6 @@ fn load_block_scales<NS: Size>(
 
 /// [`load_block_scaled`]'s codes a word at a time, each register's word picked out of the line
 /// of words that holds it.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
     src: &Tile,

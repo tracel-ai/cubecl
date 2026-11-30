@@ -413,7 +413,6 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
 /// [`fetch_decoded_from`]'s turn `t` over `lines`: read its load of `stored` into `raw`, and
 /// the word of each of the load's `per_load` scales, kept by `inner`, into `scales`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn fetch_decoded_turn<I: Numeric, WP: Size>(
     stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
     inner: &Tile,
@@ -425,13 +424,13 @@ fn fetch_decoded_turn<I: Numeric, WP: Size>(
     #[comptime] space: &Space,
     #[comptime] per_load: usize,
 ) {
-    let sw = comptime!(load.values());
+    let sw = load.values();
     let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
     let start = load.start(line, space);
     raw[t] = stored.read(load.index(&start, space));
     #[unroll]
     for c in 0..per_load {
-        let offset = comptime!(c * sw / per_load);
+        let offset = c * sw / per_load;
         let at = line_coords(&start, load, offset, space);
         // The scale's word as stored, nothing computed on it: a wait for the load
         // here would be a wait for every load issued before it.
@@ -519,7 +518,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 /// [`store_decoded_lines`]'s turn `t` over `lines`: decode the load `raw` holds under the scales
 /// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     raw: &Array<Vector<I, WP>>,
     scales: &Array<u32>,
@@ -543,7 +541,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let held = raw[t];
     #[unroll]
     for s in 0..per_load {
-        let lines_under = comptime!(sw / vw / per_load);
+        let lines_under = sw / vw / per_load;
         let own = inner.scale_coords(
             &line_coords(&start, load, s * lines_under * vw, space),
             space,

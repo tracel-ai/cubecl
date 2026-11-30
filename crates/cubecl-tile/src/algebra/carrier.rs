@@ -143,7 +143,7 @@ fn across_group<T: Carrier + CubePrimitive>(
     let mut total = value;
     #[unroll]
     for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-        if comptime!(unit_bits & (1 << bit) != 0) {
+        if unit_bits & (1 << bit) != 0 {
             total = monoid.combine::<T>(total, plane_shuffle_xor(total, 1u32 << bit));
         }
     }

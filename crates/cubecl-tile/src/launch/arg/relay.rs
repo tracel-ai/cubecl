@@ -176,7 +176,7 @@ impl<'a> Relay<'a> {
         #[comptime] split: usize,
     ) -> usize {
         let radix = Self::radix(partitioning, level, p);
-        let position = if comptime!(p == split) {
+        let position = if p == split {
             0usize.runtime()
         } else {
             walk.position_at(p)

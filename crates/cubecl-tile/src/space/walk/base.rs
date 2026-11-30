@@ -312,7 +312,7 @@ impl Walk {
         #[comptime] distributes: Vec<DimensionDistribution>,
         grid: &Coords<usize>,
     ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
-        if comptime!(level.spans_launch()) {
+        if level.spans_launch() {
             Walk::spanning_launch(host, level, grid)
         } else {
             Walk::dealt(host, level, distributes, grid)
@@ -401,8 +401,8 @@ impl Walk {
         swizzled: &Coords<usize>,
     ) -> usize {
         // Mixed-radix stride over the later same-dimension dimensions, spanned or not.
-        let inner_weight = instances.product(comptime!(distribution.inner.clone()))
-            * comptime!(distribution.unspanned).runtime();
+        let inner_weight =
+            instances.product(distribution.inner.clone()) * distribution.unspanned.runtime();
         match comptime!((distribution.swizzled, distribution.workers)) {
             (Some(i), _) => swizzled.at(i),
             (
@@ -430,8 +430,8 @@ impl Walk {
         positions: &mut Coords<usize>,
         scales: &mut Coords<usize>,
     ) {
-        let divides = comptime!(distribution.divides);
-        let run = match comptime!(distribution.workers) {
+        let divides = distribution.divides;
+        let run = match distribution.workers {
             Workers::Across(workers) => extent
                 .plus(comptime!(workers - 1).runtime())
                 .divided_by(workers.runtime()),
@@ -449,7 +449,7 @@ impl Walk {
             divides,
         ));
         positions.push(position);
-        match comptime!(distribution.spread) {
+        match distribution.spread {
             Spread::Contiguous => scales.push(run),
             Spread::Interleaved => scales.push(instances),
         }

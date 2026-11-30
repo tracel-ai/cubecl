@@ -216,7 +216,7 @@ fn float_codes_of<NF: Size>(
     #[comptime] kind: FloatKind,
 ) -> Vector<u32, NF> {
     let bits = Vector::<u32, NF>::reinterpret(values);
-    match comptime!(kind) {
+    match kind {
         FloatKind::F32 => bits,
         FloatKind::F16 => f16_codes_of::<NF>(bits),
         // `bf16` is a truncated `f32`, and the value already lies on its grid.
@@ -350,7 +350,7 @@ fn unpack_e2m1_line<F: Numeric, NQ: Size, NF: Size>(
     #[unroll]
     for w in 0..words.vector_size() {
         let word = Vector::<u32, Const<1>>::new(words.extract(w));
-        let values = match comptime!(decode) {
+        let values = match decode {
             FieldDecode::Placed { lifted: true } => {
                 Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16::<Const<1>, Const<8>>(word))
             }

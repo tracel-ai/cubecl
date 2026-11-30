@@ -789,7 +789,6 @@ fn gathered_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory 
 /// This store one level down, at the tile `step` names: its window at `origin`, `extent` wide,
 /// its start moved by `advances` along each axis, cut from this one as `cut` says.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn descended_to(
     this: &Memory,
     step: &Step,
@@ -954,7 +953,7 @@ fn gathered_descent(
     let mut advances = Coords::<u32>::new();
     let mut residues = Coords::<u32>::new();
     let projection = comptime!(this.projection().clone());
-    let rank = comptime!(projection.physical_rank());
+    let rank = projection.physical_rank();
     let w = comptime!(this.store().vector_size());
 
     #[unroll]
@@ -980,7 +979,6 @@ fn gathered_descent(
 /// This store looking at `window` from line `window_start` on; buffer unchanged, and the layout
 /// pinned at the window where it reads a pool of pages, cut from this one as `cut` says.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn moved_to(
     this: &Memory,
     window: Window,
@@ -1035,7 +1033,6 @@ pub fn filled_by(this: &Memory, #[comptime] holder: ComputeScope) -> Memory {
 }
 
 #[cube]
-#[allow(dead_code)] // Reached through its expand, from [`Tile::indexed_at`](crate::Tile::indexed_at).
 pub fn placed_at(this: &Memory, #[comptime] dimension: Dimension, coord: u32) -> Memory {
     let proj = comptime!(this.projection().clone());
     let rank = proj.physical_rank();
@@ -1268,7 +1265,6 @@ fn gathered_dimension_descent(
 /// Term `t` of gathered axis `pa`, `edge` wide under the cut: its move and its receptive-field
 /// span, in lines of `vector_size` where the axis is `lined`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn term_descent(
     cut: &Step,
     map: &RuntimeMap,
@@ -1341,8 +1337,8 @@ fn static_term(
     #[comptime] lined: bool,
     #[comptime] vector_size: usize,
 ) -> (u32, u32) {
-    let step_sign = comptime!(scale.signum());
-    let s = comptime!(scale.unsigned_abs());
+    let step_sign = scale.signum();
+    let s = scale.unsigned_abs();
     let step = comptime!(term_step(&cut.space, term, edge, s, lined, vector_size));
     // A backward step wraps to its two's complement, so the sum subtracts it.
     let step = comptime!((step as isize * step_sign) as u32);

@@ -143,7 +143,6 @@ fn carry_source_map(this: &mut Memory, src: &Memory) {
 
 /// [`fill_straight`](Memory::fill_straight) where the stage's lines are as wide as the source's.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn fill_whole_lines<I2: Numeric, WP2: Size>(
     d: &mut [Vector<I2, WP2>],
     src: &Memory,
@@ -164,7 +163,6 @@ fn fill_whole_lines<I2: Numeric, WP2: Size>(
 
 /// [`fill_straight`](Memory::fill_straight) where each stage line is wider than the source's.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn fill_padded_lines<I2: Numeric, WP2: Size>(
     d: &mut [Vector<I2, WP2>],
     src: &Memory,

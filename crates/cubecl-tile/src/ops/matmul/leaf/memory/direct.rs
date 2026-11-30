@@ -64,7 +64,6 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 /// [`nest`] where a step sums a run of `contracted_per_step` values into one accumulator value:
 /// both operands lined along the contraction, the accumulator one value wide.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn summing_nest<E: Numeric, EL: Numeric, ER: Numeric>(
     acc: &mut Memory,
     lhs: &Tile,
@@ -75,7 +74,7 @@ fn summing_nest<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let size!(W) = comptime!(shape.contracted_per_step);
+    let size!(W) = shape.contracted_per_step;
     let size!(A) = 1usize;
     let size!(RL) = rhs_values;
     nest::<E, EL, W, ER, W, A, RL>(acc, lhs, rhs, shape, columns, config, semiring);
@@ -93,8 +92,8 @@ fn lined_nest<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let size!(W) = comptime!(shape.lw);
-    let size!(A) = comptime!(shape.aw);
+    let size!(W) = shape.lw;
+    let size!(A) = shape.aw;
     nest::<E, EL, W, ER, A, A, A>(acc, lhs, rhs, shape, columns, config, semiring);
 }
 
@@ -192,7 +191,6 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
 /// [`body`] split into an in-bounds body kept in registers and a checked edge body, chosen per
 /// matrix by whether its whole block lies in bounds.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn body_split_at_edge<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Size>(
     acc: &mut AccumulateView<'_, E, A>,
     lhs: &MatrixView<'_, Vector<EL, L>>,
