@@ -69,10 +69,10 @@ impl TmaData {
             layout,
             pos,
             bound,
-            units: comptime!(spec.units()),
-            packing: comptime!(spec.packing()),
+            units: spec.units(),
+            packing: spec.packing(),
             width,
-            projection: comptime!(spec.projection().clone()),
+            projection: spec.projection().clone(),
             writable,
         }
     }

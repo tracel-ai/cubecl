@@ -16,7 +16,7 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
 ) {
     let spec = comptime!(this.spec());
     let shape = comptime!(MmaShape { k, ..spec.shape });
-    let operands = comptime!(spec.operands);
+    let operands = spec.operands;
     let (lhs_layout, rhs_layout) = comptime!(window_layouts(
         &lhs.placement().space,
         &rhs.placement().space

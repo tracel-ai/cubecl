@@ -193,7 +193,7 @@ fn smem_with_form<T: Numeric>(
         alignment,
         owner,
         ..
-    } = comptime!(stage.clone());
+    } = stage.clone();
     let size!(W) = vector_size;
     let cells = form.cells();
     let smem = match owner {
@@ -217,7 +217,7 @@ pub fn smem_packed<T: Numeric>(
     #[comptime] stage: &SmemStage,
     #[comptime] packing: Packing,
 ) -> Tile {
-    let alignment = comptime!(stage.matrix_alignment_bytes());
+    let alignment = stage.matrix_alignment_bytes();
     let SmemStage {
         space,
         vector_size,
@@ -225,7 +225,7 @@ pub fn smem_packed<T: Numeric>(
         units,
         owner,
         ..
-    } = comptime!(stage.clone());
+    } = stage.clone();
     let word_bytes = u32::size().comptime();
     let form = comptime!(StageForm::dense(
         &space,
@@ -400,7 +400,7 @@ fn shared_lines<T: Numeric, W: Size>(
     #[comptime] cells: usize,
     #[comptime] alignment: Option<usize>,
 ) -> Shared<[Vector<T, W>]> {
-    match comptime!(alignment) {
+    match alignment {
         Some(bytes) => Shared::<[Vector<T, W>]>::new_aligned_slice(cells, bytes),
         None => Shared::<[Vector<T, W>]>::new_slice(cells),
     }

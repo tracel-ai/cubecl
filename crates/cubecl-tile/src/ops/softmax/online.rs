@@ -307,7 +307,7 @@ impl<E: Float> OnlineSoftmax<E> {
         let lazy = comptime!(self.headroom > 0);
         let mut factors = Array::<E>::new(self.slices);
         let moved = self.moved_where_lazy(&mut factors, max, lazy);
-        if comptime!(!lazy) || moved {
+        if !lazy || moved {
             self.move_on(&mut factors, max);
         }
         #[unroll]

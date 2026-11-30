@@ -227,7 +227,7 @@ impl DimensionDistribution {
 #[cube(harness)]
 pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
     dividend
-        .plus(comptime!(divisor - 1).runtime())
+        .plus((divisor - 1).runtime())
         .divided_by(divisor.runtime())
 }
 

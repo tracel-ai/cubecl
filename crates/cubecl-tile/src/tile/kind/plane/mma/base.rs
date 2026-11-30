@@ -221,9 +221,9 @@ impl MmaData {
     pub fn load_window<T: Numeric>(&mut self, src: &Tile, #[comptime] load: DeepLoad) {
         let spec = comptime!(self.spec);
         let MmaShape { m, n, k } = spec.shape;
-        let layout = comptime!(spec.layout);
-        let io = comptime!(spec.io);
-        let form = comptime!(spec.operands.block_scaled());
+        let layout = spec.layout;
+        let io = spec.io;
+        let form = spec.operands.block_scaled();
         let def = MmaDefinition::<T, T, T>::new(m, n, k);
         match &mut self.fragment {
             MmaFragment::Lhs(f) => load_operand(

@@ -134,9 +134,9 @@ impl PlaneTile {
                 })))
             }
             Instruction::Registers { config } => {
-                let cells = comptime!(spec.register_cells.expect(
-                    "PlaneTile::acc: a register block's spec should state its cells' shape"
-                ));
+                let cells = spec.register_cells.expect(
+                    "PlaneTile::acc: a register block's spec should state its cells' shape",
+                );
                 PlaneTile::new_Registers(RegisterData::alloc::<T>(
                     m,
                     n,
@@ -679,7 +679,7 @@ impl PlanePartition {
                 held: Scratch::None,
             }),
             Factor::none(),
-            comptime!(place.clone()),
+            place.clone(),
             elem_type_of::<T>(),
         )
     }
@@ -1174,7 +1174,7 @@ impl PlanePartition {
         #[comptime] m: usize,
         #[comptime] n: usize,
     ) -> Tile {
-        let window = comptime!(&place.space);
+        let window = &place.space;
         let edges = comptime!(MatrixDimensions::operand(window, out));
         let a0 = window.dimension_at(edges.row_split);
         let a1 = window.dimension_at(edges.col_split);
@@ -1225,7 +1225,7 @@ impl PlanePartition {
                 held: Scratch::None,
             }),
             Factor::none(),
-            comptime!(place.clone()),
+            place.clone(),
             elem_type_of::<T>(),
         )
     }

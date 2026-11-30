@@ -206,7 +206,7 @@ pub fn lane_runs_decline<T: Numeric>(
     #[comptime] layout: MatrixLayout,
     #[comptime] shape: MmaShape,
 ) -> comptime_type!(Option<&'static str>) {
-    let k = comptime!(shape.k);
+    let k = shape.k;
     let depth = instruction_depth::<T>(shape);
     let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
     let bytes = T::size().comptime();

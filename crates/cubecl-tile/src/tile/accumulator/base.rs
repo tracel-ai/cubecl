@@ -244,7 +244,7 @@ fn partition_with_scratch<Served: Numeric>(
         &this.placement().space,
         &this.placement().levels
     ));
-    let plane = plane_span(PLANE_POS, comptime!(cells * slots), cells);
+    let plane = plane_span(PLANE_POS, cells * slots, cells);
     let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
     // Each fragment carries its own slot, so drain order doesn't matter.
     let mut frags = Sequence::<PlaneTile>::new();
@@ -629,7 +629,7 @@ fn accumulator_in<EA: Numeric>(
     lhs: &Tile,
     #[comptime] spec: AccumulatorSpec,
 ) -> Tile {
-    let accumulation = comptime!(spec.accumulation);
+    let accumulation = spec.accumulation;
     comptime!(assert!(
         matches!(spec.form, Instruction::Registers { .. })
             || accumulation == Accumulation::Contraction(Semiring::SumProd),
