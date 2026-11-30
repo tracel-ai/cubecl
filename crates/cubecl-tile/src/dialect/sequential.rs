@@ -129,15 +129,7 @@ pub fn run_on_first_instance(
     if reads.is_empty() {
         return Ok(());
     }
-    // A plane's instances meet at the cube, a cube's at the device.
-    let meet = if reads
-        .iter()
-        .any(|(_, builtin)| *builtin == Builtin::UnitPosY)
-    {
-        SyncScope::Cube
-    } else {
-        SyncScope::Device
-    };
+    let meet = meeting_scope(&reads);
     initialize_again(ctx, block);
     // Everything but the block's terminator, its last op.
     let mut ops = block.deref(ctx).iter(ctx).collect::<Vec<_>>();
@@ -175,6 +167,19 @@ pub fn run_on_first_instance(
         rewriter.erase_operation(ctx, read.get_operation());
     }
     Ok(())
+}
+
+/// The scope the instances `reads` tell apart meet at: a plane's at the cube, a cube's at the
+/// device.
+fn meeting_scope(reads: &[(ReadBuiltinOp, Builtin)]) -> SyncScope {
+    if reads
+        .iter()
+        .any(|(_, builtin)| *builtin == Builtin::UnitPosY)
+    {
+        SyncScope::Cube
+    } else {
+        SyncScope::Device
+    }
 }
 
 /// Stores each local variable `block` declares its initial value right after the declaration. A

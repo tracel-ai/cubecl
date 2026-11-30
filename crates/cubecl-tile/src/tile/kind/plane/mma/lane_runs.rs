@@ -145,7 +145,7 @@ impl LaneMap {
     ) -> comptime_type!(Option<LaneMap>) {
         intrinsic!(|scope| {
             let map = LaneMap::try_from(&scope.state().target_properties).ok()?;
-            (map.edges == (m, n) && map.depths.contains(&depth)).then_some(map)
+            Some(map).filter(|map| map.edges == (m, n) && map.depths.contains(&depth))
         })
     }
 }
@@ -235,34 +235,41 @@ pub fn lane_runs_decline<T: Numeric>(
     // exactly.
     let plain = comptime!(packing.as_stored() && levels == 0);
     // Each refusal, in the order they are checked: the first that holds is the one named.
-    comptime!(
-        [
-            (
-                k <= depth,
-                "the fragment is one instruction deep, which keeps the instruction's own order",
-            ),
-            (
-                bytes != 2 || map.is_none(),
-                "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
+    comptime!(first_refusal([
+        (
+            k <= depth,
+            "the fragment is one instruction deep, which keeps the instruction's own order",
+        ),
+        (
+            bytes != 2 || map.is_none(),
+            "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
                  element is not",
-            ),
-            (
-                !along_k,
-                "a window loads in lane runs along `k`: an A row-major, a B col-major",
-            ),
-            (
-                !plain && !e2m1,
-                "a packed or scaled window loads in lane runs only as e2m1 codes",
-            ),
-            (
-                !plain && (levels != 1 || !exact_scales),
-                "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
+        ),
+        (
+            !along_k,
+            "a window loads in lane runs along `k`: an A row-major, a B col-major",
+        ),
+        (
+            !plain && !e2m1,
+            "a packed or scaled window loads in lane runs only as e2m1 codes",
+        ),
+        (
+            !plain && (levels != 1 || !exact_scales),
+            "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
                  whose product with a code is exact in 16 bits",
-            ),
-        ]
+        ),
+    ]))
+}
+
+/// Why the first of `refusals` that holds refuses, in the order they are listed; `None` where
+/// none holds.
+pub fn first_refusal(
+    refusals: impl IntoIterator<Item = (bool, &'static str)>,
+) -> Option<&'static str> {
+    refusals
         .into_iter()
-        .find_map(|(refused, why)| refused.then_some(why))
-    )
+        .find(|(refused, _)| *refused)
+        .map(|(_, why)| why)
 }
 
 /// A unit's run of a lane-run window: how long it is, which window it reads, and the register

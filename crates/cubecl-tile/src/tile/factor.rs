@@ -198,14 +198,6 @@ impl FactorExpand {
         (self, outermost)
     }
 
-    /// This factor, each of its scales as `map` makes it.
-    fn mapped(&self, map: impl Fn(&TileExpand) -> TileExpand) -> Self {
-        FactorExpand {
-            scales: self.scales.iter().map(map).collect(),
-            ..self.clone()
-        }
-    }
-
     /// Whether the values were marked as staged as they are stored, their scales, if any, kept
     /// beside them ([`Tile::scales_kept_beside`](crate::Tile::scales_kept_beside)): a reader
     /// decodes them as it loads.
@@ -237,16 +229,6 @@ impl FactorExpand {
     /// The innermost scale tile, under no scale of its own.
     pub fn innermost_tile(&self) -> Option<TileExpand> {
         self.each_alone().into_iter().next()
-    }
-
-    /// The scale tiles read for a value, each read alone: every scale before the ones it is
-    /// itself under, the innermost first, but for those that are one everywhere
-    /// ([`Procedural::one`]), which no read multiplies by.
-    fn leaves(&self) -> Box<dyn Iterator<Item = &TileExpand> + '_> {
-        Box::new(
-            crate::nested::each_and_nested(&self.scales, |scale| scale.carried_scales().leaves())
-                .filter(|scale| !scale.is_one()),
-        )
     }
 
     /// Whether these values carry a scale at all.
@@ -320,9 +302,12 @@ impl FactorExpand {
         dimension: Dimension,
         place: &dyn Fn(&TileExpand) -> TileExpand,
     ) -> FactorExpand {
-        self.mapped(|scale| match scale.placement().space.contains(dimension) {
-            true => place(scale),
-            false => scale.with_factor(scale.carried_scales().spanning(dimension, place)),
+        self.mapped(|scale| {
+            if scale.placement().space.contains(dimension) {
+                place(scale)
+            } else {
+                scale.with_factor(scale.carried_scales().spanning(dimension, place))
+            }
         })
     }
 
@@ -461,21 +446,6 @@ impl FactorExpand {
         self.scaled() && (self.kept_beside || self.__expand_holds_words_method(scope))
     }
 
-    /// The scale tile staged beside the values, which are under it alone.
-    fn beside(&self) -> &TileExpand {
-        let mut scales = self.leaves();
-        let scale = scales
-            .next()
-            .expect("Factor: these values should carry a scale to stage beside them");
-        assert!(
-            scales.next().is_none(),
-            "Factor: values under words of block scales carry no other scale, since the \
-             block-scaled instruction that reads them holds one; take the coarser one out for the \
-             sum (`Tile::factor`)"
-        );
-        scale
-    }
-
     /// This factor's stage as `spec` shapes the values': the scales staged beside them, laid out
     /// plain whatever the values' storage and contraction, since no instruction fragment-loads
     /// them.
@@ -552,6 +522,65 @@ impl FactorExpand {
             .innermost_tile()
             .expect("Factor::calibrate_from: these values carry no scale to calibrate");
         scale.__expand_calibrate_method::<F>(scope, src, coarse, value, self.depth() > 1);
+    }
+}
+
+impl FactorExpand {
+    pub fn __expand_values_a_scale_method(
+        &self,
+        scope: &Scope,
+        space: Space,
+        from: usize,
+    ) -> usize {
+        (from..space.rank())
+            .rev()
+            .take_while(|&p| !self.__expand_varies_along_method(scope, space.dimension_at(p)))
+            .map(|p| space.extent_at(p))
+            .product()
+    }
+
+    pub fn __expand_varies_along_method(&self, scope: &Scope, dimension: Dimension) -> bool {
+        self.leaves().next().is_some_and(|scale| {
+            scale
+                .clone()
+                .__expand_projection_method(scope)
+                .addresses(dimension)
+        })
+    }
+}
+
+impl FactorExpand {
+    /// This factor, each of its scales as `map` makes it.
+    fn mapped(&self, map: impl Fn(&TileExpand) -> TileExpand) -> Self {
+        FactorExpand {
+            scales: self.scales.iter().map(map).collect(),
+            ..self.clone()
+        }
+    }
+
+    /// The scale tiles read for a value, each read alone: every scale before the ones it is
+    /// itself under, the innermost first, but for those that are one everywhere
+    /// ([`Procedural::one`]), which no read multiplies by.
+    fn leaves(&self) -> Box<dyn Iterator<Item = &TileExpand> + '_> {
+        Box::new(
+            crate::nested::each_and_nested(&self.scales, |scale| scale.carried_scales().leaves())
+                .filter(|scale| !scale.is_one()),
+        )
+    }
+
+    /// The scale tile staged beside the values, which are under it alone.
+    fn beside(&self) -> &TileExpand {
+        let mut scales = self.leaves();
+        let scale = scales
+            .next()
+            .expect("Factor: these values should carry a scale to stage beside them");
+        assert!(
+            scales.next().is_none(),
+            "Factor: values under words of block scales carry no other scale, since the \
+             block-scaled instruction that reads them holds one; take the coarser one out for the \
+             sum (`Tile::factor`)"
+        );
+        scale
     }
 }
 
@@ -683,6 +712,22 @@ impl FactorReader {
         }
     }
 
+    /// `value`, the line whose first value lies at `coords`, under the scale covering it.
+    pub fn apply_at<E: Numeric, V: Size>(
+        &self,
+        value: Vector<E, V>,
+        coords: &Coords<u32>,
+    ) -> Vector<E, V> {
+        if comptime!(self.scaled) {
+            self.scaled_at::<E, V>(value, coords)
+        } else {
+            value
+        }
+    }
+}
+
+#[cube]
+impl FactorReader {
     /// [`apply`](Self::apply) of a scaled factor.
     fn scaled_at_pos<E: Numeric, V: Size>(
         &self,
@@ -699,19 +744,6 @@ impl FactorReader {
             comptime!(self.vector_size),
         );
         self.apply_at::<E, V>(value, &coords)
-    }
-
-    /// `value`, the line whose first value lies at `coords`, under the scale covering it.
-    pub fn apply_at<E: Numeric, V: Size>(
-        &self,
-        value: Vector<E, V>,
-        coords: &Coords<u32>,
-    ) -> Vector<E, V> {
-        if comptime!(self.scaled) {
-            self.scaled_at::<E, V>(value, coords)
-        } else {
-            value
-        }
     }
 
     /// [`apply_at`](Self::apply_at) of a scaled factor.
@@ -731,30 +763,6 @@ impl FactorReader {
         let scaled =
             Vector::<f32, V>::cast_from(value) * Vector::<f32, V>::cast_from(scale * self.coarse);
         Vector::<E, V>::cast_from(scaled)
-    }
-}
-
-impl FactorExpand {
-    pub fn __expand_values_a_scale_method(
-        &self,
-        scope: &Scope,
-        space: Space,
-        from: usize,
-    ) -> usize {
-        (from..space.rank())
-            .rev()
-            .take_while(|&p| !self.__expand_varies_along_method(scope, space.dimension_at(p)))
-            .map(|p| space.extent_at(p))
-            .product()
-    }
-
-    pub fn __expand_varies_along_method(&self, scope: &Scope, dimension: Dimension) -> bool {
-        self.leaves().next().is_some_and(|scale| {
-            scale
-                .clone()
-                .__expand_projection_method(scope)
-                .addresses(dimension)
-        })
     }
 }
 

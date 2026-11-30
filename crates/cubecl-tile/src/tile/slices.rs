@@ -173,50 +173,6 @@ impl DimensionSlices {
         }
     }
 
-    /// Each slice's max, starting from `seed`'s.
-    pub(crate) fn maxima<E: Float>(&self, seed: &Array<E>) -> Array<E> {
-        match &self.kind {
-            DimensionSlicesKind::Registers(block) => block.maxima_along::<E>(seed),
-            DimensionSlicesKind::Window(window) => {
-                window.maxima_along::<E>(seed, &self.space, self.dimension)
-            }
-            DimensionSlicesKind::Fragments(partition) => partition.maxima_along::<E>(seed),
-            DimensionSlicesKind::Fragment(tile) => tile.manual_fragment().maxima_along(seed),
-        }
-    }
-
-    /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])`: one multiply-add and one
-    /// [`exp2`](Exp2::exp2) a cell, the exponential as the hardware computes it. An infinite
-    /// offset sends its slice's cells to zero.
-    pub(crate) fn exp2_scaled_minus<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
-        match &mut self.kind {
-            DimensionSlicesKind::Registers(block) => {
-                block.exp2_scaled_minus_along::<E>(scale, offsets)
-            }
-            DimensionSlicesKind::Window(window) => {
-                window.exp2_scaled_minus_along::<E>(scale, offsets, &self.space, self.dimension)
-            }
-            DimensionSlicesKind::Fragments(partition) => {
-                partition.exp2_scaled_minus_along::<E>(scale, offsets)
-            }
-            DimensionSlicesKind::Fragment(tile) => tile
-                .manual_fragment()
-                .exp2_scaled_minus_along(scale, offsets, 0usize),
-        }
-    }
-
-    /// Each slice's sum.
-    pub(crate) fn sums<E: Float>(&self) -> Array<E> {
-        match &self.kind {
-            DimensionSlicesKind::Registers(block) => block.sums_along::<E>(),
-            DimensionSlicesKind::Window(window) => {
-                window.sums_along::<E>(&self.space, self.dimension)
-            }
-            DimensionSlicesKind::Fragments(partition) => partition.sums_along::<E>(),
-            DimensionSlicesKind::Fragment(tile) => tile.manual_fragment().sums_along(),
-        }
-    }
-
     /// `self[i, s] *= factors[i]`. A plane's fragments bounce through its scratch, met on
     /// `sync_plane`: every unit of the plane calls it.
     pub fn mul<E: Float>(&mut self, factors: &Array<E>) {
@@ -350,6 +306,53 @@ impl DimensionSlices {
             ),
         }
     }
+}
+
+#[cube]
+impl DimensionSlices {
+    /// Each slice's max, starting from `seed`'s.
+    pub(crate) fn maxima<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+        match &self.kind {
+            DimensionSlicesKind::Registers(block) => block.maxima_along::<E>(seed),
+            DimensionSlicesKind::Window(window) => {
+                window.maxima_along::<E>(seed, &self.space, self.dimension)
+            }
+            DimensionSlicesKind::Fragments(partition) => partition.maxima_along::<E>(seed),
+            DimensionSlicesKind::Fragment(tile) => tile.manual_fragment().maxima_along(seed),
+        }
+    }
+
+    /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])`: one multiply-add and one
+    /// [`exp2`](Exp2::exp2) a cell, the exponential as the hardware computes it. An infinite
+    /// offset sends its slice's cells to zero.
+    pub(crate) fn exp2_scaled_minus<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
+        match &mut self.kind {
+            DimensionSlicesKind::Registers(block) => {
+                block.exp2_scaled_minus_along::<E>(scale, offsets)
+            }
+            DimensionSlicesKind::Window(window) => {
+                window.exp2_scaled_minus_along::<E>(scale, offsets, &self.space, self.dimension)
+            }
+            DimensionSlicesKind::Fragments(partition) => {
+                partition.exp2_scaled_minus_along::<E>(scale, offsets)
+            }
+            DimensionSlicesKind::Fragment(tile) => tile
+                .manual_fragment()
+                .exp2_scaled_minus_along(scale, offsets, 0usize),
+        }
+    }
+
+    /// Each slice's sum.
+    pub(crate) fn sums<E: Float>(&self) -> Array<E> {
+        match &self.kind {
+            DimensionSlicesKind::Registers(block) => block.sums_along::<E>(),
+            DimensionSlicesKind::Window(window) => {
+                window.sums_along::<E>(&self.space, self.dimension)
+            }
+            DimensionSlicesKind::Fragments(partition) => partition.sums_along::<E>(),
+            DimensionSlicesKind::Fragment(tile) => tile.manual_fragment().sums_along(),
+        }
+    }
 
     /// `values`, the slots a unit of a manual-mma grid keeps for the rows it holds cells of
     /// ([`Tile::slices_per_unit`]), written into `window`, a plane's window of one cell a slice in
@@ -433,18 +436,10 @@ impl Broadcast {
         assert!(
             broadcast
                 .dimensions()
-                .all(|dimension| match space.contains(dimension) {
-                    true => space.extent(dimension) == broadcast.extent(dimension),
-                    false => broadcast.extent(dimension) == 1,
-                }),
+                .all(|dimension| fits_broadcast(space, broadcast, dimension)),
             "Broadcast::new: every dimension of {broadcast:?} is one of {space:?}'s at its extent, or \
              one wide where it is none of them"
         );
-        let stride = |dimension: Dimension| {
-            (broadcast.position(dimension) + 1..broadcast.rank())
-                .map(|p| broadcast.extent_at(p))
-                .product::<usize>()
-        };
         let innermost = space.dimension_at(space.rank() - 1);
         let outer: Vec<Dimension> = (0..space.rank() - 1)
             .map(|p| space.dimension_at(p))
@@ -456,18 +451,13 @@ impl Broadcast {
                 let mut offset = 0;
                 for &dimension in outer.iter().rev() {
                     let extent = space.extent(dimension);
-                    if broadcast.contains(dimension) {
-                        offset += (rest % extent) * stride(dimension);
-                    }
+                    offset += (rest % extent) * broadcast_stride(broadcast, dimension);
                     rest /= extent;
                 }
                 offset
             })
             .collect();
-        let position = match broadcast.contains(innermost) {
-            true => stride(innermost),
-            false => 0,
-        };
+        let position = broadcast_stride(broadcast, innermost);
         Self { slice, position }
     }
 
@@ -496,5 +486,26 @@ impl Broadcast {
             self.slice
         );
         (first, per_slice, self.position)
+    }
+}
+
+/// Whether `dimension` of `broadcast` is one of `space`'s at its extent, or one wide where `space`
+/// omits it.
+fn fits_broadcast(space: &Space, broadcast: &Space, dimension: Dimension) -> bool {
+    if space.contains(dimension) {
+        space.extent(dimension) == broadcast.extent(dimension)
+    } else {
+        broadcast.extent(dimension) == 1
+    }
+}
+
+/// Cells of `broadcast` one step along `dimension` moves: zero where `broadcast` omits it.
+fn broadcast_stride(broadcast: &Space, dimension: Dimension) -> usize {
+    if broadcast.contains(dimension) {
+        (broadcast.position(dimension) + 1..broadcast.rank())
+            .map(|p| broadcast.extent_at(p))
+            .product::<usize>()
+    } else {
+        0
     }
 }

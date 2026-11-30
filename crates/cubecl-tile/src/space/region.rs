@@ -62,7 +62,7 @@ impl Region {
     /// The innermost level's coordinate along `dimension`; `0` when the dimension is absent.
     pub fn coord(&self, #[comptime] dimension: Dimension) -> usize {
         let last = comptime!(self.path.len() - 1);
-        self.step(last).coord(dimension)
+        self.step_at(last).coord(dimension)
     }
 
     /// The first coordinate along `dimension` of the box this region covers, counted from its
@@ -74,7 +74,7 @@ impl Region {
         #[unroll]
         for i in 0..comptime!(self.path.len()) {
             if let Some(tile) = comptime!(self.path.level(i).tile(dimension)) {
-                origin += self.step(i).coord(dimension) * tile;
+                origin += self.step_at(i).coord(dimension) * tile;
             }
         }
         origin
@@ -174,7 +174,7 @@ impl Region {
     }
 
     /// The `i`-th step of the path.
-    pub(crate) fn step(&self, #[comptime] i: usize) -> Step {
+    pub(crate) fn step_at(&self, #[comptime] i: usize) -> Step {
         Step::new(
             self.step_coords.index(i).clone(),
             comptime!(self.path.space_at(i)),
@@ -358,18 +358,30 @@ impl RegionExpand {
     /// `body` over every region at the bottom of this region's partitioning below it.
     fn each_leaf(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
         if self.path.at_bottom() {
-            body(scope, self);
-            return;
+            body(scope, self)
+        } else {
+            self.each_leaf_below(scope, body, unroll)
         }
+    }
+
+    /// `body` over every region at the bottom of the partitioning below each region of the level
+    /// below this one.
+    fn each_leaf_below(
+        self,
+        scope: &Scope,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+        unroll: bool,
+    ) {
         let mut below = |scope: &Scope, child: RegionExpand| child.each_leaf(scope, body, unroll);
         self.each_below(scope, &mut below, unroll)
     }
 
     /// `body` over the regions of the level below this region, unrolled where `unroll` says.
     fn each_below(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand), unroll: bool) {
-        match unroll {
-            true => self.expand_unroll(scope, body),
-            false => self.expand(scope, body),
+        if unroll {
+            self.expand_unroll(scope, body)
+        } else {
+            self.expand(scope, body)
         }
     }
 

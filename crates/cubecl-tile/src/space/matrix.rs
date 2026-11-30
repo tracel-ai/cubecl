@@ -55,14 +55,15 @@ impl MatrixDimensions {
             }
             start
         };
-        match contracted(rank - 1) {
+        if contracted(rank - 1) {
             // `{.., free, k..}`: the contraction the columns, the free dimension above it the rows.
-            true => MatrixDimensions::rows_above(run_start(rank)),
+            MatrixDimensions::columns_from(run_start(rank))
+        } else {
             // `{.., k.., free}`: the free dimension the columns, the contraction above it the rows.
-            false => MatrixDimensions {
+            MatrixDimensions {
                 row_split: run_start(rank - 1),
                 col_split: rank - 1,
-            },
+            }
         }
     }
 
@@ -184,7 +185,7 @@ impl MatrixDimensions {
 
 impl MatrixDimensions {
     /// The columns from position `col_split` on, the one position above them the rows.
-    fn rows_above(col_split: usize) -> Self {
+    fn columns_from(col_split: usize) -> Self {
         MatrixDimensions {
             row_split: col_split.saturating_sub(1),
             col_split,

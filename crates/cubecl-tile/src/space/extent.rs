@@ -45,12 +45,6 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub(crate) fn new(extents: &[(Dimension, Extent)]) -> Self {
-        Shape {
-            extents: DimensionMap::new(extents),
-        }
-    }
-
     pub fn rank(&self) -> usize {
         self.extents.len()
     }
@@ -71,10 +65,6 @@ impl Shape {
         self.extents.dimensions()
     }
 
-    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
-        self.extents.get(dimension)
-    }
-
     /// The dimension's comptime size; panics on a dynamic dimension.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.extent_raw(dimension).get()
@@ -86,6 +76,18 @@ impl Shape {
 
     pub fn is_dynamic(&self, dimension: Dimension) -> bool {
         self.extent_raw(dimension).is_dynamic()
+    }
+}
+
+impl Shape {
+    pub(crate) fn new(extents: &[(Dimension, Extent)]) -> Self {
+        Shape {
+            extents: DimensionMap::new(extents),
+        }
+    }
+
+    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
+        self.extents.get(dimension)
     }
 
     /// Every dimension is [`Static`](Extent::Static), so a walk over it is fully comptime.

@@ -268,7 +268,18 @@ pub fn request_init_from(
 #[cube]
 pub fn stage_element(this: &Tile) -> comptime_type!(StageElement) {
     let decodes = this.decodes();
-    let staged = match &this.kind() {
+    let staged = kind_stage_element(this);
+    comptime!(if decodes {
+        StageElement::Decoded
+    } else {
+        staged
+    })
+}
+
+/// The element `this`'s kind stages its values in, where they are not decoded.
+#[cube]
+fn kind_stage_element(this: &Tile) -> comptime_type!(StageElement) {
+    match &this.kind() {
         TileKind::Memory(d) => d.stage_element(),
         TileKind::TmaGmem(t) => comptime!(match t.packing() {
             Packing::Plain | Packing::Words { .. } => StageElement::Served,
@@ -280,11 +291,7 @@ pub fn stage_element(this: &Tile) -> comptime_type!(StageElement) {
         | TileKind::Lines(_) => {
             comptime!(StageElement::Served)
         }
-    };
-    comptime!(match decodes {
-        true => StageElement::Decoded,
-        false => staged,
-    })
+    }
 }
 
 #[cube]
@@ -390,19 +397,26 @@ pub fn is_memory(this: &Tile) -> comptime_type!(bool) {
 
 #[cube]
 pub fn rhs_keys(this: &Tile) -> comptime_type!(KeyOrder) {
+    let reordered = rhs_reorders(this);
+    comptime!(if reordered {
+        KeyOrder::AccumulatorRun
+    } else {
+        KeyOrder::AsLaid
+    })
+}
+
+/// Whether `this`, read as the right-hand side, reorders its keys as the left-hand side does.
+#[cube]
+fn rhs_reorders(this: &Tile) -> comptime_type!(bool) {
     let define!(Held) = this.element();
-    let reordered = match &this.kind() {
+    match &this.kind() {
         TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reorders_as_a::<Held>(),
         TileKind::PlaneTile(tile) => tile.reorders_as_a::<Held>(),
         TileKind::Memory(_)
         | TileKind::Procedural(_)
         | TileKind::TmaGmem(_)
         | TileKind::Lines(_) => comptime!(false),
-    };
-    comptime!(match reordered {
-        true => KeyOrder::AccumulatorRun,
-        false => KeyOrder::AsLaid,
-    })
+    }
 }
 
 #[cube]

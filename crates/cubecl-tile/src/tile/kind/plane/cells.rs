@@ -79,32 +79,7 @@ impl CellLines {
         if !fits || layout == MatrixLayout::Undefined {
             return None;
         }
-        let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
-        let blocks = || (0..elems).step_by(width);
-        let held = (0..lanes).all(|lane| {
-            blocks().all(|first| {
-                let (row, col) = laid(lane, first);
-                col.is_multiple_of(width)
-                    && (0..width).all(|e| laid(lane, first + e) == (row, col + e))
-            })
-        });
-        if held {
-            return Some(Self { width, holders: 1 });
-        }
-        let shared = (0..lanes).step_by(width).all(|lane| {
-            blocks().all(|first| {
-                let col = laid(lane, first).1;
-                col.is_multiple_of(width)
-                    && (0..width).all(|e| {
-                        let row = laid(lane, first + e).0;
-                        (0..width).all(|p| laid(lane + p, first + e) == (row, col + p))
-                    })
-            })
-        });
-        shared.then_some(Self {
-            width,
-            holders: width,
-        })
+        line_holders(positions, lanes, elems, layout, width).map(|holders| Self { width, holders })
     }
 
     /// The widest line [`of`](Self::of) accepts for `lanes` units each holding `elems` cells
@@ -128,6 +103,76 @@ impl CellLines {
             .last()
             .unwrap_or(1)
     }
+}
+
+/// The units that hold a line `width` cells wide between them, as [`CellLines::of`] reads
+/// `positions`: one where each unit holds its lines whole, `width` where neighbouring units each
+/// hold one of its cells, `None` where neither holds.
+fn line_holders(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> Option<usize> {
+    if holds_whole_lines(positions, lanes, elems, layout, width) {
+        Some(1)
+    } else {
+        shared_line_holders(positions, lanes, elems, layout, width)
+    }
+}
+
+/// `width` where `width` neighbouring units each hold one cell of every line, `None` otherwise.
+fn shared_line_holders(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> Option<usize> {
+    if holds_shared_lines(positions, lanes, elems, layout, width) {
+        Some(width)
+    } else {
+        None
+    }
+}
+
+/// Whether each unit holds every line `width` cells wide of its cells whole, as it lies.
+fn holds_whole_lines(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> bool {
+    let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
+    (0..lanes).all(|lane| {
+        (0..elems).step_by(width).all(|first| {
+            let (row, col) = laid(lane, first);
+            col.is_multiple_of(width) && (0..width).all(|e| laid(lane, first + e) == (row, col + e))
+        })
+    })
+}
+
+/// Whether `width` neighbouring units each hold one cell of every line `width` cells wide.
+fn holds_shared_lines(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+    width: usize,
+) -> bool {
+    let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
+    (0..lanes).step_by(width).all(|lane| {
+        (0..elems).step_by(width).all(|first| {
+            let col = laid(lane, first).1;
+            col.is_multiple_of(width)
+                && (0..width).all(|e| {
+                    let row = laid(lane, first + e).0;
+                    (0..width).all(|p| laid(lane + p, first + e) == (row, col + p))
+                })
+        })
+    })
 }
 
 /// `(row, col)` of a sum as a destination laid out as `layout` holds it.

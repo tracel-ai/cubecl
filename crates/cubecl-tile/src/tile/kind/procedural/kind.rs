@@ -30,209 +30,6 @@ pub struct Procedural {
     space: Space,
 }
 
-#[cube]
-impl Procedural {
-    #[allow(dead_code)] // Reached through its expand, from `new` and `separable`.
-    fn erased(#[comptime] space: Space, recipe: ErasedRecipe) -> Self {
-        let mut origin = Coords::<u32>::new();
-        let mut bound = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..space.rank() {
-            origin.push(0u32.runtime());
-            let dimension = space.dimension_at(p);
-            let extent = comptime!(if space.is_dynamic(dimension) {
-                u32::MAX.runtime()
-            } else {
-                space.runtime_extent_at(p) as u32
-            });
-            bound.push(extent);
-        }
-        let bounded_dimensions = comptime!(Vec::new());
-        Procedural {
-            origin,
-            bound,
-            bounds_check: comptime!(false),
-            bounded_dimensions,
-            normalization: None,
-            recipe,
-            space,
-        }
-    }
-
-    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> Self {
-        let mut origin = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..space.rank() {
-            let dimension = space.dimension_at(p);
-            match comptime!(step.level.tile(dimension)) {
-                Some(tile) => origin.push(
-                    self.origin.at(p)
-                        + step.coord(dimension).cast::<u32>() * comptime!(tile as u32),
-                ),
-                None => origin.push(self.origin.at(p)),
-            }
-        }
-        let bounded_dimensions = comptime!({
-            let mut dimensions = self.bounded_dimensions.clone();
-            for dimension in space.dimensions() {
-                if !space.is_dynamic(dimension)
-                    && step.level.overhangs(space, dimension)
-                    && !dimensions.contains(&dimension)
-                {
-                    dimensions.push(dimension);
-                }
-            }
-            dimensions
-        });
-        Procedural {
-            origin,
-            bound: self.bound.clone(),
-            bounds_check: !bounded_dimensions.is_empty(),
-            bounded_dimensions,
-            normalization: comptime!(self.normalization.clone()),
-            recipe: self.recipe.clone(),
-            space: comptime!(step.level.child(space)),
-        }
-    }
-
-    pub(crate) fn evaluate<T: Numeric>(&self, pos: &Coords<u32>, #[comptime] space: &Space) -> T {
-        let absolute = RecipeCoords::new(&self.origin, pos, space.clone());
-        self.recipe.evaluate::<T>(&absolute)
-    }
-
-    /// This recipe's value at position `position` of slice `slice` of a tile over `space` along its
-    /// innermost dimension, windowed to the same region: the slice unravelled over every other
-    /// dimension of `space`, the position along the innermost, and a dimension `space` does not
-    /// span at zero.
-    pub(crate) fn value_at<T: Numeric>(
-        &self,
-        slice: u32,
-        position: u32,
-        #[comptime] space: &Space,
-    ) -> T {
-        // Where each of this recipe's dimensions reads its coordinate from: the position, a
-        // coordinate of the slice, or nowhere.
-        let (slice_extents, sources) = comptime!({
-            let rank = space.rank();
-            let extents: Vec<usize> = (0..rank - 1).map(|p| space.extent_at(p)).collect();
-            let sources: Vec<Option<usize>> = self
-                .space
-                .dimensions()
-                .map(|dimension| match space.contains(dimension) {
-                    true => Some(space.position(dimension)),
-                    false => None,
-                })
-                .collect();
-            (extents, sources)
-        });
-        let position_at = space.rank() - 1;
-        let slice_coords = Coords::<u32>::constant(slice_extents).unravel(slice);
-        let mut coords = Coords::<u32>::new();
-        // `#[unroll]` needs a range loop.
-        #[allow(clippy::needless_range_loop)]
-        #[unroll]
-        for p in 0..sources.len() {
-            match sources[p] {
-                Some(at) if at == position_at => coords.push(position),
-                Some(at) => coords.push(slice_coords.at(at)),
-                None => coords.push(0u32.runtime()),
-            }
-        }
-        self.evaluate::<T>(&coords, &self.space)
-    }
-
-    pub(crate) fn factorization(&self) -> comptime_type!(Option<usize>) {
-        self.recipe.factorization()
-    }
-
-    /// The identity this source is everywhere, where it is one ([`zero`](Self::zero),
-    /// [`one`](Self::one)).
-    fn identity(&self) -> comptime_type!(Option<Identity>) {
-        self.recipe.identity()
-    }
-
-    /// Whether this source is zero everywhere ([`zero`](Self::zero)).
-    pub(crate) fn is_zero(&self) -> comptime_type!(bool) {
-        let identity = self.identity();
-        comptime!(identity == Some(Identity::Zero))
-    }
-
-    #[allow(dead_code)] // Reached through its expand, from [`Tile::factor_dependencies`].
-    pub(crate) fn factor_reads(
-        &self,
-        #[comptime] factor: usize,
-        #[comptime] dimension: Dimension,
-    ) -> comptime_type!(bool) {
-        self.recipe.factor_reads(factor, dimension)
-    }
-
-    pub(crate) fn read_factor_at<T: Numeric>(
-        &self,
-        pos: &CoordsDyn,
-        #[comptime] factor: usize,
-        #[comptime] space: &Space,
-    ) -> T {
-        let mut coords = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..space.rank() {
-            coords.push(pos[p]);
-        }
-        let absolute = RecipeCoords::new(&self.origin, &coords, space.clone());
-        self.recipe.factor::<T>(&absolute, factor)
-    }
-
-    /// Whether `pos` remains inside the original procedural box along `dimension`.
-    pub(crate) fn dimension_in_bounds(
-        &self,
-        pos: &CoordsDyn,
-        #[comptime] dimension: Dimension,
-    ) -> bool {
-        if comptime!(self.bounded_dimensions.contains(&dimension) && self.space.contains(dimension))
-        {
-            self.lands_at(pos, comptime!(self.space.position(dimension)))
-        } else {
-            true.runtime()
-        }
-    }
-
-    /// Evaluate with the static partial-tile mask; dynamic dimensions are unmasked.
-    pub(crate) fn read_masked<T: Numeric>(
-        &self,
-        pos: &Coords<u32>,
-        #[comptime] space: &Space,
-    ) -> T {
-        if comptime!(self.bounds_check) && !self.is_in_bounds(pos) {
-            T::from_int(0)
-        } else {
-            self.evaluate::<T>(pos, space)
-        }
-    }
-
-    #[allow(dead_code)] // Reached through its expand, from the `ViewOperationsExpand` impl below.
-    fn read_at<T: Numeric>(&self, pos: &CoordsDyn, #[comptime] space: &Space) -> T {
-        let mut coords = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..space.rank() {
-            coords.push(pos[p]);
-        }
-        self.evaluate::<T>(&coords, space)
-    }
-
-    /// Whether `pos` remains inside the original procedural box at position `p` of its space.
-    fn lands_at(&self, pos: &CoordsDyn, #[comptime] p: usize) -> bool {
-        self.origin.at(p) + pos[p] < self.bound.at(p)
-    }
-
-    fn is_in_bounds(&self, pos: &Coords<u32>) -> bool {
-        let mut in_bounds = true;
-        #[unroll]
-        for p in 0..comptime!(self.space.rank()) {
-            in_bounds = in_bounds && self.origin.at(p) + pos.at(p) < self.bound.at(p);
-        }
-        in_bounds
-    }
-}
-
 impl Vectorized for Procedural {}
 
 impl VectorizedExpand for ProceduralExpand {
@@ -355,12 +152,6 @@ impl Procedural {
         )
     }
 
-    /// A tile that is one everywhere, along no dimension ([`one`](Self::one)).
-    #[allow(dead_code)] // Reached through its expand, from [`Tile::factor`].
-    pub(crate) fn one_tile() -> Tile {
-        Procedural::one::<f32>(comptime!(Space::new(&[]))).tile::<f32>()
-    }
-
     /// This source as a tile at the root of `partitioning`, windowed by its regions like an
     /// operand bound to it: its space must be the partitioning's, or some of its dimensions.
     pub fn tile_in<T: Numeric>(self, partitioning: &Partitioning) -> Tile {
@@ -452,12 +243,216 @@ impl Procedural {
     }
 }
 
-impl ProceduralExpand {
-    /// Whether this source is `identity` everywhere, and says so.
-    pub(crate) fn states(&self, identity: Identity) -> bool {
-        self.recipe.identity() == Some(identity)
+#[cube]
+impl Procedural {
+    #[allow(dead_code)] // Reached through its expand, from `new` and `separable`.
+    fn erased(#[comptime] space: Space, recipe: ErasedRecipe) -> Self {
+        let mut origin = Coords::<u32>::new();
+        let mut bound = Coords::<u32>::new();
+        #[unroll]
+        for p in 0..space.rank() {
+            origin.push(0u32.runtime());
+            let dimension = space.dimension_at(p);
+            let extent = comptime!(if space.is_dynamic(dimension) {
+                u32::MAX.runtime()
+            } else {
+                space.runtime_extent_at(p) as u32
+            });
+            bound.push(extent);
+        }
+        let bounded_dimensions = comptime!(Vec::new());
+        Procedural {
+            origin,
+            bound,
+            bounds_check: comptime!(false),
+            bounded_dimensions,
+            normalization: None,
+            recipe,
+            space,
+        }
     }
 
+    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> Self {
+        let mut origin = Coords::<u32>::new();
+        #[unroll]
+        for p in 0..space.rank() {
+            let dimension = space.dimension_at(p);
+            match comptime!(step.level.tile(dimension)) {
+                Some(tile) => origin.push(
+                    self.origin.at(p)
+                        + step.coord(dimension).cast::<u32>() * comptime!(tile as u32),
+                ),
+                None => origin.push(self.origin.at(p)),
+            }
+        }
+        let bounded_dimensions = comptime!({
+            let mut dimensions = self.bounded_dimensions.clone();
+            for dimension in space.dimensions() {
+                if !space.is_dynamic(dimension)
+                    && step.level.overhangs(space, dimension)
+                    && !dimensions.contains(&dimension)
+                {
+                    dimensions.push(dimension);
+                }
+            }
+            dimensions
+        });
+        Procedural {
+            origin,
+            bound: self.bound.clone(),
+            bounds_check: !bounded_dimensions.is_empty(),
+            bounded_dimensions,
+            normalization: comptime!(self.normalization.clone()),
+            recipe: self.recipe.clone(),
+            space: comptime!(step.level.child(space)),
+        }
+    }
+
+    pub(crate) fn evaluate<T: Numeric>(&self, pos: &Coords<u32>, #[comptime] space: &Space) -> T {
+        let absolute = RecipeCoords::new(&self.origin, pos, space.clone());
+        self.recipe.evaluate::<T>(&absolute)
+    }
+
+    /// This recipe's value at position `position` of slice `slice` of a tile over `space` along its
+    /// innermost dimension, windowed to the same region: the slice unravelled over every other
+    /// dimension of `space`, the position along the innermost, and a dimension `space` does not
+    /// span at zero.
+    pub(crate) fn value_at<T: Numeric>(
+        &self,
+        slice: u32,
+        position: u32,
+        #[comptime] space: &Space,
+    ) -> T {
+        // Where each of this recipe's dimensions reads its coordinate from: the position, a
+        // coordinate of the slice, or nowhere.
+        let (slice_extents, sources) = comptime!({
+            let rank = space.rank();
+            let extents: Vec<usize> = (0..rank - 1).map(|p| space.extent_at(p)).collect();
+            let sources: Vec<Option<usize>> = self
+                .space
+                .dimensions()
+                .map(|dimension| position_in(space, dimension))
+                .collect();
+            (extents, sources)
+        });
+        let position_at = space.rank() - 1;
+        let slice_coords = Coords::<u32>::constant(slice_extents).unravel(slice);
+        let mut coords = Coords::<u32>::new();
+        // `#[unroll]` needs a range loop.
+        #[allow(clippy::needless_range_loop)]
+        #[unroll]
+        for p in 0..sources.len() {
+            match sources[p] {
+                Some(at) if at == position_at => coords.push(position),
+                Some(at) => coords.push(slice_coords.at(at)),
+                None => coords.push(0u32.runtime()),
+            }
+        }
+        self.evaluate::<T>(&coords, &self.space)
+    }
+
+    pub(crate) fn factorization(&self) -> comptime_type!(Option<usize>) {
+        self.recipe.factorization()
+    }
+
+    /// The identity this source is everywhere, where it is one ([`zero`](Self::zero),
+    /// [`one`](Self::one)).
+    fn identity(&self) -> comptime_type!(Option<Identity>) {
+        self.recipe.identity()
+    }
+
+    /// Whether this source is zero everywhere ([`zero`](Self::zero)).
+    pub(crate) fn is_zero(&self) -> comptime_type!(bool) {
+        let identity = self.identity();
+        comptime!(identity == Some(Identity::Zero))
+    }
+
+    #[allow(dead_code)] // Reached through its expand, from [`Tile::factor_dependencies`].
+    pub(crate) fn factor_reads(
+        &self,
+        #[comptime] factor: usize,
+        #[comptime] dimension: Dimension,
+    ) -> comptime_type!(bool) {
+        self.recipe.factor_reads(factor, dimension)
+    }
+
+    pub(crate) fn read_factor_at<T: Numeric>(
+        &self,
+        pos: &CoordsDyn,
+        #[comptime] factor: usize,
+        #[comptime] space: &Space,
+    ) -> T {
+        let mut coords = Coords::<u32>::new();
+        #[unroll]
+        for p in 0..space.rank() {
+            coords.push(pos[p]);
+        }
+        let absolute = RecipeCoords::new(&self.origin, &coords, space.clone());
+        self.recipe.factor::<T>(&absolute, factor)
+    }
+
+    /// Whether `pos` remains inside the original procedural box along `dimension`.
+    pub(crate) fn dimension_in_bounds(
+        &self,
+        pos: &CoordsDyn,
+        #[comptime] dimension: Dimension,
+    ) -> bool {
+        if comptime!(self.bounded_dimensions.contains(&dimension) && self.space.contains(dimension))
+        {
+            self.lands_at(pos, comptime!(self.space.position(dimension)))
+        } else {
+            true.runtime()
+        }
+    }
+
+    /// Evaluate with the static partial-tile mask; dynamic dimensions are unmasked.
+    pub(crate) fn read_masked<T: Numeric>(
+        &self,
+        pos: &Coords<u32>,
+        #[comptime] space: &Space,
+    ) -> T {
+        if comptime!(self.bounds_check) && !self.is_in_bounds(pos) {
+            T::from_int(0)
+        } else {
+            self.evaluate::<T>(pos, space)
+        }
+    }
+
+    #[allow(dead_code)] // Reached through its expand, from the `ViewOperationsExpand` impl below.
+    fn read_at<T: Numeric>(&self, pos: &CoordsDyn, #[comptime] space: &Space) -> T {
+        let mut coords = Coords::<u32>::new();
+        #[unroll]
+        for p in 0..space.rank() {
+            coords.push(pos[p]);
+        }
+        self.evaluate::<T>(&coords, space)
+    }
+
+    /// Whether `pos` remains inside the original procedural box at position `p` of its space.
+    fn lands_at(&self, pos: &CoordsDyn, #[comptime] p: usize) -> bool {
+        self.origin.at(p) + pos[p] < self.bound.at(p)
+    }
+
+    fn is_in_bounds(&self, pos: &Coords<u32>) -> bool {
+        let mut in_bounds = true;
+        #[unroll]
+        for p in 0..comptime!(self.space.rank()) {
+            in_bounds = in_bounds && self.origin.at(p) + pos.at(p) < self.bound.at(p);
+        }
+        in_bounds
+    }
+}
+
+#[cube]
+impl Procedural {
+    /// A tile that is one everywhere, along no dimension ([`one`](Self::one)).
+    #[allow(dead_code)] // Reached through its expand, from [`Tile::factor`].
+    pub(crate) fn one_tile() -> Tile {
+        Procedural::one::<f32>(comptime!(Space::new(&[]))).tile::<f32>()
+    }
+}
+
+impl ProceduralExpand {
     pub fn __expand_normalized_method(
         mut self,
         scope: &Scope,
@@ -470,6 +465,13 @@ impl ProceduralExpand {
         );
         self.normalization = Some(Normalization::new(taps, guard, self.space.clone()));
         self
+    }
+}
+
+impl ProceduralExpand {
+    /// Whether this source is `identity` everywhere, and says so.
+    pub(crate) fn states(&self, identity: Identity) -> bool {
+        self.recipe.identity() == Some(identity)
     }
 }
 
@@ -491,6 +493,15 @@ impl ProceduralExpand {
 
     pub(crate) fn normalization(&self) -> &Option<Normalization> {
         &self.normalization
+    }
+}
+
+/// Where `space` holds `dimension`, or `None` where it omits it.
+fn position_in(space: &Space, dimension: Dimension) -> Option<usize> {
+    if space.contains(dimension) {
+        Some(space.position(dimension))
+    } else {
+        None
     }
 }
 
