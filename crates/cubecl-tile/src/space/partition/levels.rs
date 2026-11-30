@@ -409,7 +409,9 @@ impl Levels {
         );
         self.build().remove(0)
     }
+}
 
+impl Levels {
     /// State a level of `counts` of the level below, then grow each dimension by its count.
     fn state(mut self, coverage: Coverage, counts: &[(Dimension, usize)]) -> Self {
         let tiles = counts

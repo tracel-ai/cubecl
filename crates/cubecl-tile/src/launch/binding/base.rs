@@ -49,38 +49,6 @@ pub struct Arg<'a, S> {
 }
 
 impl<'a> Arg<'a, Unlabelled> {
-    pub(crate) fn bound(launch: &'a Launcher, binding: TensorBinding, element: ElemType) -> Self {
-        let geometry = Geometry::from(&binding);
-        Self::over(launch, Some((binding, element)), geometry)
-    }
-
-    pub(crate) fn unbound(launch: &'a Launcher, geometry: &Geometry) -> Self {
-        Self::over(launch, None, geometry.clone())
-    }
-
-    fn over(
-        launch: &'a Launcher,
-        binding: Option<(TensorBinding, ElemType)>,
-        geometry: Geometry,
-    ) -> Self {
-        Arg {
-            data: ArgData {
-                launch,
-                binding,
-                geometry,
-                dimensions: &[],
-                batches: &[],
-                projection: None,
-                width: 1,
-                boundary: None,
-                packing: Packing::Plain,
-                delivery: Delivery::SyncPerUnit,
-                in_stride_order: false,
-            },
-            _state: PhantomData,
-        }
-    }
-
     /// The dimensions the operand's trailing buffer axes carry.
     pub fn dimensions(mut self, dimensions: &'a [Dimension]) -> Arg<'a, Labelled> {
         self.data.dimensions = dimensions;
@@ -92,13 +60,6 @@ impl<'a> Arg<'a, Unlabelled> {
     pub fn gathered(mut self, projection: Projection) -> Arg<'a, Labelled> {
         self.data.projection = Some(projection);
         self.labelled()
-    }
-
-    fn labelled(self) -> Arg<'a, Labelled> {
-        Arg {
-            data: self.data,
-            _state: PhantomData,
-        }
     }
 }
 
@@ -183,7 +144,50 @@ impl<'a> Arg<'a, Labelled> {
             geometry,
         })
     }
+}
 
+impl<'a> Arg<'a, Unlabelled> {
+    pub(crate) fn bound(launch: &'a Launcher, binding: TensorBinding, element: ElemType) -> Self {
+        let geometry = Geometry::from(&binding);
+        Self::over(launch, Some((binding, element)), geometry)
+    }
+
+    pub(crate) fn unbound(launch: &'a Launcher, geometry: &Geometry) -> Self {
+        Self::over(launch, None, geometry.clone())
+    }
+
+    fn over(
+        launch: &'a Launcher,
+        binding: Option<(TensorBinding, ElemType)>,
+        geometry: Geometry,
+    ) -> Self {
+        Arg {
+            data: ArgData {
+                launch,
+                binding,
+                geometry,
+                dimensions: &[],
+                batches: &[],
+                projection: None,
+                width: 1,
+                boundary: None,
+                packing: Packing::Plain,
+                delivery: Delivery::SyncPerUnit,
+                in_stride_order: false,
+            },
+            _state: PhantomData,
+        }
+    }
+
+    fn labelled(self) -> Arg<'a, Labelled> {
+        Arg {
+            data: self.data,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<'a> Arg<'a, Labelled> {
     /// The derivation both builds share, looked up where an earlier launch already made it
     /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address.
     fn realize(self) -> Result<(Bound, Geometry), Decline> {
@@ -478,6 +482,25 @@ impl Bound {
     pub fn bound_width(&self) -> usize {
         self.spec.packing().physical(self.vector_size).max(1)
     }
+
+    /// This operand as an [`Output::Tensor`](crate::launch::Output::Tensor): read and replaced.
+    pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
+        output::output::<E>(self)
+    }
+
+    /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic); the buffer must arrive holding zero, since it only
+    /// ever adds.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
+        output::atomic::<E>(self)
+    }
 }
 
 /// [`Bound::tensor`].
@@ -506,40 +529,6 @@ fn launch_arg(this: Bound) -> TileTensorLaunch {
         }
     }
 }
-
-impl Bound {
-    /// This operand as an [`Output::Tensor`](crate::launch::Output::Tensor): read and replaced.
-    pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
-        output::output::<E>(self)
-    }
-
-    /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic); the buffer must arrive holding zero, since it only
-    /// ever adds.
-    ///
-    /// # Assumptions
-    ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
-    ///
-    /// # Panics
-    ///
-    /// Where its Assumption is broken.
-    pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
-        output::atomic::<E>(self)
-    }
-}
-
-/// What [`build_spec`](Arg::build_spec) settles for an operand with no tensor to bind.
-#[derive(Clone)]
-pub struct Unbound {
-    pub spec: TileSpec,
-    /// Served width (values per line).
-    pub vector_size: usize,
-    pub geometry: Geometry,
-}
-
-/// One level's window along an operand's dimensions, in their order: the extent the launch cuts
-/// each dimension to, and whether the kernel hands it down dynamic.
-type LevelWindow = SmallVec<[(Extent, bool); Space::MAX_RANK]>;
 
 /// [`Bound::with_boundaries`].
 fn added_boundaries(mut bound: Bound, boundaries: &[Option<Boundary>]) -> Result<Bound, Decline> {
@@ -577,3 +566,16 @@ fn added_boundaries(mut bound: Bound, boundaries: &[Option<Boundary>]) -> Result
     bound.spec = spec;
     Ok(bound)
 }
+
+/// What [`build_spec`](Arg::build_spec) settles for an operand with no tensor to bind.
+#[derive(Clone)]
+pub struct Unbound {
+    pub spec: TileSpec,
+    /// Served width (values per line).
+    pub vector_size: usize,
+    pub geometry: Geometry,
+}
+
+/// One level's window along an operand's dimensions, in their order: the extent the launch cuts
+/// each dimension to, and whether the kernel hands it down dynamic.
+type LevelWindow = SmallVec<[(Extent, bool); Space::MAX_RANK]>;

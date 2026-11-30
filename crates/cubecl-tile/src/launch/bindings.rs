@@ -9,7 +9,7 @@ use cubecl::{prelude::*, zspace::Tiling};
 
 use crate::launch::{BoundaryPolicy, Decline, Delivery, Grid};
 use crate::{
-    Dimension, Geometry, Launcher, Level, Monoid, Partitioning, Projection, Space, TileSpec,
+    Dimension, Geometry, Launcher, Level, Monoid, Partitioning, Projection, Space,
     kind::{Boundary, Field, Storage},
     layout::{Divisor, Offset, PhysicalAxisMap, Scale, StorageLevels, VectorTile},
 };
