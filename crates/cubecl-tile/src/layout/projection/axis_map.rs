@@ -188,6 +188,10 @@ impl PhysicalAxisMap {
     /// One axis cut into blocks, stated in extents, coarsest first:
     /// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`.
     ///
+    /// # Assumptions
+    ///
+    /// `extents` names at least one dimension, each at least one wide.
+    ///
     /// # Panics
     ///
     /// On no extents, or an extent of zero.

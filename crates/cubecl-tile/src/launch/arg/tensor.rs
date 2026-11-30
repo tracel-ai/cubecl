@@ -46,7 +46,12 @@ use crate::*;
 /// windows ([`TileTensorLaunch::indexed`]), a routed product's experts or a pool's pages. A kernel
 /// serves every operand the same way, with [`tile`](TileTensor::tile).
 ///
-/// # Read and written operands
+/// # Assumptions
+///
+/// A kernel reads [`lines`](Self::lines) at the element the buffer holds and the width it is
+/// bound at.
+///
+/// # Guarantees
 ///
 /// A kernel writes an operand only through a tile served by [`tile_mut`](TileTensor::tile_mut),
 /// which takes the operand by `&mut`; a tile served by [`tile`](TileTensor::tile) is read-only,
@@ -82,9 +87,12 @@ impl TileTensor<'_> {
         unexpanded!()
     }
 
-    /// The buffer as lines of `V` of `E`, which must be the element it holds and the width it is
-    /// bound at: what a write that adds into a line reads and writes it as. A launch that bound
-    /// the buffer at another element is refused as the kernel expands.
+    /// The buffer as lines of `V` of `E`: what a write that adds into a line reads and writes it
+    /// as.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the type's Assumption is broken.
     pub fn lines<E: Numeric, V: Size>(&self) -> &Tensor<Vector<E, V>> {
         unexpanded!()
     }

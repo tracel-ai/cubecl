@@ -54,6 +54,11 @@ impl LhsVectorDimension {
     /// The placement of an lhs vectorized `lw` wide in a contraction of `lhs` and `rhs` into `acc`,
     /// or the [`Decline`] saying why the dimension it lies along cannot be served. A one-wide
     /// vector has no direction and reads as a contracted step.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::LhsVectorNotServed`] where the dimension the vector lies along is neither
+    /// contracted nor one the instruction reads lines of.
     pub fn of(lhs: &Space, rhs: &Space, acc: &Space, lw: usize) -> Result<Self, Decline> {
         if lw == 1 {
             return Ok(LhsVectorDimension::Contracted);

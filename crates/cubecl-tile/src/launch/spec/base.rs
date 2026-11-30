@@ -17,9 +17,6 @@ use crate::{Delivery, Issuer};
 /// delivery, packed values read no monoid's identity past their edge, and its delivery moves a
 /// tensor's lines, not a tensor map's box.
 ///
-/// # Guarantees
-///
-/// It is checked exactly where one of its boundary modes is.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TileSpec {
     /// How this operand's dimensions address its buffer's physical ones.

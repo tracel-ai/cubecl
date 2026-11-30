@@ -44,6 +44,10 @@ impl CubeOrder {
     /// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
     /// of `step_length` elements each; the last strip is ragged.
     ///
+    /// # Assumptions
+    ///
+    /// `step_length` is at least one.
+    ///
     /// # Panics
     ///
     /// As the kernel expands, where `step_length` is zero.

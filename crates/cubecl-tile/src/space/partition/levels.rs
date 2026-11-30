@@ -53,11 +53,20 @@ enum Takes {
 ///
 /// # Assumptions
 ///
-/// Every count, and every number of cubes or planes a level is dealt to, is at least one. A
-/// modifier ([`across`](Self::across), [`ordered`](Self::ordered), [`shared_by`](Self::shared_by),
-/// [`batches`](Self::batches), [`filled_by`](Self::filled_by), [`interleaved`](Self::interleaved),
-/// [`reversed`](Self::reversed)) follows the level it modifies, and `across` and `ordered` follow a
-/// cube level.
+/// - Every count, and every number of cubes or planes a level is dealt to, is at least one.
+/// - No level states a count of a dimension a level below it took whole, and a cube level names
+///   such a dimension again only to distribute it with [`across`](Self::across).
+/// - A modifier ([`across`](Self::across), [`ordered`](Self::ordered),
+///   [`shared_by`](Self::shared_by), [`batches`](Self::batches), [`filled_by`](Self::filled_by),
+///   [`interleaved`](Self::interleaved), [`reversed`](Self::reversed)) follows a stated level, and
+///   `across` and `ordered` follow a cube level naming the dimension.
+/// - A cube level names at most three dimensions; one stated above another sits over a cube level
+///   of at most two dimensions and no batches.
+/// - A level spanning the launch ([`launch_planes`](Self::launch_planes),
+///   [`launch_units`](Self::launch_units)) is the outermost, reopens no dimension and is not
+///   interleaved, shared, filled or batched.
+/// - Plane groups are dealt by one level of more than one plane, beside no level of single planes.
+/// - [`level`](Self::level) is called on exactly one stated level.
 ///
 /// # Guarantees
 ///
@@ -87,7 +96,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where a count is zero.
+    /// Where a count is zero, breaking the type's first Assumption.
     pub fn walk(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Walk, counts)
     }
@@ -101,12 +110,16 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where a count is zero.
+    /// Where a count is zero, breaking the type's first Assumption.
     pub fn units(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Distribute(ComputeScope::Unit), counts)
     }
 
     /// This many of the level below, taken in turns by however many units the launch runs.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn units_distributed(mut self, dimension: Dimension, count: usize) -> Self {
         let tiles = vec![(dimension, self.size(dimension), count)];
         let mut stated = StatedLevel::new(
@@ -124,7 +137,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where a count is zero.
+    /// Where a count is zero, breaking the type's first Assumption.
     pub fn planes(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Distribute(ComputeScope::Plane), counts)
     }
@@ -171,6 +184,10 @@ impl Levels {
     /// dimensions, then its box of the level below inside it. A table keyed by these dimensions is
     /// read there, so a run it places along a dimension the level below cuts is placed before that
     /// cut.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn cubes(mut self, dimensions: &[Dimension]) -> Self {
         assert!(
             dimensions.len() <= 3,
@@ -197,6 +214,10 @@ impl Levels {
     /// `order`: the outermost level of a partitioning with no cube level. A plane routine's planes
     /// share nothing, so which cube a plane sits in is the launch's grouping, not a level of the
     /// partitioning; the order sets the cubes' size ([`PlaneOrder::planes_per_cube`]).
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn launch_planes(mut self, dimensions: &[Dimension], order: PlaneOrder) -> Self {
         self = self.every(Coverage::Distribute(ComputeScope::Plane), dimensions);
         let stated = self.last("launch_planes");
@@ -213,6 +234,10 @@ impl Levels {
     /// in cubes of `cube`: the outermost level of a partitioning with no cube or plane level. A
     /// unit routine's units share nothing, so which cube or plane a unit sits in is the launch's
     /// grouping, not a level of the partitioning, and `for unit in &partitioning` walks them.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn launch_units(mut self, dimensions: &[Dimension], cube: UnitCube) -> Self {
         self = self.every(Coverage::Distribute(ComputeScope::Unit), dimensions);
         let stated = self.last("launch_units");
@@ -265,6 +290,10 @@ impl Levels {
     }
 
     /// The order the cube level just stated distributes its boxes to the grid.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn ordered(mut self, order: CubeOrder) -> Self {
         let stated = self.last("ordered");
         assert!(
@@ -277,12 +306,20 @@ impl Levels {
     }
 
     /// This walk's stages are filled by `n` extra planes that take no tile.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn filled_by(mut self, n: usize) -> Self {
         self.last("filled_by").fillers = n;
         self
     }
 
     /// Batch dimensions this cube level hands out one of.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn batches(mut self, dimensions: &[Dimension]) -> Self {
         let sized = self.sized(dimensions);
         self.last("batches").batches.extend(sized);
@@ -290,6 +327,10 @@ impl Levels {
     }
 
     /// The workers of the level just stated take `dimension`'s tiles in turns rather than in runs.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn interleaved(mut self, dimension: Dimension) -> Self {
         self.last("interleaved").interleaved.push(dimension);
         self
@@ -299,12 +340,20 @@ impl Levels {
     /// `dimension`'s tiles from the last to the first: the first workers launched take the last
     /// tiles. Where the later tiles hold more work, the heaviest start first and the light ones
     /// fill in behind them.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn reversed(mut self, dimension: Dimension) -> Self {
         self.last("reversed").reversed.push(dimension);
         self
     }
 
     /// The levels, outermost first.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn build(self) -> Vec<Level> {
         for stated in &self.stated {
             for &dimension in &stated.reopened {
@@ -338,7 +387,11 @@ impl Levels {
         self.stated.iter().rev().map(StatedLevel::level).collect()
     }
 
-    /// The single level this tiling states. Panics if it states several.
+    /// The single level this tiling states.
+    ///
+    /// # Panics
+    ///
+    /// Where one of the type's Assumptions is broken.
     pub fn level(self) -> Level {
         assert!(
             self.stated.len() == 1,

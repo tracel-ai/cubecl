@@ -102,6 +102,13 @@ impl Launcher {
 
     /// `partitioning` over `concrete`'s real extents, on `grid`, or the [`Decline`] saying why the
     /// device cannot run it.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::GridNotReadOffLevels`] where `grid` reads the grid off levels whose planes are
+    /// neither one unit nor the device's plane wide, a decline of
+    /// [`spawnable`](Self::spawnable) for a grid the device cannot spawn, and
+    /// [`Decline::FillersWithoutBarriers`] for filler planes on a device with no barrier.
     pub fn new(
         client: &Client,
         partitioning: Partitioning,
@@ -156,6 +163,10 @@ impl Launcher {
     /// This launch, each cube holding `bytes` of shared memory, or the [`Decline`] saying the
     /// device gives one less: what the device gives a cube, less what it reserves for cube-scoped
     /// matrices.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::SharedMemoryPastDevice`] past what the device gives.
     pub fn holding(self, bytes: usize) -> Result<Self, Decline> {
         let hardware = &self.client.properties().hardware;
         let most = hardware

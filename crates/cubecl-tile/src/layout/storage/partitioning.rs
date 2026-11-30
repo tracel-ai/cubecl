@@ -273,6 +273,12 @@ impl StoragePartitioning {
     /// For a folded broadcast, the retained [`order`](Self::order) must contain exactly the
     /// requested dimensions, each once, or this returns [`Decline::StorageOrderUnmatched`].
     /// Successful materialization uses the full requested extents.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::StorageOrderUnmatched`] as said above, [`Decline::StoredTileUnwhole`] where a
+    /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
+    /// the pieces cannot be recorded as a tiling.
     pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
         let dimensions: SmallVec<[Dimension; Space::MAX_RANK]> =
             extents.iter().map(|&(dimension, _)| dimension).collect();

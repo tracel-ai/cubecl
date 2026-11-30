@@ -136,6 +136,10 @@ impl TmaTerm {
 
     /// This term over `divisor`: a position the box's origin only ever takes at multiples of it.
     ///
+    /// # Assumptions
+    ///
+    /// `divisor` is at least one.
+    ///
     /// # Panics
     ///
     /// Where `divisor` is zero.

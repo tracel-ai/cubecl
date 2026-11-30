@@ -15,7 +15,7 @@ pub struct AffineCoordinate<T: Numeric> {
 
 #[cube]
 impl<T: Numeric> AffineCoordinate<T> {
-    /// `offset + coefficient * coordinate[dimension]`.
+    /// The term along `dimension`, its coordinate scaled by `coefficient` and moved by `offset`.
     pub fn along(#[comptime] dimension: Dimension, offset: T, coefficient: T) -> Self {
         AffineCoordinate::<T> {
             offset,

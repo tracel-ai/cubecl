@@ -11,7 +11,7 @@ pub struct Sum<A: CubeType, B: CubeType> {
 
 #[cube]
 impl<A: CubeType, B: CubeType> Sum<A, B> {
-    /// The recipe evaluating to `lhs`'s value plus `rhs`'s.
+    /// `lhs` plus `rhs`, each evaluated at the same coordinates.
     pub fn of(lhs: A, rhs: B) -> Self {
         Sum::<A, B> { lhs, rhs }
     }

@@ -398,13 +398,17 @@ impl Bound {
     /// [`TileTensorLaunch::indexed`] states it, so a destination that serves the operand serves
     /// the indexed one. [`spec`](Self::spec) is then the spec the indexed launch compiles with.
     ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor that no table places yet.
+    ///
     /// # Errors
     ///
     /// As [`TileTensorLaunch::indexed`].
     ///
     /// # Panics
     ///
-    /// For an operand built over geometry alone, or one a table already places.
+    /// Where its Assumption is broken.
     pub fn indexed(self, table: TileTensorLaunch, indexing: Indexing) -> Result<Self, Decline> {
         let vector_size = self.vector_size;
         let launch = self.arg().indexed(table, indexing)?;
