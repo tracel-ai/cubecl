@@ -649,10 +649,10 @@ mod tests {
             .walk_every(&[K])
             .build();
         let keys = Space::new(&[(K, 20)]);
-        assert!(levels[0].overhangs(&keys, K));
+        assert!(levels[0].overhangs(&keys, &keys, K));
         let page = levels[0].child(&keys);
         assert_eq!(page.extent(K), 16);
-        assert!(!levels[1].overhangs(&page, K));
+        assert!(!levels[1].overhangs(&page, &page, K));
     }
 
     /// Every level's tile is the product of what was stated below it.
@@ -833,10 +833,10 @@ mod tests {
         assert_eq!(levels[2].count(M), Some(Count::Stated(3)));
         // Only the top every-level can overhang.
         let space = Space::new(&[(M, 100)]);
-        assert!(levels[0].overhangs(&space, M));
+        assert!(levels[0].overhangs(&space, &space, M));
         let cube = levels[0].child(&space);
-        assert!(!levels[1].overhangs(&cube, M));
-        assert!(!levels[2].overhangs(&levels[1].child(&cube), M));
+        assert!(!levels[1].overhangs(&cube, &cube, M));
+        assert!(!levels[2].overhangs(&levels[1].child(&cube), &levels[1].child(&cube), M));
     }
 
     /// Walking every tile is not walking one.

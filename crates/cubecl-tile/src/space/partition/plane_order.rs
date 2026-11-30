@@ -337,4 +337,31 @@ mod tests {
             (1000, 1, 1)
         );
     }
+
+    /// A box projected off the launch's space, lacking a dimension the level cuts, is asked about
+    /// the dimensions it has: the spare blocks land past `M`, and the missing `N` is never
+    /// consulted.
+    #[test]
+    fn a_box_lacking_a_cut_dimension_is_asked_over_the_launch() {
+        const M: Dimension = Dimension(1);
+        let launch = Space::new(&[(N, 4), (M, 4)]);
+        let levels = Levels::leaf(&[(N, 1), (M, 1)])
+            .launch_planes(&[N, M], PlaneOrder::new(&[], CubeOrder::RowMajor))
+            .build();
+        let rows_only = Space::new(&[(M, 4)]);
+        assert!(!levels[0].overhangs(&launch, &rows_only, M));
+    }
+
+    /// Spare planes the launch spawns past `M` are reported on a box that holds only `M`, even
+    /// though that box alone counts no spare block: a block count with no exact grid divisor.
+    #[test]
+    fn a_launch_with_spare_planes_overhangs_a_box_lacking_the_other_dimension() {
+        const M: Dimension = Dimension(1);
+        let launch = Space::new(&[(N, 65_537), (M, 2)]);
+        let levels = Levels::leaf(&[(N, 1), (M, 1)])
+            .launch_planes(&[N, M], PlaneOrder::new(&[], CubeOrder::RowMajor))
+            .build();
+        let rows_only = Space::new(&[(M, 2)]);
+        assert!(levels[0].overhangs(&launch, &rows_only, M));
+    }
 }

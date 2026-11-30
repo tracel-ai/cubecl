@@ -774,7 +774,14 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
         rank,
     ));
     let paged = comptime!(this.layout().paging.is_some());
-    let cut = comptime!(level_cut(edges, paged, &step.level, space, rank));
+    let cut = comptime!(level_cut(
+        edges,
+        paged,
+        &step.level,
+        &step.space,
+        space,
+        rank
+    ));
     descended_to(this, step, space, origin, extent, advances, map, cut)
 }
 
@@ -1503,22 +1510,25 @@ fn shifted_cut_unless_paged(paged: bool) -> WindowCut {
     WindowCut::Shifted
 }
 
-/// The cut of a direct window to the tile `level` makes of `space`, `edges` along each of its
-/// `rank` axes: nested where it is `paged` and every tile lies inside the window it is cut from.
+/// The cut of a direct window to the tile `level`, launched over `launch`, makes of `space`,
+/// `edges` along each of its `rank` axes: nested where it is `paged` and every tile lies inside the
+/// window it is cut from.
 fn level_cut(
     edges: Vec<Option<usize>>,
     paged: bool,
     level: &Level,
+    launch: &Space,
     space: &Space,
     rank: usize,
 ) -> WindowCut {
-    // `space` is the box being cut: a level that does not overhang it keeps its tiles inside it.
+    // `space` is the box being cut, and may lack a dimension the level cuts: the level's planes
+    // are asked over `launch`.
     let nested = paged
         && (0..rank).all(|p| {
             let dimension = space.dimension_at(p);
             edges[p].is_none()
                 || (matches!(space.extent_raw(dimension), Extent::Static(_))
-                    && !level.overhangs(space, dimension))
+                    && !level.overhangs(launch, space, dimension))
         });
     WindowCut::Level { edges, nested }
 }
