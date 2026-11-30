@@ -226,54 +226,18 @@ impl<'a> Arg<'a, Labelled> {
         let data = &self.data;
         let launch = data.launch;
         let width = data.width;
-        let stated = data.projection.is_some() || stored.is_tiled();
-        let (geometry, dimensions) = match data.in_stride_order {
-            true if stated => return Err(Decline::StrideOrderOfAStatedLayout),
-            true if data.geometry.rank() < data.dimensions.len() => {
-                return Err(Decline::RankBelowLabels {
-                    rank: data.geometry.rank(),
-                    block: data.dimensions.len(),
-                });
-            }
-            true => data.geometry.clone().in_stride_order(data.dimensions),
-            false => (data.geometry.clone(), data.dimensions.to_vec()),
-        };
+        let (geometry, dimensions) = self.ordered(stored)?;
         let (storage, stored_tiles) = self.storage(&geometry, &dimensions)?;
-        let labels = match data.projection.clone() {
-            Some(projection) => Labels::stated(
-                &geometry,
-                launch,
-                projection,
-                &dimensions,
-                data.batches,
-                stored,
-            )?,
-            None => Labels::new(&geometry, &dimensions, data.batches)?,
-        };
         let Labels {
             geometry,
             projection,
             addressed,
-        } = labels;
-        if data.projection.is_some() && !stored.is_tiled() {
-            projection.dimensions_in_axis_order(width)?;
-        }
-        projection.validate(width)?;
-        // A stated width is checked here: `stride / width` would truncate silently. A line runs
-        // along the innermost axis's dimension; a buffer with no labelled axis has none.
-        let labels = projection.dense_labels();
-        let served = match labels.last() {
-            Some(&dimension) => VectorTile::new(&stored_tiles, dimension, width)
-                .map_err(LineMisfit::Tile)
-                .and_then(|tile| geometry.serves(tile.extents(), &labels)),
-            None if width == 1 => Ok(()),
-            None => Err(LineMisfit::NoAxes),
-        };
-        served.map_err(|why| Decline::WidthNotServed { width, why })?;
-        let overhangs: Cow<'_, [Dimension]> = match data.boundary {
-            Some(BoundaryPolicy::AnyExtent(_)) => Cow::Owned(launch.may_overhang()),
-            _ => Cow::Borrowed(launch.overhangs()),
-        };
+        } = self.labels(&geometry, &dimensions, stored)?;
+        self.check_projection(&projection, stored)?;
+        // A stated width is checked here: `stride / width` would truncate silently.
+        lines_served(&projection, &geometry, &stored_tiles, width)
+            .map_err(|why| Decline::WidthNotServed { width, why })?;
+        let overhangs = self.overhangs();
         let boundaries = Boundaries::new(
             data.boundary,
             &projection,
@@ -295,6 +259,75 @@ impl<'a> Arg<'a, Labelled> {
         Ok(Derived { spec, geometry })
     }
 
+    /// The buffer's geometry and its labelled dimensions, its axes reordered by stride where the
+    /// builder asks, its buffer stored as `stored`.
+    fn ordered(&self, stored: Tiling) -> Result<(Geometry, Vec<Dimension>), Decline> {
+        let data = &self.data;
+        if data.in_stride_order {
+            self.stride_ordered(stored)
+        } else {
+            Ok((data.geometry.clone(), data.dimensions.to_vec()))
+        }
+    }
+
+    /// The buffer's geometry and its labelled dimensions, its axes reordered by stride, its buffer
+    /// stored as `stored`.
+    fn stride_ordered(&self, stored: Tiling) -> Result<(Geometry, Vec<Dimension>), Decline> {
+        let data = &self.data;
+        if data.projection.is_some() || stored.is_tiled() {
+            return Err(Decline::StrideOrderOfAStatedLayout);
+        }
+        if data.geometry.rank() < data.dimensions.len() {
+            return Err(Decline::RankBelowLabels {
+                rank: data.geometry.rank(),
+                block: data.dimensions.len(),
+            });
+        }
+        Ok(data.geometry.clone().in_stride_order(data.dimensions))
+    }
+
+    /// The labelled reading of `geometry` over `dimensions`: the stated mapping where there is
+    /// one, the labels' own otherwise.
+    fn labels(
+        &self,
+        geometry: &Geometry,
+        dimensions: &[Dimension],
+        stored: Tiling,
+    ) -> Result<Labels, Decline> {
+        let data = &self.data;
+        match data.projection.clone() {
+            Some(projection) => Labels::stated(
+                geometry,
+                data.launch,
+                projection,
+                dimensions,
+                data.batches,
+                stored,
+            ),
+            None => Labels::new(geometry, dimensions, data.batches),
+        }
+    }
+
+    /// Whether `projection` reads lines of the builder's width: a stated mapping of a plain
+    /// buffer names its dimensions in axis order, and every mapping is one a line can follow.
+    fn check_projection(&self, projection: &Projection, stored: Tiling) -> Result<(), Decline> {
+        let width = self.data.width;
+        if self.data.projection.is_some() && !stored.is_tiled() {
+            projection.dimensions_in_axis_order(width)?;
+        }
+        projection.validate(width)
+    }
+
+    /// The dimensions the launch may overhang along: every one it may for an operand that reads
+    /// any extent, those it does otherwise.
+    fn overhangs(&self) -> Cow<'_, [Dimension]> {
+        let launch = self.data.launch;
+        match self.data.boundary {
+            Some(BoundaryPolicy::AnyExtent(_)) => Cow::Owned(launch.may_overhang()),
+            _ => Cow::Borrowed(launch.overhangs()),
+        }
+    }
+
     /// The coarsest level whose windows the operand's storage tiles address with one stride per
     /// dimension (one contiguous run each), every other window walked through the layout; and the
     /// stored tiles themselves, finest first ([`TileSpec::stored_tiles`]).
@@ -303,10 +336,20 @@ impl<'a> Arg<'a, Labelled> {
         geometry: &Geometry,
         dimensions: &[Dimension],
     ) -> Result<(Storage, Vec<(Dimension, usize)>), Decline> {
-        let launch = self.data.launch;
-        if !(self.data.projection.is_none() && geometry.tiling().is_tiled()) {
-            return Ok((Storage::Strided, Vec::new()));
+        if self.data.projection.is_none() && geometry.tiling().is_tiled() {
+            self.tiled_storage(geometry, dimensions)
+        } else {
+            Ok((Storage::Strided, Vec::new()))
         }
+    }
+
+    /// [`storage`](Self::storage) of a tiled buffer read through its labels.
+    fn tiled_storage(
+        &self,
+        geometry: &Geometry,
+        dimensions: &[Dimension],
+    ) -> Result<(Storage, Vec<(Dimension, usize)>), Decline> {
+        let launch = self.data.launch;
         let labels = geometry.labels(dimensions)?;
         let partitioning = StoragePartitioning::new(geometry, &labels);
         let stored_tiles = partitioning
@@ -358,6 +401,25 @@ impl<'a> Arg<'a, Labelled> {
             .rev()
             .find_map(|tile| windows.iter().position(|window| cuts_to(window, tile)));
         Ok((Storage::Tiled(level), stored_tiles))
+    }
+}
+
+/// Whether `geometry` serves lines of `width` read through `projection`, its buffer stored in
+/// `stored_tiles`: a line runs along the innermost axis's dimension; a buffer with no labelled axis
+/// has none.
+fn lines_served(
+    projection: &Projection,
+    geometry: &Geometry,
+    stored_tiles: &[(Dimension, usize)],
+    width: usize,
+) -> Result<(), LineMisfit> {
+    let labels = projection.dense_labels();
+    match labels.last() {
+        Some(&dimension) => VectorTile::new(stored_tiles, dimension, width)
+            .map_err(LineMisfit::Tile)
+            .and_then(|tile| geometry.serves(tile.extents(), &labels)),
+        None if width == 1 => Ok(()),
+        None => Err(LineMisfit::NoAxes),
     }
 }
 

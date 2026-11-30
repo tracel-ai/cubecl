@@ -257,7 +257,7 @@ impl Layout for TmaDynLayout {
             src.push(0u32);
         }
         let (first, second) = comptime!(descriptor_order(
-            row_col_positions(self.batched),
+            row_col_positions_after_batch(self.batched),
             self.transposed
         ));
         src.push(pos[first]);
@@ -288,7 +288,7 @@ impl Layout for TmaDynLayout {
 
 /// The positions of a [`TmaDynLayout`]'s row and column coordinates, after a batch one where
 /// `batched`.
-fn row_col_positions(batched: bool) -> (usize, usize) {
+fn row_col_positions_after_batch(batched: bool) -> (usize, usize) {
     if batched { (1, 2) } else { (0, 1) }
 }
 

@@ -318,9 +318,10 @@ impl PageTable {
         let mut bases = Coords::<u32>::new();
         #[unroll]
         for k in 0..spans.pages() {
-            let listed = match k == 0 {
-                true => page,
-                false => self.list.lookup(sequence, column.plus(comptime!(k as u32))),
+            let listed = if comptime!(k == 0) {
+                page
+            } else {
+                self.list.lookup(sequence, column.plus(comptime!(k as u32)))
             };
             bases.push(
                 listed.times(sequence_stride).minus(

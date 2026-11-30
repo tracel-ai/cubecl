@@ -199,9 +199,12 @@ fn arrival_slots_space(this: &Partitioning, dimensions: &[Dimension]) -> Partiti
     };
     let extents: Vec<(Dimension, Extent)> = cube_box
         .dimensions()
-        .map(|dimension| match dimension == stacked {
-            true => (dimension, Extent::Static(2 * runs * edge)),
-            false => (dimension, cube_box.extent_raw(dimension)),
+        .map(|dimension| {
+            if dimension == stacked {
+                (dimension, Extent::Static(2 * runs * edge))
+            } else {
+                (dimension, cube_box.extent_raw(dimension))
+            }
         })
         .collect();
     Partitioning::new(Space::from_extents(&extents), this.levels().to_vec())

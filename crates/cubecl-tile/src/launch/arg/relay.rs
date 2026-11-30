@@ -80,12 +80,6 @@ impl<'a> Relay<'a> {
         self.sink.at(&self.walk.region(0usize))
     }
 
-    /// Whether this cube takes its box's last turn, whose carry [`pass`](Relay::pass) hands on to
-    /// the output. Uniform across the cube.
-    fn is_last(&self) -> bool {
-        self.turn + 1 == self.holders
-    }
-
     /// Wait for this cube's turn at its box, and acquire what the turns before it wrote. Every
     /// unit of the cube reaches it.
     ///
@@ -109,12 +103,18 @@ impl<'a> Relay<'a> {
         if last {
             self.copy_out(out);
         }
-        self.pass_turn(last);
+        self.pass_turn_or_reset_on_last(last);
     }
 }
 
 #[cube]
 impl<'a> Relay<'a> {
+    /// Whether this cube takes its box's last turn, whose carry [`pass`](Relay::pass) hands on to
+    /// the output. Uniform across the cube.
+    fn is_last(&self) -> bool {
+        self.turn + 1 == self.holders
+    }
+
     /// Spin on the box's counter until it reaches this cube's turn.
     fn wait_for_turn(&self) {
         loop {
@@ -133,14 +133,14 @@ impl<'a> Relay<'a> {
 
     /// Hand the box's counter on to the next turn, from one unit; the `last` turn leaves it at
     /// zero, ready for the next launch.
-    fn pass_turn(&self, last: bool) {
+    fn pass_turn_or_reset_on_last(&self, last: bool) {
         if UNIT_POS == 0 {
-            self.store_next_turn(last);
+            self.store_next_turn_or_reset_on_last(last);
         }
     }
 
     /// Store the turn after this cube's in the box's counter, zero after the `last`.
-    fn store_next_turn(&self, last: bool) {
+    fn store_next_turn_or_reset_on_last(&self, last: bool) {
         if last {
             self.turns[self.counter].store(0u32);
         } else {
@@ -176,9 +176,10 @@ impl<'a> Relay<'a> {
         #[comptime] split: usize,
     ) -> usize {
         let radix = Self::radix(partitioning, level, p);
-        let position = match p == split {
-            true => 0usize.runtime(),
-            false => walk.position_at(p),
+        let position = if comptime!(p == split) {
+            0usize.runtime()
+        } else {
+            walk.position_at(p)
         };
         counter.times(radix).plus(position)
     }

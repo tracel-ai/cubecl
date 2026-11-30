@@ -62,10 +62,10 @@ impl Paging {
                 .ok_or(Decline::PagingOfAnUnlabelledDimension(dimension))
         };
         let (sequence, position) = (axis(self.sequence)?, axis(self.position)?);
-        match sequence == position {
-            true => Err(Decline::PagingOfOneAxis(self.sequence)),
-            false => Ok((sequence, position)),
+        if sequence == position {
+            return Err(Decline::PagingOfOneAxis(self.sequence));
         }
+        Ok((sequence, position))
     }
 
     /// What an operand read through a table owes, checked once for the build and the kernel both:
