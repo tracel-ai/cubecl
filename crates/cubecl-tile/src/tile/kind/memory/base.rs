@@ -1,12 +1,25 @@
 //! What a [`Memory`] is: its [`Backing`], its [`Store`], and how it may be touched ([`Access`]).
 
 use cubecl::prelude::*;
+use cubecl::zspace::SmallVec;
 
 use cubecl_std::tensor::{
     AsView, AsViewExpand, AsViewMut, AsViewMutExpand, ErasedTensor, View, ViewMut, WriteOnly,
-    layout::{Coords1d, CoordsDyn},
+    layout::{Coordinates, Coords1d, CoordsDyn},
 };
 
+use crate::stage::staged;
+use crate::stage::transport::base::Scan;
+use crate::stage::transport::prefetch;
+use crate::stage::transport::scanned;
+use crate::stage::transport::straight;
+use crate::stage::transport::transposed;
+use crate::stage::transport::transposed::RunBlocks;
+use crate::tile::index;
+use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::global;
+use crate::tile::kind::memory::slices;
+use crate::tile::kind::memory::stage;
 use crate::*;
 
 /// A lifetime-erased buffer, its fixed `layout`, and the window this tile looks at. The buffer
@@ -335,9 +348,682 @@ impl Memory {
              stated with; state them with Tile::accumulating(block, semiring)"
         )))
     }
+
+    /// Zero this window; a checked window skips cells past the logical bound.
+    pub fn zero<T: Numeric>(&mut self) {
+        access::zero::<T>(self)
+    }
+
+    /// Initialize this window with `val`; a checked window skips cells past the logical bound.
+    pub fn init<T: Numeric>(&mut self, val: T) {
+        access::init::<T>(self, val)
+    }
+
+    /// What a stage of this store holds: its values if plain, its words if packed several fields
+    /// a word. Staged as words, a packed operand takes a fraction of the shared memory its values
+    /// would; a field as wide as its word takes the same either way, so it is staged decoded, as
+    /// the values a reader asks for, which a matrix fragment can load where words it cannot.
+    pub fn stage_element(&self) -> comptime_type!(StageElement) {
+        access::stage_element(self)
+    }
+
+    /// How this store's values sit in memory, as stated at construction.
+    pub fn packing(&self) -> comptime_type!(Packing) {
+        access::packing(self)
+    }
+
+    /// This buffer's byte length: the transaction count a TMA fill into it lands.
+    pub fn size_bytes<T: Numeric>(&self) -> u32 {
+        access::size_bytes::<T>(self)
+    }
+
+    /// The base layout: a `[grid…, tile…]` split (`levels > 0`) or plain strided (`levels = 0`).
+    pub fn base(&self) -> BufferLayout {
+        access::base(self)
+    }
+
+    /// The backing as a [`View`] addressed by `layout`: the read path.
+    pub fn read_view<T: Numeric, W: Size>(
+        &self,
+        layout: BufferLayout,
+    ) -> View<'_, Vector<T, W>, CoordsDyn> {
+        access::read_view::<T, W>(self, layout)
+    }
+
+    /// [`window_view`](Memory::window_view) at the storage element `I`, grouped `WP` wide.
+    pub fn window_view_storage<I: Numeric, WP: Size>(
+        &self,
+        #[comptime] guard: Guard,
+    ) -> View<'_, Vector<I, WP>, CoordsDyn> {
+        access::window_view_storage::<I, WP>(self, guard)
+    }
+
+    /// The mutable twin of [`lines_storage`](Memory::lines_storage).
+    pub fn lines_storage_mut<I: Numeric, W: Size>(&mut self) -> &mut [Vector<I, W>] {
+        access::lines_storage_mut::<I, W>(self)
+    }
+
+    /// The buffer from the window origin on, rows stepping by [`row_stride`](Memory::row_stride).
+    pub fn window_slice<T: Numeric>(&self) -> &[T] {
+        access::window_slice::<T>(self)
+    }
+
+    /// The mutable twin of [`window_slice`](Memory::window_slice).
+    pub fn window_slice_mut<T: Numeric>(&mut self) -> &mut [T] {
+        access::window_slice_mut::<T>(self)
+    }
+
+    /// Scalar stride between matrix rows, `row` the coordinate a direct window's rows step along:
+    /// its axis in an untiled store, its innermost carrier in a tiled one. A gathered window steps
+    /// along its second-to-last axis.
+    pub fn row_stride_at(&self, #[comptime] row: usize) -> u32 {
+        access::row_stride_at(self, row)
+    }
+
+    /// Whether each row of this window is one run of cells, the next row a fixed stride on: a
+    /// direct, untiled store laid down in its source's order, its rows unswizzled and never paged,
+    /// read with no overhang to mask, and every dimension of `space` but the last two a single cell. The second-to-last dimension
+    /// then steps through the rows by [`row_stride_at`](Memory::row_stride_at) and the last through
+    /// a row's cells, so a cell lies its row times the stride plus its column past the first.
+    pub fn rows_step_by_stride(&self, #[comptime] space: &Space) -> comptime_type!(bool) {
+        access::rows_step_by_stride(self, space)
+    }
+
+    /// Re-view this buffer through `layout` as a [`Masked`] carrying its own mask flag.
+    pub fn masked<T: Numeric, W: Size, C: Coordinates, L: TileLayout<C>>(
+        &self,
+        layout: L,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<T, W>, C> {
+        access::masked::<T, W, C, L>(self, layout, guard)
+    }
+
+    /// `view` masked as `check` says, reading past the edge the identity of the monoid this
+    /// operand's window names ([`Boundary::Identity`]), or zero where it names none. A stage
+    /// filled through the registers reads its source this way too, so it holds what a read of
+    /// the operand would.
+    pub fn edged<'b, T: Numeric, W: Size, C: Coordinates + 'b>(
+        &self,
+        view: View<'b, Vector<T, W>, C>,
+        #[comptime] check: bool,
+    ) -> Masked<'b, Vector<T, W>, C> {
+        access::edged::<T, W, C>(self, view, check)
+    }
+
+    /// The mutable twin of [`masked`](Memory::masked).
+    pub fn masked_mut<T: Numeric, W: Size, C: Coordinates, L: TileLayout<C>>(
+        &mut self,
+        layout: L,
+    ) -> MaskedMut<'_, Vector<T, W>, C> {
+        access::masked_mut::<T, W, C, L>(self, layout)
+    }
+
+    /// Re-view this buffer as a flat 1-D [`FlatView`] over its [`Window`] extent.
+    pub fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
+        access::flat::<T, W>(self)
+    }
+
+    /// [`flat`](Memory::flat) unpacked through [`Packing`]; `WP` is the physical line.
+    pub fn flat_unpacked<T: Numeric, WP: Size, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
+        access::flat_unpacked::<T, WP, W>(self)
+    }
+
+    /// [`masked`](Memory::masked) unpacked through [`Packing`].
+    /// `WP` is the physical line, `W` the served one.
+    pub fn unpacked<T: Numeric, WP: Size, W: Size, C: Coordinates + 'static, L: TileLayout<C>>(
+        &self,
+        layout: L,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<T, W>, C> {
+        access::unpacked::<T, WP, W, C, L>(self, layout, guard)
+    }
+
+    /// [`unpacked`](Memory::unpacked) with the physical line taken from this store's [`Packing`].
+    pub fn packed<T: Numeric, W: Size, C: Coordinates + 'static, L: TileLayout<C>>(
+        &self,
+        layout: L,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<T, W>, C> {
+        access::packed::<T, W, C, L>(self, layout, guard)
+    }
+
+    /// The raw words of a packed store over the tile's whole logical box.
+    pub fn nd_words<WP: Size>(
+        &self,
+        layout: ProjectionInKernel,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<u32, WP>, CoordsDyn> {
+        access::nd_words::<WP>(self, layout, guard)
+    }
+
+    /// [`nd_words`](Memory::nd_words) read as `I`, an element a caller binds to `u32` at
+    /// expansion: what a register fetch holds a packed load in, its registers typed by the walk.
+    pub fn nd_words_as<I: Numeric, WP: Size>(
+        &self,
+        layout: ProjectionInKernel,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<I, WP>, CoordsDyn> {
+        access::nd_words_as::<I, WP>(self, layout, guard)
+    }
+
+    /// The mutable twin of [`nd_words`](Memory::nd_words): a packed store's raw words, each written
+    /// whole by a writer that packed every field of it.
+    pub fn nd_words_mut<WP: Size>(
+        &mut self,
+        layout: ProjectionInKernel,
+    ) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
+        access::nd_words_mut::<WP>(self, layout)
+    }
+
+    /// The identity step over this window's physical box, for callers that evaluate the map
+    /// themselves. It masks against the physical box only: the caller owes in-range logical
+    /// coordinates.
+    pub fn physical_box(&self) -> CompactionStep {
+        access::physical_box(self)
+    }
+
+    /// The `i`-th batch matrix of this window over `dimensions`, through the operand's mapping.
+    pub fn batch_matrix(
+        &self,
+        #[comptime] space: &Space,
+        #[comptime] dimensions: MatrixDimensions,
+        i: usize,
+    ) -> ProjectedMatrix {
+        access::batch_matrix(self, space, dimensions, i)
+    }
+
+    /// This window's whole logical box as a `rows x cols` matrix, through the operand's mapping.
+    pub fn whole_matrix(
+        &self,
+        #[comptime] space: &Space,
+        #[comptime] rows: usize,
+        #[comptime] cols: usize,
+    ) -> ProjectedMatrix {
+        access::whole_matrix(self, space, rows, cols)
+    }
+
+    /// The operand's [`Projection`] applied to this window's logical box: the N-D read surface,
+    /// each dimension counted in this memory's loads ([`vector_tile`](Memory::vector_tile)).
+    pub fn dimension_projection(&self, #[comptime] space: &Space) -> ProjectionInKernel {
+        access::projection_in_kernel(self, space)
+    }
+
+    /// The mutable twin of [`flat`](Memory::flat).
+    pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
+        access::flat_mut::<T, W>(self)
+    }
+
+    /// The `i`-th batch matrix as a writable 2-D view.
+    pub fn matrix_mut<'a, T: Numeric, W: Size>(
+        &'a mut self,
+        i: usize,
+        #[comptime] dimensions: MatrixDimensions,
+        #[comptime] space: &'a Space,
+    ) -> MatrixViewMut<'a, Vector<T, W>> {
+        access::matrix_mut::<T, W>(self, i, dimensions, space)
+    }
+
+    /// The [`AccumulateView`] over batch matrix `i`, carrying its share, [`Monoid`] and init.
+    pub fn matrix_accumulate<'a, T: Numeric, W: Size>(
+        &'a mut self,
+        i: usize,
+        #[comptime] dimensions: MatrixDimensions,
+        #[comptime] space: &'a Space,
+        #[comptime] monoid: Monoid,
+    ) -> AccumulateView<'a, T, W> {
+        access::matrix_accumulate::<T, W>(self, i, dimensions, space, monoid)
+    }
+
+    /// The [`AccumulateView`] over flat elements.
+    pub fn flat_accumulate<T: Numeric, W: Size>(
+        &mut self,
+        #[comptime] monoid: Monoid,
+    ) -> AccumulateView<'_, T, W, Coords1d> {
+        access::flat_accumulate::<T, W>(self, monoid)
+    }
+
+    /// Window down to the region `step` names, re-boxing the same buffer; `bound` carries through.
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> Memory {
+        access::at(self, step, space)
+    }
+
+    /// This store taking its pages from `entry` where a cut names its cell
+    /// ([`Tile::with_page_entry`]).
+    pub fn with_page_entry(&self, entry: &PageEntry) -> Memory {
+        access::with_page_entry(self, entry)
+    }
+
+    /// This window filled by the units of `holder` where they are fewer than the ones that fill
+    /// its buffer: a plane's window of a buffer the cube fills is the plane's to fill.
+    pub fn filled_by(&self, #[comptime] holder: ComputeScope) -> Memory {
+        access::filled_by(self, holder)
+    }
+
+    /// This window one wide at `coord` on `dimension`, read one value a line where that is the
+    /// innermost: what a level
+    /// cutting the dimension to one would hand out at that coordinate, read off data instead. The
+    /// dimension is one axis of the buffer, which the storage tiling of the others leaves whole, so
+    /// the window moves by its stride.
+    #[allow(dead_code)] // Reached through its expand, from [`Tile::indexed_at`](crate::Tile::indexed_at).
+    pub fn placed_at(&self, #[comptime] dimension: Dimension, coord: u32) -> Memory {
+        access::placed_at(self, dimension, coord)
+    }
+
+    /// This window placed at element `from` on `dimension`, reading up to `until` (zero past it). A
+    /// `from` known at expansion to be 0 keeps the window's pages.
+    pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Memory {
+        access::within(self, dimension, from, until)
+    }
+
+    /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
+    // The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
+    #[allow(clippy::needless_range_loop)]
+    pub fn global(operand: GlobalOperand) -> Memory {
+        global::global(operand)
+    }
+
+    /// `self[i, s] = self[i, s] · scale + bias[i, s]` over this window over `space`, `dimension`
+    /// its innermost.
+    pub fn scale_add_along<E: Float>(
+        &mut self,
+        scale: E,
+        bias: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] dimension: Dimension,
+    ) {
+        slices::scale_add_along::<E>(self, scale, bias, space, dimension)
+    }
+
+    /// `self[i, s] = self[i, s] · exp(bias[i, s])` over this window over `space`, `dimension`
+    /// its innermost ([`DimensionSlices::mul_exp`]).
+    pub fn mul_exp_along<E: Float>(
+        &mut self,
+        bias: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] dimension: Dimension,
+    ) {
+        slices::mul_exp_along::<E>(self, bias, space, dimension)
+    }
+
+    /// Each slice's max over this window over `space`, `dimension` its innermost, starting from
+    /// `seed`'s.
+    pub fn maxima_along<E: Float>(
+        &self,
+        seed: &Array<E>,
+        #[comptime] space: &Space,
+        #[comptime] dimension: Dimension,
+    ) -> Array<E> {
+        slices::maxima_along::<E>(self, seed, space, dimension)
+    }
+
+    /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])` over this window over `space`,
+    /// `dimension` its innermost ([`DimensionSlices::exp2_scaled_minus_cell`]).
+    pub fn exp2_scaled_minus_along<E: Float>(
+        &mut self,
+        scale: E,
+        offsets: &Array<E>,
+        #[comptime] space: &Space,
+        #[comptime] dimension: Dimension,
+    ) {
+        slices::exp2_scaled_minus_along::<E>(self, scale, offsets, space, dimension)
+    }
+
+    /// Each slice's sum over this window over `space`, `dimension` its innermost.
+    pub fn sums_along<E: Float>(
+        &self,
+        #[comptime] space: &Space,
+        #[comptime] dimension: Dimension,
+    ) -> Array<E> {
+        slices::sums_along::<E>(self, space, dimension)
+    }
+
+    /// `self[i, s] *= factors[i]` over this window over `space`, `dimension` its innermost.
+    pub fn mul_along<E: Float>(
+        &mut self,
+        factors: &Array<E>,
+        #[comptime] space: &Space,
+        #[comptime] dimension: Dimension,
+    ) {
+        slices::mul_along::<E>(self, factors, space, dimension)
+    }
+
+    /// `self[c] = exp(self[c] · scale + bias[c] − logsumexp[c])` over this window over `space`,
+    /// `logsumexp` the cells of a tile it broadcasts over ([`DimensionSlices::probabilities`]).
+    pub fn probabilities_along<E: Float>(
+        &mut self,
+        scale: E,
+        bias: &Procedural,
+        logsumexp: &Array<E>,
+        #[comptime] space: &Space,
+        #[comptime] broadcast: Broadcast,
+    ) {
+        slices::probabilities_along::<E>(self, scale, bias, logsumexp, space, broadcast)
+    }
+
+    /// `self[c] = probabilities[c] · (self[c] − delta[c])` over this window and `probabilities`,
+    /// both over `space`, `delta` the cells of a tile they broadcast over
+    /// ([`DimensionSlices::softmax_gradient`]).
+    pub fn softmax_gradient_along<E: Float>(
+        &mut self,
+        probabilities: &Memory,
+        delta: &Array<E>,
+        #[comptime] space: &Space,
+        #[comptime] broadcast: Broadcast,
+    ) {
+        slices::softmax_gradient_along::<E>(self, probabilities, delta, space, broadcast)
+    }
+
+    /// The `count` cells of this window in order, every unit of its holder reading them all: a
+    /// window holding one value a slice of something else, as the rows of a softmax.
+    pub fn cells<E: Float>(&self, #[comptime] count: usize) -> Array<E> {
+        slices::cells::<E>(self, count)
+    }
+
+    /// Write `values` over the `count` cells of this window, held by `holder`: every unit writes
+    /// its own window, and a plane's first unit the plane's.
+    pub fn set_cells<E: Float>(
+        &mut self,
+        values: &Array<E>,
+        #[comptime] count: usize,
+        #[comptime] holder: ComputeScope,
+    ) {
+        slices::set_cells::<E>(self, values, count, holder)
+    }
+
+    /// Allocate a shared-memory tile over `space` at physical `vector_size`.
+    /// `units` is the launch's cube size, `0` when unknown.
+    pub fn smem<T: Numeric>(
+        #[comptime] space: &Space,
+        #[comptime] vector_size: usize,
+        #[comptime] storage: StageStorage,
+        #[comptime] units: usize,
+    ) -> Tile {
+        stage::smem::<T>(space, vector_size, storage, units)
+    }
+
+    /// [`smem`](Memory::smem) for the stage `owner` holds: the cube's one, or the calling plane's
+    /// own copy, with a minimum byte alignment on the buffer, never below
+    /// [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an `ldmatrix` row address needs a chunk, and the copy
+    /// engine a whole sector. `units` is the launch's cube size, `0` when unknown.
+    pub fn smem_owned<T: Numeric>(
+        #[comptime] space: &Space,
+        #[comptime] vector_size: usize,
+        #[comptime] storage: StageStorage,
+        #[comptime] units: usize,
+        #[comptime] alignment: usize,
+        #[comptime] owner: StageOwner,
+    ) -> Tile {
+        stage::smem_owned::<T>(space, vector_size, storage, units, alignment, owner)
+    }
+
+    /// [`smem`](Memory::smem) for a gathered operand: the compacted physical window its sub-tile
+    /// reads ([`Compaction`]), still addressed by the operand's own [`Projection`], filled by the
+    /// units of the cube `owner` names or landed whole by the TMA engine, aligned to `alignment`
+    /// bytes (`0` the element's own).
+    #[allow(clippy::too_many_arguments)]
+    pub fn smem_gathered<T: Numeric>(
+        #[comptime] space: &Space,
+        #[comptime] vector_size: usize,
+        #[comptime] storage: StageStorage,
+        #[comptime] units: usize,
+        #[comptime] projection: Projection,
+        map: &RuntimeMap,
+        #[comptime] signed: bool,
+        #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
+        #[comptime] alignment: usize,
+        #[comptime] owner: StageOwner,
+    ) -> Tile {
+        stage::smem_gathered::<T>(
+            space,
+            vector_size,
+            storage,
+            units,
+            projection,
+            map,
+            signed,
+            boundaries,
+            alignment,
+            owner,
+        )
+    }
+
+    /// [`smem`](Memory::smem) over the words a [`packed`](Packing::Packed) operand is stored in.
+    ///
+    /// The buffer starts on `alignment` bytes, never below [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an
+    /// `ldmatrix` row address needs a chunk, the copy engine a whole sector, and a TMA box the
+    /// descriptor's swizzle span.
+    pub fn smem_packed<T: Numeric>(
+        #[comptime] space: &Space,
+        #[comptime] vector_size: usize,
+        #[comptime] storage: StageStorage,
+        #[comptime] units: usize,
+        #[comptime] packing: Packing,
+        #[comptime] alignment: usize,
+        #[comptime] owner: StageOwner,
+    ) -> Tile {
+        stage::smem_packed::<T>(
+            space,
+            vector_size,
+            storage,
+            units,
+            packing,
+            alignment,
+            owner,
+        )
+    }
+
+    /// The whole-buffer window over a shared-memory `backing` laid out as `form`, a write past
+    /// its extent masked where `overhang` says a region larger than the buffer writes into it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn smem_backed<T: Numeric>(
+        #[comptime] space: &Space,
+        #[comptime] vector_size: usize,
+        #[comptime] fill: Level,
+        backing: Backing,
+        #[comptime] packing: Packing,
+        #[comptime] form: StageForm,
+        map: RuntimeMap,
+        source: ComptimeOption<SourceWindow>,
+        #[comptime] write: Write,
+        #[comptime] overhang: Overhang,
+    ) -> Tile {
+        stage::smem_backed::<T>(
+            space,
+            vector_size,
+            fill,
+            backing,
+            packing,
+            form,
+            map,
+            source,
+            write,
+            overhang,
+        )
+    }
+
+    /// One plane's landing: a dense scalar stage over `space`, one window per plane in one buffer.
+    /// The buffer is returned beside the tile.
+    pub fn landing<T: Numeric>(
+        #[comptime] space: &Space,
+        #[comptime] units: usize,
+        #[comptime] planes: usize,
+    ) -> (Tile, Shared<[T]>) {
+        stage::landing::<T>(space, units, planes)
+    }
+
+    /// Cooperatively materialize a procedural source into this plain, direct scalar tile.
+    /// Every unit its fill's level names ([`Level::copied_by`]) must own this window.
+    pub fn fill_procedural<T: Numeric>(&mut self, src: &Procedural, #[comptime] space: &Space) {
+        staged::fill_procedural::<T>(self, src, space)
+    }
+
+    /// Allocate a tile staging one `divide()` sub-tile of `operand`, laid out as `storage` and
+    /// served `width` wide where stated, for `owner`: the cube, or each plane a copy of its own,
+    /// which only a plain stage of served values is. A reader that names the element it decodes
+    /// into, `decoded`, is staged values where it could be staged words
+    /// ([`stage_element_for`](Tile::stage_element_for)). A plain operand staged as it lies is laid
+    /// out in the order the fragments reading it take, `contracted` the Dimension its caller
+    /// states a contraction sums it along ([`StageStorage::ordered_for_fragments`]).
+    pub fn stage<S: Numeric>(
+        operand: &Tile,
+        #[comptime] level: &Level,
+        #[comptime] storage: StageStorage,
+        #[comptime] width: Option<usize>,
+        #[comptime] owner: StageOwner,
+        #[comptime] decoded: Option<ElemType>,
+        #[comptime] contracted: Option<Dimension>,
+    ) -> Tile {
+        staged::stage::<S>(operand, level, storage, width, owner, decoded, contracted)
+    }
+
+    /// Scalars of this stage one unit holds in registers between fetch and store, unless its share
+    /// is unknown.
+    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    pub fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
+        prefetch::fetched_scalars(self)
+    }
+
+    /// Whether this stage is filled from `src` by copying its lines as they lie, each unit's share
+    /// known, in its source's order: all [`fetch_straight`](Memory::fetch_straight) moves.
+    #[allow(dead_code)] // Reached through its expand, from `Tile::fetches_straight_from`.
+    pub fn fetches_straight(&self, src: &Memory) -> comptime_type!(bool) {
+        prefetch::fetches_straight(self, src)
+    }
+
+    /// This stage's line count.
+    pub fn stage_lines(&self) -> usize {
+        prefetch::stage_lines(self)
+    }
+
+    /// Read this unit's lines of `src` into `fetched`; only a plain, direct, whole stage at its
+    /// source's width.
+    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
+    pub fn fetch_straight<T: Numeric, W: Size>(
+        &self,
+        src: &Memory,
+        #[comptime] space: &Space,
+        fetched: &mut Array<Vector<T, W>>,
+    ) {
+        prefetch::fetch_straight::<T, W>(self, src, space, fetched)
+    }
+
+    /// Write this unit's `fetched` lines into the stage. The caller must synchronize the stage's owner
+    /// before (after the stage's last read) and after (before the next read): the cube, or the plane
+    /// for a stage a plane owns.
+    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
+    pub fn store_fetched<T: Numeric, W: Size>(&mut self, fetched: &Array<Vector<T, W>>) {
+        prefetch::store_fetched::<T, W>(self, fetched)
+    }
+
+    /// General path of [`fill_from`](Memory::fill_from); `scan` is what the source hands out.
+    pub fn fill_scanned<T: Numeric, W: Size>(&mut self, src: &Memory, #[comptime] scan: Scan) {
+        scanned::fill_scanned::<T, W>(self, src, scan)
+    }
+
+    /// A copy of `src` into this window with a cast, `S` down (or up) to `T`, one line for one
+    /// line: what a sum held in a wider buffer becomes when it lands in its output. The two are
+    /// the same box, plain, and served at one width; the same cyclic scan across the units that
+    /// share the window as [`fill_scanned`](Memory::fill_scanned), each casting the lines it moves.
+    pub fn fill_cast_from<T: Numeric, S: Numeric>(
+        &mut self,
+        src: &Memory,
+        #[comptime] space: &Space,
+    ) {
+        scanned::fill_cast_from::<T, S>(self, src, space)
+    }
+
+    /// Straight half of [`fill_from`](Memory::fill_from); `I2`/`WP2` are the storage element and
+    /// width.
+    pub fn fill_straight<I2: Numeric, WP2: Size>(
+        &mut self,
+        src: &Memory,
+        #[comptime] space: &Space,
+    ) {
+        straight::fill_straight::<I2, WP2>(self, src, space)
+    }
+
+    /// The blocks this stage over `space`, laid along a run, deals its fill's units, filled from
+    /// `width`-wide source lines of `elem_bits`-bit values ([`RunBlocks::new`]).
+    pub fn run_blocks(
+        &self,
+        #[comptime] space: &Space,
+        #[comptime] width: usize,
+        #[comptime] elem_bits: usize,
+    ) -> comptime_type!(RunBlocks) {
+        transposed::run_blocks(self, space, width, elem_bits)
+    }
+
+    /// Fill this stage over `space`, laid along a run, from `src`'s `SW`-wide lines: blocks of
+    /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
+    /// transposed in registers and stored a line of the run a column. Every unit reads all of its
+    /// blocks before it stores any where each takes as many, its turns are written out and their
+    /// lines fit the registers a prefetch may hold ([`Prefetch::fits_registers`](crate::stage::Prefetch::fits_registers)); block by block
+    /// otherwise.
+    pub fn fill_transposed<T: Numeric, SW: Size>(
+        &mut self,
+        src: &Memory,
+        #[comptime] space: &Space,
+    ) {
+        transposed::fill_transposed::<T, SW>(self, src, space)
+    }
+
+    /// Whether this stage over `space`, laid along a run, is filled from `src` by the blocks a
+    /// register fetch can hold ([`fetch_blocks`](Memory::fetch_blocks)): a plain, whole stage
+    /// one value a line that replaces, filled by the units' own loads from a plain, direct source
+    /// of `elem_bits`-bit values, each unit's share known.
+    #[allow(dead_code)] // Reached through its expand, from `Tile::fetches_transposed_from`.
+    pub fn fetches_transposed(
+        &self,
+        src: &Memory,
+        #[comptime] space: &Space,
+        #[comptime] elem_bits: usize,
+    ) -> comptime_type!(bool) {
+        transposed::fetches_transposed(self, src, space, elem_bits)
+    }
+
+    /// Read this unit's blocks of `src` into `fetched`: the register fetch of a stage over
+    /// `space` laid along a run, its blocks transposed at the store
+    /// ([`store_blocks`](Memory::store_blocks)).
+    #[allow(dead_code)] // Reached through its expand, from `Tile::fetch_transposed_from`.
+    pub fn fetch_blocks<T: Numeric, W: Size>(
+        &self,
+        src: &Memory,
+        #[comptime] space: &Space,
+        fetched: &mut Array<Vector<T, W>>,
+    ) {
+        transposed::fetch_blocks_from::<T, W>(self, src, space, fetched)
+    }
+
+    /// Transpose and store what [`fetch_blocks`](Memory::fetch_blocks) read into this stage over
+    /// `space`. The caller synchronizes the stage's owner as around any register store.
+    #[allow(dead_code)] // Reached through its expand, from `Tile::store_transposed`.
+    pub fn store_blocks<T: Numeric, W: Size>(
+        &mut self,
+        #[comptime] space: &Space,
+        fetched: &Array<Vector<T, W>>,
+    ) {
+        transposed::store_fetched_blocks::<T, W>(self, space, fetched)
+    }
+
+    /// The bound a walk reads off axis `p`: the window's, or its run's length where an index placed
+    /// a run along it, so a walk over the window steps the run alone.
+    pub fn walked_bound(&self, #[comptime] p: usize) -> u32 {
+        index::walked_bound(self, p)
+    }
+}
+
+impl Memory {
+    /// Whether an index placed a run along axis `p` of this window.
+    pub fn runs_along(&self, _p: usize) -> comptime_type!(bool) {
+        cubecl::unexpanded!()
+    }
 }
 
 impl MemoryExpand {
+    pub fn __expand_runs_along_method(&self, _scope: &Scope, p: usize) -> bool {
+        index::expand_runs_along(self, p)
+    }
+
     /// Which memory the bytes sit in, readable as the kernel expands.
     pub fn address(&self) -> AddressSpace {
         self.address

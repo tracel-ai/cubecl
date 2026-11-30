@@ -310,146 +310,124 @@ fn fill_block_by_block<T: Numeric, R: Size, SW: Size>(
 }
 
 #[cube]
-impl Memory {
-    /// The blocks this stage over `space`, laid along a run, deals its fill's units, filled from
-    /// `width`-wide source lines of `elem_bits`-bit values ([`RunBlocks::new`]).
-    pub fn run_blocks(
-        &self,
-        #[comptime] space: &Space,
-        #[comptime] width: usize,
-        #[comptime] elem_bits: usize,
-    ) -> comptime_type!(RunBlocks) {
-        let fill = comptime!(self.access().copy.clone());
-        let order = comptime!(self.layout().order);
-        comptime!(RunBlocks::new(space, order, width, elem_bits, &fill))
-    }
+pub fn run_blocks(
+    this: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] width: usize,
+    #[comptime] elem_bits: usize,
+) -> comptime_type!(RunBlocks) {
+    let fill = comptime!(this.access().copy.clone());
+    let order = comptime!(this.layout().order);
+    comptime!(RunBlocks::new(space, order, width, elem_bits, &fill))
+}
 
-    /// Fill this stage over `space`, laid along a run, from `src`'s `SW`-wide lines: blocks of
-    /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
-    /// transposed in registers and stored a line of the run a column. Every unit reads all of its
-    /// blocks before it stores any where each takes as many, its turns are written out and their
-    /// lines fit the registers a prefetch may hold ([`Prefetch::fits_registers`](crate::stage::Prefetch::fits_registers)); block by block
-    /// otherwise.
-    pub fn fill_transposed<T: Numeric, SW: Size>(
-        &mut self,
-        src: &Memory,
-        #[comptime] space: &Space,
-    ) {
-        let check = comptime!(src.access().overhang.masks());
-        let sw = SW::value();
-        comptime!(fill_extent(space, sw, sw, check));
-        let elem = elem_type_of::<T>();
-        let bits = comptime!(elem.size_bits());
-        let blocks = self.run_blocks(space, sw, bits);
-        let fill = comptime!(self.access().copy.clone());
-        let layout = self.layout().clone();
-        let s = src.edged(
-            src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
-            check,
-        );
-        let size!(R) = comptime!(blocks.run);
-        let d = self.lines_storage_mut::<T, R>();
-        let held = comptime!(blocks.fetched_lines(&fill).filter(|&lines| {
-            blocks.balanced(&fill)
-                && Walk::copy_turns_written(&fill, Some(blocks.count))
-                && crate::stage::Prefetch::fits_registers(
-                    crate::stage::Prefetch::straight_registers(lines, sw, bits),
-                )
-        }));
-        #[comptime]
-        match held {
-            Some(lines) => fill_held_blocks::<T, R, SW>(
-                d,
-                &s,
-                &layout,
-                comptime!(blocks.clone()),
-                &fill,
-                lines,
-            ),
-            None => {
-                fill_block_by_block::<T, R, SW>(d, &s, &layout, comptime!(blocks.clone()), &fill)
-            }
+#[cube]
+pub fn fill_transposed<T: Numeric, SW: Size>(
+    this: &mut Memory,
+    src: &Memory,
+    #[comptime] space: &Space,
+) {
+    let check = comptime!(src.access().overhang.masks());
+    let sw = SW::value();
+    comptime!(fill_extent(space, sw, sw, check));
+    let elem = elem_type_of::<T>();
+    let bits = comptime!(elem.size_bits());
+    let blocks = this.run_blocks(space, sw, bits);
+    let fill = comptime!(this.access().copy.clone());
+    let layout = this.layout().clone();
+    let s = src.edged(
+        src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
+        check,
+    );
+    let size!(R) = comptime!(blocks.run);
+    let d = this.lines_storage_mut::<T, R>();
+    let held = comptime!(blocks.fetched_lines(&fill).filter(|&lines| {
+        blocks.balanced(&fill)
+            && Walk::copy_turns_written(&fill, Some(blocks.count))
+            && crate::stage::Prefetch::fits_registers(crate::stage::Prefetch::straight_registers(
+                lines, sw, bits,
+            ))
+    }));
+    #[comptime]
+    match held {
+        Some(lines) => {
+            fill_held_blocks::<T, R, SW>(d, &s, &layout, comptime!(blocks.clone()), &fill, lines)
         }
+        None => fill_block_by_block::<T, R, SW>(d, &s, &layout, comptime!(blocks.clone()), &fill),
     }
+}
 
-    /// Whether this stage over `space`, laid along a run, is filled from `src` by the blocks a
-    /// register fetch can hold ([`fetch_blocks`](Memory::fetch_blocks)): a plain, whole stage
-    /// one value a line that replaces, filled by the units' own loads from a plain, direct source
-    /// of `elem_bits`-bit values, each unit's share known.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::fetches_transposed_from`.
-    pub fn fetches_transposed(
-        &self,
-        src: &Memory,
-        #[comptime] space: &Space,
-        #[comptime] elem_bits: usize,
-    ) -> comptime_type!(bool) {
-        let order = comptime!(self.layout().order);
-        let fill = comptime!(self.access().copy.clone());
-        let width = comptime!(src.store().vector_size());
-        comptime!(
-            order != StageOrder::AsSource
-                && self.store().packing().as_stored()
-                && src.store().packing().as_stored()
-                && self.access().whole
-                && !self.access().overhang.masks()
-                && self.access().write == Write::Replace
-                && self.store().vector_size() == 1
-                && self.projection().is_direct()
-                && src.projection().is_direct()
-                && src.access().delivery == Delivery::SyncPerUnit
-                && RunBlocks::new(space, order, width, elem_bits, &fill)
-                    .turns(&fill)
-                    .is_some()
-        )
-    }
+#[cube]
+#[allow(dead_code)] // Reached through its expand, from `Tile::fetches_transposed_from`.
+pub fn fetches_transposed(
+    this: &Memory,
+    src: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] elem_bits: usize,
+) -> comptime_type!(bool) {
+    let order = comptime!(this.layout().order);
+    let fill = comptime!(this.access().copy.clone());
+    let width = comptime!(src.store().vector_size());
+    comptime!(
+        order != StageOrder::AsSource
+            && this.store().packing().as_stored()
+            && src.store().packing().as_stored()
+            && this.access().whole
+            && !this.access().overhang.masks()
+            && this.access().write == Write::Replace
+            && this.store().vector_size() == 1
+            && this.projection().is_direct()
+            && src.projection().is_direct()
+            && src.access().delivery == Delivery::SyncPerUnit
+            && RunBlocks::new(space, order, width, elem_bits, &fill)
+                .turns(&fill)
+                .is_some()
+    )
+}
 
-    /// Read this unit's blocks of `src` into `fetched`: the register fetch of a stage over
-    /// `space` laid along a run, its blocks transposed at the store
-    /// ([`store_blocks`](Memory::store_blocks)).
-    #[allow(dead_code)] // Reached through its expand, from `Tile::fetch_transposed_from`.
-    pub fn fetch_blocks<T: Numeric, W: Size>(
-        &self,
-        src: &Memory,
-        #[comptime] space: &Space,
-        fetched: &mut Array<Vector<T, W>>,
-    ) {
-        let elem = elem_type_of::<T>();
-        let bits = comptime!(elem.size_bits());
-        let transposed = self.fetches_transposed(src, space, bits);
-        comptime!(assert!(
-            transposed,
-            "Memory::fetch_blocks: only a whole stage laid along a run, filled from a plain, \
-             direct source of a known share, should be fetched into registers by blocks"
-        ));
-        let check = comptime!(src.access().overhang.masks());
-        let w = W::value();
-        comptime!(fill_extent(space, w, w, check));
-        let blocks = self.run_blocks(space, w, bits);
-        let fill = comptime!(self.access().copy.clone());
-        let s = src.edged(
-            src.window_view_storage::<T, W>(comptime!(Guard::Checked)),
-            check,
-        );
-        let layout = self.layout().clone();
-        fetch_blocks::<T, W>(&s, &layout, blocks, &fill, fetched);
-    }
+#[cube]
+#[allow(dead_code)] // Reached through its expand, from `Tile::fetch_transposed_from`.
+pub fn fetch_blocks_from<T: Numeric, W: Size>(
+    this: &Memory,
+    src: &Memory,
+    #[comptime] space: &Space,
+    fetched: &mut Array<Vector<T, W>>,
+) {
+    let elem = elem_type_of::<T>();
+    let bits = comptime!(elem.size_bits());
+    let transposed = this.fetches_transposed(src, space, bits);
+    comptime!(assert!(
+        transposed,
+        "Memory::fetch_blocks: only a whole stage laid along a run, filled from a plain, \
+         direct source of a known share, should be fetched into registers by blocks"
+    ));
+    let check = comptime!(src.access().overhang.masks());
+    let w = W::value();
+    comptime!(fill_extent(space, w, w, check));
+    let blocks = this.run_blocks(space, w, bits);
+    let fill = comptime!(this.access().copy.clone());
+    let s = src.edged(
+        src.window_view_storage::<T, W>(comptime!(Guard::Checked)),
+        check,
+    );
+    let layout = this.layout().clone();
+    fetch_blocks::<T, W>(&s, &layout, blocks, &fill, fetched);
+}
 
-    /// Transpose and store what [`fetch_blocks`](Memory::fetch_blocks) read into this stage over
-    /// `space`. The caller synchronizes the stage's owner as around any register store.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::store_transposed`.
-    pub fn store_blocks<T: Numeric, W: Size>(
-        &mut self,
-        #[comptime] space: &Space,
-        fetched: &Array<Vector<T, W>>,
-    ) {
-        let elem = elem_type_of::<T>();
-        let blocks = self.run_blocks(space, W::value(), comptime!(elem.size_bits()));
-        let fill = comptime!(self.access().copy.clone());
-        let layout = self.layout().clone();
-        let size!(R) = comptime!(blocks.run);
-        let d = self.lines_storage_mut::<T, R>();
-        store_blocks::<T, R, W>(d, &layout, blocks, &fill, fetched);
-    }
+#[cube]
+#[allow(dead_code)] // Reached through its expand, from `Tile::store_transposed`.
+pub fn store_fetched_blocks<T: Numeric, W: Size>(
+    this: &mut Memory,
+    #[comptime] space: &Space,
+    fetched: &Array<Vector<T, W>>,
+) {
+    let elem = elem_type_of::<T>();
+    let blocks = this.run_blocks(space, W::value(), comptime!(elem.size_bits()));
+    let fill = comptime!(this.access().copy.clone());
+    let layout = this.layout().clone();
+    let size!(R) = comptime!(blocks.run);
+    let d = this.lines_storage_mut::<T, R>();
+    store_blocks::<T, R, W>(d, &layout, blocks, &fill, fetched);
 }
 
 #[cfg(test)]

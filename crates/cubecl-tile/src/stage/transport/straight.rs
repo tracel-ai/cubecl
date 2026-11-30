@@ -8,106 +8,100 @@ use super::padded::widened_shape;
 use crate::*;
 
 #[cube]
-impl Memory {
-    /// Straight half of [`fill_from`](Memory::fill_from); `I2`/`WP2` are the storage element and
-    /// width.
-    pub fn fill_straight<I2: Numeric, WP2: Size>(
-        &mut self,
-        src: &Memory,
-        #[comptime] space: &Space,
-    ) {
-        self.carry_source_map(src);
-        let check = comptime!(src.access().overhang.masks());
-        let sw = comptime!(src.store().vector_size());
-        let w = comptime!(self.store().vector_size());
-        // A direct stage with no source window holds its logical box, whatever the source gathers.
-        let dense = comptime!(self.projection().is_direct() && self.source_window().is_none());
-        let compaction = comptime!(match dense {
-            true => None,
-            false => stage_compaction(&src.projection(), &self.projection(), w, space),
-        });
-        comptime!(assert!(
-            !dense
-                || src.projection().is_direct()
-                || src.projection().composition() == Composition::Disjoint
-                || (sw == w && !src.projection().is_rational()),
-            "Memory::fill_straight: a dense stage reads its gathered source through the source's \
-             map, which a padded or rational fill does not"
-        ));
-        // Empty when the window has no holes to skip.
-        let steps = comptime!(match &compaction {
-            Some(c) if !c.is_dense() => c.steps().to_vec(),
-            _ => Vec::new(),
-        });
-        let shape = self.layout().physical_shape.clone();
-        let plen = shape.len().comptime();
-        let total = self.stage_lines();
-        let layout = self.layout().clone();
-        let extent = comptime!(fill_extent(space, sw, w, check));
-        let src_rank = comptime!(src.projection().physical_rank());
-        let padding = comptime!((sw != w).then(|| {
-            // `source_component` only addresses the source when both boxes share a rank.
-            assert!(
-                src_rank == plen,
-                "Memory::fill_straight: a padded stage is a rank-{plen} box filled from a \
-                 rank-{src_rank} source, so a destination coordinate does not address it"
-            );
-            Padding {
-                width: w,
-                extent,
-                rank: src_rank,
-            }
-        }));
-        let fill = comptime!(self.access().copy.clone());
-        let total_c = total.constant();
-        // A gathered destination's line count must equal the compacted window's.
-        let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
-        comptime!(assert!(
-            match cells {
-                Some(n) => matches!(total_c, Some(t) if t as usize == n),
-                None => true,
-            },
-            "Memory::fill_straight: a gathered source fills a destination of {total_c:?} lines, \
-             but its compacted window is {cells:?}"
-        ));
-        // A partition no compaction stands in for, several of whose dimensions share one of its
-        // physical axes, is a source of fewer physical axes than the stage's logical ones:
-        // the stage's coordinates name its dimensions, not the source's physical ones.
-        let through_projection = comptime!(
-            compaction.is_none()
-                && !src.projection().is_direct()
-                && !src.projection().is_rational()
-                && (src_rank != plen || src.projection().composition() != Composition::Disjoint)
+pub fn fill_straight<I2: Numeric, WP2: Size>(
+    this: &mut Memory,
+    src: &Memory,
+    #[comptime] space: &Space,
+) {
+    carry_source_map(this, src);
+    let check = comptime!(src.access().overhang.masks());
+    let sw = comptime!(src.store().vector_size());
+    let w = comptime!(this.store().vector_size());
+    // A direct stage with no source window holds its logical box, whatever the source gathers.
+    let dense = comptime!(this.projection().is_direct() && this.source_window().is_none());
+    let compaction = comptime!(match dense {
+        true => None,
+        false => stage_compaction(&src.projection(), &this.projection(), w, space),
+    });
+    comptime!(assert!(
+        !dense
+            || src.projection().is_direct()
+            || src.projection().composition() == Composition::Disjoint
+            || (sw == w && !src.projection().is_rational()),
+        "Memory::fill_straight: a dense stage reads its gathered source through the source's \
+         map, which a padded or rational fill does not"
+    ));
+    // Empty when the window has no holes to skip.
+    let steps = comptime!(match &compaction {
+        Some(c) if !c.is_dense() => c.steps().to_vec(),
+        _ => Vec::new(),
+    });
+    let shape = this.layout().physical_shape.clone();
+    let plen = shape.len().comptime();
+    let total = this.stage_lines();
+    let layout = this.layout().clone();
+    let extent = comptime!(fill_extent(space, sw, w, check));
+    let src_rank = comptime!(src.projection().physical_rank());
+    let padding = comptime!((sw != w).then(|| {
+        // `source_component` only addresses the source when both boxes share a rank.
+        assert!(
+            src_rank == plen,
+            "Memory::fill_straight: a padded stage is a rank-{plen} box filled from a \
+             rank-{src_rank} source, so a destination coordinate does not address it"
         );
-        let d = self.lines_storage_mut::<I2, WP2>();
-        if sw == w {
-            fill_whole_lines::<I2, WP2>(
-                d,
-                src,
-                space,
-                &shape,
-                &layout,
-                total,
-                steps,
-                through_projection,
-                check,
-                fill,
-            );
-        } else {
-            fill_padded_lines::<I2, WP2>(
-                d, src, &shape, &layout, total, steps, plen, w, check, fill, padding,
-            );
+        Padding {
+            width: w,
+            extent,
+            rank: src_rank,
         }
+    }));
+    let fill = comptime!(this.access().copy.clone());
+    let total_c = total.constant();
+    // A gathered destination's line count must equal the compacted window's.
+    let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
+    comptime!(assert!(
+        match cells {
+            Some(n) => matches!(total_c, Some(t) if t as usize == n),
+            None => true,
+        },
+        "Memory::fill_straight: a gathered source fills a destination of {total_c:?} lines, \
+         but its compacted window is {cells:?}"
+    ));
+    // A partition no compaction stands in for, several of whose dimensions share one of its
+    // physical axes, is a source of fewer physical axes than the stage's logical ones:
+    // the stage's coordinates name its dimensions, not the source's physical ones.
+    let through_projection = comptime!(
+        compaction.is_none()
+            && !src.projection().is_direct()
+            && !src.projection().is_rational()
+            && (src_rank != plen || src.projection().composition() != Composition::Disjoint)
+    );
+    let d = this.lines_storage_mut::<I2, WP2>();
+    if sw == w {
+        fill_whole_lines::<I2, WP2>(
+            d,
+            src,
+            space,
+            &shape,
+            &layout,
+            total,
+            steps,
+            through_projection,
+            check,
+            fill,
+        );
+    } else {
+        fill_padded_lines::<I2, WP2>(
+            d, src, &shape, &layout, total, steps, plen, w, check, fill, padding,
+        );
     }
 }
 
+/// A gathered stage carries the source window's map in its own registers.
 #[cube]
-impl Memory {
-    /// A gathered stage carries the source window's map in its own registers.
-    fn carry_source_map(&mut self, src: &Memory) {
-        if comptime!(self.projection().is_rational() || self.projection().has_dynamic_scales()) {
-            self.map_mut().store_from(src.map());
-        }
+fn carry_source_map(this: &mut Memory, src: &Memory) {
+    if comptime!(this.projection().is_rational() || this.projection().has_dynamic_scales()) {
+        this.map_mut().store_from(src.map());
     }
 }
 

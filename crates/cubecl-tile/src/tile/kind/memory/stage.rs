@@ -72,328 +72,310 @@ impl StageOwner {
 }
 
 #[cube]
-impl Memory {
-    /// Allocate a shared-memory tile over `space` at physical `vector_size`.
-    /// `units` is the launch's cube size, `0` when unknown.
-    pub fn smem<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
-    ) -> Tile {
-        Memory::smem_owned::<T>(
-            space,
-            vector_size,
-            storage,
-            units,
-            comptime!(0usize),
-            comptime!(StageOwner::CUBE),
-        )
-    }
+pub fn smem<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] storage: StageStorage,
+    #[comptime] units: usize,
+) -> Tile {
+    Memory::smem_owned::<T>(
+        space,
+        vector_size,
+        storage,
+        units,
+        comptime!(0usize),
+        comptime!(StageOwner::CUBE),
+    )
+}
 
-    /// [`smem`](Memory::smem) for the stage `owner` holds: the cube's one, or the calling plane's
-    /// own copy, with a minimum byte alignment on the buffer, never below
-    /// [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an `ldmatrix` row address needs a chunk, and the copy
-    /// engine a whole sector. `units` is the launch's cube size, `0` when unknown.
-    pub fn smem_owned<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
-    ) -> Tile {
-        let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
-        let elem_bytes = T::size().comptime();
-        let form = comptime!(StageForm::dense(
-            space,
-            vector_size,
-            storage,
-            LineBytes(vector_size * elem_bytes)
-        ));
-        let map = RuntimeMap::integral(form.projection.physical_rank());
-        Memory::smem_with_form::<T>(
-            space,
-            vector_size,
-            units,
-            form,
+#[cube]
+pub fn smem_owned<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] storage: StageStorage,
+    #[comptime] units: usize,
+    #[comptime] alignment: usize,
+    #[comptime] owner: StageOwner,
+) -> Tile {
+    let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
+    let elem_bytes = T::size().comptime();
+    let form = comptime!(StageForm::dense(
+        space,
+        vector_size,
+        storage,
+        LineBytes(vector_size * elem_bytes)
+    ));
+    let map = RuntimeMap::integral(form.projection.physical_rank());
+    smem_with_form::<T>(
+        space,
+        vector_size,
+        units,
+        form,
+        map,
+        ComptimeOption::new_None(),
+        alignment,
+        owner,
+    )
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn smem_gathered<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] storage: StageStorage,
+    #[comptime] units: usize,
+    #[comptime] projection: Projection,
+    map: &RuntimeMap,
+    #[comptime] signed: bool,
+    #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
+    #[comptime] alignment: usize,
+    #[comptime] owner: StageOwner,
+) -> Tile {
+    let form = comptime!(StageForm::gathered(
+        space,
+        vector_size,
+        storage,
+        &projection
+    ));
+    let stage_map = RuntimeMap {
+        coefficients: map.coefficients.clone(),
+        residues: Coords::constant(comptime!(vec![0; form.projection.physical_rank()])),
+        // A compacted stage reads no digits: `Compaction::new` refuses them.
+        digit_starts: Coords::<u32>::new(),
+    };
+    let stage_map = if form.projection.is_rational() || form.projection.has_dynamic_scales() {
+        stage_map.stored()
+    } else {
+        stage_map
+    };
+    let source =
+        pending_source_window(form.steps.clone(), comptime!(signed), comptime!(boundaries));
+    smem_with_form::<T>(
+        space,
+        vector_size,
+        units,
+        form,
+        stage_map,
+        ComptimeOption::new_Some(source),
+        alignment,
+        comptime!(owner),
+    )
+}
+
+/// The body every plain smem constructor shares; `alignment` `0` is the element's own.
+///
+/// A stage each plane owns is one allocation of a copy per plane, the calling plane's copy
+/// windowed out by its position on the launch's `y` ([`Partitioning::cube_dim`]), each copy
+/// starting on the whole buffer's alignment.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn smem_with_form<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] units: usize,
+    #[comptime] form: StageForm,
+    map: RuntimeMap,
+    source: ComptimeOption<SourceWindow>,
+    #[comptime] alignment: usize,
+    #[comptime] owner: StageOwner,
+) -> Tile {
+    let size!(W) = vector_size;
+    let cells = form.cells();
+    let smem = match owner {
+        StageOwner::Cube { .. } => shared_lines::<T, W>(cells, alignment),
+        StageOwner::Plane { planes } => plane_copy::<T, W>(cells, vector_size, alignment, planes),
+    };
+    smem_over::<T, _, _>(
+        space,
+        vector_size,
+        owner.fill(units),
+        &smem,
+        comptime!(Packing::Plain),
+        form,
+        map,
+        source,
+    )
+}
+
+#[cube]
+pub fn smem_packed<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] storage: StageStorage,
+    #[comptime] units: usize,
+    #[comptime] packing: Packing,
+    #[comptime] alignment: usize,
+    #[comptime] owner: StageOwner,
+) -> Tile {
+    let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
+    let word_bytes = u32::size().comptime();
+    let form = comptime!(StageForm::dense(
+        space,
+        vector_size,
+        storage,
+        LineBytes(packing.physical(vector_size) * word_bytes)
+    ));
+    let size!(WP) = packing.physical(vector_size);
+    let smem = Shared::<[Vector<u32, WP>]>::new_aligned_slice(form.cells(), alignment);
+    let map = RuntimeMap::integral(form.projection.physical_rank());
+    smem_over::<T, _, _>(
+        space,
+        vector_size,
+        owner.fill(units),
+        &smem,
+        comptime!(packing),
+        form,
+        map,
+        ComptimeOption::new_None(),
+    )
+}
+
+/// The body every smem constructor shares: scalar-erases `smem` and windows the whole buffer,
+/// filled by the units `fill` names.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn smem_over<T: Numeric, H: Numeric, S: CubePrimitive<Scalar = H>>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] fill: Level,
+    smem: &Shared<[S]>,
+    #[comptime] packing: Packing,
+    #[comptime] form: StageForm,
+    map: RuntimeMap,
+    source: ComptimeOption<SourceWindow>,
+) -> Tile {
+    // Held at the element it is declared at: `u32` words under a packing.
+    let backing = Backing::new_Buffer(Raw::<Slice>::of::<H>(unsafe {
+        smem.inner_ref()
+            .downcast_unchecked::<H>()
+            .as_boxed_unchecked()
+    }));
+    Memory::smem_backed::<T>(
+        space,
+        vector_size,
+        fill,
+        backing,
+        packing,
+        form,
+        map,
+        source,
+        comptime!(Write::Replace),
+        comptime!(Overhang::Never),
+    )
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn smem_backed<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] vector_size: usize,
+    #[comptime] fill: Level,
+    backing: Backing,
+    #[comptime] packing: Packing,
+    #[comptime] form: StageForm,
+    map: RuntimeMap,
+    source: ComptimeOption<SourceWindow>,
+    #[comptime] write: Write,
+    #[comptime] overhang: Overhang,
+) -> Tile {
+    let (physical_shape, physical_strides) = storage_layout(form.clone());
+    let (origin, extent) = full_window(form.clone());
+    // The bound is the buffer's extent: a region past it is one a masked write skips.
+    let bound = extent.clone();
+    let gmem_projection = form.positional.clone();
+    Tile::from_parts(
+        TileKind::new_Memory(Memory::new(
+            comptime!(AddressSpace::Shared),
+            Store::untiled(backing, vector_size, packing),
+            BufferLayout {
+                physical_shape,
+                physical_strides,
+                projection: gmem_projection,
+                rows: form.rows,
+                order: form.order,
+                paging: ComptimeOption::new_None(),
+            },
+            // Empty: a list over the buffer's own axes would misalign one level down.
+            Window::new(origin, extent, bound, false, comptime!(SmallVec::new())),
+            form.projection,
             map,
-            ComptimeOption::new_None(),
-            alignment,
-            owner,
-        )
-    }
-
-    /// [`smem`](Memory::smem) for a gathered operand: the compacted physical window its sub-tile
-    /// reads ([`Compaction`]), still addressed by the operand's own [`Projection`], filled by the
-    /// units of the cube `owner` names or landed whole by the TMA engine, aligned to `alignment`
-    /// bytes (`0` the element's own).
-    #[allow(clippy::too_many_arguments)]
-    pub fn smem_gathered<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
-        #[comptime] projection: Projection,
-        map: &RuntimeMap,
-        #[comptime] signed: bool,
-        #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
-    ) -> Tile {
-        let form = comptime!(StageForm::gathered(
-            space,
-            vector_size,
-            storage,
-            &projection
-        ));
-        let stage_map = RuntimeMap {
-            coefficients: map.coefficients.clone(),
-            residues: Coords::constant(comptime!(vec![0; form.projection.physical_rank()])),
-            // A compacted stage reads no digits: `Compaction::new` refuses them.
-            digit_starts: Coords::<u32>::new(),
-        };
-        let stage_map = if form.projection.is_rational() || form.projection.has_dynamic_scales() {
-            stage_map.stored()
-        } else {
-            stage_map
-        };
-        let source = Memory::pending_source_window(
-            form.steps.clone(),
-            comptime!(signed),
-            comptime!(boundaries),
-        );
-        Memory::smem_with_form::<T>(
-            space,
-            vector_size,
-            units,
-            form,
-            stage_map,
-            ComptimeOption::new_Some(source),
-            alignment,
-            comptime!(owner),
-        )
-    }
-
-    /// The body every plain smem constructor shares; `alignment` `0` is the element's own.
-    ///
-    /// A stage each plane owns is one allocation of a copy per plane, the calling plane's copy
-    /// windowed out by its position on the launch's `y` ([`Partitioning::cube_dim`]), each copy
-    /// starting on the whole buffer's alignment.
-    #[allow(clippy::too_many_arguments)]
-    fn smem_with_form<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] units: usize,
-        #[comptime] form: StageForm,
-        map: RuntimeMap,
-        source: ComptimeOption<SourceWindow>,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
-    ) -> Tile {
-        let size!(W) = vector_size;
-        let cells = form.cells();
-        let smem = match owner {
-            StageOwner::Cube { .. } => shared_lines::<T, W>(cells, alignment),
-            StageOwner::Plane { planes } => {
-                plane_copy::<T, W>(cells, vector_size, alignment, planes)
-            }
-        };
-        Memory::smem_over::<T, _, _>(
-            space,
-            vector_size,
-            owner.fill(units),
-            &smem,
-            comptime!(Packing::Plain),
-            form,
-            map,
+            Coords::<i32>::new(),
+            comptime!(Access {
+                whole: true,
+                overhang,
+                write,
+                copy: fill,
+                storage: WindowStorage::Stored(Storage::Strided),
+                // Read as a source, a stage is copied out by the units that read it.
+                delivery: Delivery::SyncPerUnit,
+            }),
+            comptime!(SplitShare::Whole),
             source,
-        )
-    }
+        )),
+        Factor::none(),
+        comptime!(Placement::new(space.clone(), 0usize, Vec::new())),
+        elem_type_of::<T>(),
+    )
+}
 
-    /// [`smem`](Memory::smem) over the words a [`packed`](Packing::Packed) operand is stored in.
-    ///
-    /// The buffer starts on `alignment` bytes, never below [`RowChunks::STAGE_ALIGNMENT_BYTES`]: an
-    /// `ldmatrix` row address needs a chunk, the copy engine a whole sector, and a TMA box the
-    /// descriptor's swizzle span.
-    pub fn smem_packed<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] storage: StageStorage,
-        #[comptime] units: usize,
-        #[comptime] packing: Packing,
-        #[comptime] alignment: usize,
-        #[comptime] owner: StageOwner,
-    ) -> Tile {
-        let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
-        let word_bytes = u32::size().comptime();
-        let form = comptime!(StageForm::dense(
-            space,
-            vector_size,
-            storage,
-            LineBytes(packing.physical(vector_size) * word_bytes)
-        ));
-        let size!(WP) = packing.physical(vector_size);
-        let smem = Shared::<[Vector<u32, WP>]>::new_aligned_slice(form.cells(), alignment);
-        let map = RuntimeMap::integral(form.projection.physical_rank());
-        Memory::smem_over::<T, _, _>(
-            space,
-            vector_size,
-            owner.fill(units),
-            &smem,
-            comptime!(packing),
-            form,
-            map,
-            ComptimeOption::new_None(),
-        )
-    }
+#[cube]
+pub fn landing<T: Numeric>(
+    #[comptime] space: &Space,
+    #[comptime] units: usize,
+    #[comptime] planes: usize,
+) -> (Tile, Shared<[T]>) {
+    let cells = comptime!(
+        (0..space.rank())
+            .map(|p| space.extent_at(p))
+            .product::<usize>()
+    );
+    let start = PLANE_POS.cast::<usize>() * cells;
+    let end = start + cells;
+    let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[start..end]);
+    let elem_bytes = T::size().comptime();
+    let form = comptime!(StageForm::dense(
+        space,
+        1,
+        StageStorage::STRIDED,
+        LineBytes(elem_bytes)
+    ));
+    let map = RuntimeMap::integral(form.projection.physical_rank());
+    let tile = smem_over::<T, _, _>(
+        space,
+        1usize,
+        comptime!(Level::copied_by_cube(units)),
+        &window,
+        comptime!(Packing::Plain),
+        form,
+        map,
+        ComptimeOption::new_None(),
+    );
+    (tile, window)
+}
 
-    /// The body every smem constructor shares: scalar-erases `smem` and windows the whole buffer,
-    /// filled by the units `fill` names.
-    #[allow(clippy::too_many_arguments)]
-    fn smem_over<T: Numeric, H: Numeric, S: CubePrimitive<Scalar = H>>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] fill: Level,
-        smem: &Shared<[S]>,
-        #[comptime] packing: Packing,
-        #[comptime] form: StageForm,
-        map: RuntimeMap,
-        source: ComptimeOption<SourceWindow>,
-    ) -> Tile {
-        // Held at the element it is declared at: `u32` words under a packing.
-        let backing = Backing::new_Buffer(Raw::<Slice>::of::<H>(unsafe {
-            smem.inner_ref()
-                .downcast_unchecked::<H>()
-                .as_boxed_unchecked()
-        }));
-        Memory::smem_backed::<T>(
-            space,
-            vector_size,
-            fill,
-            backing,
-            packing,
-            form,
-            map,
-            source,
-            comptime!(Write::Replace),
-            comptime!(Overhang::Never),
-        )
+/// An unfilled [`SourceWindow`] for a gathered stage; each [`fill_from`](Memory::fill_from)
+/// writes its origin and bound.
+#[cube]
+fn pending_source_window(
+    #[comptime] steps: SmallVec<[usize; MAX_RANK]>,
+    #[comptime] signed: bool,
+    #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
+) -> SourceWindow {
+    let rank = steps.len();
+    let mut origin = Coords::<i32>::new();
+    let mut bound = Coords::<u32>::new();
+    #[unroll]
+    for _ in 0..rank {
+        origin.push(0i32);
+        bound.push(0u32);
     }
-
-    /// The whole-buffer window over a shared-memory `backing` laid out as `form`, a write past
-    /// its extent masked where `overhang` says a region larger than the buffer writes into it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn smem_backed<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] vector_size: usize,
-        #[comptime] fill: Level,
-        backing: Backing,
-        #[comptime] packing: Packing,
-        #[comptime] form: StageForm,
-        map: RuntimeMap,
-        source: ComptimeOption<SourceWindow>,
-        #[comptime] write: Write,
-        #[comptime] overhang: Overhang,
-    ) -> Tile {
-        let (physical_shape, physical_strides) = storage_layout(form.clone());
-        let (origin, extent) = full_window(form.clone());
-        // The bound is the buffer's extent: a region past it is one a masked write skips.
-        let bound = extent.clone();
-        let gmem_projection = form.positional.clone();
-        Tile::from_parts(
-            TileKind::new_Memory(Memory::new(
-                comptime!(AddressSpace::Shared),
-                Store::untiled(backing, vector_size, packing),
-                BufferLayout {
-                    physical_shape,
-                    physical_strides,
-                    projection: gmem_projection,
-                    rows: form.rows,
-                    order: form.order,
-                    paging: ComptimeOption::new_None(),
-                },
-                // Empty: a list over the buffer's own axes would misalign one level down.
-                Window::new(origin, extent, bound, false, comptime!(SmallVec::new())),
-                form.projection,
-                map,
-                Coords::<i32>::new(),
-                comptime!(Access {
-                    whole: true,
-                    overhang,
-                    write,
-                    copy: fill,
-                    storage: WindowStorage::Stored(Storage::Strided),
-                    // Read as a source, a stage is copied out by the units that read it.
-                    delivery: Delivery::SyncPerUnit,
-                }),
-                comptime!(SplitShare::Whole),
-                source,
-            )),
-            Factor::none(),
-            comptime!(Placement::new(space.clone(), 0usize, Vec::new())),
-            elem_type_of::<T>(),
-        )
-    }
-
-    /// One plane's landing: a dense scalar stage over `space`, one window per plane in one buffer.
-    /// The buffer is returned beside the tile.
-    pub fn landing<T: Numeric>(
-        #[comptime] space: &Space,
-        #[comptime] units: usize,
-        #[comptime] planes: usize,
-    ) -> (Tile, Shared<[T]>) {
-        let cells = comptime!(
-            (0..space.rank())
-                .map(|p| space.extent_at(p))
-                .product::<usize>()
-        );
-        let start = PLANE_POS.cast::<usize>() * cells;
-        let end = start + cells;
-        let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[start..end]);
-        let elem_bytes = T::size().comptime();
-        let form = comptime!(StageForm::dense(
-            space,
-            1,
-            StageStorage::STRIDED,
-            LineBytes(elem_bytes)
-        ));
-        let map = RuntimeMap::integral(form.projection.physical_rank());
-        let tile = Memory::smem_over::<T, _, _>(
-            space,
-            1usize,
-            comptime!(Level::copied_by_cube(units)),
-            &window,
-            comptime!(Packing::Plain),
-            form,
-            map,
-            ComptimeOption::new_None(),
-        );
-        (tile, window)
-    }
-
-    /// An unfilled [`SourceWindow`] for a gathered stage; each [`fill_from`](Memory::fill_from)
-    /// writes its origin and bound.
-    fn pending_source_window(
-        #[comptime] steps: SmallVec<[usize; MAX_RANK]>,
-        #[comptime] signed: bool,
-        #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
-    ) -> SourceWindow {
-        let rank = steps.len();
-        let mut origin = Coords::<i32>::new();
-        let mut bound = Coords::<u32>::new();
-        #[unroll]
-        for _ in 0..rank {
-            origin.push(0i32);
-            bound.push(0u32);
-        }
-        SourceWindow {
-            origin,
-            bound,
-            steps: comptime!(steps),
-            signed: comptime!(signed),
-            boundaries: comptime!(boundaries),
-        }
+    SourceWindow {
+        origin,
+        bound,
+        steps: comptime!(steps),
+        signed: comptime!(signed),
+        boundaries: comptime!(boundaries),
     }
 }
 

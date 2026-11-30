@@ -240,129 +240,126 @@ fn held_as<H: Numeric, E: CubePrimitive>(tensor: &Tensor<E>) -> Raw<Slice> {
 }
 
 #[cube]
-impl Memory {
-    /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
-    // The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
-    #[allow(clippy::needless_range_loop)]
-    pub fn global(operand: GlobalOperand) -> Memory {
-        let backing = operand.backing;
-        let geometry = operand.geometry;
-        let paging = operand.paging;
-        let coefficients = operand.coefficients;
-        let offsets = operand.offsets;
-        let bound_width = comptime!(operand.bound_width);
-        let space = comptime!(operand.space.clone());
-        let spec = comptime!(operand.spec.clone());
-        let write = comptime!(operand.write);
-        let split_share = comptime!(SplitShare::Whole);
-        let space = space.subspace(spec.dimensions());
-        let projection = spec.projection().clone();
-        let coords = projection.untiled();
-        let packing = spec.packing();
-        let vector_size = packing.served(bound_width);
-        let axes_given = geometry.shape().len();
-        let coefficients_given = coefficients.len();
-        let offsets_given = offsets.len();
-        comptime!(assert!(
-            axes_given == projection.physical_rank(),
-            "GlobalOperand: the projection addresses {} physical axes but {axes_given} were given",
-            projection.physical_rank()
-        ));
-        comptime!(assert!(
-            coefficients_given == coords.dynamic_coefficient_count(),
-            "GlobalOperand: the projection has {} Dynamic coefficients and divisors but \
-             {coefficients_given} were given",
-            coords.dynamic_coefficient_count()
-        ));
-        comptime!(assert!(
-            offsets_given == coords.dynamic_offset_count(),
-            "GlobalOperand: the projection has {} Dynamic offsets but {offsets_given} were given",
-            coords.dynamic_offset_count()
-        ));
-        comptime!(check_operand(&space, &spec, vector_size));
-        comptime!(assert!(
-            paging.is_some() == spec.paging().is_some(),
-            "GlobalOperand: a spec stating paging is read through its table \
-             (GlobalOperand::paged), and only such a spec is"
-        ));
-        // Gathered buffers have fewer physical axes than logical; storage-tiled ones have more.
-        let rank = projection.physical_rank();
-        // The buffer read in loads: each axis's extent over what one load covers of it, every
-        // stride counted in loads. A plain buffer's innermost axis counts lines one line apart and
-        // the coarser strides divide by the width; a stored tile a load takes whole is one.
-        let load = comptime!(
-            VectorTile::new(
-                spec.stored_tiles(),
-                space.dimension_at(space.rank() - 1),
-                vector_size
-            )
-            .unwrap_or_else(|why| panic!("GlobalOperand: {vector_size} values a load: {why}"))
-        );
-        let parts = load.parts(spec.stored_tiles(), &projection);
-        // A stated tile's extent is the statement's, not read off the buffer: the reads over it
-        // divide by a constant.
-        let stated = comptime!(VectorTile::stated_extents(spec.stored_tiles(), &projection));
-        let mut physical_shape = Coords::<u32>::new();
-        let mut physical_strides = Coords::<u32>::new();
-        #[unroll]
-        for i in 0..rank {
-            let part = comptime!(parts[i] as u32);
-            if comptime!(stated[i].is_some()) {
-                physical_shape.push(comptime!(stated[i].unwrap() as u32 / part));
-            } else {
-                physical_shape.push(geometry.shape().at(i) / part);
-            }
-            physical_strides.push(geometry.strides().at(i) * part / comptime!(vector_size as u32));
-        }
-        let gmem_projection = projection.positional();
-        // The product of the physical shape, so tiled (padded) operands get the logical extent.
-        let bound = logical_extent(&gmem_projection, &physical_shape);
-        let (origin, extent, map) = top_window(
-            &space,
-            &bound,
-            &offsets,
-            coefficients,
-            load.clone(),
-            &coords,
-        );
-        Memory::new(
-            comptime!(AddressSpace::Global),
-            Store::new(
-                backing,
-                comptime!(vector_size),
-                comptime!(packing),
-                comptime!(spec.stored_tiles().to_vec()),
-            ),
-            BufferLayout {
-                physical_shape,
-                physical_strides,
-                projection: gmem_projection,
-                rows: RowArrangement::InOrder,
-                order: StageOrder::AsSource,
-                paging,
-            },
-            Window::new(
-                origin,
-                extent,
-                bound,
-                coords.may_underflow(),
-                comptime!(cubecl::zspace::SmallVec::from_slice(spec.boundary_modes())),
-            ),
-            comptime!(coords),
-            map,
-            offsets,
-            comptime!(Access {
-                whole: true,
-                overhang: overhang_of(&spec),
-                write,
-                copy: Level::copied_by_cube(spec.units()),
-                storage: WindowStorage::Stored(spec.storage()),
-                delivery: spec.delivered_by(),
-            }),
-            split_share,
-            ComptimeOption::new_None(),
+// The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
+#[allow(clippy::needless_range_loop)]
+pub fn global(operand: GlobalOperand) -> Memory {
+    let backing = operand.backing;
+    let geometry = operand.geometry;
+    let paging = operand.paging;
+    let coefficients = operand.coefficients;
+    let offsets = operand.offsets;
+    let bound_width = comptime!(operand.bound_width);
+    let space = comptime!(operand.space.clone());
+    let spec = comptime!(operand.spec.clone());
+    let write = comptime!(operand.write);
+    let split_share = comptime!(SplitShare::Whole);
+    let space = space.subspace(spec.dimensions());
+    let projection = spec.projection().clone();
+    let coords = projection.untiled();
+    let packing = spec.packing();
+    let vector_size = packing.served(bound_width);
+    let axes_given = geometry.shape().len();
+    let coefficients_given = coefficients.len();
+    let offsets_given = offsets.len();
+    comptime!(assert!(
+        axes_given == projection.physical_rank(),
+        "GlobalOperand: the projection addresses {} physical axes but {axes_given} were given",
+        projection.physical_rank()
+    ));
+    comptime!(assert!(
+        coefficients_given == coords.dynamic_coefficient_count(),
+        "GlobalOperand: the projection has {} Dynamic coefficients and divisors but \
+         {coefficients_given} were given",
+        coords.dynamic_coefficient_count()
+    ));
+    comptime!(assert!(
+        offsets_given == coords.dynamic_offset_count(),
+        "GlobalOperand: the projection has {} Dynamic offsets but {offsets_given} were given",
+        coords.dynamic_offset_count()
+    ));
+    comptime!(check_operand(&space, &spec, vector_size));
+    comptime!(assert!(
+        paging.is_some() == spec.paging().is_some(),
+        "GlobalOperand: a spec stating paging is read through its table \
+         (GlobalOperand::paged), and only such a spec is"
+    ));
+    // Gathered buffers have fewer physical axes than logical; storage-tiled ones have more.
+    let rank = projection.physical_rank();
+    // The buffer read in loads: each axis's extent over what one load covers of it, every
+    // stride counted in loads. A plain buffer's innermost axis counts lines one line apart and
+    // the coarser strides divide by the width; a stored tile a load takes whole is one.
+    let load = comptime!(
+        VectorTile::new(
+            spec.stored_tiles(),
+            space.dimension_at(space.rank() - 1),
+            vector_size
         )
+        .unwrap_or_else(|why| panic!("GlobalOperand: {vector_size} values a load: {why}"))
+    );
+    let parts = load.parts(spec.stored_tiles(), &projection);
+    // A stated tile's extent is the statement's, not read off the buffer: the reads over it
+    // divide by a constant.
+    let stated = comptime!(VectorTile::stated_extents(spec.stored_tiles(), &projection));
+    let mut physical_shape = Coords::<u32>::new();
+    let mut physical_strides = Coords::<u32>::new();
+    #[unroll]
+    for i in 0..rank {
+        let part = comptime!(parts[i] as u32);
+        if comptime!(stated[i].is_some()) {
+            physical_shape.push(comptime!(stated[i].unwrap() as u32 / part));
+        } else {
+            physical_shape.push(geometry.shape().at(i) / part);
+        }
+        physical_strides.push(geometry.strides().at(i) * part / comptime!(vector_size as u32));
     }
+    let gmem_projection = projection.positional();
+    // The product of the physical shape, so tiled (padded) operands get the logical extent.
+    let bound = logical_extent(&gmem_projection, &physical_shape);
+    let (origin, extent, map) = top_window(
+        &space,
+        &bound,
+        &offsets,
+        coefficients,
+        load.clone(),
+        &coords,
+    );
+    Memory::new(
+        comptime!(AddressSpace::Global),
+        Store::new(
+            backing,
+            comptime!(vector_size),
+            comptime!(packing),
+            comptime!(spec.stored_tiles().to_vec()),
+        ),
+        BufferLayout {
+            physical_shape,
+            physical_strides,
+            projection: gmem_projection,
+            rows: RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paging,
+        },
+        Window::new(
+            origin,
+            extent,
+            bound,
+            coords.may_underflow(),
+            comptime!(cubecl::zspace::SmallVec::from_slice(spec.boundary_modes())),
+        ),
+        comptime!(coords),
+        map,
+        offsets,
+        comptime!(Access {
+            whole: true,
+            overhang: overhang_of(&spec),
+            write,
+            copy: Level::copied_by_cube(spec.units()),
+            storage: WindowStorage::Stored(spec.storage()),
+            delivery: spec.delivered_by(),
+        }),
+        split_share,
+        ComptimeOption::new_None(),
+    )
 }
 
 /// How a launched operand relates to the window overhanging its data: masked where its spec

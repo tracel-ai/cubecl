@@ -479,37 +479,24 @@ pub fn expand_inside_run(this: &TileExpand, _scope: &Scope) -> TileExpand {
 }
 
 #[cube]
-impl Memory {
-    /// The bound a walk reads off axis `p`: the window's, or its run's length where an index placed
-    /// a run along it, so a walk over the window steps the run alone.
-    pub fn walked_bound(&self, #[comptime] p: usize) -> u32 {
-        let bound = self.window().bound.at(p);
-        let runs = self.runs_along(p);
-        if comptime!(runs) {
-            bound.minus(self.window().origin.at(p).cast::<u32>())
-        } else {
-            bound
-        }
+pub fn walked_bound(this: &Memory, #[comptime] p: usize) -> u32 {
+    let bound = this.window().bound.at(p);
+    let runs = this.runs_along(p);
+    if comptime!(runs) {
+        bound.minus(this.window().origin.at(p).cast::<u32>())
+    } else {
+        bound
     }
 }
 
-impl Memory {
-    /// Whether an index placed a run along axis `p` of this window.
-    pub fn runs_along(&self, _p: usize) -> comptime_type!(bool) {
-        cubecl::unexpanded!()
-    }
-}
-
-impl MemoryExpand {
-    pub fn __expand_runs_along_method(&self, _scope: &Scope, p: usize) -> bool {
-        match &self.index() {
-            ComptimeOptionExpand::Some(table) => {
-                table.placed
-                    && matches!(table.indexing, Indexing::Run(dimension)
-                        if placed_axis(self.projection(), dimension) == Some(p))
-            }
-            ComptimeOptionExpand::None => false,
+pub fn expand_runs_along(this: &MemoryExpand, p: usize) -> bool {
+    match &this.index() {
+        ComptimeOptionExpand::Some(table) => {
+            table.placed
+                && matches!(table.indexing, Indexing::Run(dimension)
+                    if placed_axis(this.projection(), dimension) == Some(p))
         }
+        ComptimeOptionExpand::None => false,
     }
 }
 
