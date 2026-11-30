@@ -439,6 +439,11 @@ pub(crate) fn import_host_memory(
     if let Some(error) = failure {
         return Err(refused(alloc::format!("wgpu refused the imported buffer: {error}")));
     }
+    // A device lost while registering drops the buffer without reporting to either scope.
+    // SAFETY: the raw buffer is only checked for presence.
+    if unsafe { buffer.as_hal::<hal::api::Vulkan>() }.is_none() {
+        return Err(refused("the device was lost while wgpu registered the import".into()));
+    }
     Ok(WgpuMemory {
         buffer,
         address: NonZeroU64::new(address),
