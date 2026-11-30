@@ -59,16 +59,26 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
     /// list shifts the value in from the end instead, as [`TopK::insert`](crate::TopK::insert)
     /// does.
     pub fn insert(&mut self, value: Vector<E, N>, #[comptime] monoid: Monoid) {
-        ordered_only(monoid);
-        let k = K::value();
-        let lanes = N::value();
-        let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
-        if !every_lane::<N>(stays_ahead::<E, N>(self.values[k - 1], value, monoid)) {
-            if comptime!(unrolled || lanes > 1) {
-                self.walk(value, monoid, unrolled);
-            } else {
-                self.shift_in(value, monoid);
-            }
+        insert_value::<E, N, K>(self, value, monoid)
+    }
+}
+
+/// [`TopValues::insert`].
+#[cube]
+fn insert_value<E: Numeric, N: Size, K: Size>(
+    this: &mut TopValues<E, N, K>,
+    value: Vector<E, N>,
+    #[comptime] monoid: Monoid,
+) {
+    ordered_only(monoid);
+    let k = K::value();
+    let lanes = N::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    if !every_lane::<N>(stays_ahead::<E, N>(this.values[k - 1], value, monoid)) {
+        if comptime!(unrolled || lanes > 1) {
+            this.walk(value, monoid, unrolled);
+        } else {
+            this.shift_in(value, monoid);
         }
     }
 }

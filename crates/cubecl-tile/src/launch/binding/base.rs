@@ -391,16 +391,7 @@ impl Bound {
     ///
     /// For an operand built over geometry alone.
     pub fn arg(self) -> TileTensorLaunch {
-        let width = self.bound_width();
-        match self.values {
-            BoundValues::Tensor(tensor, element) => {
-                TileTensorLaunch::new(tensor, element, width, self.spec)
-            }
-            BoundValues::Indexed(launch) => launch,
-            BoundValues::Geometry => {
-                panic!("Bound::arg: the operand should hold a tensor, not geometry alone")
-            }
-        }
+        launch_arg(self)
     }
 
     /// This operand read through `table` under `indexing`, as
@@ -431,15 +422,7 @@ impl Bound {
     /// For an operand built over geometry alone, or one a table places, which only a
     /// [`TileTensor`](crate::TileTensor) reads.
     pub fn tensor(self) -> TensorArg {
-        match self.values {
-            BoundValues::Tensor(tensor, _) => tensor,
-            BoundValues::Indexed(_) => {
-                panic!("Bound::tensor: a table should not place an operand read as a bare tensor")
-            }
-            BoundValues::Geometry => {
-                panic!("Bound::tensor: the operand should hold a tensor, not geometry alone")
-            }
-        }
+        tensor_arg(self)
     }
 
     /// The comptime spec the kernel compiles this operand with.
@@ -480,6 +463,33 @@ impl Bound {
     /// binding served fewer values a line than a word holds is still read a whole word at a time.
     pub fn bound_width(&self) -> usize {
         self.spec.packing().physical(self.vector_size).max(1)
+    }
+}
+
+/// [`Bound::tensor`].
+fn tensor_arg(this: Bound) -> TensorArg {
+    match this.values {
+        BoundValues::Tensor(tensor, _) => tensor,
+        BoundValues::Indexed(_) => {
+            panic!("Bound::tensor: a table should not place an operand read as a bare tensor")
+        }
+        BoundValues::Geometry => {
+            panic!("Bound::tensor: the operand should hold a tensor, not geometry alone")
+        }
+    }
+}
+
+/// [`Bound::arg`].
+fn launch_arg(this: Bound) -> TileTensorLaunch {
+    let width = this.bound_width();
+    match this.values {
+        BoundValues::Tensor(tensor, element) => {
+            TileTensorLaunch::new(tensor, element, width, this.spec)
+        }
+        BoundValues::Indexed(launch) => launch,
+        BoundValues::Geometry => {
+            panic!("Bound::arg: the operand should hold a tensor, not geometry alone")
+        }
     }
 }
 

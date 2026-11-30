@@ -85,37 +85,7 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
         index: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     ) {
-        ordered_only(monoid);
-        let k = K::value();
-        let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
-        let elem = elem_type_of::<E>();
-        let mut nan = false;
-        if comptime!(elem.is_float()) {
-            nan = any_lane::<N>(nan_lanes::<E, N>(value));
-        }
-        if nan {
-            if unrolled {
-                self.walk_turning(value, index, monoid);
-            } else {
-                self.walk_in_full_order(value, index, monoid, false);
-            }
-        } else {
-            let enters = takes_the_slot::<E, N>(
-                self.values[k - 1],
-                self.indices[k - 1],
-                value,
-                index,
-                monoid,
-            );
-            let lanes = N::value();
-            if any_lane::<N>(enters) {
-                if comptime!(unrolled || lanes > 1) {
-                    self.walk(value, index, monoid, unrolled);
-                } else {
-                    self.shift_in(value, index, monoid);
-                }
-            }
-        }
+        insert_value::<E, N, K>(self, value, index, monoid)
     }
 
     /// `value`, read at `index`, kept in this list if it is among the `K` best, every step
@@ -129,20 +99,72 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
         index: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     ) {
-        ordered_only(monoid);
-        let k = K::value();
-        let last = Indexed::<E, N> {
-            value: self.values[k - 1],
-            index: self.indices[k - 1],
-        };
-        let read = Indexed::<E, N> { value, index };
-        if any_lane::<N>(wins::<E, N>(read, last, monoid)) {
-            self.walk_in_full_order(
-                value,
-                index,
-                monoid,
-                comptime!(k * k <= TOP_K_UNROLL_BUDGET),
-            );
+        insert_in_order::<E, N, K>(self, value, index, monoid)
+    }
+}
+
+/// [`TopK::insert_in_full_order`].
+#[cube]
+fn insert_in_order<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    ordered_only(monoid);
+    let k = K::value();
+    let last = Indexed::<E, N> {
+        value: this.values[k - 1],
+        index: this.indices[k - 1],
+    };
+    let read = Indexed::<E, N> { value, index };
+    if any_lane::<N>(wins::<E, N>(read, last, monoid)) {
+        this.walk_in_full_order(
+            value,
+            index,
+            monoid,
+            comptime!(k * k <= TOP_K_UNROLL_BUDGET),
+        );
+    }
+}
+
+/// [`TopK::insert`].
+#[cube]
+fn insert_value<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    ordered_only(monoid);
+    let k = K::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    let elem = elem_type_of::<E>();
+    let mut nan = false;
+    if comptime!(elem.is_float()) {
+        nan = any_lane::<N>(nan_lanes::<E, N>(value));
+    }
+    if nan {
+        if unrolled {
+            this.walk_turning(value, index, monoid);
+        } else {
+            this.walk_in_full_order(value, index, monoid, false);
+        }
+    } else {
+        let enters = takes_the_slot::<E, N>(
+            this.values[k - 1],
+            this.indices[k - 1],
+            value,
+            index,
+            monoid,
+        );
+        let lanes = N::value();
+        if any_lane::<N>(enters) {
+            if comptime!(unrolled || lanes > 1) {
+                this.walk(value, index, monoid, unrolled);
+            } else {
+                this.shift_in(value, index, monoid);
+            }
         }
     }
 }
