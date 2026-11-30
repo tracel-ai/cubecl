@@ -83,7 +83,7 @@ fn sink_kernel<E: Float>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(out.spec.clone()),
+        comptime!(out.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -320,7 +320,7 @@ fn sink_matmul<E: Numeric, EA: Numeric>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(c.spec.clone()),
+        comptime!(c.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -357,7 +357,7 @@ fn source_matmul<E: Numeric, EA: Numeric>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(a.spec.clone()),
+        comptime!(a.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let b = b.tile(&space);
@@ -565,7 +565,7 @@ fn wide_sink_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(out.spec.clone()),
+        comptime!(out.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -589,7 +589,7 @@ fn wide_source_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(input.spec.clone()),
+        comptime!(input.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let mut dst = out.tile_mut(&space);
@@ -796,7 +796,7 @@ fn counted_source_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(input.spec.clone()),
+        comptime!(input.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let dst = out.tile_mut(&space);

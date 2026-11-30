@@ -22,7 +22,7 @@ pub struct RecipeCoords {
     origin: Coords<u32>,
     offset: Coords<u32>,
     #[cube(comptime)]
-    pub space: Space,
+    space: Space,
 }
 
 #[cube]
@@ -49,6 +49,20 @@ impl RecipeCoords {
         self.at(comptime!(self.space.position(dimension)))
     }
 }
+
+#[cube]
+impl RecipeCoords {
+    pub(crate) fn space(&self) -> comptime_type!(Space) {
+        comptime!(self.space.clone())
+    }
+}
+
+impl RecipeCoordsExpand {
+    pub(crate) fn space(&self) -> &Space {
+        &self.space
+    }
+}
+
 
 /// An N-dimensional scalar field evaluated at absolute logical coordinates.
 #[cube(expand_base_traits = "ExpandTypeClone")]

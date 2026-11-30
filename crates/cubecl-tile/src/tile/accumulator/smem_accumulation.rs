@@ -17,11 +17,25 @@ use crate::*;
 #[derive(CubeType)]
 pub struct SmemAccumulation {
     /// Writes add into the cell atomically.
-    pub sink: Tile,
+    sink: Tile,
     /// Reads the sum back at the opened tile's element; valid only once every plane has drained
     /// and the cube has synced.
-    pub source: Tile,
+    source: Tile,
 }
+
+#[cube]
+impl SmemAccumulation {
+    /// The tile a writer adds its partial into.
+    pub fn sink(&self) -> &Tile {
+        &self.sink
+    }
+
+    /// The tile the sum is read from once every writer has added in.
+    pub fn source(&self) -> &Tile {
+        &self.source
+    }
+}
+
 
 #[cube]
 pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {

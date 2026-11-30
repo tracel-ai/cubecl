@@ -28,6 +28,6 @@ pub fn output<E: Numeric>(this: Bound) -> OutputArgs<'static, E> {
 }
 
 pub fn atomic<E: Numeric>(this: Bound) -> OutputArgs<'static, E> {
-    let (spec, width) = (this.spec.clone(), this.vector_size);
+    let (spec, width) = (this.spec().clone(), this.vector_size());
     OutputArgs::Atomic(AccumulateArgLaunch::new(this.tensor(), width, spec))
 }

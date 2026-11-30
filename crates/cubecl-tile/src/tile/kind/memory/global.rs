@@ -9,28 +9,28 @@ use crate::*;
 /// A launched memory operand: a buffer, a fused sink or a fused producer, with its geometry.
 #[derive(CubeType)]
 pub struct GlobalOperand {
-    pub(crate) backing: Backing,
+    backing: Backing,
     /// The buffer's physical extents and strides in scalars, one per physical axis.
-    pub geometry: RuntimeGeometry,
+    geometry: RuntimeGeometry,
     /// The binding's own line width, before any packing factor.
     #[cube(comptime)]
-    pub bound_width: usize,
+    bound_width: usize,
     /// The kernel's space.
     #[cube(comptime)]
-    pub space: Space,
+    space: Space,
     #[cube(comptime)]
-    pub spec: TileSpec,
+    spec: TileSpec,
     /// What a write does to the cell it lands on.
     #[cube(comptime)]
-    pub write: Write,
+    write: Write,
     /// One per [`Scale::Dynamic`](crate::Scale) term and one per
     /// [`Divisor::Dynamic`](crate::Divisor) dimension, by physical axis, divisor last.
-    pub(crate) coefficients: Coords<u32>,
+    coefficients: Coords<u32>,
     /// One signed value per [`Offset::Dynamic`](crate::Offset) dimension.
-    pub(crate) offsets: Coords<i32>,
+    offsets: Coords<i32>,
     /// The table a pool of pages is read as sequences through, where the spec states
     /// [`paging`](TileSpec::paging).
-    pub(crate) paging: ComptimeOption<PageTable>,
+    paging: ComptimeOption<PageTable>,
 }
 
 #[cube]
@@ -81,10 +81,10 @@ impl GlobalOperand {
         #[comptime] space: Space,
         #[comptime] spec: TileSpec,
     ) -> GlobalOperand {
-        let paging = comptime!(spec.paging.unwrap_or_else(|| panic!(
+        let paging = comptime!(spec.paging().cloned().unwrap_or_else(|| panic!(
             "GlobalOperand::paged: the spec states no paging for the table to resolve"
         )));
-        let projection = spec.projection.clone();
+        let projection = spec.projection().clone();
         let (sequence_axis, _) = comptime!(
             paging
                 .axes(&projection)
@@ -143,9 +143,9 @@ impl GlobalOperand {
         paging: ComptimeOption<PageTable>,
         #[comptime] writable: bool,
     ) -> GlobalOperand {
-        let rank = spec.projection.physical_rank();
+        let rank = spec.projection().physical_rank();
         // Held at what the binding holds: `T`, or the `u32` words a packed one packs it in.
-        let raw = match spec.packing {
+        let raw = match spec.packing() {
             Packing::Plain | Packing::Words { .. } => Raw::<Slice>::of::<T>(unsafe {
                 tensor
                     .as_slice()
@@ -194,10 +194,10 @@ impl GlobalOperand {
         #[comptime] write: Write,
     ) -> GlobalOperand {
         comptime!(assert!(
-            spec.packing.as_stored(),
+            spec.packing().as_stored(),
             "GlobalOperand::sink: a sink is written at the width it states, so its spec may not \
              state a packing ({:?}) on top of it",
-            spec.packing
+            spec.packing()
         ));
         GlobalOperand {
             backing: Backing::new_WriteCall(RawCall::of::<T>(sink)),
@@ -221,10 +221,10 @@ impl GlobalOperand {
         #[comptime] spec: TileSpec,
     ) -> GlobalOperand {
         comptime!(assert!(
-            spec.packing.as_stored(),
+            spec.packing().as_stored(),
             "GlobalOperand::source: a source is read at the width it states, so its spec may not \
              state a packing ({:?}) on top of it",
-            spec.packing
+            spec.packing()
         ));
         GlobalOperand {
             backing: Backing::new_ReadCall(RawCall::of::<T>(source)),
@@ -266,9 +266,9 @@ impl Memory {
         let write = comptime!(operand.write);
         let split_share = comptime!(SplitShare::Whole);
         let space = space.subspace(spec.dimensions());
-        let projection = spec.projection.clone();
+        let projection = spec.projection().clone();
         let coords = projection.untiled();
-        let packing = spec.packing;
+        let packing = spec.packing();
         let vector_size = packing.served(bound_width);
         let axes_given = geometry.shape().len();
         let coefficients_given = coefficients.len();
@@ -291,7 +291,7 @@ impl Memory {
         ));
         comptime!(check_operand(&space, &spec, vector_size));
         comptime!(assert!(
-            paging.is_some() == spec.paging.is_some(),
+            paging.is_some() == spec.paging().is_some(),
             "GlobalOperand: a spec stating paging is read through its table \
              (GlobalOperand::paged), and only such a spec is"
         ));
@@ -302,16 +302,19 @@ impl Memory {
         // the coarser strides divide by the width; a stored tile a load takes whole is one.
         let load = comptime!(
             VectorTile::new(
-                &spec.stored_tiles,
+                &spec.stored_tiles(),
                 space.dimension_at(space.rank() - 1),
                 vector_size
             )
             .unwrap_or_else(|why| panic!("GlobalOperand: {vector_size} values a load: {why}"))
         );
-        let parts = load.parts(&spec.stored_tiles, &projection);
+        let parts = load.parts(&spec.stored_tiles(), &projection);
         // A stated tile's extent is the statement's, not read off the buffer: the reads over it
         // divide by a constant.
-        let stated = comptime!(VectorTile::stated_extents(&spec.stored_tiles, &projection));
+        let stated = comptime!(VectorTile::stated_extents(
+            &spec.stored_tiles(),
+            &projection
+        ));
         let mut physical_shape = Coords::<u32>::new();
         let mut physical_strides = Coords::<u32>::new();
         #[unroll]
@@ -341,7 +344,7 @@ impl Memory {
                 backing,
                 vector_size: comptime!(vector_size),
                 packing: comptime!(packing),
-                stored_tiles: spec.stored_tiles.clone(),
+                stored_tiles: spec.stored_tiles().to_vec(),
             },
             layout: BufferLayout {
                 physical_shape,
@@ -356,7 +359,7 @@ impl Memory {
                 extent,
                 bound,
                 coords.may_underflow(),
-                spec.boundaries.clone(),
+                comptime!(cubecl::zspace::SmallVec::from_slice(spec.boundary_modes())),
             ),
             source_window: ComptimeOption::new_None(),
             projection: comptime!(coords),
@@ -371,9 +374,9 @@ impl Memory {
                     Overhang::Fits
                 },
                 write,
-                copy: Level::copied_by_cube(spec.units),
-                storage: WindowStorage::Stored(spec.storage),
-                delivery: spec.delivery,
+                copy: Level::copied_by_cube(spec.units()),
+                storage: WindowStorage::Stored(spec.storage()),
+                delivery: spec.delivered_by(),
             }),
             unit_share: comptime!(UnitShare::Repeated),
             split_share,
@@ -387,27 +390,28 @@ impl Memory {
 
 /// The contract an operand's statement owes, checked on the host.
 fn check_operand(space: &Space, spec: &TileSpec, vector_size: usize) {
-    let projection = &spec.projection;
+    let projection = &spec.projection();
     // At expansion no caller takes a decline; a spec stated by hand, not bound, arrives here
     // unchecked.
     if let Err(decline) = projection.validate(vector_size) {
         panic!("{decline}");
     }
     projection.validate_composition(|dimension| space.extent(dimension));
-    if let Some(paging) = &spec.paging {
-        let checked = paging.validate(projection, &spec.stored_tiles, spec.delivery);
+    if let Some(paging) = &spec.paging() {
+        let checked = paging.validate(projection, &spec.stored_tiles(), spec.delivered_by());
         if let Err(decline) = checked {
             panic!("GlobalOperand: {decline}");
         }
     }
     let coord_rank = projection.coordinate_rank();
     assert!(
-        spec.boundaries.is_empty() || spec.boundaries.len() == coord_rank,
+        spec.boundary_modes().is_empty() || spec.boundary_modes().len() == coord_rank,
         "GlobalOperand: boundaries rank ({}) does not match coordinate rank ({coord_rank})",
-        spec.boundaries.len()
+        spec.boundary_modes().len()
     );
     assert!(
-        vector_size == 1 || spec.boundaries.last().copied().flatten() != Some(Boundary::Clamp),
+        vector_size == 1
+            || spec.boundary_modes().last().copied().flatten() != Some(Boundary::Clamp),
         "GlobalOperand: Boundary::Clamp cannot clamp the vectorized innermost dimension (served at \
          {vector_size})"
     );

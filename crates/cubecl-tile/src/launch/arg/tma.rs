@@ -82,7 +82,7 @@ fn with_coordinates(
     extents: &[u32],
     coordinates: TmaCoordinates,
 ) -> TileTensorLaunch {
-    let dimensions = spec.projection.dimensions().to_vec();
+    let dimensions = spec.projection().dimensions().to_vec();
     assert_eq!(
         extents.len(),
         dimensions.len(),

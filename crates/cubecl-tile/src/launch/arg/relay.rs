@@ -44,14 +44,14 @@ pub fn relay<'a, 't, V: Size>(
     turns: &'t [Atomic<u32>],
 ) -> Relay<'t> {
     let space = comptime!(partitioning.clone());
-    let split = comptime!(Relay::split(&space, &this.spec));
+    let split = comptime!(Relay::split(&space, &this.spec()));
     let walk = partitioning.walk();
     let counter = Relay::counter(partitioning, &walk, split);
     let turn = walk.position_at(split);
     let holders = Relay::holders(partitioning, split);
 
     let carry = this.tile(partitioning);
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let sink = adding_tile::<Served, V>(this, partitioning, turn == 0usize);
 
     Relay::<'t> {

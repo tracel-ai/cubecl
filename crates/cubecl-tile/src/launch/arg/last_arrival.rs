@@ -54,7 +54,7 @@ pub fn last_arrival<'a, 't, V: Size>(
 ) -> LastArrival<'t> {
     let boxes_space = comptime!(arrival_slots_space(
         &partitioning.clone(),
-        this.spec.dimensions()
+        this.spec().dimensions()
     ));
     let launched = partitioning.space();
     let boxes = Partitioning::from_parts(
@@ -65,7 +65,7 @@ pub fn last_arrival<'a, 't, V: Size>(
     let run = portion.run();
     let first_slot = 2 * first + select(portion.starts_in(i, first), 0usize, 1usize);
     let slots = this.tile_mut(&boxes);
-    let define!(Served) = this.element;
+    let define!(Served) = this.element();
     let walk = boxes.walk();
     let own_box = walk.region(2 * run + select(portion.starts_in(i, run), 0usize, 1usize));
     let own = slots.at(&own_box);

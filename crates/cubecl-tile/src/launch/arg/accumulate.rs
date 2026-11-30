@@ -30,7 +30,7 @@ impl<'a, E: Numeric> AccumulateArg<'a, E> {
         // An atomic element is scalar, so these strides are already in scalars.
         let geometry = RuntimeGeometry::of_tensor::<Atomic<E>>(
             self.tensor,
-            comptime!(self.spec.projection.physical_rank()),
+            comptime!(self.spec.projection().physical_rank()),
         );
         let sink = atomic_sink::<E>(self.tensor, comptime!(self.width));
         GlobalOperand::sink(

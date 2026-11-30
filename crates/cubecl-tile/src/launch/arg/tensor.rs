@@ -56,13 +56,21 @@ use crate::*;
 /// would be read back as whatever its allocation held. The tables an operand is read through,
 /// its codebook and the table placing its windows, are read-only whichever way it is taken.
 pub struct TileTensor<'a> {
-    pub spec: TileSpec,
-    /// The element the buffer holds.
-    pub element: ElemType,
     _values: PhantomData<&'a ()>,
 }
 
 impl TileTensor<'_> {
+    /// The spec this operand was bound under, known as the kernel expands.
+    pub fn spec(&self) -> TileSpec {
+        unexpanded!()
+    }
+
+    /// The element its buffer holds, known as the kernel expands: its values', or the `u32` words
+    /// a packed buffer stores its fields in.
+    pub fn element(&self) -> ElemType {
+        unexpanded!()
+    }
+
     /// Serve the operand as a read-only [`Tile`] over the kernel's one `partitioning`, under its
     /// scales.
     pub fn tile(&self, _partitioning: &Partitioning) -> Tile {
@@ -165,10 +173,10 @@ fn tensor_map_tile<E: Numeric>(
         map,
         layout,
         own.rank(),
-        spec.units,
-        spec.packing,
+        spec.units(),
+        spec.packing(),
         width,
-        spec.projection.clone(),
+        spec.projection().clone(),
         writable,
     );
     Tile::new::<E>(
@@ -181,9 +189,9 @@ fn tensor_map_tile<E: Numeric>(
 #[derive(Clone)]
 pub struct TileTensorExpand<'a> {
     values: ValuesExpand<'a>,
-    pub spec: TileSpec,
+    spec: TileSpec,
     /// The element the buffer holds.
-    pub element: ElemType,
+    element: ElemType,
     /// What the values are multiplied by, the innermost first ([`Tile::mul`]).
     scales: Vec<TileTensorExpand<'static>>,
     /// The table that places the values' windows, and what its entry places ([`Indexing`]).
@@ -214,6 +222,24 @@ enum ValuesExpand<'a> {
 }
 
 impl<'a> TileTensorExpand<'a> {
+    /// The spec this operand was bound under, read inside `comptime!`.
+    pub fn spec(&self) -> &TileSpec {
+        &self.spec
+    }
+
+    /// The element its buffer holds, read inside `comptime!`.
+    pub fn element(&self) -> ElemType {
+        self.element
+    }
+
+    pub fn __expand_spec_method(&self, _scope: &Scope) -> TileSpec {
+        self.spec.clone()
+    }
+
+    pub fn __expand_element_method(&self, _scope: &Scope) -> ElemType {
+        self.element
+    }
+
     pub fn __expand_tile_method(
         &self,
         scope: &Scope,
@@ -292,7 +318,7 @@ impl<'a> TileTensorExpand<'a> {
                     *meta,
                     tensor.expand.into(),
                 ));
-                if let (Some(_), Some((table, _))) = (&self.spec.paging, &self.index) {
+                if let (Some(_), Some((table, _))) = (&self.spec.paging(), &self.index) {
                     let ValuesExpand::Tensor {
                         tensor: pages,
                         meta,
@@ -347,7 +373,7 @@ impl<'a> TileTensorExpand<'a> {
         };
         let Packing::Packed {
             field: Field::Index { bits },
-        } = self.spec.packing
+        } = self.spec.packing()
         else {
             unreachable!("TileTensorLaunch::codebook binds values stored as indices")
         };
@@ -373,7 +399,7 @@ impl<'a> TileTensorExpand<'a> {
         let Some((table, indexing)) = &self.index else {
             return values;
         };
-        if self.spec.paging.is_some() {
+        if self.spec.paging().is_some() {
             return values;
         }
         let keys = table.spec.dimensions().to_vec();
@@ -496,7 +522,7 @@ impl TileTensorLaunch {
 
     fn of(values: ValuesLaunch, element: ElemType, spec: TileSpec) -> Self {
         assert!(
-            spec.packing.as_stored() || element == u32::elem_type_native(),
+            spec.packing().as_stored() || element == u32::elem_type_native(),
             "TileTensorLaunch: a packed operand is bound at the u32 words its buffer holds, not \
              {element:?}"
         );
@@ -521,7 +547,7 @@ impl TileTensorLaunch {
     pub fn codebook(mut self, table: TileTensorLaunch) -> Result<Self, Decline> {
         let Packing::Packed {
             field: Field::Index { bits },
-        } = self.spec.packing
+        } = self.spec.packing()
         else {
             return Err(Decline::CodebookOfValuesNotIndices);
         };
@@ -531,8 +557,8 @@ impl TileTensorLaunch {
         let plain = *width == 1
             && tensor.shape().len() == 1
             && table.spec.dimensions().len() == 1
-            && table.spec.packing.as_stored()
-            && table.spec.projection.is_direct()
+            && table.spec.packing().as_stored()
+            && table.spec.projection().is_direct()
             && table.scales.is_empty()
             && table.index.is_none()
             && table.codebook.is_none();
@@ -571,7 +597,7 @@ impl TileTensorLaunch {
             "TileTensorLaunch::packed: a tensor map of u32 words is read as packed values, and \
              this is not one"
         );
-        Arc::make_mut(&mut self.spec).packing = Packing::Packed {
+        *Arc::make_mut(&mut self.spec).packing_mut() = Packing::Packed {
             field: field.into(),
         };
         self
@@ -591,7 +617,7 @@ impl TileTensorLaunch {
             "TileTensorLaunch::words: a tensor map of u32 words is read as words of scales, and \
              this is not one"
         );
-        Arc::make_mut(&mut self.spec).packing = Packing::Words {
+        *Arc::make_mut(&mut self.spec).packing_mut() = Packing::Words {
             field: field.into(),
         };
         self
@@ -679,8 +705,8 @@ impl TileTensorLaunch {
         };
         let plain_u32 = table.element == u32::elem_type_native()
             && *width == 1
-            && table.spec.packing.as_stored()
-            && table.spec.projection.is_direct()
+            && table.spec.packing().as_stored()
+            && table.spec.projection().is_direct()
             && table.scales.is_empty()
             && table.index.is_none();
         if !plain_u32 {
@@ -700,7 +726,7 @@ impl TileTensorLaunch {
             self.spec = Arc::new(self.paged_spec(*sequence, position, covering)?);
             for scale in self.every_scale() {
                 let spans = |dimension| scale.spec.dimensions().contains(&dimension);
-                if (spans(first) || spans(position)) && scale.spec.paging.is_none() {
+                if (spans(first) || spans(position)) && scale.spec.paging().is_none() {
                     return Err(Decline::ScalesOfAPoolUnpaged);
                 }
             }
@@ -740,23 +766,23 @@ impl TileTensorLaunch {
             sequence,
             position,
             tensor.shape(),
-            &spec.projection,
-            &spec.stored_tiles,
-            spec.delivery,
+            &spec.projection(),
+            &spec.stored_tiles(),
+            spec.delivered_by(),
         )?;
         if !covering {
-            let boundary = spec.boundaries.iter().flatten().next().copied();
-            if spec.boundaries.is_empty() {
-                spec.boundaries = (0..spec.projection.coordinate_rank())
+            let boundary = spec.boundary_modes().iter().flatten().next().copied();
+            if spec.boundary_modes().is_empty() {
+                *spec.boundary_modes_mut() = (0..spec.projection().coordinate_rank())
                     .map(|_| None)
                     .collect();
             }
-            let (sequence_axis, position_axis) = paging.axes(&spec.projection)?;
+            let (sequence_axis, position_axis) = paging.axes(&spec.projection())?;
             for axis in [sequence_axis, position_axis] {
-                spec.boundaries[axis] = Some(boundary.unwrap_or(Boundary::Zero));
+                spec.boundary_modes_mut()[axis] = Some(boundary.unwrap_or(Boundary::Zero));
             }
         }
-        spec.paging = Some(paging);
+        *spec.paging_mut() = Some(paging);
         Ok(spec)
     }
 

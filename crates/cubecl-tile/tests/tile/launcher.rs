@@ -140,11 +140,11 @@ fn arg_derives_check_from_subspace_overhang() {
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert!(touches_k.spec.is_checked());
+    assert!(touches_k.spec().is_checked());
     // Only the dimension that overhangs carries the mask: M divides, so its coordinate is settled
     // and masking it would cost a comparison on every access that can never fail.
     assert_eq!(
-        touches_k.spec.boundaries.as_slice(),
+        touches_k.spec().boundary_modes(),
         &[None, Some(Boundary::Zero)]
     );
 
@@ -153,8 +153,8 @@ fn arg_derives_check_from_subspace_overhang() {
         .dimensions(&[M, N])
         .build()
         .unwrap();
-    assert!(!avoids_k.spec.is_checked());
-    assert!(avoids_k.spec.boundaries.is_empty());
+    assert!(!avoids_k.spec().is_checked());
+    assert!(avoids_k.spec().boundary_modes().is_empty());
 
     // An explicit override still wins over the derivation.
     let forced = launch
@@ -163,8 +163,8 @@ fn arg_derives_check_from_subspace_overhang() {
         .boundary(BoundaryPolicy::Unchecked)
         .build()
         .unwrap();
-    assert!(!forced.spec.is_checked());
-    assert!(forced.spec.boundaries.is_empty());
+    assert!(!forced.spec().is_checked());
+    assert!(forced.spec().boundary_modes().is_empty());
 }
 
 /// Under [`BoundaryPolicy::AnyExtent`] an operand checks the dimensions some extent could overhang,
@@ -189,7 +189,7 @@ fn any_extent_checks_what_some_extent_could_overhang() {
             Some(policy) => arg.boundary(policy),
             None => arg,
         };
-        arg.build().unwrap().spec.boundaries.to_vec()
+        arg.build().unwrap().spec().boundary_modes().to_vec()
     };
     let any_extent = Some(BoundaryPolicy::AnyExtent(Boundary::Zero));
     assert_eq!(bound(16, any_extent), bound(18, any_extent));
@@ -218,7 +218,7 @@ fn an_identity_edge_binds_only_where_it_can_be_filled() {
         .build()
         .unwrap();
     assert_eq!(
-        registers.spec.boundaries.as_slice(),
+        registers.spec().boundary_modes(),
         &[Some(Boundary::Identity(Monoid::Max)), None]
     );
 
@@ -266,10 +266,10 @@ fn arg_sizes_boundaries_by_coordinate_rank_under_storage_tiling() {
         .build()
         .unwrap();
 
-    assert_eq!(tiled.spec.projection.physical_rank(), 4);
-    assert_eq!(tiled.spec.projection.coordinate_rank(), 2);
+    assert_eq!(tiled.spec().projection().physical_rank(), 4);
+    assert_eq!(tiled.spec().projection().coordinate_rank(), 2);
     assert_eq!(
-        tiled.spec.boundaries.as_slice(),
+        tiled.spec().boundary_modes(),
         &[None, Some(Boundary::Clamp)]
     );
 }
@@ -294,8 +294,8 @@ fn arg_reads_the_storage_tiling_off_the_binding() {
         .unwrap();
 
     assert_eq!(
-        off_the_tensor.spec.projection,
-        Projection::tiled(&[M, K], &[(M, 0), (K, 0), (M, 1), (K, 1)])
+        off_the_tensor.spec().projection(),
+        &Projection::tiled(&[M, K], &[(M, 0), (K, 0), (M, 1), (K, 1)])
     );
 }
 
@@ -318,7 +318,7 @@ fn arg_matches_a_storage_tile_to_the_level_it_is() {
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(leaf.spec.storage, Storage::Tiled(Some(2)));
+    assert_eq!(leaf.spec().storage(), Storage::Tiled(Some(2)));
 
     // Storage of (16, K whole) are the cube's tile, the first level's, where that level hands K
     // down static: a level that leaves a dimension whole matches a tile stored whole along it. With
@@ -337,20 +337,20 @@ fn arg_matches_a_storage_tile_to_the_level_it_is() {
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(cube.spec.storage, Storage::Tiled(Some(0)));
+    assert_eq!(cube.spec().storage(), Storage::Tiled(Some(0)));
     let cube = launch
         .arg(cube_tiles(), f32::elem_type_native())
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(cube.spec.storage, Storage::Tiled(None));
+    assert_eq!(cube.spec().storage(), Storage::Tiled(None));
 
     let plain = launch
         .arg(binding(&client, &[64, 8]), f32::elem_type_native())
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(plain.spec.storage, Storage::Strided);
+    assert_eq!(plain.spec().storage(), Storage::Strided);
 }
 
 /// A storage tile that reaches a padded stride is no contiguous run: a buffer whose coarsest
@@ -376,7 +376,7 @@ fn arg_matches_no_level_across_a_padded_stride() {
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(dense.spec.storage, Storage::Tiled(Some(0)));
+    assert_eq!(dense.spec().storage(), Storage::Tiled(Some(0)));
 
     // Rows three 32-byte transactions apart: the cube's window holds a gap after every row.
     let padded = launch
@@ -384,7 +384,7 @@ fn arg_matches_no_level_across_a_padded_stride() {
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(padded.spec.storage, Storage::Tiled(None));
+    assert_eq!(padded.spec().storage(), Storage::Tiled(None));
 }
 
 /// A `[m, k]` buffer of 64 by 64 stored in NVFP4-shaped tiles: a word of 8 along `K`, then 2
@@ -419,11 +419,11 @@ fn arg_binds_a_load_across_the_tiles_a_buffer_stores() {
         .build()
         .unwrap();
     assert_eq!(
-        arg.spec.stored_tiles,
+        arg.spec().stored_tiles(),
         vec![(K, 8), (K, 2), (M, 2), (K, 4), (M, 4)]
     );
     assert_eq!(
-        VectorTile::new(&arg.spec.stored_tiles, K, 32)
+        VectorTile::new(&arg.spec().stored_tiles(), K, 32)
             .unwrap()
             .extents(),
         &[(K, 16), (M, 2)]
@@ -467,7 +467,7 @@ fn arg_reads_a_storage_tile_that_is_no_level_through_its_layout() {
         .dimensions(&[M, K])
         .build()
         .unwrap();
-    assert_eq!(arg.spec.storage, Storage::Tiled(None));
+    assert_eq!(arg.spec().storage(), Storage::Tiled(None));
 }
 
 /// A batch axis ahead of the tiled block: the metadata describes every logical axis, the operand's
@@ -490,9 +490,9 @@ fn arg_reads_a_tiling_stated_over_batch_axes_too() {
         .build()
         .unwrap();
 
-    assert_eq!(arg.spec.projection.physical_rank(), 5);
-    assert_eq!(arg.spec.projection.coordinate_rank(), 3);
-    assert_eq!(arg.spec.storage, Storage::Tiled(Some(2)));
+    assert_eq!(arg.spec().projection().physical_rank(), 5);
+    assert_eq!(arg.spec().projection().coordinate_rank(), 3);
+    assert_eq!(arg.spec().storage(), Storage::Tiled(Some(2)));
 }
 
 /// The same operand under a launch whose `K`, 18, ends inside the last stored tile: the walk
@@ -535,8 +535,8 @@ fn arg_right_aligns_batches_and_drops_size_one() {
         .batches(&[B0, B1])
         .build()
         .unwrap();
-    assert!(one_batch.spec.dimensions().contains(&B1));
-    assert!(!one_batch.spec.dimensions().contains(&B0));
+    assert!(one_batch.spec().dimensions().contains(&B1));
+    assert!(!one_batch.spec().dimensions().contains(&B0));
 
     // A size-1 axis drops out entirely (broadcast omission).
     let broadcast = launch
@@ -545,8 +545,8 @@ fn arg_right_aligns_batches_and_drops_size_one() {
         .batches(&[B0, B1])
         .build()
         .unwrap();
-    assert!(!broadcast.spec.dimensions().contains(&B0));
-    assert!(!broadcast.spec.dimensions().contains(&B1));
+    assert!(!broadcast.spec().dimensions().contains(&B0));
+    assert!(!broadcast.spec().dimensions().contains(&B1));
 }
 
 // ---- Launcher::geometry ----------------------------------------------------
@@ -579,7 +579,7 @@ fn spec_derives_what_a_bound_operand_derives() {
 
     // The spec alone: `vector_size` is the argument echoed back by both, so comparing the two
     // would compare `1` with `1` and pass however far apart the derivations drifted.
-    assert_eq!(derived.spec, bound.spec);
+    assert_eq!(&derived.spec, bound.spec());
 }
 
 /// A bound operand tunes the same knobs an unbound one does, so what comes back is the builder,
@@ -637,7 +637,7 @@ fn spec_returns_the_geometry_it_settled_on() {
     assert_eq!(derived.geometry.shape(), [64, 16]);
     assert_eq!(derived.geometry.strides(), [16, 1]);
     assert_eq!(
-        derived.spec.projection.physical_rank(),
+        derived.spec.projection().physical_rank(),
         derived.geometry.rank()
     );
 }
@@ -696,7 +696,7 @@ fn spec_settles_a_broadcast_batch_axis_away() {
     assert_eq!(derived.geometry.shape(), [64, 16]);
     assert_eq!(derived.geometry.strides(), [16, 1]);
     assert_eq!(
-        derived.spec.projection.physical_rank(),
+        derived.spec.projection().physical_rank(),
         derived.geometry.rank()
     );
 }
@@ -776,11 +776,11 @@ fn arg_gathered_states_its_own_mapping() {
         .build()
         .unwrap();
 
-    assert_eq!(input.spec.dimensions(), &[M, K, N]);
-    assert_eq!(input.spec.projection, window(1, 1, 0));
-    assert_eq!(input.spec.projection.physical_rank(), 2);
+    assert_eq!(input.spec().dimensions(), &[M, K, N]);
+    assert_eq!(input.spec().projection(), &window(1, 1, 0));
+    assert_eq!(input.spec().projection().physical_rank(), 2);
     // Nothing overhangs and the origin cannot go negative, so the gather stays unchecked.
-    assert!(input.spec.boundaries.is_empty());
+    assert!(input.spec().boundary_modes().is_empty());
 }
 
 /// An overhanging dimension arms the check through the affine map just as it does through a label:
@@ -805,10 +805,7 @@ fn arg_gathered_derives_check_from_overhang() {
         .unwrap();
     // The gathered coordinate takes the mask; N is its own coordinate and divides, so it is
     // settled whatever the gather does.
-    assert_eq!(
-        input.spec.boundaries.as_slice(),
-        &[Some(Boundary::Zero), None]
-    );
+    assert_eq!(input.spec().boundary_modes(), &[Some(Boundary::Zero), None]);
 
     // An explicit override still wins over the derivation.
     let forced = launch
@@ -817,7 +814,7 @@ fn arg_gathered_derives_check_from_overhang() {
         .boundary(BoundaryPolicy::Unchecked)
         .build()
         .unwrap();
-    assert!(forced.spec.boundaries.is_empty());
+    assert!(forced.spec().boundary_modes().is_empty());
 }
 
 /// A padded window reads before the buffer's start whatever the tiling divides, so the derivation
@@ -840,7 +837,7 @@ fn arg_gathered_derives_check_from_underflow() {
         .build()
         .unwrap();
     assert_eq!(
-        padded.spec.boundaries.as_slice(),
+        padded.spec().boundary_modes(),
         &[Some(Boundary::Zero), None]
     );
 
@@ -851,7 +848,7 @@ fn arg_gathered_derives_check_from_underflow() {
         .build()
         .unwrap();
     assert_eq!(
-        dynamic.spec.boundaries.as_slice(),
+        dynamic.spec().boundary_modes(),
         &[Some(Boundary::Zero), None]
     );
 
@@ -860,7 +857,7 @@ fn arg_gathered_derives_check_from_underflow() {
         .gathered(window(1, 1, 1))
         .build()
         .unwrap();
-    assert!(shifted.spec.boundaries.is_empty());
+    assert!(shifted.spec().boundary_modes().is_empty());
 }
 
 /// One map per buffer axis: a mapping that addresses fewer axes than the operand has would read
@@ -964,7 +961,7 @@ fn arg_gathered_identity_dimension_may_stay_dynamic() {
         .gathered(window(1, 1, 0))
         .build()
         .unwrap();
-    assert_eq!(input.spec.dimensions(), &[M, K, N]);
+    assert_eq!(input.spec().dimensions(), &[M, K, N]);
     assert!(launch.partitioning().space().is_dynamic(N));
     assert!(!launch.partitioning().space().is_dynamic(M));
 }
@@ -1241,10 +1238,7 @@ fn arg_vectorized_along_a_blocked_axis_with_overhanging_rows_succeeds() {
         .vectorize(4)
         .build()
         .unwrap();
-    assert_eq!(
-        arg.spec.boundaries.as_slice(),
-        &[Some(Boundary::Zero), None]
-    );
+    assert_eq!(arg.spec().boundary_modes(), &[Some(Boundary::Zero), None]);
 }
 
 #[test]
@@ -1261,12 +1255,9 @@ fn arg_vectorized_with_outer_dimension_overhang_succeeds() {
         .vectorize(4)
         .build()
         .unwrap();
-    assert!(arg.spec.is_checked());
+    assert!(arg.spec().is_checked());
     // M takes the mask, N carries the lines and needs none.
-    assert_eq!(
-        arg.spec.boundaries.as_slice(),
-        &[Some(Boundary::Zero), None]
-    );
+    assert_eq!(arg.spec().boundary_modes(), &[Some(Boundary::Zero), None]);
 }
 
 /// `checked(true)` states the mode, not the dimension list: the per-dimension derivation still
@@ -1288,7 +1279,7 @@ fn arg_explicit_check_still_narrows_to_the_unsettled_dimensions() {
         .build()
         .unwrap();
     assert_eq!(
-        forced.spec.boundaries.as_slice(),
+        forced.spec().boundary_modes(),
         &[None, Some(Boundary::Zero)]
     );
 }
@@ -1323,7 +1314,7 @@ fn arg_gathered_clamp_vectorized_exemption() {
         .unwrap();
 
     assert_eq!(
-        input.spec.boundaries.as_slice(),
+        input.spec().boundary_modes(),
         &[Some(Boundary::Clamp), None]
     );
 }

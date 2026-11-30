@@ -67,7 +67,7 @@ impl<A: Numeric> PlanesOutput<A> {
         #[comptime]
         match &self.merged {
             ComptimeOption::None => {}
-            ComptimeOption::Some(merged) => self.out.copy_from(&merged.source),
+            ComptimeOption::Some(merged) => self.out.copy_from(&merged.source()),
         }
     }
 

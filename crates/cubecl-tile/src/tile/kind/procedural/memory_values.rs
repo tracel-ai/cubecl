@@ -83,7 +83,7 @@ impl MemoryValues {
 #[cube]
 impl<T: Numeric> Recipe<T> for MemoryValues {
     fn evaluate(&self, coordinates: &RecipeCoords) -> T {
-        let dimensions = comptime!(coordinates.space.dimensions().collect::<Vec<_>>());
+        let dimensions = comptime!(coordinates.space().dimensions().collect::<Vec<_>>());
         let mut at = Coords::<u32>::new();
         #[unroll]
         for p in 0..dimensions.len() {

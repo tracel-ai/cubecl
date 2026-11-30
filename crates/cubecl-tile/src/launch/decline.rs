@@ -93,6 +93,9 @@ pub enum Decline {
     /// moved by a delivery whose engine fills past the edge with zero
     /// ([`Delivery::reads_edge`](crate::launch::Delivery::reads_edge)).
     IdentityEdgePastDelivery(Delivery),
+    /// A tensor stated moved by a delivery that moves a tensor map's box, not a tensor's lines
+    /// ([`Delivery::Tma`](crate::launch::Delivery::Tma)).
+    TensorMovedAsTensorMap(Delivery),
     /// An operand of packed values whose edge reads a monoid's identity
     /// ([`Boundary::Identity`](crate::Boundary)): a stored word is not one value, so no value's
     /// identity fills it.
@@ -363,6 +366,11 @@ impl Display for Decline {
                 f,
                 "Delivery: this operand reads a monoid's identity past its edge, and {delivery:?} \
                  moves memory to memory, filling past the edge with zero"
+            ),
+            Decline::TensorMovedAsTensorMap(delivery) => write!(
+                f,
+                "Delivery: a tensor's lines are moved by its units, and {delivery:?} moves a \
+                 tensor map's box"
             ),
             Decline::IdentityEdgeOfPackedValues => write!(
                 f,

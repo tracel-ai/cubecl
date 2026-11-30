@@ -294,7 +294,7 @@ fn check_copy(storage: StoragePartitioning, dimensions: &[Dimension]) {
         .build()
         .unwrap();
     assert_eq!(
-        input_op.spec.storage,
+        input_op.spec().storage(),
         Storage::Tiled(Some(3)),
         "the units' level is the storage tile's"
     );

@@ -78,12 +78,12 @@ impl Indexing {
     ///
     /// The [`Decline`] naming the first rule `spec` breaks.
     pub(crate) fn places(&self, spec: &TileSpec, width: usize) -> Result<(), Decline> {
-        let projection = &spec.projection;
-        let tiled = projection.is_tiled() || !spec.stored_tiles.is_empty();
-        let stated = spec.paging.is_some()
+        let projection = &spec.projection();
+        let tiled = projection.is_tiled() || !spec.stored_tiles().is_empty();
+        let stated = spec.paging().is_some()
             || match self {
                 Indexing::Coordinate(dimension) => {
-                    spec.stored_tiles.iter().any(|&(d, _)| d == *dimension)
+                    spec.stored_tiles().iter().any(|&(d, _)| d == *dimension)
                 }
                 Indexing::Run(_) => tiled || !projection.is_direct(),
             };
@@ -93,7 +93,7 @@ impl Indexing {
             None => Err(Decline::IndexOfAStatedLayout),
             Some(axis)
                 if axis + 1 == projection.physical_rank()
-                    && (width > 1 || !spec.packing.as_stored()) =>
+                    && (width > 1 || !spec.packing().as_stored()) =>
             {
                 Err(Decline::IndexAlongALine(self.dimension()))
             }
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn a_paged_operand_is_refused() {
         let mut spec = TileSpec::direct(&[EXPERT, K, N]);
-        spec.paging = Some(Paging {
+        *spec.paging_mut() = Some(Paging {
             sequence: EXPERT,
             position: K,
             page_size: 4,
@@ -649,7 +649,7 @@ mod tests {
             TileSpec::new(Projection::tiled(&[EXPERT, N, K], pieces))
         };
         let mut slabs = stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
-        slabs.stored_tiles = vec![(K, 8), (N, 8)];
+        *slabs.stored_tiles_mut() = vec![(K, 8), (N, 8)];
         assert_eq!(
             Indexing::Coordinate(EXPERT).validate(&slabs, 1, &[M]),
             Ok(())
@@ -664,7 +664,7 @@ mod tests {
             Err(Decline::IndexOfAStatedLayout)
         );
         let mut spanned = stack(&[(EXPERT, 0), (N, 0), (K, 0), (N, 1), (K, 1)]);
-        spanned.stored_tiles = vec![(EXPERT, 2)];
+        *spanned.stored_tiles_mut() = vec![(EXPERT, 2)];
         assert_eq!(
             Indexing::Coordinate(EXPERT).validate(&spanned, 1, &[M]),
             Err(Decline::IndexOfAStatedLayout)

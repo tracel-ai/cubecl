@@ -281,8 +281,8 @@ impl SlabLayout {
                         .expect("the tiles should name both axes"),
                 ]
                 .concat();
-                let mut spec = TileSpec::new(Projection::tiled(&[EXPERT, K, N], &pieces));
-                spec.stored_tiles = storage.tiles().to_vec();
+                let spec = TileSpec::new(Projection::tiled(&[EXPERT, K, N], &pieces))
+                    .stored(storage.tiles());
                 (handle, spec)
             }
         };

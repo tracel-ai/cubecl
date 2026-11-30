@@ -39,7 +39,7 @@ pub struct SmemCyclicAccumulation<A: Numeric> {
     /// The box the accumulator was opened over, which every round's sink is shaped like.
     like: Tile,
     /// Reads the sum back at the opened tile's element; valid only once every writer has drained.
-    pub source: Tile,
+    source: Tile,
     #[cube(comptime)]
     writers: usize,
 }
@@ -141,6 +141,15 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
         }
     }
 }
+
+#[cube]
+impl<A: Numeric> SmemCyclicAccumulation<A> {
+    /// The tile the sum is read from once every writer has written.
+    pub fn source(&self) -> &Tile {
+        &self.source
+    }
+}
+
 
 /// The erased tensors over a shared buffer of plain values.
 pub(crate) trait SmemCyclicSink<E: Numeric> {

@@ -35,7 +35,7 @@ pub struct SmemSlotsAccumulation<A: Numeric> {
     like: Tile,
     /// Reads the sum of the slots back at the opened tile's element; valid only once every
     /// writer has drained.
-    pub source: Tile,
+    source: Tile,
 }
 
 #[cube]
@@ -157,6 +157,15 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
         line
     }
 }
+
+#[cube]
+impl<A: Numeric> SmemSlotsAccumulation<A> {
+    /// The tile the slots' sum is read from once every writer has written.
+    pub fn source(&self) -> &Tile {
+        &self.source
+    }
+}
+
 
 /// The erased tensors over a shared buffer of slots.
 pub(crate) trait SmemSlotsSink<E: Numeric> {

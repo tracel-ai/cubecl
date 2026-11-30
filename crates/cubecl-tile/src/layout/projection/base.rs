@@ -905,10 +905,10 @@ mod tests {
                 .map(|(dimension, piece)| PhysicalAxisMap::piece_of(dimension, piece)),
         ));
 
-        assert_eq!(spec.projection.physical_rank(), 5);
+        assert_eq!(spec.projection().physical_rank(), 5);
         let [p0, p1, p2] = [Dimension(0), Dimension(1), Dimension(2)];
         assert_eq!(
-            spec.projection.positional(),
+            spec.projection().positional(),
             Projection::tiled(
                 &[p0, p1, p2],
                 &[(p0, 0), (p1, 0), (p2, 0), (p1, 1), (p2, 1)]
@@ -919,7 +919,7 @@ mod tests {
                 &[BATCH, A, B],
                 &[(BATCH, 0), (A, 0), (B, 0), (A, 1), (B, 1)]
             ),
-            spec.projection
+            *spec.projection()
         );
     }
 

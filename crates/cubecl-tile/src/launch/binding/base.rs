@@ -274,32 +274,16 @@ impl<'a> Arg<'a, Labelled> {
             overhangs,
             width,
         )?;
-        for &boundary in boundaries.modes.iter().flatten() {
-            data.delivery.reads_edge(boundary)?;
-        }
-        if !matches!(packing, Packing::Plain)
-            && Boundary::edge_identity(&boundaries.modes).is_some()
-        {
-            return Err(Decline::IdentityEdgeOfPackedValues);
-        }
-        // A checked operand masks every window from the root down, and inside its storage tile a
-        // window is read as one unmasked run, so such a launch cannot expand.
-        if let Storage::Tiled(Some(level)) = storage
-            && !boundaries.modes.is_empty()
-        {
-            return Err(Decline::CheckedInsideStorageTile { level });
-        }
-        let spec = TileSpec {
+        let spec = TileSpec::derived(
             projection,
-            boundaries: boundaries.modes,
-            units: launch.cube_dim().num_elems() as usize,
+            boundaries.modes,
+            launch.cube_dim().num_elems() as usize,
             packing,
             storage,
             stored_tiles,
-            delivery: Delivery::SyncPerUnit,
-            paging: None,
-        }
-        .delivery(data.delivery);
+            data.delivery,
+        );
+        spec.servable()?;
         Ok(Derived { spec, geometry })
     }
 
@@ -382,8 +366,8 @@ pub(crate) struct Derived {
 pub struct Bound {
     values: BoundValues,
     /// Served width (values per line); a packed binding is narrower by the packing factor.
-    pub vector_size: usize,
-    pub spec: TileSpec,
+    vector_size: usize,
+    spec: TileSpec,
 }
 
 /// What a [`Bound`] operand reads: its tensor and the element its buffer holds, the launch a table
@@ -399,15 +383,14 @@ impl Bound {
     ///
     /// # Panics
     ///
-    /// For an operand built over geometry alone, or one whose [`spec`](Self::spec) changed after a
-    /// table placed it.
+    /// For an operand built over geometry alone.
     pub fn arg(self) -> TileTensorLaunch {
         let width = self.bound_width();
         match self.values {
             BoundValues::Tensor(tensor, element) => {
                 TileTensorLaunch::new(tensor, element, width, self.spec)
             }
-            BoundValues::Indexed(launch) => Self::unchanged(launch, &self.spec),
+            BoundValues::Indexed(launch) => launch,
             BoundValues::Geometry => {
                 panic!("Bound::arg: the operand should hold a tensor, not geometry alone")
             }
@@ -453,22 +436,43 @@ impl Bound {
         }
     }
 
+    /// The comptime spec the kernel compiles this operand with.
+    pub fn spec(&self) -> &TileSpec {
+        &self.spec
+    }
+
+    /// The width it is served at, in values a line; a packed binding is declared narrower
+    /// ([`bound_width`](Self::bound_width)).
+    pub fn vector_size(&self) -> usize {
+        self.vector_size
+    }
+
+    /// This operand with one boundary mode per coordinate dimension, as
+    /// [`TileSpec::boundaries`] states them, where the launch can serve them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TileSpec::servable`].
+    ///
+    /// # Panics
+    ///
+    /// For an operand a table places, whose spec the table's launch already holds, or where
+    /// `boundaries` holds a count other than the operand's coordinate rank.
+    pub fn with_boundaries(mut self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
+        assert!(
+            !matches!(self.values, BoundValues::Indexed(_)),
+            "Bound::with_boundaries: the spec should not change once a table places the operand"
+        );
+        let spec = self.spec.with_modes(boundaries);
+        spec.servable()?;
+        self.spec = spec;
+        Ok(self)
+    }
+
     /// The width the binding is declared at, narrower than `vector_size` when packed: a packed
     /// binding served fewer values a line than a word holds is still read a whole word at a time.
     pub fn bound_width(&self) -> usize {
-        self.spec.packing.physical(self.vector_size).max(1)
-    }
-}
-
-impl Bound {
-    /// `launch`, the operand a table places, checked to compile with `spec`: a spec set after the
-    /// table placed it would never reach the kernel.
-    fn unchanged(launch: TileTensorLaunch, spec: &TileSpec) -> TileTensorLaunch {
-        assert!(
-            launch.spec() == spec,
-            "Bound::arg: the spec should not change once a table places the operand"
-        );
-        launch
+        self.spec.packing().physical(self.vector_size).max(1)
     }
 }
 
