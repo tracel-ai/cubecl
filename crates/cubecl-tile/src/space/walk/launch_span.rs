@@ -13,7 +13,7 @@ use crate::{
 /// tile a whole launch of planes apart until the last. Along each other dimension `0`, every tile,
 /// `1`. `grid` is the tiles along each dimension.
 #[cube]
-pub(crate) fn launch_tiles(
+pub fn launch_tiles(
     #[comptime] space: &Space,
     #[comptime] level: &Level,
     grid: &Coords<usize>,

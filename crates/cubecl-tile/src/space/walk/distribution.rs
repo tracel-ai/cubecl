@@ -9,7 +9,7 @@ use crate::{
 
 /// One dimension of a level: walked whole by every instance, or distributed over the level's scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) enum DimensionDistribution {
+pub enum DimensionDistribution {
     /// Every instance steps the whole grid along this dimension.
     Walked,
     /// The grid is distributed over the scope's instances ([`Distribution`]).
@@ -18,28 +18,28 @@ pub(crate) enum DimensionDistribution {
 
 /// How a dimension's grid is distributed over a level's scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Distribution {
+pub struct Distribution {
     /// The scope whose instances take the tiles.
-    pub(crate) scope: ComputeScope,
+    pub scope: ComputeScope,
     /// The grid axis a cube level's dimension rides.
-    pub(crate) cube_axis: Option<CubeAxis>,
-    pub(crate) spread: Spread,
+    pub cube_axis: Option<CubeAxis>,
+    pub spread: Spread,
     /// Who the dimension's tiles are dealt to.
-    pub(crate) workers: Workers,
+    pub workers: Workers,
     /// Whether the host proved every worker's run whole, so the kernel skips clamping it.
-    pub(crate) divides: bool,
+    pub divides: bool,
     /// The later dimensions sharing this dimension's hardware dimension.
-    pub(crate) inner: Vec<usize>,
+    pub inner: Vec<usize>,
     /// The instance weight of same-dimension dimensions inside this one that the space does not
     /// span.
-    pub(crate) unspanned: usize,
+    pub unspanned: usize,
     /// Which of the two jointly decoded in-plane positions this dimension takes, when swizzled.
-    pub(crate) swizzled: Option<usize>,
+    pub swizzled: Option<usize>,
 }
 
 /// Who a distributed dimension's tiles are dealt to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Workers {
+pub enum Workers {
     /// One instance of the scope per tile of the grid.
     Grid,
     /// This many workers, each taking a run of tiles ([`AllAcross`](Count::AllAcross)).
@@ -56,7 +56,7 @@ pub(crate) enum Workers {
 
 impl DimensionDistribution {
     /// How `level` distributes dimension `p` of `space`.
-    pub(crate) fn new(
+    pub fn new(
         level: &Level,
         space: &Space,
         p: usize,
@@ -117,7 +117,7 @@ impl DimensionDistribution {
 
     /// The instance counts of same-dimension dimensions inside `dimension` that `space` does not
     /// span. Panics where such a dimension has no comptime count.
-    pub(crate) fn unspanned_weight(level: &Level, space: &Space, dimension: Dimension) -> usize {
+    pub fn unspanned_weight(level: &Level, space: &Space, dimension: Dimension) -> usize {
         let cube_axis = level.cube_axis(dimension);
         level
             .dimensions()
@@ -141,7 +141,7 @@ impl DimensionDistribution {
 #[cube]
 impl DimensionDistribution {
     /// The tiles instance `pos` of `instances` takes of a `grid` distributed in runs of `run`.
-    pub(crate) fn tiles(
+    pub fn tiles(
         grid: usize,
         pos: usize,
         instances: usize,
@@ -169,7 +169,7 @@ impl DimensionDistribution {
     /// How many units of one instance of `within` take a level's tiles in turns: `units` where the
     /// launch states them, read off the launch otherwise, the cube's last `fillers` planes' alone
     /// where it sets them aside.
-    pub(crate) fn units_within(
+    pub fn units_within(
         #[comptime] within: ComputeScope,
         #[comptime] units: Option<usize>,
         #[comptime] fillers: usize,
@@ -189,7 +189,7 @@ impl DimensionDistribution {
     /// This unit's place among the units [`units_within`](DimensionDistribution::units_within)
     /// counts: its place in its instance of `within` ([`ComputeScope::unit`]), among the filling
     /// planes' units where the cube sets the last `fillers` aside.
-    pub(crate) fn unit_within(
+    pub fn unit_within(
         #[comptime] within: ComputeScope,
         #[comptime] fillers: usize,
     ) -> usize {
@@ -200,7 +200,7 @@ impl DimensionDistribution {
     }
 
     /// The raw hardware position of the instances this distribution hands tiles to.
-    pub(crate) fn hardware(
+    pub fn hardware(
         #[comptime] compute_scope: ComputeScope,
         #[comptime] cube_axis: Option<CubeAxis>,
     ) -> usize {

@@ -65,7 +65,7 @@ impl CubeOrder {
 
 /// The two in-plane positions this order gives the cube at flat dispatch index `flat`.
 #[cube]
-pub(crate) fn cube_positions(
+pub fn cube_positions(
     flat: usize,
     cubes: (usize, usize),
     #[comptime] order: CubeOrder,
@@ -87,7 +87,7 @@ pub(crate) fn cube_positions(
 /// [`swizzle`](fn@swizzle) over strips cut from a dimension of `strip_dimension` elements that
 /// `step_length` need not divide; the last strip holds what is left.
 #[cube]
-pub(crate) fn swizzle_ragged(
+fn swizzle_ragged(
     index: usize,
     num_steps: usize,
     #[comptime] step_length: u32,

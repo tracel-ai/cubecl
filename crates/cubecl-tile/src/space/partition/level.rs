@@ -27,7 +27,7 @@ pub struct Level {
 
 /// Who takes the tiles of a level spanning the launch.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum LaunchSpan {
+pub enum LaunchSpan {
     /// The launch's planes, in this order ([`spanning_launch`](Level::spanning_launch)).
     Planes(PlaneOrder),
     /// The launch's units, grouped in these cubes
@@ -37,10 +37,10 @@ pub(crate) enum LaunchSpan {
 
 /// One dimension of a level: the tile it steps in, how many, and how its instances spread them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Cut {
-    pub(crate) tile: usize,
-    pub(crate) count: Count,
-    pub(crate) spread: Spread,
+pub struct Cut {
+    pub tile: usize,
+    pub count: Count,
+    pub spread: Spread,
 }
 
 impl Level {

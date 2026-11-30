@@ -103,7 +103,7 @@ impl UnitShare {
 /// What one plane or cube instance holds of a tile's cells, and across which instances the
 /// partials of one cell lie: what a destination that adds has to serialize.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum SplitShare {
+pub enum SplitShare {
     /// Every cell this instance writes is its own.
     Whole,
     /// Several cubes hold partials of the same cell, each writing it whole from its planes.
@@ -116,7 +116,7 @@ pub(crate) enum SplitShare {
 impl SplitShare {
     /// What one instance of an operand spanning `spanned` holds after `level` is distributed over
     /// `space`. `space` must be the level's whole space, not the operand's projection.
-    pub(crate) fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
+    pub fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
         match level.coverage() {
             Coverage::Walk => return SplitShare::Whole,
             // The plane's units combine their partials in registers ([`UnitShare`]).
@@ -153,7 +153,7 @@ impl SplitShare {
 
     /// This share under `parent`'s: partial stays partial, and a split across planes, which
     /// writes a cell from several places at once, outranks one across cubes.
-    pub(crate) fn under(self, parent: SplitShare) -> SplitShare {
+    pub fn under(self, parent: SplitShare) -> SplitShare {
         match (parent, self) {
             (SplitShare::PartialAcrossPlanes, _) | (_, SplitShare::PartialAcrossPlanes) => {
                 SplitShare::PartialAcrossPlanes

@@ -8,7 +8,7 @@ use crate::{
 
 /// The swizzled cube level's two in-plane positions; zeros where no order is stated.
 #[cube]
-pub(crate) fn swizzled_positions(
+pub fn swizzled_positions(
     #[comptime] space: &Space,
     #[comptime] level: &Level,
     instances: &Coords<usize>,
@@ -31,7 +31,7 @@ pub(crate) fn swizzled_positions(
 
 /// Where this space holds the cube level's two in-plane dimensions, `(x, y)`. Panics unless each
 /// owns its whole grid axis.
-pub(crate) fn in_plane_dimensions(space: &Space, level: &Level) -> (usize, usize) {
+pub fn in_plane_dimensions(space: &Space, level: &Level) -> (usize, usize) {
     let at = |wanted: CubeAxis| {
         let found: Vec<usize> = (0..space.rank())
             .filter(|&p| level.cube_axis(space.dimension_at(p)) == Some(wanted))
