@@ -1266,9 +1266,10 @@ impl Tile {
         scales::scale_coords(self, coords, values)
     }
 
-    /// The word of a packed tile holding the value at `coords`, as stored: the read half of
-    /// [`value_in_line`](Tile::value_in_line), which a register fetch issues ahead of the work
-    /// that hides it, leaving the field to [`scale_in_word`](Tile::scale_in_word).
+    /// The value at `coords` as stored, held in a word: the packed word holding it, or a plain
+    /// byte in the low byte of its own. The read half of [`value_in_line`](Tile::value_in_line),
+    /// which a register fetch issues ahead of the work that hides it, leaving the decode to
+    /// [`scale_in_word`](Tile::scale_in_word).
     #[allow(dead_code)] // Reached through its expand, from `Tile::fetch_decoded_from`.
     pub(crate) fn scale_word_at(&self, coords: &Coords<u32>, #[comptime] guard: Guard) -> u32 {
         scales::scale_word_at(self, coords, guard)

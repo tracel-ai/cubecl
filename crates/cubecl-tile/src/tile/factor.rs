@@ -135,11 +135,12 @@ impl Factor {
         unexpanded!()
     }
 
-    /// Whether a register fetch can hold these scales as words a decode reads later
-    /// ([`Tile::fetch_decoded_from`](crate::Tile::fetch_decoded_from)): the innermost packed as
-    /// fields of words in memory, and every scale outside it one value across the whole tile,
-    /// which [`coarse`](Factor::coarse) reads once.
-    pub fn fetches_as_words(&self) -> comptime_type!(bool) {
+    /// Whether a register fetch can hold these scales as they are stored, for a decode to read
+    /// later ([`Tile::fetch_decoded_from`](crate::Tile::fetch_decoded_from)): the innermost in
+    /// memory, packed as fields of words or stored plain in at most a byte, held one to a word;
+    /// and every scale outside it one value across the whole tile, which
+    /// [`coarse`](Factor::coarse) reads once.
+    pub fn fetches_as_stored(&self) -> comptime_type!(bool) {
         unexpanded!()
     }
 
@@ -383,15 +384,16 @@ impl FactorExpand {
         self.depth()
     }
 
-    pub fn __expand_fetches_as_words_method(&self, scope: &Scope) -> bool {
+    pub fn __expand_fetches_as_stored_method(&self, scope: &Scope) -> bool {
         let Some(inner) = self.leaves().next() else {
             return false;
         };
         let in_memory = matches!(inner.kind(), TileKindExpand::Memory(_));
-        let packed = matches!(
-            inner.clone().__expand_packing_method(scope),
-            Packing::Packed { .. }
-        );
+        let held_in_a_word = match inner.clone().__expand_packing_method(scope) {
+            Packing::Packed { .. } => true,
+            Packing::Plain => inner.element().size() == 1,
+            Packing::Words { .. } => false,
+        };
         // A scale outside the innermost that addresses a dimension varies across the tile, and
         // `coarse` would read it at the origin alone.
         let coarse_is_whole = self.leaves().skip(1).all(|scale| {
@@ -402,7 +404,7 @@ impl FactorExpand {
                 .dimensions()
                 .any(|dimension| projection.addresses(dimension))
         });
-        in_memory && packed && coarse_is_whole
+        in_memory && held_in_a_word && coarse_is_whole
     }
 
     pub fn __expand_inner_fp8_method(&self, scope: &Scope) -> Option<Fp8Format> {
