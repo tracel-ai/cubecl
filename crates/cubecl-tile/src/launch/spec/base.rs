@@ -13,9 +13,9 @@ use crate::{Delivery, Issuer};
 ///
 /// # Assumptions
 ///
-/// A spec a builder states is one a launch can serve: every edge it checks reads through its
-/// delivery, packed values read no monoid's identity past their edge, and its delivery moves a
-/// tensor's lines, not a tensor map's box.
+/// Every builder assumes the spec it returns is one a launch can serve: every edge it checks
+/// reads through its delivery, its masked edges read one value, packed values read no monoid's
+/// identity past their edge, and its delivery moves a tensor's lines, not a tensor map's box.
 ///
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TileSpec {
@@ -75,7 +75,9 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where its Assumption, or the type's, is broken.
+    /// Where `boundaries` holds another count, its delivery fills an identity edge with zero, its
+    /// masked edges read different values, or its values are packed and an edge reads an
+    /// identity.
     pub fn boundaries(self, boundaries: &[Option<Boundary>]) -> Self {
         self.with_modes(boundaries).checked("TileSpec::boundaries")
     }
@@ -85,7 +87,8 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where the type's Assumption is broken.
+    /// Where `policy` checks an identity edge its delivery fills with zero, or its values are
+    /// packed and `policy` checks an identity edge.
     pub fn boundary(self, policy: BoundaryPolicy) -> Self {
         let modes = policy_modes(&self, policy);
         self.boundaries(&modes)
@@ -95,7 +98,7 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where the type's Assumption is broken.
+    /// Where an edge of the spec reads a monoid's identity.
     pub fn packed(mut self, field: impl Into<Field>) -> Self {
         self.packing = Packing::Packed {
             field: field.into(),
@@ -108,7 +111,7 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where the type's Assumption is broken.
+    /// Where an edge of the spec reads a monoid's identity.
     pub fn words(mut self, field: impl Into<Field>) -> Self {
         self.packing = Packing::Words {
             field: field.into(),
@@ -121,8 +124,8 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where the type's Assumption is broken: [`Tma`](Delivery::Tma) above all, which moves a
-    /// tensor map rather than a tensor.
+    /// For [`Tma`](Delivery::Tma), which moves a tensor map rather than a tensor, or a delivery
+    /// that fills an identity edge of the spec with zero.
     pub fn delivery(mut self, delivery: Delivery) -> Self {
         self.delivery = delivery;
         self.checked("TileSpec::delivery")

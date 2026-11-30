@@ -24,12 +24,11 @@ pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 /// each index once, as a reduction reads each index once; the plane step finds the unit that
 /// held a winner by its index.
 ///
-/// `Sum` and `Prod` are refused when the kernel expands, as on [`Indexed`].
-///
 /// # Assumptions
 ///
-/// Before an `insert`, a combine or a read as a list, the list is best first and holds each index
-/// once; [`new`](Self::new) and [`set_slot`](Self::set_slot) leave that to their caller.
+/// - The monoid is `Max` or `Min`.
+/// - The caller of [`new`](Self::new) and [`set_slot`](Self::set_slot) keeps the list best first,
+///   each index in it once but the identity's, before an `insert`, a combine or a read as a list.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopK<E: Numeric, N: Size, K: Size> {
@@ -79,6 +78,10 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     /// and that walk stays a loop: unrolled beside the first, it would double the walks' code.
     /// For a list in registers, the loop turns the list instead of picking a slot at run time
     /// (`walk_turning`).
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the monoid is neither `Max` nor `Min`.
     pub fn insert(
         &mut self,
         value: Vector<E, N>,
@@ -93,6 +96,10 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     /// may be NaN, such as another list's. One walk, where [`insert`](Self::insert) has two,
     /// so an unrolled combine stays half the size. A value the last kept slot beats on every
     /// lane skips the walk.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the monoid is neither `Max` nor `Min`.
     pub fn insert_in_full_order(
         &mut self,
         value: Vector<E, N>,

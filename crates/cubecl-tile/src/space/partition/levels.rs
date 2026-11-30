@@ -54,8 +54,9 @@ enum Takes {
 /// # Assumptions
 ///
 /// - Every count, and every number of cubes or planes a level is dealt to, is at least one.
-/// - No level states a count of a dimension a level below it took whole, and a cube level names
-///   such a dimension again only to distribute it with [`across`](Self::across).
+/// - A level names a dimension a level below took whole again only to deal it in runs: a cube
+///   level with [`across`](Self::across), or [`planes_across`](Self::planes_across). No walk names
+///   it, and no level states a count of it.
 /// - A modifier ([`across`](Self::across), [`ordered`](Self::ordered),
 ///   [`shared_by`](Self::shared_by), [`batches`](Self::batches), [`filled_by`](Self::filled_by),
 ///   [`interleaved`](Self::interleaved), [`reversed`](Self::reversed)) follows a stated level, and
@@ -96,12 +97,16 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where a count is zero, breaking the type's first Assumption.
+    /// Where a count is zero, or names a dimension a level below took whole.
     pub fn walk(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Walk, counts)
     }
 
     /// Every worker steps through every tile of the level below along `dimensions`.
+    ///
+    /// # Panics
+    ///
+    /// Where a level below took one of `dimensions` whole.
     pub fn walk_every(self, dimensions: &[Dimension]) -> Self {
         self.every(Coverage::Walk, dimensions)
     }
@@ -110,7 +115,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where a count is zero, breaking the type's first Assumption.
+    /// Where a count is zero, or names a dimension a level below took whole.
     pub fn units(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Distribute(ComputeScope::Unit), counts)
     }
@@ -119,7 +124,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where a count is zero, or names a dimension a level below took whole.
     pub fn units_distributed(mut self, dimension: Dimension, count: usize) -> Self {
         let tiles = vec![(dimension, self.size(dimension), count)];
         let mut stated = StatedLevel::new(
@@ -137,7 +142,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where a count is zero, breaking the type's first Assumption.
+    /// Where a count is zero, or names a dimension a level below took whole.
     pub fn planes(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Distribute(ComputeScope::Plane), counts)
     }
@@ -147,7 +152,8 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where `planes` is one or fewer, or a count is zero.
+    /// Where `planes` is one or fewer, or a count is zero or names a dimension a level
+    /// below took whole.
     pub fn plane_groups(self, planes: usize, counts: &[(Dimension, usize)]) -> Self {
         assert!(
             planes > 1,
@@ -187,7 +193,8 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where `dimensions` names more than three, or, stated above another cube level, that
+    /// level names more than two or batches.
     pub fn cubes(mut self, dimensions: &[Dimension]) -> Self {
         assert!(
             dimensions.len() <= 3,
@@ -217,7 +224,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where a level below took one of `dimensions` whole.
     pub fn launch_planes(mut self, dimensions: &[Dimension], order: PlaneOrder) -> Self {
         self = self.every(Coverage::Distribute(ComputeScope::Plane), dimensions);
         let stated = self.last("launch_planes");
@@ -237,7 +244,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where a level below took one of `dimensions` whole.
     pub fn launch_units(mut self, dimensions: &[Dimension], cube: UnitCube) -> Self {
         self = self.every(Coverage::Distribute(ComputeScope::Unit), dimensions);
         let stated = self.last("launch_units");
@@ -293,7 +300,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where the level just stated is no cube level, or none is stated.
     pub fn ordered(mut self, order: CubeOrder) -> Self {
         let stated = self.last("ordered");
         assert!(
@@ -309,7 +316,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where no level is stated yet.
     pub fn filled_by(mut self, n: usize) -> Self {
         self.last("filled_by").fillers = n;
         self
@@ -319,7 +326,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where no level is stated yet.
     pub fn batches(mut self, dimensions: &[Dimension]) -> Self {
         let sized = self.sized(dimensions);
         self.last("batches").batches.extend(sized);
@@ -330,7 +337,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where no level is stated yet.
     pub fn interleaved(mut self, dimension: Dimension) -> Self {
         self.last("interleaved").interleaved.push(dimension);
         self
@@ -343,7 +350,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where no level is stated yet.
     pub fn reversed(mut self, dimension: Dimension) -> Self {
         self.last("reversed").reversed.push(dimension);
         self
@@ -353,7 +360,9 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where a level names a dimension a level below took whole without dealing it in runs, a
+    /// level spanning the launch is interleaved, shared, filled or batched, or plane groups are
+    /// dealt by more than one level or beside a level of single planes.
     pub fn build(self) -> Vec<Level> {
         for stated in &self.stated {
             for &dimension in &stated.reopened {
@@ -391,7 +400,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where one of the type's Assumptions is broken.
+    /// Where other than exactly one level is stated.
     pub fn level(self) -> Level {
         assert!(
             self.stated.len() == 1,

@@ -19,12 +19,11 @@ use crate::{Carrier, Monoid};
 /// interchangeable, so which of them is kept does not show. The identity is `K` of the monoid's
 /// identity.
 ///
-/// `Sum` and `Prod` are refused when the kernel expands.
-///
 /// # Assumptions
 ///
-/// Before an `insert`, a combine or a read as a list, the list is best first;
-/// [`new`](Self::new) and [`set_slot`](Self::set_slot) leave that to their caller.
+/// - The monoid is `Max` or `Min`.
+/// - The caller of [`new`](Self::new) and [`set_slot`](Self::set_slot) keeps the list best first
+///   before an `insert`, a combine or a read as a list.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopValues<E: Numeric, N: Size, K: Size> {
@@ -58,6 +57,10 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
     /// almost every value. The walk unrolls within [`TOP_K_UNROLL_BUDGET`]; past it, a one-lane
     /// list shifts the value in from the end instead, as [`TopK::insert`](crate::TopK::insert)
     /// does.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the monoid is neither `Max` nor `Min`.
     pub fn insert(&mut self, value: Vector<E, N>, #[comptime] monoid: Monoid) {
         insert_value::<E, N, K>(self, value, monoid)
     }

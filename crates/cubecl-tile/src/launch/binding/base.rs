@@ -387,9 +387,13 @@ enum BoundValues {
 impl Bound {
     /// The operand as the kernel's [`TileTensor`](crate::TileTensor) launch argument.
     ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    ///
     /// # Panics
     ///
-    /// For an operand built over geometry alone.
+    /// Where its Assumption is broken.
     pub fn arg(self) -> TileTensorLaunch {
         launch_arg(self)
     }
@@ -421,10 +425,13 @@ impl Bound {
 
     /// The tensor argument itself.
     ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    ///
     /// # Panics
     ///
-    /// For an operand built over geometry alone, or one a table places, which only a
-    /// [`TileTensor`](crate::TileTensor) reads.
+    /// Where its Assumption is broken.
     pub fn tensor(self) -> TensorArg {
         tensor_arg(self)
     }
@@ -509,9 +516,13 @@ impl Bound {
     /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic); the buffer must arrive holding zero, since it only
     /// ever adds.
     ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    ///
     /// # Panics
     ///
-    /// For an operand a table places, as [`Bound::tensor`].
+    /// Where its Assumption is broken.
     pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
         output::atomic::<E>(self)
     }
