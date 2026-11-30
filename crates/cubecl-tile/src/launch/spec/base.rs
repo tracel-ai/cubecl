@@ -185,6 +185,7 @@ impl TileSpec {
     ///
     /// [`Decline::IdentityEdgePastDelivery`] where its delivery fills an identity edge with zero,
     /// [`Decline::IdentityEdgeOfPackedValues`] where packed values read an identity edge,
+    /// [`Decline::MixedEdgeFills`] where its masked edges read different values,
     /// [`Decline::CheckedInsideStorageTile`] where a checked operand is read inside its storage
     /// tile, and [`Decline::TensorMovedAsTensorMap`] where its delivery moves a tensor map.
     pub(crate) fn servable(&self) -> Result<(), Decline> {
@@ -288,6 +289,17 @@ fn servability(spec: &TileSpec) -> Result<(), Decline> {
     {
         return Err(Decline::IdentityEdgeOfPackedValues);
     }
+    // A masked read fills every position past an edge with one value.
+    let mut fills = spec
+        .boundaries
+        .iter()
+        .flatten()
+        .filter(|boundary| boundary.masks());
+    if let Some(first) = fills.next()
+        && fills.any(|other| other != first)
+    {
+        return Err(Decline::MixedEdgeFills);
+    }
     // A checked operand masks every window from the root down, and inside its storage tile a
     // window is read as one unmasked run, so such a launch cannot expand.
     if let Storage::Tiled(Some(level)) = spec.storage
@@ -347,6 +359,16 @@ mod tests {
     #[should_panic(expected = "TileSpec::delivery")]
     fn a_tensor_spec_is_not_moved_as_a_tensor_map() {
         let _ = TileSpec::direct(&[M, K]).delivery(Delivery::Tma);
+    }
+
+    /// A masked read fills every position past an edge with one value, so two masking modes that
+    /// fill differently are refused, and a clamp beside a mask is not.
+    #[test]
+    fn masked_edges_reading_different_values_are_not_servable() {
+        let mixed = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), MAX_EDGE[1]]);
+        assert_eq!(mixed.servable(), Err(Decline::MixedEdgeFills));
+        let clamped = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Clamp), MAX_EDGE[1]]);
+        assert_eq!(clamped.servable(), Ok(()));
     }
 
     /// A checked operand read inside its storage tile cannot be masked window by window.

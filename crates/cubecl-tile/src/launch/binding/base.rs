@@ -440,9 +440,9 @@ impl Bound {
         self.vector_size
     }
 
-    /// This operand with `boundaries` checking the coordinate dimensions the launch left
-    /// unchecked, one entry per coordinate dimension: a dimension the launch checks keeps its
-    /// mode, and a `None` adds nothing.
+    /// This operand with `boundaries` checking its coordinate dimensions, one entry per
+    /// coordinate dimension: a `Some` replaces the mode the launch gave the dimension, and a
+    /// `None` keeps it.
     ///
     /// # Assumptions
     ///
@@ -452,13 +452,16 @@ impl Bound {
     /// # Errors
     ///
     /// [`Decline::UncheckableVectorEdge`] where it adds a check on the innermost dimension of an
-    /// operand served wider than one value a line, and [`Decline::IdentityEdgePastDelivery`],
-    /// [`Decline::IdentityEdgeOfPackedValues`] or [`Decline::CheckedInsideStorageTile`] where the
-    /// edges it adds read through its delivery, packing or storage tiles as no launch can serve.
+    /// operand served wider than one value a line, or turns a masking check there into a clamp;
+    /// [`Decline::MixedEdgeFills`] where its masked edges then read different values; and
+    /// [`Decline::IdentityEdgePastDelivery`], [`Decline::IdentityEdgeOfPackedValues`] or
+    /// [`Decline::CheckedInsideStorageTile`] where the edges read through its delivery, packing
+    /// or storage tiles as no launch can serve.
     ///
     /// # Panics
     ///
-    /// Where one of its Assumptions is broken.
+    /// For an operand a table places, or where `boundaries` holds a count other than its
+    /// coordinate rank.
     pub fn with_boundaries(self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
         added_boundaries(self, boundaries)
     }
@@ -533,15 +536,29 @@ fn added_boundaries(mut bound: Bound, boundaries: &[Option<Boundary>]) -> Result
         !matches!(bound.values, BoundValues::Indexed(_)),
         "Bound::with_boundaries: the spec should not change once a table places the operand"
     );
+    let rank = bound.spec.projection().coordinate_rank();
+    assert!(
+        boundaries.len() == rank,
+        "Bound::with_boundaries: {} modes stated but the operand has {rank} coordinate dimensions",
+        boundaries.len()
+    );
     let kept = bound.spec.boundary_modes();
+    let kept_at = |pa: usize| kept.get(pa).copied().flatten();
     let merged: Vec<Option<Boundary>> = boundaries
         .iter()
         .enumerate()
-        .map(|(pa, &stated)| kept.get(pa).copied().flatten().or(stated))
+        .map(|(pa, &stated)| stated.or(kept_at(pa)))
         .collect();
-    let innermost_added =
-        merged.last().copied().flatten().is_some() && kept.last().copied().flatten().is_none();
-    if bound.vector_size > 1 && innermost_added {
+    // A line of the innermost dimension is checked whole only where it masks: a check added
+    // there, or one turned into a clamp, could cut a line.
+    let innermost = rank.saturating_sub(1);
+    let (was, now) = (kept_at(innermost), merged.last().copied().flatten());
+    let cuts_a_line = match (was, now) {
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => before.masks() && !after.masks(),
+        (_, None) => false,
+    };
+    if bound.vector_size > 1 && cuts_a_line {
         return Err(Decline::UncheckableVectorEdge);
     }
     let spec = bound.spec.with_modes(&merged);

@@ -125,3 +125,37 @@ fn added_edges_keep_the_launch_checks() {
         .expect("adding nothing should bind");
     assert_eq!(bound.spec().boundary_modes(), kept.as_slice());
 }
+
+/// A mode stated on a dimension the launch already checks replaces the launch's: the edge reads
+/// what the caller states, a monoid's identity here, not the zero the launch put there.
+#[test]
+fn a_stated_edge_replaces_the_launch_check() {
+    let client = test_cubecl::test_device().client();
+    let launch = overhanging_launch(&client, 12, 8);
+    let bound = launch
+        .arg(binding(&client, &[12, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .build()
+        .expect("an overhanging operand should bind checked");
+    let max = Some(Boundary::Identity(crate::Monoid::Max));
+    let bound = bound
+        .with_boundaries(&[max, None])
+        .expect("a max's identity on the overhanging dimension should bind");
+    assert_eq!(bound.spec().boundary_modes(), &[max, None]);
+}
+
+/// A statement of a mode for each of fewer dimensions than the operand has is no statement of its
+/// edges.
+#[test]
+#[should_panic(expected = "Bound::with_boundaries: 1 modes stated")]
+fn restated_edges_name_every_coordinate_dimension() {
+    let client = test_cubecl::test_device().client();
+    let launch = launch(&client, 8, 8);
+    let bound = launch
+        .arg(binding(&client, &[8, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .vectorize(4)
+        .build()
+        .expect("an unchecked operand should bind");
+    let _ = bound.with_boundaries(&[Some(Boundary::Zero)]);
+}
