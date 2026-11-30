@@ -22,7 +22,7 @@ pub struct StageRequest {
     /// The storage the stage is laid out as.
     pub storage: StageStorage,
     /// The line width the stage is served at, in cells; `None` for the stage's own.
-    pub width_cells: Option<usize>,
+    pub width: Option<usize>,
     /// The Dimension a contraction sums the staged operands along, where the caller states one.
     pub contracted: Option<Dimension>,
     /// The element a stage that decodes its operand holds; `f32` where `None`.

@@ -9,11 +9,11 @@ use crate::*;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RegisterBlock {
     /// The block's rows (`mr`), in rows.
-    pub row_count: usize,
+    pub mr: usize,
     /// The block's columns (`nr`), in cells.
-    pub col_count: usize,
+    pub nr: usize,
     /// The contracted values of a cell one step of the rhs brings, in values.
-    pub contracted_per_step_count: usize,
+    pub contracted_per_step: usize,
     /// Whether the block's loops unroll.
     pub unroll: bool,
 }
@@ -43,8 +43,8 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     #[comptime] semiring: Semiring,
 ) {
     let RegisterBlock {
-        col_count: nr,
-        contracted_per_step_count: contracted_per_step,
+        nr,
+        contracted_per_step,
         unroll,
         ..
     } = block;
@@ -278,9 +278,9 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     #[comptime] semiring: Semiring,
 ) {
     let RegisterBlock {
-        row_count: mr,
-        col_count: nr,
-        contracted_per_step_count: contracted_per_step,
+        mr,
+        nr,
+        contracted_per_step,
         unroll,
     } = block;
     let cell = V::value();
@@ -417,12 +417,7 @@ fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size,
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
-    let RegisterBlock {
-        row_count: mr,
-        col_count: nr,
-        unroll,
-        ..
-    } = block;
+    let RegisterBlock { mr, nr, unroll, .. } = block;
     #[unroll(unroll)]
     for n in 0..nr {
         let pos = (k as u32, n as u32);
@@ -475,9 +470,9 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
     #[comptime] cols: usize,
 ) -> Array<Vector<E, V>> {
     let RegisterBlock {
-        row_count: mr,
-        col_count: nr,
-        contracted_per_step_count: contracted_per_step,
+        mr,
+        nr,
+        contracted_per_step,
         unroll,
     } = block;
     comptime!(assert_spread(
@@ -580,9 +575,9 @@ pub fn commit<E: Numeric, V: Size, A: Size>(
     #[comptime] cols: usize,
 ) {
     let RegisterBlock {
-        row_count: mr,
-        col_count: nr,
-        contracted_per_step_count: contracted_per_step,
+        mr,
+        nr,
+        contracted_per_step,
         unroll,
     } = block;
     comptime!(assert_spread(

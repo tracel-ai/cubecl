@@ -142,8 +142,7 @@ impl LaneMap {
         intrinsic!(|scope| {
             let map = LaneMap::try_from(&scope.state().target_properties).ok()?;
             Some(map).filter(|map| {
-                map.edges == (instruction.m_cells, instruction.n_cells)
-                    && map.depths.contains(&instruction.k_cells)
+                map.edges == (instruction.m, instruction.n) && map.depths.contains(&instruction.k)
             })
         })
     }
@@ -157,11 +156,7 @@ impl LaneMap {
 #[cube]
 pub fn instruction_depth<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!(usize) {
     intrinsic!(|scope| {
-        let MmaShape {
-            m_cells: m,
-            n_cells: n,
-            k_cells: k,
-        } = shape;
+        let MmaShape { m, n, k } = shape;
         let element = T::elem_type(scope);
         let Some(properties) = scope.state().device_properties.as_ref() else {
             return k;
@@ -194,7 +189,7 @@ pub fn instruction_depth<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_ty
 #[cube]
 pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!(usize) {
     let depth = instruction_depth::<T>(shape);
-    comptime!(shape.k_cells / depth)
+    comptime!(shape.k / depth)
 }
 
 /// Why `src`, a window of an `m × n × k` fragment of `T` in role `ident`, cannot load in lane
@@ -211,12 +206,9 @@ pub fn lane_runs_decline<T: Numeric>(
     #[comptime] layout: MatrixLayout,
     #[comptime] shape: MmaShape,
 ) -> comptime_type!(Option<&'static str>) {
-    let k = comptime!(shape.k_cells);
+    let k = comptime!(shape.k);
     let depth = instruction_depth::<T>(shape);
-    let map = LaneMap::new(comptime!(MmaShape {
-        k_cells: depth,
-        ..shape
-    }));
+    let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
@@ -337,19 +329,12 @@ impl LaneRun {
         #[comptime] ident: MatrixIdent,
         #[comptime] shape: MmaShape,
     ) -> comptime_type!(LaneRun) {
-        let MmaShape {
-            m_cells: m,
-            n_cells: n,
-            k_cells: k,
-        } = shape;
+        let MmaShape { m, n, k } = shape;
         let depth = instruction_depth::<T>(shape);
         let def = MmaDefinition::<T, T, T>::new(m, n, depth);
         let registers_per_step = def.vectors_per_lane(ident);
         let cells_per_register = def.vector_size(ident);
-        let map = LaneMap::new(comptime!(MmaShape {
-            k_cells: depth,
-            ..shape
-        }));
+        let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
         let space = comptime!(&src.placement().space);
         comptime!({
             let map = map.expect("lane_runs_decline admits a target with a lane map alone");

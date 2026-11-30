@@ -32,11 +32,11 @@ pub struct PortionBounds {
     /// The step past the run's last.
     pub end: usize,
     /// Steps of the level below per region, in steps.
-    pub stride_steps: usize,
+    pub stride: usize,
     /// Steps every run holds but the last that holds any, in steps.
-    pub run_length_steps: usize,
+    pub run_length: usize,
     /// How many regions the run touches, in regions: none for an empty run.
-    pub touched_count: usize,
+    pub touched: usize,
 }
 
 /// How region `bounds.first + i` of a level is shared among the runs of its steps.
@@ -102,7 +102,7 @@ impl Portion {
     /// Whether `run`, one of the [`nth_holders`](Portion::nth_holders) of the `i`-th region the
     /// portion touches, starts there rather than in a region before it.
     pub(crate) fn starts_in(&self, i: usize, run: usize) -> bool {
-        run * self.bounds.run_length_steps >= region_share(&self.bounds, i).region_start
+        run * self.bounds.run_length >= region_share(&self.bounds, i).region_start
     }
 }
 
@@ -114,8 +114,8 @@ fn region_share(bounds: &PortionBounds, i: usize) -> RegionShare {
         first,
         start,
         end,
-        stride_steps: stride,
-        run_length_steps: run_length,
+        stride,
+        run_length,
         ..
     } = *bounds;
     let base = (first + i) * stride;
@@ -152,9 +152,9 @@ fn portion_bounds(
         first,
         start,
         end,
-        stride_steps: stride,
-        run_length_steps: run_length,
-        touched_count: touched,
+        stride,
+        run_length,
+        touched,
     }
 }
 
@@ -183,7 +183,7 @@ pub fn portion_of(this: Walk, steps: usize) -> Portion {
     };
     let bounds = portion_bounds(this.total(), steps, run, instances);
     Portion {
-        regions: this.range(bounds.first, bounds.touched_count),
+        regions: this.range(bounds.first, bounds.touched),
         bounds,
         run,
     }

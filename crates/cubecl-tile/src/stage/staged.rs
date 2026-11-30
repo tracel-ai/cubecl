@@ -93,13 +93,7 @@ fn stage_memory<S: Numeric>(
     let decodes = comptime!(element == StageElement::Decoded);
     let packing = operand.packing();
     let space = comptime!(level.child(&operand.placement().space));
-    let factor = factor_stage::<S>(
-        operand,
-        &space,
-        request.width_cells,
-        element,
-        request.contracted,
-    );
+    let factor = factor_stage::<S>(operand, &space, request.width, element, request.contracted);
     let target = comptime::target_properties().comptime();
     let ordered = comptime!(StageRequest {
         storage: request.storage.ordered_for_fragments(&factor, &target.mma),
@@ -176,11 +170,7 @@ fn stage_values<S: Numeric>(
     #[comptime] owner: StageOwner,
     #[comptime] decodes: bool,
 ) -> Tile {
-    let StageRequest {
-        storage,
-        width_cells: width,
-        ..
-    } = request;
+    let StageRequest { storage, width, .. } = request;
     let space = comptime!(level.child(&operand.placement().space));
     let projection = operand.projection();
     let units = operand.units();
@@ -204,10 +194,10 @@ fn stage_values<S: Numeric>(
     let tiled = comptime!(matches!(storage, StageStorage::Tiled { .. }));
     let stage = comptime!(SmemStage {
         space,
-        vector_cells: vector_size,
+        vector_size,
         storage,
-        unit_count: (units > 0).then_some(units),
-        alignment_bytes: (alignment > 0).then_some(alignment),
+        units: (units > 0).then_some(units),
+        alignment: (alignment > 0).then_some(alignment),
         owner,
     });
     if comptime!(projection.is_direct() || decodes || tiled) {
@@ -262,10 +252,10 @@ fn smem_stored<S: Numeric>(
     };
     let stage = comptime!(SmemStage {
         space,
-        vector_cells: vector_size,
+        vector_size,
         storage,
-        unit_count: (units > 0).then_some(units),
-        alignment_bytes: alignment,
+        units: (units > 0).then_some(units),
+        alignment,
         owner,
     });
     match comptime!(packing) {
@@ -273,7 +263,7 @@ fn smem_stored<S: Numeric>(
             // The values the bulk engine lands come packed; a plain stored stage keeps the
             // copy's alignment.
             let copied = comptime!(SmemStage {
-                alignment_bytes: None,
+                alignment: None,
                 ..stage.clone()
             });
             Memory::smem_owned::<S>(&copied)

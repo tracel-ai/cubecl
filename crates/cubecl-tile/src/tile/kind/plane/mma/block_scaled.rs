@@ -57,11 +57,7 @@ pub fn block_scaled_definition<CD: Numeric>(
     #[comptime] form: BlockScaledOperands,
     #[comptime] shape: MmaShape,
 ) -> MmaDefinition<LhsCodes, RhsCodes, CD> {
-    let MmaShape {
-        m_cells: m,
-        n_cells: n,
-        k_cells: k,
-    } = shape;
+    let MmaShape { m, n, k } = shape;
     MmaDefinition::<LhsCodes, RhsCodes, CD>::new_scaled::<BlockScale>(m, n, k, k / form.block)
 }
 
@@ -111,11 +107,7 @@ fn refuse_unless_block_scaled<T: Numeric>(
     let shared = src.is_shared();
     let levels = src.factor_levels();
     let word_field = src.innermost_factor().word_field();
-    let MmaShape {
-        m_cells: m,
-        n_cells: n,
-        k_cells: k,
-    } = shape;
+    let MmaShape { m, n, k } = shape;
     let offered = offers_block_scaled(form, shape);
     let as_stored = served_as_stored::<T>();
     let registers = codes_per_register(form, ident, shape);
@@ -236,7 +228,7 @@ fn offers_block_scaled(
     #[comptime] shape: MmaShape,
 ) -> comptime_type!(bool) {
     intrinsic!(|scope| {
-        let wanted = form.instruction(shape.m_cells, shape.n_cells, shape.k_cells);
+        let wanted = form.instruction(shape.m, shape.n, shape.k);
         scope
             .state()
             .device_properties
@@ -270,11 +262,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     let MmaFragmentSpec {
         shape, layout, io, ..
     } = spec;
-    let MmaShape {
-        m_cells: m,
-        n_cells: n,
-        k_cells: k,
-    } = shape;
+    let MmaShape { m, n, k } = shape;
     let def = block_scaled_definition::<f32>(form, shape);
     let space = comptime!(src.placement().space.clone());
     // The window's rows are the served dimension, its columns the contraction, however many
@@ -335,7 +323,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
         dimensions,
         transposed,
         line_words,
-        word_codes: per_word,
+        per_word,
     });
     match method {
         LoadMethod::LoadMatrix => load_block_scaled_ldmatrix(src, &words, values, &def, window),
@@ -358,7 +346,7 @@ struct CodesWindow {
     /// The stored words one of the window's lines holds, in words.
     pub line_words: usize,
     /// The codes one word holds, in codes.
-    pub word_codes: usize,
+    pub per_word: usize,
 }
 
 /// How a block-scaled operand's words load: as `io` has the role load where `ldmatrix_serves`
@@ -420,7 +408,7 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         dimensions,
         transposed,
         line_words,
-        word_codes: per_word,
+        per_word,
     } = window;
     let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();
@@ -518,7 +506,7 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
         dimensions,
         transposed,
         line_words,
-        word_codes: per_word,
+        per_word,
     } = window;
     let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();

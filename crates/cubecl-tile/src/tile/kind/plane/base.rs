@@ -26,9 +26,9 @@ pub struct AccumulatorSpec {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RegisterCellShape {
     /// The cells each of the block's lines holds, in cells.
-    pub vector_cells: usize,
+    pub vector_size: usize,
     /// The values of a cell one step of the rhs brings, in values.
-    pub contracted_per_step_count: usize,
+    pub contracted_per_step: usize,
 }
 
 /// One plane-level tile, by encoding ([`Instruction`]). A plane group MMA's is a plane group's
@@ -118,11 +118,7 @@ impl PlaneTile {
         #[comptime] dimensions: MatrixDimensions,
         #[comptime] spec: AccumulatorSpec,
     ) -> PlaneTile {
-        let MmaShape {
-            m_cells: m,
-            n_cells: n,
-            ..
-        } = shape;
+        let MmaShape { m, n, .. } = shape;
         match spec.form {
             Instruction::Cmma => PlaneTile::new_Cmma(CmmaData::alloc::<T>(
                 MatrixIdent::Accumulator,
@@ -145,8 +141,8 @@ impl PlaneTile {
                     m,
                     n,
                     dimensions,
-                    cells.vector_cells,
-                    cells.contracted_per_step_count,
+                    cells.vector_size,
+                    cells.contracted_per_step,
                     config,
                     spec.accumulation,
                 ))
@@ -156,7 +152,7 @@ impl PlaneTile {
     }
 
     /// An uninitialized operand tile in role `ident`, loaded in `layout`, of the form `form`
-    /// names. `shape.k_cells` is the operand's own contraction depth, not the instruction's.
+    /// names. `shape.k` is the operand's own contraction depth, not the instruction's.
     pub fn operand<T: Numeric>(
         #[comptime] form: Instruction,
         #[comptime] ident: MatrixIdent,
@@ -661,11 +657,7 @@ impl PlanePartition {
         #[comptime] spec: AccumulatorSpec,
     ) -> Tile {
         let (m_tiles, n_tiles) = grid.tiles;
-        let MmaShape {
-            m_cells: m,
-            n_cells: n,
-            ..
-        } = grid.shape;
+        let MmaShape { m, n, .. } = grid.shape;
 
         let mut frags = Sequence::<PlaneTile>::new();
         #[unroll]

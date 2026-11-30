@@ -39,11 +39,7 @@ impl CmmaData {
         #[comptime] shape: MmaShape,
         #[comptime] layout: MatrixLayout,
     ) -> CmmaData {
-        let MmaShape {
-            m_cells: m,
-            n_cells: n,
-            k_cells: k,
-        } = shape;
+        let MmaShape { m, n, k } = shape;
         let matrix = unsafe { Matrix::<T>::uninitialized(ident, m, n, k, layout) };
         CmmaData {
             fragment: unsafe { matrix.downcast_unchecked::<Held>() },

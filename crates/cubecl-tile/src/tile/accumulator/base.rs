@@ -200,8 +200,8 @@ pub fn block_reducer<EA: Numeric>(
     let spec = comptime!(AccumulatorSpec {
         form: Instruction::Registers { config },
         register_cells: Some(RegisterCellShape {
-            vector_cells: vector_size,
-            contracted_per_step_count: 1,
+            vector_size,
+            contracted_per_step: 1,
         }),
         accumulation: Accumulation::Reduction(monoid),
     });
@@ -534,8 +534,8 @@ pub fn register_accumulator<EA: Numeric>(
     let spec = comptime!(AccumulatorSpec {
         form: Instruction::Registers { config },
         register_cells: Some(RegisterCellShape {
-            vector_cells: width,
-            contracted_per_step_count: contracted_per_step,
+            vector_size: width,
+            contracted_per_step,
         }),
         accumulation: Accumulation::Contraction(semiring),
     });
@@ -1004,7 +1004,7 @@ fn plane_call_on<EA: Numeric>(
     let sum = elem_type_of::<EA>();
     comptime!({
         let grid = GridShape::new(out, lhs);
-        let shape = [grid.shape.m_cells, grid.shape.n_cells, grid.shape.k_cells];
+        let shape = [grid.shape.m, grid.shape.n, grid.shape.k];
         Instruction::for_plane(
             &device,
             &target,

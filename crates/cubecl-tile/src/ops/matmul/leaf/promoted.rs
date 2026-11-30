@@ -112,9 +112,9 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         kc,
         component_fanout,
         comptime!(RegisterBlock {
-            row_count: mr,
-            col_count: nr,
-            contracted_per_step_count: contracted_per_step,
+            mr,
+            nr,
+            contracted_per_step,
             unroll,
         }),
         semiring,

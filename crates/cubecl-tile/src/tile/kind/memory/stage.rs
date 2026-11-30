@@ -84,13 +84,13 @@ pub struct SmemStage {
     /// The box the stage spans.
     pub space: Space,
     /// The cells each line of the stage holds.
-    pub vector_cells: usize,
+    pub vector_size: usize,
     /// The storage the stage is laid out as.
     pub storage: StageStorage,
     /// The launch's units per cube, in units; `None` when unknown.
-    pub unit_count: Option<usize>,
+    pub units: Option<usize>,
     /// The least byte alignment of the stage's buffer, in bytes; `None` for the element's own.
-    pub alignment_bytes: Option<usize>,
+    pub alignment: Option<usize>,
     /// Who holds the stage.
     pub owner: StageOwner,
 }
@@ -99,27 +99,27 @@ impl SmemStage {
     /// The byte alignment a stage laid out for matrix loads starts on: the stated one, never below
     /// [`RowChunks::STAGE_ALIGNMENT_BYTES`].
     pub fn matrix_alignment_bytes(&self) -> usize {
-        self.alignment_bytes
+        self.alignment
             .map_or(RowChunks::STAGE_ALIGNMENT_BYTES, |bytes| {
                 bytes.max(RowChunks::STAGE_ALIGNMENT_BYTES)
             })
     }
 }
 
-/// `unit_count` is the launch's cube size, `0` when unknown.
+/// `units` is the launch's cube size, `0` when unknown.
 #[cube]
 pub fn smem<T: Numeric>(
     #[comptime] space: &Space,
-    #[comptime] vector_cells: usize,
+    #[comptime] vector_size: usize,
     #[comptime] storage: StageStorage,
-    #[comptime] unit_count: usize,
+    #[comptime] units: usize,
 ) -> Tile {
     let stage = comptime!(SmemStage {
         space: space.clone(),
-        vector_cells,
+        vector_size,
         storage,
-        unit_count: (unit_count > 0).then_some(unit_count),
-        alignment_bytes: None,
+        units: (units > 0).then_some(units),
+        alignment: None,
         owner: StageOwner::CUBE,
     });
     Memory::smem_owned::<T>(&stage)
@@ -128,15 +128,15 @@ pub fn smem<T: Numeric>(
 #[cube]
 pub fn smem_owned<T: Numeric>(#[comptime] stage: &SmemStage) -> Tile {
     let stage = comptime!(SmemStage {
-        alignment_bytes: Some(stage.matrix_alignment_bytes()),
+        alignment: Some(stage.matrix_alignment_bytes()),
         ..stage.clone()
     });
     let elem_bytes = T::size().comptime();
     let form = comptime!(StageForm::dense(
         &stage.space,
-        stage.vector_cells,
+        stage.vector_size,
         stage.storage.clone(),
-        LineBytes(stage.vector_cells * elem_bytes)
+        LineBytes(stage.vector_size * elem_bytes)
     ));
     let map = RuntimeMap::integral(form.projection.physical_rank());
     smem_with_form::<T>(&stage, form, map, ComptimeOption::new_None())
@@ -152,7 +152,7 @@ pub fn smem_gathered<T: Numeric>(
 ) -> Tile {
     let form = comptime!(StageForm::gathered(
         &stage.space,
-        stage.vector_cells,
+        stage.vector_size,
         stage.storage.clone(),
         &projection
     ));
@@ -188,9 +188,9 @@ fn smem_with_form<T: Numeric>(
 ) -> Tile {
     let SmemStage {
         space,
-        vector_cells: vector_size,
-        unit_count: units,
-        alignment_bytes: alignment,
+        vector_size,
+        units,
+        alignment,
         owner,
         ..
     } = comptime!(stage.clone());
@@ -220,9 +220,9 @@ pub fn smem_packed<T: Numeric>(
     let alignment = comptime!(stage.matrix_alignment_bytes());
     let SmemStage {
         space,
-        vector_cells: vector_size,
+        vector_size,
         storage,
-        unit_count: units,
+        units,
         owner,
         ..
     } = comptime!(stage.clone());

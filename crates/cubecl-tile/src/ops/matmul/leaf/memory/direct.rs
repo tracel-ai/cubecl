@@ -272,9 +272,9 @@ fn body<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
 ) {
     let contracted_per_step = shape.contracted_per_step;
     let block = comptime!(RegisterBlock {
-        row_count: shape.mr,
-        col_count: shape.nr,
-        contracted_per_step_count: contracted_per_step,
+        mr: shape.mr,
+        nr: shape.nr,
+        contracted_per_step,
         unroll,
     });
     let mut c = registers::seed::<E, V, A>(acc, block, 1usize, shape.aw, shape.cols);

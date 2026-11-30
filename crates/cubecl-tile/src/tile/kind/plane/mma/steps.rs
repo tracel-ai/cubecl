@@ -43,12 +43,9 @@ pub fn steps_decline<T: Numeric>(
     #[comptime] layout: MatrixLayout,
     #[comptime] shape: MmaShape,
 ) -> comptime_type!(Option<&'static str>) {
-    let k = comptime!(shape.k_cells);
+    let k = comptime!(shape.k);
     let depth = instruction_depth::<T>(shape);
-    let map = LaneMap::new(comptime!(MmaShape {
-        k_cells: depth,
-        ..shape
-    }));
+    let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
@@ -101,11 +98,7 @@ pub fn load_in_steps<T: Numeric, N: Size>(
             "MmaData::load: a fragment deeper than its instruction loads a step at a time: {why}"
         )
     });
-    let MmaShape {
-        m_cells: m,
-        n_cells: n,
-        k_cells: k,
-    } = shape;
+    let MmaShape { m, n, k } = shape;
     let depth = instruction_depth::<T>(shape);
     let def = MmaDefinition::<T, T, T>::new(m, n, depth);
     let edges = comptime!(match ident {
@@ -150,7 +143,7 @@ fn load_plain_steps<T: Numeric, N: Size>(
             ident,
             layout,
             edges,
-            k_offset_cells: s * depth,
+            k_offset: s * depth,
         });
         load_fragment(src, &mut step, def, window, io);
         #[unroll]

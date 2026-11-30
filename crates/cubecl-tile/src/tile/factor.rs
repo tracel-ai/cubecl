@@ -313,7 +313,7 @@ impl FactorExpand {
         let spec = StageSpec {
             request: StageRequest {
                 storage: StageStorage::STRIDED,
-                width_cells: None,
+                width: None,
                 contracted: None,
                 decoded: spec.request.decoded,
             },

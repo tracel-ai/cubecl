@@ -492,10 +492,10 @@ impl Tile {
         ));
         let stage = comptime!(SmemStage {
             space: place.space.clone(),
-            vector_cells: vector_size,
+            vector_size,
             storage,
-            unit_count: None,
-            alignment_bytes: None,
+            units: None,
+            alignment: None,
             owner,
         });
         let tile = Memory::smem_owned::<T>(&stage);

@@ -58,9 +58,9 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
             comptime!(problem.block.scalars() * kc <= config.budget && !rhs_check && !acc_check);
         let unroll_taps = kc <= config.budget;
         let block = comptime!(RegisterBlock {
-            row_count: mr,
-            col_count: nr,
-            contracted_per_step_count: 1,
+            mr,
+            nr,
+            contracted_per_step: 1,
             unroll,
         });
         let mut c = registers::seed::<E, V, A>(&mut acc, block, spread, aw, comptime!(cols));

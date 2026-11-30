@@ -598,21 +598,17 @@ impl ShapedInstruction {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct MmaShape {
     /// The rows of `A` and of the accumulator, in cells.
-    pub m_cells: usize,
+    pub m: usize,
     /// The columns of `B` and of the accumulator, in cells.
-    pub n_cells: usize,
+    pub n: usize,
     /// The contraction depth, the columns of `A` and the rows of `B`, in cells.
-    pub k_cells: usize,
+    pub k: usize,
 }
 
 impl MmaShape {
     /// The shape `m × n × k`.
-    pub const fn new(m_cells: usize, n_cells: usize, k_cells: usize) -> Self {
-        Self {
-            m_cells,
-            n_cells,
-            k_cells,
-        }
+    pub const fn new(m: usize, n: usize, k: usize) -> Self {
+        Self { m, n, k }
     }
 }
 

@@ -200,9 +200,9 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     let source = comptime!(ComponentSource::new(&problem));
 
     let block = comptime!(RegisterBlock {
-        row_count: mr,
-        col_count: nr,
-        contracted_per_step_count: contracted_per_step,
+        mr,
+        nr,
+        contracted_per_step,
         unroll,
     });
     let mut c = registers::seed::<E, V, A>(acc, block, spread, aw, comptime!(cols));

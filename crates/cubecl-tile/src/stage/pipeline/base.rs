@@ -111,7 +111,7 @@ impl Stages<OperandPair> {
     ) -> Stages<OperandPair> {
         let request = comptime!(StageRequest {
             storage,
-            width_cells: None,
+            width: None,
             contracted: None,
             decoded,
         });
@@ -143,7 +143,7 @@ impl Stages<OperandPair> {
     ) -> Stages<OperandPair> {
         let request = comptime!(StageRequest {
             storage,
-            width_cells: None,
+            width: None,
             contracted: Some(contracted),
             decoded,
         });
@@ -163,7 +163,7 @@ impl Stages<Tile> {
     ) -> Stages<Tile> {
         let request = comptime!(StageRequest {
             storage,
-            width_cells: None,
+            width: None,
             contracted: None,
             decoded,
         });
@@ -181,7 +181,7 @@ impl Stages<Tile> {
     ) -> Stages<Tile> {
         let request = comptime!(StageRequest {
             storage,
-            width_cells: width,
+            width,
             contracted: None,
             decoded,
         });
@@ -283,7 +283,7 @@ impl<T: CubeType> Stages<T> {
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// Build the `depth` slots staging `sources` into shared memory as `request` asks.
     ///
-    /// `request.width_cells` overrides the stage's line width; the operand must then be scalar and
+    /// `request.width` overrides the stage's line width; the operand must then be scalar and
     /// unpacked.
     #[allow(dead_code)]
     fn new(

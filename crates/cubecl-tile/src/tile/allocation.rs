@@ -13,7 +13,7 @@ pub fn stage(this: &Tile, #[comptime] level: Level, #[comptime] storage: StageSt
         &level,
         comptime!(StageRequest {
             storage,
-            width_cells: None,
+            width: None,
             contracted: None,
             decoded: None,
         }),
@@ -36,7 +36,7 @@ pub fn stage_for(
             depth: walk.depth(),
             request: StageRequest {
                 storage,
-                width_cells: None,
+                width: None,
                 contracted: None,
                 decoded,
             },
@@ -51,10 +51,10 @@ pub fn smem_box(this: &Tile) -> Tile {
     let units = this.units();
     let stage = comptime!(SmemStage {
         space: this.placement().space.clone(),
-        vector_cells: 1,
+        vector_size: 1,
         storage: StageStorage::STRIDED,
-        unit_count: (units > 0).then_some(units),
-        alignment_bytes: Some(Delivery::TMA_STAGE_ALIGNMENT),
+        units: (units > 0).then_some(units),
+        alignment: Some(Delivery::TMA_STAGE_ALIGNMENT),
         owner: StageOwner::CUBE,
     });
     Memory::smem_owned::<Served>(&stage).nested_like(this)

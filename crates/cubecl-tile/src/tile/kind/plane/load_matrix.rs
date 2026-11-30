@@ -60,7 +60,7 @@ pub fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: N
         ident,
         layout,
         edges,
-        k_offset_cells: k_offset,
+        k_offset,
     } = window;
     let width = src.vector_size();
     let elem_size = T::size().comptime();

@@ -989,17 +989,13 @@ fn gathered_descent(this: &Memory, step: &Step) -> WindowDescent {
             this.window()
                 .origin
                 .at(pa)
-                .plus(descent.moved_positions.cast::<i32>()),
+                .plus(descent.moved.cast::<i32>()),
         );
-        residues.push(descent.residue_positions);
-        extent.push(descent.span_positions);
+        residues.push(descent.residue);
+        extent.push(descent.span);
         // `Projection::validate` keeps a gathered operand untiled: one dimension step is one
         // stride.
-        advances.push(
-            descent
-                .moved_positions
-                .times(this.layout().physical_strides.at(pa)),
-        );
+        advances.push(descent.moved.times(this.layout().physical_strides.at(pa)));
     }
     let map = RuntimeMap {
         coefficients: this.map().coefficients.clone(),
@@ -1439,9 +1435,9 @@ fn whole_descent(
         spans.sum(picks).plus(1)
     };
     AxisDescent {
-        moved_positions: advance,
-        residue_positions: 0u32,
-        span_positions: span,
+        moved: advance,
+        residue: 0u32,
+        span,
     }
 }
 
@@ -1449,13 +1445,13 @@ fn whole_descent(
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AxisDescent {
     /// How far the window's origin moves along the axis, in positions of the axis.
-    pub moved_positions: u32,
+    pub moved: u32,
     /// The phase the move leaves within the axis's divisor, in positions of the axis, `0` where
     /// none divides it.
-    pub residue_positions: u32,
+    pub residue: u32,
     /// The receptive field the window reaches along the axis from that phase, in positions of the
     /// axis.
-    pub span_positions: u32,
+    pub span: u32,
 }
 
 /// The descent of an axis `divisor` divides: the window move and leftover phase of `numerator`,
@@ -1464,9 +1460,9 @@ pub struct AxisDescent {
 fn divided_descent(numerator: u32, field: u32, divisor: u32) -> AxisDescent {
     let residue = numerator.remainder(divisor);
     AxisDescent {
-        moved_positions: numerator.divided_by(divisor),
-        residue_positions: residue,
-        span_positions: field.plus(residue).divided_by(divisor).plus(1),
+        moved: numerator.divided_by(divisor),
+        residue,
+        span: field.plus(residue).divided_by(divisor).plus(1),
     }
 }
 
@@ -1606,9 +1602,9 @@ mod tests {
     fn a_divided_axis_keeps_the_remainder_as_its_phase() {
         let descent = divided_descent::harness::<TestRuntime>(7, 5, 3);
         let want = AxisDescent {
-            moved_positions: 2,
-            residue_positions: 1,
-            span_positions: 3,
+            moved: 2,
+            residue: 1,
+            span: 3,
         };
         assert_eq!(descent, want);
     }
@@ -1618,9 +1614,9 @@ mod tests {
     fn a_divided_axis_on_a_multiple_leaves_no_phase() {
         let descent = divided_descent::harness::<TestRuntime>(6, 0, 3);
         let want = AxisDescent {
-            moved_positions: 2,
-            residue_positions: 0,
-            span_positions: 1,
+            moved: 2,
+            residue: 0,
+            span: 1,
         };
         assert_eq!(descent, want);
     }
@@ -1630,9 +1626,9 @@ mod tests {
     fn a_divisor_of_one_moves_the_whole_numerator() {
         let descent = divided_descent::harness::<TestRuntime>(5, 4, 1);
         let want = AxisDescent {
-            moved_positions: 5,
-            residue_positions: 0,
-            span_positions: 5,
+            moved: 5,
+            residue: 0,
+            span: 5,
         };
         assert_eq!(descent, want);
     }
