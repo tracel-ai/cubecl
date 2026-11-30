@@ -119,9 +119,10 @@ fn group_line(at: &Coords<u32>, #[comptime] split: GroupWalk) -> CoordsDyn {
     let mut out = CoordsDyn::new();
     #[unroll]
     for p in 0..split.groups.len() {
-        let coord = match p == split.at {
-            true => at.at(p).times(comptime!(split.per_read as u32)),
-            false => at.at(p),
+        let coord = if comptime!(p == split.at) {
+            at.at(p).times(comptime!(split.per_read as u32))
+        } else {
+            at.at(p)
         };
         out.push(coord);
     }
@@ -141,9 +142,10 @@ fn bases(
     let mut cells = Coords::<u32>::new();
     #[unroll]
     for p in 0..dst.rank() {
-        cells.push(group[p].times(comptime!(match p == dst.rank() - 1 {
-            true => width as u32,
-            false => 1u32,
+        cells.push(group[p].times(comptime!(if p == dst.rank() - 1 {
+            width as u32
+        } else {
+            1u32
         })));
     }
     let empty = Coords::<u32>::new();
@@ -168,9 +170,10 @@ fn stepped(base: &CoordsDyn, #[comptime] at: usize, #[comptime] f: usize) -> Coo
     let mut out = CoordsDyn::new();
     #[unroll]
     for p in 0..comptime!(base.len()) {
-        let coord = match p == at {
-            true => base[p] + comptime!(f as u32),
-            false => base[p],
+        let coord = if comptime!(p == at) {
+            base[p] + comptime!(f as u32)
+        } else {
+            base[p]
         };
         out.push(coord);
     }

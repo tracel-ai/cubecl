@@ -30,21 +30,6 @@ pub enum Instruction {
 }
 
 impl Instruction {
-    /// This instruction with its `B` reading its rows in `keys` order: a manual-mma one's
-    /// ([`MmaIo::rhs_keys`]); any other reads them as they lie.
-    pub(crate) fn reading_keys(self, keys: KeyOrder) -> Self {
-        match self {
-            Self::Mma { io, operands } => Self::Mma {
-                io: MmaIo {
-                    rhs_keys: keys,
-                    ..io
-                },
-                operands,
-            },
-            other => other,
-        }
-    }
-
     /// Whether a sum this instruction contracts is scaled where it is held: a register block's
     /// cells and a manual-mma fragment's are each unit's own registers. A cmma fragment hides
     /// which unit holds a cell, so it is scaled only through a round trip in shared memory, and a
@@ -67,16 +52,6 @@ impl Instruction {
     pub fn hides_cell_positions(self, target: &TargetProperties) -> bool {
         match self {
             Self::Cmma => target.mma.fragment_positions == FragmentPositions::Hidden,
-            Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
-        }
-    }
-
-    /// Whether a sum this instruction contracts is backed by a scratch: a cmma fragment's is, so
-    /// it is scaled through that scratch, and reaches a destination that adds, overhangs or casts
-    /// out of place through it wherever its units do not write it out of their registers.
-    pub(crate) fn takes_scratch(self) -> bool {
-        match self {
-            Self::Cmma => true,
             Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
         }
     }
@@ -379,6 +354,33 @@ impl Instruction {
             OpenedBy::RescaledAccumulator,
         )
     }
+}
+
+impl Instruction {
+    /// This instruction with its `B` reading its rows in `keys` order: a manual-mma one's
+    /// ([`MmaIo::rhs_keys`]); any other reads them as they lie.
+    pub(crate) fn reading_keys(self, keys: KeyOrder) -> Self {
+        match self {
+            Self::Mma { io, operands } => Self::Mma {
+                io: MmaIo {
+                    rhs_keys: keys,
+                    ..io
+                },
+                operands,
+            },
+            other => other,
+        }
+    }
+
+    /// Whether a sum this instruction contracts is backed by a scratch: a cmma fragment's is, so
+    /// it is scaled through that scratch, and reaches a destination that adds, overhangs or casts
+    /// out of place through it wherever its units do not write it out of their registers.
+    pub(crate) fn takes_scratch(self) -> bool {
+        match self {
+            Self::Cmma => true,
+            Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
+        }
+    }
 
     /// The rule behind [`for_accumulator`](Self::for_accumulator),
     /// [`for_stage_accumulator`](Self::for_stage_accumulator),
@@ -422,21 +424,35 @@ impl Instruction {
             instruction,
             shape: [m, n, k],
         };
-        if holder == ComputeScope::MMA_PLANE_GROUP {
-            return Some(whole(Instruction::Wgmma));
-        }
-        if let FragmentSource::Fragments { instruction, cell } = lhs {
-            return held_run(device, target, instruction, cell, rhs, sum, [m, n, k]);
-        }
-        if let FragmentSource::Fragments { instruction, .. } = rhs {
-            return Some(whole(instruction));
-        }
-        if let Some(form) = block_scaled(device, lhs, rhs, [m, n, k]) {
-            return Some(whole(Instruction::Mma {
+        match PlaneRoute::of(device, holder, lhs, rhs, [m, n, k]) {
+            PlaneRoute::PlaneGroup => Some(whole(Instruction::Wgmma)),
+            PlaneRoute::HeldLhs { instruction, cell } => {
+                held_run(device, target, instruction, cell, rhs, sum, [m, n, k])
+            }
+            PlaneRoute::HeldRhs(instruction) => Some(whole(instruction)),
+            PlaneRoute::BlockScaled(form) => Some(whole(Instruction::Mma {
                 io: MmaIo::default(),
                 operands: MmaOperands::BlockScaled(form),
-            }));
+            })),
+            PlaneRoute::Offered => {
+                Self::offered_for_plane(device, target, lhs, rhs, sum, [m, n, k], opened_by)
+            }
         }
+    }
+
+    /// [`Instruction::for_plane`] where neither factor is held in fragments nor block-scaled:
+    /// the calls the device offers for the factors' elements, each transport's in the order it
+    /// is preferred.
+    #[allow(clippy::too_many_arguments)]
+    fn offered_for_plane(
+        device: &DeviceProperties,
+        target: &TargetProperties,
+        lhs: FragmentSource,
+        rhs: FragmentSource,
+        sum: ElemType,
+        [m, n, k]: [usize; 3],
+        opened_by: OpenedBy,
+    ) -> Option<ShapedInstruction> {
         let (lhs_element, rhs_element) = (lhs.element(rhs)?, rhs.element(lhs)?);
         let calls = offered(device, target, lhs_element, rhs_element, sum, [m, n, k])?;
         let read_by_mma = |source| {
@@ -496,9 +512,10 @@ impl Instruction {
                     .map(|call| call.picked(Instruction::Cmma)),
                 mma_call.map(|call| call.picked(mma)),
             ];
-            let ordered = match mma_first || scaled_in_place(calls) {
-                true => [picks[1], picks[0]],
-                false => picks,
+            let ordered = if mma_first || scaled_in_place(calls) {
+                [picks[1], picks[0]]
+            } else {
+                picks
             };
             let one_call = ordered
                 .into_iter()
@@ -509,6 +526,47 @@ impl Instruction {
         // A call as deep as the leaf comes before one the tile walks along `K`, whatever the
         // transport: a leaf some call contracts at its depth keeps that call.
         pick(calls.whole).or_else(|| pick(calls.walked))
+    }
+}
+
+/// Which way [`Instruction::for_plane`] picks a plane's instruction, from the first that holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlaneRoute {
+    /// A plane group of four: its plane group MMA, over the whole leaf.
+    PlaneGroup,
+    /// The left factor held in fragments of `instruction`, `cell` each: runs of them.
+    HeldLhs {
+        instruction: Instruction,
+        cell: [usize; 2],
+    },
+    /// The right factor held in fragments of an instruction: that one, over the whole leaf.
+    HeldRhs(Instruction),
+    /// Both factors codes the device's block-scaled instruction of `form` reads whole.
+    BlockScaled(BlockScaledOperands),
+    /// None of the above: a call the device offers for the factors' elements.
+    Offered,
+}
+
+impl PlaneRoute {
+    /// The route of a leaf of `m × n × k` held by `holder`, contracting `lhs` and `rhs` on `device`.
+    fn of(
+        device: &DeviceProperties,
+        holder: ComputeScope,
+        lhs: FragmentSource,
+        rhs: FragmentSource,
+        [m, n, k]: [usize; 3],
+    ) -> Self {
+        if holder == ComputeScope::MMA_PLANE_GROUP {
+            return PlaneRoute::PlaneGroup;
+        }
+        if let FragmentSource::Fragments { instruction, cell } = lhs {
+            return PlaneRoute::HeldLhs { instruction, cell };
+        }
+        if let FragmentSource::Fragments { instruction, .. } = rhs {
+            return PlaneRoute::HeldRhs(instruction);
+        }
+        block_scaled(device, lhs, rhs, [m, n, k])
+            .map_or(PlaneRoute::Offered, PlaneRoute::BlockScaled)
     }
 }
 
@@ -704,12 +762,12 @@ fn block_scaled(
         .scaled_mma
         .iter()
         .find_map(|instruction| {
-            let form = BlockScaledOperands::of(instruction)?;
             let shape = [instruction.m, instruction.n, instruction.k].map(|e| e as usize);
-            (shape == [m, n, k]
-                && reads(lhs_code, lhs_scales, form.lhs, &form)
-                && reads(rhs_code, rhs_scales, form.rhs, &form))
-            .then_some(form)
+            BlockScaledOperands::of(instruction).filter(|form| {
+                shape == [m, n, k]
+                    && reads(lhs_code, lhs_scales, form.lhs, form)
+                    && reads(rhs_code, rhs_scales, form.rhs, form)
+            })
         })
 }
 
