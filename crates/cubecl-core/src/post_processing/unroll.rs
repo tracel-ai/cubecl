@@ -31,7 +31,7 @@ use pliron::{
 
 type Mappings = HashMap<Value, Vec<Value>>;
 
-#[derive(Debug, new)]
+#[derive(Debug)]
 pub struct UnrollPass {
     max_vector_size: VectorSize,
 }
@@ -482,8 +482,8 @@ impl CustomUnrollOp for ReinterpretCastOp {
     }
 }
 
-/// Casts involving packed types can change the physical lane count while preserving the logical
-/// element count. Split the wider side into matching pieces and regroup converted lanes as needed.
+/// Casts preserve logical element counts, not necessarily physical lane counts. Convert whole
+/// packing groups and then regroup the physical output lanes for the rest of the pass.
 #[op_interface_impl]
 impl CustomUnrollOp for CastOp {
     fn unroll(&self, ctx: &mut Context, state: &mut UnrollState) {
@@ -491,114 +491,149 @@ impl CustomUnrollOp for CastOp {
         let result = self.get_result(ctx);
         let max = state.max_vector_size;
         let (in_vec, out_vec) = (try_get_vec(ctx, input), try_get_vec(ctx, result));
-        if in_vec <= max && out_vec <= max {
-            return;
-        }
-
-        let in_values = in_vec * input.packing_factor(ctx);
-        let out_values = out_vec * result.packing_factor(ctx);
+        let in_pack = input.packing_factor(ctx);
+        let out_pack = result.packing_factor(ctx);
+        let in_values = in_vec * in_pack;
+        let out_values = out_vec * out_pack;
+        // A physical scalar can contain several logical values. Only a single logical value
+        // broadcasts, matching frontend::cast_value; repeating a packed pair is a separate op.
         let is_broadcast = in_values == 1;
         assert!(
             is_broadcast || in_values == out_values,
-            "Cannot unroll a cast between {in_values} input values and {out_values} output values"
+            "Cannot unroll a cast between {in_values} input values and {out_values} output values: \
+             only a single logical input value can be broadcast"
         );
-
-        let wide = in_vec.max(out_vec);
-        let factor = wide / max;
-        state.result.ir_changed |= IRStatus::Changed;
-        let op = self.get_operation();
-
-        // A scalar broadcast is repeated independently for every output piece.
-        if is_broadcast {
-            let piece_ty = unroll_ty(ctx, result, max);
-            let new_results = (0..factor)
-                .map(|_| {
-                    let new_op = CastOp::new(ctx, piece_ty, input);
-                    new_op.get_operation().insert_before(ctx, op);
-                    new_op.get_result(ctx)
-                })
-                .collect();
-            state.mappings.insert(result, new_results);
-            state.to_erase.push(op);
+        if in_vec <= max && out_vec <= max && !(is_broadcast && out_pack > 1) {
             return;
         }
 
-        // Input-wide: its max-width pieces already exist in `mappings`. Cast each piece to the
-        // proportional output width, then either keep those pieces or regroup their lanes.
-        if in_vec > max && in_vec >= out_vec {
-            let per_piece = out_vec / factor;
-            let piece_ty = lanes_type(ctx, result, per_piece);
+        state.result.ir_changed |= IRStatus::Changed;
+        let op = self.get_operation();
+        // Broadcast one logical scalar independently to each unpacked output piece.
+        // At max=4, f32 -> vec8<f16> becomes two f32 -> vec4<f16> casts.
+        if is_broadcast && out_pack == 1 {
+            let piece_ty = unroll_ty(ctx, result, max);
+            let pieces = (0..out_vec / max)
+                .map(|_| {
+                    let cast = CastOp::new(ctx, piece_ty, input);
+                    cast.get_operation().insert_before(ctx, op);
+                    cast.get_result(ctx)
+                })
+                .collect();
+            state.mappings.insert(result, pieces);
+            state.to_erase.push(op);
+            return;
+        }
+        // Equal packing factors preserve physical lane counts and existing piece boundaries.
+        // At max=4, vec8<f32> -> vec8<f16> becomes two vec4<f32> -> vec4<f16> casts.
+        if !is_broadcast && in_pack == out_pack {
+            let piece_ty = unroll_ty(ctx, result, max);
             let pieces = state.mappings.get(&input).expect("Should exist").clone();
             let converted = pieces
                 .into_iter()
                 .map(|piece| {
-                    let new_op = CastOp::new(ctx, piece_ty, piece);
-                    new_op.get_operation().insert_before(ctx, op);
-                    new_op.get_result(ctx)
-                })
-                .collect::<Vec<_>>();
-            if in_vec == out_vec {
-                // Equal widths preserve the existing piece boundaries.
-                state.mappings.insert(result, converted);
-            } else {
-                let lanes = converted
-                    .iter()
-                    .flat_map(|piece| split_lanes(ctx, *piece, op))
-                    .collect::<Vec<_>>();
-                if out_vec <= max {
-                    // The output fits in one value, so replace the original result directly.
-                    let result_ty = result.get_type(ctx);
-                    let joined = CompositeConstructOp::new(ctx, result_ty, lanes);
-                    joined.get_operation().insert_before(ctx, op);
-                    result.replace_all_uses_with(ctx, &joined.get_result(ctx));
-                } else {
-                    // Both sides are wide; regroup converted lanes into max-width output pieces.
-                    let result_ty = unroll_ty(ctx, result, max);
-                    let new_results = lanes
-                        .chunks(max)
-                        .map(|lanes| {
-                            let joined = CompositeConstructOp::new(ctx, result_ty, lanes.to_vec());
-                            joined.get_operation().insert_before(ctx, op);
-                            joined.get_result(ctx)
-                        })
-                        .collect::<Vec<_>>();
-                    state.mappings.insert(result, new_results);
-                }
-            }
-        } else {
-            // Output-wide: flatten the original input or its mappings, then group the input lanes
-            // required for each max-width output cast. The cast results become the output mapping.
-            let per_piece = in_vec / factor;
-            let piece_ty = unroll_ty(ctx, result, max);
-            let lanes = if in_vec <= max {
-                split_lanes(ctx, input, op)
-            } else {
-                let pieces = state.mappings.get(&input).expect("Should exist").clone();
-                pieces
-                    .into_iter()
-                    .flat_map(|piece| split_lanes(ctx, piece, op))
-                    .collect::<Vec<_>>()
-            };
-            let new_results = lanes
-                .chunks(per_piece)
-                .map(|chunk| {
-                    let piece = match chunk {
-                        [lane] => *lane,
-                        lanes => {
-                            let ty = lanes_type(ctx, input, lanes.len());
-                            let joined = CompositeConstructOp::new(ctx, ty, lanes.to_vec());
-                            joined.get_operation().insert_before(ctx, op);
-                            joined.get_result(ctx)
-                        }
-                    };
-                    let new_op = CastOp::new(ctx, piece_ty, piece);
-                    new_op.get_operation().insert_before(ctx, op);
-                    new_op.get_result(ctx)
+                    let cast = CastOp::new(ctx, piece_ty, piece);
+                    cast.get_operation().insert_before(ctx, op);
+                    cast.get_result(ctx)
                 })
                 .collect();
-            state.mappings.insert(result, new_results);
+            state.mappings.insert(result, converted);
+            state.to_erase.push(op);
+            return;
         }
+
+        // Different packing factors need whole groups (currently one or two values) on both sides.
+        // At max=4, vec4<e2m1x2> -> vec8<f16> uses two vec2<e2m1x2> -> vec4<f16> casts.
+        // Packed broadcasts also use this path: f32 x -> e2m1x2 first forms vec2<f32>[x, x].
+        let group_values = in_pack.max(out_pack);
+        let in_group = group_values / in_pack;
+        let out_group = group_values / out_pack;
+        let groups_per_piece = (max / in_group).min(max / out_group);
+        let lanes = if is_broadcast {
+            vec![input; out_values]
+        } else {
+            unrolled_lanes(ctx, state, input, op)
+        };
+        let in_piece = groups_per_piece * in_group;
+        let converted = lanes
+            .chunks(in_piece)
+            .flat_map(|chunk| {
+                assert!(
+                    chunk.len().is_multiple_of(in_group),
+                    "Conversion must keep complete packing groups"
+                );
+                let piece = construct_lanes(ctx, input, chunk, op);
+                let out_lanes = chunk.len() * in_pack / out_pack;
+                let piece_ty = lanes_type(ctx, result, out_lanes);
+                let cast = CastOp::new(ctx, piece_ty, piece);
+                cast.get_operation().insert_before(ctx, op);
+                split_lanes(ctx, cast.get_result(ctx), op)
+            })
+            .collect();
+        replace_with_lanes(ctx, state, result, converted, op);
         state.to_erase.push(op);
+    }
+}
+
+fn unrolled_lanes(
+    ctx: &mut Context,
+    state: &UnrollState,
+    value: Value,
+    anchor: Ptr<Operation>,
+) -> Vec<Value> {
+    let pieces = match state.mappings.get(&value) {
+        Some(pieces) => pieces.clone(),
+        None => vec![value],
+    };
+    pieces
+        .into_iter()
+        .flat_map(|piece| split_lanes(ctx, piece, anchor))
+        .collect()
+}
+
+fn construct_lanes(
+    ctx: &mut Context,
+    like: Value,
+    lanes: &[Value],
+    anchor: Ptr<Operation>,
+) -> Value {
+    if let [lane] = lanes {
+        return *lane;
+    }
+    let ty = lanes_type(ctx, like, lanes.len());
+    let joined = CompositeConstructOp::new(ctx, ty, lanes.to_vec());
+    joined.get_operation().insert_before(ctx, anchor);
+    joined.get_result(ctx)
+}
+
+fn replace_with_lanes(
+    ctx: &mut Context,
+    state: &mut UnrollState,
+    result: Value,
+    lanes: Vec<Value>,
+    anchor: Ptr<Operation>,
+) {
+    let width = try_get_vec(ctx, result);
+    assert_eq!(
+        lanes.len(),
+        width,
+        "Unrolling must preserve every physical output lane"
+    );
+    if width > state.max_vector_size {
+        let pieces = lanes
+            .chunks(state.max_vector_size)
+            .map(|lanes| construct_lanes(ctx, result, lanes, anchor))
+            .collect();
+        state.mappings.insert(result, pieces);
+    } else {
+        let value = if result.is_vector(ctx) {
+            let joined = CompositeConstructOp::new(ctx, result.get_type(ctx), lanes);
+            joined.get_operation().insert_before(ctx, anchor);
+            joined.get_result(ctx)
+        } else {
+            lanes[0]
+        };
+        result.replace_all_uses_with(ctx, &value);
     }
 }
 
@@ -683,19 +718,17 @@ impl Pass for UnrollPass {
             op,
             |ctx, state, node| {
                 if let IRNode::Operation(op) = node {
-                    let unroll_opds = op
-                        .operands(ctx)
-                        .iter()
-                        .any(|it| should_unroll(ctx, it, state.max_vector_size));
-                    let unroll_res = op
-                        .results(ctx)
-                        .iter()
-                        .any(|it| should_unroll(ctx, it, state.max_vector_size));
+                    // Check every value before rewriting; short-circuiting could miss an
+                    // incompatible width on a later operand or result.
+                    let mut needs_unroll = false;
+                    for value in op.operands(ctx).into_iter().chain(op.results(ctx)) {
+                        needs_unroll |= should_unroll(ctx, value, state.max_vector_size);
+                    }
                     let dyn_op = op.dyn_op(ctx);
 
                     if let Some(custom) = op_cast::<dyn CustomUnrollOp>(&*dyn_op) {
                         custom.unroll(ctx, state);
-                    } else if unroll_opds || unroll_res {
+                    } else if needs_unroll {
                         state.result.ir_changed |= IRStatus::Changed;
                         unroll_default(ctx, state, op);
                     }
@@ -720,6 +753,17 @@ impl Pass for UnrollPass {
 }
 
 impl UnrollPass {
+    /// Use a power-of-two piece width without exceeding the backend's maximum.
+    pub fn new(max_vector_size: VectorSize) -> Self {
+        assert!(
+            max_vector_size >= 2,
+            "Unrolling requires a maximum of at least two lanes"
+        );
+        Self {
+            max_vector_size: 1 << max_vector_size.ilog2(),
+        }
+    }
+
     fn unroll_func(&self, ctx: &mut Context, op: Ptr<Operation>) {
         let func = op.as_op::<FuncOp>(ctx).expect("Should be func");
         let entry_block = func.get_entry_block(ctx);
@@ -788,7 +832,16 @@ fn should_unroll(ctx: &Context, value: impl Typed, max_vector_size: usize) -> bo
     let Some(vector_size) = value.try_get_vector_size(ctx) else {
         return false;
     };
-    vector_size > max_vector_size
+    if vector_size <= max_vector_size {
+        return false;
+    }
+    // Mappings and memory indices assume equal-width pieces, with no partial tail.
+    assert!(
+        vector_size.is_multiple_of(max_vector_size),
+        "Cannot unroll a {vector_size}-lane value into {max_vector_size}-lane pieces: \
+         vector width must be divisible by the maximum vector size"
+    );
+    true
 }
 
 fn try_get_vec(ctx: &Context, value: impl Typed) -> usize {
