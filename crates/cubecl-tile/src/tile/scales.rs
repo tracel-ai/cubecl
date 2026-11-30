@@ -451,17 +451,30 @@ pub fn position_in_load(this: &Tile, coords: &Coords<u32>) -> u32 {
 
 #[cube]
 pub fn scale_word_at(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> u32 {
+    let packing = this.packing();
+    match comptime!(packing) {
+        Packing::Packed { field } => packed_word_at(this, coords, guard, field),
+        Packing::Plain => plain_byte_at(this, coords, guard),
+        Packing::Words { .. } => {
+            panic!("Tile::scale_word_at: a tile holding whole words is read as its words")
+        }
+    }
+}
+
+/// [`scale_word_at`] of a tile packing its values into words as `field`: the word holding the
+/// value at `coords`.
+#[cube]
+fn packed_word_at(
+    this: &Tile,
+    coords: &Coords<u32>,
+    #[comptime] guard: Guard,
+    #[comptime] field: Field,
+) -> u32 {
     let space = comptime!(this.placement().space.clone());
     let load = this.vector_tile();
     let width = comptime!(load.values());
-    let packing = this.packing();
-    let per_word = comptime!(match packing {
-        Packing::Packed { field } => field.per_word() as u32,
-        Packing::Plain | Packing::Words { .. } => {
-            panic!("Tile::scale_word_at: only a packed tile holds its values in words")
-        }
-    });
-    let words_wide = comptime!(packing.physical(width));
+    let per_word = comptime!(field.per_word() as u32);
+    let words_wide = comptime!(Packing::Packed { field }.physical(width));
     let size!(WP) = words_wide;
     let words = this.nd_words::<WP>(guard).read(load.index(coords, &space));
     if words_wide > 1 {
@@ -471,15 +484,39 @@ pub fn scale_word_at(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard
     }
 }
 
+/// [`scale_word_at`] of a tile storing its values plain, a byte each: the byte at `coords`, in
+/// the low byte of its word.
+#[cube]
+fn plain_byte_at(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> u32 {
+    let define!(Served) = this.element();
+    let position = position_in_load(this, coords);
+    let value = stored_value_in_line::<Served, Served>(this, coords, guard, position);
+    u32::cast_from(u8::reinterpret(value))
+}
+
 #[cube]
 pub fn scale_in_word<S: Numeric>(this: &Tile, word: u32, coords: &Coords<u32>) -> S {
     let packing = this.packing();
-    let field = comptime!(match packing {
-        Packing::Packed { field } => field,
-        Packing::Plain | Packing::Words { .. } => {
-            panic!("Tile::scale_in_word: only a packed tile holds its values in words")
+    match comptime!(packing) {
+        Packing::Packed { field } => field_in_word::<S>(this, word, coords, field),
+        Packing::Plain => {
+            let define!(Served) = this.element();
+            S::cast_from(Served::reinterpret(u8::cast_from(word)))
         }
-    });
+        Packing::Words { .. } => {
+            panic!("Tile::scale_in_word: a tile holding whole words is read as its words")
+        }
+    }
+}
+
+/// [`scale_in_word`] of a tile packing its values into words as `field`: the field at `coords`.
+#[cube]
+fn field_in_word<S: Numeric>(
+    this: &Tile,
+    word: u32,
+    coords: &Coords<u32>,
+    #[comptime] field: Field,
+) -> S {
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
     let position = position_in_load(this, coords);
     let shifted = word >> ((position % per_word) * bits);
