@@ -427,7 +427,18 @@ pub(crate) fn import_host_memory(
         usage,
         mapped_at_creation: false,
     };
+    // A buffer wgpu fails to register has already run `release`, so its address points nowhere.
+    let validation = wgpu_device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out_of_memory = wgpu_device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let buffer = unsafe { wgpu_device.create_buffer_from_hal::<hal::api::Vulkan>(buffer, &desc) };
+    let out_of_memory = out_of_memory.pop();
+    let validation = validation.pop();
+    let failure = cubecl_environment::future::block_on(async {
+        out_of_memory.await.or(validation.await)
+    });
+    if let Some(error) = failure {
+        return Err(refused(alloc::format!("wgpu refused the imported buffer: {error}")));
+    }
     Ok(WgpuMemory {
         buffer,
         address: NonZeroU64::new(address),
