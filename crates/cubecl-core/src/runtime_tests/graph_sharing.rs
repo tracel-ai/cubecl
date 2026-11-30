@@ -358,9 +358,8 @@ const INPUT_ELEMENTS: usize = 32 * 1024;
 /// Inputs kept for each graph's life, which that graph reads, take no page of their own: past the
 /// first graphs, which settle the pools the inputs pack into, the stream's memory grows by less
 /// than one page however many more graphs it records. Each input is allocated outside a capture
-/// once the graphs before it pinned every page the temporaries use, so a new page of that size
-/// would hold little more than it, and the graph reading it would pin it in turn: a page per
-/// graph.
+/// once the graphs before it guard a page the temporaries use: on a new page of the temporaries'
+/// size, the graph reading it would pin it in turn, a page per graph.
 pub fn inputs_kept_per_graph_take_no_page_of_their_own<R: Runtime>() {
     const SETTLING: usize = 2;
     const GRAPHS: usize = 6;

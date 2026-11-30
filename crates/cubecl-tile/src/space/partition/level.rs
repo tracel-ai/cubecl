@@ -541,17 +541,18 @@ impl Level {
         }
     }
 
-    /// Whether some tile of this level reaches past the extent `space` hands it along `dimension`:
-    /// one the tile does not divide, or one the planes or units of the launch run past
-    /// ([`PlaneOrder::overruns`]). Static extents only.
-    pub(crate) fn overhangs(&self, space: &Space, dimension: Dimension) -> bool {
+    /// Whether some tile of this level reaches past the extent of `operand` along `dimension`:
+    /// one the tile does not divide, or one the planes or units run past ([`PlaneOrder::overruns`]).
+    /// `parent` is the space the level cuts and `operand` is `parent` or a box projected from it,
+    /// which may lack dimensions the level cuts. Static extents only.
+    pub(crate) fn overhangs(&self, parent: &Space, operand: &Space, dimension: Dimension) -> bool {
         let Some(tile) = self.tile(dimension) else {
             return false;
         };
-        let cut = !space.extent(dimension).is_multiple_of(tile);
+        let misaligned = !operand.extent(dimension).is_multiple_of(tile);
         match self.launch_order() {
-            None => cut,
-            Some(order) => cut || order.overruns(self, space, dimension),
+            None => misaligned,
+            Some(order) => misaligned || order.overruns(self, parent, dimension),
         }
     }
 

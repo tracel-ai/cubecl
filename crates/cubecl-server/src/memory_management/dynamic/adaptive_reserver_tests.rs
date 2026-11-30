@@ -12,7 +12,7 @@ use crate::{
     logging::ServerLogger,
     memory_management::{
         AllocationKind, ErrorGraph, ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration,
-        MemoryManagement, MemoryManagementOptions, MemoryPoolKind, PageUpdate,
+        MemoryManagement, MemoryManagementOptions, MemoryPoolKind, MemoryPoolReport, PageUpdate,
         relocation::{
             HostRelocationCopier, RelocationCopier, RelocationNeed, RelocationReason, StorageCopy,
         },
@@ -69,21 +69,26 @@ struct Pool {
 /// outdated ones included — and how many of those are outdated.
 fn pool(memory: &MemoryManagement<BytesStorage>) -> Pool {
     let report = memory.memory_report().dynamic;
-    let current = report
-        .iter()
-        .find_map(|pool| match pool.kind {
-            MemoryPoolKind::Adaptive {
-                page_size,
-                outdated_pages,
-            } => Some((page_size, outdated_pages)),
-            _ => None,
-        })
-        .expect("the layer should carve allocations from adaptive pages");
+    let MemoryPoolKind::Adaptive {
+        page_size,
+        outdated_pages,
+    } = arena_report(&report).kind
+    else {
+        unreachable!("the arena's report is adaptive");
+    };
     Pool {
-        page_size: current.0,
+        page_size,
         pages: report.iter().map(|pool| pool.page_count).sum(),
-        outdated: current.1,
+        outdated: outdated_pages,
     }
+}
+
+/// The report of the arena's current pool, among the dynamic pools' `reports`.
+fn arena_report(reports: &[MemoryPoolReport]) -> &MemoryPoolReport {
+    reports
+        .iter()
+        .find(|pool| matches!(pool.kind, MemoryPoolKind::Adaptive { .. }))
+        .expect("the layer should carve allocations from adaptive pages")
 }
 
 fn reserve(memory: &mut MemoryManagement<BytesStorage>, size: u64) -> ManagedMemoryHandle {
@@ -217,12 +222,12 @@ fn reserved(memory: &MemoryManagement<BytesStorage>) -> u64 {
 }
 
 /// A buffer kept outside a capture, which the next graph reads — a recording's input — takes
-/// no arena page of its own once the stream's graphs pin every page the arena holds. Each such
+/// no arena page of its own once a graph guards a page of the arena. Each such
 /// page would hold that one buffer, and the graph reading it would pin it in turn, so every
 /// recording would add a page of the arena's size, however small its input.
 #[test]
 #[serial_test::serial(records)]
-fn a_kept_input_takes_no_arena_page_once_graphs_pin_the_arena() {
+fn a_kept_input_takes_no_arena_page_once_a_graph_guards_one() {
     let mut memory = adaptive();
     // A graph's temporary sizes the arena's pages, and the graph pins its page.
     let temporary = reserve(&mut memory, 8 * MIB);
@@ -303,12 +308,12 @@ fn reserve_kind(
     memory.reserve_as(size, update, kind, &mut ErrorGraph::default())
 }
 
-/// Work outside a capture takes the room graphs' outputs keep apart only once graphs pin the
-/// arena: while the arena has a page nothing pins, a reservation that may not add one finds
+/// Work outside a capture takes the room graphs' outputs keep apart only once a graph guards an
+/// arena page: while no page is guarded, a reservation that may not add one finds
 /// no room, where one that may adds an arena page.
 #[test]
 #[serial_test::serial(records)]
-fn eager_work_takes_no_kept_apart_room_while_the_arena_is_unpinned() {
+fn eager_work_takes_no_kept_apart_room_while_no_arena_page_is_guarded() {
     let mut memory = adaptive();
     // A 9 MiB arena page nothing pins, with 1 MiB left, and an output's 2 MiB page apart.
     let _held = reserve(&mut memory, 8 * MIB);
@@ -356,9 +361,70 @@ fn small_eager_work_takes_no_kept_apart_room_while_the_small_pool_is_unpinned() 
     );
 }
 
+/// A transient buffer outside a capture that no page of the separate arena fits opens an
+/// arena page once a graph guards one, but the next recording's kept input does not follow
+/// it there: the graph reading the input would pin that page for its life.
+#[test]
+#[serial_test::serial(records)]
+fn a_transient_eager_page_takes_no_kept_input() {
+    let mut memory = adaptive();
+    let temporary = reserve(&mut memory, 8 * MIB);
+    let _first = memory.guard(temporary.descriptor().location());
+    drop(temporary);
+    let mut graphs = alloc::vec::Vec::new();
+
+    for _ in 0..8 {
+        // The eager run before the capture, larger than the separate arena's pages.
+        drop(reserve(&mut memory, 3 * MIB));
+        // The recording's input, kept for its graph's life.
+        let input = reserve(&mut memory, 128 * KIB);
+        let temporary = reserve_kind(
+            &mut memory,
+            MIB,
+            PageUpdate::Allow,
+            AllocationKind::GraphIntermediate,
+        )
+        .expect("the memory should serve the reservation");
+        let input_graph = memory.guard(input.descriptor().location());
+        let temporary_graph = memory.guard(temporary.descriptor().location());
+        drop(temporary);
+        graphs.push((input, input_graph, temporary_graph));
+    }
+
+    let pages = arena_report(&memory.memory_report().dynamic).page_count;
+    assert!(
+        pages <= 2,
+        "eight recordings left {pages} arena pages, one per recording"
+    );
+}
+
+/// A kept input stays off the arena once a graph guards a page of a pool the arena outgrew:
+/// the unguarded page a larger buffer opened since would take it otherwise, and the graph
+/// reading it would pin that page.
+#[test]
+#[serial_test::serial(records)]
+fn a_kept_input_takes_no_arena_page_once_a_graph_guards_an_outdated_one() {
+    let mut memory = adaptive();
+    let temporary = reserve(&mut memory, MIB);
+    let _graph = memory.guard(temporary.descriptor().location());
+    drop(temporary);
+    // Grows the arena's pages: the guarded page's pool is outdated.
+    let _large = reserve(&mut memory, 8 * MIB);
+    assert_eq!(pool(&memory).outdated, 1);
+
+    let input = reserve(&mut memory, 128 * KIB);
+
+    assert!(
+        (super::adaptive_reserver::SEPARATE_POOLS..super::adaptive_reserver::SMALL_SEPARATE_POOL)
+            .contains(&input.descriptor().location().pool),
+        "placed on {:?}",
+        place(&input)
+    );
+}
+
 /// Work outside a capture never grows the separate arena's pages, whose slots nothing frees:
-/// once graphs pin the arena, a buffer the separate arena's pages do not fit takes an arena
-/// page, as it would before.
+/// once a graph guards an arena page, a buffer the separate arena's pages do not fit takes an
+/// arena page, as it would before.
 #[test]
 #[serial_test::serial(records)]
 fn eager_work_never_grows_the_separate_arena() {
