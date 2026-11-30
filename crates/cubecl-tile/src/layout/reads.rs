@@ -53,15 +53,9 @@ impl MicroTile {
     ///
     /// Where the tile would reach along a third dimension.
     pub fn times(mut self, dimension: Dimension, count: usize) -> Self {
-        if let Some((_, extent)) = self.0.iter_mut().flatten().find(|(a, _)| *a == dimension) {
-            *extent *= count;
-        } else if count > 1 {
-            let free = self
-                .0
-                .iter_mut()
-                .find(|entry| entry.is_none())
-                .expect("a microtile reaches along at most two dimensions");
-            *free = Some((dimension, count));
+        match self.0.iter_mut().flatten().find(|(a, _)| *a == dimension) {
+            Some((_, extent)) => *extent *= count,
+            None => self.reach_along(dimension, count),
         }
         self
     }
@@ -92,6 +86,24 @@ impl MicroTile {
         self.entries()
             .find(|&(_, extent)| extent > 1)
             .map(|(a, _)| a)
+    }
+}
+
+impl MicroTile {
+    /// Names `dimension`, which the tile does not name yet, as reached `count` values along,
+    /// where `count` reaches past one value.
+    fn reach_along(&mut self, dimension: Dimension, count: usize) {
+        if count > 1 {
+            *self.free_entry() = Some((dimension, count));
+        }
+    }
+
+    /// The first entry the tile leaves unnamed.
+    fn free_entry(&mut self) -> &mut Option<(Dimension, usize)> {
+        self.0
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .expect("a microtile reaches along at most two dimensions")
     }
 }
 

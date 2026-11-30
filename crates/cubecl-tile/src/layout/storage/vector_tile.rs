@@ -159,47 +159,83 @@ impl VectorTile {
     ) -> Option<Vec<(Dimension, usize)>> {
         let counts = self.counts(space);
         let mut taken = vec![1; space.rank()];
-        let load_bytes = self.values() * bits / 8;
-        let full =
-            |taken: &[usize]| load_bytes * taken.iter().product::<usize>() >= transaction_bytes;
+        let transaction = Transaction {
+            load_bytes: self.values() * bits / 8,
+            bytes: transaction_bytes,
+        };
         if run != Run::Load {
-            let mut whole = vec![true; space.rank()];
-            for &(dimension, count) in self
-                .above
-                .iter()
-                .filter(|&&(dimension, _)| space.contains(dimension))
-            {
-                if run == Run::Transaction && full(&taken) {
-                    break;
-                }
-                let p = space.position(dimension);
-                // A transaction takes a piece only as far as it fills: the fewest of its parts
-                // that do, a factor of its count. A stored tile takes it whole.
-                let held = load_bytes * taken.iter().product::<usize>();
-                let part = match run {
-                    Run::Transaction => (1..=count)
-                        .filter(|&part| count.is_multiple_of(part))
-                        .find(|&part| held * part >= transaction_bytes)
-                        .unwrap_or(count),
-                    Run::Load | Run::StoredTile => count,
-                };
-                whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * part);
-                if whole[p] {
-                    taken[p] *= part;
-                }
-            }
+            self.take_stored_tiles(run, space, &counts, transaction, &mut taken);
         }
         match run {
             Run::StoredTile if taken.iter().all(|&loads| loads == 1) => return None,
-            Run::Transaction => {
-                let innermost = space.rank() - 1;
-                while !full(&taken) && counts[innermost].is_multiple_of(taken[innermost] * 2) {
-                    taken[innermost] *= 2;
-                }
-            }
+            Run::Transaction => transaction.fill_innermost(&counts, &mut taken),
             Run::Load | Run::StoredTile => {}
         }
         Some(space.dimensions().zip(taken).collect())
+    }
+}
+
+impl VectorTile {
+    /// Multiplies `taken`, the loads along each dimension of `space`, by the stored tiles above
+    /// one load, finest first, each as far as the window's `counts` of loads hold it whole, until
+    /// a `run` of [`Run::Transaction`] fills `transaction`.
+    fn take_stored_tiles(
+        &self,
+        run: Run,
+        space: &Space,
+        counts: &[usize],
+        transaction: Transaction,
+        taken: &mut [usize],
+    ) {
+        let mut whole = vec![true; space.rank()];
+        for &(dimension, count) in self
+            .above
+            .iter()
+            .filter(|&&(dimension, _)| space.contains(dimension))
+        {
+            if run == Run::Transaction && transaction.is_filled_by(taken) {
+                break;
+            }
+            let p = space.position(dimension);
+            // A transaction takes a piece only as far as it fills: the fewest of its parts
+            // that do, a factor of its count. A stored tile takes it whole.
+            let held = transaction.load_bytes * taken.iter().product::<usize>();
+            let part = match run {
+                Run::Transaction => (1..=count)
+                    .filter(|&part| count.is_multiple_of(part))
+                    .find(|&part| held * part >= transaction.bytes)
+                    .unwrap_or(count),
+                Run::Load | Run::StoredTile => count,
+            };
+            whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * part);
+            taken[p] *= match whole[p] {
+                true => part,
+                false => 1,
+            };
+        }
+    }
+}
+
+/// A transaction loads are gathered into: `bytes` long, each load `load_bytes`.
+#[derive(Clone, Copy, Debug)]
+struct Transaction {
+    pub load_bytes: usize,
+    pub bytes: usize,
+}
+
+impl Transaction {
+    /// Whether `taken` loads along each dimension fill this transaction.
+    fn is_filled_by(self, taken: &[usize]) -> bool {
+        self.load_bytes * taken.iter().product::<usize>() >= self.bytes
+    }
+
+    /// Doubles the loads `taken` along the innermost dimension until they fill this transaction
+    /// or no longer divide that dimension's `counts`.
+    fn fill_innermost(self, counts: &[usize], taken: &mut [usize]) {
+        let innermost = taken.len() - 1;
+        while !self.is_filled_by(taken) && counts[innermost].is_multiple_of(taken[innermost] * 2) {
+            taken[innermost] *= 2;
+        }
     }
 }
 
@@ -262,8 +298,11 @@ impl VectorTile {
             whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * count);
             if whole[p] {
                 finest_first.push((p, count, taken[p]));
-                taken[p] *= count;
             }
+            taken[p] *= match whole[p] {
+                true => count,
+                false => 1,
+            };
         }
         for p in (0..space.rank()).rev() {
             finest_first.push((p, counts[p] / taken[p], taken[p]));
@@ -411,18 +450,16 @@ impl VectorTile {
         stored: &[(Dimension, usize)],
         projection: &Projection,
     ) -> Vec<usize> {
-        let mut parts = vec![1; projection.physical_rank()];
         if stored.is_empty() || self.values() == 1 {
-            if let Some(last) = parts.last_mut() {
-                *last = self.values();
-            }
-            return parts;
+            return self.plain_parts(projection.physical_rank());
         }
+        let mut parts = vec![1; projection.physical_rank()];
         let mut taken = 1;
-        for (&(_, count), axis) in stored.iter().zip(Self::stated_axes(stored, projection)) {
-            if count == 1 {
-                continue;
-            }
+        for (&(_, count), axis) in stored
+            .iter()
+            .zip(Self::stated_axes(stored, projection))
+            .filter(|&(&(_, count), _)| count != 1)
+        {
             if taken == self.values() {
                 break;
             }
@@ -445,6 +482,16 @@ impl VectorTile {
             extents[axis] = Some(count);
         }
         extents
+    }
+
+    /// [`parts`](Self::parts) of a plain buffer of `rank` axes: its innermost axis covered by the
+    /// load's width.
+    fn plain_parts(&self, rank: usize) -> Vec<usize> {
+        let mut parts = vec![1; rank];
+        if let Some(last) = parts.last_mut() {
+            *last = self.values();
+        }
+        parts
     }
 
     /// The axis of a buffer addressed through `projection` each of `stored`'s tiles is: the `j`-th
