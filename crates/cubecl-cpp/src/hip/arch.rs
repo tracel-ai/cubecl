@@ -10,10 +10,7 @@ impl Architecture for AMDArchitecture {
     }
 
     fn is_wmma_capable(&self) -> bool {
-        matches!(
-            self,
-            AMDArchitecture::GFX103 | AMDArchitecture::GFX11 | AMDArchitecture::GFX12
-        )
+        self.wmma_generation().is_some()
     }
 
     fn is_mfma_capable(&self) -> bool {
@@ -21,5 +18,28 @@ impl Architecture for AMDArchitecture {
             self,
             AMDArchitecture::GFX908 | AMDArchitecture::GFX90A | AMDArchitecture::GFX94
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hip::mma::HipCmmaCompiler;
+
+    #[test]
+    fn gfx103_rdna2_has_no_wmma() {
+        assert!(!AMDArchitecture::GFX103.is_wmma_capable());
+        assert!(
+            HipCmmaCompiler::RocWmma
+                .supported_cmma_combinations(&AMDArchitecture::GFX103)
+                .is_empty()
+        );
+        assert!(AMDArchitecture::GFX11.is_wmma_capable());
+        assert!(AMDArchitecture::GFX12.is_wmma_capable());
+        assert!(
+            !HipCmmaCompiler::RocWmma
+                .supported_cmma_combinations(&AMDArchitecture::GFX11)
+                .is_empty()
+        );
     }
 }
