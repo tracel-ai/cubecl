@@ -336,8 +336,9 @@ pub(crate) fn import_host_memory(
         backtrace: BackTrace::capture(),
     };
     let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-    let usage_flags = wgpu::hal::vulkan::conv::map_buffer_usage(map_buffer_usage(usage))
-        | BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    // wgpu-hal panics on a map of a buffer it does not own.
+    let usage = usage - (BufferUsages::MAP_READ | BufferUsages::MAP_WRITE);
+    let usage_flags = import_usage_flags(usage);
 
     let max_size = wgpu_device.limits().max_buffer_size;
     if size > max_size {
@@ -359,23 +360,7 @@ pub(crate) fn import_host_memory(
             "the device was opened without VK_EXT_external_memory_host".into(),
         ));
     }
-    let buffer_info = vk::PhysicalDeviceExternalBufferInfo::default()
-        .usage(usage_flags)
-        .handle_type(handle_type);
-    let mut buffer_props = vk::ExternalBufferProperties::default();
-    // SAFETY: the physical device is live and both structures are complete.
-    unsafe {
-        instance.get_physical_device_external_buffer_properties(
-            phys_device,
-            &buffer_info,
-            &mut buffer_props,
-        )
-    };
-    let importable = buffer_props
-        .external_memory_properties
-        .external_memory_features
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
-    if !importable {
+    if !imports_host_allocations(instance, phys_device, usage_flags) {
         return Err(refused(
             "the driver imports no host allocation as a storage buffer".into(),
         ));
@@ -410,7 +395,7 @@ pub(crate) fn import_host_memory(
     // SAFETY: the create info is complete, and the buffer is destroyed on every path below.
     let buffer = unsafe { device.create_buffer(&info, None) }
         .map_err(|err| refused(alloc::format!("vkCreateBuffer: {err}")))?;
-    let coherent = coherent_types(instance, phys_device) & pointer_props.memory_type_bits;
+    let coherent = coherent_types(instance, phys_device, size) & pointer_props.memory_type_bits;
     let memory = match bind_host_memory(&device, buffer, pointer, size, coherent) {
         Ok(memory) => memory,
         Err(reason) => {
@@ -450,9 +435,36 @@ pub(crate) fn import_host_memory(
     })
 }
 
-/// The memory types whose bytes the host and the device see alike, with no flush: an import of
-/// any other type may hold undefined bytes.
-fn coherent_types(instance: &ash::Instance, phys_device: PhysicalDevice) -> u32 {
+/// The Vulkan usage of an imported buffer of `usage`, which kernels reach by its device address.
+fn import_usage_flags(usage: BufferUsages) -> BufferUsageFlags {
+    wgpu::hal::vulkan::conv::map_buffer_usage(map_buffer_usage(usage))
+        | BufferUsageFlags::SHADER_DEVICE_ADDRESS
+}
+
+/// Whether the driver imports host allocations as buffers of `usage`: the extension alone may
+/// cover only foreign mapped memory.
+fn imports_host_allocations(
+    instance: &ash::Instance,
+    phys_device: PhysicalDevice,
+    usage: BufferUsageFlags,
+) -> bool {
+    let info = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(usage)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+    let mut props = vk::ExternalBufferProperties::default();
+    // SAFETY: the physical device is live and both structures are complete.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(phys_device, &info, &mut props)
+    };
+    props
+        .external_memory_properties
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+}
+
+/// The memory types, on a heap of at least `size` bytes, whose bytes the host and the device see
+/// alike with no flush: an import of any other type may hold undefined bytes.
+fn coherent_types(instance: &ash::Instance, phys_device: PhysicalDevice, size: u64) -> u32 {
     let coherent = MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_COHERENT;
     // SAFETY: the physical device is live.
     let props = unsafe { instance.get_physical_device_memory_properties(phys_device) };
@@ -460,6 +472,7 @@ fn coherent_types(instance: &ash::Instance, phys_device: PhysicalDevice) -> u32 
         .iter()
         .enumerate()
         .filter(|(_, memory_type)| memory_type.property_flags.contains(coherent))
+        .filter(|(_, memory_type)| props.memory_heaps[memory_type.heap_index as usize].size >= size)
         .fold(0, |types, (index, _)| types | 1 << index)
 }
 
@@ -476,7 +489,9 @@ fn bind_host_memory(
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
     let types = requirements.memory_type_bits & types;
     if types == 0 {
-        return Err("no host-coherent memory type imports it as this buffer".into());
+        return Err(
+            "no host-coherent memory type on a heap this large imports it as this buffer".into(),
+        );
     }
     if requirements.size > size {
         return Err(alloc::format!(
@@ -613,9 +628,17 @@ fn register_features(
     comp_options.vulkan.supports_non_semantic_info = extended_feat.non_semantic_info.is_some();
 
     props.features.plane.insert(Plane::Sync);
+    let main_usage = BufferUsages::STORAGE
+        | BufferUsages::COPY_SRC
+        | BufferUsages::COPY_DST
+        | BufferUsages::INDIRECT;
     props.features.host_memory_import = extended_feat.external_memory_host.is_some_and(|host| {
         host.min_imported_host_pointer_alignment <= HOST_MEMORY_ALIGNMENT_BYTES as u64
-    });
+    }) && imports_host_allocations(
+        ash.raw_instance(),
+        adapter.raw_physical_device(),
+        import_usage_flags(main_usage),
+    );
     // SPIR-V spells the device scope on the barrier itself: `OpControlBarrier` with a
     // `Workgroup` execution scope and a `Device` memory scope, acquire-release.
     props.features.device_memory_scope = true;
