@@ -85,34 +85,49 @@ impl<E: Numeric, N: Size> Carrier for Indexed<E, N> {
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
             // The winning value, then the lowest index among the units that hold it.
-            UnitShare::Plane => {
-                let best = Vector::<E, N>::across(value.value, share, monoid);
-                let holder = select_many(
-                    same_value::<E, N>(value.value, best),
-                    value.index,
-                    Vector::new(u32::MAX),
-                );
-                Indexed::<E, N> {
-                    value: best,
-                    index: plane_min(holder),
-                }
-            }
-            UnitShare::Group { unit_bits } => {
-                let mut total = value;
-                #[unroll]
-                for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-                    if comptime!(unit_bits & (1 << bit) != 0) {
-                        let mask = 1u32 << bit;
-                        let other = Indexed::<E, N> {
-                            value: plane_shuffle_xor(total.value, mask),
-                            index: plane_shuffle_xor(total.index, mask),
-                        };
-                        total = Indexed::<E, N>::combine(total, other, monoid);
-                    }
-                }
-                total
+            UnitShare::Plane => Indexed::<E, N>::across_plane(value, monoid),
+            UnitShare::Group { unit_bits } => Indexed::<E, N>::across_group(value, unit_bits, monoid),
+        }
+    }
+}
+
+#[cube]
+impl<E: Numeric, N: Size> Indexed<E, N> {
+    /// The plane's winning value, then the lowest index among the units that hold it.
+    fn across_plane(value: Self, #[comptime] monoid: Monoid) -> Self {
+        let best = Vector::<E, N>::across(value.value, UnitShare::Plane, monoid);
+        let holder = select_many(
+            same_value::<E, N>(value.value, best),
+            value.index,
+            Vector::new(u32::MAX),
+        );
+        Indexed::<E, N> {
+            value: best,
+            index: plane_min(holder),
+        }
+    }
+
+    /// The pairs of the units whose index differs only in `unit_bits`, swapped and combined one
+    /// bit at a time.
+    fn across_group(value: Self, #[comptime] unit_bits: usize, #[comptime] monoid: Monoid) -> Self {
+        let mut total = value;
+        #[unroll]
+        for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
+            if comptime!(unit_bits & (1 << bit) != 0) {
+                total = Indexed::<E, N>::combined_across_bit(total, bit, monoid);
             }
         }
+        total
+    }
+
+    /// `total` combined with the pair of the unit whose index differs in bit `bit`.
+    fn combined_across_bit(total: Self, #[comptime] bit: u32, #[comptime] monoid: Monoid) -> Self {
+        let mask = 1u32 << bit;
+        let other = Indexed::<E, N> {
+            value: plane_shuffle_xor(total.value, mask),
+            index: plane_shuffle_xor(total.index, mask),
+        };
+        Indexed::<E, N>::combine(total, other, monoid)
     }
 }
 

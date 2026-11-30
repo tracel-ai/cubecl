@@ -73,14 +73,17 @@ pub fn constant<C: Int>(e: &NativeExpand<C>) -> Option<u64> {
 
 fn constant_like<C: Int>(scope: &Scope, v: u64, e: &NativeExpand<C>) -> NativeExpand<C> {
     let ty = match e.expand {
-        ExpandValue::Value(val) => {
-            let ctx = scope.ctx();
-            let scalar = val.try_get_scalar_elem_ty(ctx).unwrap().deref(ctx);
-            try_cast_ty!(scalar, ctx, dyn ScalarType).elem_type(ctx)
-        }
+        ExpandValue::Value(val) => value_elem_type(scope, val),
         ExpandValue::Constant { ty, .. } => ty,
     };
     ExpandValue::constant(v.into(), ty).into()
+}
+
+/// The element type of the scalar value `val`.
+fn value_elem_type(scope: &Scope, val: cubecl::ir::pliron::value::Value) -> ElemType {
+    let ctx = scope.ctx();
+    let scalar = val.try_get_scalar_elem_ty(ctx).unwrap().deref(ctx);
+    try_cast_ty!(scalar, ctx, dyn ScalarType).elem_type(ctx)
 }
 
 pub fn simplified_add<C: Int>(

@@ -143,35 +143,78 @@ fn insert_value<E: Numeric, N: Size, K: Size>(
     #[comptime] monoid: Monoid,
 ) {
     ordered_only(monoid);
-    let k = K::value();
-    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    let nan = holds_nan::<E, N>(value);
+    if nan {
+        insert_nan::<E, N, K>(this, value, index, monoid);
+    } else {
+        insert_number::<E, N, K>(this, value, index, monoid);
+    }
+}
+
+/// Whether a lane of `value` holds NaN: never on integers.
+#[cube]
+fn holds_nan<E: Numeric, N: Size>(value: Vector<E, N>) -> bool {
     let elem = elem_type_of::<E>();
     let mut nan = false;
     if comptime!(elem.is_float()) {
         nan = any_lane::<N>(nan_lanes::<E, N>(value));
     }
-    if nan {
-        if unrolled {
-            this.walk_turning(value, index, monoid);
-        } else {
-            this.walk_in_full_order(value, index, monoid, false);
-        }
+    nan
+}
+
+/// [`insert_value`] of a read holding NaN.
+#[cube]
+fn insert_nan<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    if unrolled {
+        this.walk_turning(value, index, monoid);
     } else {
-        let enters = takes_the_slot::<E, N>(
-            this.values[k - 1],
-            this.indices[k - 1],
-            value,
-            index,
-            monoid,
-        );
-        let lanes = N::value();
-        if any_lane::<N>(enters) {
-            if comptime!(unrolled || lanes > 1) {
-                this.walk(value, index, monoid, unrolled);
-            } else {
-                this.shift_in(value, index, monoid);
-            }
-        }
+        this.walk_in_full_order(value, index, monoid, false);
+    }
+}
+
+/// [`insert_value`] of a read holding no NaN.
+#[cube]
+fn insert_number<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let enters = takes_the_slot::<E, N>(
+        this.values[k - 1],
+        this.indices[k - 1],
+        value,
+        index,
+        monoid,
+    );
+    if any_lane::<N>(enters) {
+        enter::<E, N, K>(this, value, index, monoid);
+    }
+}
+
+/// `value`, read at `index` and no NaN, entering the list it beats the last slot of.
+#[cube]
+fn enter<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    let lanes = N::value();
+    if comptime!(unrolled || lanes > 1) {
+        this.walk(value, index, monoid, unrolled);
+    } else {
+        this.shift_in(value, index, monoid);
     }
 }
 
@@ -260,15 +303,36 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
                 monoid,
             );
             if any_lane::<N>(takes) {
-                self.values[slot] = self.values[above];
-                self.indices[slot] = self.indices[above];
-                slot = above;
+                slot = self.moved_down(slot, above);
             } else {
                 break;
             }
         }
         self.values[slot] = value;
         self.indices[slot] = index;
+    }
+
+    /// The slot `above` moved down into `slot`: `above`, the slot it frees.
+    fn moved_down(&mut self, slot: usize, above: usize) -> usize {
+        self.values[slot] = self.values[above];
+        self.indices[slot] = self.indices[above];
+        above
+    }
+
+    /// The `K` best of the units' lists, by shifts where the lists unroll or hold several lanes,
+    /// by cursor otherwise.
+    fn across_units(
+        value: Self,
+        #[comptime] share: UnitShare,
+        #[comptime] monoid: Monoid,
+    ) -> Self {
+        let k = K::value();
+        let lanes = N::value();
+        if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
+            TopK::<E, N, K>::across_by_shifts(value, share, monoid)
+        } else {
+            TopK::<E, N, K>::across_by_cursor(value, share, monoid)
+        }
     }
 
     /// The `K` best of the units' lists, in `K` rounds: the holders' heads meet as an
@@ -466,13 +530,7 @@ impl<E: Numeric, N: Size, K: Size> Carrier for TopK<E, N, K> {
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
             UnitShare::Plane | UnitShare::Group { .. } => {
-                let k = K::value();
-                let lanes = N::value();
-                if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
-                    TopK::<E, N, K>::across_by_shifts(value, share, monoid)
-                } else {
-                    TopK::<E, N, K>::across_by_cursor(value, share, monoid)
-                }
+                TopK::<E, N, K>::across_units(value, share, monoid)
             }
         }
     }

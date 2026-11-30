@@ -45,25 +45,11 @@ where
         + core::ops::Mul<T, Output = T>,
 {
     fn combine(lhs: T, rhs: T, #[comptime] monoid: Monoid) -> T {
-        let elem = elem_type_of::<T>();
-        let float = comptime!(elem.is_float());
         match monoid {
             Monoid::Sum => lhs + rhs,
             Monoid::Prod => lhs * rhs,
-            Monoid::Max => {
-                if float {
-                    max_keeping_nan::<T>(lhs, rhs)
-                } else {
-                    max(lhs, rhs)
-                }
-            }
-            Monoid::Min => {
-                if float {
-                    min_keeping_nan::<T>(lhs, rhs)
-                } else {
-                    min(lhs, rhs)
-                }
-            }
+            Monoid::Max => larger::<T>(lhs, rhs),
+            Monoid::Min => smaller::<T>(lhs, rhs),
         }
     }
 
@@ -80,16 +66,7 @@ where
                 Monoid::Max => plane_keeping_nan::<T>(value, plane_max(value), monoid),
                 Monoid::Min => plane_keeping_nan::<T>(value, plane_min(value), monoid),
             },
-            UnitShare::Group { unit_bits } => {
-                let mut total = value;
-                #[unroll]
-                for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-                    if comptime!(unit_bits & (1 << bit) != 0) {
-                        total = monoid.combine::<T>(total, plane_shuffle_xor(total, 1u32 << bit));
-                    }
-                }
-                total
-            }
+            UnitShare::Group { unit_bits } => across_group::<T>(value, unit_bits, monoid),
         }
     }
 }
@@ -109,18 +86,68 @@ fn plane_keeping_nan<T: CubePrimitive<Scalar: Numeric> + Cast + Carrier>(
 ) -> T {
     let elem = elem_type_of::<T>();
     if comptime!(elem.is_float()) {
-        let far = match monoid {
-            Monoid::Max => T::cast_from(f32::NEG_INFINITY),
-            _ => T::cast_from(f32::INFINITY),
-        };
-        let nan_or_far = match monoid {
-            Monoid::Max => max_keeping_nan::<T>(min_keeping_nan::<T>(value, far), far),
-            _ => min_keeping_nan::<T>(max_keeping_nan::<T>(value, far), far),
-        };
-        monoid.combine::<T>(ordered, plane_sum(nan_or_far))
+        plane_nan_put_back::<T>(value, ordered, monoid)
     } else {
         ordered
     }
+}
+
+/// [`plane_keeping_nan`] on a float carrier.
+#[cube]
+fn plane_nan_put_back<T: CubePrimitive<Scalar: Numeric> + Cast + Carrier>(
+    value: T,
+    ordered: T,
+    #[comptime] monoid: Monoid,
+) -> T {
+    let far = match monoid {
+        Monoid::Max => T::cast_from(f32::NEG_INFINITY),
+        _ => T::cast_from(f32::INFINITY),
+    };
+    let nan_or_far = match monoid {
+        Monoid::Max => max_keeping_nan::<T>(min_keeping_nan::<T>(value, far), far),
+        _ => min_keeping_nan::<T>(max_keeping_nan::<T>(value, far), far),
+    };
+    monoid.combine::<T>(ordered, plane_sum(nan_or_far))
+}
+
+/// The larger of `lhs` and `rhs`, NaN kept on floats.
+#[cube]
+fn larger<T: CubePrimitive + CubePartialOrd>(lhs: T, rhs: T) -> T {
+    let elem = elem_type_of::<T>();
+    if comptime!(elem.is_float()) {
+        max_keeping_nan::<T>(lhs, rhs)
+    } else {
+        max(lhs, rhs)
+    }
+}
+
+/// The smaller of `lhs` and `rhs`, NaN kept on floats.
+#[cube]
+fn smaller<T: CubePrimitive + CubePartialOrd>(lhs: T, rhs: T) -> T {
+    let elem = elem_type_of::<T>();
+    if comptime!(elem.is_float()) {
+        min_keeping_nan::<T>(lhs, rhs)
+    } else {
+        min(lhs, rhs)
+    }
+}
+
+/// `value` combined under `monoid` across the units whose index differs only in `unit_bits`, by
+/// one shuffle for each bit.
+#[cube]
+fn across_group<T: Carrier + CubePrimitive>(
+    value: T,
+    #[comptime] unit_bits: usize,
+    #[comptime] monoid: Monoid,
+) -> T {
+    let mut total = value;
+    #[unroll]
+    for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
+        if comptime!(unit_bits & (1 << bit) != 0) {
+            total = monoid.combine::<T>(total, plane_shuffle_xor(total, 1u32 << bit));
+        }
+    }
+    total
 }
 
 /// The larger of two float carriers, NaN on either side kept. Any float carrier, so a carrier

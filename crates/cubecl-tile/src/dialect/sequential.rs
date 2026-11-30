@@ -184,11 +184,9 @@ fn initialize_again(ctx: &mut Context, block: Ptr<BasicBlock>) {
         .deref(ctx)
         .iter(ctx)
         .filter_map(|op| op.dyn_op(ctx).downcast_ref::<DeclareVariableOp>().copied())
+        .filter(|declaration| declaration.addr_space(ctx).0 == AddressSpace::Local)
         .collect::<Vec<_>>();
     for declaration in declarations {
-        if declaration.addr_space(ctx).0 != AddressSpace::Local {
-            continue;
-        }
         let Some(init) = declaration.initializer(ctx).map(|init| init.clone()) else {
             continue;
         };
@@ -214,20 +212,24 @@ fn check_alone(ctx: &Context, root: Ptr<Operation>, meet: SyncScope) -> Result<(
         root,
         |ctx, widest, node| {
             if let IRNode::Operation(op) = node {
-                let scope = match op_cast::<dyn Synchronizes>(&*op.dyn_op(ctx)) {
-                    Some(sync) => Some(sync.maximum_scope(ctx)),
-                    None if Operation::get_opid(op, ctx).dialect.to_string() == "barrier" => {
-                        Some(SyncScope::Cube)
-                    }
-                    None => None,
-                };
-                *widest = (*widest).max(scope);
+                *widest = (*widest).max(sync_scope(ctx, op));
             }
         },
     );
     match widest {
         Some(scope) if scope >= meet => verify_err_noloc!(InstancesMeet(scope)),
         _ => Ok(()),
+    }
+}
+
+/// The widest scope `op` syncs at, a barrier's wait syncing the cube; `None` where it syncs none.
+fn sync_scope(ctx: &Context, op: Ptr<Operation>) -> Option<SyncScope> {
+    match op_cast::<dyn Synchronizes>(&*op.dyn_op(ctx)) {
+        Some(sync) => Some(sync.maximum_scope(ctx)),
+        None if Operation::get_opid(op, ctx).dialect.to_string() == "barrier" => {
+            Some(SyncScope::Cube)
+        }
+        None => None,
     }
 }
 
