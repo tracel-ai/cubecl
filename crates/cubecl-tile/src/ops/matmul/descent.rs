@@ -4,7 +4,7 @@
 use cubecl::prelude::*;
 
 use super::leaf::{Side, deep_load, memory};
-use crate::tile::base::witnessed_space;
+use crate::tile::navigation::witnessed_space;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::*;
 

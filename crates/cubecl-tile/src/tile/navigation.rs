@@ -184,3 +184,42 @@ pub fn over(this: &Tile, #[comptime] level: &Level) -> Walk {
         ),
     )
 }
+
+/// `space` with each [`Dynamic`](crate::Extent) dimension sized by the first of `a`, `b`, `c` that
+/// [`witnesses`](Tile::witnesses) it.
+#[cube]
+pub fn witnessed_space(#[comptime] space: &Space, a: &Tile, b: &Tile, c: &Tile) -> Space {
+    let mut sizes = Sequence::<usize>::new();
+    if !space.is_static() {
+        #[unroll]
+        for p in 0..space.rank() {
+            let dimension = space.dimension_at(p);
+            // Evaluate `Static` dimensions here so one `Dynamic` dimension doesn't require a bound
+            // for the rest.
+            let size = match space.extent_raw(dimension) {
+                Extent::Static(n) => comptime!(n).runtime(),
+                Extent::Dynamic => {
+                    let by_a = a.witnesses(dimension);
+                    let by_b = b.witnesses(dimension);
+                    let by_c = c.witnesses(dimension);
+                    if comptime!(by_a) {
+                        a.runtime_extent(dimension)
+                    } else if comptime!(by_b) {
+                        b.runtime_extent(dimension)
+                    } else if comptime!(by_c) {
+                        c.runtime_extent(dimension)
+                    } else {
+                        panic!(
+                            "witnessed_space: {dimension:?} is Dynamic and no operand states its size; \
+                             every operand spanning it gathers over it, holds it Static, or is a \
+                             fragment. Keep it Static in the kernel space, or give the operation \
+                             an operand that maps it identically"
+                        )
+                    }
+                }
+            };
+            sizes.push(size);
+        }
+    }
+    Space::with_sizes(space, sizes)
+}
