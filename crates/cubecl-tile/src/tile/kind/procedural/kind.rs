@@ -65,10 +65,10 @@ impl Procedural {
         for p in 0..space.rank() {
             let dimension = space.dimension_at(p);
             match comptime!(step.level.tile(dimension)) {
-                Some(tile) => {
-                    let tile = comptime!(tile as u32);
-                    origin.push(self.origin.at(p) + step.coord(dimension).cast::<u32>() * tile);
-                }
+                Some(tile) => origin.push(
+                    self.origin.at(p)
+                        + step.coord(dimension).cast::<u32>() * comptime!(tile as u32),
+                ),
                 None => origin.push(self.origin.at(p)),
             }
         }
@@ -189,8 +189,7 @@ impl Procedural {
     ) -> bool {
         if comptime!(self.bounded_dimensions.contains(&dimension) && self.space.contains(dimension))
         {
-            let p = comptime!(self.space.position(dimension));
-            self.origin.at(p) + pos[p] < self.bound.at(p)
+            self.lands_at(pos, comptime!(self.space.position(dimension)))
         } else {
             true.runtime()
         }
@@ -217,6 +216,11 @@ impl Procedural {
             coords.push(pos[p]);
         }
         self.evaluate::<T>(&coords, space)
+    }
+
+    /// Whether `pos` remains inside the original procedural box at position `p` of its space.
+    fn lands_at(&self, pos: &CoordsDyn, #[comptime] p: usize) -> bool {
+        self.origin.at(p) + pos[p] < self.bound.at(p)
     }
 
     fn is_in_bounds(&self, pos: &Coords<u32>) -> bool {

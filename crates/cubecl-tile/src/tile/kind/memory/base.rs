@@ -421,25 +421,39 @@ impl WindowStorage {
             WindowStorage::Contiguous
             | WindowStorage::Stored(Storage::Strided | Storage::Tiled(None)) => self,
             WindowStorage::Stored(Storage::Tiled(Some(tiled_at))) => {
-                assert!(
-                    depth <= tiled_at,
-                    "Memory::at: this window is above its storage tile, the tile of level \
-                     {tiled_at}, yet the descent is at depth {depth}; the storage tile's level was \
-                     skipped past"
-                );
-                if depth < tiled_at {
-                    return self;
-                }
-                for dimension in space.dimensions() {
-                    assert!(
-                        matches!(level.extent_in(space, dimension), Extent::Static(_)),
-                        "Memory::at: level {tiled_at} hands {dimension:?} down dynamic, so its tile is \
-                         no storage tile"
-                    );
-                }
-                WindowStorage::Contiguous
+                self.below_tiled_at(tiled_at, depth, level, space)
             }
         }
+    }
+}
+
+impl WindowStorage {
+    /// [`below`](Self::below) for a window above or at its storage tile, the tile of level
+    /// `tiled_at`.
+    fn below_tiled_at(
+        self,
+        tiled_at: usize,
+        depth: usize,
+        level: &Level,
+        space: &Space,
+    ) -> WindowStorage {
+        assert!(
+            depth <= tiled_at,
+            "Memory::at: this window is above its storage tile, the tile of level \
+             {tiled_at}, yet the descent is at depth {depth}; the storage tile's level was \
+             skipped past"
+        );
+        if depth < tiled_at {
+            return self;
+        }
+        for dimension in space.dimensions() {
+            assert!(
+                matches!(level.extent_in(space, dimension), Extent::Static(_)),
+                "Memory::at: level {tiled_at} hands {dimension:?} down dynamic, so its tile is \
+                 no storage tile"
+            );
+        }
+        WindowStorage::Contiguous
     }
 }
 

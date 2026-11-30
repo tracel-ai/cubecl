@@ -22,10 +22,7 @@ impl<L> LogicalLayout for L where
 }
 
 /// [`LogicalLayout`] answering a particular coordinate `C`, for the readers that name one.
-pub trait TileLayout<C: Coordinates>:
-    LogicalLayout + Layout<Coordinates = C>
-{
-}
+pub trait TileLayout<C: Coordinates>: LogicalLayout + Layout<Coordinates = C> {}
 
 impl<C: Coordinates, L> TileLayout<C> for L where L: LogicalLayout + Layout<Coordinates = C> {}
 
@@ -87,10 +84,10 @@ pub fn nd_packed<T: Numeric, W: Size>(
     #[comptime] guard: Guard,
 ) -> Masked<'_, Vector<T, W>, CoordsDyn> {
     match &this.kind() {
-        TileKind::Memory(g) => {
-            let layout = g.dimension_projection(&this.placement().space);
-            g.packed::<T, W, CoordsDyn, ProjectionInKernel>(layout, guard)
-        }
+        TileKind::Memory(g) => g.packed::<T, W, CoordsDyn, ProjectionInKernel>(
+            g.dimension_projection(&this.placement().space),
+            guard,
+        ),
         TileKind::Procedural(data) => procedural_nd::<T, W>(data, &this.placement().space, guard),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::nd: a plane tile has no memory view")
@@ -254,12 +251,7 @@ pub fn dimension_projection(
 }
 
 /// The extents of `space` in `from..to`, the innermost rounded up to a line count.
-pub fn line_extents(
-    space: &Space,
-    vector_size: usize,
-    from: usize,
-    to: usize,
-) -> Vec<usize> {
+pub fn line_extents(space: &Space, vector_size: usize, from: usize, to: usize) -> Vec<usize> {
     let last = space.rank() - 1;
     (from..to)
         .map(|p| {

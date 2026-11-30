@@ -201,18 +201,8 @@ impl GlobalOperand {
         let rank = spec.projection().physical_rank();
         // Held at what the binding holds: `T`, or the `u32` words a packed one packs it in.
         let raw = match spec.packing() {
-            Packing::Plain | Packing::Words { .. } => Raw::<Slice>::of::<T>(unsafe {
-                tensor
-                    .as_slice()
-                    .downcast_unchecked::<T>()
-                    .as_boxed_unchecked()
-            }),
-            Packing::Packed { .. } => Raw::<Slice>::of::<u32>(unsafe {
-                tensor
-                    .as_slice()
-                    .downcast_unchecked::<u32>()
-                    .as_boxed_unchecked()
-            }),
+            Packing::Plain | Packing::Words { .. } => held_as::<T, E>(tensor),
+            Packing::Packed { .. } => held_as::<u32, E>(tensor),
         };
         let backing = match writable {
             true => Backing::new_Buffer(raw),
@@ -236,6 +226,17 @@ impl GlobalOperand {
             paging,
         }
     }
+}
+
+/// The bytes of `tensor`, held at `H`.
+#[cube]
+fn held_as<H: Numeric, E: CubePrimitive>(tensor: &Tensor<E>) -> Raw<Slice> {
+    Raw::<Slice>::of::<H>(unsafe {
+        tensor
+            .as_slice()
+            .downcast_unchecked::<H>()
+            .as_boxed_unchecked()
+    })
 }
 
 #[cube]
@@ -354,11 +355,7 @@ impl Memory {
             window_start: 0u32,
             access: comptime!(Access {
                 whole: true,
-                overhang: if spec.is_checked() {
-                    Overhang::Masked
-                } else {
-                    Overhang::Fits
-                },
+                overhang: overhang_of(&spec),
                 write,
                 copy: Level::copied_by_cube(spec.units()),
                 storage: WindowStorage::Stored(spec.storage()),
@@ -374,6 +371,15 @@ impl Memory {
     }
 }
 
+/// How a launched operand relates to the window overhanging its data: masked where its spec
+/// checks, excluded at launch where it does not.
+fn overhang_of(spec: &TileSpec) -> Overhang {
+    match spec.is_checked() {
+        true => Overhang::Masked,
+        false => Overhang::Fits,
+    }
+}
+
 /// The contract an operand's statement owes, checked on the host.
 fn check_operand(space: &Space, spec: &TileSpec, vector_size: usize) {
     let projection = &spec.projection();
@@ -383,11 +389,11 @@ fn check_operand(space: &Space, spec: &TileSpec, vector_size: usize) {
         panic!("{decline}");
     }
     projection.validate_composition(|dimension| space.extent(dimension));
-    if let Some(paging) = &spec.paging() {
-        let checked = paging.validate(projection, spec.stored_tiles(), spec.delivered_by());
-        if let Err(decline) = checked {
-            panic!("GlobalOperand: {decline}");
-        }
+    let paged = spec
+        .paging()
+        .map(|paging| paging.validate(projection, spec.stored_tiles(), spec.delivered_by()));
+    if let Some(Err(decline)) = paged {
+        panic!("GlobalOperand: {decline}");
     }
     let coord_rank = projection.coordinate_rank();
     assert!(
@@ -421,20 +427,13 @@ fn top_window(
 
     #[unroll]
     for pa in 0..rank {
-        let size = if projection.is_direct() {
-            origin.push(0);
-            residues.push(0u32);
-            let dimension = space.dimension_at(pa);
-            match space.extent_raw(dimension) {
-                Extent::Static(e) => (comptime!(e / load.extent_along(dimension)) as u32).runtime(),
-                Extent::Dynamic => bound.at(pa),
-            }
+        let (start, phase, size) = if projection.is_direct() {
+            direct_axis(space, bound, load.clone(), pa)
         } else {
-            let (start, phase) = gathered_origin(projection, offsets, &coefficients, pa);
-            origin.push(start);
-            residues.push(phase);
-            bound.at(pa)
+            gathered_axis(projection, bound, offsets, &coefficients, pa)
         };
+        origin.push(start);
+        residues.push(phase);
         extent.push(size);
     }
 
@@ -449,6 +448,37 @@ fn top_window(
     )
 }
 
+/// The top window of direct physical axis `pa`: its origin and phase, both zero, and its extent in
+/// loads, `bound`'s where the dimension is `Dynamic`.
+#[cube]
+fn direct_axis(
+    #[comptime] space: &Space,
+    bound: &Coords<u32>,
+    #[comptime] load: VectorTile,
+    #[comptime] pa: usize,
+) -> (i32, u32, u32) {
+    let dimension = space.dimension_at(pa);
+    let size = match space.extent_raw(dimension) {
+        Extent::Static(e) => (comptime!(e / load.extent_along(dimension)) as u32).runtime(),
+        Extent::Dynamic => bound.at(pa),
+    };
+    (0, 0u32, size)
+}
+
+/// The top window of gathered physical axis `pa`: where it starts, the phase its division left
+/// behind, and `bound`'s extent.
+#[cube]
+fn gathered_axis(
+    #[comptime] projection: &Projection,
+    bound: &Coords<u32>,
+    offsets: &Coords<i32>,
+    coefficients: &Coords<u32>,
+    #[comptime] pa: usize,
+) -> (i32, u32, u32) {
+    let (start, phase) = gathered_origin(projection, offsets, coefficients, pa);
+    (start, phase, bound.at(pa))
+}
+
 /// Where a gathered physical axis's top window starts, and the phase its division left behind.
 #[cube]
 fn gathered_origin(
@@ -458,29 +488,52 @@ fn gathered_origin(
     #[comptime] pa: usize,
 ) -> (i32, u32) {
     let axis_map = projection.physical_axis(pa);
-
     if axis_map.origin().is_some() {
         (
             comptime!(axis_map.origin().unwrap() as i32).runtime(),
             comptime!(axis_map.residue().unwrap() as u32).runtime(),
         )
     } else {
-        // Floor division: a negative (padding) offset must not round toward zero.
-        let offset = match axis_map.offset() {
-            Offset::Static(o) => comptime!(o as i32).runtime(),
-            Offset::Dynamic => offsets.at(projection.dynamic_offset_index(pa).unwrap()),
-        };
-        if !axis_map.is_rational() {
-            (offset, 0u32)
-        } else {
-            let divisor = match axis_map.divisor() {
-                Divisor::Static(d) => comptime!(d as i32).runtime(),
-                Divisor::Dynamic { .. } => coefficients
-                    .at(projection.dynamic_divisor_index(pa).unwrap())
-                    .cast::<i32>(),
-            };
-            let (start, residue) = floor_div_rem(offset, divisor);
-            (start, residue.cast::<u32>())
-        }
+        offset_origin(projection, offsets, coefficients, pa)
     }
+}
+
+/// [`gathered_origin`] for an axis whose origin follows from its offset.
+#[cube]
+fn offset_origin(
+    #[comptime] projection: &Projection,
+    offsets: &Coords<i32>,
+    coefficients: &Coords<u32>,
+    #[comptime] pa: usize,
+) -> (i32, u32) {
+    let axis_map = projection.physical_axis(pa);
+    // Floor division: a negative (padding) offset must not round toward zero.
+    let offset = match axis_map.offset() {
+        Offset::Static(o) => comptime!(o as i32).runtime(),
+        Offset::Dynamic => offsets.at(projection.dynamic_offset_index(pa).unwrap()),
+    };
+    if !axis_map.is_rational() {
+        (offset, 0u32)
+    } else {
+        divided_origin(projection, offset, coefficients, pa)
+    }
+}
+
+/// [`offset_origin`] for a rational axis: `offset` floor-divided by the axis's divisor, and the
+/// phase left behind.
+#[cube]
+fn divided_origin(
+    #[comptime] projection: &Projection,
+    offset: i32,
+    coefficients: &Coords<u32>,
+    #[comptime] pa: usize,
+) -> (i32, u32) {
+    let divisor = match projection.physical_axis(pa).divisor() {
+        Divisor::Static(d) => comptime!(d as i32).runtime(),
+        Divisor::Dynamic { .. } => coefficients
+            .at(projection.dynamic_divisor_index(pa).unwrap())
+            .cast::<i32>(),
+    };
+    let (start, residue) = floor_div_rem(offset, divisor);
+    (start, residue.cast::<u32>())
 }

@@ -310,10 +310,20 @@ impl Memory {
         let size!(W) = 1usize;
         let mut view = self.flat_mut::<E, W>();
         if comptime!(holder == ComputeScope::Unit) || UNIT_POS_PLANE == 0 {
-            #[unroll]
-            for i in 0..count {
-                view.write(i, Vector::cast_from(values[i]));
-            }
+            write_cells::<E, W>(&mut view, values, count);
         }
+    }
+}
+
+/// Write `values` over the first `count` cells of `view`.
+#[cube]
+fn write_cells<E: Float, W: Size>(
+    view: &mut FlatViewMut<'_, Vector<E, W>>,
+    values: &Array<E>,
+    #[comptime] count: usize,
+) {
+    #[unroll]
+    for i in 0..count {
+        view.write(i, Vector::cast_from(values[i]));
     }
 }

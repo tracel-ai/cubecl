@@ -112,6 +112,14 @@ impl Window {
         }
     }
 
+    /// `shifted` along `axis` clamped onto the edge cell of the buffer.
+    fn clamped(&self, shifted: u32, #[comptime] axis: usize) -> u32 {
+        let bound = self.bound.at(axis);
+        let edge = select(shifted >= bound, bound.minus(1u32), shifted);
+        // Both arms evaluate: a zero-extent axis's wrapped `bound - 1` is discarded.
+        select(bound == 0u32, 0u32, edge)
+    }
+
     /// This window under `guard`: [`Guard::Proved`] drops clamping and [`Boundary`] modes.
     pub fn with_guard(self, #[comptime] guard: Guard) -> Window {
         Window {
@@ -193,12 +201,7 @@ impl SourceWindow {
     }
 
     /// Whether `stage_origin + pos` on `axis` lands inside the source.
-    fn axis_in_bounds(
-        &self,
-        stage_origin: i32,
-        pos: u32,
-        #[comptime] axis: usize,
-    ) -> bool {
+    fn axis_in_bounds(&self, stage_origin: i32, pos: u32, #[comptime] axis: usize) -> bool {
         if comptime!(
             self.boundaries
                 .get(axis)
@@ -206,16 +209,21 @@ impl SourceWindow {
                 .flatten()
                 .is_some_and(Boundary::masks)
         ) {
-            let step = comptime!(self.steps.get(axis).copied().unwrap_or(1) as i32);
-            let cell = (stage_origin + pos.cast::<i32>()) * step;
-            let abs = self.origin.at(axis) + cell;
-            if comptime!(self.signed) {
-                abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
-            } else {
-                abs.cast::<u32>() < self.bound.at(axis)
-            }
+            self.lands(stage_origin, pos, axis)
         } else {
             true.runtime()
+        }
+    }
+
+    /// Whether `stage_origin + pos` on `axis` lands inside the source buffer.
+    fn lands(&self, stage_origin: i32, pos: u32, #[comptime] axis: usize) -> bool {
+        let step = comptime!(self.steps.get(axis).copied().unwrap_or(1) as i32);
+        let cell = (stage_origin + pos.cast::<i32>()) * step;
+        let abs = self.origin.at(axis) + cell;
+        if comptime!(self.signed) {
+            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
+        } else {
+            abs.cast::<u32>() < self.bound.at(axis)
         }
     }
 }
@@ -238,12 +246,7 @@ impl Layout for Window {
                 abs.cast::<u32>()
             };
             let shifted = match comptime!(self.boundaries.get(i).copied().flatten()) {
-                Some(Boundary::Clamp) => {
-                    let bound_i = self.bound.at(i);
-                    let edge = select(shifted >= bound_i, bound_i.minus(1u32), shifted);
-                    // Both arms evaluate: a zero-extent axis's wrapped `bound - 1` is discarded.
-                    select(bound_i == 0u32, 0u32, edge)
-                }
+                Some(Boundary::Clamp) => self.clamped(shifted, i),
                 None | Some(Boundary::Zero) | Some(Boundary::Identity(_)) => shifted,
             };
             out.push(shifted);

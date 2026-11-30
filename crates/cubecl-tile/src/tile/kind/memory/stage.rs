@@ -194,25 +194,9 @@ impl Memory {
         let size!(W) = vector_size;
         let cells = form.cells();
         let smem = match owner {
-            StageOwner::Cube { .. } => {
-                if alignment > 0 {
-                    Shared::<[Vector<T, W>]>::new_aligned_slice(cells, alignment)
-                } else {
-                    Shared::<[Vector<T, W>]>::new_slice(cells)
-                }
-            }
+            StageOwner::Cube { .. } => shared_lines::<T, W>(cells, alignment),
             StageOwner::Plane { planes } => {
-                let line_bytes = comptime!(vector_size * T::size().comptime());
-                let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
-                let start = UNIT_POS_Y as usize * copy;
-                let end = start + cells;
-                if alignment > 0 {
-                    Shared::<[Vector<T, W>]>::new_aligned_slice(comptime!(copy * planes), alignment)
-                        .map(|all| &all[start..end])
-                } else {
-                    Shared::<[Vector<T, W>]>::new_slice(comptime!(copy * planes))
-                        .map(|all| &all[start..end])
-                }
+                plane_copy::<T, W>(cells, vector_size, alignment, planes)
             }
         };
         Memory::smem_over::<T, _, _>(
@@ -417,6 +401,36 @@ impl Memory {
             boundaries: comptime!(boundaries),
         }
     }
+}
+
+/// A stage of `cells` lines in shared memory, aligned to `alignment` bytes (`0` the element's own).
+#[cube]
+fn shared_lines<T: Numeric, W: Size>(
+    #[comptime] cells: usize,
+    #[comptime] alignment: usize,
+) -> Shared<[Vector<T, W>]> {
+    if alignment > 0 {
+        Shared::<[Vector<T, W>]>::new_aligned_slice(cells, alignment)
+    } else {
+        Shared::<[Vector<T, W>]>::new_slice(cells)
+    }
+}
+
+/// The calling plane's copy of a stage of `cells` lines each of `planes` planes owns: one
+/// allocation of a copy per plane, the copy windowed out by the plane's position on the launch's
+/// `y`, each copy starting on the whole buffer's `alignment`.
+#[cube]
+fn plane_copy<T: Numeric, W: Size>(
+    #[comptime] cells: usize,
+    #[comptime] vector_size: usize,
+    #[comptime] alignment: usize,
+    #[comptime] planes: usize,
+) -> Shared<[Vector<T, W>]> {
+    let line_bytes = comptime!(vector_size * T::size().comptime());
+    let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
+    let start = UNIT_POS_Y as usize * copy;
+    let end = start + cells;
+    shared_lines::<T, W>(comptime!(copy * planes), alignment).map(|all| &all[start..end])
 }
 
 /// The whole-buffer window of a stage: zero origin, its extents along the dimensions its buffer is
@@ -634,14 +648,19 @@ impl StageForm {
         match order {
             StageOrder::AsSource => axes - 1,
             StageOrder::AlongRun { dimension, .. } => {
-                assert!(
-                    vector_size == 1,
-                    "StageForm: a stage laid along a run should hold one value a line, not \
-                     {vector_size}"
-                );
-                axes - space.rank() + space.position(dimension)
+                StageForm::run_axis(space, vector_size, dimension, axes)
             }
         }
+    }
+
+    /// The physical axis of a stage of `axes` over `space` laid along a run of `dimension`: that
+    /// dimension's axis in the finest block.
+    fn run_axis(space: &Space, vector_size: usize, dimension: Dimension, axes: usize) -> usize {
+        assert!(
+            vector_size == 1,
+            "StageForm: a stage laid along a run should hold one value a line, not {vector_size}"
+        );
+        axes - space.rank() + space.position(dimension)
     }
 
     /// How a dense stage held as `stage` lays its rows over its line `extents`, the last

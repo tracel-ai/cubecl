@@ -72,9 +72,7 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
     /// Whether the non-empty box at `pos` with `extent` is wholly in bounds.
     pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         if comptime!(self.check) {
-            let one = C::from_int(pos.clone(), 1i64);
-            let far = C::sub(C::add(pos, extent), one);
-            self.view.is_in_bounds(far)
+            self.view.is_in_bounds(far_corner::<C>(pos, extent))
         } else {
             true.runtime()
         }
@@ -112,8 +110,7 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'static> Masked<'a, T, C> {
             .slice_unchecked(pos.clone(), one)
             .as_linear_slice();
         if comptime!(self.check) {
-            let len = select(self.view.is_in_bounds(pos), 1usize, 0usize);
-            &run[0..len]
+            &run[0..select(self.view.is_in_bounds(pos), 1usize, 0usize)]
         } else {
             run
         }
@@ -166,9 +163,7 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
     /// Mutable counterpart to [`Masked::block_in_bounds`].
     pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         if comptime!(self.check) {
-            let one = C::from_int(pos.clone(), 1i64);
-            let far = C::sub(C::add(pos, extent), one);
-            self.view.is_in_bounds(far)
+            self.view.is_in_bounds(far_corner::<C>(pos, extent))
         } else {
             true.runtime()
         }
@@ -190,4 +185,11 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMutExpand<'a, T, C> {
     pub(crate) fn check(&self) -> bool {
         self.check
     }
+}
+
+/// The last position of the non-empty box at `pos` with `extent`.
+#[cube]
+fn far_corner<C: Coordinates>(pos: C, extent: C) -> C {
+    let one = C::from_int(pos.clone(), 1i64);
+    C::sub(C::add(pos, extent), one)
 }

@@ -76,10 +76,7 @@ impl<K: RawKind> Raw<K> {
         unexpanded!()
     }
 
-    pub fn __expand_of<T: Numeric>(
-        scope: &Scope,
-        value: NativeExpand<K::At<T>>,
-    ) -> RawExpand<K> {
+    pub fn __expand_of<T: Numeric>(scope: &Scope, value: NativeExpand<K::At<T>>) -> RawExpand<K> {
         RawExpand {
             value: value.expand,
             held: T::elem_type(scope),
@@ -89,10 +86,7 @@ impl<K: RawKind> Raw<K> {
 }
 
 impl<K: RawKind> RawExpand<K> {
-    pub fn __expand_at_method<'a, T: Numeric>(
-        &self,
-        scope: &Scope,
-    ) -> &'a NativeExpand<K::At<T>> {
+    pub fn __expand_at_method<'a, T: Numeric>(&self, scope: &Scope) -> &'a NativeExpand<K::At<T>> {
         scope.create_kernel_ref(self.typed::<T>(scope))
     }
 

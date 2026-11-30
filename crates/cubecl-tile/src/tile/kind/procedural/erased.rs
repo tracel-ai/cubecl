@@ -122,10 +122,7 @@ impl ErasedRecipe {
     }
 
     /// A recipe that is `identity` everywhere, computing at `T`, and says so.
-    pub fn __expand_identity<T: Numeric>(
-        scope: &Scope,
-        identity: Identity,
-    ) -> ErasedRecipeExpand {
+    pub fn __expand_identity<T: Numeric>(scope: &Scope, identity: Identity) -> ErasedRecipeExpand {
         let everywhere = ConstantExpand::<T> {
             value: T::from_int(identity.value()).into_expand(scope),
         };
@@ -175,11 +172,7 @@ impl ErasedRecipe {
 
     /// Whether one separable factor reads `dimension` from its recipe coordinates.
     #[allow(dead_code)] // Reached through its expand, from [`Procedural::factor_reads`].
-    pub fn factor_reads(
-        &self,
-        _factor: usize,
-        _dimension: Dimension,
-    ) -> comptime_type!(bool) {
+    pub fn factor_reads(&self, _factor: usize, _dimension: Dimension) -> comptime_type!(bool) {
         unexpanded!()
     }
 }

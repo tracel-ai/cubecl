@@ -143,39 +143,108 @@ fn read_packed_line<O: Float, W: Size>(
     let mut values = Vector::<f32, W>::empty();
     #[unroll]
     for w in 0..words_per_line {
-        let mut at = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..rank {
-            if p == rank - 1 {
-                at.push(first.at(p) + comptime!((w * per_word) as u32));
-            } else {
-                at.push(first.at(p));
-            }
-        }
-        let mut word = words.read(load.index(&at, &space)).extract(0usize);
-        if fields < per_word {
-            word >>= shift;
-        }
-        let word = Vector::<u32, Const<1>>::new(word);
-        if comptime!(looks_up) {
-            let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
-            #[unroll]
-            for j in 0..fields {
-                values.insert(w * fields + j, mem.codebook.entry(indices.extract(j)));
-            }
-        } else {
-            let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
-            #[unroll]
-            for j in 0..fields {
-                values.insert(w * fields + j, fields_of_word.extract(j));
-            }
-        }
+        let at = word_coords(&first, w, per_word, rank);
+        let word = words.read(load.index(&at, &space)).extract(0usize);
+        let word = Vector::<u32, Const<1>>::new(word_fields(word, shift, fields, per_word));
+        insert_word::<W, NF>(&mut values, word, mem, w, fields, field, looks_up);
     }
     if comptime!(scaled) {
-        let scale = window
-            .carried_scales()
-            .at_coords(&first, space.clone(), guard);
-        values *= Vector::<f32, W>::cast_from(scale);
+        values *= Vector::<f32, W>::cast_from(window.carried_scales().at_coords(
+            &first,
+            space.clone(),
+            guard,
+        ));
     }
     Vector::<O, W>::cast_from(values)
+}
+
+/// Where word `w` of a line starting at `first` lies: `first` moved `w` words along the innermost
+/// of its `rank` dimensions.
+#[cube]
+fn word_coords(
+    first: &Coords<u32>,
+    #[comptime] w: usize,
+    #[comptime] per_word: usize,
+    #[comptime] rank: usize,
+) -> Coords<u32> {
+    let mut at = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        if p == rank - 1 {
+            at.push(first.at(p) + comptime!((w * per_word) as u32));
+        } else {
+            at.push(first.at(p));
+        }
+    }
+    at
+}
+
+/// `word` with the fields a line needs moved down to its low bits: shifted by `shift` where the
+/// line sits inside one word, as it lies where it spans whole words.
+#[cube]
+fn word_fields(
+    word: u32,
+    shift: u32,
+    #[comptime] fields: usize,
+    #[comptime] per_word: usize,
+) -> u32 {
+    if fields < per_word {
+        word >> shift
+    } else {
+        word
+    }
+}
+
+/// Insert the `fields` fields of `word`, word `w` of a line, into `values`: each looked up in
+/// the codebook of `mem` where it `looks_up`, as the numbers they are where not.
+#[cube]
+fn insert_word<W: Size, NF: Size>(
+    values: &mut Vector<f32, W>,
+    word: Vector<u32, Const<1>>,
+    mem: &Memory,
+    #[comptime] w: usize,
+    #[comptime] fields: usize,
+    #[comptime] field: Field,
+    #[comptime] looks_up: bool,
+) {
+    if comptime!(looks_up) {
+        insert_entries::<W, NF>(values, word, mem, w, fields, field);
+    } else {
+        insert_fields::<W, NF>(values, word, w, fields, field);
+    }
+}
+
+/// Insert the `fields` fields of `word`, word `w` of a line, into `values`, each looked up in the
+/// codebook of `mem`.
+#[cube]
+fn insert_entries<W: Size, NF: Size>(
+    values: &mut Vector<f32, W>,
+    word: Vector<u32, Const<1>>,
+    mem: &Memory,
+    #[comptime] w: usize,
+    #[comptime] fields: usize,
+    #[comptime] field: Field,
+) {
+    let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
+    #[unroll]
+    for j in 0..fields {
+        values.insert(w * fields + j, mem.codebook.entry(indices.extract(j)));
+    }
+}
+
+/// Insert the `fields` fields of `word`, word `w` of a line, into `values` as the numbers they
+/// are.
+#[cube]
+fn insert_fields<W: Size, NF: Size>(
+    values: &mut Vector<f32, W>,
+    word: Vector<u32, Const<1>>,
+    #[comptime] w: usize,
+    #[comptime] fields: usize,
+    #[comptime] field: Field,
+) {
+    let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
+    #[unroll]
+    for j in 0..fields {
+        values.insert(w * fields + j, fields_of_word.extract(j));
+    }
 }

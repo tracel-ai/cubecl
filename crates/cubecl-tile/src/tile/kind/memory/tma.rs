@@ -97,11 +97,7 @@ impl TmaData {
                 dst.store.buffer_mut::<T>(),
                 self.pos.clone(),
             ),
-            Packing::Packed { .. } => self.view::<T>().tensor_map_load(
-                barrier,
-                unsafe { dst.store.buffer_mut::<u32>().downcast_mut_unchecked::<T>() },
-                self.pos.clone(),
-            ),
+            Packing::Packed { .. } => self.load_words::<T>(dst, barrier),
         }
     }
 
@@ -124,22 +120,37 @@ impl TmaData {
         sync_async_proxy_shared();
         sync_cube();
         if UNIT_POS == 0 {
-            // As `stage_into`: a packed stage holds words the descriptor names at `T`.
-            match comptime!(src.store.packing) {
-                Packing::Plain | Packing::Words { .. } => self
-                    .view::<T>()
-                    .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
-                    .wait(),
-                Packing::Packed { .. } => self
-                    .view::<T>()
-                    .tensor_map_store(
-                        unsafe { src.store.buffer::<u32>().downcast_unchecked::<T>() },
-                        self.pos.clone(),
-                    )
-                    .wait(),
-            }
+            self.store_box::<T>(src);
         }
         sync_cube();
+    }
+
+    /// Issue the store of `src` into this box and wait until the engine has read it.
+    fn store_box<T: Numeric>(&self, src: &Memory) {
+        // As `stage_into`: a packed stage holds words the descriptor names at `T`.
+        match comptime!(src.store.packing) {
+            Packing::Plain | Packing::Words { .. } => self
+                .view::<T>()
+                .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
+                .wait(),
+            Packing::Packed { .. } => self.store_words::<T>(src),
+        }
+    }
+
+    /// Issue the load of the words a packed `dst` holds, named at `T` by the descriptor.
+    fn load_words<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
+        let words = unsafe { dst.store.buffer_mut::<u32>().downcast_mut_unchecked::<T>() };
+        self.view::<T>()
+            .tensor_map_load(barrier, words, self.pos.clone())
+    }
+
+    /// Issue the store of the words a packed `src` holds, named at `T` by the descriptor, and
+    /// wait until the engine has read them.
+    fn store_words<T: Numeric>(&self, src: &Memory) {
+        let words = unsafe { src.store.buffer::<u32>().downcast_unchecked::<T>() };
+        self.view::<T>()
+            .tensor_map_store(words, self.pos.clone())
+            .wait()
     }
 
     /// Window down to `step`: advance the global box origin by each dimension's tile offset.
@@ -152,10 +163,7 @@ impl TmaData {
         for p in 0..space.rank() {
             let dimension = space.dimension_at(p);
             match comptime!(step.level.tile(dimension)) {
-                Some(tile) => {
-                    let index = step.coord(dimension);
-                    pos.push(self.pos[p] + (index * tile) as u32);
-                }
+                Some(tile) => pos.push(self.pos[p] + (step.coord(dimension) * tile) as u32),
                 None => pos.push(self.pos[p]),
             }
         }
