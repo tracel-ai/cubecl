@@ -11,8 +11,8 @@ use crate::{Dimension, Extent, Level, Shape};
 #[derive(CubeType, CubeLaunch, Clone, Debug)]
 pub struct Space {
     #[cube(comptime)]
-    pub(crate) shape: Shape,
-    pub(crate) sizes: Sequence<usize>,
+    shape: Shape,
+    sizes: Sequence<usize>,
 }
 
 // Identity is the comptime shape only; the sizes are runtime, never a key.
@@ -450,6 +450,15 @@ impl Space {
         }
     }
 }
+
+#[cube]
+impl Space {
+    pub(crate) fn sizes(&self) -> &Sequence<usize> {
+        &self.sizes
+    }
+}
+
+impl SpaceExpand {}
 
 #[cfg(test)]
 mod contraction_tests {

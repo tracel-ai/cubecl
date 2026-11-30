@@ -19,7 +19,7 @@ pub struct Region {
     /// The runtime sizes of the root's dynamic dimensions, positional.
     sizes: Sequence<usize>,
     #[cube(comptime)]
-    pub(crate) path: Path,
+    path: Path,
 }
 
 #[cube]
@@ -39,8 +39,8 @@ impl Region {
     /// The empty path at the partitioning's space.
     pub(crate) fn root(partitioning: &Partitioning) -> Region {
         Region::rooted(
-            &partitioning.space,
-            comptime!(partitioning.levels.clone()),
+            &partitioning.space(),
+            comptime!(partitioning.levels().to_vec()),
             0usize,
         )
     }
@@ -53,7 +53,7 @@ impl Region {
     ) -> Region {
         Region::new(
             Sequence::new(),
-            space.sizes.clone(),
+            space.sizes().clone(),
             comptime!(Path::new(
                 depth,
                 Partitioning::new(space.clone(), levels),
@@ -361,5 +361,18 @@ impl RegionExpand {
             true => self.expand_unroll(scope, &mut below),
             false => self.expand(scope, &mut below),
         }
+    }
+}
+
+#[cube]
+impl Region {
+    pub(crate) fn path(&self) -> comptime_type!(Path) {
+        comptime!(self.path.clone())
+    }
+}
+
+impl RegionExpand {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 }

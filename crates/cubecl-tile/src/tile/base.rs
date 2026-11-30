@@ -469,9 +469,9 @@ impl Tile {
     ) -> Tile {
         let owner = walk.stage_owner();
         let place = comptime!(Placement::new(
-            walk.level.child(&walk.space).subspace(&dimensions),
+            walk.level().child(&walk.space()).subspace(&dimensions),
             walk.depth(),
-            walk.parent.path.root_levels(),
+            walk.parent().path().root_levels(),
         ));
         let tile =
             Memory::smem_owned::<T>(&place.space, vector_size, storage, 0usize, 0usize, owner);

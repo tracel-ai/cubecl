@@ -13,11 +13,11 @@ pub(crate) const FIRST_SLOT: usize = 0;
 /// One slot of a buffered walk: payload `T` and the rendezvous sequencing fill against read.
 #[derive(CubeType)]
 pub struct Slot<T: CubeType> {
-    pub(crate) data: T,
-    pub(crate) meeting: Meeting,
+    data: T,
+    meeting: Meeting,
     /// When each operand of `T` is filled, in the order `T` holds them.
     #[cube(comptime)]
-    pub(crate) refills: Vec<Refill>,
+    refills: Vec<Refill>,
 }
 
 #[cube]
@@ -93,5 +93,38 @@ impl SlotExpand<Tile> {
         self.meeting.__expand_acquire_read_method(scope);
         compute(scope, &self.data);
         self.meeting.__expand_release_read_method(scope);
+    }
+}
+
+#[cube]
+impl<T: CubeType> Slot<T> {
+    pub(crate) fn data(&self) -> &T {
+        &self.data
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut T {
+        &mut self.data
+    }
+
+    pub(crate) fn meeting(&self) -> &Meeting {
+        &self.meeting
+    }
+
+    pub(crate) fn meeting_mut(&mut self) -> &mut Meeting {
+        &mut self.meeting
+    }
+}
+
+impl<T: CubeType> SlotExpand<T> {
+    pub(crate) fn data(&self) -> &<T as CubeType>::ExpandType {
+        &self.data
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut <T as CubeType>::ExpandType {
+        &mut self.data
+    }
+
+    pub(crate) fn refills(&self) -> &Vec<Refill> {
+        &self.refills
     }
 }

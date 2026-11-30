@@ -34,12 +34,33 @@ pub struct OnlineSoftmax<E: Float> {
 /// in ([`OnlineSoftmax::step`]), each slice by its own factor ([`DimensionSlices::rescale`]).
 #[derive(CubeType)]
 pub struct Rescale<E: Float> {
-    pub(crate) factors: Array<E>,
+    factors: Array<E>,
     /// Whether any slice's factor is not 1.
-    pub(crate) moved: bool,
+    moved: bool,
     /// Whether `moved` is worth a branch: the softmax rescales only past a headroom.
     #[cube(comptime)]
-    pub(crate) lazy: bool,
+    lazy: bool,
+}
+
+#[cube]
+impl<E: Float> Rescale<E> {
+    pub(crate) fn factors(&self) -> &Array<E> {
+        &self.factors
+    }
+
+    pub(crate) fn moved(&self) -> bool {
+        self.moved
+    }
+
+    pub(crate) fn lazy(&self) -> comptime_type!(bool) {
+        comptime!(self.lazy)
+    }
+}
+
+impl<E: Float> RescaleExpand<E> {
+    pub(crate) fn lazy(&self) -> bool {
+        self.lazy
+    }
 }
 
 /// Which slice slot `i` of an [`OnlineSoftmax`]'s state keeps.
@@ -176,7 +197,7 @@ impl<E: Float> OnlineSoftmax<E> {
         let dimension = self.dimension;
         let planes = comptime!(
             plane
-                .path
+                .path()
                 .planes_along(|along| along == dimension)
                 .iter()
                 .map(|&(_, count)| count)

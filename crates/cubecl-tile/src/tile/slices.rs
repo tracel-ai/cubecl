@@ -227,16 +227,16 @@ impl DimensionSlices {
     /// factor, which a state kept as this tile's slices are cut holds ([`mul`](Self::mul)), and
     /// skipped where no factor the unit holds moved.
     pub fn rescale<E: Float>(&mut self, rescale: &Rescale<E>) {
-        if comptime!(!rescale.lazy) || rescale.moved {
-            self.mul::<E>(&rescale.factors);
+        if comptime!(!rescale.lazy()) || rescale.moved() {
+            self.mul::<E>(&rescale.factors());
         }
     }
 
     /// [`rescale`](Self::rescale) by a softmax holding one factor for every slice of the tile in
     /// every unit ([`mul_every_slice`](Self::mul_every_slice)).
     pub fn rescale_every_slice<E: Float>(&mut self, rescale: &Rescale<E>) {
-        if comptime!(!rescale.lazy) || rescale.moved {
-            self.mul_every_slice::<E>(&rescale.factors);
+        if comptime!(!rescale.lazy()) || rescale.moved() {
+            self.mul_every_slice::<E>(&rescale.factors());
         }
     }
 

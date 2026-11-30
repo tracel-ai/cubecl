@@ -21,22 +21,22 @@ pub trait AsyncStage: CubeType {
 
 #[cube]
 pub fn consume_async<S: AsyncStage>(this: &mut Stages<OperandPair>, walk: &Walk, stage: &S) {
-    let lhs = this.sources.lhs.delivery();
-    let rhs = this.sources.rhs.delivery();
-    let staged = comptime!(this.sources.staged);
+    let lhs = this.sources().lhs.delivery();
+    let rhs = this.sources().rhs.delivery();
+    let staged = comptime!(this.sources().staged);
     comptime!(assert!(
         staged == StagedOperands::Both,
         "Stages::consume_async: a plane group MMA reads both operands out of their stages, and \
          these stage {staged:?}"
     ));
     comptime!(assert!(
-        this.fillers > 0 && lhs == Delivery::Tma && rhs == Delivery::Tma,
+        this.fillers() > 0 && lhs == Delivery::Tma && rhs == Delivery::Tma,
         "Stages::consume_async: reads that outlast their consume see a stage only the TMA \
          engine filled, beside planes of their own that wait for its release; these stages \
          are filled by {} plane(s) of their own, their sources delivered {lhs:?} and {rhs:?}",
-        this.fillers
+        this.fillers()
     ));
-    let depth = comptime!(this.depth);
+    let depth = comptime!(this.depth());
     let total = walk.total();
     let laps = (total + (depth - 1)) / comptime!(depth);
     // Each slot's last issued reads. A ring of one holds none: it waits for them at once.
@@ -56,18 +56,21 @@ pub fn consume_async<S: AsyncStage>(this: &mut Stages<OperandPair>, walk: &Walk,
             let index = lap * comptime!(depth) + slot;
             if index < total {
                 let region = walk.region(index);
-                let held = this.slots.index_mut(slot);
-                held.meeting.acquire_read();
-                let reads = stage.issue(&region, &held.data.lhs, &held.data.rhs);
+                let held = this.slots_mut().index_mut(slot);
+                held.meeting().acquire_read();
+                let reads = stage.issue(&region, &held.data().lhs, &held.data().rhs);
                 if depth == 1 {
                     reads.wait();
-                    held.meeting.release_read();
+                    held.meeting_mut().release_read();
                 } else {
                     let previous = (slot + depth - 1) % depth;
                     issued.index(previous).wait();
                     // The first stage has no slot before it to free.
                     if index > 0 {
-                        this.slots.index_mut(previous).meeting.release_read();
+                        this.slots_mut()
+                            .index_mut(previous)
+                            .meeting_mut()
+                            .release_read();
                     }
                     *issued.index_mut(slot) = reads;
                 }
@@ -82,7 +85,10 @@ pub fn consume_async<S: AsyncStage>(this: &mut Stages<OperandPair>, walk: &Walk,
         for slot in 0..depth {
             if total > 0 && slot == last {
                 issued.index(slot).wait();
-                this.slots.index_mut(slot).meeting.release_read();
+                this.slots_mut()
+                    .index_mut(slot)
+                    .meeting_mut()
+                    .release_read();
             }
         }
     }

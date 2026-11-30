@@ -115,8 +115,8 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
             acc.matrix_accumulate::<E, A>(mat, shape.acc_dimensions, &shape.space, semiring.add());
 
         // Split into an in-bounds body kept in registers and a checked edge body.
-        let lhs_check = comptime!(lhs_mat.check);
-        let rhs_check = comptime!(rhs_mat.check);
+        let lhs_check = comptime!(lhs_mat.check());
+        let rhs_check = comptime!(rhs_mat.check());
         let acc_check = acc_view.check();
         let eligible = shape.scalars() <= config.budget;
         let split_edge =

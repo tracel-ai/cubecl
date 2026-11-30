@@ -7,7 +7,7 @@ use cubecl_std::tensor::{View, ViewMut, layout::Coordinates};
 pub struct Masked<'a, T: CubePrimitive, C: Coordinates + 'a> {
     view: View<'a, T, C>,
     #[cube(comptime)]
-    pub(crate) check: bool,
+    check: bool,
     fill: ComptimeOption<T>,
 }
 
@@ -120,12 +120,25 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'static> Masked<'a, T, C> {
     }
 }
 
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
+    pub(crate) fn check(&self) -> comptime_type!(bool) {
+        comptime!(self.check)
+    }
+}
+
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedExpand<'a, T, C> {
+    pub(crate) fn check(&self) -> bool {
+        self.check
+    }
+}
+
 /// The mutable twin of [`Masked`].
 #[derive(CubeType)]
 pub struct MaskedMut<'a, T: CubePrimitive, C: Coordinates + 'a> {
     view: ViewMut<'a, T, C>,
     #[cube(comptime)]
-    pub(crate) check: bool,
+    check: bool,
 }
 
 #[cube]
@@ -163,5 +176,18 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
 
     pub fn shape(&self) -> C {
         self.view.shape()
+    }
+}
+
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
+    pub(crate) fn check(&self) -> comptime_type!(bool) {
+        comptime!(self.check)
+    }
+}
+
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMutExpand<'a, T, C> {
+    pub(crate) fn check(&self) -> bool {
+        self.check
     }
 }

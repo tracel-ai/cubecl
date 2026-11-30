@@ -185,7 +185,7 @@ fn procedural_nd<'a, T: Numeric, W: Size>(
     );
     Masked::new(
         View::<Vector<T, W>, CoordsDyn>::new::<&Procedural, CoordsDyn>(data, layout),
-        comptime!(guard.checks() && data.bounds_check),
+        comptime!(guard.checks() && data.bounds_check()),
     )
 }
 

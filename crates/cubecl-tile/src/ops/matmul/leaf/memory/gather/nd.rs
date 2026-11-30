@@ -28,8 +28,8 @@ pub(super) fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Si
     let lhs_view = lhs.nd_packed::<EL, L>(comptime!(Guard::Checked));
     let rhs_view = rhs.nd_packed::<ER, V>(comptime!(Guard::Checked));
     // `comptime!`-bound so `#[unroll(flag)]` sees a comptime flag; otherwise it silently rolls.
-    let lhs_check = comptime!(lhs_view.check);
-    let rhs_check = comptime!(rhs_view.check);
+    let lhs_check = comptime!(lhs_view.check());
+    let rhs_check = comptime!(rhs_view.check());
 
     let eligible = problem.block.scalars() <= config.budget;
     // A clamp guard can't be retired by the corner check; see `Tile::guard_provable`.

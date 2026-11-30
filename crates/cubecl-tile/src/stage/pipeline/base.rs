@@ -28,14 +28,14 @@ pub enum Role {
 /// The `depth` slots of one buffered walk and the operands they are filled from.
 #[derive(CubeType)]
 pub struct Stages<T: CubeType> {
-    pub(crate) slots: Sequence<Slot<T>>,
-    pub(crate) sources: T,
+    slots: Sequence<Slot<T>>,
+    sources: T,
     #[allow(dead_code)]
     #[cube(comptime)]
-    pub(crate) depth: usize,
+    depth: usize,
     /// Planes that only fill these slots.
     #[cube(comptime)]
-    pub(crate) fillers: usize,
+    fillers: usize,
 }
 
 #[cube]
@@ -96,9 +96,14 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     ) -> Stages<P> {
         let operands = sources.operands();
         let owner = walk.stage_owner();
-        let plan = comptime!(StagePlan::new(&operands, &walk.space, &walk.level, owner));
+        let plan = comptime!(StagePlan::new(
+            &operands,
+            &walk.space(),
+            &walk.level(),
+            owner
+        ));
         let spec = comptime!(StageSpec {
-            level: walk.level.clone(),
+            level: walk.level().clone(),
             depth: walk.depth(),
             storage,
             width,
@@ -149,8 +154,8 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     pub fn free(&self) {
         #[unroll]
         for slot in 0..comptime!(self.depth) {
-            self.slots.index(slot).meeting.end();
-            self.slots.index(slot).data.free();
+            self.slots.index(slot).meeting().end();
+            self.slots.index(slot).data().free();
         }
     }
 
@@ -512,18 +517,18 @@ impl Stages<OperandPair> {
     /// for the depth.
     pub(crate) fn fills_through_registers(&self) -> comptime_type!(bool) {
         let staged = self.slots.index(FIRST_SLOT);
-        let operands = comptime!(staged.data.staged);
+        let operands = comptime!(staged.data().staged);
         let fixed = staged.has_fixed();
         let lhs_beside = self.sources.lhs.scales_beside();
         let rhs_beside = self.sources.rhs.scales_beside();
         let lhs_delivery = self.sources.lhs.delivery();
         let rhs_delivery = self.sources.rhs.delivery();
         let lhs_registers = staged
-            .data
+            .data()
             .lhs
             .register_fetched_registers(&self.sources.lhs);
         let rhs_registers = staged
-            .data
+            .data()
             .rhs
             .register_fetched_registers(&self.sources.rhs);
         comptime!(
@@ -545,8 +550,14 @@ impl Stages<OperandPair> {
     #[allow(dead_code)] // Reached through its expand, from `prefetched`.
     pub(crate) fn fetched_elements(&self) -> comptime_type!((ElemType, ElemType)) {
         let staged = self.slots.index(FIRST_SLOT);
-        let lhs = staged.data.lhs.register_fetched_element(&self.sources.lhs);
-        let rhs = staged.data.rhs.register_fetched_element(&self.sources.rhs);
+        let lhs = staged
+            .data()
+            .lhs
+            .register_fetched_element(&self.sources.lhs);
+        let rhs = staged
+            .data()
+            .rhs
+            .register_fetched_element(&self.sources.rhs);
         comptime!((lhs, rhs))
     }
 
@@ -555,8 +566,8 @@ impl Stages<OperandPair> {
     #[allow(dead_code)] // Reached through its expand, from `prefetched`.
     pub(crate) fn fetch_buffers<Lhs: Numeric, Rhs: Numeric>(&self) -> FetchBuffers<Lhs, Rhs> {
         let staged = self.slots.index(FIRST_SLOT);
-        let lhs_shape = register_fetched_shape(&staged.data.lhs, &self.sources.lhs);
-        let rhs_shape = register_fetched_shape(&staged.data.rhs, &self.sources.rhs);
+        let lhs_shape = register_fetched_shape(&staged.data().lhs, &self.sources.lhs);
+        let rhs_shape = register_fetched_shape(&staged.data().rhs, &self.sources.rhs);
         register_fetched_widths(comptime!(lhs_shape.0), comptime!(rhs_shape.0));
         (
             Array::<Vector<Lhs, FL>>::new(comptime!(lhs_shape.1)),
@@ -580,8 +591,8 @@ impl Stages<OperandPair> {
         rhs_scales: &mut Array<u32>,
     ) {
         let staged = self.slots.index(slot);
-        register_fetch_from(&staged.data.lhs, &sources.lhs.at(region), lhs, lhs_scales);
-        register_fetch_from(&staged.data.rhs, &sources.rhs.at(region), rhs, rhs_scales);
+        register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
+        register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -599,8 +610,18 @@ impl Stages<OperandPair> {
         rhs_scales: &Array<u32>,
     ) {
         let slot = self.slot_mut(slot);
-        register_store(&mut slot.data.lhs, &sources.lhs.at(region), lhs, lhs_scales);
-        register_store(&mut slot.data.rhs, &sources.rhs.at(region), rhs, rhs_scales);
+        register_store(
+            &mut slot.data_mut().lhs,
+            &sources.lhs.at(region),
+            lhs,
+            lhs_scales,
+        );
+        register_store(
+            &mut slot.data_mut().rhs,
+            &sources.rhs.at(region),
+            rhs,
+            rhs_scales,
+        );
     }
 
     /// Fill slot `slot` from `sources` at `region` through registers: every unit issues its
@@ -628,10 +649,10 @@ impl Stages<OperandPair> {
         // the work between loads and stores (a transpose): a scheduler would otherwise sink the
         // later loads past the first ones' stores, and the wait past the loads' arrival.
         schedule_barrier();
-        self.slot_mut(slot).meeting.acquire_write();
+        self.slot_mut(slot).meeting().acquire_write();
         schedule_barrier();
         self.store::<Lhs, Rhs>(slot, sources, region, &lhs, &rhs, &lhs_scales, &rhs_scales);
-        self.slot_mut(slot).meeting.release_write();
+        self.slot_mut(slot).meeting_mut().release_write();
     }
 }
 
@@ -769,5 +790,42 @@ impl StagesExpand<Tile> {
     {
         self.placed_slot(scope, slot, region)
             .__expand_consume_method(scope, compute);
+    }
+}
+
+#[cube]
+impl<T: CubeType> Stages<T> {
+    pub(crate) fn depth(&self) -> comptime_type!(usize) {
+        comptime!(self.depth)
+    }
+
+    pub(crate) fn fillers(&self) -> comptime_type!(usize) {
+        comptime!(self.fillers)
+    }
+
+    pub(crate) fn slots_mut(&mut self) -> &mut Sequence<Slot<T>> {
+        &mut self.slots
+    }
+
+    pub(crate) fn sources(&self) -> &T {
+        &self.sources
+    }
+}
+
+impl<T: CubeType> StagesExpand<T> {
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(crate) fn fillers(&self) -> usize {
+        self.fillers
+    }
+
+    pub(crate) fn slots(&self) -> &<Sequence<Slot<T>> as CubeType>::ExpandType {
+        &self.slots
+    }
+
+    pub(crate) fn sources(&self) -> &<T as CubeType>::ExpandType {
+        &self.sources
     }
 }

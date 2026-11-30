@@ -159,8 +159,8 @@ fn pipelined_through_registers<F>(
         this,
         |scope, stages, slot, region, reach| {
             let sources = match reach {
-                Reach::Walked => stages.sources.clone(),
-                Reach::InsideRuns => stages.sources.__expand_inside_runs_method(scope),
+                Reach::Walked => stages.sources().clone(),
+                Reach::InsideRuns => stages.sources().__expand_inside_runs_method(scope),
             };
             stages
                 .__expand_fill_through_registers_method::<Lhs, Rhs>(scope, slot, &sources, region);
@@ -220,10 +220,10 @@ where
     // The laps whose every region has a next one to fetch: no branch around the fetch, so what
     // it computes that no lap changes (each unit's place in the stage) leaves the loop. Over a
     // run ([`Walk::run`]) they leave its last region to the last laps and fetch unchecked.
-    let depth = this.depth;
-    let (held_back, sources) = match walk.run {
-        None => (0, this.sources.clone()),
-        Some(_) => (1, this.sources.__expand_inside_runs_method(scope)),
+    let depth = this.depth();
+    let (held_back, sources) = match walk.run() {
+        None => (0, this.sources().clone()),
+        Some(_) => (1, this.sources().__expand_inside_runs_method(scope)),
     };
     let steady = steady_laps(scope, total, 1 + held_back, depth);
     let mut steady_body = |scope: &Scope, lap: NativeExpand<usize>| {
@@ -261,7 +261,7 @@ where
         scope,
         0usize.into_expand(scope),
         steady,
-        walk.unroll,
+        walk.unroll(),
         &mut steady_body,
     );
     steady
@@ -283,7 +283,7 @@ fn prefetching_laps<F>(
         this.__expand_prefetches_in_registers_method(scope),
         "Stages: a register-staged walk on stages that prefetch into their slots"
     );
-    let depth = this.depth;
+    let depth = this.depth();
     // The registers a fetch holds a region in are at the elements the sources hold, or the
     // words a decoded source is stored in.
     define_scalar!(Lhs);
@@ -318,7 +318,7 @@ fn prefetching_laps<F>(
                 let [lhs_scales, rhs_scales] = &mut scales;
                 if_expand(scope, prefetching, |scope| {
                     let upcoming = walk.__expand_region_method(scope, next);
-                    let sources = this.sources.clone();
+                    let sources = this.sources().clone();
                     this.__expand_fetch_method(
                         scope, target, &sources, &upcoming, &mut lhs, &mut rhs, lhs_scales,
                         rhs_scales,
@@ -337,7 +337,7 @@ fn prefetching_laps<F>(
                     // The region the fetch read, named again: the decode of a decoded source
                     // reads its table and places its lines off it.
                     let upcoming = walk.__expand_region_method(scope, next);
-                    let sources = this.sources.clone();
+                    let sources = this.sources().clone();
                     this.__expand_store_method(
                         scope, target, &sources, &upcoming, &lhs, &rhs, lhs_scales, rhs_scales,
                     );
@@ -350,13 +350,13 @@ fn prefetching_laps<F>(
     // none when it holds nothing, and the body guards every region it names: it runs once,
     // straight, rather than as a loop around a copy of the contraction. The region a run's
     // steady laps leave may make it two.
-    match walk.run {
+    match walk.run() {
         None => body(scope, steady),
         Some(_) => {
             let laps = total
                 .__expand_plus_method(scope, (depth - 1).into_expand(scope))
                 .__expand_divided_by_method(scope, depth.into_expand(scope));
-            run_laps(scope, steady, laps, walk.unroll, &mut body);
+            run_laps(scope, steady, laps, walk.unroll(), &mut body);
         }
     }
 }
@@ -394,25 +394,25 @@ fn run_laps(
 
 impl<P: Payload<P> + CubeType<ExpandType: Clone>> StagesFill for StagesExpand<P> {
     fn has_fixed(&self, scope: &Scope) -> bool {
-        self.slots
+        self.slots()
             .__expand_index_method(scope, FIRST_SLOT.into_expand(scope))
             .__expand_has_fixed_method(scope)
     }
 
     fn fill_fixed(&mut self, scope: &Scope, slot: usize, region: &RegionExpand) {
-        let sources = self.sources.clone();
+        let sources = self.sources().clone();
         self.__expand_slot_mut_method(scope, slot)
             .__expand_refill_method(scope, &sources, region, Refill::Once);
     }
 
     fn fill_streamed(&mut self, scope: &Scope, slot: usize, region: &RegionExpand) {
-        let sources = self.sources.clone();
+        let sources = self.sources().clone();
         self.__expand_slot_mut_method(scope, slot)
             .__expand_refill_method(scope, &sources, region, Refill::EveryRegion);
     }
 
     fn fill_inside_run(&mut self, scope: &Scope, slot: usize, region: &RegionExpand) {
-        let sources = self.sources.__expand_inside_runs_method(scope);
+        let sources = self.sources().__expand_inside_runs_method(scope);
         self.__expand_slot_mut_method(scope, slot)
             .__expand_refill_method(scope, &sources, region, Refill::EveryRegion);
     }
@@ -423,11 +423,11 @@ impl<P: Payload<P> + CubeType<ExpandType: Clone>> StagesFill for StagesExpand<P>
     }
 
     fn place(&mut self, scope: &Scope, slot: usize, region: &RegionExpand) {
-        let sources = self.sources.clone();
+        let sources = self.sources().clone();
         let slot = self.__expand_slot_mut_method(scope, slot);
-        let refills = slot.refills.clone();
-        slot.data = slot
-            .data
+        let refills = slot.refills().clone();
+        *slot.data_mut() = slot
+            .data()
             .__expand_placed_at_method(scope, &sources, region, refills);
     }
 }
@@ -460,8 +460,8 @@ mod shared {
         Fill: FnMut(&Scope, &mut StagesExpand<T>, usize, &RegionExpand, Reach),
         F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
     {
-        let depth = stages.depth;
-        let unroll = walk.unroll;
+        let depth = stages.depth();
+        let unroll = walk.unroll();
         let total = walk.__expand_total_method(scope);
 
         if stages.has_fixed(scope) {
@@ -485,7 +485,7 @@ mod shared {
             .__expand_divided_by_method(scope, depth.into_expand(scope));
         // Over a run ([`Walk::run`]) the steady laps leave its last region to the last laps and fill
         // unchecked.
-        let (held_back, reach) = match walk.run {
+        let (held_back, reach) = match walk.run() {
             None => (0, Reach::Walked),
             Some(_) => (1, Reach::InsideRuns),
         };
@@ -563,7 +563,7 @@ mod shared {
         Fill: FnMut(&Scope, &mut StagesExpand<T>, usize, &RegionExpand),
         F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
     {
-        let depth = stages.depth;
+        let depth = stages.depth();
         let ahead = depth - 1 + held_back;
         if ahead == 0 {
             return 0usize.into_expand(scope);
@@ -590,7 +590,7 @@ mod shared {
             scope,
             0usize.into_expand(scope),
             steady,
-            walk.unroll,
+            walk.unroll(),
             &mut steady_body,
         );
         steady

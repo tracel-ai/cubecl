@@ -414,8 +414,8 @@ impl From<&TensorBinding> for Geometry {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct RuntimeGeometry {
-    pub(crate) shape: Coords<u32>,
-    pub(crate) strides: Coords<u32>,
+    shape: Coords<u32>,
+    strides: Coords<u32>,
 }
 
 #[cube]
@@ -447,6 +447,17 @@ impl RuntimeGeometry {
     pub fn push(&mut self, extent: u32, stride: u32) {
         self.shape.push(extent);
         self.strides.push(stride);
+    }
+}
+
+#[cube]
+impl RuntimeGeometry {
+    pub(crate) fn shape(&self) -> &Coords<u32> {
+        &self.shape
+    }
+
+    pub(crate) fn strides(&self) -> &Coords<u32> {
+        &self.strides
     }
 }
 

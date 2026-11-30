@@ -14,9 +14,9 @@ use crate::launch::arg::relay;
 /// A space with the levels that partition it, outermost first: what a kernel's loops iterate.
 #[derive(CubeType, CubeLaunch, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Partitioning {
-    pub(crate) space: Space,
+    space: Space,
     #[cube(comptime)]
-    pub(crate) levels: Vec<Level>,
+    levels: Vec<Level>,
 }
 
 /// The comptime partitioning of a runtime one.
@@ -28,6 +28,11 @@ impl PartitioningExpand {
 
     pub fn space(&self) -> Space {
         self.space.clone()
+    }
+
+    /// The space these levels cut, as a kernel reads it.
+    pub(crate) fn __expand_space_method(&self, _scope: &Scope) -> &crate::space::base::SpaceExpand {
+        &self.space
     }
 }
 
@@ -48,6 +53,14 @@ impl Partitioning {
     /// Level `i`, outermost first.
     pub fn level(&self, i: usize) -> Level {
         self.levels[i].clone()
+    }
+}
+
+#[cube]
+impl Partitioning {
+    /// `space` cut by `levels`, as a kernel builds one it was not handed.
+    pub(crate) fn from_parts(space: Space, #[comptime] levels: Vec<Level>) -> Partitioning {
+        Partitioning { space, levels }
     }
 }
 

@@ -270,7 +270,7 @@ impl Memory {
         let coords = projection.untiled();
         let packing = spec.packing;
         let vector_size = packing.served(bound_width);
-        let axes_given = geometry.shape.len();
+        let axes_given = geometry.shape().len();
         let coefficients_given = coefficients.len();
         let offsets_given = offsets.len();
         comptime!(assert!(
@@ -320,9 +320,9 @@ impl Memory {
             if comptime!(stated[i].is_some()) {
                 physical_shape.push(comptime!(stated[i].unwrap() as u32 / part));
             } else {
-                physical_shape.push(geometry.shape.at(i) / part);
+                physical_shape.push(geometry.shape().at(i) / part);
             }
-            physical_strides.push(geometry.strides.at(i) * part / comptime!(vector_size as u32));
+            physical_strides.push(geometry.strides().at(i) * part / comptime!(vector_size as u32));
         }
         let gmem_projection = projection.positional();
         // The product of the physical shape, so tiled (padded) operands get the logical extent.

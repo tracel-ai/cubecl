@@ -30,7 +30,7 @@ pub struct PlanesOutput<A: Numeric> {
 pub fn planes_output<A: Numeric>(this: &Tile, cube: &Region) -> PlanesOutput<A> {
     let space = comptime!(this.placement().space.clone());
     let sharing = comptime!(
-        cube.path
+        cube.path()
             .planes_along(|dimension| !space.contains(dimension))
     );
     let writers = comptime!(sharing.iter().map(|&(_, count)| count).product::<usize>());

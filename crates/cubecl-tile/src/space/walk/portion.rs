@@ -95,13 +95,13 @@ pub fn portion(this: Walk, #[comptime] below: Level) -> Portion {
 #[cube]
 pub fn portion_of(this: Walk, steps: usize) -> Portion {
     let instances = comptime!(
-        this.level
+        this.level()
             .shared_by()
             .expect("Walk::portion: this level should distribute a grid as one; say `shared_by`")
     );
     let stride = steps;
     let steps = this.total() * stride;
-    let run = match comptime!(this.level.coverage()) {
+    let run = match comptime!(this.level().coverage()) {
         Coverage::Distribute(ComputeScope::Cube) => CubeAxis::position(CubeAxis::X),
         Coverage::Distribute(ComputeScope::Plane) => ComputeScope::position(ComputeScope::Plane),
         Coverage::Distribute(ComputeScope::PlaneGroup { planes }) => {

@@ -18,16 +18,16 @@ pub struct Procedural {
     bound: Coords<u32>,
     /// Whether any level can select a partial tile.
     #[cube(comptime)]
-    pub(crate) bounds_check: bool,
+    bounds_check: bool,
     /// The statically overhanging dimensions.
     #[cube(comptime)]
     bounded_dimensions: Vec<Dimension>,
     /// Requested factor normalization, consumed by a separable contraction.
     #[cube(comptime)]
-    pub(crate) normalization: Option<Normalization>,
+    normalization: Option<Normalization>,
     recipe: ErasedRecipe,
     #[cube(comptime)]
-    pub(crate) space: Space,
+    space: Space,
 }
 
 #[cube]
@@ -466,6 +466,27 @@ impl ProceduralExpand {
         );
         self.normalization = Some(Normalization::new(taps, guard, self.space.clone()));
         self
+    }
+}
+
+#[cube]
+impl Procedural {
+    pub(crate) fn bounds_check(&self) -> comptime_type!(bool) {
+        comptime!(self.bounds_check)
+    }
+
+    pub(crate) fn normalization(&self) -> comptime_type!(Option<Normalization>) {
+        comptime!(self.normalization.clone())
+    }
+}
+
+impl ProceduralExpand {
+    pub(crate) fn bounds_check(&self) -> bool {
+        self.bounds_check
+    }
+
+    pub(crate) fn normalization(&self) -> &Option<Normalization> {
+        &self.normalization
     }
 }
 

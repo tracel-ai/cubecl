@@ -56,10 +56,11 @@ pub fn last_arrival<'a, 't, V: Size>(
         &partitioning.clone(),
         this.spec.dimensions()
     ));
-    let boxes = Partitioning {
-        space: Space::with_sizes(boxes_space.space(), partitioning.space.sizes.clone()),
-        levels: boxes_space.levels().to_vec(),
-    };
+    let launched = partitioning.space();
+    let boxes = Partitioning::from_parts(
+        Space::with_sizes(boxes_space.space(), launched.sizes().clone()),
+        comptime!(boxes_space.levels().to_vec()),
+    );
     let (first, holders) = portion.nth_holders(i);
     let run = portion.run();
     let first_slot = 2 * first + select(portion.starts_in(i, first), 0usize, 1usize);

@@ -30,7 +30,7 @@ pub fn stage_for(
     stage_one(
         this,
         comptime!(StageSpec {
-            level: walk.level.clone(),
+            level: walk.level().clone(),
             depth: walk.depth(),
             storage,
             width: None,

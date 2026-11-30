@@ -378,7 +378,7 @@ impl<'a> TileTensorExpand<'a> {
         }
         let keys = table.spec.dimensions().to_vec();
         let read_at = indexing
-            .read_at(&keys, &partitioning.levels)
+            .read_at(&keys, &partitioning.levels())
             .unwrap_or_else(|decline| panic!("{decline}"));
         let ValuesExpand::Tensor { tensor, meta, .. } = &table.values else {
             panic!("{}", Decline::IndexTableNotU32)
@@ -1137,13 +1137,9 @@ mod tests {
         let table = expanded_table(&mut builder, keys);
         values.index = Some((Box::new(table), Indexing::Run(Dimension(0))));
         let scope = &builder.scope;
-        let partitioning = PartitioningExpand {
-            space: SpaceExpand {
-                shape: Space::new(space).shape().clone(),
-                sizes: Sequence::<usize>::__expand_new(scope),
-            },
-            levels,
-        };
+        let sizes = Sequence::<usize>::__expand_new(scope);
+        let space = Space::__expand_with_sizes(scope, &Space::new(space), sizes);
+        let partitioning = Partitioning::__expand_from_parts(scope, space, levels);
         values.__expand_tile_method(scope, &partitioning);
     }
 

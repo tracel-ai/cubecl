@@ -189,7 +189,7 @@ impl<'a> Relay<'a> {
         let dimension = comptime!(partitioning.space().dimension_at(p));
         match level.grid(dimension) {
             GridCount::Const(n) => n.runtime(),
-            GridCount::Extent(tile) => partitioning.space.count(p, tile),
+            GridCount::Extent(tile) => partitioning.space().count(p, tile),
         }
     }
 }

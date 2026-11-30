@@ -388,12 +388,12 @@ pub fn expand_walk_within(this: &RegionExpand, scope: &Scope, tile: &TileExpand)
         }
         None => child,
     };
-    let level = this.path.next();
+    let level = this.path().next();
     let mut walk = Walk::__expand_of(scope, &sized, level.clone(), this.clone());
-    walk.run =
+    *walk.run_mut() =
         run.filter(|&dimension| level.dimensions() == [dimension] && !level.is_reversed(dimension));
     // A walk stepping the run itself is as long as the run, empty for an empty one.
-    match (read_entry_in_range(tile), walk.run) {
+    match (read_entry_in_range(tile), walk.run()) {
         (Some(in_range), None) => over_what_is_held::expand(scope, walk, in_range),
         _ => walk,
     }

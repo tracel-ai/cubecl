@@ -78,7 +78,7 @@ fn copy_line_async<I2: Numeric, W: Size>(
     let run = s.item_run(coords);
     let width = W::value();
     let dst = &mut d[offset..offset + 1];
-    if comptime!(s.check) {
+    if comptime!(s.check()) {
         copy_async_checked(run, dst, comptime!(width as u32));
     } else {
         copy_async(run, dst, comptime!(width as u32));

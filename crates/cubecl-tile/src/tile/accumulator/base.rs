@@ -353,9 +353,9 @@ pub fn stage_accumulator<EA: Numeric>(
     lhs: &Tile,
 ) -> Tile {
     placed_accumulator::<EA>(
-        comptime!(walk.level.child(&walk.space).subspace(&dimensions)),
+        comptime!(walk.level().child(&walk.space()).subspace(&dimensions)),
         comptime!(walk.depth()),
-        comptime!(walk.parent.path.root_levels()),
+        comptime!(walk.parent().path().root_levels()),
         lhs,
     )
 }
@@ -368,9 +368,9 @@ pub fn held_factor_accumulator<EA: Numeric, E: Numeric>(
 ) -> Tile {
     let element = elem_type_of::<E>();
     kept_accumulator::<EA>(
-        comptime!(walk.level.child(&walk.space).subspace(&dimensions)),
+        comptime!(walk.level().child(&walk.space()).subspace(&dimensions)),
         comptime!(walk.depth()),
-        comptime!(walk.parent.path.root_levels()),
+        comptime!(walk.parent().path().root_levels()),
         lhs,
         comptime!(FragmentSource::Values(element)),
         comptime!(OpenedBy::HeldFactorAccumulator),

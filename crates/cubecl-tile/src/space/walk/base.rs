@@ -35,25 +35,25 @@ pub struct Walk {
     /// Whether the walk takes some of its steps alone ([`range`](Walk::range)).
     #[cube(comptime)]
     ranged: bool,
-    pub(crate) parent: Region,
+    parent: Region,
     #[cube(comptime)]
-    pub(crate) space: Space,
+    space: Space,
     #[cube(comptime)]
-    pub(crate) level: Level,
+    level: Level,
     /// How the level distributes each dimension of the space, in dimension order.
     #[cube(comptime)]
     distributes: Vec<DimensionDistribution>,
     /// Whether iterating this walk unrolls.
     #[cube(comptime)]
-    pub(crate) unroll: bool,
+    unroll: bool,
     /// The steps every instance takes and the most any takes, where the host knows both though
     /// not this instance's own: an unrolled walk writes the most out and guards the rest.
     #[cube(comptime)]
-    pub(crate) bounds: Option<(usize, usize)>,
+    bounds: Option<(usize, usize)>,
     /// The dimension this walk steps a run along ([`Region::walk_within`]), where it steps nothing
     /// else and in order: every region but the last then lies inside the run.
     #[cube(comptime)]
-    pub(crate) run: Option<Dimension>,
+    run: Option<Dimension>,
 }
 
 #[cube]
@@ -333,10 +333,10 @@ impl Walk {
     pub(crate) fn stage_owner(&self) -> comptime_type!(StageOwner) {
         comptime!(StageOwner::new(
             self.parent
-                .path
+                .path()
                 .scope()
                 .min(self.level.coverage().scope().unwrap_or(ComputeScope::Cube)),
-            self.parent.path.planes_per_cube(),
+            self.parent.path().planes_per_cube(),
             self.level.fillers(),
         ))
     }
@@ -631,7 +631,7 @@ impl Walk {
 
     /// The depth of the regions this walk hands out.
     pub(crate) fn depth(&self) -> usize {
-        self.parent.path.depth() + 1
+        self.parent.path().depth() + 1
     }
 }
 
@@ -679,7 +679,53 @@ impl WalkExpand {
     }
 
     pub(crate) fn depth(&self) -> usize {
-        self.parent.path.depth() + 1
+        self.parent.path().depth() + 1
+    }
+}
+
+#[cube]
+impl Walk {
+    pub(crate) fn level(&self) -> comptime_type!(Level) {
+        comptime!(self.level.clone())
+    }
+
+    pub(crate) fn parent(&self) -> &Region {
+        &self.parent
+    }
+}
+
+impl WalkExpand {
+    pub(crate) fn level(&self) -> &Level {
+        &self.level
+    }
+
+    pub(crate) fn parent(&self) -> &<Region as CubeType>::ExpandType {
+        &self.parent
+    }
+
+    pub(crate) fn run(&self) -> Option<Dimension> {
+        self.run
+    }
+
+    pub(crate) fn run_mut(&mut self) -> &mut Option<Dimension> {
+        &mut self.run
+    }
+
+    pub(crate) fn unroll(&self) -> bool {
+        self.unroll
+    }
+}
+
+#[cube]
+impl Walk {
+    pub(crate) fn space(&self) -> comptime_type!(Space) {
+        comptime!(self.space.clone())
+    }
+}
+
+impl WalkExpand {
+    pub(crate) fn space(&self) -> &Space {
+        &self.space
     }
 }
 

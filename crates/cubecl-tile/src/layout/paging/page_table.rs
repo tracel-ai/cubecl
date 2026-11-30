@@ -246,11 +246,7 @@ impl PageTable {
         }
         PageTable {
             list: self.list.clone(),
-            pin: PageEntry {
-                sequence,
-                column,
-                page,
-            },
+            pin: PageEntry::new(sequence, column, page),
             pin_start,
             bases,
             handed: self.handed.clone(),
@@ -272,8 +268,8 @@ impl PageTable {
     /// The page `column` of sequence `sequence` lists: `entry`'s where it names that cell, else
     /// the table's.
     fn page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
-        let mut page = entry.page;
-        if sequence != entry.sequence || column != entry.column {
+        let mut page = entry.page();
+        if sequence != entry.sequence() || column != entry.column() {
             page = self.list.lookup(sequence, column);
         }
         page
@@ -370,15 +366,15 @@ impl PageTable {
         let page_size = comptime!(self.list.page_size as u32);
         let mut sequences = RuntimeGeometry::new();
         #[unroll]
-        for pa in 0..pool.shape.len() {
+        for pa in 0..pool.shape().len() {
             let extent = if comptime!(pa == self.list.sequence_axis) {
                 self.list.sequences
             } else if comptime!(pa == self.list.position_axis) {
                 self.list.pages_per_sequence.times(page_size)
             } else {
-                pool.shape.at(pa)
+                pool.shape().at(pa)
             };
-            sequences.push(extent, pool.strides.at(pa));
+            sequences.push(extent, pool.strides().at(pa));
         }
         sequences
     }

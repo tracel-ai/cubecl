@@ -463,7 +463,7 @@ pub fn separable_boundaries(
 #[cube]
 pub fn factor_normalization(this: &Tile) -> comptime_type!(Option<Normalization>) {
     match &this.kind() {
-        TileKind::Procedural(data) => comptime!(data.normalization.clone()),
+        TileKind::Procedural(data) => comptime!(data.normalization().clone()),
         TileKind::Memory(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)

@@ -30,7 +30,7 @@ pub(super) fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
     let batch_extents = problem.block.batch_extents();
 
     let rhs_reader = rhs.nd_split::<ER, V>();
-    let rhs_check = comptime!(rhs_reader.view.check);
+    let rhs_check = comptime!(rhs_reader.view.check());
     let factors = problem
         .factors
         .expect("contract gather: the separable schedule needs a factorized lhs");

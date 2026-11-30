@@ -81,7 +81,7 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
 
     /// The underlying overhang-mask flag.
     pub(crate) fn check(&self) -> comptime_type!(bool) {
-        comptime!(self.values.check)
+        comptime!(self.values.check())
     }
 
     /// How these cells are shared across the plane's units. Past `Whole`,
