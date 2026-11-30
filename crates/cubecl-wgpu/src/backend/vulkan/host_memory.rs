@@ -22,6 +22,13 @@ use crate::compute::mem_manager::MAIN_STORAGE_USAGES;
 const HANDLE_TYPE: vk::ExternalMemoryHandleTypeFlags =
     vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
 
+// An import is read in place, so nothing copies or resolves into it, and wgpu-hal panics on a map
+// of a buffer it does not own.
+const DROPPED_USAGES: BufferUsages = BufferUsages::MAP_READ
+    .union(BufferUsages::MAP_WRITE)
+    .union(BufferUsages::COPY_DST)
+    .union(BufferUsages::QUERY_RESOLVE);
+
 /// Whether the device imports host memory, at the alignment every range has, as buffers of the
 /// main storage. `host` is the extension's properties, `None` when the device lacks it.
 pub fn supports_host_import(
@@ -31,7 +38,11 @@ pub fn supports_host_import(
 ) -> bool {
     host.is_some_and(|host| {
         host.min_imported_host_pointer_alignment <= HOST_MEMORY_ALIGNMENT_BYTES as u64
-    }) && imports_host_allocations(instance, phys_device, usage_flags(MAIN_STORAGE_USAGES))
+    }) && imports_host_allocations(
+        instance,
+        phys_device,
+        usage_flags(MAIN_STORAGE_USAGES - DROPPED_USAGES),
+    )
 }
 
 /// `host` as a buffer the device reads in place. The buffer holds `host`'s memory until wgpu
@@ -45,8 +56,7 @@ pub fn import_host_memory(
     host: &HostRange,
     usage: BufferUsages,
 ) -> Result<WgpuMemory, IoError> {
-    // wgpu-hal panics on a map of a buffer it does not own.
-    let usage = usage - (BufferUsages::MAP_READ | BufferUsages::MAP_WRITE);
+    let usage = usage - DROPPED_USAGES;
     import(wgpu_device, host, usage).map_err(|reason| IoError::HostMemoryRefused {
         reason: format!("{} bytes of host memory: {reason}", host.len()).into(),
         backtrace: BackTrace::capture(),
