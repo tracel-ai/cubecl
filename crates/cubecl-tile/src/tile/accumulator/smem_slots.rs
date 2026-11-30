@@ -83,6 +83,25 @@ pub fn smem_slots_accumulation<A: Numeric>(
 
 #[cube]
 impl<A: Numeric> SmemSlotsAccumulation<A> {
+    /// Drain `partial`, an accumulator over the whole box, into `writer`'s slot, the cube
+    /// synchronized after. Once every writer of the cube has, the sum is in
+    /// [`source`](SmemSlotsAccumulation::source).
+    pub fn drain(&self, partial: &Tile, writer: usize) {
+        partial.drained_into(&self.sink(writer));
+        sync_cube();
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemSlotsAccumulation<A> {
+    /// The tile the slots' sum is read from once every writer has written.
+    pub fn source(&self) -> &Tile {
+        &self.source
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemSlotsAccumulation<A> {
     /// The sink `writer` drains into: its own slot, each cell it is handed replaced.
     fn sink(&self, writer: usize) -> Tile {
         let space = comptime!(self.like.placement().space.clone());
@@ -111,14 +130,6 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             comptime!(Overhang::Masked),
         );
         sink.nested_like(&self.like)
-    }
-
-    /// Drain `partial`, an accumulator over the whole box, into `writer`'s slot, the cube
-    /// synchronized after. Once every writer of the cube has, the sum is in
-    /// [`source`](SmemSlotsAccumulation::source).
-    pub fn drain(&self, partial: &Tile, writer: usize) {
-        partial.drained_into(&self.sink(writer));
-        sync_cube();
     }
 
     /// Replace line `index` of the slot starting at `start` with `value`.
@@ -155,14 +166,6 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             line.insert(j, T::cast_from(sum));
         }
         line
-    }
-}
-
-#[cube]
-impl<A: Numeric> SmemSlotsAccumulation<A> {
-    /// The tile the slots' sum is read from once every writer has written.
-    pub fn source(&self) -> &Tile {
-        &self.source
     }
 }
 

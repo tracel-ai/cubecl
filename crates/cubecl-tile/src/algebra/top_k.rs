@@ -118,6 +118,37 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
         }
     }
 
+    /// `value`, read at `index`, kept in this list if it is among the `K` best, every step
+    /// comparing in the full order (value, then the lower index, NaN first): for values that
+    /// may be NaN, such as another list's. One walk, where [`insert`](Self::insert) has two,
+    /// so an unrolled combine stays half the size. A value the last kept slot beats on every
+    /// lane skips the walk.
+    pub fn insert_in_full_order(
+        &mut self,
+        value: Vector<E, N>,
+        index: Vector<u32, N>,
+        #[comptime] monoid: Monoid,
+    ) {
+        ordered_only(monoid);
+        let k = K::value();
+        let last = Indexed::<E, N> {
+            value: self.values[k - 1],
+            index: self.indices[k - 1],
+        };
+        let read = Indexed::<E, N> { value, index };
+        if any_lane::<N>(wins::<E, N>(read, last, monoid)) {
+            self.walk_in_full_order(
+                value,
+                index,
+                monoid,
+                comptime!(k * k <= TOP_K_UNROLL_BUDGET),
+            );
+        }
+    }
+}
+
+#[cube]
+impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     /// `value`, read at `index` and no NaN, walked down this list: each slot keeps the better
     /// of what it holds and what comes down, and passes the other on.
     ///
@@ -294,34 +325,6 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
             values,
             indices,
             k: comptime!(PhantomData),
-        }
-    }
-
-    /// `value`, read at `index`, kept in this list if it is among the `K` best, every step
-    /// comparing in the full order (value, then the lower index, NaN first): for values that
-    /// may be NaN, such as another list's. One walk, where [`insert`](Self::insert) has two,
-    /// so an unrolled combine stays half the size. A value the last kept slot beats on every
-    /// lane skips the walk.
-    pub fn insert_in_full_order(
-        &mut self,
-        value: Vector<E, N>,
-        index: Vector<u32, N>,
-        #[comptime] monoid: Monoid,
-    ) {
-        ordered_only(monoid);
-        let k = K::value();
-        let last = Indexed::<E, N> {
-            value: self.values[k - 1],
-            index: self.indices[k - 1],
-        };
-        let read = Indexed::<E, N> { value, index };
-        if any_lane::<N>(wins::<E, N>(read, last, monoid)) {
-            self.walk_in_full_order(
-                value,
-                index,
-                monoid,
-                comptime!(k * k <= TOP_K_UNROLL_BUDGET),
-            );
         }
     }
 

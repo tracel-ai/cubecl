@@ -37,7 +37,22 @@ impl CubeOrder {
             other => other,
         }
     }
+}
 
+#[cube]
+impl CubeOrder {
+    /// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
+    /// of `step_length` elements each; the last strip is ragged.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `step_length` is zero.
+    pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
+        swizzle(index, num_steps, step_length)
+    }
+}
+
+impl CubeOrder {
     /// Whether this order permutes anything.
     pub(crate) fn swizzles(self) -> bool {
         !matches!(self.canonicalize(), CubeOrder::RowMajor)
@@ -96,19 +111,6 @@ pub(crate) fn swizzle_ragged(
         width,
         strip_offset,
     )
-}
-
-#[cube]
-impl CubeOrder {
-    /// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
-    /// of `step_length` elements each; the last strip is ragged.
-    ///
-    /// # Panics
-    ///
-    /// As the kernel expands, where `step_length` is zero.
-    pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
-        swizzle(index, num_steps, step_length)
-    }
 }
 
 /// [`CubeOrder::swizzle`].

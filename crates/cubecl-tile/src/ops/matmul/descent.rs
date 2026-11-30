@@ -4,8 +4,8 @@
 use cubecl::prelude::*;
 
 use super::leaf::{Side, deep_load, memory};
-use crate::tile::navigation::witnessed_space;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
+use crate::tile::navigation::witnessed_space;
 use crate::*;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.

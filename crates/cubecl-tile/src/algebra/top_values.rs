@@ -71,7 +71,10 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
             }
         }
     }
+}
 
+#[cube]
+impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
     /// `value` walked down this list: each slot keeps the better of what it holds and what comes
     /// down, and passes the other on, picked before the slot is written as in `TopK`'s walk.
     fn walk(

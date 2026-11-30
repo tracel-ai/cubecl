@@ -40,25 +40,6 @@ pub struct Stages<T: CubeType> {
 
 #[cube]
 impl<T: CubeType> Stages<T> {
-    /// Wrap already-built slots over the operands they stage.
-    pub(crate) fn wrap(
-        slots: Sequence<Slot<T>>,
-        sources: T,
-        #[comptime] depth: usize,
-        #[comptime] fillers: usize,
-    ) -> Stages<T> {
-        comptime!(assert!(
-            depth > 0,
-            "Stages: a pipeline needs at least one slot"
-        ));
-        Stages::<T> {
-            slots,
-            sources,
-            depth,
-            fillers,
-        }
-    }
-
     /// What this plane does with the stages' slots; filler planes sit at the end of the cube.
     pub fn role(&self) -> Role {
         if comptime!(self.fillers == 0) {
@@ -78,73 +59,6 @@ impl<T: CubeType> Stages<T> {
 
 #[cube]
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
-    /// Build the `depth` slots staging `sources` into shared memory laid out as `storage`.
-    ///
-    /// `width` overrides the stage's line width; the operand must then be scalar and unpacked.
-    /// `decoded` is the element a stage whose fill decodes its operand holds, `f32` where `None`.
-    /// `contracted` is the Dimension a contraction sums the staged operands along, where the
-    /// caller states one.
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        walk: &Walk,
-        sources: &P,
-        #[comptime] storage: StageStorage,
-        #[comptime] width: Option<usize>,
-        #[comptime] contracted: Option<Dimension>,
-        #[comptime] depth: usize,
-        #[comptime] decoded: Option<ElemType>,
-    ) -> Stages<P> {
-        let operands = sources.operands();
-        let owner = walk.stage_owner();
-        let plan = comptime!(StagePlan::new(
-            &operands,
-            &walk.space(),
-            &walk.level(),
-            owner
-        ));
-        let spec = comptime!(StageSpec {
-            level: walk.level().clone(),
-            depth: walk.depth(),
-            storage,
-            width,
-            contracted,
-            decoded,
-            owner: plan.owner(),
-        });
-
-        // Every slot's barriers are declared before any slot's data: the barriers stay in use to
-        // the end, while the data is what `free` hands to what the kernel declares after the walk,
-        // which takes it only as one run.
-        let mut meetings = Sequence::<Meeting>::new();
-        #[unroll]
-        for _ in 0..depth {
-            meetings.push(Meeting::new(
-                plan.sync(),
-                plan.collective_full(),
-                plan.commits(),
-                plan.fences(),
-                plan.fillers(),
-            ));
-        }
-        // Later slots share buffers the first slot owns, so it is built first.
-        let first = sources.staged(sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
-        let mut slots = Sequence::<Slot<P>>::new();
-        #[unroll]
-        for slot in 0..depth {
-            let data = if comptime!(slot == FIRST_SLOT) {
-                first.clone()
-            } else {
-                sources.staged(&first, spec.clone(), plan.refills(slot))
-            };
-            slots.push(Slot::wrap(
-                data,
-                meetings.index(slot).clone(),
-                plan.refills(slot),
-            ));
-        }
-        Stages::wrap(slots, sources.clone(), depth, plan.fillers())
-    }
-
     /// Free the shared memory every slot holds, for what the kernel declares after it to take:
     /// once the walk is over, nothing reads a stage again. Every unit of the cube reaches it, and
     /// a cube barrier comes before any unit touches what is declared in its place, as
@@ -238,38 +152,6 @@ impl Stages<OperandPair> {
 }
 
 #[cube]
-impl Stages<OperandPair> {
-    /// The slots staging the operands `staged` names, `contracted` the Dimension a contraction
-    /// sums them along where the caller states one.
-    #[allow(clippy::too_many_arguments)]
-    fn pair(
-        walk: &Walk,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] staged: StagedOperands,
-        #[comptime] contracted: Option<Dimension>,
-        #[comptime] storage: StageStorage,
-        #[comptime] depth: usize,
-        #[comptime] decoded: Option<ElemType>,
-    ) -> Stages<OperandPair> {
-        let sources = OperandPair {
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            staged,
-        };
-        Stages::new(
-            walk,
-            &sources,
-            storage,
-            comptime!(None),
-            contracted,
-            depth,
-            decoded,
-        )
-    }
-}
-
-#[cube]
 impl Stages<Tile> {
     /// [`smem`](Stages::smem) for the sole operand `input`.
     pub fn smem_single(
@@ -300,6 +182,188 @@ impl Stages<Tile> {
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<Tile> {
         Stages::new(walk, input, storage, width, comptime!(None), depth, decoded)
+    }
+}
+
+#[cube]
+impl Stages<OperandPair> {
+    /// Whether `prefetched` holds the next stage in registers; false in the
+    /// cases [`Prefetch::InRegisters`] lists.
+    pub fn prefetches_in_registers(&self) -> comptime_type!(bool) {
+        let fills = self.fills_through_registers();
+        comptime!(fills && self.depth <= 2)
+    }
+}
+
+// `consume` is spelled per payload shape, as [`Slot::consume`] is.
+impl Stages<OperandPair> {
+    /// Consume slot `slot`, filled for `region`: one step of a [`Compute`](Role::Compute) plane's
+    /// walk.
+    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile, &Tile)) {
+        unexpanded!()
+    }
+}
+
+impl Stages<Tile> {
+    /// [`consume`](Stages::consume) for the sole operand.
+    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile)) {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl Stages<OperandPair> {
+    /// A compute plane's side of `walk`, whose stages the filling planes fill by TMA: each stage
+    /// issued through `stage`, and its slot freed only once what it issued completes. That is a
+    /// stage later, so the reads of the previous stage run on beside the ones just issued, where
+    /// the ring holds more than one slot; a ring of one waits for them at once.
+    pub fn consume_async<S: AsyncStage>(&mut self, walk: &Walk, stage: &S) {
+        async_stage::consume_async::<S>(self, walk, stage)
+    }
+}
+
+impl<T: CubeType> Stages<T> {
+    /// Walk `walk`'s regions, filling slots from the stages' sources and `compute` consuming each
+    /// through [`consume`](Slot::consume).
+    pub fn pipelined<F>(&mut self, _walk: Walk, _compute: F)
+    where
+        F: FnMut(&mut Slot<T>, &Region),
+    {
+        unexpanded!()
+    }
+}
+
+impl Stages<OperandPair> {
+    /// Walk `walk`'s stages with the schedule `prefetch` selects.
+    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
+    where
+        F: FnMut(&mut Slot<OperandPair>, &Region),
+    {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl<T: CubeType> Stages<T> {
+    /// Wrap already-built slots over the operands they stage.
+    pub(crate) fn wrap(
+        slots: Sequence<Slot<T>>,
+        sources: T,
+        #[comptime] depth: usize,
+        #[comptime] fillers: usize,
+    ) -> Stages<T> {
+        comptime!(assert!(
+            depth > 0,
+            "Stages: a pipeline needs at least one slot"
+        ));
+        Stages::<T> {
+            slots,
+            sources,
+            depth,
+            fillers,
+        }
+    }
+}
+
+#[cube]
+impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
+    /// Build the `depth` slots staging `sources` into shared memory laid out as `storage`.
+    ///
+    /// `width` overrides the stage's line width; the operand must then be scalar and unpacked.
+    /// `decoded` is the element a stage whose fill decodes its operand holds, `f32` where `None`.
+    /// `contracted` is the Dimension a contraction sums the staged operands along, where the
+    /// caller states one.
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        walk: &Walk,
+        sources: &P,
+        #[comptime] storage: StageStorage,
+        #[comptime] width: Option<usize>,
+        #[comptime] contracted: Option<Dimension>,
+        #[comptime] depth: usize,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Stages<P> {
+        let operands = sources.operands();
+        let owner = walk.stage_owner();
+        let plan = comptime!(StagePlan::new(
+            &operands,
+            &walk.space(),
+            &walk.level(),
+            owner
+        ));
+        let spec = comptime!(StageSpec {
+            level: walk.level().clone(),
+            depth: walk.depth(),
+            storage,
+            width,
+            contracted,
+            decoded,
+            owner: plan.owner(),
+        });
+
+        // Every slot's barriers are declared before any slot's data: the barriers stay in use to
+        // the end, while the data is what `free` hands to what the kernel declares after the walk,
+        // which takes it only as one run.
+        let mut meetings = Sequence::<Meeting>::new();
+        #[unroll]
+        for _ in 0..depth {
+            meetings.push(Meeting::new(
+                plan.sync(),
+                plan.collective_full(),
+                plan.commits(),
+                plan.fences(),
+                plan.fillers(),
+            ));
+        }
+        // Later slots share buffers the first slot owns, so it is built first.
+        let first = sources.staged(sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
+        let mut slots = Sequence::<Slot<P>>::new();
+        #[unroll]
+        for slot in 0..depth {
+            let data = if comptime!(slot == FIRST_SLOT) {
+                first.clone()
+            } else {
+                sources.staged(&first, spec.clone(), plan.refills(slot))
+            };
+            slots.push(Slot::wrap(
+                data,
+                meetings.index(slot).clone(),
+                plan.refills(slot),
+            ));
+        }
+        Stages::wrap(slots, sources.clone(), depth, plan.fillers())
+    }
+}
+
+#[cube]
+impl Stages<OperandPair> {
+    /// The slots staging the operands `staged` names, `contracted` the Dimension a contraction
+    /// sums them along where the caller states one.
+    #[allow(clippy::too_many_arguments)]
+    fn pair(
+        walk: &Walk,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] staged: StagedOperands,
+        #[comptime] contracted: Option<Dimension>,
+        #[comptime] storage: StageStorage,
+        #[comptime] depth: usize,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Stages<OperandPair> {
+        let sources = OperandPair {
+            lhs: lhs.clone(),
+            rhs: rhs.clone(),
+            staged,
+        };
+        Stages::new(
+            walk,
+            &sources,
+            storage,
+            comptime!(None),
+            contracted,
+            depth,
+            decoded,
+        )
     }
 }
 
@@ -505,13 +569,6 @@ fn register_store<T: Numeric, W: Size>(
 
 #[cube]
 impl Stages<OperandPair> {
-    /// Whether `prefetched` holds the next stage in registers; false in the
-    /// cases [`Prefetch::InRegisters`] lists.
-    pub fn prefetches_in_registers(&self) -> comptime_type!(bool) {
-        let fills = self.fills_through_registers();
-        comptime!(fills && self.depth <= 2)
-    }
-
     /// Whether every unit can hold its share of both operands' fill of a slot in registers
     /// between the fill's loads and its stores: the cases [`Prefetch::InRegisters`] lists, but
     /// for the depth.
@@ -656,15 +713,6 @@ impl Stages<OperandPair> {
     }
 }
 
-// `consume` is spelled per payload shape, as [`Slot::consume`] is.
-impl Stages<OperandPair> {
-    /// Consume slot `slot`, filled for `region`: one step of a [`Compute`](Role::Compute) plane's
-    /// walk.
-    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile, &Tile)) {
-        unexpanded!()
-    }
-}
-
 impl<T: CubeType> StagesExpand<T>
 where
     StagesExpand<T>: StagesFill,
@@ -674,6 +722,50 @@ where
         F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
     {
         schedule::expand_pipelined::<T, F>(self, scope, walk, compute)
+    }
+}
+
+impl StagesExpand<OperandPair> {
+    pub fn __expand_consume_method<F>(
+        &mut self,
+        scope: &Scope,
+        slot: usize,
+        region: &RegionExpand,
+        compute: F,
+    ) where
+        F: FnOnce(&Scope, &TileExpand, &TileExpand),
+    {
+        self.placed_slot(scope, slot, region)
+            .__expand_consume_method(scope, compute);
+    }
+}
+
+impl StagesExpand<OperandPair> {
+    pub fn __expand_walk_method<F>(
+        &mut self,
+        scope: &Scope,
+        walk: WalkExpand,
+        prefetch: Prefetch,
+        compute: F,
+    ) where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        schedule::expand_walk::<F>(self, scope, walk, prefetch, compute)
+    }
+}
+
+impl StagesExpand<Tile> {
+    pub fn __expand_consume_method<F>(
+        &mut self,
+        scope: &Scope,
+        slot: usize,
+        region: &RegionExpand,
+        compute: F,
+    ) where
+        F: FnOnce(&Scope, &TileExpand),
+    {
+        self.placed_slot(scope, slot, region)
+            .__expand_consume_method(scope, compute);
     }
 }
 
@@ -693,74 +785,6 @@ where
 }
 
 impl StagesExpand<OperandPair> {
-    pub fn __expand_consume_method<F>(
-        &mut self,
-        scope: &Scope,
-        slot: usize,
-        region: &RegionExpand,
-        compute: F,
-    ) where
-        F: FnOnce(&Scope, &TileExpand, &TileExpand),
-    {
-        self.placed_slot(scope, slot, region)
-            .__expand_consume_method(scope, compute);
-    }
-}
-
-impl Stages<Tile> {
-    /// [`consume`](Stages::consume) for the sole operand.
-    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile)) {
-        unexpanded!()
-    }
-}
-
-#[cube]
-impl Stages<OperandPair> {
-    /// A compute plane's side of `walk`, whose stages the filling planes fill by TMA: each stage
-    /// issued through `stage`, and its slot freed only once what it issued completes. That is a
-    /// stage later, so the reads of the previous stage run on beside the ones just issued, where
-    /// the ring holds more than one slot; a ring of one waits for them at once.
-    pub fn consume_async<S: AsyncStage>(&mut self, walk: &Walk, stage: &S) {
-        async_stage::consume_async::<S>(self, walk, stage)
-    }
-}
-
-impl<T: CubeType> Stages<T> {
-    /// Walk `walk`'s regions, filling slots from the stages' sources and `compute` consuming each
-    /// through [`consume`](Slot::consume).
-    pub fn pipelined<F>(&mut self, _walk: Walk, _compute: F)
-    where
-        F: FnMut(&mut Slot<T>, &Region),
-    {
-        unexpanded!()
-    }
-}
-
-impl Stages<OperandPair> {
-    /// Walk `walk`'s stages with the schedule `prefetch` selects.
-    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
-    where
-        F: FnMut(&mut Slot<OperandPair>, &Region),
-    {
-        unexpanded!()
-    }
-}
-
-impl StagesExpand<OperandPair> {
-    pub fn __expand_walk_method<F>(
-        &mut self,
-        scope: &Scope,
-        walk: WalkExpand,
-        prefetch: Prefetch,
-        compute: F,
-    ) where
-        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-    {
-        schedule::expand_walk::<F>(self, scope, walk, prefetch, compute)
-    }
-}
-
-impl StagesExpand<OperandPair> {
     /// [`pipelined`](Stages::pipelined) with the next region's loads held in registers across the
     /// current contraction: [`Prefetch::InRegisters`].
     ///
@@ -775,21 +799,6 @@ impl StagesExpand<OperandPair> {
         F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
     {
         schedule::expand_prefetched::<F>(self, scope, walk, compute)
-    }
-}
-
-impl StagesExpand<Tile> {
-    pub fn __expand_consume_method<F>(
-        &mut self,
-        scope: &Scope,
-        slot: usize,
-        region: &RegionExpand,
-        compute: F,
-    ) where
-        F: FnOnce(&Scope, &TileExpand),
-    {
-        self.placed_slot(scope, slot, region)
-            .__expand_consume_method(scope, compute);
     }
 }
 

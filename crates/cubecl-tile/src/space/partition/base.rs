@@ -29,11 +29,6 @@ impl PartitioningExpand {
     pub fn space(&self) -> Space {
         self.space.clone()
     }
-
-    /// The space these levels cut, as a kernel reads it.
-    pub(crate) fn __expand_space_method(&self, _scope: &Scope) -> &crate::space::base::SpaceExpand {
-        &self.space
-    }
 }
 
 /// The comptime reads of a partitioning a kernel is handed.
@@ -41,6 +36,13 @@ impl PartitioningExpand {
     /// The levels, outermost first.
     pub fn levels(&self) -> &[Level] {
         &self.levels
+    }
+}
+
+impl PartitioningExpand {
+    /// The space these levels cut, as a kernel reads it.
+    pub(crate) fn __expand_space_method(&self, _scope: &Scope) -> &crate::space::base::SpaceExpand {
+        &self.space
     }
 }
 
@@ -58,14 +60,6 @@ impl Partitioning {
 
 #[cube]
 impl Partitioning {
-    /// `space` cut by `levels`, as a kernel builds one it was not handed.
-    pub(crate) fn from_parts(space: Space, #[comptime] levels: Vec<Level>) -> Partitioning {
-        Partitioning { space, levels }
-    }
-}
-
-#[cube]
-impl Partitioning {
     /// The regions of the first level: what `for cube in space` iterates.
     pub fn walk(&self) -> Walk {
         Region::root(self).walk()
@@ -74,51 +68,6 @@ impl Partitioning {
     /// The regions of `level` over this space, a level of the kernel's own.
     pub fn over(&self, #[comptime] level: &Level) -> Walk {
         Walk::of(&self.space, level.clone(), Region::root(self))
-    }
-}
-
-/// Host-side stand-in for `for plane in space`; never runs.
-impl IntoIterator for Partitioning {
-    type Item = Region;
-    type IntoIter = std::vec::IntoIter<Region>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        unexpanded!()
-    }
-}
-
-impl IntoIterator for &Partitioning {
-    type Item = Region;
-    type IntoIter = std::vec::IntoIter<Region>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        unexpanded!()
-    }
-}
-
-/// `for region in partitioning` iterates its first level.
-impl Iterable for PartitioningExpand {
-    type Item = RegionExpand;
-
-    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        RegionExpand::__expand_root(scope, &self).expand(scope, body)
-    }
-
-    fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        RegionExpand::__expand_root(scope, &self).expand_unroll(scope, body)
-    }
-}
-
-/// `for cube in &space`: the same, leaving `space` to the body.
-impl Iterable for &PartitioningExpand {
-    type Item = RegionExpand;
-
-    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        RegionExpand::__expand_root(scope, self).expand(scope, body)
-    }
-
-    fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        RegionExpand::__expand_root(scope, self).expand_unroll(scope, body)
     }
 }
 
@@ -233,35 +182,6 @@ impl Partitioning {
         false
     }
 
-    /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
-    /// order.
-    ///
-    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
-    /// asked dimension by dimension would cut the space down through every level once per
-    /// dimension, and a launch asks this of every operand it binds, on every call.
-    pub(crate) fn overhanging(&self) -> Vec<Dimension> {
-        let dimensions: Vec<Dimension> = self.space.dimensions().collect();
-        for &dimension in &dimensions {
-            assert!(
-                !self.space.is_dynamic(dimension),
-                "Partitioning::overhanging: dimension {dimension:?} is Dynamic; ask the concrete space"
-            );
-        }
-        let mut overhanging = vec![false; dimensions.len()];
-        let mut space = self.space.clone();
-        for level in &self.levels {
-            for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
-                *hangs |= level.overhangs(&space, dimension);
-            }
-            space = level.child(&space);
-        }
-        dimensions
-            .into_iter()
-            .zip(overhanging)
-            .filter_map(|(dimension, hangs)| hangs.then_some(dimension))
-            .collect()
-    }
-
     /// The one level distributed over `scope`'s workers, if any.
     pub fn level_distributed(&self, scope: ComputeScope) -> Option<&Level> {
         let coverage = Coverage::Distribute(scope);
@@ -293,6 +213,167 @@ impl Partitioning {
             }
         }
         held.unwrap_or_else(|| panic!("Partitioning::box_of: no level distributes over {scope:?}"))
+    }
+
+    /// The cube grid these levels distribute to.
+    pub fn cube_count(&self) -> CubeCount {
+        if let Some(order) = self.levels.first().and_then(Level::launch_order) {
+            let (x, y) = order.grid(&self.levels[0], &self.space);
+            return CubeCount::Static(x as u32, y as u32, 1);
+        }
+        CubeCount::Static(
+            self.cube_instances(CubeAxis::X),
+            self.cube_instances(CubeAxis::Y),
+            self.cube_instances(CubeAxis::Z),
+        )
+    }
+
+    /// Planes one cube holds: the levels' plane cuts, each plane group's planes, plus any that
+    /// only fill; where the planes or units span the launch, the cubes their order groups them in.
+    pub fn planes_per_cube(&self) -> u32 {
+        if let Some(order) = self.levels.first().and_then(Level::plane_order) {
+            return order.planes_per_cube() as u32;
+        }
+        if let Some(cube) = self.unit_cube() {
+            return cube.planes as u32;
+        }
+        // `Levels` deals plane groups by one level, beside no plane level.
+        let grouped = self.levels.iter().find_map(|level| {
+            let scope = level.coverage().scope()?;
+            let planes = scope.planes().filter(|_| scope != ComputeScope::Plane)?;
+            Some(self.instances(level.coverage()) * planes as u32)
+        });
+        grouped.unwrap_or_else(|| self.instances(Coverage::Distribute(ComputeScope::Plane)))
+            + self.fillers()
+    }
+
+    /// Planes the cube holds that fill a walk's stages and take no tile
+    /// ([`Levels::filled_by`](crate::Levels::filled_by)).
+    pub fn fillers(&self) -> u32 {
+        self.levels.iter().map(|level| level.fillers() as u32).sum()
+    }
+
+    /// Units one instance holds; `1` where no level cuts to units or they take tiles in turns.
+    pub fn units(&self) -> u32 {
+        self.instances(Coverage::Distribute(ComputeScope::Unit))
+    }
+
+    /// The cube this partitioning asks for at `plane_size`; where the units span the launch, the
+    /// cube they are grouped in, whatever `plane_size`.
+    pub fn cube_dim(&self, plane_size: u32) -> CubeDim {
+        match self.unit_cube() {
+            Some(cube) => CubeDim::new_2d(cube.plane_width as u32, cube.planes as u32),
+            None => CubeDim::new_2d(plane_size, self.planes_per_cube()),
+        }
+    }
+}
+
+impl Partitioning {
+    /// The arrival counters a [`LastArrival`] under this partitioning counts its runs in through:
+    /// one `u32` a box of its shared cube level, holding zero.
+    pub fn arrival_counters(&self) -> usize {
+        last_arrival::arrival_counters(self)
+    }
+
+    /// The shape of a [`LastArrival`]'s slots for an output over `dimensions`, in that order: two
+    /// cube boxes a run of the shared cube level, stacked along the first of `dimensions`.
+    ///
+    /// # Panics
+    ///
+    /// Where the outermost level shares no grid, or does not cut the first of `dimensions` by a
+    /// stated tile.
+    pub fn arrival_slots(&self, dimensions: &[Dimension]) -> cubecl::zspace::Shape {
+        last_arrival::arrival_slots(self, dimensions)
+    }
+
+    /// The turn counters a [`Relay`] under this partitioning passes its boxes on through: one
+    /// `u32` a cube, holding zero.
+    pub fn relay_counters(&self) -> usize {
+        relay::relay_counters(self)
+    }
+}
+
+#[cube]
+impl Partitioning {
+    /// `space` cut by `levels`, as a kernel builds one it was not handed.
+    pub(crate) fn from_parts(space: Space, #[comptime] levels: Vec<Level>) -> Partitioning {
+        Partitioning { space, levels }
+    }
+}
+
+/// Host-side stand-in for `for plane in space`; never runs.
+impl IntoIterator for Partitioning {
+    type Item = Region;
+    type IntoIter = std::vec::IntoIter<Region>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        unexpanded!()
+    }
+}
+
+impl IntoIterator for &Partitioning {
+    type Item = Region;
+    type IntoIter = std::vec::IntoIter<Region>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        unexpanded!()
+    }
+}
+
+/// `for region in partitioning` iterates its first level.
+impl Iterable for PartitioningExpand {
+    type Item = RegionExpand;
+
+    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        RegionExpand::__expand_root(scope, &self).expand(scope, body)
+    }
+
+    fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        RegionExpand::__expand_root(scope, &self).expand_unroll(scope, body)
+    }
+}
+
+/// `for cube in &space`: the same, leaving `space` to the body.
+impl Iterable for &PartitioningExpand {
+    type Item = RegionExpand;
+
+    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        RegionExpand::__expand_root(scope, self).expand(scope, body)
+    }
+
+    fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        RegionExpand::__expand_root(scope, self).expand_unroll(scope, body)
+    }
+}
+
+impl Partitioning {
+    /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
+    /// order.
+    ///
+    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
+    /// asked dimension by dimension would cut the space down through every level once per
+    /// dimension, and a launch asks this of every operand it binds, on every call.
+    pub(crate) fn overhanging(&self) -> Vec<Dimension> {
+        let dimensions: Vec<Dimension> = self.space.dimensions().collect();
+        for &dimension in &dimensions {
+            assert!(
+                !self.space.is_dynamic(dimension),
+                "Partitioning::overhanging: dimension {dimension:?} is Dynamic; ask the concrete space"
+            );
+        }
+        let mut overhanging = vec![false; dimensions.len()];
+        let mut space = self.space.clone();
+        for level in &self.levels {
+            for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
+                *hangs |= level.overhangs(&space, dimension);
+            }
+            space = level.child(&space);
+        }
+        dimensions
+            .into_iter()
+            .zip(overhanging)
+            .filter_map(|(dimension, hangs)| hangs.then_some(dimension))
+            .collect()
     }
 
     /// Instances `coverage` distributes the space to.
@@ -355,86 +436,9 @@ impl Partitioning {
         total
     }
 
-    /// The cube grid these levels distribute to.
-    pub fn cube_count(&self) -> CubeCount {
-        if let Some(order) = self.levels.first().and_then(Level::launch_order) {
-            let (x, y) = order.grid(&self.levels[0], &self.space);
-            return CubeCount::Static(x as u32, y as u32, 1);
-        }
-        CubeCount::Static(
-            self.cube_instances(CubeAxis::X),
-            self.cube_instances(CubeAxis::Y),
-            self.cube_instances(CubeAxis::Z),
-        )
-    }
-
-    /// Planes one cube holds: the levels' plane cuts, each plane group's planes, plus any that
-    /// only fill; where the planes or units span the launch, the cubes their order groups them in.
-    pub fn planes_per_cube(&self) -> u32 {
-        if let Some(order) = self.levels.first().and_then(Level::plane_order) {
-            return order.planes_per_cube() as u32;
-        }
-        if let Some(cube) = self.unit_cube() {
-            return cube.planes as u32;
-        }
-        // `Levels` deals plane groups by one level, beside no plane level.
-        let grouped = self.levels.iter().find_map(|level| {
-            let scope = level.coverage().scope()?;
-            let planes = scope.planes().filter(|_| scope != ComputeScope::Plane)?;
-            Some(self.instances(level.coverage()) * planes as u32)
-        });
-        grouped.unwrap_or_else(|| self.instances(Coverage::Distribute(ComputeScope::Plane)))
-            + self.fillers()
-    }
-
-    /// Planes the cube holds that fill a walk's stages and take no tile
-    /// ([`Levels::filled_by`](crate::Levels::filled_by)).
-    pub fn fillers(&self) -> u32 {
-        self.levels.iter().map(|level| level.fillers() as u32).sum()
-    }
-
-    /// Units one instance holds; `1` where no level cuts to units or they take tiles in turns.
-    pub fn units(&self) -> u32 {
-        self.instances(Coverage::Distribute(ComputeScope::Unit))
-    }
-
-    /// The cube this partitioning asks for at `plane_size`; where the units span the launch, the
-    /// cube they are grouped in, whatever `plane_size`.
-    pub fn cube_dim(&self, plane_size: u32) -> CubeDim {
-        match self.unit_cube() {
-            Some(cube) => CubeDim::new_2d(cube.plane_width as u32, cube.planes as u32),
-            None => CubeDim::new_2d(plane_size, self.planes_per_cube()),
-        }
-    }
-
     /// The cubes the launch's units are grouped in, where a unit level spans the launch.
     pub(crate) fn unit_cube(&self) -> Option<UnitCube> {
         self.levels.first().and_then(Level::unit_cube)
-    }
-}
-
-impl Partitioning {
-    /// The arrival counters a [`LastArrival`] under this partitioning counts its runs in through:
-    /// one `u32` a box of its shared cube level, holding zero.
-    pub fn arrival_counters(&self) -> usize {
-        last_arrival::arrival_counters(self)
-    }
-
-    /// The shape of a [`LastArrival`]'s slots for an output over `dimensions`, in that order: two
-    /// cube boxes a run of the shared cube level, stacked along the first of `dimensions`.
-    ///
-    /// # Panics
-    ///
-    /// Where the outermost level shares no grid, or does not cut the first of `dimensions` by a
-    /// stated tile.
-    pub fn arrival_slots(&self, dimensions: &[Dimension]) -> cubecl::zspace::Shape {
-        last_arrival::arrival_slots(self, dimensions)
-    }
-
-    /// The turn counters a [`Relay`] under this partitioning passes its boxes on through: one
-    /// `u32` a cube, holding zero.
-    pub fn relay_counters(&self) -> usize {
-        relay::relay_counters(self)
     }
 }
 

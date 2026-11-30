@@ -291,6 +291,49 @@ impl PhysicalAxisMap {
         self
     }
 
+    /// The same combination divided by `divisor`, floored; a divisor every coefficient cancels
+    /// is reduced away.
+    pub fn over(mut self, divisor: impl Into<Divisor>) -> Self {
+        let divisor = divisor.into();
+        assert!(
+            divisor.bound() > 0,
+            "PhysicalAxisMap::over: a divisor of 0 does not map anywhere"
+        );
+        assert!(
+            self.divisor.is_unit(),
+            "PhysicalAxisMap::over: this map already divides by {:?}; state the whole divisor once",
+            self.divisor
+        );
+        assert!(
+            divisor.is_unit() || !self.has_negative_scale(),
+            "PhysicalAxisMap::over: a negative coefficient under a division floors the wrong way \
+             and is refused"
+        );
+        assert!(
+            divisor.is_unit() || self.digit_dimension().is_none(),
+            "PhysicalAxisMap::over: a digit under a division is refused"
+        );
+        self.divisor = divisor;
+        self.composition = Composition::Overlapping;
+        self.reduced()
+    }
+
+    /// The offset of this physical axis.
+    pub fn offset(&self) -> Offset {
+        self.offset
+    }
+
+    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
+    /// dynamic.
+    pub fn scale(&self, dimension: Dimension) -> isize {
+        self.terms
+            .iter()
+            .find(|t| t.dimension == dimension)
+            .map_or(0, |t| t.scale.get())
+    }
+}
+
+impl PhysicalAxisMap {
     /// The same map with each term on a dimension of `fold` read as its digit of `into`
     /// ([`Projection::folded`](crate::Projection::folded)), `fold` outermost first.
     pub(crate) fn folded(mut self, into: Dimension, fold: &[(Dimension, usize)]) -> Self {
@@ -333,33 +376,6 @@ impl PhysicalAxisMap {
             self.composition = Composition::Overlapping;
         }
         self
-    }
-
-    /// The same combination divided by `divisor`, floored; a divisor every coefficient cancels
-    /// is reduced away.
-    pub fn over(mut self, divisor: impl Into<Divisor>) -> Self {
-        let divisor = divisor.into();
-        assert!(
-            divisor.bound() > 0,
-            "PhysicalAxisMap::over: a divisor of 0 does not map anywhere"
-        );
-        assert!(
-            self.divisor.is_unit(),
-            "PhysicalAxisMap::over: this map already divides by {:?}; state the whole divisor once",
-            self.divisor
-        );
-        assert!(
-            divisor.is_unit() || !self.has_negative_scale(),
-            "PhysicalAxisMap::over: a negative coefficient under a division floors the wrong way \
-             and is refused"
-        );
-        assert!(
-            divisor.is_unit() || self.digit_dimension().is_none(),
-            "PhysicalAxisMap::over: a digit under a division is refused"
-        );
-        self.divisor = divisor;
-        self.composition = Composition::Overlapping;
-        self.reduced()
     }
 
     /// The same mapping without a divisor, when every static coefficient is divisible by it.
@@ -433,11 +449,6 @@ impl PhysicalAxisMap {
                 .map(|t| (t.dimension, t.scale.bound()))
                 .collect(),
         }
-    }
-
-    /// The offset of this physical axis.
-    pub fn offset(&self) -> Offset {
-        self.offset
     }
 
     /// The divisor, [`Static(1)`](Divisor::Static) unless [`over`](Self::over) made it rational.
@@ -525,15 +536,6 @@ impl PhysicalAxisMap {
     /// Whether `dimension` addresses this physical axis at all.
     pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
         self.terms.iter().any(|t| t.dimension == dimension)
-    }
-
-    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
-    /// dynamic.
-    pub fn scale(&self, dimension: Dimension) -> isize {
-        self.terms
-            .iter()
-            .find(|t| t.dimension == dimension)
-            .map_or(0, |t| t.scale.get())
     }
 
     /// The one [`Dimension`] this map is the identity of, `None` otherwise.

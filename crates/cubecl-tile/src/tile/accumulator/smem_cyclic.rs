@@ -90,6 +90,38 @@ pub fn smem_cyclic_accumulation<A: Numeric>(
 
 #[cube]
 impl<A: Numeric> SmemCyclicAccumulation<A> {
+    /// Drain `partial`, an accumulator over one `window` of the box, as a kernel that walks its
+    /// planes itself holds one, every round of the schedule, the cube synchronized after each: each
+    /// unit lands its plane's fragments of the round's chunk as `writer`, its plane's place among
+    /// the writers. Once every writer of the cube has, the sum is in
+    /// [`source`](SmemCyclicAccumulation::source).
+    #[doc(hidden)] // Public for its test only.
+    pub fn drain_at(&self, partial: &Tile, window: &Region, writer: usize) {
+        let define!(Served) = partial.element();
+        let partial = partial.with_scales_applied();
+        #[unroll]
+        for round in 0..self.writers {
+            let turn = (writer + round) % comptime!(self.writers);
+            partial.drained_chunk_into::<Served, A>(
+                &self.sink(round).at(window),
+                turn,
+                comptime!(self.writers),
+            );
+            sync_cube();
+        }
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemCyclicAccumulation<A> {
+    /// The tile the sum is read from once every writer has written.
+    pub fn source(&self) -> &Tile {
+        &self.source
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// The sink every writer drains into in `round`: it replaces each cell it is handed in round
     /// zero and adds into it after.
     fn sink(&self, round: usize) -> Tile {
@@ -118,35 +150,6 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
             comptime!(Overhang::Masked),
         );
         sink.nested_like(&self.like)
-    }
-
-    /// Drain `partial`, an accumulator over one `window` of the box, as a kernel that walks its
-    /// planes itself holds one, every round of the schedule, the cube synchronized after each: each
-    /// unit lands its plane's fragments of the round's chunk as `writer`, its plane's place among
-    /// the writers. Once every writer of the cube has, the sum is in
-    /// [`source`](SmemCyclicAccumulation::source).
-    #[doc(hidden)] // Public for its test only.
-    pub fn drain_at(&self, partial: &Tile, window: &Region, writer: usize) {
-        let define!(Served) = partial.element();
-        let partial = partial.with_scales_applied();
-        #[unroll]
-        for round in 0..self.writers {
-            let turn = (writer + round) % comptime!(self.writers);
-            partial.drained_chunk_into::<Served, A>(
-                &self.sink(round).at(window),
-                turn,
-                comptime!(self.writers),
-            );
-            sync_cube();
-        }
-    }
-}
-
-#[cube]
-impl<A: Numeric> SmemCyclicAccumulation<A> {
-    /// The tile the sum is read from once every writer has written.
-    pub fn source(&self) -> &Tile {
-        &self.source
     }
 }
 

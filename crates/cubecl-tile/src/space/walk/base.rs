@@ -58,6 +58,138 @@ pub struct Walk {
 
 #[cube]
 impl Walk {
+    /// This walk taking one step along `dimension`, at the coordinate `coord`, counted in the
+    /// level's tiles; a coordinate past the last takes the last.
+    ///
+    /// # Assumptions
+    ///
+    /// - `dimension` is a dimension of this walk's space.
+    ///
+    /// # Panics
+    ///
+    /// - Where `dimension` is not one of this walk's space, as the kernel expands.
+    pub fn routed(self, #[comptime] dimension: Dimension, coord: usize) -> Walk {
+        let rank = comptime!(self.space.rank());
+        let at = comptime!(self.space.position(dimension));
+        comptime!(assert!(
+            self.space.contains(dimension),
+            "Walk::routed: {dimension:?} is not a dimension of this walk's space, so it has no \
+             coordinate to state"
+        ));
+
+        let mut counts = Coords::<usize>::new();
+        let mut route = Coords::<u32>::new();
+        #[unroll]
+        for p in 0..rank {
+            // Clamped: a data-derived coordinate may be out of range, and a panic here goes unseen.
+            if p == at {
+                // The dimension's own tiles, not `counts`, which is this instance's share.
+                let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
+                counts.push(1usize);
+                route.push(coord.min_with(last).cast::<u32>());
+            } else {
+                counts.push(self.counts.at(p));
+                route.push(self.route.at(p));
+            }
+        }
+        let steps = counts.product(comptime!((0..rank).collect::<Vec<_>>()));
+
+        Walk {
+            tiles: self.tiles,
+            counts,
+            positions: self.positions,
+            scales: self.scales,
+            route,
+            routed_at: comptime!({
+                let mut routed_at = self.routed_at.clone();
+                routed_at.push(at);
+                routed_at
+            }),
+            base: self.base,
+            steps,
+            ranged: comptime!(self.ranged),
+            parent: self.parent,
+            distributes: comptime!(self.distributes.clone()),
+            space: comptime!(self.space.clone()),
+            level: comptime!(self.level.clone()),
+            unroll: comptime!(self.unroll),
+            bounds: comptime!(None),
+            run: comptime!(self.run),
+        }
+    }
+
+    /// The region count.
+    pub fn total(&self) -> usize {
+        self.steps
+    }
+
+    /// This instance's place among the workers the level deals `dimension` to, `0` for a walked
+    /// dimension: which plane of those taking `dimension` in runs, where the tiles a worker walks
+    /// no longer name it.
+    pub fn position(&self, #[comptime] dimension: Dimension) -> usize {
+        self.positions.at(comptime!(self.space.position(dimension)))
+    }
+
+    /// The `i`-th region of the walk.
+    pub fn region(&self, i: usize) -> Region {
+        let idx = self.base.plus(i);
+        self.parent.below(self.resolve(idx), &self.level)
+    }
+
+    /// The planes below this walk's regions, each once, at its first step ([`Region::planes`]):
+    /// for a walk with no single region above it, such as a run of interleaved steps.
+    pub fn planes(&self) -> Planes {
+        self.region(0).planes()
+    }
+}
+
+/// The settings a walk is told after it is built.
+impl Walk {
+    /// This walk, unrolled when iterated (static spaces only).
+    pub fn unrolled(self) -> Walk {
+        unexpanded!()
+    }
+
+    /// This walk, which steps `dimension` alone and in order, over the run its operands are cut to
+    /// along it ([`Tile::within`](crate::Tile::within) from the walk's first region): every
+    /// region but the last lies inside the run, so a ring over it
+    /// ([`Stages::walk`](crate::Stages::walk)) fills those unchecked and bounds only the last, as
+    /// over a run an index places ([`Region::walk_within`](crate::Region::walk_within)). A
+    /// [`range`](Self::range) of it keeps the run.
+    ///
+    /// # Panics
+    ///
+    /// At expansion, where the walk's level steps another dimension than `dimension`, or steps it
+    /// back.
+    pub fn over_run(self, _dimension: Dimension) -> Walk {
+        unexpanded!()
+    }
+
+    /// This walk over the `steps` regions starting at flat step `base`.
+    /// The caller must keep `base + steps` within [`total`](Walk::total); nothing checks it.
+    pub fn range(self, _base: usize, _steps: usize) -> Walk {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl Walk {
+    /// This instance's portion of the level's flat index, counted in steps of `below`.
+    pub fn portion(self, #[comptime] below: Level) -> Portion {
+        portion::portion(self, below)
+    }
+
+    /// [`portion`](Self::portion) of the first `steps` steps of every region, counted in the
+    /// level below's, the rest left out of every run: where a region's steps are a prefix only the
+    /// launch reads, as the attended keys of a longer cache are, the runs share that prefix evenly
+    /// rather than every step the space states.
+    pub fn portion_of(self, steps: usize) -> Portion {
+        portion::portion_of(self, steps)
+    }
+}
+
+#[cube]
+impl Walk {
     // The loops are `#[unroll]`ed cube loops over a comptime `Vec`, not host iteration.
     #[allow(clippy::needless_range_loop)]
     pub(crate) fn of(space: &Space, #[comptime] level: Level, parent: Region) -> Walk {
@@ -267,66 +399,6 @@ impl Walk {
         (counts, positions, scales)
     }
 
-    /// This walk taking one step along `dimension`, at the coordinate `coord`, counted in the
-    /// level's tiles; a coordinate past the last takes the last.
-    ///
-    /// # Assumptions
-    ///
-    /// - `dimension` is a dimension of this walk's space.
-    ///
-    /// # Panics
-    ///
-    /// - Where `dimension` is not one of this walk's space, as the kernel expands.
-    pub fn routed(self, #[comptime] dimension: Dimension, coord: usize) -> Walk {
-        let rank = comptime!(self.space.rank());
-        let at = comptime!(self.space.position(dimension));
-        comptime!(assert!(
-            self.space.contains(dimension),
-            "Walk::routed: {dimension:?} is not a dimension of this walk's space, so it has no \
-             coordinate to state"
-        ));
-
-        let mut counts = Coords::<usize>::new();
-        let mut route = Coords::<u32>::new();
-        #[unroll]
-        for p in 0..rank {
-            // Clamped: a data-derived coordinate may be out of range, and a panic here goes unseen.
-            if p == at {
-                // The dimension's own tiles, not `counts`, which is this instance's share.
-                let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
-                counts.push(1usize);
-                route.push(coord.min_with(last).cast::<u32>());
-            } else {
-                counts.push(self.counts.at(p));
-                route.push(self.route.at(p));
-            }
-        }
-        let steps = counts.product(comptime!((0..rank).collect::<Vec<_>>()));
-
-        Walk {
-            tiles: self.tiles,
-            counts,
-            positions: self.positions,
-            scales: self.scales,
-            route,
-            routed_at: comptime!({
-                let mut routed_at = self.routed_at.clone();
-                routed_at.push(at);
-                routed_at
-            }),
-            base: self.base,
-            steps,
-            ranged: comptime!(self.ranged),
-            parent: self.parent,
-            distributes: comptime!(self.distributes.clone()),
-            space: comptime!(self.space.clone()),
-            level: comptime!(self.level.clone()),
-            unroll: comptime!(self.unroll),
-            bounds: comptime!(None),
-            run: comptime!(self.run),
-        }
-    }
-
     /// Who the stages filled along this walk belong to ([`StageOwner`]): each plane, where the
     /// walk sits under a level handing every plane a region of its own, or hands planes their own
     /// regions itself; the cube otherwise.
@@ -339,11 +411,6 @@ impl Walk {
             self.parent.path().planes_per_cube(),
             self.level.fillers(),
         ))
-    }
-
-    /// The region count.
-    pub fn total(&self) -> usize {
-        self.steps
     }
 
     /// Whether this instance takes turn `t` of a bounded walk: a constant for a turn every
@@ -387,25 +454,6 @@ impl Walk {
     /// walked dimension.
     pub(crate) fn position_at(&self, #[comptime] p: usize) -> usize {
         self.positions.at(p)
-    }
-
-    /// This instance's place among the workers the level deals `dimension` to, `0` for a walked
-    /// dimension: which plane of those taking `dimension` in runs, where the tiles a worker walks
-    /// no longer name it.
-    pub fn position(&self, #[comptime] dimension: Dimension) -> usize {
-        self.positions.at(comptime!(self.space.position(dimension)))
-    }
-
-    /// The `i`-th region of the walk.
-    pub fn region(&self, i: usize) -> Region {
-        let idx = self.base.plus(i);
-        self.parent.below(self.resolve(idx), &self.level)
-    }
-
-    /// The planes below this walk's regions, each once, at its first step ([`Region::planes`]):
-    /// for a walk with no single region above it, such as a run of interleaved steps.
-    pub fn planes(&self) -> Planes {
-        self.region(0).planes()
     }
 
     /// Unravel a runtime step `idx` to its per-dimension coordinates.
@@ -601,53 +649,10 @@ impl Walk {
     }
 }
 
-/// The settings a walk is told after it is built.
 impl Walk {
-    /// This walk, unrolled when iterated (static spaces only).
-    pub fn unrolled(self) -> Walk {
-        unexpanded!()
-    }
-
-    /// This walk, which steps `dimension` alone and in order, over the run its operands are cut to
-    /// along it ([`Tile::within`](crate::Tile::within) from the walk's first region): every
-    /// region but the last lies inside the run, so a ring over it
-    /// ([`Stages::walk`](crate::Stages::walk)) fills those unchecked and bounds only the last, as
-    /// over a run an index places ([`Region::walk_within`](crate::Region::walk_within)). A
-    /// [`range`](Self::range) of it keeps the run.
-    ///
-    /// # Panics
-    ///
-    /// At expansion, where the walk's level steps another dimension than `dimension`, or steps it
-    /// back.
-    pub fn over_run(self, _dimension: Dimension) -> Walk {
-        unexpanded!()
-    }
-
-    /// This walk over the `steps` regions starting at flat step `base`.
-    /// The caller must keep `base + steps` within [`total`](Walk::total); nothing checks it.
-    pub fn range(self, _base: usize, _steps: usize) -> Walk {
-        unexpanded!()
-    }
-
     /// The depth of the regions this walk hands out.
     pub(crate) fn depth(&self) -> usize {
         self.parent.path().depth() + 1
-    }
-}
-
-#[cube]
-impl Walk {
-    /// This instance's portion of the level's flat index, counted in steps of `below`.
-    pub fn portion(self, #[comptime] below: Level) -> Portion {
-        portion::portion(self, below)
-    }
-
-    /// [`portion`](Self::portion) of the first `steps` steps of every region, counted in the
-    /// level below's, the rest left out of every run: where a region's steps are a prefix only the
-    /// launch reads, as the attended keys of a longer cache are, the runs share that prefix evenly
-    /// rather than every step the space states.
-    pub fn portion_of(self, steps: usize) -> Portion {
-        portion::portion_of(self, steps)
     }
 }
 
@@ -677,7 +682,9 @@ impl WalkExpand {
         self.ranged = true;
         self
     }
+}
 
+impl WalkExpand {
     pub(crate) fn depth(&self) -> usize {
         self.parent.path().depth() + 1
     }

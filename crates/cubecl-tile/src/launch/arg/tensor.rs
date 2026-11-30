@@ -256,19 +256,6 @@ impl<'a> TileTensorExpand<'a> {
         self.served(scope, partitioning, true)
     }
 
-    /// The operand as a tile, its values and scales written only where `writable`.
-    fn served(
-        &self,
-        scope: &Scope,
-        partitioning: &PartitioningExpand,
-        writable: bool,
-    ) -> TileExpand {
-        let values = self.values_tile(scope, partitioning, writable);
-        let values = self.looking_up(scope, values);
-        let values = self.indexing(scope, values, partitioning);
-        self.scaling(scope, values, partitioning, writable)
-    }
-
     pub fn __expand_lines_method<E: Numeric, V: Size>(
         &self,
         scope: &Scope,
@@ -301,6 +288,21 @@ impl<'a> TileTensorExpand<'a> {
             len.into(),
         );
         scope.create_kernel_ref(TensorExpand::__expand_from_parts(*meta, lines))
+    }
+}
+
+impl<'a> TileTensorExpand<'a> {
+    /// The operand as a tile, its values and scales written only where `writable`.
+    fn served(
+        &self,
+        scope: &Scope,
+        partitioning: &PartitioningExpand,
+        writable: bool,
+    ) -> TileExpand {
+        let values = self.values_tile(scope, partitioning, writable);
+        let values = self.looking_up(scope, values);
+        let values = self.indexing(scope, values, partitioning);
+        self.scaling(scope, values, partitioning, writable)
     }
 
     /// The values alone, under none of their scales: read through their table where they are a
@@ -477,31 +479,6 @@ impl TileTensorLaunch {
         Self::of(ValuesLaunch::Tensor { tensor, width }, element, spec)
     }
 
-    /// The comptime spec the operand compiles with.
-    pub(crate) fn spec(&self) -> &TileSpec {
-        &self.spec
-    }
-
-    /// A tensor map landing through `layout`, holding the element its descriptor moves, as `spec`
-    /// reads it, under no scales.
-    pub(crate) fn of_tensor_map(
-        map: TensorMapArg<Tiled>,
-        layout: VirtualViewLayoutLaunch<CoordsDyn, Sequence<i32>, TensorMapArg<Tiled>>,
-        spec: TileSpec,
-    ) -> Self {
-        let element = map.metadata.elem_ty;
-        let map = Box::new(map);
-        Self::of(
-            ValuesLaunch::TensorMap {
-                map,
-                layout,
-                width: 1,
-            },
-            element,
-            spec,
-        )
-    }
-
     /// This tensor map with the stage it fills read `width` values a line: the engine lands a box
     /// as bytes, whatever the line its readers take, so a stage of a tensor map is as wide as
     /// they read it, not one value a line.
@@ -518,23 +495,6 @@ impl TileTensorLaunch {
             }
         }
         self
-    }
-
-    fn of(values: ValuesLaunch, element: ElemType, spec: TileSpec) -> Self {
-        assert!(
-            spec.packing().as_stored() || element == u32::elem_type_native(),
-            "TileTensorLaunch: a packed operand is bound at the u32 words its buffer holds, not \
-             {element:?}"
-        );
-        Self {
-            values,
-            spec: Arc::new(spec),
-            element,
-            scales: Vec::new(),
-            index: None,
-            codebook: None,
-            runtime_map: (Vec::new(), Vec::new()),
-        }
     }
 
     /// These values, stored as indices ([`Field::Index`]), read as the entries of `table` they
@@ -688,6 +648,97 @@ impl TileTensorLaunch {
     ) -> Result<Self, Decline> {
         self.placed_by(table, indexing, true)
     }
+}
+
+impl TileTensorLaunch {
+    /// A TMA tensor map as a tile tensor over `dimensions`: two, or three with `shape.batch` set.
+    pub fn tensor_map(
+        tensor_map: TensorMapArg<Tiled>,
+        dimensions: &[Dimension],
+        shape: TmaBox,
+    ) -> Self {
+        tma::tensor_map(tensor_map, dimensions, shape)
+    }
+
+    /// A TMA tensor map as a tile tensor over `dimensions`, `extents` along each, whose descriptor
+    /// axes are not the tile's own dimensions: each descriptor coordinate is read off a position
+    /// over `dimensions` as `coordinates` says, as a block-split operand lands in a descriptor over
+    /// the matrix it splits (its `KB` and `KI` one column).
+    ///
+    /// # Panics
+    ///
+    /// Where `extents` does not give one extent a dimension, or a term reads past `dimensions`.
+    pub fn tensor_map_folded(
+        tensor_map: TensorMapArg<Tiled>,
+        dimensions: &[Dimension],
+        extents: &[u32],
+        coordinates: TmaCoordinates,
+    ) -> Self {
+        tma::tensor_map_folded(tensor_map, dimensions, extents, coordinates)
+    }
+
+    /// [`tensor_map_folded`](Self::tensor_map_folded) over an operand read through `projection`,
+    /// its dimensions the tile's, `extents` along each: what a gather of the same buffer reads,
+    /// stated for a descriptor. A stage of it is the compacted window the projection reads (a
+    /// word of scales every few blocks, say), which the engine lands as it lies: the box must be
+    /// that window, row-major.
+    ///
+    /// # Panics
+    ///
+    /// As [`tensor_map_folded`](Self::tensor_map_folded), and for a folded projection
+    /// ([`Projection::folded`]), whose windows are not boxes.
+    pub fn tensor_map_with_coordinates_through(
+        tensor_map: TensorMapArg<Tiled>,
+        projection: Projection,
+        extents: &[u32],
+        coordinates: TmaCoordinates,
+    ) -> Self {
+        tma::tensor_map_with_coordinates_through(tensor_map, projection, extents, coordinates)
+    }
+}
+
+impl TileTensorLaunch {
+    /// The comptime spec the operand compiles with.
+    pub(crate) fn spec(&self) -> &TileSpec {
+        &self.spec
+    }
+
+    /// A tensor map landing through `layout`, holding the element its descriptor moves, as `spec`
+    /// reads it, under no scales.
+    pub(crate) fn of_tensor_map(
+        map: TensorMapArg<Tiled>,
+        layout: VirtualViewLayoutLaunch<CoordsDyn, Sequence<i32>, TensorMapArg<Tiled>>,
+        spec: TileSpec,
+    ) -> Self {
+        let element = map.metadata.elem_ty;
+        let map = Box::new(map);
+        Self::of(
+            ValuesLaunch::TensorMap {
+                map,
+                layout,
+                width: 1,
+            },
+            element,
+            spec,
+        )
+    }
+
+    fn of(values: ValuesLaunch, element: ElemType, spec: TileSpec) -> Self {
+        assert!(
+            spec.packing().as_stored() || element == u32::elem_type_native(),
+            "TileTensorLaunch: a packed operand is bound at the u32 words its buffer holds, not \
+             {element:?}"
+        );
+        Self {
+            values,
+            spec: Arc::new(spec),
+            element,
+            scales: Vec::new(),
+            index: None,
+            codebook: None,
+            runtime_map: (Vec::new(), Vec::new()),
+        }
+    }
 
     /// [`indexed`](Self::indexed), a pool's table stated to cover the launch where `covering`.
     fn placed_by(
@@ -795,53 +846,6 @@ impl TileTensorLaunch {
             ValuesLaunch::TensorMap { .. } => Err(Decline::IndexOfAStatedLayout),
             ValuesLaunch::One => Ok(1),
         }
-    }
-}
-
-impl TileTensorLaunch {
-    /// A TMA tensor map as a tile tensor over `dimensions`: two, or three with `shape.batch` set.
-    pub fn tensor_map(
-        tensor_map: TensorMapArg<Tiled>,
-        dimensions: &[Dimension],
-        shape: TmaBox,
-    ) -> Self {
-        tma::tensor_map(tensor_map, dimensions, shape)
-    }
-
-    /// A TMA tensor map as a tile tensor over `dimensions`, `extents` along each, whose descriptor
-    /// axes are not the tile's own dimensions: each descriptor coordinate is read off a position
-    /// over `dimensions` as `coordinates` says, as a block-split operand lands in a descriptor over
-    /// the matrix it splits (its `KB` and `KI` one column).
-    ///
-    /// # Panics
-    ///
-    /// Where `extents` does not give one extent a dimension, or a term reads past `dimensions`.
-    pub fn tensor_map_folded(
-        tensor_map: TensorMapArg<Tiled>,
-        dimensions: &[Dimension],
-        extents: &[u32],
-        coordinates: TmaCoordinates,
-    ) -> Self {
-        tma::tensor_map_folded(tensor_map, dimensions, extents, coordinates)
-    }
-
-    /// [`tensor_map_folded`](Self::tensor_map_folded) over an operand read through `projection`,
-    /// its dimensions the tile's, `extents` along each: what a gather of the same buffer reads,
-    /// stated for a descriptor. A stage of it is the compacted window the projection reads (a
-    /// word of scales every few blocks, say), which the engine lands as it lies: the box must be
-    /// that window, row-major.
-    ///
-    /// # Panics
-    ///
-    /// As [`tensor_map_folded`](Self::tensor_map_folded), and for a folded projection
-    /// ([`Projection::folded`]), whose windows are not boxes.
-    pub fn tensor_map_with_coordinates_through(
-        tensor_map: TensorMapArg<Tiled>,
-        projection: Projection,
-        extents: &[u32],
-        coordinates: TmaCoordinates,
-    ) -> Self {
-        tma::tensor_map_with_coordinates_through(tensor_map, projection, extents, coordinates)
     }
 }
 

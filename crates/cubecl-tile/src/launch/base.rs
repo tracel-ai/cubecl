@@ -194,6 +194,56 @@ impl Launcher {
         PartitioningLaunch::new(self.space_arg(), self.partitioning.levels().to_vec())
     }
 
+    /// Bind `binding`, whose buffer holds `element`, as an operand of this launch: for a
+    /// [`packed`](Arg::packed) one, the words its fields are stored in.
+    pub fn arg(&self, binding: TensorBinding, element: ElemType) -> Arg<'_, Unlabelled> {
+        Arg::bound(self, binding, element)
+    }
+
+    /// [`arg`](Self::arg) over a stated geometry, for an operand with no tensor; end it with
+    /// [`build_spec`](Arg::build_spec).
+    pub fn unbound(&self, geometry: &Geometry) -> Arg<'_, Unlabelled> {
+        Arg::unbound(self, geometry)
+    }
+
+    /// The widest line every operand can be served in along `dimension`, which must label each
+    /// operand's innermost axis.
+    pub fn vector_size(
+        &self,
+        dimension: Dimension,
+        operands: &[(&Geometry, &[Dimension])],
+        type_size: usize,
+    ) -> usize {
+        for (_, dimensions) in operands {
+            assert_eq!(
+                dimensions.last(),
+                Some(&dimension),
+                "Launcher::vector_size: dimension {dimension:?} must label each operand's innermost axis"
+            );
+        }
+        // A masked access counts in lines and would clip wrongly, so overhangs serve scalar.
+        let overhangs = self.overhangs();
+        let masked = operands
+            .iter()
+            .any(|(_, dimensions)| dimensions.iter().any(|a| overhangs.contains(a)));
+        if masked {
+            return 1;
+        }
+        let leaf = self.leaf_edge(dimension);
+        self.client
+            .io_optimized_vector_sizes(type_size)
+            .filter(|&v| {
+                leaf.is_multiple_of(v)
+                    && operands
+                        .iter()
+                        .all(|(g, dimensions)| g.serves(&[(dimension, v)], dimensions).is_ok())
+            })
+            .max()
+            .unwrap_or(1)
+    }
+}
+
+impl Launcher {
     /// The kernel-form space as a kernel argument.
     fn space_arg(&self) -> SpaceLaunch {
         let kernel = self.partitioning.space();
@@ -243,54 +293,6 @@ impl Launcher {
             .find(|&&(a, _)| a == dimension)
             .map(|&(_, edge)| edge)
             .unwrap_or_else(|| self.concrete.extent(dimension))
-    }
-
-    /// Bind `binding`, whose buffer holds `element`, as an operand of this launch: for a
-    /// [`packed`](Arg::packed) one, the words its fields are stored in.
-    pub fn arg(&self, binding: TensorBinding, element: ElemType) -> Arg<'_, Unlabelled> {
-        Arg::bound(self, binding, element)
-    }
-
-    /// [`arg`](Self::arg) over a stated geometry, for an operand with no tensor; end it with
-    /// [`build_spec`](Arg::build_spec).
-    pub fn unbound(&self, geometry: &Geometry) -> Arg<'_, Unlabelled> {
-        Arg::unbound(self, geometry)
-    }
-
-    /// The widest line every operand can be served in along `dimension`, which must label each
-    /// operand's innermost axis.
-    pub fn vector_size(
-        &self,
-        dimension: Dimension,
-        operands: &[(&Geometry, &[Dimension])],
-        type_size: usize,
-    ) -> usize {
-        for (_, dimensions) in operands {
-            assert_eq!(
-                dimensions.last(),
-                Some(&dimension),
-                "Launcher::vector_size: dimension {dimension:?} must label each operand's innermost axis"
-            );
-        }
-        // A masked access counts in lines and would clip wrongly, so overhangs serve scalar.
-        let overhangs = self.overhangs();
-        let masked = operands
-            .iter()
-            .any(|(_, dimensions)| dimensions.iter().any(|a| overhangs.contains(a)));
-        if masked {
-            return 1;
-        }
-        let leaf = self.leaf_edge(dimension);
-        self.client
-            .io_optimized_vector_sizes(type_size)
-            .filter(|&v| {
-                leaf.is_multiple_of(v)
-                    && operands
-                        .iter()
-                        .all(|(g, dimensions)| g.serves(&[(dimension, v)], dimensions).is_ok())
-            })
-            .max()
-            .unwrap_or(1)
     }
 }
 
