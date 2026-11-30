@@ -352,13 +352,21 @@ fn prefetching_laps<F>(
     // steady laps leave may make it two.
     match walk.run() {
         None => body(scope, steady),
-        Some(_) => {
-            let laps = total
-                .__expand_plus_method(scope, (depth - 1).into_expand(scope))
-                .__expand_divided_by_method(scope, depth.into_expand(scope));
-            run_laps(scope, steady, laps, walk.unroll(), &mut body);
-        }
+        Some(_) => run_laps(
+            scope,
+            steady,
+            lap_count(scope, &total, depth),
+            walk.unroll(),
+            &mut body,
+        ),
     }
+}
+
+/// Laps of `depth` regions each that cover a walk of `total`: `ceil(total / depth)`.
+fn lap_count(scope: &Scope, total: &NativeExpand<usize>, depth: usize) -> NativeExpand<usize> {
+    total
+        .__expand_plus_method(scope, (depth - 1).into_expand(scope))
+        .__expand_divided_by_method(scope, depth.into_expand(scope))
 }
 
 /// Laps of `depth` regions each, out of a walk of `total`, in which every region has the one
@@ -464,12 +472,7 @@ mod shared {
         let unroll = walk.unroll();
         let total = walk.__expand_total_method(scope);
 
-        if stages.has_fixed(scope) {
-            let first = walk.__expand_region_method(scope, FIRST_SLOT.into_expand(scope));
-            for slot in 0..depth {
-                stages.fill_fixed(scope, slot, &first);
-            }
-        }
+        fill_fixed_operands(scope, &walk, stages);
 
         for slot in 0..depth - 1 {
             let index = slot.into_expand(scope);
@@ -480,9 +483,7 @@ mod shared {
             });
         }
 
-        let laps = total
-            .__expand_plus_method(scope, (depth - 1).into_expand(scope))
-            .__expand_divided_by_method(scope, depth.into_expand(scope));
+        let laps = lap_count(scope, &total, depth);
         // Over a run ([`Walk::run`]) the steady laps leave its last region to the last laps and fill
         // unchecked.
         let (held_back, reach) = match walk.run() {
@@ -506,42 +507,115 @@ mod shared {
                     .__expand_times_method(scope, depth.into_expand(scope))
                     .__expand_plus_method(scope, j.into_expand(scope));
                 if depth == 1 {
-                    let region = walk.__expand_region_method(scope, region_idx);
-                    fill(scope, stages, FIRST_SLOT, &region, Reach::Walked);
-                    stages.publish(scope, FIRST_SLOT);
-                    let slot = stages.placed_slot(scope, FIRST_SLOT, &region);
-                    compute(scope, slot, &region);
+                    one_slot_step(scope, &walk, stages, region_idx, &mut fill, &mut compute);
                 } else {
-                    let ahead =
-                        region_idx.__expand_plus_method(scope, (depth - 1).into_expand(scope));
-                    let prefetching = ahead.__expand_lt_method(scope, &total);
-                    let in_walk = region_idx.__expand_lt_method(scope, &total);
-                    // Compute is emitted once, after the fill branch, keeping its accumulator live.
-                    if_else_expand(scope, prefetching, |scope| {
-                        let prefetch = walk.__expand_region_method(scope, ahead);
-                        fill(
-                            scope,
-                            stages,
-                            (j + depth - 1) % depth,
-                            &prefetch,
-                            Reach::Walked,
-                        );
-                    })
-                    .or_else(scope, |scope| {
-                        // Draining: no fill follows, so this consume publishes.
-                        if_expand(scope, in_walk, |scope| {
-                            stages.publish(scope, j);
-                        });
-                    });
-                    if_expand(scope, in_walk, |scope| {
-                        let region = walk.__expand_region_method(scope, region_idx);
-                        let slot = stages.placed_slot(scope, j, &region);
-                        compute(scope, slot, &region);
-                    });
+                    ring_step(
+                        scope,
+                        &walk,
+                        stages,
+                        j,
+                        region_idx,
+                        &total,
+                        &mut fill,
+                        &mut compute,
+                    );
                 }
             }
         };
         run_laps(scope, steady, laps, unroll, &mut body);
+    }
+
+    /// Fill every slot's fixed operands from the walk's first region, where any has one.
+    fn fill_fixed_operands<T: CubeType>(
+        scope: &Scope,
+        walk: &WalkExpand,
+        stages: &mut StagesExpand<T>,
+    ) where
+        StagesExpand<T>: StagesFill,
+    {
+        if stages.has_fixed(scope) {
+            fill_fixed_from_first_region(scope, walk, stages);
+        }
+    }
+
+    /// [`fill_fixed_operands`] once a slot has fixed operands.
+    fn fill_fixed_from_first_region<T: CubeType>(
+        scope: &Scope,
+        walk: &WalkExpand,
+        stages: &mut StagesExpand<T>,
+    ) where
+        StagesExpand<T>: StagesFill,
+    {
+        let first = walk.__expand_region_method(scope, FIRST_SLOT.into_expand(scope));
+        for slot in 0..stages.depth() {
+            stages.fill_fixed(scope, slot, &first);
+        }
+    }
+
+    /// One region of a last lap over one slot: fill it, publish it, then contract it.
+    fn one_slot_step<T: CubeType, Fill, F>(
+        scope: &Scope,
+        walk: &WalkExpand,
+        stages: &mut StagesExpand<T>,
+        region_idx: NativeExpand<usize>,
+        fill: &mut Fill,
+        compute: &mut F,
+    ) where
+        StagesExpand<T>: StagesFill,
+        Fill: FnMut(&Scope, &mut StagesExpand<T>, usize, &RegionExpand, Reach),
+        F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
+    {
+        let region = walk.__expand_region_method(scope, region_idx);
+        fill(scope, stages, FIRST_SLOT, &region, Reach::Walked);
+        stages.publish(scope, FIRST_SLOT);
+        let slot = stages.placed_slot(scope, FIRST_SLOT, &region);
+        compute(scope, slot, &region);
+    }
+
+    /// Region `region_idx`, read from slot `j`, of a last lap over a ring of slots: fill the
+    /// region `depth - 1` ahead where the walk holds it, else publish slot `j`, then contract the
+    /// region where the walk of `total` holds it.
+    #[allow(clippy::too_many_arguments)]
+    fn ring_step<T: CubeType, Fill, F>(
+        scope: &Scope,
+        walk: &WalkExpand,
+        stages: &mut StagesExpand<T>,
+        j: usize,
+        region_idx: NativeExpand<usize>,
+        total: &NativeExpand<usize>,
+        fill: &mut Fill,
+        compute: &mut F,
+    ) where
+        StagesExpand<T>: StagesFill,
+        Fill: FnMut(&Scope, &mut StagesExpand<T>, usize, &RegionExpand, Reach),
+        F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
+    {
+        let depth = stages.depth();
+        let ahead = region_idx.__expand_plus_method(scope, (depth - 1).into_expand(scope));
+        let prefetching = ahead.__expand_lt_method(scope, total);
+        let in_walk = region_idx.__expand_lt_method(scope, total);
+        // Compute is emitted once, after the fill branch, keeping its accumulator live.
+        if_else_expand(scope, prefetching, |scope| {
+            let prefetch = walk.__expand_region_method(scope, ahead);
+            fill(
+                scope,
+                stages,
+                (j + depth - 1) % depth,
+                &prefetch,
+                Reach::Walked,
+            );
+        })
+        .or_else(scope, |scope| {
+            // Draining: no fill follows, so this consume publishes.
+            if_expand(scope, in_walk, |scope| {
+                stages.publish(scope, j);
+            });
+        });
+        if_expand(scope, in_walk, |scope| {
+            let region = walk.__expand_region_method(scope, region_idx);
+            let slot = stages.placed_slot(scope, j, &region);
+            compute(scope, slot, &region);
+        });
     }
 
     /// The laps whose every region has the one `depth - 1` ahead to fill, `held_back` regions

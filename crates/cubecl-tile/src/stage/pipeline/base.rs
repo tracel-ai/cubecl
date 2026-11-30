@@ -44,16 +44,27 @@ impl<T: CubeType> Stages<T> {
     pub fn role(&self) -> Role {
         if comptime!(self.fillers == 0) {
             Role::new_Compute()
-        } else if UNIT_POS >= Meeting::consumers(comptime!(self.fillers)) {
-            Role::new_Fill()
         } else {
-            Role::new_Compute()
+            self.role_beside_fillers()
         }
     }
 
     /// Slot `index`, known at comptime.
     pub fn slot_mut(&mut self, #[comptime] index: usize) -> &mut Slot<T> {
         self.slots.index_mut(index)
+    }
+}
+
+#[cube]
+impl<T: CubeType> Stages<T> {
+    /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
+    /// that read the slots.
+    fn role_beside_fillers(&self) -> Role {
+        if UNIT_POS >= Meeting::consumers(comptime!(self.fillers)) {
+            Role::new_Fill()
+        } else {
+            Role::new_Compute()
+        }
     }
 }
 
@@ -425,18 +436,28 @@ fn fetches_transposed_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
     let bits = comptime!(this.element().size_bits());
     let same = comptime!(this.element() == src.element());
     let decodes = src.decodes();
-    match &this.kind() {
-        TileKind::Memory(stage) => match &src.kind() {
-            TileKind::Memory(source) => {
-                let blocks = stage.fetches_transposed(source, &space, bits);
-                comptime!(same && !decodes && blocks)
-            }
-            TileKind::TmaGmem(_)
-            | TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(false),
-        },
+    let blocks = match &this.kind() {
+        TileKind::Memory(stage) => stage_fetches_blocks_from(stage, src, &space, bits),
+        TileKind::TmaGmem(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    };
+    comptime!(same && !decodes && blocks)
+}
+
+/// Whether the stage `stage` over `space`, of `bits`-bit values, is filled from `src` by blocks
+/// of its lines as they lie ([`Memory::fetches_transposed`]): only from memory.
+#[cube]
+fn stage_fetches_blocks_from(
+    stage: &Memory,
+    src: &Tile,
+    #[comptime] space: &Space,
+    #[comptime] bits: usize,
+) -> comptime_type!(bool) {
+    match &src.kind() {
+        TileKind::Memory(source) => stage.fetches_transposed(source, space, bits),
         TileKind::TmaGmem(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -453,22 +474,32 @@ fn transposed_fetched_lines(this: &Tile, src: &Tile) -> comptime_type!(Option<(u
     let bits = comptime!(this.element().size_bits());
     let width = src.vector_size();
     match &this.kind() {
-        TileKind::Memory(stage) => {
-            let order = comptime!(stage.layout.order);
-            let fill = comptime!(stage.access.copy.clone());
-            comptime!(match order {
-                StageOrder::AsSource => None,
-                order => RunBlocks::new(&space, order, width, bits, &fill)
-                    .fetched_lines(&fill)
-                    .map(|lines| (lines, width)),
-            })
-        }
+        TileKind::Memory(stage) => stage_fetched_lines(stage, &space, bits, width),
         TileKind::TmaGmem(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(None),
     }
+}
+
+/// [`transposed_fetched_lines`] of the stage `stage` over `space`, of `bits`-bit values, filled
+/// from `width`-wide source lines.
+#[cube]
+fn stage_fetched_lines(
+    stage: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] bits: usize,
+    #[comptime] width: usize,
+) -> comptime_type!(Option<(usize, usize)>) {
+    let order = comptime!(stage.layout.order);
+    let fill = comptime!(stage.access.copy.clone());
+    comptime!(match order {
+        StageOrder::AsSource => None,
+        order => RunBlocks::new(space, order, width, bits, &fill)
+            .fetched_lines(&fill)
+            .map(|lines| (lines, width)),
+    })
 }
 
 #[cube]
@@ -511,21 +542,34 @@ fn register_fetched_shape(this: &Tile, src: &Tile) -> comptime_type!((usize, usi
     let per_load = this.decoded_scales_per_load(src);
     let transposed = transposed_fetched_lines(this, src);
     comptime!(match fill {
-        Some(FetchedFill::Straight) => {
-            let scalars = straight.expect("Stages: a register-staged fill has a known share");
-            (straight_width, scalars / straight_width, 1)
-        }
-        Some(FetchedFill::Transposed) => {
-            let (lines, width) =
-                transposed.expect("Stages: a register-staged fill has a known share");
-            (width, lines, 1)
-        }
-        Some(FetchedFill::Decoded) => {
-            let turns = turns.expect("Stages: a register-staged fill has a known share");
-            (decoded_width, turns, turns * per_load)
-        }
+        Some(FetchedFill::Straight) => straight_fetched_shape(straight, straight_width),
+        Some(FetchedFill::Transposed) => transposed_fetched_shape(transposed),
+        Some(FetchedFill::Decoded) => decoded_fetched_shape(turns, decoded_width, per_load),
         None => panic!("Stages: a register-staged fill on a stage that cannot fetch"),
     })
+}
+
+/// [`register_fetched_shape`] of a straight fetch of `scalars` values in `width`-wide lines.
+fn straight_fetched_shape(scalars: Option<usize>, width: usize) -> (usize, usize, usize) {
+    let scalars = scalars.expect("Stages: a register-staged fill has a known share");
+    (width, scalars / width, 1)
+}
+
+/// [`register_fetched_shape`] of a fetch by blocks of `lines` lines `width` wide.
+fn transposed_fetched_shape(lines: Option<(usize, usize)>) -> (usize, usize, usize) {
+    let (lines, width) = lines.expect("Stages: a register-staged fill has a known share");
+    (width, lines, 1)
+}
+
+/// [`register_fetched_shape`] of a decoded fetch of `turns` loads `width` wide, each landing
+/// `per_load` scales.
+fn decoded_fetched_shape(
+    turns: Option<usize>,
+    width: usize,
+    per_load: usize,
+) -> (usize, usize, usize) {
+    let turns = turns.expect("Stages: a register-staged fill has a known share");
+    (width, turns, turns * per_load)
 }
 
 /// Read this unit's share of this stage's fill from `src` into `lines` and `scales`.
@@ -539,13 +583,21 @@ fn register_fetch_from<T: Numeric, W: Size>(
     let fill = this.register_fetch(src);
     match comptime!(fill) {
         Some(FetchedFill::Decoded) => this.fetch_decoded_from(src, lines, scales),
-        Some(FetchedFill::Transposed) => {
-            let space = comptime!(this.placement().space.clone());
-            this.mem("fetch_from")
-                .fetch_blocks(src.mem("fetch_from"), &space, lines)
-        }
+        Some(FetchedFill::Transposed) => register_fetch_blocks_from(this, src, lines),
         Some(FetchedFill::Straight) | None => this.fetch_from(src, lines),
     }
+}
+
+/// [`register_fetch_from`] by blocks of `src`'s lines as they lie, for a stage laid along a run.
+#[cube]
+fn register_fetch_blocks_from<T: Numeric, W: Size>(
+    this: &Tile,
+    src: &Tile,
+    lines: &mut Array<Vector<T, W>>,
+) {
+    let space = comptime!(this.placement().space.clone());
+    this.mem("fetch_from")
+        .fetch_blocks(src.mem("fetch_from"), &space, lines)
 }
 
 /// Write what [`register_fetch_from`](Tile::register_fetch_from) read of `src` into this stage.
@@ -559,12 +611,16 @@ fn register_store<T: Numeric, W: Size>(
     let fill = this.register_fetch(src);
     match comptime!(fill) {
         Some(FetchedFill::Decoded) => this.store_decoded(src, lines, scales),
-        Some(FetchedFill::Transposed) => {
-            let space = comptime!(this.placement().space.clone());
-            this.mem_mut("store_fetched").store_blocks(&space, lines)
-        }
+        Some(FetchedFill::Transposed) => register_store_blocks(this, lines),
         Some(FetchedFill::Straight) | None => this.store_fetched(lines),
     }
+}
+
+/// [`register_store`] of blocks fetched as they lie, transposed into a stage laid along a run.
+#[cube]
+fn register_store_blocks<T: Numeric, W: Size>(this: &mut Tile, lines: &Array<Vector<T, W>>) {
+    let space = comptime!(this.placement().space.clone());
+    this.mem_mut("store_fetched").store_blocks(&space, lines)
 }
 
 #[cube]
