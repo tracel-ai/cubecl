@@ -836,7 +836,8 @@ mod tests {
         assert!(levels[0].overhangs(&space, &space, M));
         let cube = levels[0].child(&space);
         assert!(!levels[1].overhangs(&cube, &cube, M));
-        assert!(!levels[2].overhangs(&levels[1].child(&cube), &levels[1].child(&cube), M));
+        let unit = levels[1].child(&cube);
+        assert!(!levels[2].overhangs(&unit, &unit, M));
     }
 
     /// Walking every tile is not walking one.
