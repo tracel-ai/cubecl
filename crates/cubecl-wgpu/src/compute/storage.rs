@@ -102,8 +102,7 @@ impl WgpuStorage {
     pub fn new(device: wgpu::Device, usages: BufferUsages, vk_storage: bool) -> Self {
         Self {
             #[cfg(feature = "spirv")]
-            host_importer: vk_storage
-                .then(|| crate::backend::vulkan::host_memory::HostImporter::new(&device)),
+            host_importer: None,
             memory: HashMap::new(),
             imported: HashMap::new(),
             allocated: 0,
@@ -193,6 +192,20 @@ impl StorageAllocator for WgpuStorage {
 }
 
 impl WgpuStorage {
+    /// This storage, importing host memory when it is Vulkan storage. Only the runtime's own
+    /// storage imports, since whoever holds a storage reaches the raw buffer of its imports.
+    pub(crate) fn with_host_import(self) -> Self {
+        #[cfg(feature = "spirv")]
+        return Self {
+            host_importer: self
+                .vk_storage
+                .then(|| crate::backend::vulkan::host_memory::HostImporter::new(&self.device)),
+            ..self
+        };
+        #[cfg(not(feature = "spirv"))]
+        self
+    }
+
     fn import_buffer(&self, host: &HostRange) -> Result<WgpuMemory, IoError> {
         #[cfg(feature = "spirv")]
         if let Some(importer) = &self.host_importer {

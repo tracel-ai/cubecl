@@ -34,7 +34,8 @@ pub(crate) fn main_memory(
     use_vulkan_compiler: bool,
 ) -> MemoryManagement<WgpuStorage> {
     MemoryManagement::from_configuration(
-        WgpuStorage::new(device.clone(), MAIN_STORAGE_USAGES, use_vulkan_compiler),
+        WgpuStorage::new(device.clone(), MAIN_STORAGE_USAGES, use_vulkan_compiler)
+            .with_host_import(),
         properties,
         config,
         logger,
