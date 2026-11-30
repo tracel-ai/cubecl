@@ -279,10 +279,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
         stream.memory.cleanup(Cleanup::Periodic, failures);
-        // wgpu destroys a released buffer, and lets go of its host memory, only once polled.
-        if let Err(err) = stream.device.poll(wgpu::PollType::Poll) {
-            log::warn!("wgpu: poll before a host import failed ({err})");
-        }
+        stream.release_finished();
         let storage = stream.memory.storage().import_host_memory(&host)?;
         let reserved = stream.memory.adopt_import(storage);
         stream
@@ -708,7 +705,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // pinned by a live graph goes too (entries are recreated on their next
         // miss).
         stream.info_cache.clear_unpinned();
-        self.scheduler.relocating(stream_id).reclaim()
+        let reclaimed = self.scheduler.relocating(stream_id).reclaim();
+        self.scheduler.stream(&stream_id).release_finished();
+        reclaimed
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {

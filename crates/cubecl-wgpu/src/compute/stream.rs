@@ -254,6 +254,14 @@ impl WgpuStream {
         }
     }
 
+    /// Lets wgpu destroy the buffers whose submissions finished, which is when a host import
+    /// lets go of its memory.
+    pub(crate) fn release_finished(&self) {
+        if let Err(err) = self.device.poll(wgpu::PollType::Poll) {
+            log::warn!("wgpu: poll to release finished buffers failed ({err})");
+        }
+    }
+
     /// Refuse `operation` while a capture is recording on this stream.
     ///
     /// A software graph records dispatches and nothing else, so everything a
