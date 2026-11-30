@@ -56,12 +56,6 @@ impl Geometry {
             + 1
     }
 
-    /// This geometry with its axes stated as pieces of logical axes, as `tiling` says.
-    pub(crate) fn with_tiling(mut self, tiling: Tiling) -> Self {
-        self.tiling = tiling;
-        self
-    }
-
     /// Which axes are pieces of one logical axis: untiled unless the binding said otherwise.
     pub fn tiling(&self) -> Tiling {
         self.tiling
@@ -118,6 +112,64 @@ impl Geometry {
         Ok(named_axes.iter().map(name).collect())
     }
 
+    /// The extents, coarsest first.
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    /// The strides that step them, in scalars.
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+
+    /// How many physical axes the operand has.
+    pub fn rank(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Whether this buffer can be read a `tile` at a time, `tile` finest first over the dimensions
+    /// `labels` name, right-aligned to the axes.
+    /// A plain line wider than one must fit its dimension's innermost physical axis:
+    /// the axis has unit stride and its extent is a positive multiple of the line width.
+    pub fn serves(
+        &self,
+        tile: &[(Dimension, usize)],
+        labels: &[Dimension],
+    ) -> Result<(), LineMisfit> {
+        let values: usize = tile.iter().map(|&(_, count)| count).product();
+        if values == 1 {
+            return Ok(());
+        }
+        if self.rank() == 0 {
+            return Err(LineMisfit::NoAxes);
+        }
+        let storage = StoragePartitioning::new(self, labels).ok_or(LineMisfit::NotPartitioned)?;
+        let plain_line = plain_line_dimension(self.tiling(), tile).map(|dim| (dim, values));
+        let tile = plain_line.as_ref().map_or(tile, core::slice::from_ref);
+        storage
+            .holds(tile, &self.extents(labels))
+            .map_err(LineMisfit::Tile)?;
+        let inside = match plain_line {
+            Some((dimension, width)) => plain_line_axes(self, labels, dimension, width)?,
+            None => self.stored_run_axes(labels.len(), values)?,
+        };
+        // An axis of one element steps nowhere, so its stride lands no value inside a line.
+        match self.axes().enumerate().find(|&(axis, (extent, stride))| {
+            extent > 1 && !inside.contains(&axis) && !stride.is_multiple_of(values)
+        }) {
+            Some((_, (_, stride))) => Err(LineMisfit::StrideInsideLine(stride)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Geometry {
+    /// This geometry with its axes stated as pieces of logical axes, as `tiling` says.
+    pub(crate) fn with_tiling(mut self, tiling: Tiling) -> Self {
+        self.tiling = tiling;
+        self
+    }
+
     /// For each of its trailing axes, which `labels` name, how many of the named dimension's pieces
     /// are coarser.
     pub(crate) fn pieces_of_axes(
@@ -162,21 +214,6 @@ impl Geometry {
             .unwrap_or_else(|e| panic!("Geometry: the tiling does not fit the rank: {e:?}"))
     }
 
-    /// The extents, coarsest first.
-    pub fn shape(&self) -> &[usize] {
-        &self.shape
-    }
-
-    /// The strides that step them, in scalars.
-    pub fn strides(&self) -> &[usize] {
-        &self.strides
-    }
-
-    /// How many physical axes the operand has.
-    pub fn rank(&self) -> usize {
-        self.shape.len()
-    }
-
     /// Reorder an untiled buffer's trailing labelled axes by stride, keeping leading batch axes in place.
     /// A folded dimension is ordered by its innermost non-singleton axis. Its singleton
     /// pieces move outward, preserving the coordinate order of the remaining pieces.
@@ -188,7 +225,7 @@ impl Geometry {
     /// # Panics
     ///
     /// Where it has fewer.
-    pub fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
+    pub(crate) fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
         assert!(
             labels.len() <= self.rank(),
             "Geometry::in_stride_order: the buffer should have an axis for each of {} labels, \
@@ -216,43 +253,8 @@ impl Geometry {
         (Geometry::new(&axes), labels)
     }
 
-    pub fn axes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pub(crate) fn axes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.shape.iter().copied().zip(self.strides.iter().copied())
-    }
-
-    /// Whether this buffer can be read a `tile` at a time, `tile` finest first over the dimensions
-    /// `labels` name, right-aligned to the axes.
-    /// A plain line wider than one must fit its dimension's innermost physical axis:
-    /// the axis has unit stride and its extent is a positive multiple of the line width.
-    pub fn serves(
-        &self,
-        tile: &[(Dimension, usize)],
-        labels: &[Dimension],
-    ) -> Result<(), LineMisfit> {
-        let values: usize = tile.iter().map(|&(_, count)| count).product();
-        if values == 1 {
-            return Ok(());
-        }
-        if self.rank() == 0 {
-            return Err(LineMisfit::NoAxes);
-        }
-        let storage = StoragePartitioning::new(self, labels).ok_or(LineMisfit::NotPartitioned)?;
-        let plain_line = plain_line_dimension(self.tiling(), tile).map(|dim| (dim, values));
-        let tile = plain_line.as_ref().map_or(tile, core::slice::from_ref);
-        storage
-            .holds(tile, &self.extents(labels))
-            .map_err(LineMisfit::Tile)?;
-        let inside = match plain_line {
-            Some((dimension, width)) => plain_line_axes(self, labels, dimension, width)?,
-            None => self.stored_run_axes(labels.len(), values)?,
-        };
-        // An axis of one element steps nowhere, so its stride lands no value inside a line.
-        match self.axes().enumerate().find(|&(axis, (extent, stride))| {
-            extent > 1 && !inside.contains(&axis) && !stride.is_multiple_of(values)
-        }) {
-            Some((_, (_, stride))) => Err(LineMisfit::StrideInsideLine(stride)),
-            None => Ok(()),
-        }
     }
 
     /// Each labelled dimension's extent: the product of the axes it labels.

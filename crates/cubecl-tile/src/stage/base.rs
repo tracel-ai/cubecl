@@ -162,7 +162,7 @@ pub struct StageSource {
 
 impl StageSource {
     /// Whether the stage's fill copies the operand's values as they lie: every fact holds.
-    pub fn copied_as_it_lies(&self) -> bool {
+    pub(crate) fn copied_as_it_lies(&self) -> bool {
         self.served && self.plain && self.own_width && self.memory && self.direct
     }
 }

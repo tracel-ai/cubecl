@@ -121,45 +121,9 @@ impl VectorTile {
         }
     }
 
-    /// The loads of a window spanning `space` in the order its buffer lays them, as the digits of
-    /// a load's number, outermost first: each `(position, count, step)` moves the load `step`
-    /// loads along the dimension at `position`, `count` times. The stored tiles above one load come
-    /// first, finest first, each as far as the window holds it whole; then each dimension's rest, the
-    /// last dimension fastest. A buffer stored in no tiles is counted with the last dimension fastest.
-    pub(crate) fn order(&self, space: &Space) -> Vec<(usize, usize, usize)> {
-        let counts = self.counts(space);
-        let mut taken = vec![1; space.rank()];
-        let mut whole = vec![true; space.rank()];
-        let mut finest_first = Vec::new();
-        for &(dimension, count) in self
-            .above
-            .iter()
-            .filter(|&&(dimension, _)| space.contains(dimension))
-        {
-            let p = space.position(dimension);
-            whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * count);
-            if whole[p] {
-                finest_first.push((p, count, taken[p]));
-                taken[p] *= count;
-            }
-        }
-        for p in (0..space.rank()).rev() {
-            finest_first.push((p, counts[p] / taken[p], taken[p]));
-        }
-        finest_first.reverse();
-        finest_first
-    }
-
     /// The extents, finest first.
     pub fn extents(&self) -> &[(Dimension, usize)] {
         &self.extents
-    }
-
-    /// Values one load holds along its finest dimension: one line of it, the whole load where it
-    /// spans one dimension. A reader walking lines along that dimension takes `values() / run()` of
-    /// them a load.
-    pub(crate) fn run_length(&self) -> usize {
-        self.extents.first().map_or(1, |&(_, run)| run)
     }
 
     /// The box one load covers, a dimension to each extent.
@@ -172,49 +136,6 @@ impl VectorTile {
         self.extents.iter().map(|&(_, extent)| extent).product()
     }
 
-    /// The dimension a one-dimension load runs along and its width, for a `reader` that places a
-    /// load along one dimension.
-    ///
-    /// # Panics
-    ///
-    /// When the load spans several dimensions, naming `reader`.
-    pub(crate) fn along_one_dimension(&self, reader: &str) -> (Dimension, usize) {
-        match self.extents.as_slice() {
-            &[one] => one,
-            extents => panic!(
-                "{reader} places a load along one dimension, and this operand loads {extents:?}: \
-                 read it with a narrower vector, or through a path that places a tile"
-            ),
-        }
-    }
-
-    /// The width of this load for a `reader` stepping slices along `innermost`, each `length`
-    /// values long, a whole load at a time.
-    ///
-    /// # Panics
-    ///
-    /// When the load spans several dimensions or runs across the slices, or a slice is no whole
-    /// number of loads long, naming `reader`.
-    pub(crate) fn width_along_slices(
-        &self,
-        innermost: Dimension,
-        length: usize,
-        reader: &str,
-    ) -> usize {
-        let (along, width) = self.along_one_dimension(reader);
-        assert!(
-            along == innermost,
-            "{reader} steps slices along {innermost:?}, and this operand loads along {along:?}: \
-             read it with a narrower vector"
-        );
-        assert!(
-            length.is_multiple_of(width),
-            "{reader} steps slices of {length} values, no whole number of {width}-wide loads: \
-             read it with a narrower vector"
-        );
-        width
-    }
-
     /// How far one load reaches along `dimension`: its extent there, `1` off the dimensions it
     /// spans.
     pub fn extent_along(&self, dimension: Dimension) -> usize {
@@ -222,19 +143,6 @@ impl VectorTile {
             .iter()
             .find(|&&(a, _)| a == dimension)
             .map_or(1, |&(_, extent)| extent)
-    }
-
-    /// How many values of one load lie between two neighbours along `dimension`: the product of the
-    /// extents finer than `dimension`'s. `0` off the dimensions the load spans.
-    pub(crate) fn step_along(&self, dimension: Dimension) -> usize {
-        let mut step = 1;
-        for &(a, extent) in &self.extents {
-            if a == dimension {
-                return step;
-            }
-            step *= extent;
-        }
-        0
     }
 
     /// The loads along each dimension of `space` a `run` holds, multiplied up from one load: the stored
@@ -292,6 +200,139 @@ impl VectorTile {
             Run::Load | Run::StoredTile => {}
         }
         Some(space.dimensions().zip(taken).collect())
+    }
+}
+
+/// `load.count(space)`, `load.start(line, space)`, `load.index(&coords, space)`: written out by
+/// hand, since a compile-time value has no kernel-side twin for `#[cube]` to hang a method on.
+impl VectorTile {
+    /// The first value of the `line`-th load of a window spanning `space`, one coordinate per
+    /// dimension, the loads counted in the order the buffer lays them (`order`):
+    /// neighbouring lines are neighbouring loads of one stored tile, then of the next.
+    pub fn start(&self, line: u32, space: &Space) -> Coords<u32> {
+        VectorTile::start_of(line, space, self)
+    }
+
+    /// Where the load starting at `coords` sits in a view of a window spanning `space` read in
+    /// these loads: each coordinate divided by the load's extent along its dimension.
+    pub fn index(&self, coords: &Coords<u32>, space: &Space) -> CoordsDyn {
+        VectorTile::index_of(coords, space, self)
+    }
+
+    pub fn __expand_count_method(&self, scope: &Scope, space: &Space) -> NativeExpand<u32> {
+        VectorTile::__expand_count_of(scope, space, self)
+    }
+
+    pub fn __expand_start_method(
+        &self,
+        scope: &Scope,
+        line: NativeExpand<u32>,
+        space: &Space,
+    ) -> <Coords<u32> as CubeType>::ExpandType {
+        VectorTile::__expand_start_of(scope, line, space, self)
+    }
+
+    pub fn __expand_index_method(
+        &self,
+        scope: &Scope,
+        coords: &<Coords<u32> as CubeType>::ExpandType,
+        space: &Space,
+    ) -> <CoordsDyn as CubeType>::ExpandType {
+        VectorTile::__expand_index_of(scope, coords, space, self)
+    }
+}
+
+impl VectorTile {
+    /// The loads of a window spanning `space` in the order its buffer lays them, as the digits of
+    /// a load's number, outermost first: each `(position, count, step)` moves the load `step`
+    /// loads along the dimension at `position`, `count` times. The stored tiles above one load come
+    /// first, finest first, each as far as the window holds it whole; then each dimension's rest, the
+    /// last dimension fastest. A buffer stored in no tiles is counted with the last dimension fastest.
+    pub(crate) fn order(&self, space: &Space) -> Vec<(usize, usize, usize)> {
+        let counts = self.counts(space);
+        let mut taken = vec![1; space.rank()];
+        let mut whole = vec![true; space.rank()];
+        let mut finest_first = Vec::new();
+        for &(dimension, count) in self
+            .above
+            .iter()
+            .filter(|&&(dimension, _)| space.contains(dimension))
+        {
+            let p = space.position(dimension);
+            whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * count);
+            if whole[p] {
+                finest_first.push((p, count, taken[p]));
+                taken[p] *= count;
+            }
+        }
+        for p in (0..space.rank()).rev() {
+            finest_first.push((p, counts[p] / taken[p], taken[p]));
+        }
+        finest_first.reverse();
+        finest_first
+    }
+
+    /// Values one load holds along its finest dimension: one line of it, the whole load where it
+    /// spans one dimension. A reader walking lines along that dimension takes `values() / run()` of
+    /// them a load.
+    pub(crate) fn run_length(&self) -> usize {
+        self.extents.first().map_or(1, |&(_, run)| run)
+    }
+
+    /// The dimension a one-dimension load runs along and its width, for a `reader` that places a
+    /// load along one dimension.
+    ///
+    /// # Panics
+    ///
+    /// When the load spans several dimensions, naming `reader`.
+    pub(crate) fn along_one_dimension(&self, reader: &str) -> (Dimension, usize) {
+        match self.extents.as_slice() {
+            &[one] => one,
+            extents => panic!(
+                "{reader} places a load along one dimension, and this operand loads {extents:?}: \
+                 read it with a narrower vector, or through a path that places a tile"
+            ),
+        }
+    }
+
+    /// The width of this load for a `reader` stepping slices along `innermost`, each `length`
+    /// values long, a whole load at a time.
+    ///
+    /// # Panics
+    ///
+    /// When the load spans several dimensions or runs across the slices, or a slice is no whole
+    /// number of loads long, naming `reader`.
+    pub(crate) fn width_along_slices(
+        &self,
+        innermost: Dimension,
+        length: usize,
+        reader: &str,
+    ) -> usize {
+        let (along, width) = self.along_one_dimension(reader);
+        assert!(
+            along == innermost,
+            "{reader} steps slices along {innermost:?}, and this operand loads along {along:?}: \
+             read it with a narrower vector"
+        );
+        assert!(
+            length.is_multiple_of(width),
+            "{reader} steps slices of {length} values, no whole number of {width}-wide loads: \
+             read it with a narrower vector"
+        );
+        width
+    }
+
+    /// How many values of one load lie between two neighbours along `dimension`: the product of the
+    /// extents finer than `dimension`'s. `0` off the dimensions the load spans.
+    pub(crate) fn step_along(&self, dimension: Dimension) -> usize {
+        let mut step = 1;
+        for &(a, extent) in &self.extents {
+            if a == dimension {
+                return step;
+            }
+            step *= extent;
+        }
+        0
     }
 
     /// How far along `dimension` the `line`-th of these loads of a window spanning `space` sits from
@@ -482,47 +523,10 @@ impl VectorTile {
     }
 }
 
-/// `load.count(space)`, `load.start(line, space)`, `load.index(&coords, space)`: written out by
-/// hand, since a compile-time value has no kernel-side twin for `#[cube]` to hang a method on.
 impl VectorTile {
     /// How many loads a window spanning `space` holds.
-    pub fn count(&self, space: &Space) -> u32 {
+    pub(crate) fn count(&self, space: &Space) -> u32 {
         VectorTile::count_of(space, self)
-    }
-
-    /// The first value of the `line`-th load of a window spanning `space`, one coordinate per
-    /// dimension, the loads counted in the order the buffer lays them (`order`):
-    /// neighbouring lines are neighbouring loads of one stored tile, then of the next.
-    pub fn start(&self, line: u32, space: &Space) -> Coords<u32> {
-        VectorTile::start_of(line, space, self)
-    }
-
-    /// Where the load starting at `coords` sits in a view of a window spanning `space` read in
-    /// these loads: each coordinate divided by the load's extent along its dimension.
-    pub fn index(&self, coords: &Coords<u32>, space: &Space) -> CoordsDyn {
-        VectorTile::index_of(coords, space, self)
-    }
-
-    pub fn __expand_count_method(&self, scope: &Scope, space: &Space) -> NativeExpand<u32> {
-        VectorTile::__expand_count_of(scope, space, self)
-    }
-
-    pub fn __expand_start_method(
-        &self,
-        scope: &Scope,
-        line: NativeExpand<u32>,
-        space: &Space,
-    ) -> <Coords<u32> as CubeType>::ExpandType {
-        VectorTile::__expand_start_of(scope, line, space, self)
-    }
-
-    pub fn __expand_index_method(
-        &self,
-        scope: &Scope,
-        coords: &<Coords<u32> as CubeType>::ExpandType,
-        space: &Space,
-    ) -> <CoordsDyn as CubeType>::ExpandType {
-        VectorTile::__expand_index_of(scope, coords, space, self)
     }
 }
 

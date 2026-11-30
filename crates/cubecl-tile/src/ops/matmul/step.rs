@@ -99,26 +99,6 @@ impl ProductStep {
             .map(StepCost::rescaled)
     }
 
-    /// What computing `next` spends where it reads this Step's sum as its `A` where the sum lies,
-    /// in the registers of the units that hold it, as attention's value reads its score
-    /// ([`Tile::stage_accumulator`](crate::Tile::stage_accumulator)). `None` where the sum cannot
-    /// stay there for `next`, which then reads it through shared memory.
-    pub fn kept_for(
-        &self,
-        next: &ProductStep,
-        device: &DeviceProperties,
-        target: &TargetProperties,
-    ) -> Option<StepCost> {
-        let kept = self.call(device, target, OpenedBy::StageAccumulator)?;
-        let held = FragmentSource::Fragments {
-            instruction: kept.instruction,
-            cell: kept.cell(),
-        };
-        ProductStep { lhs: held, ..*next }
-            .call(device, target, OpenedBy::Accumulator)
-            .map(|call| StepCost::drained(call, target, next.sum))
-    }
-
     /// How a stage its operands are staged through lays its cells out, asked for as `stated` and
     /// filled by `delivery`, where this Step's sum is drained into an output: the arrangement asked
     /// for, made one the instruction computing the Step reads and the fill writes
@@ -141,6 +121,8 @@ impl ProductStep {
             .map(|call| stated.read_by(call.instruction, delivery))
     }
 }
+
+impl ProductStep {}
 
 impl ProductStep {
     /// The Lowering's call for this Step, opened by `opened_by`.
@@ -241,6 +223,29 @@ impl core::fmt::Display for ProductStep {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let [m, n, k] = self.shape;
         write!(f, "{m}x{n}x{k}")
+    }
+}
+
+#[cfg(test)]
+impl ProductStep {
+    /// What computing `next` spends where it reads this Step's sum as its `A` where the sum lies,
+    /// in the registers of the units that hold it, as attention's value reads its score
+    /// ([`Tile::stage_accumulator`](crate::Tile::stage_accumulator)). `None` where the sum cannot
+    /// stay there for `next`, which then reads it through shared memory.
+    pub(crate) fn kept_for(
+        &self,
+        next: &ProductStep,
+        device: &DeviceProperties,
+        target: &TargetProperties,
+    ) -> Option<StepCost> {
+        let kept = self.call(device, target, OpenedBy::StageAccumulator)?;
+        let held = FragmentSource::Fragments {
+            instruction: kept.instruction,
+            cell: kept.cell(),
+        };
+        ProductStep { lhs: held, ..*next }
+            .call(device, target, OpenedBy::Accumulator)
+            .map(|call| StepCost::drained(call, target, next.sum))
     }
 }
 

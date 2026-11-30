@@ -92,23 +92,6 @@ impl Space {
         &self.shape
     }
 
-    /// Whether `other` is this space with some one-wide dimensions dropped, order and extents kept.
-    pub(crate) fn narrows_to(&self, other: &Space) -> bool {
-        self.dimensions()
-            .filter(|&dimension| other.contains(dimension))
-            .eq(other.dimensions())
-            && self
-                .dimensions()
-                .last()
-                .is_some_and(|dimension| other.contains(dimension))
-            && self
-                .dimensions()
-                .all(|dimension| match other.contains(dimension) {
-                    true => self.extent(dimension) == other.extent(dimension),
-                    false => self.extent(dimension) == 1,
-                })
-    }
-
     pub fn rank(&self) -> usize {
         self.shape.rank()
     }
@@ -129,10 +112,6 @@ impl Space {
         self.shape.dimensions()
     }
 
-    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
-        self.shape.extent_raw(dimension)
-    }
-
     /// The dimension's comptime size; panics on a `Dynamic` dimension.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.shape.extent(dimension)
@@ -149,6 +128,170 @@ impl Space {
     /// The listed dimensions with their extents, in the order listed.
     pub fn subspace(&self, dimensions: &[Dimension]) -> Space {
         Space::from_shape(self.shape.subspace(dimensions))
+    }
+}
+
+#[cube]
+impl Space {
+    /// Dimension `p`'s tile count for a sub-tile `edge`; comptime for a `Static` dimension.
+    pub fn count(&self, #[comptime] p: usize, #[comptime] edge: usize) -> usize {
+        match comptime!(self.shape.extent_raw(self.shape.dimension_at(p))) {
+            Extent::Static(n) => comptime!(n.div_ceil(edge)).runtime(),
+            Extent::Dynamic => (*self.sizes.index(p)).div_ceil(edge),
+        }
+    }
+}
+
+impl Space {
+    pub fn new(extents: &[(Dimension, usize)]) -> Self {
+        let extents: Vec<_> = extents
+            .iter()
+            .map(|&(a, n)| (a, Extent::Static(n)))
+            .collect();
+        Space::from_extents(&extents)
+    }
+
+    /// Flip the listed dimensions to `Dynamic`.
+    pub fn with_dynamic(mut self, dimensions: &[Dimension]) -> Self {
+        for dimension in dimensions {
+            assert!(
+                self.contains(*dimension),
+                "Space::with_dynamic: {dimension:?} is not a dimension of this space"
+            );
+        }
+        let entries: Vec<_> = self
+            .dimensions()
+            .map(|a| {
+                let extent = if dimensions.contains(&a) {
+                    Extent::Dynamic
+                } else {
+                    self.extent_raw(a)
+                };
+                (a, extent)
+            })
+            .collect();
+        self.shape = Shape::new(&entries);
+        self
+    }
+
+    /// Every dimension dynamic (see [`with_dynamic`](Space::with_dynamic)).
+    pub fn all_dynamic(self) -> Self {
+        let dimensions: Vec<_> = self.dimensions().collect();
+        self.with_dynamic(&dimensions)
+    }
+
+    /// The static extents, in dimension order.
+    pub fn extents(&self) -> Vec<(Dimension, usize)> {
+        self.dimensions()
+            .map(|dimension| (dimension, self.extent(dimension)))
+            .collect()
+    }
+
+    /// The smallest space containing every `part`, dimensions in first-appearance order, shared
+    /// dimensions broadcast-merged. E.g. `{M,K} ∪ {K,N} ∪ {M,N} = {M,N,K}`.
+    pub fn merge(parts: &[&Space]) -> Space {
+        let mut entries: SmallVec<[(Dimension, Extent); Space::MAX_RANK]> = SmallVec::new();
+
+        for part in parts {
+            for dimension in part.dimensions() {
+                let extent = part.extent_raw(dimension);
+                match entries.iter_mut().find(|(a, _)| *a == dimension) {
+                    Some(slot) => slot.1 = slot.1.broadcast(extent),
+                    None => entries.push((dimension, extent)),
+                }
+            }
+        }
+        Space::from_shape(Shape::new(&entries))
+    }
+
+    /// How far this box reaches along `dimension`: one where it does not name it.
+    ///
+    /// # Panics
+    ///
+    /// On a dynamic extent.
+    pub fn along(&self, dimension: Dimension) -> usize {
+        match self.contains(dimension) {
+            true => self.extent(dimension),
+            false => 1,
+        }
+    }
+
+    /// How many of `tile` this box is long along `dimension`: `None` where it is no whole number
+    /// of them.
+    ///
+    /// # Panics
+    ///
+    /// On a dynamic extent.
+    pub fn count_along(&self, dimension: Dimension, tile: &Space) -> Option<usize> {
+        let (whole, part) = (self.along(dimension), tile.along(dimension));
+        (1..=whole).find(|count| part * count == whole)
+    }
+
+    /// How many `tile`s this space holds, laid side by side along every dimension `tile` names; a
+    /// dimension it does not name it spans whole, one tile serving every position along it. An
+    /// `f16` activation loaded `{k 8}` fills a step `{k 16, n 16}` in two loads.
+    ///
+    /// # Panics
+    ///
+    /// Where `tile` names a dimension this space lacks, or does not divide its extent there.
+    pub fn tiles(&self, tile: &Space) -> usize {
+        tile.dimensions()
+            .map(|dimension| {
+                let (whole, part) = (self.extent(dimension), tile.extent(dimension));
+                assert!(
+                    whole.is_multiple_of(part),
+                    "Space::tiles: {part} along {dimension:?} does not tile {whole}"
+                );
+                whole / part
+            })
+            .product()
+    }
+
+    /// The dimensions `operands` jointly contract against `output`.
+    pub fn contracted(
+        operands: &[&Space],
+        output: &Space,
+    ) -> SmallVec<[Dimension; Space::MAX_RANK]> {
+        let merged = Space::merge(operands);
+        // Read raw: asking a `Dynamic` extent's comptime size panics.
+        let varies = |dimension: Dimension| merged.extent_raw(dimension) != Extent::Static(1);
+        let shared =
+            |dimension: Dimension| operands.iter().all(|operand| operand.contains(dimension));
+        merged
+            .difference(output)
+            .into_iter()
+            .filter(|&dimension| varies(dimension) || shared(dimension))
+            .collect()
+    }
+
+    /// How many cells the space holds.
+    pub fn cells(&self) -> usize {
+        self.dimensions()
+            .map(|dimension| self.extent(dimension))
+            .product()
+    }
+}
+
+impl Space {
+    /// Whether `other` is this space with some one-wide dimensions dropped, order and extents kept.
+    pub(crate) fn narrows_to(&self, other: &Space) -> bool {
+        self.dimensions()
+            .filter(|&dimension| other.contains(dimension))
+            .eq(other.dimensions())
+            && self
+                .dimensions()
+                .last()
+                .is_some_and(|dimension| other.contains(dimension))
+            && self
+                .dimensions()
+                .all(|dimension| match other.contains(dimension) {
+                    true => self.extent(dimension) == other.extent(dimension),
+                    false => self.extent(dimension) == 1,
+                })
+    }
+
+    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
+        self.shape.extent_raw(dimension)
     }
 
     /// This box listed in `held`'s order where `held` spans its dimensions longer than one, the
@@ -184,27 +327,11 @@ impl Space {
             sizes,
         }
     }
-
-    /// Dimension `p`'s tile count for a sub-tile `edge`; comptime for a `Static` dimension.
-    pub fn count(&self, #[comptime] p: usize, #[comptime] edge: usize) -> usize {
-        match comptime!(self.shape.extent_raw(self.shape.dimension_at(p))) {
-            Extent::Static(n) => comptime!(n.div_ceil(edge)).runtime(),
-            Extent::Dynamic => (*self.sizes.index(p)).div_ceil(edge),
-        }
-    }
 }
 
 impl Space {
     /// The most dimensions a space holds inline.
-    pub const MAX_RANK: usize = 6;
-
-    pub fn new(extents: &[(Dimension, usize)]) -> Self {
-        let extents: Vec<_> = extents
-            .iter()
-            .map(|&(a, n)| (a, Extent::Static(n)))
-            .collect();
-        Space::from_extents(&extents)
-    }
+    pub(crate) const MAX_RANK: usize = 6;
 
     /// Construct directly from [`Extent`]s.
     pub(crate) fn from_extents(extents: &[(Dimension, Extent)]) -> Self {
@@ -219,45 +346,9 @@ impl Space {
         }
     }
 
-    /// Flip the listed dimensions to `Dynamic`.
-    pub fn with_dynamic(mut self, dimensions: &[Dimension]) -> Self {
-        for dimension in dimensions {
-            assert!(
-                self.contains(*dimension),
-                "Space::with_dynamic: {dimension:?} is not a dimension of this space"
-            );
-        }
-        let entries: Vec<_> = self
-            .dimensions()
-            .map(|a| {
-                let extent = if dimensions.contains(&a) {
-                    Extent::Dynamic
-                } else {
-                    self.extent_raw(a)
-                };
-                (a, extent)
-            })
-            .collect();
-        self.shape = Shape::new(&entries);
-        self
-    }
-
-    /// Every dimension dynamic (see [`with_dynamic`](Space::with_dynamic)).
-    pub fn all_dynamic(self) -> Self {
-        let dimensions: Vec<_> = self.dimensions().collect();
-        self.with_dynamic(&dimensions)
-    }
-
     /// Every dimension is [`Static`](Extent::Static), so the walk is fully comptime.
     pub(crate) fn is_static(&self) -> bool {
         self.shape.is_static()
-    }
-
-    /// The static extents, in dimension order.
-    pub fn extents(&self) -> Vec<(Dimension, usize)> {
-        self.dimensions()
-            .map(|dimension| (dimension, self.extent(dimension)))
-            .collect()
     }
 
     /// The leaf `levels` reach below this space.
@@ -267,55 +358,15 @@ impl Space {
             .fold(self.clone(), |space, level| level.child(&space))
     }
 
-    /// The smallest space containing every `part`, dimensions in first-appearance order, shared
-    /// dimensions broadcast-merged. E.g. `{M,K} ∪ {K,N} ∪ {M,N} = {M,N,K}`.
-    pub fn merge(parts: &[&Space]) -> Space {
-        let mut entries: SmallVec<[(Dimension, Extent); Space::MAX_RANK]> = SmallVec::new();
-
-        for part in parts {
-            for dimension in part.dimensions() {
-                let extent = part.extent_raw(dimension);
-                match entries.iter_mut().find(|(a, _)| *a == dimension) {
-                    Some(slot) => slot.1 = slot.1.broadcast(extent),
-                    None => entries.push((dimension, extent)),
-                }
-            }
-        }
-        Space::from_shape(Shape::new(&entries))
-    }
-
-    /// How far this box reaches along `dimension`: one where it does not name it.
-    ///
-    /// # Panics
-    ///
-    /// On a dynamic extent.
-    pub fn along(&self, dimension: Dimension) -> usize {
-        match self.contains(dimension) {
-            true => self.extent(dimension),
-            false => 1,
-        }
-    }
-
     /// Whether this box divides `other`: along each of its dimensions, its extent divides
     /// `other`'s, one where `other` does not name the dimension.
     ///
     /// # Panics
     ///
     /// On a dynamic extent.
-    pub fn divides(&self, other: &Space) -> bool {
+    pub(crate) fn divides(&self, other: &Space) -> bool {
         self.dimensions()
             .all(|dimension| other.along(dimension).is_multiple_of(self.along(dimension)))
-    }
-
-    /// How many of `tile` this box is long along `dimension`: `None` where it is no whole number
-    /// of them.
-    ///
-    /// # Panics
-    ///
-    /// On a dynamic extent.
-    pub fn count_along(&self, dimension: Dimension, tile: &Space) -> Option<usize> {
-        let (whole, part) = (self.along(dimension), tile.along(dimension));
-        (1..=whole).find(|count| part * count == whole)
     }
 
     /// How many of this box, along each dimension it or a divisor names, the smallest box made of
@@ -344,26 +395,6 @@ impl Space {
             .expect("some count of a box should be a multiple of every divisor")
     }
 
-    /// How many `tile`s this space holds, laid side by side along every dimension `tile` names; a
-    /// dimension it does not name it spans whole, one tile serving every position along it. An
-    /// `f16` activation loaded `{k 8}` fills a step `{k 16, n 16}` in two loads.
-    ///
-    /// # Panics
-    ///
-    /// Where `tile` names a dimension this space lacks, or does not divide its extent there.
-    pub fn tiles(&self, tile: &Space) -> usize {
-        tile.dimensions()
-            .map(|dimension| {
-                let (whole, part) = (self.extent(dimension), tile.extent(dimension));
-                assert!(
-                    whole.is_multiple_of(part),
-                    "Space::tiles: {part} along {dimension:?} does not tile {whole}"
-                );
-                whole / part
-            })
-            .product()
-    }
-
     /// The dimensions in this space but not in `output`: those contracted.
     pub(crate) fn difference(&self, output: &Space) -> SmallVec<[Dimension; Space::MAX_RANK]> {
         self.dimensions()
@@ -380,23 +411,6 @@ impl Space {
         };
         let sums_lines = width > 1 && contracted.last() == Some(&lined) && whole_lines;
         if sums_lines { width } else { 1 }
-    }
-
-    /// The dimensions `operands` jointly contract against `output`.
-    pub fn contracted(
-        operands: &[&Space],
-        output: &Space,
-    ) -> SmallVec<[Dimension; Space::MAX_RANK]> {
-        let merged = Space::merge(operands);
-        // Read raw: asking a `Dynamic` extent's comptime size panics.
-        let varies = |dimension: Dimension| merged.extent_raw(dimension) != Extent::Static(1);
-        let shared =
-            |dimension: Dimension| operands.iter().all(|operand| operand.contains(dimension));
-        merged
-            .difference(output)
-            .into_iter()
-            .filter(|&dimension| varies(dimension) || shared(dimension))
-            .collect()
     }
 
     /// The `k` edge this operand contracts over against `output`.
@@ -418,13 +432,6 @@ impl Space {
                 .collect()
         };
         listed(lhs) == listed(rhs)
-    }
-
-    /// How many cells the space holds.
-    pub fn cells(&self) -> usize {
-        self.dimensions()
-            .map(|dimension| self.extent(dimension))
-            .product()
     }
 
     /// How many slices along `dimension` the space holds: one for every index of its other

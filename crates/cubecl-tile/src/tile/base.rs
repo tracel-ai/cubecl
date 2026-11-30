@@ -712,14 +712,9 @@ impl Tile {
     pub fn scales_kept_beside(&self) -> Tile {
         unexpanded!()
     }
-
-    /// These packed values decoded by a stage's fill into `element`, as the reader's stages hold
-    /// them: what its fragments then load, so a sum opened on them is opened on `element`'s
-    /// values, as a sum over two packed operands both decoded must be.
-    pub fn decoded_into(&self, _element: ElemType) -> Tile {
-        unexpanded!()
-    }
 }
+
+impl Tile {}
 
 impl TileExpand {
     /// This tile's own box, readable inside `comptime!`.
@@ -739,10 +734,6 @@ impl TileExpand {
         FactorExpand::of(self).__expand_whole_method(scope)
     }
 
-    pub fn __expand_decoded_into_method(&self, _scope: &Scope, element: ElemType) -> TileExpand {
-        scales::expand_decoded_into(self, _scope, element)
-    }
-
     pub fn __expand_scales_kept_beside_method(&self, _scope: &Scope) -> TileExpand {
         scales::expand_scales_kept_beside(self, _scope)
     }
@@ -751,6 +742,8 @@ impl TileExpand {
         scales::expand_lookup(self, _scope, table)
     }
 }
+
+impl TileExpand {}
 
 #[cube]
 impl Tile {

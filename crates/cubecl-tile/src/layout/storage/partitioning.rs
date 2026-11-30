@@ -39,6 +39,110 @@ pub struct StoragePartitioning {
 }
 
 impl StoragePartitioning {
+    /// The stated tiles, finest first.
+    pub fn tiles(&self) -> &[(Dimension, usize)] {
+        &self.tiles
+    }
+
+    /// The order the rest of each dimension follows, finest first.
+    pub fn order(&self) -> &[Dimension] {
+        &self.order
+    }
+
+    /// How far apart its coarsest pieces start: back to back where `None`.
+    pub fn stagger(&self) -> Option<Stagger> {
+        self.stagger
+    }
+
+    /// This partitioning with its coarsest pieces laid `stagger` apart.
+    pub fn staggered(self, stagger: Stagger) -> Self {
+        Self {
+            stagger: Some(stagger),
+            ..self
+        }
+    }
+
+    /// The buffer's axes, coarsest first, each named by the dimension it is a piece of.
+    pub fn labels(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+        names_of_pieces(StoragePartitioning::level_major(
+            dimensions,
+            &self.fragments(dimensions),
+        ))
+    }
+
+    /// The buffer storing a tensor of `extents`: its axes in [`labels`](Self::labels)' order and
+    /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
+    /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
+    ///
+    /// For a folded broadcast, the retained [`order`](Self::order) must contain exactly the
+    /// requested dimensions, each once, or this returns [`Decline::StorageOrderUnmatched`].
+    /// Successful materialization uses the full requested extents.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::StorageOrderUnmatched`] as said above, [`Decline::StoredTileUnwhole`] where a
+    /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
+    /// the pieces cannot be recorded as a tiling.
+    pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
+        let dimensions: SmallVec<[Dimension; Space::MAX_RANK]> =
+            extents.iter().map(|&(dimension, _)| dimension).collect();
+        let named =
+            |dimension: &Dimension| self.order.iter().filter(|&a| a == dimension).count() == 1;
+        if self.order.len() != dimensions.len() || !dimensions.iter().all(named) {
+            return Err(Decline::StorageOrderUnmatched {
+                order: self.order.to_vec(),
+                dimensions: dimensions.to_vec(),
+            });
+        }
+        let pieces = self.pieces(extents, &[]).map_err(|misfit| match misfit {
+            TileMisfit::Unwhole {
+                dimension,
+                extent,
+                tile,
+            } => Decline::StoredTileUnwhole {
+                dimension,
+                extent,
+                tile,
+            },
+            _ => unreachable!("only the rest of a dimension is computed against its extent"),
+        })?;
+        let tiling = Tiling::new(&self.fragments(&dimensions))
+            .map_err(Decline::StoragePiecesUnrecordable)?;
+        // A piece of one steps nowhere, so the stagger pads the coarsest piece that steps.
+        let staggered = self
+            .stagger
+            .zip(pieces.iter().rposition(|piece| piece.count > 1));
+        let strides: PieceList<usize> = pieces
+            .iter()
+            .enumerate()
+            .scan(1, |run, (p, piece)| {
+                let stride = match staggered {
+                    Some((stagger, at)) if at == p => stagger.pitch(*run),
+                    _ => *run,
+                };
+                *run = stride * piece.count;
+                Some(stride)
+            })
+            .collect();
+        // `labels` names a dimension's pieces coarsest first; `pieces` lists them finest first.
+        let mut taken: PieceList<bool> = SmallVec::from_elem(false, pieces.len());
+        let axes: PieceList<(usize, usize)> = self
+            .labels(&dimensions)
+            .iter()
+            .map(|&dimension| {
+                let p = (0..pieces.len())
+                    .rev()
+                    .find(|&p| !taken[p] && pieces[p].dimension == dimension)
+                    .expect("a dimension should have as many pieces as it has axes");
+                taken[p] = true;
+                (pieces[p].count, strides[p])
+            })
+            .collect();
+        Ok(Geometry::new(&axes).with_tiling(tiling))
+    }
+}
+
+impl StoragePartitioning {
     /// The statement a bound buffer was written from, read off its axes by stride; `labels` name
     /// the trailing axes. Read as far as each dimension's finer pieces lie inside its coarser ones,
     /// which in a tensor core's layout may be its finest piece alone. `None` where the buffer's order
@@ -46,7 +150,7 @@ impl StoragePartitioning {
     /// [`stagger`](Self::stagger) is not read back: a padded coarsest stride orders the pieces as a
     /// dense one does, so the tiles and their order read the same, but a reader asking where runs
     /// are contiguous asks the geometry's strides (`Geometry::dense_run`).
-    pub fn new(geometry: &Geometry, labels: &[Dimension]) -> Option<Self> {
+    pub(crate) fn new(geometry: &Geometry, labels: &[Dimension]) -> Option<Self> {
         let rank = geometry.rank();
         let unlabelled = rank.saturating_sub(labels.len());
         let tiling = geometry.tiling();
@@ -122,37 +226,6 @@ impl StoragePartitioning {
         })
     }
 
-    /// The stated tiles, finest first.
-    pub fn tiles(&self) -> &[(Dimension, usize)] {
-        &self.tiles
-    }
-
-    /// The order the rest of each dimension follows, finest first.
-    pub fn order(&self) -> &[Dimension] {
-        &self.order
-    }
-
-    /// How far apart its coarsest pieces start: back to back where `None`.
-    pub fn stagger(&self) -> Option<Stagger> {
-        self.stagger
-    }
-
-    /// This partitioning with its coarsest pieces laid `stagger` apart.
-    pub fn staggered(self, stagger: Stagger) -> Self {
-        Self {
-            stagger: Some(stagger),
-            ..self
-        }
-    }
-
-    /// The buffer's axes, coarsest first, each named by the dimension it is a piece of.
-    pub fn labels(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
-        names_of_pieces(StoragePartitioning::level_major(
-            dimensions,
-            &self.fragments(dimensions),
-        ))
-    }
-
     /// The axes of a buffer storing `dimensions` as `fragments` pieces each, level-major, each the
     /// dimension it is a piece of and how many of that dimension's pieces are coarser: `[k, n]`
     /// stored `[k/32, n/32, 32, 32]` is `[(K, 0), (N, 0), (K, 1), (N, 1)]`.
@@ -183,7 +256,7 @@ impl StoragePartitioning {
     /// For a partitioning read from a buffer, supply that buffer's logical extents.
     /// Stated tiles are taken whole; the rest of a dimension may be divided.
     /// Reaching a zero count while consuming the tile returns [`TileMisfit::Unwhole`].
-    pub fn holds(
+    pub(crate) fn holds(
         &self,
         tile: &[(Dimension, usize)],
         extents: &[(Dimension, usize)],
@@ -264,77 +337,6 @@ impl StoragePartitioning {
             tiles.push(tile.clone());
         }
         tiles
-    }
-
-    /// The buffer storing a tensor of `extents`: its axes in [`labels`](Self::labels)' order and
-    /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
-    /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
-    ///
-    /// For a folded broadcast, the retained [`order`](Self::order) must contain exactly the
-    /// requested dimensions, each once, or this returns [`Decline::StorageOrderUnmatched`].
-    /// Successful materialization uses the full requested extents.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::StorageOrderUnmatched`] as said above, [`Decline::StoredTileUnwhole`] where a
-    /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
-    /// the pieces cannot be recorded as a tiling.
-    pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
-        let dimensions: SmallVec<[Dimension; Space::MAX_RANK]> =
-            extents.iter().map(|&(dimension, _)| dimension).collect();
-        let named =
-            |dimension: &Dimension| self.order.iter().filter(|&a| a == dimension).count() == 1;
-        if self.order.len() != dimensions.len() || !dimensions.iter().all(named) {
-            return Err(Decline::StorageOrderUnmatched {
-                order: self.order.to_vec(),
-                dimensions: dimensions.to_vec(),
-            });
-        }
-        let pieces = self.pieces(extents, &[]).map_err(|misfit| match misfit {
-            TileMisfit::Unwhole {
-                dimension,
-                extent,
-                tile,
-            } => Decline::StoredTileUnwhole {
-                dimension,
-                extent,
-                tile,
-            },
-            _ => unreachable!("only the rest of a dimension is computed against its extent"),
-        })?;
-        let tiling = Tiling::new(&self.fragments(&dimensions))
-            .map_err(Decline::StoragePiecesUnrecordable)?;
-        // A piece of one steps nowhere, so the stagger pads the coarsest piece that steps.
-        let staggered = self
-            .stagger
-            .zip(pieces.iter().rposition(|piece| piece.count > 1));
-        let strides: PieceList<usize> = pieces
-            .iter()
-            .enumerate()
-            .scan(1, |run, (p, piece)| {
-                let stride = match staggered {
-                    Some((stagger, at)) if at == p => stagger.pitch(*run),
-                    _ => *run,
-                };
-                *run = stride * piece.count;
-                Some(stride)
-            })
-            .collect();
-        // `labels` names a dimension's pieces coarsest first; `pieces` lists them finest first.
-        let mut taken: PieceList<bool> = SmallVec::from_elem(false, pieces.len());
-        let axes: PieceList<(usize, usize)> = self
-            .labels(&dimensions)
-            .iter()
-            .map(|&dimension| {
-                let p = (0..pieces.len())
-                    .rev()
-                    .find(|&p| !taken[p] && pieces[p].dimension == dimension)
-                    .expect("a dimension should have as many pieces as it has axes");
-                taken[p] = true;
-                (pieces[p].count, strides[p])
-            })
-            .collect();
-        Ok(Geometry::new(&axes).with_tiling(tiling))
     }
 
     /// How many buffer axes each of `dimensions` is stored as: one per stated tile along it, and

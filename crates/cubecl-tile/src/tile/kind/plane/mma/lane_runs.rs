@@ -60,9 +60,21 @@ impl LaneMap {
     /// at, which a host sizing one reads rather than stating its own.
     pub const PLANE_UNITS: usize = 32;
 
+    /// The instruction's `m × n`.
+    pub fn edges(&self) -> (usize, usize) {
+        self.edges
+    }
+
+    /// The depths along `k` it lays out, shallowest first.
+    pub fn depths(&self) -> &'static [usize] {
+        self.depths
+    }
+}
+
+impl LaneMap {
     /// NVIDIA's `m16n8k16`: unit `u` holds quad `u % 4` of `k`, an `A`'s rows `u / 4` and
     /// `u / 4 + 8`, a `B`'s column `u / 4`.
-    pub const NVIDIA_M16N8K16: LaneMap = LaneMap {
+    pub(crate) const NVIDIA_M16N8K16: LaneMap = LaneMap {
         edges: (16, 8),
         depths: &[16],
         units_per_row: 4,
@@ -73,29 +85,13 @@ impl LaneMap {
     /// RDNA3's `16 × 16`, sixteen or thirty-two deep: unit `u` holds every value of `k` along row
     /// `u % 16` of an `A`, or that column of a `B`, in order, the plane's two halves holding the
     /// same.
-    pub const RDNA3_16X16: LaneMap = LaneMap {
+    pub(crate) const RDNA3_16X16: LaneMap = LaneMap {
         edges: (16, 16),
         depths: &[16, 32],
         units_per_row: 1,
         rows_spanned: 16,
         rows_per_a_unit: 1,
     };
-
-    /// The instruction's `m × n`.
-    pub fn edges(&self) -> (usize, usize) {
-        self.edges
-    }
-
-    /// The depths along `k` it lays out, shallowest first.
-    pub fn depths(&self) -> &'static [usize] {
-        self.depths
-    }
-
-    /// Units sharing one row of `A` or column of `B`, each holding its own part of `k`: a unit's
-    /// run of a window is the window over these.
-    pub fn units_per_row(&self) -> usize {
-        self.units_per_row
-    }
 
     /// Slots of one `depth`-deep instruction's `k` a unit holds.
     fn slots_per_unit(&self, depth: usize) -> usize {

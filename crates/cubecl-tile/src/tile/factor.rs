@@ -223,14 +223,6 @@ impl FactorExpand {
         self.decoded_into
     }
 
-    /// This factor, the values under it decoded by a stage's fill into `element`.
-    pub(crate) fn decoded_into(self, element: ElemType) -> Self {
-        FactorExpand {
-            decoded_into: Some(element),
-            ..self
-        }
-    }
-
     /// This factor, its scales kept beside the values by a stage.
     pub(crate) fn kept_beside(self) -> Self {
         FactorExpand {

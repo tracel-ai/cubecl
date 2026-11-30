@@ -54,28 +54,80 @@ impl GlobalOperand {
         )
     }
 
-    /// The writable twin of [`tensor`](GlobalOperand::tensor).
-    pub fn tensor_mut<T: Numeric, E: CubePrimitive<Scalar = T>>(
-        tensor: &mut Tensor<E>,
+    /// An operand whose values are handed to `sink` instead of stored, under the stated geometry.
+    /// Under [`Accumulate`](Write::Accumulate) the buffer must hold zero; under
+    /// [`Exclusive`](Write::Exclusive), anything: the first turn replaces it.
+    pub fn sink<T: Numeric>(
+        sink: ErasedTensor<T, WriteOnly>,
+        geometry: RuntimeGeometry,
+        #[comptime] vector_size: usize,
+        #[comptime] space: Space,
+        #[comptime] spec: TileSpec,
+        #[comptime] write: Write,
+    ) -> GlobalOperand {
+        comptime!(assert!(
+            spec.packing().as_stored(),
+            "GlobalOperand::sink: a sink is written at the width it states, so its spec may not \
+             state a packing ({:?}) on top of it",
+            spec.packing()
+        ));
+        GlobalOperand {
+            backing: Backing::new_WriteCall(RawCall::of::<T>(sink)),
+            geometry,
+            bound_width: vector_size,
+            space,
+            spec,
+            write,
+            coefficients: Coords::<u32>::new(),
+            offsets: Coords::<i32>::new(),
+            paging: ComptimeOption::new_None(),
+        }
+    }
+
+    /// An operand whose values come from `source` instead of memory, under the stated geometry.
+    pub fn source<T: Numeric>(
+        source: ErasedTensor<T, ReadOnly>,
+        geometry: RuntimeGeometry,
+        #[comptime] vector_size: usize,
         #[comptime] space: Space,
         #[comptime] spec: TileSpec,
     ) -> GlobalOperand {
-        GlobalOperand::of_tensor::<T, E>(
-            &*tensor,
-            space.clone(),
+        comptime!(assert!(
+            spec.packing().as_stored(),
+            "GlobalOperand::source: a source is read at the width it states, so its spec may not \
+             state a packing ({:?}) on top of it",
+            spec.packing()
+        ));
+        GlobalOperand {
+            backing: Backing::new_ReadCall(RawCall::of::<T>(source)),
+            geometry,
+            bound_width: vector_size,
+            space,
             spec,
-            Coords::<u32>::new(),
-            Coords::<i32>::new(),
-            ComptimeOption::new_None(),
-            true,
-        )
+            write: comptime!(Write::Replace),
+            coefficients: Coords::<u32>::new(),
+            offsets: Coords::<i32>::new(),
+            paging: ComptimeOption::new_None(),
+        }
     }
 
+    /// This operand as a [`Tile`] at the top of `levels`.
+    pub fn tile<T: Numeric>(self, #[comptime] levels: Vec<Level>) -> Tile {
+        let place = comptime!(Placement::root(
+            self.space.subspace(self.spec.dimensions()),
+            levels
+        ));
+        Tile::new::<T>(TileKind::new_Memory(Memory::global(self)), place.clone())
+    }
+}
+
+#[cube]
+impl GlobalOperand {
     /// [`tensor`](GlobalOperand::tensor) over a pool of pages, read as the sequences `table` names
     /// as pages: the spec states which dimensions the table resolves, the tensor is the pool as
     /// it lies, and the operand's extent along the two dimensions is the table's. Read-only: a
     /// pool is written where it lies.
-    pub fn paged<T: Numeric, E: CubePrimitive<Scalar = T>>(
+    pub(crate) fn paged<T: Numeric, E: CubePrimitive<Scalar = T>>(
         tensor: &Tensor<E>,
         table: &Tensor<u32>,
         #[comptime] space: Space,
@@ -107,7 +159,10 @@ impl GlobalOperand {
             false,
         )
     }
+}
 
+#[cube]
+impl GlobalOperand {
     /// [`tensor`](GlobalOperand::tensor) for a gather with a runtime affine map.
     /// `coefficients` and `offsets` follow the field order; only their lengths are checked.
     /// Written only where `writable`.
@@ -180,72 +235,6 @@ impl GlobalOperand {
             offsets,
             paging,
         }
-    }
-
-    /// An operand whose values are handed to `sink` instead of stored, under the stated geometry.
-    /// Under [`Accumulate`](Write::Accumulate) the buffer must hold zero; under
-    /// [`Exclusive`](Write::Exclusive), anything: the first turn replaces it.
-    pub fn sink<T: Numeric>(
-        sink: ErasedTensor<T, WriteOnly>,
-        geometry: RuntimeGeometry,
-        #[comptime] vector_size: usize,
-        #[comptime] space: Space,
-        #[comptime] spec: TileSpec,
-        #[comptime] write: Write,
-    ) -> GlobalOperand {
-        comptime!(assert!(
-            spec.packing().as_stored(),
-            "GlobalOperand::sink: a sink is written at the width it states, so its spec may not \
-             state a packing ({:?}) on top of it",
-            spec.packing()
-        ));
-        GlobalOperand {
-            backing: Backing::new_WriteCall(RawCall::of::<T>(sink)),
-            geometry,
-            bound_width: vector_size,
-            space,
-            spec,
-            write,
-            coefficients: Coords::<u32>::new(),
-            offsets: Coords::<i32>::new(),
-            paging: ComptimeOption::new_None(),
-        }
-    }
-
-    /// An operand whose values come from `source` instead of memory, under the stated geometry.
-    pub fn source<T: Numeric>(
-        source: ErasedTensor<T, ReadOnly>,
-        geometry: RuntimeGeometry,
-        #[comptime] vector_size: usize,
-        #[comptime] space: Space,
-        #[comptime] spec: TileSpec,
-    ) -> GlobalOperand {
-        comptime!(assert!(
-            spec.packing().as_stored(),
-            "GlobalOperand::source: a source is read at the width it states, so its spec may not \
-             state a packing ({:?}) on top of it",
-            spec.packing()
-        ));
-        GlobalOperand {
-            backing: Backing::new_ReadCall(RawCall::of::<T>(source)),
-            geometry,
-            bound_width: vector_size,
-            space,
-            spec,
-            write: comptime!(Write::Replace),
-            coefficients: Coords::<u32>::new(),
-            offsets: Coords::<i32>::new(),
-            paging: ComptimeOption::new_None(),
-        }
-    }
-
-    /// This operand as a [`Tile`] at the top of `levels`.
-    pub fn tile<T: Numeric>(self, #[comptime] levels: Vec<Level>) -> Tile {
-        let place = comptime!(Placement::root(
-            self.space.subspace(self.spec.dimensions()),
-            levels
-        ));
-        Tile::new::<T>(TileKind::new_Memory(Memory::global(self)), place.clone())
     }
 }
 

@@ -209,12 +209,6 @@ pub fn expand_fragment_source(this: &TileExpand, scope: &Scope) -> FragmentSourc
     }
 }
 
-pub fn expand_decoded_into(this: &TileExpand, _scope: &Scope, element: ElemType) -> TileExpand {
-    let mut decoded = this.clone();
-    *decoded.carried_scales_mut() = this.carried_scales().clone().decoded_into(element);
-    decoded
-}
-
 pub fn expand_scales_kept_beside(this: &TileExpand, _scope: &Scope) -> TileExpand {
     let mut kept = this.clone();
     *kept.carried_scales_mut() = this.carried_scales().clone().kept_beside();

@@ -141,11 +141,6 @@ impl OperandReads {
         }
     }
 
-    /// Whether one read brings one value and no scale: a float tensor.
-    pub fn is_plain(&self) -> bool {
-        self.read.values() == 1 && self.scale.is_none()
-    }
-
     /// These reads with their dimension `from` named `to`: the same reads and scales, over a matrix
     /// whose dimensions another reader names otherwise.
     pub fn renamed(self, from: Dimension, to: Dimension) -> Self {
@@ -181,6 +176,16 @@ impl OperandReads {
     /// The dimension this operand's scales are grouped along, where they group one.
     pub fn scaled_along(&self) -> Option<Dimension> {
         self.scale.as_ref().and_then(|tile| tile.dimension())
+    }
+}
+
+impl OperandReads {}
+
+#[cfg(test)]
+impl OperandReads {
+    /// Whether one read brings one value and no scale: a float tensor.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.read.values() == 1 && self.scale.is_none()
     }
 }
 

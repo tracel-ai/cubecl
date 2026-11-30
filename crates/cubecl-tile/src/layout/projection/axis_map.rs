@@ -209,21 +209,6 @@ impl PhysicalAxisMap {
         PhysicalAxisMap::piece_of(dimension, 0)
     }
 
-    /// One of the pieces `dimension` is stored as, an axis each, `piece` of them coarser.
-    pub fn piece_of(dimension: Dimension, piece: usize) -> Self {
-        PhysicalAxisMap {
-            terms: SmallVec::from_slice(&[DimensionTerm {
-                dimension,
-                scale: Scale::Static(1),
-                digit: None,
-            }]),
-            offset: Offset::Static(0),
-            divisor: Divisor::Static(1),
-            composition: Composition::Disjoint,
-            piece,
-        }
-    }
-
     /// This physical axis partitioned by several logical ones, coarsest first:
     /// `disjoint(&[(KB, 32), (KI, 1)])` is `k = kb * 32 + ki`.
     pub fn disjoint(terms: &[(Dimension, usize)]) -> Self {
@@ -334,6 +319,23 @@ impl PhysicalAxisMap {
             .iter()
             .find(|t| t.dimension == dimension)
             .map_or(0, |t| t.scale.get())
+    }
+}
+
+impl PhysicalAxisMap {
+    /// One of the pieces `dimension` is stored as, an axis each, `piece` of them coarser.
+    pub(crate) fn piece_of(dimension: Dimension, piece: usize) -> Self {
+        PhysicalAxisMap {
+            terms: SmallVec::from_slice(&[DimensionTerm {
+                dimension,
+                scale: Scale::Static(1),
+                digit: None,
+            }]),
+            offset: Offset::Static(0),
+            divisor: Divisor::Static(1),
+            composition: Composition::Disjoint,
+            piece,
+        }
     }
 }
 
