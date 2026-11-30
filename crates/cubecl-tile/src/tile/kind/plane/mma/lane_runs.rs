@@ -386,10 +386,7 @@ impl LaneRun {
             at
         }
     }
-}
 
-#[cube]
-impl LaneRun {
     /// The first row this unit holds: its group of units sharing a row, wrapped onto the rows the
     /// units span where the plane's later units hold what its first ones do.
     fn unit_row(#[comptime] run: LaneRun) -> u32 {
