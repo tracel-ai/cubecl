@@ -86,15 +86,7 @@ pub fn mma_operand<T: Numeric>(
         TileKind::PlaneTile(tile) => match tile {
             PlaneTile::Mma(data) => match &data.fragment {
                 // A left factor held as an accumulator, a run of one.
-                MmaFragment::Acc(_) => {
-                    comptime!(assert!(
-                        ident == MatrixIdent::A,
-                        "Tile::mma_operand: an accumulator is reread as the A operand alone"
-                    ));
-                    let mut run = Sequence::<PlaneTile>::new();
-                    run.push(tile.clone());
-                    accumulators_as_a::<T>(&run, m, n, k, io, operands)
-                }
+                MmaFragment::Acc(_) => accumulator_as_a::<T>(tile, ident, m, n, k, io, operands),
                 MmaFragment::Lhs(_)
                 | MmaFragment::Rhs(_)
                 | MmaFragment::LhsBlockScaled(..)
@@ -107,24 +99,76 @@ pub fn mma_operand<T: Numeric>(
         // A left factor held as accumulators along `k`: an instruction deeper than they are
         // wide reads them as one `A`, as an attention's value reads its scores.
         TileKind::PlanePartition(partition) => {
-            comptime!(assert!(
-                ident == MatrixIdent::A
-                    && partition.m_tiles == 1
-                    && layout == MatrixLayout::RowMajor,
-                "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
-                 along the contraction, read as the A operand of one instruction"
-            ));
-            accumulators_as_a::<T>(&partition.frags, m, n, k, io, operands)
+            grid_as_a::<T>(partition, ident, m, n, k, layout, io, operands)
         }
         TileKind::Memory(_) => {
-            let mut data = MmaData::operand::<T>(ident, m, n, k, layout, io, operands);
-            data.load_window::<T>(this, load);
-            data
+            loaded_operand::<T>(this, ident, m, n, k, layout, io, operands, load)
         }
         TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => {
             panic!("Tile::mma_operand: an operand must be a fragment or a memory window")
         }
     }
+}
+
+/// The one accumulator `tile`, reread as a run of one as the `A` operand.
+#[cube]
+fn accumulator_as_a<T: Numeric>(
+    tile: &PlaneTile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+    #[comptime] io: MmaIo,
+    #[comptime] operands: MmaOperands,
+) -> MmaData {
+    comptime!(assert!(
+        ident == MatrixIdent::A,
+        "Tile::mma_operand: an accumulator is reread as the A operand alone"
+    ));
+    let mut run = Sequence::<PlaneTile>::new();
+    run.push(tile.clone());
+    accumulators_as_a::<T>(&run, m, n, k, io, operands)
+}
+
+/// The grid of accumulators `partition`, one along `m`, reread as the `A` operand of one
+/// instruction.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn grid_as_a<T: Numeric>(
+    partition: &PlanePartition,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] io: MmaIo,
+    #[comptime] operands: MmaOperands,
+) -> MmaData {
+    comptime!(assert!(
+        ident == MatrixIdent::A && partition.m_tiles == 1 && layout == MatrixLayout::RowMajor,
+        "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
+         along the contraction, read as the A operand of one instruction"
+    ));
+    accumulators_as_a::<T>(&partition.frags, m, n, k, io, operands)
+}
+
+/// A new `ident` fragment loaded from the memory window `this` is.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn loaded_operand<T: Numeric>(
+    this: &Tile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] io: MmaIo,
+    #[comptime] operands: MmaOperands,
+    #[comptime] load: DeepLoad,
+) -> MmaData {
+    let mut data = MmaData::operand::<T>(ident, m, n, k, layout, io, operands);
+    data.load_window::<T>(this, load);
+    data
 }
 
 /// How a contraction loads its factors' fragments where they are deeper than its instruction:

@@ -522,8 +522,8 @@ fn strided_2d(
         let dimensions = MatrixDimensions::accumulator(out, &lhs.placement().space);
         let cols = dimensions.cols(out);
         let rows = dimensions.rows(out);
-        reads_as_matrix(&rhs.placement().space, kc, cols, !rhs_along_k)
-            && reads_as_matrix(&lhs.placement().space, kc, rows, lhs_along_m)
+        contracted_matrix(&rhs.placement().space, kc, cols, !rhs_along_k).is_ok()
+            && contracted_matrix(&lhs.placement().space, kc, rows, lhs_along_m).is_ok()
     });
     comptime!(assert!(
         !lhs_gathered && !rhs_gathered && flat,
@@ -536,15 +536,19 @@ fn strided_2d(
     ));
 }
 
-/// Whether `space` reads as one matrix with `kc` contracted against `edge` rows or columns, the
-/// contraction its rows where `k_rows`.
-fn reads_as_matrix(space: &Space, kc: usize, edge: usize, k_rows: bool) -> bool {
-    let matrix = if k_rows {
+/// `space` read as one matrix of `kc` contracted values against `edge` kept ones, the contraction
+/// along its rows where `k_rows` and along its columns otherwise.
+pub fn contracted_matrix(
+    space: &Space,
+    kc: usize,
+    edge: usize,
+    k_rows: bool,
+) -> Result<MatrixDimensions, NoMatrix> {
+    if k_rows {
         MatrixDimensions::new(space, kc, edge)
     } else {
         MatrixDimensions::new(space, edge, kc)
-    };
-    matrix.is_ok()
+    }
 }
 
 /// Whether `factor` is read col-major: a col-major cmma fragment, or a staged window laid out as

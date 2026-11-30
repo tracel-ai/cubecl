@@ -299,11 +299,7 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
             }
             let landed = scales.apply_at::<S, RUN>(values, &at);
             if mine < lines {
-                let base = offset_of(&at, strides.clone());
-                #[unroll]
-                for v in 0..run {
-                    window[base + v * run_stride] = landed.extract(v);
-                }
+                write_run::<S, RUN>(&mut window, landed, &at, strides.clone(), run, run_stride);
             }
         }
     }
@@ -311,23 +307,44 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
     landing
 }
 
+/// The `run` values of `landed` written to `window` from the cell at `at`, `run_stride` apart.
+#[cube]
+fn write_run<S: Numeric, R: Size>(
+    window: &mut Shared<[S]>,
+    landed: Vector<S, R>,
+    at: &Coords<u32>,
+    #[comptime] strides: Vec<usize>,
+    #[comptime] run: usize,
+    #[comptime] run_stride: usize,
+) {
+    let base = offset_of(at, strides);
+    #[unroll]
+    for v in 0..run {
+        window[base + v * run_stride] = landed.extract(v);
+    }
+}
+
 #[cube]
 pub fn load_into<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] out: &Space) {
     let cols = comptime!(landed_cols(&this.placement().space, out) as u32);
     match &this.kind() {
-        TileKind::Memory(m) => {
-            comptime!(assert!(
-                m.address == AddressSpace::Shared,
-                "mma: a fragment loads from a shared window"
-            ));
-            cmma::load(frag, m.window_slice::<E>(), cols)
-        }
+        TileKind::Memory(m) => load_from_shared::<E>(m, frag, cols),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => panic!("mma: a fragment loads from a shared window"),
     }
+}
+
+/// `frag` loaded from the shared window `m`, `cols` wide.
+#[cube]
+fn load_from_shared<E: Numeric>(m: &Memory, frag: &mut Matrix<E>, #[comptime] cols: u32) {
+    comptime!(assert!(
+        m.address == AddressSpace::Shared,
+        "mma: a fragment loads from a shared window"
+    ));
+    cmma::load(frag, m.window_slice::<E>(), cols)
 }
 
 /// The column count of a landed window's matrix: the trailing dimensions on the innermost
