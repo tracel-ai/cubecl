@@ -481,6 +481,14 @@ mod contraction_tests {
     const K: Dimension = Dimension(2);
     const R: Dimension = Dimension(3);
 
+    /// A dimension the space does not have would be dropped silently, leaving the kernel
+    /// specialized along the dimension the caller meant to free.
+    #[test]
+    #[should_panic(expected = "is not a dimension of this space")]
+    fn dynamic_along_an_unknown_dimension_panics() {
+        let _ = Space::new(&[(M, 4), (N, 4)]).with_dynamic(&[R]);
+    }
+
     /// A box holds its tiles side by side, one serving every position along a dimension it does
     /// not name.
     #[test]

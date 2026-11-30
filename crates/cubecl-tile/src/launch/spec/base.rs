@@ -357,6 +357,14 @@ mod tests {
             .boundaries(&MAX_EDGE);
     }
 
+    /// The list is shaped over coordinate dimensions, and the builder is where a hand-built spec
+    /// learns that, rather than the kernel as it expands.
+    #[test]
+    #[should_panic(expected = "2 coordinate dimensions")]
+    fn boundaries_name_every_coordinate_dimension() {
+        let _ = TileSpec::direct(&[M, K]).boundaries(&[None]);
+    }
+
     /// A tensor map's delivery moves no tensor.
     #[test]
     #[should_panic(expected = "TileSpec::delivery")]

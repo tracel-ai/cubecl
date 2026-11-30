@@ -109,20 +109,6 @@ fn dynamic_along_frees_only_the_listed_dimensions() {
     assert!(!launch.partitioning().space().is_dynamic(N));
 }
 
-/// A dimension the space does not have would be dropped silently, leaving the kernel specialized
-/// along the dimension the caller meant to free.
-#[test]
-#[should_panic(expected = "is not a dimension of this space")]
-fn dynamic_along_unknown_dimension_panics() {
-    let client = test_cubecl::test_device().client();
-    let (space, levels) = batched_space(1, 1, 64, 64, 16);
-    let _ = implied(
-        &client,
-        Partitioning::new(space, levels),
-        Form::DynamicAlong(&[Dimension(9)]),
-    );
-}
-
 /// The footgun the launcher removes: geometry read after `all_dynamic` has no extents to
 /// read. Pinned so the two-step order stays a real constraint, not a stale comment.
 #[test]
@@ -716,7 +702,7 @@ fn spec_refuses_an_axis_it_cannot_label() {
 /// A broadcast batch axis is dropped from the geometry that comes back, which is the case the
 /// stated and the settled pair actually part company over.
 ///
-/// [`batches`](crate::StridedTileSource::batches) right-aligns above the operand's own
+/// [`batches`](crate::launch::Arg::batches) right-aligns above the operand's own
 /// dimensions as for a bound operand, and a size-one batch axis drops out. A caller handing
 /// [`Tile::of_sink`] the *stated* geometry would address a rank the projection lost; the settled
 /// one is returned.
@@ -786,7 +772,7 @@ fn stride_order_vectorizes_the_varying_dimension_of_a_broadcast_view() {
         .expect("the binding should serve a pair along K");
 }
 
-// ---- StridedTileSource::gathered -------------------------------------------
+// ---- Arg::gathered -------------------------------------------
 
 /// A convolution-shaped input over `batched_space`: output positions `M` at `stride` and taps `K`
 /// at `dilation` share one physical axis, channels `N` ride the other. Three dimensions over a
@@ -1327,14 +1313,6 @@ fn arg_explicit_check_still_narrows_to_the_unsettled_dimensions() {
         forced.spec().boundary_modes(),
         &[None, Some(Boundary::Zero)]
     );
-}
-
-/// The list is shaped over coordinate dimensions, and the setter is where a hand-built spec should
-/// learn that: `Tile::of` would only catch it in-kernel, one comptime expansion away from the call.
-#[test]
-#[should_panic(expected = "2 coordinate dimensions")]
-fn tile_spec_boundaries_must_match_the_coordinate_rank() {
-    let _ = TileSpec::new(Projection::direct(&[M, N])).boundaries(&[None]);
 }
 
 #[test]
