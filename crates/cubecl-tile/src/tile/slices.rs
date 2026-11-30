@@ -167,7 +167,8 @@ impl DimensionSlices {
                 partition.mul_exp_along::<E>(recipe, &self.space)
             }
             DimensionSlicesKind::Fragment(tile) => {
-                tile.manual_fragment().mul_exp_along::<E>(recipe, &self.space, (0usize, 0usize))
+                tile.manual_fragment()
+                    .mul_exp_along::<E>(recipe, &self.space, (0usize, 0usize))
             }
         }
     }
@@ -198,9 +199,9 @@ impl DimensionSlices {
             DimensionSlicesKind::Fragments(partition) => {
                 partition.exp2_scaled_minus_along::<E>(scale, offsets)
             }
-            DimensionSlicesKind::Fragment(tile) => {
-                tile.manual_fragment().exp2_scaled_minus_along(scale, offsets, 0usize)
-            }
+            DimensionSlicesKind::Fragment(tile) => tile
+                .manual_fragment()
+                .exp2_scaled_minus_along(scale, offsets, 0usize),
         }
     }
 

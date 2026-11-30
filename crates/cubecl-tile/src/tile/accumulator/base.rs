@@ -116,7 +116,9 @@ fn level_planes(level: &Level, handed: &Space) -> usize {
         .coverage()
         .scope()
         .and_then(ComputeScope::planes)
-        .map_or(1, |per_instance| distributed_instances(level, handed) * per_instance)
+        .map_or(1, |per_instance| {
+            distributed_instances(level, handed) * per_instance
+        })
 }
 
 /// The instances `level` distributes `handed` across, along every dimension it distributes.

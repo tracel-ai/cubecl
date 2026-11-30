@@ -321,11 +321,7 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
 
     /// The `K` best of the units' lists, by shifts where the lists unroll or hold several lanes,
     /// by cursor otherwise.
-    fn across_units(
-        value: Self,
-        #[comptime] share: UnitShare,
-        #[comptime] monoid: Monoid,
-    ) -> Self {
+    fn across_units(value: Self, #[comptime] share: UnitShare, #[comptime] monoid: Monoid) -> Self {
         let k = K::value();
         let lanes = N::value();
         if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {

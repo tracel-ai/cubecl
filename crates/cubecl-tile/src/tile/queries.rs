@@ -110,7 +110,11 @@ pub fn feeds_straight(this: &Tile, stage: &Memory) -> comptime_type!(bool) {
 
 /// [`feeds_straight`] of values in the window `source`.
 #[cube]
-fn feeds_straight_from_memory(this: &Tile, stage: &Memory, source: &Memory) -> comptime_type!(bool) {
+fn feeds_straight_from_memory(
+    this: &Tile,
+    stage: &Memory,
+    source: &Memory,
+) -> comptime_type!(bool) {
     let decodes = this.decodes();
     let straight = stage.fetches_straight(source);
     comptime!(!decodes && straight)
@@ -204,7 +208,10 @@ pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
 #[cube]
 fn window_vector_size(d: &Memory, #[comptime] space: &Space) -> comptime_type!(usize) {
     let load = d.vector_tile(space);
-    comptime!(load.along_one_dimension("a reader asking Tile::vector_size").1)
+    comptime!(
+        load.along_one_dimension("a reader asking Tile::vector_size")
+            .1
+    )
 }
 
 #[cube]

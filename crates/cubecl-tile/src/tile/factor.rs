@@ -131,11 +131,7 @@ impl Factor {
     }
 
     /// Whether all the values of `load`, one of a tile over `values`, are under one scale.
-    pub fn broadcasts_over(
-        &self,
-        _load: &VectorTile,
-        _values: Space,
-    ) -> comptime_type!(bool) {
+    pub fn broadcasts_over(&self, _load: &VectorTile, _values: Space) -> comptime_type!(bool) {
         unexpanded!()
     }
 
@@ -679,11 +675,7 @@ pub struct FactorReader {
 #[cube]
 impl FactorReader {
     /// `value`, the line at `pos` of the values' matrix, under the scale covering it.
-    pub fn apply<E: Numeric, V: Size>(
-        &self,
-        value: Vector<E, V>,
-        pos: Coords2d,
-    ) -> Vector<E, V> {
+    pub fn apply<E: Numeric, V: Size>(&self, value: Vector<E, V>, pos: Coords2d) -> Vector<E, V> {
         if comptime!(self.scaled) {
             self.scaled_at_pos::<E, V>(value, pos)
         } else {
@@ -692,7 +684,11 @@ impl FactorReader {
     }
 
     /// [`apply`](Self::apply) of a scaled factor.
-    fn scaled_at_pos<E: Numeric, V: Size>(&self, value: Vector<E, V>, pos: Coords2d) -> Vector<E, V> {
+    fn scaled_at_pos<E: Numeric, V: Size>(
+        &self,
+        value: Vector<E, V>,
+        pos: Coords2d,
+    ) -> Vector<E, V> {
         let (row, col) = pos;
         let coords = TileMatrix::value_coords(
             row,
@@ -719,7 +715,11 @@ impl FactorReader {
     }
 
     /// [`apply_at`](Self::apply_at) of a scaled factor.
-    fn scaled_at<E: Numeric, V: Size>(&self, value: Vector<E, V>, coords: &Coords<u32>) -> Vector<E, V> {
+    fn scaled_at<E: Numeric, V: Size>(
+        &self,
+        value: Vector<E, V>,
+        coords: &Coords<u32>,
+    ) -> Vector<E, V> {
         let scale = self.inner.at_coords(
             coords,
             comptime!(self.values.clone()),

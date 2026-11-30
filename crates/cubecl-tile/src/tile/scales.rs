@@ -492,7 +492,9 @@ pub fn value_in_line<S: Numeric>(this: &Tile, coords: &Coords<u32>, #[comptime] 
         Packing::Plain | Packing::Words { .. } => {
             stored_value_in_line::<S, Served>(this, coords, guard, position)
         }
-        Packing::Packed { field } => packed_value_in_line::<S>(this, coords, guard, position, field),
+        Packing::Packed { field } => {
+            packed_value_in_line::<S>(this, coords, guard, position, field)
+        }
     }
 }
 

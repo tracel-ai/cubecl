@@ -211,7 +211,10 @@ fn codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] field: Field) -> Vect
 
 /// [`codes_of`] a field holding floats of `kind` as their bits.
 #[cube]
-fn float_codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] kind: FloatKind) -> Vector<u32, NF> {
+fn float_codes_of<NF: Size>(
+    values: Vector<f32, NF>,
+    #[comptime] kind: FloatKind,
+) -> Vector<u32, NF> {
     let bits = Vector::<u32, NF>::reinterpret(values);
     match comptime!(kind) {
         FloatKind::F32 => bits,

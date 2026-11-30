@@ -86,7 +86,9 @@ impl<E: Numeric, N: Size> Carrier for Indexed<E, N> {
             UnitShare::Repeated | UnitShare::Whole => value,
             // The winning value, then the lowest index among the units that hold it.
             UnitShare::Plane => Indexed::<E, N>::across_plane(value, monoid),
-            UnitShare::Group { unit_bits } => Indexed::<E, N>::across_group(value, unit_bits, monoid),
+            UnitShare::Group { unit_bits } => {
+                Indexed::<E, N>::across_group(value, unit_bits, monoid)
+            }
         }
     }
 }
@@ -175,10 +177,7 @@ fn ahead<E: Numeric, N: Size>(
 
 /// Where `lhs` and `rhs` tie by value: equal, or both NaN.
 #[cube(harness)]
-pub fn same_value<E: Numeric, N: Size>(
-    lhs: Vector<E, N>,
-    rhs: Vector<E, N>,
-) -> Vector<bool, N> {
+pub fn same_value<E: Numeric, N: Size>(lhs: Vector<E, N>, rhs: Vector<E, N>) -> Vector<bool, N> {
     let elem = elem_type_of::<E>();
     if comptime!(elem.is_float()) {
         lhs.equal(&rhs)

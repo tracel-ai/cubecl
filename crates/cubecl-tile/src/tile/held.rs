@@ -25,11 +25,7 @@ use cubecl::prelude::*;
 define_scalar!(pub Held);
 
 /// `value`, held at `held`, as `E`: itself where the two are one element, cast where they differ.
-pub fn read_as<E: Numeric>(
-    scope: &Scope,
-    value: ExpandValue,
-    held: ElemType,
-) -> NativeExpand<E> {
+pub fn read_as<E: Numeric>(scope: &Scope, value: ExpandValue, held: ElemType) -> NativeExpand<E> {
     if held == E::elem_type(scope) {
         return value.into();
     }
