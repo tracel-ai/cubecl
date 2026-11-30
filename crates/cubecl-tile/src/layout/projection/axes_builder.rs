@@ -24,14 +24,6 @@ pub struct AxesBuilder {
 }
 
 impl AxesBuilder {
-    /// No axis stated yet.
-    pub(crate) fn new() -> Self {
-        AxesBuilder {
-            physical: SmallVec::new(),
-            spanning: SmallVec::new(),
-        }
-    }
-
     /// The next buffer axis, coarsest first: a [`Dimension`], one of the pieces it is stored as, or
     /// a [`split`](PhysicalAxisMap::split).
     pub fn axis(mut self, axis: impl Into<PhysicalAxisMap>) -> Self {
@@ -87,6 +79,16 @@ impl AxesBuilder {
     }
 }
 
+impl AxesBuilder {
+    /// No axis stated yet.
+    pub(crate) fn new() -> Self {
+        AxesBuilder {
+            physical: SmallVec::new(),
+            spanning: SmallVec::new(),
+        }
+    }
+}
+
 /// An axis that *is* one coordinate: `.axis(K)`.
 impl From<Dimension> for PhysicalAxisMap {
     fn from(dimension: Dimension) -> Self {
@@ -113,7 +115,7 @@ pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
 
 /// One axis several dimensions slide over, in coefficients: `oh·stride + rh·dilation`.
 #[cfg(test)]
-pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
+pub fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
     StencilAxis {
         coefficients: SmallVec::from_slice(coefficients),
         pad: 0,
@@ -123,7 +125,7 @@ pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
 /// A [`stencil`] before its padding is stated.
 #[cfg(test)]
 #[derive(Clone, Debug)]
-pub(crate) struct StencilAxis {
+pub struct StencilAxis {
     coefficients: SmallVec<[(Dimension, usize); MAX_RANK]>,
     pad: usize,
 }
@@ -131,7 +133,7 @@ pub(crate) struct StencilAxis {
 #[cfg(test)]
 impl StencilAxis {
     /// How many cells before the buffer's first the window's origin sits.
-    pub(crate) fn pad(mut self, pad: usize) -> Self {
+    pub fn pad(mut self, pad: usize) -> Self {
         self.pad = pad;
         self
     }

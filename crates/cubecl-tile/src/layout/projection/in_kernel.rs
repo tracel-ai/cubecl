@@ -11,7 +11,7 @@ use crate::*;
 /// digit term reads its digit of `logical[dimension]` plus the tile's start along it.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct ProjectionInKernel {
+pub struct ProjectionInKernel {
     /// Per-logical-dimension extents in space order, the innermost in lines.
     shape: Coords<u32>,
     /// The runtime coefficients, division residues and digit starts.
@@ -27,7 +27,7 @@ pub(crate) struct ProjectionInKernel {
 
 #[cube]
 impl ProjectionInKernel {
-    pub(crate) fn new(
+    pub fn new(
         shape: Coords<u32>,
         map: RuntimeMap,
         #[comptime] space: Space,
@@ -96,7 +96,7 @@ fn line_scale(
 #[cube]
 impl ProjectionInKernel {
     /// The source coordinate of `pos` with every dimension in `moving` held at zero.
-    pub(crate) fn anchor(&self, pos: CoordsDyn, #[comptime] moving: Vec<Dimension>) -> CoordsDyn {
+    pub fn anchor(&self, pos: CoordsDyn, #[comptime] moving: Vec<Dimension>) -> CoordsDyn {
         let mut out = CoordsDyn::new();
 
         #[unroll]
@@ -107,6 +107,41 @@ impl ProjectionInKernel {
         out
     }
 
+    /// `anchor` moved to where `pos` places the `moving` dimensions it was anchored against.
+    pub fn advance(
+        &self,
+        anchor: &CoordsDyn,
+        pos: CoordsDyn,
+        #[comptime] moving: Vec<Dimension>,
+    ) -> CoordsDyn {
+        let mut out = CoordsDyn::new();
+
+        #[unroll]
+        for pa in 0..comptime!(self.projection.physical_rank()) {
+            let axis_map = comptime!(self.projection.physical_axis(pa));
+            let n = axis_map.terms().len();
+
+            let mut steps = Coords::<u32>::new();
+            steps.push(anchor[pa]);
+            #[unroll]
+            for t in 0..n {
+                let term = comptime!(axis_map.terms()[t]);
+                match comptime!((moving.contains(&term.dimension), term.digit.is_some())) {
+                    (true, true) => steps.push(self.digit_term(&pos, pa, t)),
+                    (true, false) => steps.push(self.moved_step(&pos, pa, t)),
+                    (false, _) => {}
+                }
+            }
+            let n_steps = steps.len();
+            out.push(steps.sum(comptime!((0..n_steps).collect::<Vec<_>>())));
+        }
+
+        out
+    }
+}
+
+#[cube]
+impl ProjectionInKernel {
     /// [`anchor`](Self::anchor) for one physical axis.
     fn project_dimension(
         &self,
@@ -115,60 +150,99 @@ impl ProjectionInKernel {
         #[comptime] moving: Vec<Dimension>,
     ) -> u32 {
         let axis_map = comptime!(self.projection.physical_axis(pa));
-        let n = axis_map.terms().len();
+        let (terms, offsets) = self.held_terms(pos, pa, moving);
+        let n_kept = terms.len();
+        let sum = terms.sum(comptime!((0..n_kept).collect::<Vec<_>>()));
 
-        // Per-term products kept in the numerator; under a division the sum starts at the residue.
-        let mut terms = Coords::<u32>::new();
         if axis_map.is_rational() {
-            terms.push(self.map.residues.at(pa));
+            self.floored(sum, &offsets, pa)
+        } else {
+            sum
         }
-        // Exact steps stay outside the numerator, added after the floor.
+    }
+
+    /// The terms of physical axis `pa` at `pos` that no dimension in `moving` steps: the products
+    /// kept in the numerator, and apart the exact steps added after the floor.
+    fn held_terms(
+        &self,
+        pos: &CoordsDyn,
+        #[comptime] pa: usize,
+        #[comptime] moving: Vec<Dimension>,
+    ) -> (Coords<u32>, Coords<u32>) {
+        let axis_map = comptime!(self.projection.physical_axis(pa));
+        let n = axis_map.terms().len();
+        let mut terms = self.seeded_terms(pa);
         let mut offsets = Coords::<u32>::new();
         #[unroll]
         for t in 0..n {
             let term = comptime!(axis_map.terms()[t]);
             if !moving.contains(&term.dimension) {
-                let p = comptime!(self.space.position(term.dimension));
-                match (term.digit, axis_map.static_offset_step(t)) {
-                    (Some(_), _) => terms.push(self.digit_term(pos, pa, t)),
-                    (None, Some(step)) => offsets.push(pos[p].times(comptime!(step as u32))),
-                    (None, None) => match term.scale {
-                        Scale::Static(s) => terms.push(pos[p].times(comptime!(line_scale(
-                            &self.space,
-                            &self.projection,
-                            self.width,
-                            pa,
-                            term.dimension,
-                            s
-                        )))),
-                        Scale::Dynamic { .. } => {
-                            terms.push(pos[p].times(self.map.coefficients.at(comptime!(
-                                self.projection.dynamic_scale_index(pa, t).unwrap()
-                            ))))
-                        }
-                    },
-                }
+                self.push_held_term(pos, pa, t, &mut terms, &mut offsets);
             }
         }
-        let n_kept = terms.len();
-        let n_exact = offsets.len();
-        let sum = terms.sum(comptime!((0..n_kept).collect::<Vec<_>>()));
+        (terms, offsets)
+    }
 
+    /// The numerator's first products of physical axis `pa`: under a division the sum starts at
+    /// the residue.
+    fn seeded_terms(&self, #[comptime] pa: usize) -> Coords<u32> {
+        let axis_map = comptime!(self.projection.physical_axis(pa));
+        let mut terms = Coords::<u32>::new();
         if axis_map.is_rational() {
-            match axis_map.divisor() {
-                Divisor::Static(d) => {
-                    let offset = offsets.sum(comptime!((0..n_exact).collect::<Vec<_>>()));
-                    sum.divided_by(comptime!(d as u32)).plus(offset)
-                }
-                Divisor::Dynamic { .. } => {
-                    let divisor = self.map.coefficients.at(comptime!(
-                        self.projection.dynamic_divisor_index(pa).unwrap()
-                    ));
-                    sum.divided_by(divisor)
-                }
-            }
-        } else {
-            sum
+            terms.push(self.map.residues.at(pa));
+        }
+        terms
+    }
+
+    /// Term `t` of physical axis `pa` at `pos`, pushed to `offsets` where it is an exact step
+    /// outside the floor, else to `terms`.
+    fn push_held_term(
+        &self,
+        pos: &CoordsDyn,
+        #[comptime] pa: usize,
+        #[comptime] t: usize,
+        terms: &mut Coords<u32>,
+        offsets: &mut Coords<u32>,
+    ) {
+        let axis_map = comptime!(self.projection.physical_axis(pa));
+        let term = comptime!(axis_map.terms()[t]);
+        let p = comptime!(self.space.position(term.dimension));
+        match (term.digit, axis_map.static_offset_step(t)) {
+            (Some(_), _) => terms.push(self.digit_term(pos, pa, t)),
+            (None, Some(step)) => offsets.push(pos[p].times(comptime!(step as u32))),
+            (None, None) => terms.push(self.scaled_term(pos, pa, t)),
+        }
+    }
+
+    /// Term `t` of physical axis `pa` at `pos`, neither a digit nor an exact step: the position
+    /// times its coefficient.
+    fn scaled_term(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
+        let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
+        let p = comptime!(self.space.position(term.dimension));
+        match term.scale {
+            Scale::Static(s) => pos[p].times(comptime!(line_scale(
+                &self.space,
+                &self.projection,
+                self.width,
+                pa,
+                term.dimension,
+                s
+            ))),
+            Scale::Dynamic { .. } => pos[p].times(self.map.coefficients.at(comptime!(
+                self.projection.dynamic_scale_index(pa, t).unwrap()
+            ))),
+        }
+    }
+
+    /// `sum`, the numerator of rational physical axis `pa`, divided by its divisor and floored,
+    /// plus the exact steps `offsets` kept outside it.
+    fn floored(&self, sum: u32, offsets: &Coords<u32>, #[comptime] pa: usize) -> u32 {
+        let axis_map = comptime!(self.projection.physical_axis(pa));
+        match axis_map.divisor() {
+            Divisor::Static(d) => floored_by_constant(sum, offsets, d),
+            Divisor::Dynamic { .. } => sum.divided_by(self.map.coefficients.at(comptime!(
+                self.projection.dynamic_divisor_index(pa).unwrap()
+            ))),
         }
     }
 
@@ -192,51 +266,35 @@ impl ProjectionInKernel {
         place.times(comptime!(term.scale.get() as u32))
     }
 
-    /// `anchor` moved to where `pos` places the `moving` dimensions it was anchored against.
-    pub(crate) fn advance(
-        &self,
-        anchor: &CoordsDyn,
-        pos: CoordsDyn,
-        #[comptime] moving: Vec<Dimension>,
-    ) -> CoordsDyn {
-        let mut out = CoordsDyn::new();
-
-        #[unroll]
-        for pa in 0..comptime!(self.projection.physical_rank()) {
-            let axis_map = comptime!(self.projection.physical_axis(pa));
-            let n = axis_map.terms().len();
-
-            let mut steps = Coords::<u32>::new();
-            steps.push(anchor[pa]);
-            #[unroll]
-            for t in 0..n {
-                let term = comptime!(axis_map.terms()[t]);
-                if moving.contains(&term.dimension) && term.digit.is_some() {
-                    steps.push(self.digit_term(&pos, pa, t));
-                } else if moving.contains(&term.dimension) {
-                    let p = comptime!(self.space.position(term.dimension));
-                    match axis_map.additive_step(t) {
-                        // Same units as `anchor`'s offset, since the two are added.
-                        Some(step) => steps.push(pos[p].times(comptime!(line_scale(
-                            &self.space,
-                            &self.projection,
-                            self.width,
-                            pa,
-                            term.dimension,
-                            step
-                        )))),
-                        None => steps.push(pos[p].times(self.map.coefficients.at(comptime!(
-                            self.projection.dynamic_scale_index(pa, t).unwrap()
-                        )))),
-                    }
-                }
-            }
-            let n_steps = steps.len();
-            out.push(steps.sum(comptime!((0..n_steps).collect::<Vec<_>>())));
+    /// What term `t` of physical axis `pa`, along a moving dimension and no digit, adds where
+    /// `pos` places that dimension.
+    fn moved_step(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
+        let axis_map = comptime!(self.projection.physical_axis(pa));
+        let term = comptime!(axis_map.terms()[t]);
+        let p = comptime!(self.space.position(term.dimension));
+        match axis_map.additive_step(t) {
+            // Same units as `anchor`'s offset, since the two are added.
+            Some(step) => pos[p].times(comptime!(line_scale(
+                &self.space,
+                &self.projection,
+                self.width,
+                pa,
+                term.dimension,
+                step
+            ))),
+            None => pos[p].times(self.map.coefficients.at(comptime!(
+                self.projection.dynamic_scale_index(pa, t).unwrap()
+            ))),
         }
-
-        out
     }
+}
+
+/// `sum` divided by the constant `d`, floored, plus the exact steps `offsets` kept outside it.
+#[cube]
+fn floored_by_constant(sum: u32, offsets: &Coords<u32>, #[comptime] d: usize) -> u32 {
+    let n_exact = offsets.len();
+    let offset = offsets.sum(comptime!((0..n_exact).collect::<Vec<_>>()));
+    sum.divided_by(comptime!(d as u32)).plus(offset)
 }
 
 #[cube]

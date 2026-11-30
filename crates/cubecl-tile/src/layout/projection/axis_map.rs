@@ -36,12 +36,14 @@ impl Scale {
         }
     }
 
-    pub(crate) fn is_negative(self) -> bool {
-        matches!(self, Scale::Static(n) if n < 0)
-    }
-
     pub fn is_dynamic(self) -> bool {
         matches!(self, Scale::Dynamic { .. })
+    }
+}
+
+impl Scale {
+    pub(crate) fn is_negative(self) -> bool {
+        matches!(self, Scale::Static(n) if n < 0)
     }
 }
 
@@ -94,7 +96,9 @@ impl Divisor {
             Divisor::Dynamic { min } => min,
         }
     }
+}
 
+impl Divisor {
     /// Whether this divides by `1`; a `Dynamic` divisor never is.
     pub(crate) fn is_unit(self) -> bool {
         self == Divisor::Static(1)
@@ -112,7 +116,7 @@ impl From<usize> for Divisor {
 /// the fold ([`Quotient::Whole`]), so a position past the fold never wraps onto another
 /// position's data; the operand bounding the fold masks it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Digit {
+pub struct Digit {
     /// The product of the extents of the dimensions folded inside this one.
     pub place_value: usize,
     pub extent: usize,
@@ -121,7 +125,7 @@ pub(crate) struct Digit {
 
 /// What a [`Digit`] keeps of `coordinate / place_value`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Quotient {
+pub enum Quotient {
     /// Its remainder by the digit's extent: a dimension folded inside another.
     Modulo,
     /// All of it: the outermost dimension of the fold.
@@ -131,7 +135,7 @@ pub(crate) enum Quotient {
 /// One dimension's contribution to one physical axis: its coordinate, or one [`Digit`] of it,
 /// times `scale`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct DimensionTerm {
+pub struct DimensionTerm {
     pub dimension: Dimension,
     pub scale: Scale,
     pub digit: Option<Digit>,
@@ -141,7 +145,7 @@ impl DimensionTerm {
     /// The largest coordinate the term takes over a region `extent` long. For a digit this is
     /// its own `extent - 1`, an upper bound whatever extent and start the region has, since a
     /// window is never moved along a digit.
-    pub(crate) fn largest_coordinate(&self, extent: usize) -> usize {
+    pub fn largest_coordinate(&self, extent: usize) -> usize {
         match self.digit {
             Some(digit) => digit.extent - 1,
             None => extent - 1,
@@ -151,7 +155,7 @@ impl DimensionTerm {
 
 /// Whether a physical axis's terms can land on the same cell, as stated by the caller.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Composition {
+pub enum Composition {
     /// No two logical positions share a cell: the terms partition the dimension.
     Disjoint,
     /// No two logical positions share a cell, but the cells start at an offset: a partition
@@ -161,6 +165,17 @@ pub(crate) enum Composition {
     Translated,
     /// Two positions may land on the same cell, as with a stencil or a resample.
     Overlapping,
+}
+
+impl Composition {
+    /// What these terms are once moved by an offset: a partition stays one cell a position,
+    /// translated.
+    pub fn shifted(self) -> Composition {
+        match self {
+            Composition::Disjoint | Composition::Translated => Composition::Translated,
+            Composition::Overlapping => Composition::Overlapping,
+        }
+    }
 }
 
 /// One buffer axis as `(Σ coordinate(dimension) * scale + offset) / divisor`, floored.
@@ -176,7 +191,7 @@ pub struct PhysicalAxisMap {
 
 /// What a physical axis is addressed by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Addressed {
+pub enum Addressed {
     /// The leading dimension of this map's terms, naming its coordinate group.
     By(Dimension),
     /// A digit of a folded dimension: a coordinate of its own, never grouped with another axis.
@@ -272,10 +287,7 @@ impl PhysicalAxisMap {
             "PhysicalAxisMap::shifted: shift once, before `over`"
         );
         if offset != Offset::Static(0) {
-            self.composition = match self.composition {
-                Composition::Disjoint | Composition::Translated => Composition::Translated,
-                Composition::Overlapping => Composition::Overlapping,
-            };
+            self.composition = self.composition.shifted();
         }
         self.offset = offset;
         self
@@ -375,13 +387,19 @@ impl PhysicalAxisMap {
                 }),
             };
         }
-        if read {
-            assert!(
-                self.divisor.is_unit(),
-                "PhysicalAxisMap::folded: a digit under a division is refused"
-            );
-            self.composition = Composition::Overlapping;
+        match read {
+            true => self.reading_a_digit(),
+            false => self,
         }
+    }
+
+    /// The same map once a term reads a digit: such a map overlaps.
+    fn reading_a_digit(mut self) -> Self {
+        assert!(
+            self.divisor.is_unit(),
+            "PhysicalAxisMap::folded: a digit under a division is refused"
+        );
+        self.composition = Composition::Overlapping;
         self
     }
 
