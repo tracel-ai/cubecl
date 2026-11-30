@@ -187,7 +187,7 @@ impl TileSpec {
     ///
     /// [`Decline::IdentityEdgePastDelivery`] where its delivery fills an identity edge with zero,
     /// [`Decline::IdentityEdgeOfPackedValues`] where packed values read an identity edge,
-    /// [`Decline::MixedEdgeFills`] where its masked edges read different values,
+    /// [`Decline::MixedEdgeFills`] where its masking modes are of two different monoids,
     /// [`Decline::CheckedInsideStorageTile`] where a checked operand is read inside its storage
     /// tile, and [`Decline::TensorMovedAsTensorMap`] where its delivery moves a tensor map.
     pub(crate) fn servable(&self) -> Result<(), Decline> {

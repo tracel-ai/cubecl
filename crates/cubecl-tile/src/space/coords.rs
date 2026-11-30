@@ -29,12 +29,20 @@ impl<C: Int> Coords<C> {
         unexpanded!()
     }
 
-    /// This list with `_v` appended, keeping whether it is known as the kernel compiles.
+    /// Appends `_v`, keeping whether it is known as the kernel compiles.
     pub fn push(&mut self, _v: C) {
         unexpanded!()
     }
 
     /// The element at comptime `i`.
+    ///
+    /// # Assumptions
+    ///
+    /// `i` is below the list's length.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
     pub fn at(&self, _i: usize) -> C {
         unexpanded!()
     }

@@ -75,7 +75,6 @@ impl StoragePartitioning {
     /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
     /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
     ///
-    ///
     /// # Guarantees
     ///
     /// The geometry spans the full requested extents.

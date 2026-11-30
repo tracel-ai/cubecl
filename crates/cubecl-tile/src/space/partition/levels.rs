@@ -60,7 +60,7 @@ enum Takes {
 /// - A modifier ([`across`](Self::across), [`ordered`](Self::ordered),
 ///   [`shared_by`](Self::shared_by), [`batches`](Self::batches), [`filled_by`](Self::filled_by),
 ///   [`interleaved`](Self::interleaved), [`reversed`](Self::reversed)) follows a stated level, and
-///   `across` and `ordered` follow a cube level naming the dimension.
+///   `across` and `ordered` both follow a cube level, `across` one naming its dimension.
 /// - A cube level names at most three dimensions; one stated above another sits over a cube level
 ///   of at most two dimensions and no batches.
 /// - A level spanning the launch ([`launch_planes`](Self::launch_planes),

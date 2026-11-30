@@ -48,12 +48,11 @@ use crate::*;
 ///
 /// # Guarantees
 ///
-/// A kernel writes its operand only through its `&mut self` methods
-/// ([`tile_mut`](TileTensor::tile_mut), [`last_arrival`](TileTensor::last_arrival),
-/// [`relay`](TileTensor::relay)), and through [`lines`](TileTensor::lines) under its Assumption;
-/// a tile served by [`tile`](TileTensor::tile) is read-only, and a write into it is refused as
-/// the kernel expands. The launch declares a parameter taken
-/// by `&` read-only, and a launch that fails before it runs, a kernel refused as it expands above
+/// Only [`tile_mut`](TileTensor::tile_mut), [`last_arrival`](TileTensor::last_arrival) and
+/// [`relay`](TileTensor::relay), which take `&mut self`, hand out a writable view, and
+/// [`lines`](TileTensor::lines) under its Assumption; [`tile`](TileTensor::tile) serves read-only
+/// and refuses a write as the kernel expands. The launch declares written exactly the operands
+/// taken by `&mut`, and a launch that fails before it runs, a kernel refused as it expands above
 /// all, fails the reads of only the buffers it declares written: an output written through `&`
 /// would be read back as whatever its allocation held. The tables an operand is read through,
 /// its codebook and the table placing its windows, are read-only whichever way it is taken.

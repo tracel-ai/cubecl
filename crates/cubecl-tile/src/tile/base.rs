@@ -598,8 +598,10 @@ impl Tile {
     /// # Assumptions
     ///
     /// `src` carries no scales or table, and the pairing is one of: a plane's fragments or
-    /// registers into memory; memory into memory; memory into a plane's fragments or registers; a
-    /// shared-memory box into a tensor map's box the kernel writes, uncast.
+    /// registers into memory; plain memory into plain memory of the same box served at one width,
+    /// its projections direct; memory into a plane's manual-mma fragments
+    /// ([`held_for`](Tile::held_for)); a shared-memory box, its rows in order and stored at the
+    /// element this tile serves, into a tensor map's box the kernel writes.
     ///
     /// # Panics
     ///
