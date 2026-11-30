@@ -1,11 +1,12 @@
 //! [`StoragePartitioning`]: how a tensor's values are laid down in memory, as nested tiles.
 
+use crate::MAX_RANK;
 use core::fmt::{self, Display, Formatter};
 
 use cubecl::zspace::{SmallVec, Tiling};
 
 use super::{Stagger, names_of_pieces};
-use crate::{Decline, Dimension, Geometry, Space};
+use crate::{Decline, Dimension, Geometry};
 
 /// The most pieces a statement keeps on the stack: a few stated tiles and the rest of each
 /// dimension.
@@ -27,10 +28,10 @@ pub struct StoragePartitioning {
     /// Stated tiles, finest first: each `(dimension, count)` holds `count` of the piece below it.
     tiles: PieceList<(Dimension, usize)>,
     /// The rest of each dimension, finest first; its counts are what the extents leave.
-    order: SmallVec<[Dimension; Space::MAX_RANK]>,
+    order: SmallVec<[Dimension; MAX_RANK]>,
     /// The count of each piece of `order` read off a buffer where its dimension spans several
     /// axes, each piece its own axis's extent; `None` where the extents leave it.
-    rest_counts: SmallVec<[Option<usize>; Space::MAX_RANK]>,
+    rest_counts: SmallVec<[Option<usize>; MAX_RANK]>,
     /// How far apart the coarsest pieces start: back to back where `None`.
     stagger: Option<Stagger>,
     /// The dimension of the finest piece that some finer piece of its own lies outside of, where a
@@ -74,7 +75,10 @@ impl StoragePartitioning {
     /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
     /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
     ///
-    /// Successful materialization uses the full requested extents.
+    ///
+    /// # Guarantees
+    ///
+    /// The geometry spans the full requested extents.
     ///
     /// # Errors
     ///
@@ -84,7 +88,7 @@ impl StoragePartitioning {
     /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
     /// the pieces cannot be recorded as a tiling.
     pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
-        let dimensions: SmallVec<[Dimension; Space::MAX_RANK]> =
+        let dimensions: SmallVec<[Dimension; MAX_RANK]> =
             extents.iter().map(|&(dimension, _)| dimension).collect();
         let named =
             |dimension: &Dimension| self.order.iter().filter(|&a| a == dimension).count() == 1;
@@ -198,7 +202,7 @@ impl StoragePartitioning {
         }
         // A folded dimension's logical extent includes broadcast pieces. Keep its physical
         // piece counts even when only one piece addresses the buffer.
-        let rest_counts: SmallVec<[Option<usize>; Space::MAX_RANK]> = rest
+        let rest_counts: SmallVec<[Option<usize>; MAX_RANK]> = rest
             .iter()
             .map(|&(axis, extent, _)| {
                 let folded = (unlabelled..rank).any(|other| {
@@ -314,12 +318,12 @@ impl StoragePartitioning {
     pub(crate) fn contiguous_tiles(
         &self,
         extents: &[(Dimension, usize)],
-    ) -> PieceList<SmallVec<[(Dimension, usize); Space::MAX_RANK]>> {
+    ) -> PieceList<SmallVec<[(Dimension, usize); MAX_RANK]>> {
         let Ok(pieces) = self.pieces(extents, &self.rest_counts) else {
             return PieceList::new();
         };
         let mut tiles = PieceList::new();
-        let mut tile: SmallVec<[(Dimension, usize); Space::MAX_RANK]> = SmallVec::new();
+        let mut tile: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
         for piece in pieces.into_iter().filter(|piece| piece.count > 1) {
             let continues = tile
                 .last()
@@ -341,7 +345,7 @@ impl StoragePartitioning {
 
     /// How many buffer axes each of `dimensions` is stored as: one per stated tile along it, and
     /// one for the rest of it.
-    fn fragments(&self, dimensions: &[Dimension]) -> SmallVec<[usize; Space::MAX_RANK]> {
+    fn fragments(&self, dimensions: &[Dimension]) -> SmallVec<[usize; MAX_RANK]> {
         dimensions
             .iter()
             .map(|&dimension| 1 + self.tiles.iter().filter(|&&(a, _)| a == dimension).count())

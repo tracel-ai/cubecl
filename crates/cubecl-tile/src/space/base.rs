@@ -6,6 +6,9 @@ use cubecl::zspace::SmallVec;
 use crate::algebra::gcd;
 use crate::{Dimension, Extent, Level, Shape};
 
+/// The most dimensions a space holds inline.
+pub const MAX_RANK: usize = 6;
+
 /// The dimensions a kernel's work spans, each with its extent, in canonical order: a `Static`
 /// extent known as the kernel compiles, a `Dynamic` one read at run time.
 ///
@@ -190,7 +193,7 @@ impl Space {
     /// The smallest space containing every `part`, dimensions in first-appearance order, shared
     /// dimensions broadcast-merged. E.g. `{M,K} ∪ {K,N} ∪ {M,N} = {M,N,K}`.
     pub fn merge(parts: &[&Space]) -> Space {
-        let mut entries: SmallVec<[(Dimension, Extent); Space::MAX_RANK]> = SmallVec::new();
+        let mut entries: SmallVec<[(Dimension, Extent); MAX_RANK]> = SmallVec::new();
 
         for part in parts {
             for dimension in part.dimensions() {
@@ -248,10 +251,7 @@ impl Space {
     }
 
     /// The dimensions `operands` jointly contract against `output`.
-    pub fn contracted(
-        operands: &[&Space],
-        output: &Space,
-    ) -> SmallVec<[Dimension; Space::MAX_RANK]> {
+    pub fn contracted(operands: &[&Space], output: &Space) -> SmallVec<[Dimension; MAX_RANK]> {
         let merged = Space::merge(operands);
         // Read raw: asking a `Dynamic` extent's comptime size panics.
         let varies = |dimension: Dimension| merged.extent_raw(dimension) != Extent::Static(1);
@@ -330,9 +330,6 @@ impl Space {
 }
 
 impl Space {
-    /// The most dimensions a space holds inline.
-    pub(crate) const MAX_RANK: usize = 6;
-
     /// Construct directly from [`Extent`]s.
     pub(crate) fn from_extents(extents: &[(Dimension, Extent)]) -> Self {
         Space::from_shape(Shape::new(extents))
@@ -396,7 +393,7 @@ impl Space {
     }
 
     /// The dimensions in this space but not in `output`: those contracted.
-    pub(crate) fn difference(&self, output: &Space) -> SmallVec<[Dimension; Space::MAX_RANK]> {
+    pub(crate) fn difference(&self, output: &Space) -> SmallVec<[Dimension; MAX_RANK]> {
         self.dimensions()
             .filter(|&dimension| !output.contains(dimension))
             .collect()
@@ -424,7 +421,7 @@ impl Space {
     /// Whether `lhs` and `rhs` enumerate their jointly contracted dimensions in the same order.
     pub(crate) fn contraction_agrees(lhs: &Space, rhs: &Space, output: &Space) -> bool {
         let joint = Space::contracted(&[lhs, rhs], output);
-        let listed = |operand: &Space| -> SmallVec<[Dimension; Space::MAX_RANK]> {
+        let listed = |operand: &Space| -> SmallVec<[Dimension; MAX_RANK]> {
             operand
                 .difference(output)
                 .into_iter()
@@ -470,10 +467,8 @@ impl Space {
     }
 }
 
-impl SpaceExpand {}
-
 #[cfg(test)]
-mod contraction_tests {
+mod tests {
     use crate::*;
 
     const M: Dimension = Dimension(0);

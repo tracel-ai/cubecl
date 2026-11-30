@@ -427,9 +427,7 @@ pub fn window_signed(this: &Tile) -> comptime_type!(bool) {
 }
 
 #[cube]
-pub fn window_boundaries(
-    this: &Tile,
-) -> comptime_type!(SmallVec<[Option<Boundary>; Space::MAX_RANK]>) {
+pub fn window_boundaries(this: &Tile) -> comptime_type!(SmallVec<[Option<Boundary>; MAX_RANK]>) {
     match &this.kind() {
         TileKind::Memory(d) => comptime!(d.window.boundaries.clone()),
         _ => comptime!(SmallVec::new()),
@@ -437,9 +435,7 @@ pub fn window_boundaries(
 }
 
 #[cube]
-pub fn separable_boundaries(
-    this: &Tile,
-) -> comptime_type!(SmallVec<[Option<Boundary>; Space::MAX_RANK]>) {
+pub fn separable_boundaries(this: &Tile) -> comptime_type!(SmallVec<[Option<Boundary>; MAX_RANK]>) {
     match &this.kind() {
         TileKind::Memory(d) =>
         {

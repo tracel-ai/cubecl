@@ -1,5 +1,6 @@
 //! One physical axis of a buffer as an affine combination of dimensions, and its coefficients.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::space::extent::Extent;
@@ -165,7 +166,7 @@ pub(crate) enum Composition {
 /// One buffer axis as `(Σ coordinate(dimension) * scale + offset) / divisor`, floored.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PhysicalAxisMap {
-    terms: SmallVec<[DimensionTerm; Space::MAX_RANK]>,
+    terms: SmallVec<[DimensionTerm; MAX_RANK]>,
     offset: Offset,
     divisor: Divisor,
     composition: Composition,
@@ -219,7 +220,7 @@ impl PhysicalAxisMap {
 
     /// An affine combination, e.g. `affine(&[(Oh, stride), (Rh, dilation)])`.
     pub fn affine(terms: &[(Dimension, usize)]) -> Self {
-        let terms: SmallVec<[(Dimension, Scale); Space::MAX_RANK]> = terms
+        let terms: SmallVec<[(Dimension, Scale); MAX_RANK]> = terms
             .iter()
             .map(|&(dimension, scale)| {
                 (
@@ -446,7 +447,7 @@ impl PhysicalAxisMap {
 
     /// The `(dimension, coefficient)` radices a disjoint map claims, coarsest first; empty
     /// otherwise.
-    pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); Space::MAX_RANK]> {
+    pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); MAX_RANK]> {
         match self.composition {
             Composition::Overlapping | Composition::Translated => SmallVec::new(),
             Composition::Disjoint => self
@@ -568,7 +569,7 @@ impl PhysicalAxisMap {
     pub(crate) fn flattened_dimensions(
         &self,
         space: &Space,
-    ) -> Option<SmallVec<[Dimension; Space::MAX_RANK]>> {
+    ) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
         if self.terms.is_empty()
             || self.offset != Offset::Static(0)
             || !self.divisor.is_unit()
@@ -583,7 +584,7 @@ impl PhysicalAxisMap {
                 Scale::Static(scale) => usize::try_from(scale).ok().map(|s| (term.dimension, s)),
                 Scale::Dynamic { .. } => None,
             })
-            .collect::<Option<SmallVec<[(Dimension, usize); Space::MAX_RANK]>>>()?;
+            .collect::<Option<SmallVec<[(Dimension, usize); MAX_RANK]>>>()?;
         terms.sort_by_key(|&(_, scale)| scale);
         let mut next_scale = Some(1);
         for &(dimension, scale) in &terms {

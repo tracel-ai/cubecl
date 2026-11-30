@@ -9,17 +9,18 @@
 //!     .build()
 //! ```
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 #[cfg(test)]
 use crate::Composition;
-use crate::{Dimension, PhysicalAxisMap, Projection, Space};
+use crate::{Dimension, PhysicalAxisMap, Projection};
 
 /// A [`Projection`] under construction.
 #[derive(Clone, Debug)]
 pub struct AxesBuilder {
-    physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
-    spanning: SmallVec<[Dimension; Space::MAX_RANK]>,
+    physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
+    spanning: SmallVec<[Dimension; MAX_RANK]>,
 }
 
 impl AxesBuilder {
@@ -59,13 +60,12 @@ impl AxesBuilder {
             .physical
             .split_last()
             .expect("the axes should be non-empty, as checked");
-        let mut dimensions: SmallVec<[Dimension; Space::MAX_RANK]> = SmallVec::new();
-        let mention =
-            |dimension: Dimension, dimensions: &mut SmallVec<[Dimension; Space::MAX_RANK]>| {
-                if !dimensions.contains(&dimension) {
-                    dimensions.push(dimension);
-                }
-            };
+        let mut dimensions: SmallVec<[Dimension; MAX_RANK]> = SmallVec::new();
+        let mention = |dimension: Dimension, dimensions: &mut SmallVec<[Dimension; MAX_RANK]>| {
+            if !dimensions.contains(&dimension) {
+                dimensions.push(dimension);
+            }
+        };
         for map in outer {
             for term in map.terms() {
                 mention(term.dimension, &mut dimensions);
@@ -100,7 +100,7 @@ pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
         !extents.is_empty(),
         "split: an axis is cut by at least one dimension"
     );
-    let mut terms: SmallVec<[(Dimension, usize); Space::MAX_RANK]> = SmallVec::new();
+    let mut terms: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
     let mut coefficient = 1;
     for &(dimension, extent) in extents.iter().rev() {
         assert!(extent > 0, "split: {dimension:?} has extent 0");
@@ -124,7 +124,7 @@ pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct StencilAxis {
-    coefficients: SmallVec<[(Dimension, usize); Space::MAX_RANK]>,
+    coefficients: SmallVec<[(Dimension, usize); MAX_RANK]>,
     pad: usize,
 }
 

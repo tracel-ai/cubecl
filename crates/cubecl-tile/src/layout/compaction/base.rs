@@ -1,16 +1,17 @@
 //! The smallest physical box a gathered operand's sub-tile can be staged in, and its mapping.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::algebra::gcd;
-use crate::{Dimension, Divisor, Offset, PhysicalAxisMap, Projection, Scale, Space};
+use crate::{Dimension, Divisor, Offset, PhysicalAxisMap, Projection, Scale};
 
 /// The compacted stage of a [`Projection`]: per physical axis, its cell count and source step,
 /// plus the projection addressing it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Compaction {
-    steps: SmallVec<[usize; Space::MAX_RANK]>,
-    extents: SmallVec<[usize; Space::MAX_RANK]>,
+    steps: SmallVec<[usize; MAX_RANK]>,
+    extents: SmallVec<[usize; MAX_RANK]>,
     projection: Projection,
 }
 

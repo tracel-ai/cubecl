@@ -262,7 +262,8 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where `cubes` is zero, or the level just stated is no cube level naming `dimension`.
+    /// Where `cubes` is zero, no level is stated yet, or the level just stated is no cube level
+    /// naming `dimension`.
     pub fn across(mut self, dimension: Dimension, cubes: usize) -> Self {
         assert!(
             cubes > 0,
@@ -286,7 +287,7 @@ impl Levels {
     ///
     /// # Panics
     ///
-    /// Where `cubes` is zero.
+    /// Where `cubes` is zero, or no level is stated yet.
     pub fn shared_by(mut self, cubes: usize) -> Self {
         assert!(
             cubes > 0,

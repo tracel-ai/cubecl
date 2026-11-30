@@ -717,8 +717,6 @@ impl Tile {
     }
 }
 
-impl Tile {}
-
 impl TileExpand {
     /// This tile's own box, readable inside `comptime!`.
     pub fn space(&self) -> Space {
@@ -745,8 +743,6 @@ impl TileExpand {
         scales::expand_lookup(self, _scope, table)
     }
 }
-
-impl TileExpand {}
 
 #[cube]
 impl Tile {
@@ -1146,14 +1142,14 @@ impl Tile {
     /// This operand's per-dimension boundary handling, which a stage filled from it inherits.
     pub(crate) fn window_boundaries(
         &self,
-    ) -> comptime_type!(SmallVec<[Option<Boundary>; Space::MAX_RANK]>) {
+    ) -> comptime_type!(SmallVec<[Option<Boundary>; MAX_RANK]>) {
         queries::window_boundaries(self)
     }
 
     /// The boundaries factor-local normalization tests, kept on a stage's source window.
     pub(crate) fn separable_boundaries(
         &self,
-    ) -> comptime_type!(SmallVec<[Option<Boundary>; Space::MAX_RANK]>) {
+    ) -> comptime_type!(SmallVec<[Option<Boundary>; MAX_RANK]>) {
         queries::separable_boundaries(self)
     }
 

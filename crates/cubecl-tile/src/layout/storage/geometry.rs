@@ -1,12 +1,13 @@
 //! An operand's extents and strides: [`Geometry`] on the host, [`RuntimeGeometry`] in the kernel.
 
+use crate::MAX_RANK;
 use cubecl::prelude::*;
 
 use core::fmt::{self, Display, Formatter};
 
 use cubecl::zspace::{SmallVec, Tiling};
 
-use crate::{Decline, Dimension, Space, StoragePartitioning, TileMisfit};
+use crate::{Decline, Dimension, StoragePartitioning, TileMisfit};
 
 use crate::Coords;
 
@@ -172,10 +173,7 @@ impl Geometry {
 
     /// For each of its trailing axes, which `labels` name, how many of the named dimension's pieces
     /// are coarser.
-    pub(crate) fn pieces_of_axes(
-        &self,
-        labels: &[Dimension],
-    ) -> SmallVec<[usize; Space::MAX_RANK]> {
+    pub(crate) fn pieces_of_axes(&self, labels: &[Dimension]) -> SmallVec<[usize; MAX_RANK]> {
         match self.tiling.is_tiled() {
             true => self.pieces_of_tiled_axes(labels.len()),
             false => pieces_named(labels)
@@ -186,7 +184,7 @@ impl Geometry {
     }
 
     /// [`pieces_of_axes`](Self::pieces_of_axes) of the trailing `labelled` axes of a tiled buffer.
-    fn pieces_of_tiled_axes(&self, labelled: usize) -> SmallVec<[usize; Space::MAX_RANK]> {
+    fn pieces_of_tiled_axes(&self, labelled: usize) -> SmallVec<[usize; MAX_RANK]> {
         let unlabelled = self.rank().saturating_sub(labelled);
         self.tiled_axes()[unlabelled..]
             .iter()
@@ -196,7 +194,7 @@ impl Geometry {
 
     /// For each axis of a tiled buffer, the logical axis it is a piece of and how many of that
     /// logical axis's pieces are coarser.
-    fn tiled_axes(&self) -> SmallVec<[(usize, usize); Space::MAX_RANK]> {
+    fn tiled_axes(&self) -> SmallVec<[(usize, usize); MAX_RANK]> {
         let mut axes = SmallVec::from_elem((0, 0), self.rank());
         let logical_axes = self.tiling.physical_dims(self.tiled_logical_rank());
         for (logical, pieces) in logical_axes.into_iter().enumerate() {
@@ -288,8 +286,8 @@ impl Geometry {
     /// coarsest stride first.
     pub(crate) fn addressing_axes_by_stride(
         &self,
-    ) -> SmallVec<[(usize, (usize, usize)); Space::MAX_RANK]> {
-        let mut axes: SmallVec<[(usize, (usize, usize)); Space::MAX_RANK]> = self
+    ) -> SmallVec<[(usize, (usize, usize)); MAX_RANK]> {
+        let mut axes: SmallVec<[(usize, (usize, usize)); MAX_RANK]> = self
             .axes()
             .enumerate()
             .filter(|&(_, (extent, stride))| extent > 1 && stride > 0)
@@ -304,7 +302,7 @@ impl Geometry {
         &self,
         labelled: usize,
         values: usize,
-    ) -> Result<SmallVec<[usize; Space::MAX_RANK]>, LineMisfit> {
+    ) -> Result<SmallVec<[usize; MAX_RANK]>, LineMisfit> {
         let unlabelled = self.rank().saturating_sub(labelled);
         let mut inside = SmallVec::new();
         let mut run = 1;
@@ -350,7 +348,7 @@ fn plain_line_axes(
     labels: &[Dimension],
     dimension: Dimension,
     width: usize,
-) -> Result<SmallVec<[usize; Space::MAX_RANK]>, LineMisfit> {
+) -> Result<SmallVec<[usize; MAX_RANK]>, LineMisfit> {
     let axis = labels
         .iter()
         .rev()

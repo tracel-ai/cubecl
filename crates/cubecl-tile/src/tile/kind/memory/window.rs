@@ -19,7 +19,7 @@ pub(crate) struct Window {
     pub(crate) signed: bool,
     /// Per-axis boundary handling; `None` (or an empty list) means in bounds by construction.
     #[cube(comptime)]
-    pub(crate) boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+    pub(crate) boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
 
 #[cube]
@@ -29,7 +29,7 @@ impl Window {
         extent: Coords<u32>,
         bound: Coords<u32>,
         #[comptime] signed: bool,
-        #[comptime] boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+        #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
     ) -> Self {
         // `bound` is left out: a sub-window inherits its parent's, which may differ in rank.
         let origin_rank = origin.len();
@@ -156,13 +156,13 @@ pub(crate) struct SourceWindow {
     pub(crate) bound: Coords<u32>,
     /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
     #[cube(comptime)]
-    pub(crate) steps: SmallVec<[usize; Space::MAX_RANK]>,
+    pub(crate) steps: SmallVec<[usize; MAX_RANK]>,
     /// Whether the source origin can be negative.
     #[cube(comptime)]
     pub(crate) signed: bool,
     /// The source's per-axis boundary handling.
     #[cube(comptime)]
-    pub(crate) boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+    pub(crate) boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
 
 #[cube]

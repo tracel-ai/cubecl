@@ -1,9 +1,8 @@
 //! The opaque dimension label every layout and space concept is keyed on.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 use serde::{Deserialize, Serialize};
-
-use crate::Space;
 
 /// A labeled dimension. The `u8` is a client-assigned index, not a position.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -12,7 +11,7 @@ pub struct Dimension(pub u8);
 /// A comptime map from [`Dimension`] to a value, in declared (canonical) order.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct DimensionMap<T: Copy> {
-    entries: SmallVec<[(Dimension, T); Space::MAX_RANK]>,
+    entries: SmallVec<[(Dimension, T); MAX_RANK]>,
 }
 
 impl<T: Copy> DimensionMap<T> {

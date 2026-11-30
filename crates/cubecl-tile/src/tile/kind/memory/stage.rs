@@ -137,7 +137,7 @@ impl Memory {
         #[comptime] projection: Projection,
         map: &RuntimeMap,
         #[comptime] signed: bool,
-        #[comptime] boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+        #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
         #[comptime] alignment: usize,
         #[comptime] owner: StageOwner,
     ) -> Tile {
@@ -397,9 +397,9 @@ impl Memory {
     /// An unfilled [`SourceWindow`] for a gathered stage; each [`fill_from`](Memory::fill_from)
     /// writes its origin and bound.
     fn pending_source_window(
-        #[comptime] steps: SmallVec<[usize; Space::MAX_RANK]>,
+        #[comptime] steps: SmallVec<[usize; MAX_RANK]>,
         #[comptime] signed: bool,
-        #[comptime] boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+        #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
     ) -> SourceWindow {
         let rank = steps.len();
         let mut origin = Coords::<i32>::new();
@@ -473,7 +473,7 @@ pub(crate) struct StageForm {
     /// How the staged tile's dimensions address those extents.
     projection: Projection,
     /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
-    steps: SmallVec<[usize; Space::MAX_RANK]>,
+    steps: SmallVec<[usize; MAX_RANK]>,
     /// Where each line of a block row is kept.
     pub(crate) rows: RowArrangement,
     /// The order the buffer lays its axes down in.

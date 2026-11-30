@@ -22,6 +22,30 @@ pub struct Slot<T: CubeType> {
 
 #[cube]
 impl<T: CubeType> Slot<T> {
+    /// Publish this slot's last fill where no later fill will; call right before
+    /// [`consume`](Slot::consume).
+    pub fn publish(&self) {
+        self.meeting.publish();
+    }
+}
+
+// `consume` is spelled per payload shape: closure inference cannot resolve `P::ExpandType`.
+impl Slot<OperandPair> {
+    /// Wait for the slot's fill, pass its two tiles to `compute`, then free the slot.
+    pub fn consume(&mut self, _compute: impl FnOnce(&Tile, &Tile)) {
+        unexpanded!()
+    }
+}
+
+impl Slot<Tile> {
+    /// [`consume`](Slot::consume) for the sole operand.
+    pub fn consume(&mut self, _compute: impl FnOnce(&Tile)) {
+        unexpanded!()
+    }
+}
+
+#[cube]
+impl<T: CubeType> Slot<T> {
     /// Wrap an already-built payload and meeting.
     pub(crate) fn wrap(data: T, meeting: Meeting, #[comptime] refills: Vec<Refill>) -> Slot<T> {
         Slot::<T> {
@@ -35,12 +59,6 @@ impl<T: CubeType> Slot<T> {
     #[allow(dead_code)] // Reached through its expand, from [`StagesFill`].
     pub(crate) fn has_fixed(&self) -> comptime_type!(bool) {
         comptime!(self.refills.contains(&Refill::Once))
-    }
-
-    /// Publish this slot's last fill where no later fill will; call right before
-    /// [`consume`](Slot::consume).
-    pub fn publish(&self) {
-        self.meeting.publish();
     }
 }
 
@@ -59,14 +77,6 @@ impl<P: Payload<P> + CubeType<ExpandType: Clone>> Slot<P> {
     }
 }
 
-// `consume` is spelled per payload shape: closure inference cannot resolve `P::ExpandType`.
-impl Slot<OperandPair> {
-    /// Wait for the slot's fill, pass its two tiles to `compute`, then free the slot.
-    pub fn consume(&mut self, _compute: impl FnOnce(&Tile, &Tile)) {
-        unexpanded!()
-    }
-}
-
 impl SlotExpand<OperandPair> {
     pub fn __expand_consume_method<F>(&mut self, scope: &Scope, compute: F)
     where
@@ -75,13 +85,6 @@ impl SlotExpand<OperandPair> {
         self.meeting.__expand_acquire_read_method(scope);
         compute(scope, &self.data.lhs, &self.data.rhs);
         self.meeting.__expand_release_read_method(scope);
-    }
-}
-
-impl Slot<Tile> {
-    /// [`consume`](Slot::consume) for the sole operand.
-    pub fn consume(&mut self, _compute: impl FnOnce(&Tile)) {
-        unexpanded!()
     }
 }
 

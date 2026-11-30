@@ -55,6 +55,27 @@ pub struct LaneMap {
     rows_per_a_unit: usize,
 }
 
+/// NVIDIA's `m16n8k16`: unit `u` holds quad `u % 4` of `k`, an `A`'s rows `u / 4` and
+/// `u / 4 + 8`, a `B`'s column `u / 4`.
+pub const NVIDIA_M16N8K16: LaneMap = LaneMap {
+    edges: (16, 8),
+    depths: &[16],
+    units_per_row: 4,
+    rows_spanned: 8,
+    rows_per_a_unit: 2,
+};
+
+/// RDNA3's `16 × 16`, sixteen or thirty-two deep: unit `u` holds every value of `k` along row
+/// `u % 16` of an `A`, or that column of a `B`, in order, the plane's two halves holding the
+/// same.
+pub const RDNA3_16X16: LaneMap = LaneMap {
+    edges: (16, 16),
+    depths: &[16, 32],
+    units_per_row: 1,
+    rows_spanned: 16,
+    rows_per_a_unit: 1,
+};
+
 impl LaneMap {
     /// Units of the plane a lane map lays out: the plane a kernel reading lane runs is launched
     /// at, which a host sizing one reads rather than stating its own.
@@ -72,27 +93,6 @@ impl LaneMap {
 }
 
 impl LaneMap {
-    /// NVIDIA's `m16n8k16`: unit `u` holds quad `u % 4` of `k`, an `A`'s rows `u / 4` and
-    /// `u / 4 + 8`, a `B`'s column `u / 4`.
-    pub(crate) const NVIDIA_M16N8K16: LaneMap = LaneMap {
-        edges: (16, 8),
-        depths: &[16],
-        units_per_row: 4,
-        rows_spanned: 8,
-        rows_per_a_unit: 2,
-    };
-
-    /// RDNA3's `16 × 16`, sixteen or thirty-two deep: unit `u` holds every value of `k` along row
-    /// `u % 16` of an `A`, or that column of a `B`, in order, the plane's two halves holding the
-    /// same.
-    pub(crate) const RDNA3_16X16: LaneMap = LaneMap {
-        edges: (16, 16),
-        depths: &[16, 32],
-        units_per_row: 1,
-        rows_spanned: 16,
-        rows_per_a_unit: 1,
-    };
-
     /// Slots of one `depth`-deep instruction's `k` a unit holds.
     fn slots_per_unit(&self, depth: usize) -> usize {
         depth / self.units_per_row
@@ -124,8 +124,8 @@ impl TryFrom<&TargetProperties> for LaneMap {
                        m16n8k16 or RDNA3's 16x16";
         match (mma.register_copy_count_a, mma.register_copy_count_b) {
             _ if !laid_out => Err(refused),
-            (1, 1) => Ok(Self::NVIDIA_M16N8K16),
-            (2, 2) => Ok(Self::RDNA3_16X16),
+            (1, 1) => Ok(NVIDIA_M16N8K16),
+            (2, 2) => Ok(RDNA3_16X16),
             _ => Err(refused),
         }
     }
@@ -604,10 +604,10 @@ mod tests {
     #[test]
     fn each_register_takes_one_vector_of_the_run() {
         for (map, ident, registers_per_step, cells_per_register) in [
-            (LaneMap::NVIDIA_M16N8K16, MatrixIdent::A, 4, 2),
-            (LaneMap::NVIDIA_M16N8K16, MatrixIdent::B, 2, 2),
-            (LaneMap::RDNA3_16X16, MatrixIdent::A, 2, 8),
-            (LaneMap::RDNA3_16X16, MatrixIdent::B, 2, 8),
+            (NVIDIA_M16N8K16, MatrixIdent::A, 4, 2),
+            (NVIDIA_M16N8K16, MatrixIdent::B, 2, 2),
+            (RDNA3_16X16, MatrixIdent::A, 2, 8),
+            (RDNA3_16X16, MatrixIdent::B, 2, 8),
         ] {
             let run = two_steps(map, ident, registers_per_step, cells_per_register);
             let mut registers: Vec<_> = (0..run.rows_per_unit())
@@ -624,12 +624,12 @@ mod tests {
                 "{map:?}, {ident:?}"
             );
         }
-        let a = two_steps(LaneMap::NVIDIA_M16N8K16, MatrixIdent::A, 4, 2);
+        let a = two_steps(NVIDIA_M16N8K16, MatrixIdent::A, 4, 2);
         assert_eq!(
             (a.register(0, 0), a.register(0, 1), a.register(2, 0)),
             (0, 1, 2)
         );
-        let a = two_steps(LaneMap::RDNA3_16X16, MatrixIdent::A, 2, 8);
+        let a = two_steps(RDNA3_16X16, MatrixIdent::A, 2, 8);
         assert_eq!(
             (a.register(0, 0), a.register(8, 0), a.register(16, 0)),
             (0, 1, 2)
@@ -644,19 +644,10 @@ mod tests {
             rows,
             ..two_steps(map, ident, 2, 2)
         };
-        assert_eq!(
-            run(LaneMap::NVIDIA_M16N8K16, MatrixIdent::A, 16).covered_rows(),
-            16
-        );
-        assert_eq!(
-            run(LaneMap::NVIDIA_M16N8K16, MatrixIdent::B, 8).covered_rows(),
-            8
-        );
-        assert_eq!(
-            run(LaneMap::RDNA3_16X16, MatrixIdent::B, 16).covered_rows(),
-            16
-        );
-        assert!(run(LaneMap::RDNA3_16X16, MatrixIdent::B, 8).short());
-        assert!(!run(LaneMap::NVIDIA_M16N8K16, MatrixIdent::B, 8).short());
+        assert_eq!(run(NVIDIA_M16N8K16, MatrixIdent::A, 16).covered_rows(), 16);
+        assert_eq!(run(NVIDIA_M16N8K16, MatrixIdent::B, 8).covered_rows(), 8);
+        assert_eq!(run(RDNA3_16X16, MatrixIdent::B, 16).covered_rows(), 16);
+        assert!(run(RDNA3_16X16, MatrixIdent::B, 8).short());
+        assert!(!run(NVIDIA_M16N8K16, MatrixIdent::B, 8).short());
     }
 }

@@ -1,5 +1,6 @@
 //! The [`Arg`] builder, which turns a launched tensor into an operand.
 
+use crate::MAX_RANK;
 use core::marker::PhantomData;
 
 use cubecl::zspace::{SmallVec, Tiling};
@@ -12,8 +13,8 @@ use crate::BoundaryPolicy;
 use crate::launch::arg::output::{self, OutputArgs};
 use crate::{
     Boundary, Decline, Delivery, Dimension, Extent, Field, Geometry, Indexing, Launcher,
-    LineMisfit, Packing, Projection, Space, Storage, StoragePartitioning, TileSpec,
-    TileTensorLaunch, VectorTile,
+    LineMisfit, Packing, Projection, Storage, StoragePartitioning, TileSpec, TileTensorLaunch,
+    VectorTile,
 };
 
 /// Typestate marker: the operand's dimensions are not yet stated.
@@ -488,12 +489,12 @@ impl Bound {
         output::output::<E>(self)
     }
 
-    /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic); the buffer must arrive holding zero, since it only
-    /// ever adds.
+    /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic), which only ever adds.
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it. Its
+    /// buffer arrives holding zero.
     ///
     /// # Panics
     ///
@@ -578,4 +579,4 @@ pub struct Unbound {
 
 /// One level's window along an operand's dimensions, in their order: the extent the launch cuts
 /// each dimension to, and whether the kernel hands it down dynamic.
-type LevelWindow = SmallVec<[(Extent, bool); Space::MAX_RANK]>;
+type LevelWindow = SmallVec<[(Extent, bool); MAX_RANK]>;

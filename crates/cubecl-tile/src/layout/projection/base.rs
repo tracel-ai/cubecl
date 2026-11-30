@@ -1,20 +1,21 @@
 //! An operand's dimensions mapped onto its buffer's physical axes.
 
 use crate::Addressed;
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::layout::storage::pieces_named;
 use crate::{
-    AxesBuilder, Composition, Decline, Dimension, Divisor, Geometry, Offset, PhysicalAxisMap, Space,
+    AxesBuilder, Composition, Decline, Dimension, Divisor, Geometry, Offset, PhysicalAxisMap,
 };
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Projection {
     /// One entry per physical axis, in buffer order.
-    physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
+    physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
     /// The dimensions, in tile order; the last is the vectorized dimension.
-    dimensions: SmallVec<[Dimension; Space::MAX_RANK]>,
+    dimensions: SmallVec<[Dimension; MAX_RANK]>,
 }
 
 impl Projection {
@@ -290,7 +291,7 @@ impl Projection {
 
     /// The dimensions some physical axis reads a digit of, in axis order, each once: the order of
     /// a `RuntimeMap`'s digit starts.
-    pub(crate) fn digit_dimensions(&self) -> SmallVec<[Dimension; Space::MAX_RANK]> {
+    pub(crate) fn digit_dimensions(&self) -> SmallVec<[Dimension; MAX_RANK]> {
         let mut dimensions = SmallVec::new();
         for dimension in self.physical.iter().filter_map(|m| m.digit_dimension()) {
             if !dimensions.contains(&dimension) {
@@ -315,7 +316,7 @@ impl Projection {
         &self,
         pa: usize,
         dimension: Dimension,
-    ) -> (SmallVec<[usize; Space::MAX_RANK]>, Option<usize>) {
+    ) -> (SmallVec<[usize; MAX_RANK]>, Option<usize>) {
         assert!(
             !self.reads_digits_of(dimension),
             "Projection::carried_by: {dimension:?} is read as digits, not stored as pieces, so its \
@@ -339,8 +340,8 @@ impl Projection {
     }
 
     /// The physical axes carrying `dimension`, its pieces coarsest first. Panics if there are none.
-    pub(crate) fn carriers(&self, dimension: Dimension) -> SmallVec<[usize; Space::MAX_RANK]> {
-        let mut carriers: SmallVec<[usize; Space::MAX_RANK]> = (0..self.physical.len())
+    pub(crate) fn carriers(&self, dimension: Dimension) -> SmallVec<[usize; MAX_RANK]> {
+        let mut carriers: SmallVec<[usize; MAX_RANK]> = (0..self.physical.len())
             .filter(|&q| {
                 self.physical[q]
                     .terms()
@@ -359,7 +360,7 @@ impl Projection {
     /// [`new`](Projection::new) over maps the caller built for it, taken as they are.
     pub(crate) fn of_maps(
         dimensions: &[Dimension],
-        physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
+        physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
     ) -> Self {
         let projection = Projection {
             physical,
@@ -371,7 +372,7 @@ impl Projection {
 
     fn assert_pieces_stated_once(&self) {
         for &dimension in &self.dimensions {
-            let mut pieces: SmallVec<[usize; Space::MAX_RANK]> = self
+            let mut pieces: SmallVec<[usize; MAX_RANK]> = self
                 .physical
                 .iter()
                 .filter(|map| map.is_identity(dimension))

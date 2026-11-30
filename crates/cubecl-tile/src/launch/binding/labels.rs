@@ -1,9 +1,10 @@
 //! The labelled reading of a buffer the [`Arg`](super::Arg) builder derives ([`Labels`]).
 
+use crate::MAX_RANK;
 use cubecl::zspace::{SmallVec, Tiling};
 
 use crate::{
-    Decline, Dimension, Geometry, Launcher, PhysicalAxisMap, Projection, Space,
+    Decline, Dimension, Geometry, Launcher, PhysicalAxisMap, Projection,
     layout::storage::names_of_pieces,
 };
 
@@ -45,8 +46,8 @@ impl Labels {
             .chain(block.iter().copied())
             .collect();
 
-        let mut kept: SmallVec<[(Dimension, usize); Space::MAX_RANK]> = SmallVec::new();
-        let mut axes: SmallVec<[(usize, usize); Space::MAX_RANK]> = SmallVec::new();
+        let mut kept: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
+        let mut axes: SmallVec<[(usize, usize); MAX_RANK]> = SmallVec::new();
         for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.axes()) {
             // A labelled dimension never drops out: the tile is shaped over it.
             if batches.contains(&dimension) && extent == 1 && !dimensions.contains(&dimension) {
@@ -60,11 +61,11 @@ impl Labels {
             kept = order.iter().map(|&axis| kept[axis]).collect();
             axes = order.iter().map(|&axis| axes[axis]).collect();
         }
-        let maps: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]> = kept
+        let maps: SmallVec<[PhysicalAxisMap; MAX_RANK]> = kept
             .iter()
             .map(|&(dimension, piece)| PhysicalAxisMap::piece_of(dimension, piece))
             .collect();
-        let mut logical: SmallVec<[Dimension; Space::MAX_RANK]> = SmallVec::new();
+        let mut logical: SmallVec<[Dimension; MAX_RANK]> = SmallVec::new();
         for &(dimension, _) in &kept {
             if !logical.contains(&dimension) {
                 logical.push(dimension);
@@ -145,13 +146,13 @@ impl Labels {
 /// labelled `[B, K, B]`, bound `[k, a, c]` as `[K, B, B]`) then has its coordinate at its first
 /// axis in the order of the innermost axes, so the innermost axis carries the last dimension, the
 /// one a line runs along. Each axis keeps its stride, so the buffer is read as it lies.
-fn innermost_axis_order(kept: &[(Dimension, usize)]) -> SmallVec<[usize; Space::MAX_RANK]> {
+fn innermost_axis_order(kept: &[(Dimension, usize)]) -> SmallVec<[usize; MAX_RANK]> {
     let innermost = |dimension: Dimension| {
         kept.iter()
             .rposition(|&(other, _)| other == dimension)
             .expect("a kept axis's dimension should be kept")
     };
-    let mut order: SmallVec<[usize; Space::MAX_RANK]> = (0..kept.len()).collect();
+    let mut order: SmallVec<[usize; MAX_RANK]> = (0..kept.len()).collect();
     order.sort_by_key(|&axis| (innermost(kept[axis].0), axis));
     order
 }

@@ -1,10 +1,10 @@
 //! The comptime half of an operand.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::{
-    Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Space,
-    Storage,
+    Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
 };
 use crate::{Delivery, Issuer, Monoid};
 
@@ -21,7 +21,7 @@ pub struct TileSpec {
     /// How this operand's dimensions address its buffer's physical ones.
     projection: Projection,
     /// Out-of-bounds handling per coordinate dimension; `None` or an empty list is unchecked.
-    boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+    boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
     /// The launch's units per cube, `0` when unknown.
     units: usize,
     /// How this operand's values sit in its binding.
@@ -197,7 +197,7 @@ impl TileSpec {
     /// The spec a launch derives for an operand, its servability unchecked.
     pub(crate) fn derived(
         projection: Projection,
-        boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+        boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
         units: usize,
         packing: Packing,
         storage: Storage,
@@ -230,9 +230,7 @@ impl TileSpec {
         &mut self.packing
     }
 
-    pub(crate) fn boundary_modes_mut(
-        &mut self,
-    ) -> &mut SmallVec<[Option<Boundary>; Space::MAX_RANK]> {
+    pub(crate) fn boundary_modes_mut(&mut self) -> &mut SmallVec<[Option<Boundary>; MAX_RANK]> {
         &mut self.boundaries
     }
 

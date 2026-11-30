@@ -7,8 +7,8 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::algebra::{Integer, IntegerExpand, simplified_add, simplified_mul};
 
-/// An immutable coordinate/extent list whose expand's `PlaceExpand` is the identity.
-/// Copying into mutable slots (as `Sequence` does) would erase constness.
+/// A coordinate or extent list grown entry by entry, each entry keeping whether it is known as
+/// the kernel compiles: copying into mutable slots, as `Sequence` does, would erase that.
 pub struct Coords<C: Int> {
     _c: core::marker::PhantomData<C>,
 }
@@ -23,29 +23,44 @@ impl<C: Int> Clone for Coords<C> {
 
 #[allow(clippy::new_without_default, clippy::len_without_is_empty)]
 impl<C: Int> Coords<C> {
+    /// An empty list.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Self {
         unexpanded!()
     }
+
+    /// This list with `_v` appended, keeping whether it is known as the kernel compiles.
     pub fn push(&mut self, _v: C) {
         unexpanded!()
     }
+
     /// The element at comptime `i`.
     pub fn at(&self, _i: usize) -> C {
         unexpanded!()
     }
+
     /// The comptime length.
     pub fn len(&self) -> usize {
         unexpanded!()
     }
+
+    pub fn __expand_new(_scope: &Scope) -> CoordsExpand<C> {
+        CoordsExpand { values: Vec::new() }
+    }
+}
+
+#[allow(clippy::new_without_default, clippy::len_without_is_empty)]
+impl<C: Int> Coords<C> {
     /// Re-view as boundary [`CoordsDyn`].
     pub(crate) fn to_dyn(&self) -> CoordsDyn {
         unexpanded!()
     }
+
     /// Product of the elements at comptime `picks` (empty picks give `1`).
     pub(crate) fn product(&self, _picks: Vec<usize>) -> C {
         unexpanded!()
     }
+
     /// Sum of the elements at comptime `picks` (empty picks give `0`).
     pub(crate) fn sum(&self, _picks: Vec<usize>) -> C {
         unexpanded!()
@@ -59,10 +74,6 @@ impl<C: Int> Coords<C> {
     /// Assign every coordinate into this carrier, produced by [`stored`](Coords::stored).
     pub(crate) fn store_from(&mut self, _src: &Coords<C>) {
         unexpanded!()
-    }
-
-    pub fn __expand_new(_scope: &Scope) -> CoordsExpand<C> {
-        CoordsExpand { values: Vec::new() }
     }
 }
 
@@ -189,19 +200,14 @@ impl<C: Int> AsMutExpand for CoordsExpand<C> {
 }
 
 impl<C: Int> CoordsExpand<C> {
-    /// The entries known only at runtime, in order.
-    pub(crate) fn runtime_mut(&mut self) -> impl Iterator<Item = &mut NativeExpand<C>> {
-        self.values
-            .iter_mut()
-            .filter(|v| matches!(v.expand, ExpandValue::Value(_)))
-    }
-
     pub fn __expand_assign_method(&mut self, _scope: &Scope, other: Self) {
         self.values = other.values;
     }
+
     pub fn __expand_push_method(&mut self, _scope: &Scope, v: NativeExpand<C>) {
         self.values.push(v);
     }
+
     pub fn __expand_at_method(&self, _scope: &Scope, i: NativeExpand<usize>) -> NativeExpand<C> {
         let i = i
             .expand
@@ -210,9 +216,11 @@ impl<C: Int> CoordsExpand<C> {
             .as_i64() as usize;
         self.values[i]
     }
+
     pub fn __expand_len_method(&self, _scope: &Scope) -> usize {
         self.values.len()
     }
+
     pub fn __expand_to_dyn_method(&self, scope: &Scope) -> SequenceExpand<u32> {
         let mut out = Sequence::<u32>::__expand_new(scope);
         for v in &self.values {
@@ -220,6 +228,7 @@ impl<C: Int> CoordsExpand<C> {
         }
         out
     }
+
     pub fn __expand_product_method(&self, scope: &Scope, picks: Vec<usize>) -> NativeExpand<C> {
         let mut acc: NativeExpand<C> =
             ExpandValue::constant(1u64.into(), C::elem_type(scope)).into();
@@ -228,6 +237,7 @@ impl<C: Int> CoordsExpand<C> {
         }
         acc
     }
+
     pub fn __expand_sum_method(&self, scope: &Scope, picks: Vec<usize>) -> NativeExpand<C> {
         let mut acc: NativeExpand<C> =
             ExpandValue::constant(0u64.into(), C::elem_type(scope)).into();
@@ -256,5 +266,14 @@ impl<C: Int> CoordsExpand<C> {
         for (dst, src) in self.values.iter_mut().zip(&src.values) {
             dst.__expand_assign_method(scope, *src);
         }
+    }
+}
+
+impl<C: Int> CoordsExpand<C> {
+    /// The entries known only at runtime, in order.
+    pub(crate) fn runtime_mut(&mut self) -> impl Iterator<Item = &mut NativeExpand<C>> {
+        self.values
+            .iter_mut()
+            .filter(|v| matches!(v.expand, ExpandValue::Value(_)))
     }
 }

@@ -1,5 +1,6 @@
 //! Where the [`Arg`](super::Arg) builder lands the bounds-check ([`Boundaries`]).
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::BoundaryPolicy;
@@ -9,7 +10,7 @@ use crate::{Boundary, Decline, Dimension, Projection, Space};
 /// those.
 pub(crate) struct Boundaries {
     /// One mode per coordinate dimension; empty when nothing is checked.
-    pub(crate) modes: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+    pub(crate) modes: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
 
 impl Boundaries {
@@ -99,7 +100,7 @@ impl Boundaries {
             return Err(Decline::UncheckableVectorEdge);
         }
 
-        let modes: SmallVec<[Option<Boundary>; Space::MAX_RANK]> = (0..coord_rank)
+        let modes: SmallVec<[Option<Boundary>; MAX_RANK]> = (0..coord_rank)
             .map(|pa| (!settled(pa)).then_some(boundary))
             .collect();
         // "Nothing is checked" has one form: the empty list.
