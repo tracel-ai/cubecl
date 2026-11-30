@@ -579,7 +579,7 @@ fn reached_tile(
         Some(Spread::Interleaved) => coord.times(scale).plus(position),
     };
     // A plane past the last tile stays past it, where the binding masks it.
-    if reversed && tile < tiles {
+    if comptime!(reversed) && tile < tiles {
         tiles.minus(1usize).minus(tile)
     } else {
         tile
