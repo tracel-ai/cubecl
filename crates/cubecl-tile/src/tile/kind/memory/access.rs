@@ -100,40 +100,40 @@ impl Memory {
     }
 
     /// Initialize this window over `space` with `val`; a checked window skips cells past the
-    /// logical bound. A spread window spans its whole spread dimension, which other windows share,
-    /// so it is written over its logical box, through its projection.
+    /// logical bound.
     pub(crate) fn init<T: Numeric>(&mut self, val: T, #[comptime] space: &Space) {
-        if comptime!(self.projection.spread().is_some()) {
-            self.init_logical_box::<T>(val, space);
-        } else {
-            self.init_window::<T>(val);
-        }
-    }
-
-    /// [`init`](Memory::init) of every line of the window, as it lies.
-    fn init_window<T: Numeric>(&mut self, val: T) {
         let size!(W) = comptime!(self.store.vector_size);
-        let mut d = self.flat_mut::<T, W>();
+        let mut d = self.logical_flat_mut::<T, W>(space);
         let total = d.shape();
         for i in 0..total {
             d.write(i, Vector::<T, W>::cast_from(val));
         }
     }
 
-    /// [`init`](Memory::init) of every line of the logical box over `space`, through the
-    /// projection.
-    fn init_logical_box<T: Numeric>(&mut self, val: T, #[comptime] space: &Space) {
-        let size!(W) = comptime!(self.store.vector_size);
+    /// This window over `space` as a writable flat run of lines in its logical order: as it lies,
+    /// or through the projection where it spreads a dimension, whose window spans the whole
+    /// dimension other windows share.
+    pub(crate) fn logical_flat_mut<T: Numeric, W: Size>(
+        &mut self,
+        #[comptime] space: &Space,
+    ) -> MaskedMut<'_, Vector<T, W>, Coords1d> {
+        comptime!(self.projection.refuse_backward("Memory::logical_flat_mut"));
+        if comptime!(self.projection.spread().is_some()) {
+            let layout = self.logical_box(space);
+            self.masked_mut::<T, W, Coords1d, Projected<FlatLayout>>(layout)
+        } else {
+            let extent = self.window.extent.clone();
+            self.masked_mut::<T, W, Coords1d, FlatLayout>(FlatLayout::new(extent))
+        }
+    }
+
+    /// The logical box over `space`, counted in loads, walked flat through the projection.
+    fn logical_box(&self, #[comptime] space: &Space) -> Projected<FlatLayout> {
         let load = self.vector_tile(space);
-        let layout = Projected::new(
+        Projected::new(
             FlatLayout::new(Coords::constant(comptime!(load.counts(space)))),
             self.dimension_projection(space),
-        );
-        let mut d = self.masked_mut::<T, W, Coords1d, Projected<FlatLayout>>(layout);
-        let total = d.shape();
-        for i in 0..total {
-            d.write(i, Vector::<T, W>::cast_from(val));
-        }
+        )
     }
 
     /// What a stage of this store holds: its values if plain, its words if packed several fields
@@ -987,14 +987,32 @@ impl Memory {
 
         #[unroll]
         for pa in 0..rank {
-            let (moved, residue, span) =
-                gathered_dimension_descent(&self.projection, step, &self.map, w, pa);
-            origin.push(self.window.origin.at(pa).plus(moved.cast::<i32>()));
-            residues.push(residue);
-            extent.push(span);
-            // `Projection::validate` keeps a gathered operand untiled: one dimension step is one
-            // stride.
-            advances.push(moved.times(self.layout.physical_strides.at(pa)));
+            // An axis that is its dimension's identity, which the level leaves whole over a
+            // dynamic extent, carries through unmoved, as the direct descent carries it.
+            let carried = comptime!(
+                self.projection
+                    .physical_axis(pa)
+                    .identity_dimension()
+                    .is_some_and(|dimension| matches!(
+                        step.level.extent_in(&step.space, dimension),
+                        Extent::Dynamic
+                    ))
+            );
+            if carried {
+                origin.push(self.window.origin.at(pa));
+                residues.push(0u32);
+                extent.push(self.window.extent.at(pa));
+                advances.push(0u32);
+            } else {
+                let (moved, residue, span) =
+                    gathered_dimension_descent(&self.projection, step, &self.map, w, pa);
+                origin.push(self.window.origin.at(pa).plus(moved.cast::<i32>()));
+                residues.push(residue);
+                extent.push(span);
+                // `Projection::validate` keeps a gathered operand untiled: one dimension step is
+                // one stride.
+                advances.push(moved.times(self.layout.physical_strides.at(pa)));
+            }
         }
         let map = RuntimeMap {
             coefficients: self.map.coefficients.clone(),
@@ -1248,7 +1266,11 @@ fn digit_starts_descent(
     #[unroll]
     for i in 0..dimensions.len() {
         let dimension = comptime!(dimensions[i]);
-        let edge = comptime!(cut.level.extent_in(&cut.space, dimension).get() as u32);
+        // A dimension whose edge is dynamic is one the level does not cut: it moves nothing.
+        let edge = comptime!(match cut.level.extent_in(&cut.space, dimension) {
+            Extent::Static(edge) => edge as u32,
+            Extent::Dynamic => 0,
+        });
         starts.push(
             map.digit_starts
                 .at(i)
@@ -1279,7 +1301,11 @@ fn gathered_dimension_descent(
     #[unroll]
     for t in 0..n {
         let term = comptime!(axis_map.terms()[t]);
-        let edge = comptime!(cut.level.extent_in(&cut.space, term.dimension).get());
+        // A digit spans its whole digit whatever the edge, which may be dynamic.
+        let edge = comptime!(match term.digit {
+            Some(_) => 1,
+            None => cut.level.extent_in(&cut.space, term.dimension).get(),
+        });
         match term.scale {
             Scale::Static(s) if term.digit.is_some() => {
                 terms.push(comptime!(0u32).runtime());
@@ -1329,7 +1355,12 @@ fn gathered_dimension_descent(
     if !axis_map.is_rational() {
         let span = if !axis_map.has_dynamic_scale() {
             comptime!({
-                let s = projection.span(pa, |a| cut.level.extent_in(&cut.space, a).get());
+                // A digit's span ignores the extent, which may be dynamic; any other term read
+                // its edge above.
+                let s = projection.span(pa, |a| match cut.level.extent_in(&cut.space, a) {
+                    Extent::Static(edge) => edge,
+                    Extent::Dynamic => 1,
+                });
                 (if lined { s / vector_size } else { s }) as u32
             })
             .runtime()

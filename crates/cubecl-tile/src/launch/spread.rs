@@ -47,8 +47,9 @@ pub(crate) struct SpreadRequest<'a> {
 
 impl<'a> SpreadRequest<'a> {
     /// The request of a launch partitioned as `partitioning` over `concrete`'s extents, or `None`
-    /// where no spread can apply along `dimension`: no level distributes over cubes, the kernel
-    /// leaves the dimension's extent dynamic, or the cubes do not cut it into whole boxes.
+    /// where no spread can apply along `dimension`: no level distributes over cubes, or the cubes
+    /// do not cut it into whole boxes. A dimension the kernel leaves dynamic is read at
+    /// `concrete`'s extent, which the spread then compiles into the kernel.
     pub(crate) fn of(
         partitioning: &Partitioning,
         concrete: &Space,
@@ -56,7 +57,7 @@ impl<'a> SpreadRequest<'a> {
         operands: &'a [SpreadOperand<'a>],
     ) -> Option<SpreadRequest<'a>> {
         let kernel = partitioning.space();
-        if !kernel.contains(dimension) || kernel.is_dynamic(dimension) {
+        if !kernel.contains(dimension) {
             return None;
         }
         partitioning.level_distributed(ComputeScope::Cube)?;
@@ -107,8 +108,9 @@ mod tests {
         assert!(SpreadRequest::of(&partitioning, partitioning.space(), N, &[]).is_none());
     }
 
+    /// A kernel that leaves the dimension dynamic is cut at this launch's extent.
     #[test]
-    fn a_dimension_the_kernel_leaves_dynamic_gives_no_request() {
+    fn a_dimension_the_kernel_leaves_dynamic_reads_the_launch_extent() {
         let concrete = Space::new(&[(K, 64), (N, 3072)]);
         let partitioning = Partitioning::new(
             Space::new(&[(K, 64), (N, 3072)]).with_dynamic(&[N]),
@@ -117,7 +119,9 @@ mod tests {
                 .cubes(&[N])
                 .build(),
         );
-        assert!(SpreadRequest::of(&partitioning, &concrete, N, &[]).is_none());
+        let request = SpreadRequest::of(&partitioning, &concrete, N, &[]).expect("cut along N");
+        assert_eq!(request.extent_coordinates, 3072);
+        assert_eq!(request.box_coordinates, 64);
     }
 
     #[test]

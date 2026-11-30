@@ -13,12 +13,13 @@ impl Memory {
         &mut self,
         src: &Memory,
         #[comptime] scan: Scan,
+        #[comptime] space: &Space,
     ) {
         match scan {
-            Scan::Element => self.scan_unpacked::<T, W, W>(src),
+            Scan::Element => self.scan_unpacked::<T, W, W>(src, space),
             Scan::Words => {
                 let size!(WP) = comptime!(src.store.packing.physical(src.store.vector_size));
-                self.scan_unpacked::<T, WP, W>(src)
+                self.scan_unpacked::<T, WP, W>(src, space)
             }
         }
     }
@@ -26,10 +27,14 @@ impl Memory {
     /// Cooperative cyclic flat scan across the units this fill's level names
     /// ([`Level::copied_by`]); a
     /// packed source unpacks.
-    fn scan_unpacked<T: Numeric, WP: Size, W: Size>(&mut self, src: &Memory) {
+    fn scan_unpacked<T: Numeric, WP: Size, W: Size>(
+        &mut self,
+        src: &Memory,
+        #[comptime] space: &Space,
+    ) {
         let fill = comptime!(self.access.copy.clone());
         let s = src.flat_unpacked::<T, WP, W>();
-        let mut d = self.flat_mut::<T, W>();
+        let mut d = self.logical_flat_mut::<T, W>(space);
         let total = d.shape();
         // The lines dealt to the units that fill: the deal is disjoint, so a destination that adds
         // (`Accumulate`, `Relay`) takes each value once.
@@ -54,7 +59,7 @@ impl Memory {
                 && self.store.packing.as_stored()
                 && src.store.vector_size == self.store.vector_size
                 && src.projection.is_direct()
-                && self.projection.is_direct(),
+                && self.projection.maps_whole_lines(),
             "Memory::fill_cast_from: a cast copy moves plain lines between two boxes served at \
              one width"
         ));
@@ -69,7 +74,7 @@ impl Memory {
         let fill = comptime!(self.access.copy.clone());
         let size!(W) = comptime!(self.store.vector_size);
         let s = src.flat_unpacked::<S, W, W>();
-        let mut d = self.flat_mut::<T, W>();
+        let mut d = self.logical_flat_mut::<T, W>(space);
         let total = d.shape();
         // Dealt to the units that share this window, as the uncast scan is: a window of one
         // plane's is moved by that plane alone, and a destination that adds takes each line once.

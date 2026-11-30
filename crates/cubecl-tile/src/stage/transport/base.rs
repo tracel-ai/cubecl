@@ -218,7 +218,7 @@ pub fn fill_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space:
             let size!(SW) = comptime!(src.store.vector_size);
             dest.fill_transposed::<T, SW>(src, space);
         }
-        TransportKind::Scanned(scan) => dest.fill_scanned::<T, W>(src, comptime!(scan)),
+        TransportKind::Scanned(scan) => dest.fill_scanned::<T, W>(src, comptime!(scan), space),
     }
 }
 
