@@ -31,10 +31,7 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
          lines along the accumulator"
     ));
     let mut b = Array::<Vector<E, V>>::new(nr);
-    let width = comptime!(match along_k {
-        true => contracted_per_step,
-        false => lw,
-    });
+    let width = comptime!(if along_k { contracted_per_step } else { lw });
     let lines = kc / width;
     let tail = kc % width;
     // Constant units let the backend merge an `mr`-row fan-out's repeated line reads into one.
@@ -42,32 +39,24 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
 
     #[unroll(unroll)]
     for line in 0..lines {
-        if along_k {
-            rank1_update::<E, EL, L, ER, V, RL>(
-                lhs,
-                lhs_scales,
-                rhs,
-                rhs_scales,
-                c,
-                &mut b,
-                0usize,
-                line as u32,
-                0usize,
-                comptime!(Some(0usize)),
-                contracted_per_step,
-                along_k,
-                columns,
-                mr,
-                nr,
-                unroll,
-                semiring,
-            );
-        } else {
-            units_update::<E, EL, L, ER, V, RL>(
-                lhs, lhs_scales, rhs, rhs_scales, c, &mut b, line, lw, fixed, mr, nr, unroll,
-                semiring,
-            );
-        }
+        line_update::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            &mut b,
+            line,
+            lw,
+            fixed,
+            contracted_per_step,
+            along_k,
+            columns,
+            mr,
+            nr,
+            unroll,
+            semiring,
+        );
     }
 
     // A partial last line, unrolled at comptime.
@@ -91,6 +80,55 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
             nr,
             unroll,
             semiring,
+        );
+    }
+}
+
+/// The update of the block off whole line `line`: one step off it where the rhs lines along the
+/// contraction (`along_k`), one step for each of its units along the lhs's width otherwise.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    line: usize,
+    #[comptime] lw: usize,
+    #[comptime] fixed: bool,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] along_k: bool,
+    #[comptime] columns: usize,
+    #[comptime] mr: usize,
+    #[comptime] nr: usize,
+    #[comptime] unroll: bool,
+    #[comptime] semiring: Semiring,
+) {
+    if along_k {
+        rank1_update::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            b,
+            0usize,
+            line as u32,
+            0usize,
+            comptime!(Some(0usize)),
+            contracted_per_step,
+            along_k,
+            columns,
+            mr,
+            nr,
+            unroll,
+            semiring,
+        );
+    } else {
+        units_update::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, fixed, mr, nr, unroll, semiring,
         );
     }
 }

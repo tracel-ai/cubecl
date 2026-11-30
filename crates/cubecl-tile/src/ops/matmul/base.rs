@@ -184,6 +184,17 @@ fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     }
 }
 
+/// The element a factor read at `own.0` decodes at against one read at `other.0`, each with
+/// whether it reads as stored: a manual-mma instruction (`mma`) multiplies two factors of one
+/// element, so a packed factor against a plain one decodes at that one's.
+fn decoded_against(mma: bool, own: (ElemType, bool), other: (ElemType, bool)) -> ElemType {
+    if mma && !own.1 && other.1 {
+        other.0
+    } else {
+        own.0
+    }
+}
+
 /// [`mma`](Tile::mma) with `lhs` filling the instruction's `A`.
 #[cube]
 fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
@@ -192,16 +203,14 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
     let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
     let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
-    // A manual-mma instruction multiplies two factors of one element, so a packed factor
-    // against a plain one decodes at that one's element.
-    let (lhs_read, rhs_read) =
-        comptime!(
-            match (mma, lhs_packing.as_stored(), rhs_packing.as_stored()) {
-                (true, false, true) => (rhs_read, rhs_read),
-                (true, true, false) => (lhs_read, lhs_read),
-                _ => (lhs_read, rhs_read),
-            }
-        );
+    let (lhs_read, rhs_read) = comptime!({
+        let lhs = (lhs_read, lhs_packing.as_stored());
+        let rhs = (rhs_read, rhs_packing.as_stored());
+        (
+            decoded_against(mma, lhs, rhs),
+            decoded_against(mma, rhs, lhs),
+        )
+    });
     let (lhs_element, rhs_element) = comptime!(if stored {
         (lhs.element(), rhs.element())
     } else {
@@ -395,6 +404,23 @@ fn cmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     d.mma::<E, EL, ER>(lhs, rhs, out)
 }
 
+/// The depth one call of the manual-mma fragment `d` contracts against the left factor `lhs`
+/// into `out`: a left factor held as a run of accumulators along the contraction is as deep as
+/// the run, one instruction a call
+/// ([`accumulators_as_a`](crate::tile::kind::plane::mma::accumulators_as_a)); every other
+/// factor contracts at the leaf the accumulator was opened at.
+#[cube]
+fn manual_mma_depth(d: &MmaData, lhs: &Tile, #[comptime] out: &Space) -> comptime_type!(usize) {
+    match &lhs.kind() {
+        TileKind::PlanePartition(_) => comptime!(lhs.placement().space.contracted_extent(out)),
+        TileKind::PlaneTile(_)
+        | TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(d.k()),
+    }
+}
+
 /// [`PlaneTile::mma`] into a manual-mma fragment.
 ///
 /// The manual-mma instruction reads registers, where a scaled factor cannot land, unless the
@@ -410,22 +436,8 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     rhs: &Tile,
     #[comptime] out: &Space,
 ) {
-    // A left factor held as a run of accumulators along the contraction is as deep as
-    // the run, one instruction a call ([`accumulators_as_a`]); every other factor
-    // contracts at the leaf the accumulator was opened at.
-    let run = match &lhs.kind() {
-        TileKind::PlanePartition(_) => comptime!(true),
-        TileKind::PlaneTile(_)
-        | TileKind::Memory(_)
-        | TileKind::TmaGmem(_)
-        | TileKind::Procedural(_)
-        | TileKind::Lines(_) => comptime!(false),
-    };
     let (m, n) = comptime!((d.m(), d.n()));
-    let k = comptime!(match run {
-        true => lhs.placement().space.contracted_extent(out),
-        false => d.k(),
-    });
+    let k = manual_mma_depth(&*d, lhs, out);
     let form = comptime!(d.operands().block_scaled());
     assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, m, n, k);
     assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, m, n, k);

@@ -130,37 +130,13 @@ impl Walk {
     /// The `i`-th region of the walk.
     pub fn region(&self, i: usize) -> Region {
         let idx = self.base.plus(i);
-        self.parent.below(self.resolve(idx), &self.level)
+        self.parent.below(self.resolve_step(idx), &self.level)
     }
 
     /// The planes below this walk's regions, each once, at its first step ([`Region::planes`]):
     /// for a walk with no single region above it, such as a run of interleaved steps.
     pub fn planes(&self) -> Planes {
         self.region(0).planes()
-    }
-}
-
-#[cube]
-impl Walk {
-    /// Pushes the one step a [`routed`](Walk::routed) walk takes along `dimension`, at `coord`
-    /// clamped to the dimension's last tile.
-    fn push_routed(
-        &self,
-        #[comptime] dimension: Dimension,
-        coord: usize,
-        counts: &mut Coords<usize>,
-        route: &mut Coords<u32>,
-    ) {
-        // The dimension's own tiles, not `counts`, which is this instance's share.
-        let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
-        counts.push(1usize);
-        route.push(coord.min_with(last).cast::<u32>());
-    }
-
-    /// Pushes this walk's own count and route along dimension `p`.
-    fn push_kept(&self, #[comptime] p: usize, counts: &mut Coords<usize>, route: &mut Coords<u32>) {
-        counts.push(self.counts.at(p));
-        route.push(self.route.at(p));
     }
 }
 
@@ -211,6 +187,30 @@ impl Walk {
 
 #[cube]
 impl Walk {
+    /// Pushes the one step a [`routed`](Walk::routed) walk takes along `dimension`, at `coord`
+    /// clamped to the dimension's last tile.
+    fn push_routed(
+        &self,
+        #[comptime] dimension: Dimension,
+        coord: usize,
+        counts: &mut Coords<usize>,
+        route: &mut Coords<u32>,
+    ) {
+        // The dimension's own tiles, not `counts`, which is this instance's share.
+        let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
+        counts.push(1usize);
+        route.push(coord.min_with(last).cast::<u32>());
+    }
+
+    /// Pushes this walk's own count and route along dimension `p`.
+    fn push_kept(&self, #[comptime] p: usize, counts: &mut Coords<usize>, route: &mut Coords<u32>) {
+        counts.push(self.counts.at(p));
+        route.push(self.route.at(p));
+    }
+}
+
+#[cube]
+impl Walk {
     // The loops are `#[unroll]`ed cube loops over a comptime `Vec`, not host iteration.
     #[allow(clippy::needless_range_loop)]
     pub(crate) fn of(space: &Space, #[comptime] level: Level, parent: Region) -> Walk {
@@ -218,12 +218,7 @@ impl Walk {
         let rank = host.rank();
         // A swizzled cube level decodes its two in-plane dimensions jointly from the flat dispatch
         // index.
-        let in_plane = comptime!(
-            level
-                .order()
-                .swizzles()
-                .then(|| in_plane_dimensions(&host, &level))
-        );
+        let in_plane = comptime!(Walk::in_plane(&host, &level));
         let distributes = comptime!(
             (0..rank)
                 .map(|p| DimensionDistribution::new(&level, &host, p, in_plane))
@@ -317,9 +312,10 @@ impl Walk {
         #[comptime] distributes: Vec<DimensionDistribution>,
         grid: &Coords<usize>,
     ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
-        match level.spans_launch() {
-            true => Walk::spanning_launch(host, level, grid),
-            false => Walk::dealt(host, level, distributes, grid),
+        if comptime!(level.spans_launch()) {
+            Walk::spanning_launch(host, level, grid)
+        } else {
+            Walk::dealt(host, level, distributes, grid)
         }
     }
 
@@ -490,7 +486,7 @@ impl Walk {
     /// Whether this instance takes step `i` of a bounded walk ([`bounds`](Walk::bounds)): whether
     /// the tile it reaches along the dimension its units take in turns lies inside the dimension's
     /// tiles.
-    pub(crate) fn takes_step(&self, i: usize) -> bool {
+    fn takes_step(&self, i: usize) -> bool {
         let p = comptime!(Walk::turns_at(&self.space, &self.level));
         self.tile_coord(self.step_coord(i, p), p) < self.tiles.at(p)
     }
@@ -498,7 +494,7 @@ impl Walk {
     /// A walk whose units take its one dimension in turns, as a stride: this unit's first tile, the
     /// dimension's tiles, and how many units take them.
     #[allow(dead_code)] // Reached through its expand, from iterating a striding walk.
-    pub(crate) fn stride(&self) -> (usize, usize, usize) {
+    fn stride(&self) -> (usize, usize, usize) {
         (self.positions.at(0), self.tiles.at(0), self.scales.at(0))
     }
 
@@ -517,7 +513,7 @@ impl Walk {
     }
 
     /// Unravel a runtime step `idx` to its per-dimension coordinates.
-    fn resolve(&self, idx: usize) -> Coords<u32> {
+    fn resolve_step(&self, idx: usize) -> Coords<u32> {
         let mut coords = Coords::<u32>::new();
 
         #[unroll]
@@ -578,6 +574,16 @@ impl Walk {
     }
 }
 
+/// How iterating a [`Walk`] writes its steps out.
+enum WalkExpansion {
+    /// Its `most` steps written out, every step past the first `sure` guarded.
+    Bounded { sure: usize, most: usize },
+    /// A stride from the unit's place, over the one dimension its units take in turns.
+    Strided,
+    /// Every step, written out where the walk unrolls.
+    Steps,
+}
+
 /// `for region in walk` visits the regions in order.
 impl IntoIterator for Walk {
     type Item = Region;
@@ -596,17 +602,11 @@ impl Iterable for WalkExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        // A bounded walk writes out its most steps, and guards those not every instance takes.
-        if let (true, None, Some((sure, most))) = (self.unroll, self.const_len(), self.bounds) {
-            return self.expand_bounded(scope, body, sure, most);
+        match self.expansion() {
+            WalkExpansion::Bounded { sure, most } => self.expand_bounded(scope, body, sure, most),
+            WalkExpansion::Strided => self.expand_strided(scope, body),
+            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll),
         }
-        // Units taking the one dimension in turns, not written out: stride from the unit's place,
-        // which is what taking every `n`-th tile is, with no count of its own to reckon.
-        let whole = !self.ranged && self.routed_at.is_empty();
-        if !self.unroll && whole && Walk::strides(&self.space, &self.level) {
-            return self.expand_strided(scope, body);
-        }
-        self.expand_steps(scope, body, self.unroll)
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
@@ -661,6 +661,12 @@ impl Walk {
     /// differ only by how a dimension taken in turns splits among its units and the host knows
     /// both: the one walk whose instance's step count is not a constant but is bounded by one.
     fn bounds(space: &Space, level: &Level) -> Option<(usize, usize)> {
+        Walk::step_bounds(space, level).filter(|(sure, most)| sure != most)
+    }
+
+    /// The steps every instance of `level` over `space` takes and the most any takes, where the
+    /// host knows both, equal or not.
+    fn step_bounds(space: &Space, level: &Level) -> Option<(usize, usize)> {
         let mut bounds = (1usize, 1usize);
         for dimension in space.dimensions() {
             let tiles = level.tiles_const(space, dimension)?;
@@ -674,7 +680,17 @@ impl Walk {
             };
             bounds = (bounds.0 * sure, bounds.1 * most);
         }
-        (bounds.0 != bounds.1).then_some(bounds)
+        Some(bounds)
+    }
+
+    /// The two in-plane dimensions a swizzled cube level decodes jointly from the flat dispatch
+    /// index, none for a level that does not swizzle.
+    fn in_plane(space: &Space, level: &Level) -> Option<(usize, usize)> {
+        if level.order().swizzles() {
+            Some(in_plane_dimensions(space, level))
+        } else {
+            None
+        }
     }
 }
 
@@ -714,6 +730,39 @@ impl WalkExpand {
 }
 
 impl WalkExpand {
+    /// How iterating this walk writes its steps out.
+    fn expansion(&self) -> WalkExpansion {
+        // A bounded walk writes out its most steps, and guards those not every instance takes.
+        match self.written_bounds() {
+            Some((sure, most)) => WalkExpansion::Bounded { sure, most },
+            None => self.unbounded_expansion(),
+        }
+    }
+
+    /// The [`bounds`](Walk::bounds) of this walk where it is unrolled and its step count is not a
+    /// constant.
+    fn written_bounds(&self) -> Option<(usize, usize)> {
+        self.bounds
+            .filter(|_| self.unroll && self.const_len().is_none())
+    }
+
+    /// How iterating this walk writes its steps out where it writes out no bounds.
+    fn unbounded_expansion(&self) -> WalkExpansion {
+        // Units taking the one dimension in turns, not written out: stride from the unit's place,
+        // which is what taking every `n`-th tile is, with no count of its own to reckon.
+        if !self.unroll && self.whole() && Walk::strides(&self.space, &self.level) {
+            WalkExpansion::Strided
+        } else {
+            WalkExpansion::Steps
+        }
+    }
+
+    /// Whether this walk takes all its steps, neither [`ranged`](Walk::range) nor
+    /// [`routed`](Walk::routed) along any dimension.
+    fn whole(&self) -> bool {
+        !self.ranged && self.routed_at.is_empty()
+    }
+
     /// `body` over the regions of a bounded walk: its `most` steps written out, every step past
     /// the first `sure` guarded by whether this instance takes it.
     fn expand_bounded(
@@ -725,9 +774,10 @@ impl WalkExpand {
     ) {
         for i in 0..most {
             let step = i.into_expand(scope);
-            match i < sure {
-                true => body(scope, self.__expand_region_method(scope, step)),
-                false => self.expand_guarded(scope, body, step),
+            if i < sure {
+                body(scope, self.__expand_region_method(scope, step))
+            } else {
+                self.expand_guarded(scope, body, step)
             }
         }
     }

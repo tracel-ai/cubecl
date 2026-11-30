@@ -240,7 +240,7 @@ impl CmmaData {
     /// `width` values a line ([`store_cells`](Self::store_cells)): `None` where the target hides
     /// which unit holds which cell, or where its units, alone or regrouped, hold no line that wide
     /// along the destination's rows ([`CellLines::of`]).
-    pub fn cell_lines<T: Numeric>(
+    pub fn cell_lines_of_width<T: Numeric>(
         &self,
         #[comptime] width: usize,
     ) -> comptime_type!(Option<CellLines>) {
@@ -268,7 +268,7 @@ impl CmmaData {
     ///
     /// # Assumptions
     ///
-    /// - Its units write lines of the store's width ([`cell_lines`](Self::cell_lines)).
+    /// - Its units write lines of the store's width ([`cell_lines_of_width`](Self::cell_lines_of_width)).
     pub fn store_cells<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
@@ -317,7 +317,7 @@ impl CmmaData {
     /// [`FragmentDrain::of`] picks for the destination.
     pub fn drain_window<T: Numeric>(&self, mem: &mut Memory, #[comptime] space: &Space) {
         let addressed = mem.store().addressed();
-        let lines = self.cell_lines::<T>(comptime!(mem.store().vector_size()));
+        let lines = self.cell_lines_of_width::<T>(comptime!(mem.store().vector_size()));
         let from_registers = comptime!(lines.is_some());
         match comptime!(FragmentDrain::of(
             &mem.access(),
@@ -343,7 +343,7 @@ impl CmmaData {
         let addressed = mem.store().addressed();
         let (m, n) = comptime!(self.shape);
         let in_place = casts_in_place::<T, Out>(m, n);
-        let lines = self.cell_lines::<T>(comptime!(mem.store().vector_size()));
+        let lines = self.cell_lines_of_width::<T>(comptime!(mem.store().vector_size()));
         let from_registers = comptime!(lines.is_some());
         match comptime!(FragmentDrain::of(
             &mem.access(),
@@ -543,23 +543,33 @@ impl FragmentDrain {
     /// values sit at an address the intrinsic can store to, `in_place` when the fragment cast to
     /// the destination's element is one the device holds ([`casts_in_place`]), and
     /// `from_registers` when its units write lines of the destination's width out of their
-    /// registers ([`CmmaData::cell_lines`]).
+    /// registers ([`CmmaData::cell_lines_of_width`]).
     pub const fn of(
         access: &Access,
         addressed: bool,
         in_place: bool,
         from_registers: bool,
     ) -> Self {
-        match (
-            access.write,
-            access.overhang,
-            addressed && in_place,
-            from_registers,
-        ) {
-            (Write::Replace, Overhang::Never | Overhang::Fits, true, _) => FragmentDrain::Intrinsic,
-            (_, _, _, true) => FragmentDrain::Cells,
-            (Write::Replace, _, _, false)
-            | (Write::Accumulate | Write::Exclusive(_), _, _, false) => FragmentDrain::Bounce,
+        if matches!(access.write, Write::Replace)
+            && matches!(access.overhang, Overhang::Never | Overhang::Fits)
+            && addressed
+            && in_place
+        {
+            FragmentDrain::Intrinsic
+        } else {
+            Self::past_intrinsic_from_registers(from_registers)
+        }
+    }
+}
+
+impl FragmentDrain {
+    /// How a fragment the intrinsic cannot store drains: out of its registers `from_registers`,
+    /// else through a bounce.
+    const fn past_intrinsic_from_registers(from_registers: bool) -> Self {
+        if from_registers {
+            FragmentDrain::Cells
+        } else {
+            FragmentDrain::Bounce
         }
     }
 }

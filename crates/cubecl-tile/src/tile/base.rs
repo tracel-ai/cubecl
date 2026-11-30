@@ -1014,7 +1014,7 @@ impl Tile {
     /// ([`FragmentDrain::Bounce`]): a destination that adds, overhangs, or has no address, or one
     /// whose element the fragment cannot be cast to in place (`in_place`, [`casts_in_place`]),
     /// unless its units write lines of it out of their registers (`from_registers`,
-    /// [`CmmaData::cell_lines`]).
+    /// [`CmmaData::cell_lines_of_width`]).
     pub(crate) fn fragments_bounce(
         &self,
         #[comptime] in_place: bool,

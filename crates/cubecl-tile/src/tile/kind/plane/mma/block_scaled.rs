@@ -187,7 +187,8 @@ fn refuse_unless_block_scaled<T: Numeric>(
         ];
         let decline = refusals
             .into_iter()
-            .find_map(|(refused, why)| refused().then(why));
+            .find(|(refused, _)| refused())
+            .map(|(_, why)| why());
         if let Some(decline) = decline {
             panic!("MmaOperands::BlockScaled: {decline}");
         }
@@ -322,10 +323,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     let offered = loads_words_as_matrix();
     let shared = src.is_shared();
     let gathered = src.gathered();
-    let method = comptime!(match offered && shared && !gathered {
-        true => io.load_method(ident),
-        false => LoadMethod::Manual,
-    });
+    let method = comptime!(words_load_method(io, ident, offered && shared && !gathered));
     match method {
         LoadMethod::LoadMatrix => load_block_scaled_ldmatrix(
             src, &words, values, &def, form, ident, dimensions, transposed, line_words, per_word,
@@ -335,18 +333,45 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
             per_word,
         ),
     }
-    // The row of `A` or the column of `B` this unit's scale register serves, its scales along
-    // `k` one a block.
+    load_block_scales::<NS>(src, scales, &def, unit, form, ident, &space, dimensions, k);
+}
+
+/// How a block-scaled operand's words load: as `io` has the role load where `ldmatrix_serves`
+/// them, a word at a time otherwise.
+fn words_load_method(io: MmaIo, ident: MatrixIdent, ldmatrix_serves: bool) -> LoadMethod {
+    if ldmatrix_serves {
+        io.load_method(ident)
+    } else {
+        LoadMethod::Manual
+    }
+}
+
+/// [`load_block_scaled`]'s scales of the row of `A` or the column of `B` this unit's scale
+/// register serves, its scales along `k` one a block: a word's load where they are stored as
+/// words, one scale at a time otherwise.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_block_scales<NS: Size>(
+    src: &Tile,
+    scales: &mut Array<Vector<BlockScale, NS>>,
+    def: &MmaDefinition<LhsCodes, RhsCodes, f32>,
+    unit: u32,
+    #[comptime] form: BlockScaledOperands,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] space: &Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] k: usize,
+) {
     let served = def.scales_index(unit, ident);
     let factor = src.innermost_factor();
     let packed_scales = factor.holds_words();
     scales[0] = if comptime!(packed_scales) {
-        scale_word::<NS>(&factor, served, &space, dimensions)
+        scale_word::<NS>(&factor, served, space, dimensions)
     } else {
         block_scales::<NS>(
             &factor,
             served,
-            &space,
+            space,
             dimensions,
             k / form.block,
             form.block,
@@ -433,6 +458,16 @@ fn block_scales<NS: Size>(
     register
 }
 
+/// The extent of a run of `values` along one dimension of an `ldmatrix` row, counted in lines of
+/// `line_values` values along the `innermost` dimension and in values along the others.
+fn run_extent(values: usize, innermost: bool, line_values: usize) -> u32 {
+    if innermost {
+        (values / line_values) as u32
+    } else {
+        values as u32
+    }
+}
+
 /// The words of a block-scaled fragment in one `ldmatrix`: the instruction's registers lie as a
 /// 16-bit instruction's do, a register one 8×8 matrix of 16-bit cells, eight rows of four words
 /// along `k`, so unit `l` addresses row `l % 8` of matrix `l / 8` and the instruction hands each
@@ -481,13 +516,11 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
     for p in 0..rank {
         // One row of a matrix: sixteen bytes of words along `k`, the innermost dimension in its
         // lines.
-        let extent = comptime!({
-            let values = dimensions.col_run(&space, LDMATRIX_ROW_WORDS * per_word)[p];
-            match p == rank - 1 {
-                true => (values / (line_words * per_word)) as u32,
-                false => values as u32,
-            }
-        });
+        let extent = comptime!(run_extent(
+            dimensions.col_run(&space, LDMATRIX_ROW_WORDS * per_word)[p],
+            p == rank - 1,
+            line_words * per_word,
+        ));
         run.push(extent.runtime());
     }
     let row_slice = words.line_slice(load.index(&at, &space), run);

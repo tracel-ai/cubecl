@@ -145,9 +145,22 @@ fn pipelined_through_registers<F>(
 ) where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    if !this.__expand_fills_through_registers_method(scope) {
-        return this.__expand_pipelined_method(scope, walk, compute);
+    if this.__expand_fills_through_registers_method(scope) {
+        filled_through_registers(this, scope, walk, compute)
+    } else {
+        this.__expand_pipelined_method(scope, walk, compute)
     }
+}
+
+/// [`pipelined_through_registers`] of stages each of whose fills passes through registers.
+fn filled_through_registers<F>(
+    this: &mut StagesExpand<OperandPair>,
+    scope: &Scope,
+    walk: WalkExpand,
+    compute: F,
+) where
+    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+{
     define_scalar!(Lhs);
     define_scalar!(Rhs);
     let (lhs_element, rhs_element) = this.__expand_fetched_elements_method(scope);
@@ -177,9 +190,18 @@ pub fn expand_prefetched<F>(
 ) where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    if !this.__expand_prefetches_in_registers_method(scope) {
-        return this.__expand_pipelined_method(scope, walk, compute);
+    if this.__expand_prefetches_in_registers_method(scope) {
+        prefetched(this, scope, walk, compute)
+    } else {
+        this.__expand_pipelined_method(scope, walk, compute)
     }
+}
+
+/// [`expand_prefetched`] of stages whose next stage is prefetched into registers.
+fn prefetched<F>(this: &mut StagesExpand<OperandPair>, scope: &Scope, walk: WalkExpand, compute: F)
+where
+    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+{
     let total = walk.__expand_total_method(scope);
     prime(this, scope, &walk, &total);
     prefetching_laps(this, scope, walk, total, compute);
@@ -651,10 +673,7 @@ mod shared {
                 let ahead = region_idx.__expand_plus_method(scope, (depth - 1).into_expand(scope));
                 let prefetch = walk.__expand_region_method(scope, ahead);
                 fill(scope, stages, (j + depth - 1) % depth, &prefetch);
-                // One slot: the fill is the region contracted next, published before it is read.
-                if depth == 1 {
-                    stages.publish(scope, FIRST_SLOT);
-                }
+                publish_lone_slot(scope, stages, depth);
                 let region = walk.__expand_region_method(scope, region_idx);
                 let slot = stages.placed_slot(scope, j, &region);
                 compute(scope, slot, &region);
@@ -668,6 +687,17 @@ mod shared {
             &mut steady_body,
         );
         steady
+    }
+
+    /// Publish the fill of a ring of `depth` slots where it is one slot: the fill is then the
+    /// region contracted next, published before it is read.
+    fn publish_lone_slot<T: CubeType>(scope: &Scope, stages: &mut StagesExpand<T>, depth: usize)
+    where
+        StagesExpand<T>: StagesFill,
+    {
+        if depth == 1 {
+            stages.publish(scope, FIRST_SLOT);
+        }
     }
 }
 

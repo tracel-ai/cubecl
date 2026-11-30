@@ -66,7 +66,7 @@ impl StageOrder {
     /// that holds at least two values and divides the row, so no store crosses a row or its
     /// padding. `None` where none does: the fill would store values one at a time, so the stage
     /// keeps its source's order.
-    pub(crate) fn stored_run(elem_bits: usize, edge: usize) -> Option<usize> {
+    fn stored_run(elem_bits: usize, edge: usize) -> Option<usize> {
         Self::STORED_RUN_BYTES
             .into_iter()
             .map(|bytes| bytes * 8 / elem_bits)
@@ -90,7 +90,7 @@ impl StageOrder {
     /// - The source's order for swizzled rows: a swizzle permutes the chunks of the source's rows.
     /// - The source's order on every target whose fragment load reads a strided run as fast as
     ///   a contiguous one.
-    pub(crate) fn for_fragments(
+    fn for_fragments(
         stage: &FactorStage,
         block: &[(Dimension, usize)],
         chunks: RowChunks,
@@ -194,7 +194,7 @@ impl RowChunks {
     /// rows off a pointer and a stride (cmma) reads no swizzled row, so a swizzle becomes the
     /// other arrangement that keeps rows on distinct banks, padding; a TMA box lands rows dense,
     /// so padding becomes rows in order.
-    pub(crate) fn read_by(self, instruction: Instruction, delivery: Delivery) -> Self {
+    fn read_by(self, instruction: Instruction, delivery: Delivery) -> Self {
         let read = match (self, instruction) {
             (Self::Swizzled, Instruction::Cmma) => Self::Padded,
             (chunks, _) => chunks,
@@ -298,9 +298,10 @@ impl StageStorage {
             _ => ChunkSwizzle::ROWS_PER_PERIOD,
         };
         for block in self.nesting(space).iter() {
-            let rows = match rank > span {
-                true => block.extent_at(rank - 1 - span),
-                false => 1,
+            let rows = if rank > span {
+                block.extent_at(rank - 1 - span)
+            } else {
+                1
             };
             let splits_row = (rank - span..rank).any(|p| block.extent_at(p) < space.extent_at(p));
             if splits_row || !rows.is_multiple_of(period) {
@@ -453,7 +454,7 @@ fn block_space(block: &[(Dimension, usize)], space: &Space) -> Option<Space> {
             })
             .collect::<Vec<_>>(),
     );
-    (&nested != space).then_some(nested)
+    if &nested != space { Some(nested) } else { None }
 }
 
 #[cfg(test)]

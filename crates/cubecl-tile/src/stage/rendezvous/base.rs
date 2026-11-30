@@ -34,31 +34,10 @@ impl Rendezvous {
             !deliveries.is_empty(),
             "Slot: a slot must have at least one delivery"
         );
-        if let StageOwner::Plane { .. } = owner {
-            assert!(
-                fillers == 0
-                    && deliveries
-                        .iter()
-                        .all(|delivery| delivery.rendezvous() == Rendezvous::Cube),
-                "Slot: a stage one plane owns is filled by that plane's units alone, so neither an \
-                 async copy nor planes set aside to fill can deliver it"
-            );
-            return Rendezvous::Plane;
+        match owner {
+            StageOwner::Plane { .. } => Self::for_plane_stages(deliveries, fillers),
+            StageOwner::Cube { .. } => Self::for_cube_stage(deliveries, fillers),
         }
-        let floor = if fillers > 0 {
-            Rendezvous::Barrier
-        } else {
-            Rendezvous::Cube
-        };
-        deliveries.iter().fold(floor, |sync, delivery| {
-            match (sync, delivery.rendezvous()) {
-                (Rendezvous::Barrier, _) | (_, Rendezvous::Barrier) => Rendezvous::Barrier,
-                (Rendezvous::Cube, Rendezvous::Cube) => Rendezvous::Cube,
-                (Rendezvous::Plane, _) | (_, Rendezvous::Plane) => {
-                    unreachable!("a delivery asks for the cube or a barrier, never a plane")
-                }
-            }
-        })
     }
 
     /// Whether a barrier slot needs every unit to publish its writes.
@@ -82,6 +61,40 @@ impl Rendezvous {
         deliveries
             .iter()
             .any(|delivery| delivery.landing() == Landing::Bytes)
+    }
+}
+
+impl Rendezvous {
+    /// [`for_deliveries`](Self::for_deliveries) of a plane's own stages: they meet on
+    /// `sync_plane`.
+    fn for_plane_stages(deliveries: &[Delivery], fillers: usize) -> Rendezvous {
+        assert!(
+            fillers == 0
+                && deliveries
+                    .iter()
+                    .all(|delivery| delivery.rendezvous() == Rendezvous::Cube),
+            "Slot: a stage one plane owns is filled by that plane's units alone, so neither an \
+             async copy nor planes set aside to fill can deliver it"
+        );
+        Rendezvous::Plane
+    }
+
+    /// [`for_deliveries`](Self::for_deliveries) of the cube's stage: `Barrier` wins.
+    fn for_cube_stage(deliveries: &[Delivery], fillers: usize) -> Rendezvous {
+        let floor = if fillers > 0 {
+            Rendezvous::Barrier
+        } else {
+            Rendezvous::Cube
+        };
+        deliveries.iter().fold(floor, |sync, delivery| {
+            match (sync, delivery.rendezvous()) {
+                (Rendezvous::Barrier, _) | (_, Rendezvous::Barrier) => Rendezvous::Barrier,
+                (Rendezvous::Cube, Rendezvous::Cube) => Rendezvous::Cube,
+                (Rendezvous::Plane, _) | (_, Rendezvous::Plane) => {
+                    unreachable!("a delivery asks for the cube or a barrier, never a plane")
+                }
+            }
+        })
     }
 }
 
@@ -140,7 +153,7 @@ impl Meeting {
         if fillers > 0 {
             comptime!(fillers as u32) * CUBE_DIM_X
         } else {
-            Meeting::cube_producers(collective_full)
+            Meeting::cube_producers_given_collective_full(collective_full)
         }
     }
 
@@ -260,7 +273,7 @@ impl Meeting {
 
     /// [`producers`](Meeting::producers) where no planes are set aside: every unit of the cube
     /// where each publishes its writes, else the elected one alone.
-    fn cube_producers(#[comptime] collective_full: bool) -> u32 {
+    fn cube_producers_given_collective_full(#[comptime] collective_full: bool) -> u32 {
         if collective_full {
             CUBE_DIM
         } else {

@@ -104,6 +104,18 @@ pub enum LhsRole {
     PerCell,
 }
 
+impl LhsRole {
+    /// The role of an lhs spanning `lhs` against an accumulator whose innermost dimension is
+    /// `col`.
+    fn of(lhs: &Space, col: Dimension) -> Self {
+        if lhs.contains(col) {
+            LhsRole::PerCell
+        } else {
+            LhsRole::FreeOfColumn
+        }
+    }
+}
+
 /// How the rhs varies over the accumulator's row.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RhsRole {
@@ -113,6 +125,21 @@ pub enum RhsRole {
     PerRow,
     /// Varies cell by cell.
     PerCell,
+}
+
+impl RhsRole {
+    /// The role of an rhs spanning `rhs` against an accumulator whose two innermost dimensions
+    /// are `row` and `col`.
+    fn of(rhs: &Space, row: Dimension, col: Dimension) -> Self {
+        if !rhs.contains(row) {
+            return RhsRole::FreeOfRow;
+        }
+        if rhs.contains(col) {
+            RhsRole::PerCell
+        } else {
+            RhsRole::PerRow
+        }
+    }
 }
 
 /// The accumulator scope at which one factor's complete tap walk is computed and cached.
@@ -131,12 +158,11 @@ pub enum FactorReuse {
 impl FactorReuse {
     /// The scope a factor varying over these two dimensions can be cached at.
     pub fn of(varies_row: bool, varies_col: bool) -> Self {
-        match (varies_row, varies_col) {
-            (false, false) => FactorReuse::Block,
-            (true, false) => FactorReuse::Row,
-            (false, true) => FactorReuse::Column,
-            (true, true) => FactorReuse::Cell,
-        }
+        let by_row_then_col = [
+            [FactorReuse::Block, FactorReuse::Column],
+            [FactorReuse::Row, FactorReuse::Cell],
+        ];
+        by_row_then_col[usize::from(varies_row)][usize::from(varies_col)]
     }
 }
 
@@ -193,7 +219,9 @@ impl GatherProblem {
     pub fn row_vector_count(&self) -> usize {
         self.block.mr / self.rows_per_vector()
     }
+}
 
+impl GatherProblem {
     #[allow(clippy::too_many_arguments)]
     fn new(
         lhs: &Space,
@@ -207,34 +235,23 @@ impl GatherProblem {
     ) -> Self {
         let rank = block.space.rank();
         let col = block.space.dimension_at(rank - 1);
-        let lhs_role = match lhs.contains(col) {
-            false => LhsRole::FreeOfColumn,
-            true => LhsRole::PerCell,
-        };
-        let rhs_role = match rhs.contains(block.space.dimension_at(rank - 2)) {
-            false => RhsRole::FreeOfRow,
-            true if rhs.contains(col) => RhsRole::PerCell,
-            true => RhsRole::PerRow,
-        };
+        let row = block.space.dimension_at(rank - 2);
+        let lhs_role = LhsRole::of(lhs, col);
+        let rhs_role = RhsRole::of(rhs, row, col);
         let lhs_vector_dimension = LhsVectorDimension::of(lhs, rhs, &block.space, block.lw)
             .unwrap_or_else(|r| panic!("{r}"));
         assert_separable(factors, rhs_projection, &block, rhs.contains(col));
         assert_normalization(normalization.as_ref(), factors, rhs_projection, &block, lhs);
         let in_bounds = matches!(&normalization, Some(n) if n.taps == TapSupport::InBounds);
-        let row = block.space.dimension_at(rank - 2);
-        let factor_reuse = match (factors, factor_dependencies) {
-            (Some(factors), Some(dependencies)) => factor_reuses(
-                dependencies,
-                factors,
-                &block.reduce,
-                in_bounds,
-                rhs_projection,
-                rhs_boundaries,
-                [row, col],
-            ),
-            (None, None) => Vec::new(),
-            _ => panic!("contract gather: factor dependencies must accompany the factorization"),
-        };
+        let factor_reuse = factorization_reuses(
+            factors,
+            factor_dependencies,
+            &block.reduce,
+            in_bounds,
+            rhs_projection,
+            rhs_boundaries,
+            [row, col],
+        );
         let offsets = block
             .reduce_extents
             .iter()
@@ -355,6 +372,32 @@ fn assert_normalization(
     }
     if normalization.taps == TapSupport::InBounds {
         assert_factorized_mask(rhs_projection, &block.reduce);
+    }
+}
+
+/// [`factor_reuses`] of a factorization into `factors` factors, which `dependencies` accompany;
+/// none where there is no factorization.
+fn factorization_reuses(
+    factors: Option<usize>,
+    dependencies: Option<Vec<(bool, bool)>>,
+    reduce: &[Dimension],
+    in_bounds: bool,
+    rhs_projection: &Projection,
+    rhs_boundaries: &[Option<Boundary>],
+    row_col: [Dimension; 2],
+) -> Vec<FactorReuse> {
+    match (factors, dependencies) {
+        (Some(factors), Some(dependencies)) => factor_reuses(
+            dependencies,
+            factors,
+            reduce,
+            in_bounds,
+            rhs_projection,
+            rhs_boundaries,
+            row_col,
+        ),
+        (None, None) => Vec::new(),
+        _ => panic!("contract gather: factor dependencies must accompany the factorization"),
     }
 }
 

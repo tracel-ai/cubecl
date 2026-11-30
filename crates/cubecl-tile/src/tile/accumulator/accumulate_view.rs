@@ -128,7 +128,10 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
             Drain::EachUnit => self.values.write(pos, value),
         }
     }
+}
 
+#[cube]
+impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     /// Commit a shared cell under the one unit elected to write it.
     fn commit_shared(&mut self, pos: C, combined: Vector<E, V>, leader: bool) {
         if leader {

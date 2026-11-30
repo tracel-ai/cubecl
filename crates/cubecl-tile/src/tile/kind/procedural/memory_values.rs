@@ -52,7 +52,10 @@ impl MemoryValues {
         }
         self.read_at::<T>(dimensions, &at)
     }
+}
 
+#[cube]
+impl MemoryValues {
     /// [`read`](Self::read) at coordinates that keep their constness.
     pub(crate) fn read_at<T: Numeric>(
         &self,

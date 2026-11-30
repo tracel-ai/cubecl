@@ -78,9 +78,10 @@ pub fn holds_partials(contracted_per_step: usize, vector_size: usize) -> bool {
 
 /// The cells one `vector_size`-wide line holds: one where it holds a cell's partials.
 fn cells_per_line(contracted_per_step: usize, vector_size: usize) -> usize {
-    match holds_partials(contracted_per_step, vector_size) {
-        true => 1,
-        false => vector_size,
+    if holds_partials(contracted_per_step, vector_size) {
+        1
+    } else {
+        vector_size
     }
 }
 

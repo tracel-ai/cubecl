@@ -99,12 +99,20 @@ impl DerivationView<'_> {
             return kept.clone();
         }
         let derived = derive();
+        self.keep(derived.clone());
+        derived
+    }
+}
+
+impl DerivationView<'_> {
+    /// Keep what this derivation `derived` for the next time it is asked for, the kept ones
+    /// cleared once they reach their bound.
+    fn keep(self, derived: Result<Derived, Decline>) {
         let mut kept = KEPT_DERIVATIONS.lock().unwrap();
         if kept.len() >= KEPT {
             kept.clear();
         }
-        kept.insert(self.owned(), derived.clone());
-        derived
+        kept.insert(self.owned(), derived);
     }
 
     fn owned(self) -> Derivation {

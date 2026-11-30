@@ -71,19 +71,22 @@ impl Scratch {
         }
     }
 
+    /// This setting raised to bouncing where `bouncing` demands it.
+    pub fn at_least_bouncing(self, bouncing: bool) -> Scratch {
+        if bouncing && self == Scratch::None {
+            Scratch::OneTile
+        } else {
+            self
+        }
+    }
+}
+
+impl Scratch {
     /// The slot tile `i` of a grid of `tiles` spills into.
-    pub(crate) fn slot_of(self, i: usize, _tiles: usize) -> usize {
+    fn slot_of(self, i: usize, _tiles: usize) -> usize {
         match self {
             Scratch::WholeGrid => i,
             Scratch::None | Scratch::OneTile => 0,
-        }
-    }
-
-    /// This setting raised to bouncing where `bouncing` demands it.
-    pub fn at_least_bouncing(self, bouncing: bool) -> Scratch {
-        match (bouncing, self) {
-            (true, Scratch::None) => Scratch::OneTile,
-            (_, scratch) => scratch,
         }
     }
 }
@@ -106,12 +109,16 @@ pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
 /// The planes `level` multiplies the cube's by, cutting `handed`: a plane order's planes, a unit
 /// cube's, or the instances it distributes times the planes each holds; one for any other level.
 fn level_planes(level: &Level, handed: &Space) -> usize {
-    if let Some(order) = level.plane_order() {
-        return order.planes_per_cube();
-    }
-    if let Some(cube) = level.unit_cube() {
-        return cube.planes;
-    }
+    level
+        .plane_order()
+        .map(|order| order.planes_per_cube())
+        .or_else(|| level.unit_cube().map(|cube| cube.planes))
+        .unwrap_or_else(|| distributing_planes(level, handed))
+}
+
+/// The instances `level` distributes `handed` across times the planes each holds; one where it
+/// distributes none that hold planes.
+fn distributing_planes(level: &Level, handed: &Space) -> usize {
     level
         .coverage()
         .scope()
@@ -278,10 +285,20 @@ impl SumDrain {
     /// The drain of a sum under scales where `scaled`, which `opens_scratch` where it bounces to
     /// its destination and has none.
     fn of(scaled: bool, opens_scratch: bool) -> Self {
-        match (scaled, opens_scratch) {
-            (true, _) => Self::Scaled,
-            (false, true) => Self::OpensScratch,
-            (false, false) => Self::AsOpened,
+        if scaled {
+            Self::Scaled
+        } else {
+            Self::unscaled_opening_scratch(opens_scratch)
+        }
+    }
+
+    /// The drain of a sum under no scales, which `opens_scratch` where it bounces to its
+    /// destination and has none.
+    fn unscaled_opening_scratch(opens_scratch: bool) -> Self {
+        if opens_scratch {
+            Self::OpensScratch
+        } else {
+            Self::AsOpened
         }
     }
 }
@@ -504,10 +521,10 @@ pub fn register_accumulator<EA: Numeric>(
     ));
     // A block contracting runs along the contraction sums each into its cell, one value wide, or,
     // asked for partials, keeps a run's products a lane each in a cell as wide as the run.
-    let width = comptime!(match (contracted_per_step > 1, config.partials) {
-        (true, true) => contracted_per_step,
-        (true, false) => 1,
-        (false, _) => rw,
+    let width = comptime!(if contracted_per_step > 1 {
+        contracting_width(config.partials, contracted_per_step)
+    } else {
+        rw
     });
     let place = comptime!(out.placement().clone());
     accumulator_in::<EA>(
@@ -518,6 +535,12 @@ pub fn register_accumulator<EA: Numeric>(
         contracted_per_step,
         comptime!(Accumulation::Contraction(semiring)),
     )
+}
+
+/// The width of a cell of a block contracting runs of `contracted_per_step` values: the run's
+/// where it keeps `partials`, one value otherwise.
+fn contracting_width(partials: bool, contracted_per_step: usize) -> usize {
+    if partials { contracted_per_step } else { 1 }
 }
 
 /// `place`, the output's, as an accumulator of `rows · cols` lays it: its rows along the free
@@ -815,7 +838,7 @@ fn bounces_into<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 
 /// Whether this plane-resident sum, held at `A`, reaches `dest` out of its units' registers,
 /// a line of `dest`'s store at a time, where it would otherwise bounce
-/// ([`PlaneTile::cell_lines`]); a memory tile does not.
+/// ([`PlaneTile::cell_lines_of_width`]); a memory tile does not.
 #[cube]
 fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_type!(bool) {
     let width = dest.store_vector_size();
@@ -832,7 +855,7 @@ fn drains_from_registers_into<A: Numeric>(this: &Tile, dest: &Tile) -> comptime_
 /// Whether the units holding `t` at `A` write lines of `width` cells out of their registers.
 #[cube]
 fn writes_cell_lines<A: Numeric>(t: &PlaneTile, #[comptime] width: usize) -> comptime_type!(bool) {
-    let lines = t.cell_lines::<A>(width);
+    let lines = t.cell_lines_of_width::<A>(width);
     comptime!(lines.is_some())
 }
 
@@ -861,7 +884,9 @@ fn drain_chunk_as_opened<A: Numeric, Out: Numeric>(
 ) {
     let bounces = bounces_into::<A, Out>(this, dest);
     let scratch_backed = takes_scratch(this);
-    let one_tile = comptime!(DrainPass::for_one_tile(scratch_backed && bounces));
+    let one_tile = comptime!(DrainPass::for_one_tile_where_bounces(
+        scratch_backed && bounces
+    ));
     match &this.kind() {
         TileKind::PlanePartition(p) => drain_planned::<A, Out>(
             this,

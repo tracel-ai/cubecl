@@ -99,16 +99,37 @@ pub fn contracted_per_step(
     let k = contracted[contracted.len() - 1];
     let lined = rhs.dimension_at(rhs.rank() - 1);
     if lined != k {
-        assert!(
-            rw == aw || aw == 1,
-            "contract: the rhs lines along {lined:?} together with the accumulator, so both must \
-             be served at one width unless the accumulator is scalar and the rhs is a padded \
-             stage (rhs {rw}, accumulator {aw})"
-        );
-        return 1;
+        step_along_accumulator(lined, rw, aw)
+    } else {
+        step_along_contraction(lhs, rhs, &contracted, k, lw, rw, aw)
     }
+}
+
+/// [`contracted_per_step`] where the rhs lines along `lined`, a dimension of the accumulator: one
+/// contracted value a step.
+fn step_along_accumulator(lined: Dimension, rw: usize, aw: usize) -> usize {
+    assert!(
+        rw == aw || aw == 1,
+        "contract: the rhs lines along {lined:?} together with the accumulator, so both must \
+         be served at one width unless the accumulator is scalar and the rhs is a padded \
+         stage (rhs {rw}, accumulator {aw})"
+    );
+    1
+}
+
+/// [`contracted_per_step`] where the rhs lines along `k`, the last of the `contracted`
+/// dimensions: a whole line a step.
+fn step_along_contraction(
+    lhs: &Space,
+    rhs: &Space,
+    contracted: &[Dimension],
+    k: Dimension,
+    lw: usize,
+    rw: usize,
+    aw: usize,
+) -> usize {
     // A one-wide line has no direction: it is a step of one contracted value.
-    let contracted_per_step = rhs.contracted_per_step(&contracted, rw);
+    let contracted_per_step = rhs.contracted_per_step(contracted, rw);
     assert!(
         contracted_per_step > 1 || rw == 1,
         "contract: the rhs lines along the contracted dimension {k:?}, which is served in whole lines; \
@@ -116,7 +137,7 @@ pub fn contracted_per_step(
         rhs.extent_raw(k)
     );
     assert_eq!(
-        lhs.contracted_per_step(&contracted, lw),
+        lhs.contracted_per_step(contracted, lw),
         contracted_per_step,
         "contract: the rhs serves {contracted_per_step} contracted values a step; line the lhs along {k:?} at \
          the same width (it is {lw} wide)"

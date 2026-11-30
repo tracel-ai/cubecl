@@ -180,9 +180,10 @@ impl Launcher {
         let most = hardware
             .max_shared_memory_size
             .saturating_sub(hardware.cube_mma_reserved_shared_memory);
-        match bytes > most {
-            true => Err(Decline::SharedMemoryPastDevice { bytes, most }),
-            false => Ok(self),
+        if bytes > most {
+            Err(Decline::SharedMemoryPastDevice { bytes, most })
+        } else {
+            Ok(self)
         }
     }
 

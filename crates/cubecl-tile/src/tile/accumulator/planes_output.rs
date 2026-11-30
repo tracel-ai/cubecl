@@ -70,7 +70,10 @@ impl<A: Numeric> PlanesOutput<A> {
             ComptimeOption::Some(merged) => self.out.copy_from(merged.source()),
         }
     }
+}
 
+#[cube]
+impl<A: Numeric> PlanesOutput<A> {
     /// `plane`'s place among the planes sharing its box.
     fn writer(&self, plane: &Region) -> usize {
         let mut writer = 0usize;

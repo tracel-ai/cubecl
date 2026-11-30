@@ -107,9 +107,12 @@ impl FragmentRead {
         // Whether the window's innermost dimension is one of the output's, its rows for the lhs and
         // its columns for the rhs, or the contracted one: a window is read as it is laid out.
         let (trailing_kept, _) = innermost_run(own, out, order);
-        let layout = match (side, trailing_kept) {
-            (Side::Lhs, false) | (Side::Rhs, true) => MatrixLayout::RowMajor,
-            (Side::Lhs, true) | (Side::Rhs, false) => MatrixLayout::ColMajor,
+        // Row-major for an lhs whose trailing dimension is contracted and an rhs whose trailing
+        // dimension is one of the output's.
+        let layout = if (side == Side::Lhs) != trailing_kept {
+            MatrixLayout::RowMajor
+        } else {
+            MatrixLayout::ColMajor
         };
         FragmentRead {
             m,

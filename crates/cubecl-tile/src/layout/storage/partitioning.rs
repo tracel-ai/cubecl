@@ -210,13 +210,10 @@ impl StoragePartitioning {
                         && !is_stated(other)
                         && geometry.shape()[other] > 1
                 });
-                folded.then_some(extent)
+                if folded { Some(extent) } else { None }
             })
             .collect();
-        let rest_counts = match rest_counts.iter().any(Option::is_some) {
-            true => rest_counts,
-            false => SmallVec::new(),
-        };
+        let rest_counts = kept_rest_counts(rest_counts);
         Some(Self {
             tiles: stated
                 .iter()
@@ -405,13 +402,22 @@ impl StoragePartitioning {
         observed: Option<usize>,
         extents: &[(Dimension, usize)],
     ) -> Result<Piece, TileMisfit> {
-        if let Some(count) = observed {
-            return Ok(Piece {
+        match observed {
+            Some(count) => Ok(Piece {
                 dimension,
                 count,
                 stated: false,
-            });
+            }),
+            None => self.stated_rest_piece(dimension, extents),
         }
+    }
+
+    /// [`rest_piece`](Self::rest_piece) of a dimension whose source axis gives no count.
+    fn stated_rest_piece(
+        &self,
+        dimension: Dimension,
+        extents: &[(Dimension, usize)],
+    ) -> Result<Piece, TileMisfit> {
         let extent = dimension_extent(extents, dimension);
         let tile: usize = self
             .tiles
@@ -431,6 +437,18 @@ impl StoragePartitioning {
             count: extent / tile,
             stated: false,
         })
+    }
+}
+
+/// The rest's piece counts `counts`, one per rest axis, kept where any is known: "none known" has
+/// one form, the empty list.
+fn kept_rest_counts(
+    counts: SmallVec<[Option<usize>; MAX_RANK]>,
+) -> SmallVec<[Option<usize>; MAX_RANK]> {
+    if counts.iter().any(Option::is_some) {
+        counts
+    } else {
+        SmallVec::new()
     }
 }
 

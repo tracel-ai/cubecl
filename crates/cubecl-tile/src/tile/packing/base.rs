@@ -99,15 +99,6 @@ impl Field {
         u32::BITS as usize / self.size_bits()
     }
 
-    /// The 8-bit float format the slot holds, however the device reads it
-    /// ([`read_on`](Field::read_on)): decoded from its bits or cast. None for any other slot.
-    pub(crate) fn fp8(self) -> Option<Fp8Format> {
-        match self {
-            Field::Fp8(format) | Field::ConvertedFp8(format) => Some(format),
-            _ => None,
-        }
-    }
-
     /// Whether every value a code of this field stands for is also a value of `element`, so a
     /// decode into `element` under a power of two near one keeps it exactly: an `e2m1` or a
     /// 4-bit integer code into `e4m3` or `e5m2`, an 8-bit float into itself or a wider float. A
@@ -127,6 +118,70 @@ impl Field {
         match MinifloatRange::of_value(value) {
             Some(source) => source.within(target),
             None => target.counts_integers_to(value.range().0.abs().max(value.range().1)),
+        }
+    }
+}
+
+impl Field {
+    /// This field as the device `client` reads it: a float code (`e2m1`, `e4m3`, `e5m2`) decoded
+    /// from its bits where the device emulates converting it anyway, so a reader's factor can
+    /// carry the decode's lift; an `e2m1` code converted by the device where it converts
+    /// `e2m1x2` itself, and an 8-bit float ([`Field::Fp8`]) where it converts its format itself;
+    /// every other field as it is.
+    pub fn read_on(self, client: &Client) -> Field {
+        let converted_as = match self {
+            Field::Quant(QuantValue::E2M1) => Some(FloatKind::E2M1x2),
+            Field::Quant(QuantValue::E4M3) => Some(FloatKind::E4M3),
+            Field::Quant(QuantValue::E5M2) => Some(FloatKind::E5M2),
+            Field::Fp8(Fp8Format::E4M3) => Some(FloatKind::E4M3),
+            Field::Fp8(Fp8Format::E5M2) => Some(FloatKind::E5M2),
+            _ => None,
+        };
+        let emulated = converted_as.is_some_and(|kind| {
+            client
+                .features()
+                .conversion_is_emulated(ElemType::Float(kind))
+        });
+        let converts = e2m1x2::supported_uses(client).contains(TypeUsage::Conversion);
+        match self {
+            Field::Quant(value) if emulated => Field::Placed {
+                value,
+                lifted: true,
+            },
+            Field::Quant(QuantValue::E2M1) if converts => Field::ConvertedE2M1,
+            Field::Fp8(format) if converted_as.is_some() && !emulated => {
+                Field::ConvertedFp8(format)
+            }
+            other => other,
+        }
+    }
+
+    /// The field a float of `kind` occupies.
+    pub fn of_float(kind: FloatKind) -> Field {
+        match kind {
+            FloatKind::E4M3 => Field::Fp8(Fp8Format::E4M3),
+            FloatKind::E5M2 => Field::Fp8(Fp8Format::E5M2),
+            FloatKind::UE8M0 => Field::Fp8(Fp8Format::UE8M0),
+            other => Field::Float(other),
+        }
+    }
+
+    /// The field a scale of `dtype` occupies in its stored word.
+    pub fn of_scale(dtype: ScaleDtype) -> Field {
+        match ElemType::from_scale_dtype(dtype) {
+            ElemType::Float(kind) => Field::of_float(kind),
+            other => panic!("Field: a scale is stored as a float, and {dtype:?} is {other:?}"),
+        }
+    }
+}
+
+impl Field {
+    /// The 8-bit float format the slot holds, however the device reads it
+    /// ([`read_on`](Field::read_on)): decoded from its bits or cast. None for any other slot.
+    pub(crate) fn fp8(self) -> Option<Fp8Format> {
+        match self {
+            Field::Fp8(format) | Field::ConvertedFp8(format) => Some(format),
+            _ => None,
         }
     }
 
@@ -207,42 +262,9 @@ impl MinifloatRange {
 }
 
 impl Field {
-    /// This field as the device `client` reads it: a float code (`e2m1`, `e4m3`, `e5m2`) decoded
-    /// from its bits where the device emulates converting it anyway, so a reader's factor can
-    /// carry the decode's lift; an `e2m1` code converted by the device where it converts
-    /// `e2m1x2` itself, and an 8-bit float ([`Field::Fp8`]) where it converts its format itself;
-    /// every other field as it is.
-    pub fn read_on(self, client: &Client) -> Field {
-        let converted_as = match self {
-            Field::Quant(QuantValue::E2M1) => Some(FloatKind::E2M1x2),
-            Field::Quant(QuantValue::E4M3) => Some(FloatKind::E4M3),
-            Field::Quant(QuantValue::E5M2) => Some(FloatKind::E5M2),
-            Field::Fp8(Fp8Format::E4M3) => Some(FloatKind::E4M3),
-            Field::Fp8(Fp8Format::E5M2) => Some(FloatKind::E5M2),
-            _ => None,
-        };
-        let emulated = converted_as.is_some_and(|kind| {
-            client
-                .features()
-                .conversion_is_emulated(ElemType::Float(kind))
-        });
-        let converts = e2m1x2::supported_uses(client).contains(TypeUsage::Conversion);
-        match self {
-            Field::Quant(value) if emulated => Field::Placed {
-                value,
-                lifted: true,
-            },
-            Field::Quant(QuantValue::E2M1) if converts => Field::ConvertedE2M1,
-            Field::Fp8(format) if converted_as.is_some() && !emulated => {
-                Field::ConvertedFp8(format)
-            }
-            other => other,
-        }
-    }
-
     /// This field read placed ([`Tile::placed`](crate::Tile::placed)): a float code decoded
     /// from its bits, its lift left to the reader's factor; every other field as it is.
-    pub(crate) fn placed(self) -> Field {
+    fn placed(self) -> Field {
         match self {
             Field::Placed { value, .. } => Field::Placed {
                 value,
@@ -254,7 +276,7 @@ impl Field {
 
     /// What a value read this way is short of: [`E2M1_F16_LIFT`] for an `e2m1` code placed, the
     /// format's [`fp8_f16_lift`] for an `e4m3` or `e5m2` one, one for every value read as itself.
-    pub(crate) fn lift(self) -> f64 {
+    fn lift(self) -> f64 {
         match self.decode() {
             FieldDecode::Placed { lifted: false } => E2M1_F16_LIFT,
             FieldDecode::PlacedByte {
@@ -265,24 +287,6 @@ impl Field {
         }
     }
 
-    /// The field a float of `kind` occupies.
-    pub fn of_float(kind: FloatKind) -> Field {
-        match kind {
-            FloatKind::E4M3 => Field::Fp8(Fp8Format::E4M3),
-            FloatKind::E5M2 => Field::Fp8(Fp8Format::E5M2),
-            FloatKind::UE8M0 => Field::Fp8(Fp8Format::UE8M0),
-            other => Field::Float(other),
-        }
-    }
-
-    /// The field a scale of `dtype` occupies in its stored word.
-    pub fn of_scale(dtype: ScaleDtype) -> Field {
-        match ElemType::from_scale_dtype(dtype) {
-            ElemType::Float(kind) => Field::of_float(kind),
-            other => panic!("Field: a scale is stored as a float, and {dtype:?} is {other:?}"),
-        }
-    }
-
     /// The number format a value of this field is written in: what an encoding copy rounds it to
     /// ([`Tile::quantize_from`](crate::Tile::quantize_from)). A float code reads back from its
     /// bits or through the device's conversion, but is written the same way either way.
@@ -290,7 +294,7 @@ impl Field {
     /// # Panics
     ///
     /// For a field no value is quantized to: an index, a whole float, an 8-bit float.
-    pub(crate) fn quantized_value(self) -> QuantValue {
+    fn quantized_value(self) -> QuantValue {
         match self {
             Field::Quant(value) | Field::Placed { value, .. } => value,
             Field::ConvertedE2M1 => QuantValue::E2M1,
@@ -314,7 +318,7 @@ impl Field {
     /// # Panics
     ///
     /// For a field no scale is stored as.
-    pub(crate) fn scale_dtype(self) -> ScaleDtype {
+    fn scale_dtype(self) -> ScaleDtype {
         match self {
             Field::Fp8(Fp8Format::E4M3) | Field::ConvertedFp8(Fp8Format::E4M3) => ScaleDtype::UE4M3,
             Field::Fp8(Fp8Format::UE8M0) => ScaleDtype::UE8M0,
@@ -466,14 +470,6 @@ impl Packing {
 }
 
 impl Packing {
-    /// Values per stored element: one, unless a `u32` holds several fields.
-    fn factor(&self) -> usize {
-        match self {
-            Packing::Plain | Packing::Words { .. } => 1,
-            Packing::Packed { field } => field.per_word(),
-        }
-    }
-
     /// The physical line a `served`-wide logical line occupies.
     pub fn physical(&self, served: usize) -> usize {
         served / self.factor()
@@ -482,6 +478,16 @@ impl Packing {
     /// The width a binding `bound` wide serves.
     pub fn served(&self, bound: usize) -> usize {
         bound * self.factor()
+    }
+}
+
+impl Packing {
+    /// Values per stored element: one, unless a `u32` holds several fields.
+    fn factor(&self) -> usize {
+        match self {
+            Packing::Plain | Packing::Words { .. } => 1,
+            Packing::Packed { field } => field.per_word(),
+        }
     }
 }
 

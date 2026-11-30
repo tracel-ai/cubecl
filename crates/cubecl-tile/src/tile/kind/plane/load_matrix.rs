@@ -113,6 +113,15 @@ pub fn window_cell(row: u32, col: u32, #[comptime] col_major_window: bool) -> (u
     }
 }
 
+/// A fragment's `(rows, cols)` in the window's own order: exchanged where it lies col-major.
+fn edges_in_window_order((rows, cols): (usize, usize), col_major_window: bool) -> (usize, usize) {
+    if col_major_window {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    }
+}
+
 /// The edge of a window two fragments loaded together lie side by side along, in the window's own
 /// order: its rows, or its columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -145,10 +154,7 @@ pub fn load_ldmatrix_pair<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, 
     let (rows, cols) = comptime!(edges);
     let col_major_window = comptime!(col_major(layout, "an ldmatrix load"));
     // One fragment's extent in the window's own order, then the pair's.
-    let (frag_rows, frag_cols) = comptime!(match col_major_window {
-        true => (cols, rows),
-        false => (rows, cols),
-    });
+    let (frag_rows, frag_cols) = comptime!(edges_in_window_order((rows, cols), col_major_window));
     let (pair_rows, pair_cols) = comptime!(match along {
         PairAxis::Rows => (2 * frag_rows, frag_cols),
         PairAxis::Cols => (frag_rows, 2 * frag_cols),

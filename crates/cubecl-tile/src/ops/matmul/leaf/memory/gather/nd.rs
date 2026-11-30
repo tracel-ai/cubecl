@@ -615,9 +615,10 @@ impl StepGroups {
             && problem.lhs_vector_dimension == LhsVectorDimension::Contracted
             && problem.block.component_index_exact()
             && (problem.lhs == LhsRole::FreeOfColumn || config.component_fanout);
-        match fixed_components {
-            true => Self::PerVector,
-            false => Self::PerStep,
+        if fixed_components {
+            Self::PerVector
+        } else {
+            Self::PerStep
         }
     }
 
@@ -654,14 +655,18 @@ enum ComponentSource {
 
 impl ComponentSource {
     fn new(problem: &GatherProblem) -> Self {
-        let sums_steps = problem.block.contracted_per_step > 1;
-        match (problem.lhs_vector_dimension, sums_steps, problem.block.lw) {
-            (LhsVectorDimension::Columns, _, _) | (LhsVectorDimension::Contracted, true, _) => {
+        let (dimension, per_step, lw) = (
+            problem.lhs_vector_dimension,
+            problem.block.contracted_per_step,
+            problem.block.lw,
+        );
+        match (dimension, per_step, lw) {
+            (LhsVectorDimension::Columns, _, _) | (LhsVectorDimension::Contracted, 2.., _) => {
                 Self::Whole
             }
             (LhsVectorDimension::Rows, _, _) => Self::RowComponent,
-            (LhsVectorDimension::Contracted, false, 1) => Self::Fixed(0),
-            (LhsVectorDimension::Contracted, false, _) => Self::FromCoords,
+            (LhsVectorDimension::Contracted, _, 1) => Self::Fixed(0),
+            (LhsVectorDimension::Contracted, _, _) => Self::FromCoords,
         }
     }
 }

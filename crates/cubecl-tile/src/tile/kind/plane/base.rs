@@ -54,14 +54,14 @@ impl PlaneTile {
 
     /// How this tile's units write its sum, held at `T`, out of their registers into a
     /// destination bound `width` values a line where it would otherwise bounce
-    /// ([`CmmaData::cell_lines`]); `None` for the forms that write their own cells whatever the
+    /// ([`CmmaData::cell_lines_of_width`]); `None` for the forms that write their own cells whatever the
     /// destination, which never bounce.
-    pub fn cell_lines<T: Numeric>(
+    pub fn cell_lines_of_width<T: Numeric>(
         &self,
         #[comptime] width: usize,
     ) -> comptime_type!(Option<CellLines>) {
         match self {
-            PlaneTile::Cmma(d) => d.cell_lines::<T>(width),
+            PlaneTile::Cmma(d) => d.cell_lines_of_width::<T>(width),
             PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(None),
         }
     }
@@ -474,10 +474,10 @@ impl PlanePartition {
     pub fn grid(&self) -> comptime_type!(Option<Instruction>) {
         let several = comptime!(self.m_tiles * self.n_tiles > 1);
         match self.frags.index(0usize) {
-            PlaneTile::Cmma(_) => comptime!(several.then_some(Instruction::Cmma)),
-            PlaneTile::Mma(d) => comptime!(several.then_some(d.instruction())),
+            PlaneTile::Cmma(_) => comptime!(grid_of_several(several, Instruction::Cmma)),
+            PlaneTile::Mma(d) => comptime!(grid_of_several(several, d.instruction())),
             PlaneTile::Registers(_) => comptime!(None),
-            PlaneTile::Wgmma(_) => comptime!(one_group_accumulator(several)),
+            PlaneTile::Wgmma(_) => comptime!(group_accumulator_grid_of_several(several)),
         }
     }
 
@@ -568,18 +568,9 @@ impl PlanePartition {
     /// The `sub_m × sub_n` block of fragments `step` selects, or one fragment if `1 × 1`.
     /// A level that cuts the partition must be walked with comptime coordinates.
     pub fn at_step(&self, step: &Step, #[comptime] space: &Space) -> TileKind {
-        // A grid of instruction fragments may span a contraction over several dimensions; a
-        // register block's edges are its own, and it reads the window's trailing pair.
-        let fragments = match self.frags.index(0usize) {
-            PlaneTile::Cmma(_) | PlaneTile::Mma(_) => comptime!(true),
-            PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
-        };
-        let edges = comptime!(match fragments {
-            true => grid_dimensions(space, (self.rows, self.cols), (self.m_tiles, self.n_tiles)),
-            false => MatrixDimensions::edges(space),
-        });
-        let a0 = space.dimension_at(edges.row_split);
-        let a1 = space.dimension_at(edges.col_split);
+        let edges = self.step_edges(space);
+        let a0 = comptime!(space.dimension_at(edges.row_split));
+        let a1 = comptime!(space.dimension_at(edges.col_split));
         // A single-tile dimension is the constant `0`; a `Dynamic` dimension stays runtime
         // (`None`).
         let mi = constant_coord(step, space, a0);
@@ -1016,6 +1007,27 @@ impl PlaneTile {
 
 #[cube]
 impl PlanePartition {
+    /// The edges of this grid a step reads in `space`. A grid of instruction fragments may span a
+    /// contraction over several dimensions; a register block's edges are its own, and it reads
+    /// the window's trailing pair.
+    fn step_edges(&self, #[comptime] space: &Space) -> comptime_type!(MatrixDimensions) {
+        let fragments = self.holds_fragments();
+        comptime!(if fragments {
+            grid_dimensions(space, (self.rows, self.cols), (self.m_tiles, self.n_tiles))
+        } else {
+            MatrixDimensions::edges(space)
+        })
+    }
+
+    /// Whether this grid holds instruction fragments, rather than register blocks or a plane
+    /// group's accumulator.
+    fn holds_fragments(&self) -> comptime_type!(bool) {
+        match self.frags.index(0usize) {
+            PlaneTile::Cmma(_) | PlaneTile::Mma(_) => comptime!(true),
+            PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
+        }
+    }
+
     /// The `m_tiles × n_tiles` sub-partition at `(mi, ni)`, sharing the parent's tiles.
     fn window(
         &self,
@@ -1161,14 +1173,7 @@ impl PlanePartition {
         let a1 = window.dimension_at(edges.col_split);
 
         // The contracted dimension is the one `out` lacks; `A` shares its rows, `B` its columns.
-        let (contracted, free) = comptime!(match (out.contains(a0), out.contains(a1)) {
-            (false, true) => (a0, a1),
-            (true, false) => (a1, a0),
-            _ => panic!(
-                "PlanePartition::store: one of the window's matrix dimensions is contracted and the \
-                 other is the accumulator's"
-            ),
-        });
+        let (contracted, free) = comptime!(contracted_and_free(a0, a1, out));
         let out_edges = comptime!(MatrixDimensions::edges(out));
         let (ident, tiles) = comptime!(operand_role(free, out, out_edges, grid));
         let (t0, t1) = comptime!(free_first(free == a0, tiles, 1));
@@ -1185,7 +1190,7 @@ impl PlanePartition {
         let k = comptime!(contraction_edge(edges, window, contracted == a0));
         let (e0, e1) = comptime!(free_first(free == a0, rows_along_free, k));
         // A window listing the role's dimensions reversed (a weight `{n, k}`) loads col-major.
-        let layout = comptime!(operand_layout(
+        let layout = comptime!(operand_layout_in_order(
             (ident == MatrixIdent::A) == (contracted == a1)
         ));
 
@@ -1509,7 +1514,7 @@ fn contraction_edge(edges: MatrixDimensions, window: &Space, contracted_leads: b
 
 /// How an operand's fragments load: row-major where its window lists its role's dimensions in
 /// order, col-major where `in_order` is false.
-fn operand_layout(in_order: bool) -> MatrixLayout {
+fn operand_layout_in_order(in_order: bool) -> MatrixLayout {
     if in_order {
         MatrixLayout::RowMajor
     } else {
@@ -1533,9 +1538,25 @@ fn columns_operand(
     (MatrixIdent::B, tiles)
 }
 
+/// [`PlanePartition::grid`] of a grid of `instruction` fragments: `None` where it holds one.
+fn grid_of_several(several: bool, instruction: Instruction) -> Option<Instruction> {
+    if several { Some(instruction) } else { None }
+}
+
+/// The window's contracted and free matrix dimensions among `a0` and `a1`: the contracted one is
+/// the one `out` lacks.
+fn contracted_and_free(a0: Dimension, a1: Dimension, out: &Space) -> (Dimension, Dimension) {
+    assert!(
+        out.contains(a0) != out.contains(a1),
+        "PlanePartition::store: one of the window's matrix dimensions is contracted and the \
+         other is the accumulator's"
+    );
+    if out.contains(a1) { (a0, a1) } else { (a1, a0) }
+}
+
 /// [`PlanePartition::grid`] of a plane group's accumulator, which is one: `several` tiles are
 /// refused.
-fn one_group_accumulator(several: bool) -> Option<Instruction> {
+fn group_accumulator_grid_of_several(several: bool) -> Option<Instruction> {
     assert!(
         !several,
         "PlanePartition: a plane group holds one accumulator"
@@ -1571,11 +1592,17 @@ impl FragmentFill {
         let manual_plain =
             matches!(form, Instruction::Mma { .. }) && !scaled && packing == Packing::Plain;
         let lands = scaled || !packing.as_stored() || !shared;
-        match (loads_as_stored || manual_plain, lands) {
-            (true, _) => Self::EachWindow,
-            (false, true) => Self::Landed,
-            (false, false) => Self::AsItLies,
+        if loads_as_stored || manual_plain {
+            Self::EachWindow
+        } else {
+            Self::fill_where_lands(lands)
         }
+    }
+
+    /// How an operand reaches fragments that do not load it as stored: landed first where it
+    /// `lands`, as it lies otherwise.
+    fn fill_where_lands(lands: bool) -> Self {
+        if lands { Self::Landed } else { Self::AsItLies }
     }
 }
 

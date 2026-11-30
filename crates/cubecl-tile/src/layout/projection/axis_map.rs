@@ -42,7 +42,7 @@ impl Scale {
 }
 
 impl Scale {
-    pub(crate) fn is_negative(self) -> bool {
+    fn is_negative(self) -> bool {
         matches!(self, Scale::Static(n) if n < 0)
     }
 }
@@ -423,12 +423,10 @@ impl PhysicalAxisMap {
 
     /// What this physical axis is addressed by.
     pub(crate) fn addressed(&self) -> Addressed {
-        if self.digit_dimension().is_some() {
-            return Addressed::ByDigit;
-        }
-        match self.terms().first() {
-            Some(term) => Addressed::By(term.dimension),
-            None => Addressed::Broadcast,
+        match (self.digit_dimension(), self.terms().first()) {
+            (Some(_), _) => Addressed::ByDigit,
+            (None, Some(term)) => Addressed::By(term.dimension),
+            (None, None) => Addressed::Broadcast,
         }
     }
 
@@ -500,8 +498,14 @@ impl PhysicalAxisMap {
             self.terms()[term].dimension
         );
         if self.is_rational() {
-            return self.static_offset_step(term).map(|step| step as isize);
+            self.static_offset_step(term).map(|step| step as isize)
+        } else {
+            self.static_scale_of_term(term)
         }
+    }
+
+    /// Term `term`'s static coefficient, `None` if dynamic.
+    fn static_scale_of_term(&self, term: usize) -> Option<isize> {
         match self.terms()[term].scale {
             Scale::Static(s) => Some(s),
             Scale::Dynamic { .. } => None,
