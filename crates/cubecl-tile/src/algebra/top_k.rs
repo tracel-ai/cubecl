@@ -28,8 +28,8 @@ pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopK<E: Numeric, N: Size, K: Size> {
-    pub values: Array<Vector<E, N>>,
-    pub indices: Array<Vector<u32, N>>,
+    values: Array<Vector<E, N>>,
+    indices: Array<Vector<u32, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,
 }
@@ -44,6 +44,26 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
             indices,
             k: comptime!(PhantomData),
         }
+    }
+
+    /// The value in slot `slot`, the best first.
+    pub fn value(&self, slot: usize) -> Vector<E, N> {
+        self.values[slot]
+    }
+
+    /// The index the value in slot `slot` was read at.
+    pub fn index(&self, slot: usize) -> Vector<u32, N> {
+        self.indices[slot]
+    }
+
+    /// Slot `slot` set to `value`, read at `index`.
+    ///
+    /// # Assumptions
+    ///
+    /// The list stays best first and holds each index once.
+    pub fn set_slot(&mut self, slot: usize, value: Vector<E, N>, index: Vector<u32, N>) {
+        self.values[slot] = value;
+        self.indices[slot] = index;
     }
 
     /// `value`, read at `index`, kept in this list if it is among the `K` best: the one-item

@@ -23,7 +23,7 @@ use crate::{Carrier, Monoid};
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopValues<E: Numeric, N: Size, K: Size> {
-    pub values: Array<Vector<E, N>>,
+    values: Array<Vector<E, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,
 }
@@ -36,6 +36,20 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
             values,
             k: comptime!(PhantomData),
         }
+    }
+
+    /// The value in slot `slot`, the best first.
+    pub fn value(&self, slot: usize) -> Vector<E, N> {
+        self.values[slot]
+    }
+
+    /// Slot `slot` set to `value`.
+    ///
+    /// # Assumptions
+    ///
+    /// The list stays best first.
+    pub fn set_slot(&mut self, slot: usize, value: Vector<E, N>) {
+        self.values[slot] = value;
     }
 
     /// `value` kept in this list if it is among the `K` best, in place. A value the last kept
