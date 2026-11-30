@@ -448,6 +448,7 @@ impl PlaneTile {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct PlanePartition {
+    /// The grid's tiles, row-major, read by position.
     frags: Sequence<PlaneTile>,
     #[cube(comptime)]
     m_tiles: usize,

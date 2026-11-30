@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cubecl::{ir::Scope, prelude::*, unexpanded};
+use cubecl::{ir::Scope, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
@@ -56,29 +56,34 @@ pub struct CodebookExpand {
     table: Option<Arc<dyn CodebookRead>>,
 }
 
+#[cube]
 impl Codebook {
     /// No table: what every operand carries until [`Tile::lookup`](crate::Tile::lookup).
     pub fn none() -> Codebook {
-        unexpanded!()
+        intrinsic!(|_| CodebookExpand::default())
     }
 
     /// The entry the stored `index` names.
-    pub fn entry(&self, _index: u32) -> f32 {
-        unexpanded!()
+    pub fn entry(&self, index: u32) -> f32 {
+        intrinsic!(|scope| self
+            .table
+            .as_ref()
+            .expect("Codebook::entry: these values index no table")
+            .entry(scope, index))
     }
 
     /// Every value of `indices` replaced by its entry; unchanged when there is no table.
-    pub fn entries<T: Numeric, V: Size>(&self, _indices: Vector<T, V>) -> Vector<T, V> {
-        unexpanded!()
+    pub fn entries<T: Numeric, V: Size>(&self, indices: Vector<T, V>) -> Vector<T, V> {
+        if comptime!(self.present()) {
+            look_up::<T, V>(self, indices)
+        } else {
+            indices
+        }
     }
 
     /// Whether these values index a table at all.
     pub fn present(&self) -> comptime_type!(bool) {
-        unexpanded!()
-    }
-
-    pub fn __expand_none(_scope: &Scope) -> CodebookExpand {
-        CodebookExpand::default()
+        intrinsic!(|_| self.present())
     }
 }
 
@@ -95,32 +100,6 @@ impl CodebookExpand {
     /// Whether these values index a table at all.
     pub fn present(&self) -> bool {
         self.table.is_some()
-    }
-
-    pub fn __expand_present_method(&self, _scope: &Scope) -> bool {
-        self.present()
-    }
-
-    pub fn __expand_entries_method<T: Numeric, V: Size>(
-        &self,
-        scope: &Scope,
-        indices: NativeExpand<Vector<T, V>>,
-    ) -> NativeExpand<Vector<T, V>> {
-        match self.table {
-            Some(_) => look_up::expand::<T, V>(scope, self, indices),
-            None => indices,
-        }
-    }
-
-    pub fn __expand_entry_method(
-        &self,
-        scope: &Scope,
-        index: NativeExpand<u32>,
-    ) -> NativeExpand<f32> {
-        self.table
-            .as_ref()
-            .expect("Codebook::entry: these values index no table")
-            .entry(scope, index)
     }
 }
 

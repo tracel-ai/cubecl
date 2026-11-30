@@ -1295,8 +1295,7 @@ fn strided_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Nume
     let vector_size = def.vector_size(ident);
     let vectors = step.with_vector_size::<N>();
     let (row, col) = def.position_of_nth(unit_id, comptime!(i * vector_size) as u32, ident);
-    let (line_row, cell) = window_cell(row, col, transposed);
-    vectors[((line_row * stride + cell) / comptime!(vector_size as u32)) as usize]
+    vectors[(strided_cell(row, col, stride, transposed) / comptime!(vector_size as u32)) as usize]
 }
 
 /// [`load_strided`]'s register vector `i` of an `ident` fragment, read a cell at a time out of
@@ -1320,13 +1319,21 @@ fn strided_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
         let (row, col) =
             def.position_of_nth(unit_id, comptime!((i * vector_size + e) as u32), ident);
         let row = key_row(row, keys);
-        let (line_row, cell) = window_cell(row, col, transposed);
         vector.insert(
             e,
-            cells[(line_row * stride + cell) as usize].extract(0usize),
+            cells[strided_cell(row, col, stride, transposed) as usize].extract(0usize),
         );
     }
     vector
+}
+
+/// The cell at `(row, col)` of a fragment in a window whose rows lie `stride` cells apart, counted
+/// from the window's first cell: the window holds the fragment transposed where it is
+/// `transposed`.
+#[cube(harness)]
+fn strided_cell(row: u32, col: u32, stride: u32, #[comptime] transposed: bool) -> u32 {
+    let (line_row, cell) = window_cell(row, col, transposed);
+    line_row * stride + cell
 }
 
 /// The row a `B` fragment reads for its cell at `row` under `keys`: the row itself, or, where its
@@ -1334,7 +1341,7 @@ fn strided_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
 /// at that `k`. Each `A` vector there holds two accumulators' vectors side by side, so `k` within a
 /// 16-wide half reads as `(unit's group) · 4 + (accumulator parity) · 2 + cell`, and the column is
 /// `accumulator · 8 + group · 2 + cell`.
-#[cube]
+#[cube(harness)]
 pub fn key_row(row: u32, #[comptime] keys: KeyOrder) -> u32 {
     match keys {
         KeyOrder::AsLaid => row,
@@ -1976,5 +1983,53 @@ impl MmaDataExpand {
             io: self.spec.io,
             operands: self.spec.operands,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Read as laid, a `B` reads each row where it lies.
+    #[test]
+    fn rows_read_as_laid_are_the_rows_themselves() {
+        for row in [0u32, 5, 37] {
+            assert_eq!(key_row::harness::<TestRuntime>(row, KeyOrder::AsLaid), row);
+        }
+    }
+
+    /// Under a run of 8-bit accumulators, each `k` of a 16-wide half reads the accumulator column
+    /// the `A` holds there: `k = group · 4 + parity · 2 + cell` reads `parity · 8 + group · 2 +
+    /// cell`.
+    #[test]
+    fn a_run_of_accumulators_reads_the_column_its_a_holds() {
+        let want = [0u32, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15];
+        let got: Vec<u32> = (0..16u32)
+            .map(|row| key_row::harness::<TestRuntime>(row, KeyOrder::AccumulatorRun))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// Past the first half, a run's rows keep their half's base.
+    #[test]
+    fn a_run_of_accumulators_keeps_the_half_it_reads_in() {
+        assert_eq!(
+            key_row::harness::<TestRuntime>(18, KeyOrder::AccumulatorRun),
+            24
+        );
+    }
+
+    /// A cell lies its row's stride on from the window's first cell, then its column on.
+    #[test]
+    fn a_strided_cell_lies_rows_of_stride_then_its_column_on() {
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, false), 35);
+    }
+
+    /// In a window holding the fragment transposed, the cell's column counts the window's rows.
+    #[test]
+    fn a_transposed_strided_cell_steps_rows_by_its_column() {
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true), 50);
     }
 }

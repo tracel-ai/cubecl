@@ -6,6 +6,25 @@ use cubecl::prelude::*;
 
 use crate::*;
 
+/// Load `load` of slice `slice` of a window of `loads` loads a slice, slices laid one after another.
+#[cube]
+fn slice_load(#[comptime] slice: usize, load: usize, #[comptime] loads: usize) -> usize {
+    slice * loads + load
+}
+
+/// The position along its slice of lane `lane` of load `load`, `width` values a load.
+#[cube]
+fn slice_position(load: usize, #[comptime] lane: usize, #[comptime] width: usize) -> usize {
+    load * width + lane
+}
+
+/// The cell of a broadcast tile that `position` along a slice reads, the slice's first at `first`
+/// and each position `step` cells on.
+#[cube]
+fn broadcast_slot(#[comptime] first: usize, position: usize, #[comptime] step: usize) -> usize {
+    first + position * step
+}
+
 #[cube]
 pub fn scale_add_along<E: Float>(
     this: &mut Memory,
@@ -23,11 +42,12 @@ pub fn scale_add_along<E: Float>(
     for i in 0..slices {
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let at = i * loads + l;
+            let at = slice_load(i, l, loads);
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
-                let cell = bias.value_at::<E>(i as u32, (l * width + lane) as u32, space);
+                let cell =
+                    bias.value_at::<E>(i as u32, slice_position(l, lane, width) as u32, space);
                 line.insert(lane, line.extract(lane) * scale + cell);
             }
             view.write(at, line);
@@ -52,11 +72,12 @@ pub fn mul_exp_along<E: Float>(
     for i in 0..slices {
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let at = i * loads + l;
+            let at = slice_load(i, l, loads);
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
-                let cell = bias.value_at::<E>(i as u32, (l * width + lane) as u32, space);
+                let cell =
+                    bias.value_at::<E>(i as u32, slice_position(l, lane, width) as u32, space);
                 line.insert(
                     lane,
                     DimensionSlices::mul_exp_cell::<E>(line.extract(lane), cell),
@@ -86,7 +107,7 @@ pub fn maxima_along<E: Float>(
         let mut partial = seed[i];
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let line = view.read(i * loads + l);
+            let line = view.read(slice_load(i, l, loads));
             #[unroll]
             for lane in 0..width {
                 partial = max(partial, line.extract(lane));
@@ -115,7 +136,7 @@ pub fn exp2_scaled_minus_along<E: Float>(
     for i in 0..count {
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let at = i * loads + l;
+            let at = slice_load(i, l, loads);
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
@@ -151,7 +172,7 @@ pub fn sums_along<E: Float>(
         let mut partial = E::from_int(0);
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let line = view.read(i * loads + l);
+            let line = view.read(slice_load(i, l, loads));
             #[unroll]
             for lane in 0..width {
                 partial += line.extract(lane);
@@ -205,16 +226,19 @@ pub fn probabilities_along<E: Float>(
         let first = broadcast.at(i, 0);
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let at = i * loads + l;
+            let at = slice_load(i, l, loads);
             let mut line = view.read(at);
             #[unroll]
             for lane in 0..width {
-                let s = l * width + lane;
+                let s = slice_position(l, lane, width);
                 let score =
                     line.extract(lane) * scale + bias.value_at::<E>(i as u32, s as u32, space);
                 line.insert(
                     lane,
-                    DimensionSlices::exp_minus_cell::<E>(score, logsumexp[first + s * step]),
+                    DimensionSlices::exp_minus_cell::<E>(
+                        score,
+                        logsumexp[broadcast_slot(first, s, step)],
+                    ),
                 );
             }
             view.write(at, line);
@@ -253,12 +277,13 @@ pub fn softmax_gradient_along<E: Float>(
         let first = broadcast.at(i, 0);
         let mut l = UNIT_POS_PLANE as usize;
         while l < loads {
-            let at = i * loads + l;
+            let at = slice_load(i, l, loads);
             let mut line = view.read(at);
             let probability = read.read(at);
             #[unroll]
             for lane in 0..width {
-                let gradient = line.extract(lane) - delta[first + (l * width + lane) * step];
+                let gradient = line.extract(lane)
+                    - delta[broadcast_slot(first, slice_position(l, lane, width), step)];
                 line.insert(lane, probability.extract(lane) * gradient);
             }
             view.write(at, line);

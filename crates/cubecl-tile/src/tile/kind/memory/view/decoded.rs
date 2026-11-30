@@ -138,17 +138,16 @@ fn read_packed_line<O: Float, W: Size>(
             .collect::<Vec<_>>()
     ));
     let mut first = rows.unravel(row as u32);
-    let along_first = (line * width) as u32;
-    first.push(along_first);
-    // Where the line starts in its word: zero where it spans whole words.
-    let shift = (along_first % comptime!(per_word as u32)) * bits;
+    let start = line_start(line, width, comptime!(per_word as u32), bits);
+    first.push(start.along);
 
     let mut values = Vector::<f32, W>::empty();
     #[unroll]
     for w in 0..words_per_line {
         let at = word_coords(&first, w, per_word, rank);
         let word = words.read(load.index(&at, &space)).extract(0usize);
-        let word = Vector::<u32, Const<1>>::new(word_fields(word, shift, fields, per_word));
+        let word =
+            Vector::<u32, Const<1>>::new(word_fields(word, start.shift_bits, fields, per_word));
         insert_word::<W, NF>(&mut values, word, mem, w, fields, field, looks_up);
     }
     if comptime!(scaled) {
@@ -159,6 +158,31 @@ fn read_packed_line<O: Float, W: Size>(
         ));
     }
     Vector::<O, W>::cast_from(values)
+}
+
+/// Where a line starts along the innermost dimension of a window, and where inside its word.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineStart {
+    /// The position of the line's first value along the innermost dimension.
+    pub along: u32,
+    /// The bits the line's first value lies up its word: zero where the line spans whole words.
+    pub shift_bits: u32,
+}
+
+/// Where the `line`-th line of a row starts, `width` values a line, in words of `per_word` fields
+/// of `bits` bits.
+#[cube(harness)]
+fn line_start(
+    line: usize,
+    #[comptime] width: usize,
+    #[comptime] per_word: u32,
+    #[comptime] bits: u32,
+) -> LineStart {
+    let along = (line * width) as u32;
+    LineStart {
+        along,
+        shift_bits: (along % per_word) * bits,
+    }
 }
 
 /// Where word `w` of a line starting at `first` lies: `first` moved `w` words along the innermost
@@ -249,5 +273,36 @@ fn insert_fields<W: Size, NF: Size>(
     #[unroll]
     for j in 0..fields {
         values.insert(w * fields + j, fields_of_word.extract(j));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// A line narrower than a word sits up the word by the bits of the fields before it.
+    #[test]
+    fn a_line_inside_a_word_sits_up_it() {
+        // Lines of two 4-bit fields, eight to a word: line 3 starts at field 6.
+        let start = line_start::harness::<TestRuntime>(3, 2, 8, 4);
+        let want = LineStart {
+            along: 6,
+            shift_bits: 24,
+        };
+        assert_eq!(start, want);
+    }
+
+    /// A line of whole words starts at the bottom of its first word.
+    #[test]
+    fn a_line_of_whole_words_starts_at_a_words_bottom() {
+        // Lines of sixteen 4-bit fields, two words each: line 2 starts at field 32.
+        let start = line_start::harness::<TestRuntime>(2, 16, 8, 4);
+        let want = LineStart {
+            along: 32,
+            shift_bits: 0,
+        };
+        assert_eq!(start, want);
     }
 }

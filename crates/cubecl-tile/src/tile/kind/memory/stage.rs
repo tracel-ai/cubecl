@@ -331,8 +331,8 @@ pub fn landing<T: Numeric>(
             .map(|p| space.extent_at(p))
             .product::<usize>()
     );
-    let start = PLANE_POS.cast::<usize>() * cells;
-    let end = start + cells;
+    let span = plane_span(PLANE_POS.cast::<usize>(), cells, cells);
+    let (start, end) = (span.start, span.end);
     let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[start..end]);
     let elem_bytes = T::size().comptime();
     let form = comptime!(StageForm::dense(
@@ -405,8 +405,8 @@ fn plane_copy<T: Numeric, W: Size>(
 ) -> Shared<[Vector<T, W>]> {
     let line_bytes = comptime!(vector_size * T::size().comptime());
     let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
-    let start = UNIT_POS_Y as usize * copy;
-    let end = start + cells;
+    let span = plane_span(UNIT_POS_Y as usize, copy, cells);
+    let (start, end) = (span.start, span.end);
     shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[start..end])
 }
 
@@ -457,13 +457,14 @@ pub fn stage_compaction(
 /// A stage's buffer: its physical extents and the two mappings that address them.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StageForm {
-    /// Physical extents in lines.
+    /// Physical extents in lines, read by the axis's position.
     extents: Vec<usize>,
     /// The buffer's own per-position map.
     positional: Projection,
     /// How the staged tile's dimensions address those extents.
     projection: Projection,
-    /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
+    /// Per physical axis, what a stage coordinate is multiplied by to land on the source, read
+    /// by the axis's position.
     steps: SmallVec<[usize; MAX_RANK]>,
     /// Where each line of a block row is kept.
     rows: RowArrangement,

@@ -24,9 +24,10 @@ pub struct GlobalOperand {
     #[cube(comptime)]
     write: Write,
     /// One per [`Scale::Dynamic`](crate::Scale) term and one per
-    /// [`Divisor::Dynamic`](crate::Divisor) dimension, by physical axis, divisor last.
+    /// [`Divisor::Dynamic`](crate::Divisor) dimension, by physical axis, divisor last. Read by
+    /// position.
     coefficients: Coords<u32>,
-    /// One signed value per [`Offset::Dynamic`](crate::Offset) dimension.
+    /// One signed value per [`Offset::Dynamic`](crate::Offset) dimension, read by position.
     offsets: Coords<i32>,
     /// The table a pool of pages is read as sequences through, where the spec states
     /// [`paging`](TileSpec::paging).

@@ -13,7 +13,7 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::widths::*;
 use crate::ops::matmul::instruction::code_of;
-use crate::tile::kind::plane::load_matrix::{LDMATRIX_ROW_BYTES, window_cell};
+use crate::tile::kind::plane::load_matrix::{LDMATRIX_ROW_BYTES, ldmatrix_lane, window_cell};
 use crate::*;
 
 /// Words one `ldmatrix` row holds.
@@ -525,17 +525,15 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
     let per_register = def.vector_size(ident);
     let per_element = comptime!(BlockScaledOperands::values_per_element(form.codes(ident)));
     let registers = def.vectors_per_lane(ident);
-    let unit = UNIT_POS_PLANE;
-    let row_in_matrix = unit % 8;
-    let nth_matrix = unit / 8 % comptime!(registers as u32);
+    let lane = ldmatrix_lane(UNIT_POS_PLANE, comptime!(registers as u32));
     let (row, col) = def.position_of_nth(
         0,
-        nth_matrix * comptime!((per_register * per_element) as u32),
+        lane.matrix * comptime!((per_register * per_element) as u32),
         ident,
     );
     // The window's rows are the served dimension whichever its layout, its words along `k`.
     let (window_row, window_col) = window_cell(row, col, transposed);
-    let window_row = window_row + row_in_matrix;
+    let window_row = window_row + lane.row;
     let at = TileMatrix::value_coords(window_row, window_col, 0usize, &space, dimensions, 1usize);
     let mut run = CoordsDyn::new();
     #[unroll]

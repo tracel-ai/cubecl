@@ -249,7 +249,7 @@ impl RegisterData {
             let factor = Vector::<T, RA>::cast_from(factors[first + r]);
             #[unroll]
             for n in 0..self.nr {
-                data[r * self.nr + n] *= factor;
+                data[self.line_index(r, n)] *= factor;
             }
         }
     }
@@ -278,7 +278,7 @@ impl RegisterData {
                         first_unit: comptime!(Some((row, col))),
                     });
                 }
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 data[at] = scales.applied::<T, RA>(data[at], &cells);
             }
         }
@@ -318,11 +318,11 @@ impl RegisterData {
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let column = n * self.vector_size + j;
+                    let column = self.column_index(n, j);
                     let cell = bias.value_at::<E>(r as u32, column as u32, space);
                     line.insert(j, line.extract(j) * scale + cell);
                 }
@@ -339,11 +339,11 @@ impl RegisterData {
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let column = n * self.vector_size + j;
+                    let column = self.column_index(n, j);
                     let cell = bias.value_at::<E>(r as u32, column as u32, space);
                     line.insert(j, DimensionSlices::mul_exp_cell::<E>(line.extract(j), cell));
                 }
@@ -361,7 +361,7 @@ impl RegisterData {
             let mut slice = seed[r];
             #[unroll]
             for n in 0..self.nr {
-                let line = data[r * self.nr + n];
+                let line = data[self.line_index(r, n)];
                 #[unroll]
                 for j in 0..self.vector_size {
                     slice = max(slice, line.extract(j));
@@ -380,7 +380,7 @@ impl RegisterData {
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
@@ -414,14 +414,14 @@ impl RegisterData {
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let column = n * self.vector_size + j;
+                    let column = self.column_index(n, j);
                     let score = line.extract(j) * scale
                         + bias.value_at::<E>(r as u32, column as u32, space);
-                    let slot = comptime!(broadcast.at(r, n * self.vector_size + j));
+                    let slot = comptime!(broadcast.at(r, column));
                     line.insert(
                         j,
                         DimensionSlices::exp_minus_cell::<E>(score, logsumexp[slot]),
@@ -460,12 +460,13 @@ impl RegisterData {
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 let probability = read[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let slot = comptime!(broadcast.at(r, n * self.vector_size + j));
+                    let column = self.column_index(n, j);
+                    let slot = comptime!(broadcast.at(r, column));
                     line.insert(j, probability.extract(j) * (line.extract(j) - delta[slot]));
                 }
                 data[at] = line;
@@ -482,7 +483,7 @@ impl RegisterData {
             let mut slice = E::from_int(0);
             #[unroll]
             for n in 0..self.nr {
-                let line = data[r * self.nr + n];
+                let line = data[self.line_index(r, n)];
                 #[unroll]
                 for j in 0..self.vector_size {
                     slice += line.extract(j);
@@ -496,6 +497,16 @@ impl RegisterData {
 
 #[cube]
 impl RegisterData {
+    /// The line that holds column-line `n` of row `r` of the block.
+    fn line_index(&self, #[comptime] r: usize, #[comptime] n: usize) -> comptime_type!(usize) {
+        comptime!(r * self.nr + n)
+    }
+
+    /// The column of the block that lane `j` of column-line `n` holds.
+    fn column_index(&self, #[comptime] n: usize, #[comptime] j: usize) -> comptime_type!(usize) {
+        comptime!(n * self.vector_size + j)
+    }
+
     /// The cell a line drains to: the line, or the sum of its partials.
     fn drained<T: Numeric, Out: Numeric, A: Size>(&self, line: Vector<T, RA>) -> Vector<Out, A> {
         if comptime!(holds_partials(self.contracted_per_step, self.vector_size)) {
@@ -542,7 +553,7 @@ impl RegisterData {
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
+                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
                 sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
             }
         }
@@ -558,7 +569,7 @@ impl RegisterData {
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
+                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
                 if UNIT_POS_X == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
                 }
@@ -578,8 +589,8 @@ impl RegisterData {
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let combined = UnitShare::Plane
-                    .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
+                let combined =
+                    UnitShare::Plane.reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
                 let cell = self.drained::<T, Out, A>(combined);
                 if UNIT_POS_X == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
@@ -602,7 +613,7 @@ impl RegisterData {
             #[unroll]
             for n in 0..comptime!(self.nr) {
                 let combined = comptime!(UnitShare::Group { unit_bits })
-                    .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
+                    .reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
                 let cell = self.drained::<T, Out, A>(combined);
                 let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
                 if unit_in_group == 0 {
