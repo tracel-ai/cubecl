@@ -12,31 +12,44 @@ use crate::*;
 pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     let in_memory = this.is_memory();
     if comptime!(in_memory) {
-        // A clone holds the same window: reading it reads `this`.
-        let acc = this.clone();
-        let contraction = match &acc.kind() {
-            TileKind::Memory(g) => g.stated_contraction(),
-            TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!("Tile::mm: only a memory window states its contraction")
-            }
-        };
-        let semiring = contraction.semiring;
-        let init_from = this.request_init_from(comptime!(InitFrom::Identity));
-        let define!(Served) = this.element();
-        match comptime!(init_from) {
-            InitFrom::Identity => {}
-            InitFrom::Cell => this.init_identity::<Served>(comptime!(semiring.add())),
-        }
-        this.mma(lhs, rhs);
-        this.request_init_from(comptime!(InitFrom::Cell));
+        mm_into_window(this, lhs, rhs)
     } else {
-        this.reset();
-        this.mma(lhs, rhs);
+        reset_then_mma(this, lhs, rhs)
     }
+}
+
+/// [`mm`] into a memory window: its first contraction seeds it with the semiring's identity,
+/// every later one adds to it.
+#[cube]
+fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    // A clone holds the same window: reading it reads `this`.
+    let acc = this.clone();
+    let contraction = match &acc.kind() {
+        TileKind::Memory(g) => g.stated_contraction(),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::mm: only a memory window states its contraction")
+        }
+    };
+    let semiring = contraction.semiring;
+    let init_from = this.request_init_from(comptime!(InitFrom::Identity));
+    let define!(Served) = this.element();
+    match comptime!(init_from) {
+        InitFrom::Identity => {}
+        InitFrom::Cell => this.init_identity::<Served>(comptime!(semiring.add())),
+    }
+    this.mma(lhs, rhs);
+    this.request_init_from(comptime!(InitFrom::Cell));
+}
+
+/// [`mm`] into a plane-resident accumulator: back to its identity, then contracted into.
+#[cube]
+fn reset_then_mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    this.reset();
+    this.mma(lhs, rhs);
 }
 
 #[cube]
@@ -47,81 +60,73 @@ pub fn dequantized(this: &Tile, operand: &Tile, #[comptime] element: ElemType) -
     if comptime!(!decodes || mma) {
         operand.clone()
     } else {
-        let out = comptime!(this.placement().space.clone());
-        let own = comptime!(operand.placement().space.clone());
-        let define!(Target) = element;
-        match &this.kind() {
-            TileKind::PlanePartition(partition) => {
-                let grid = partition.grid();
-                let fragment = partition.frags.index(0usize).instruction();
-                // A manual-mma sum returned above: this one's fragments are the fragment API's,
-                // which load no deeper than their instruction.
-                match comptime!(Descent::of(
-                    grid,
-                    fragment,
-                    false,
-                    &this.placement(),
-                    &own,
-                    &own
-                )) {
-                    Descent::Here => {
-                        fragment_for::<Target>(operand, &partition.at(0usize, 0usize), &out)
-                    }
-                    Descent::Cells(instruction) => PlanePartition::operand::<Target>(
-                        operand,
-                        this,
-                        instruction,
-                        DeepLoad::Steps,
-                    ),
-                    Descent::Steps(instruction) => match comptime!(instruction) {
-                        Instruction::Cmma => {
-                            let side = comptime!(Side::of(&own, &out));
-                            operand.landed::<Target>(side, &out)
-                        }
-                        Instruction::Mma { .. }
-                        | Instruction::Registers { .. }
-                        | Instruction::Wgmma => panic!(
-                            "Tile::dequantized: a grid that steps its contraction through \
-                             manual-mma fragments holds each region's operand only while it \
-                             contracts; walk the regions and dequantize each one into the \
-                             accumulator's region"
-                        ),
-                    },
-                }
-            }
-            TileKind::PlaneTile(fragment) => fragment_for::<Target>(operand, fragment, &out),
-            TileKind::Memory(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!("Tile::dequantized: an operand is dequantized for the fragments it meets")
-            }
+        decoded_for_fragments(this, operand, element)
+    }
+}
+
+/// [`dequantized`] for an operand the accumulator's fragments read decoded.
+#[cube]
+fn decoded_for_fragments(this: &Tile, operand: &Tile, #[comptime] element: ElemType) -> Tile {
+    let out = comptime!(this.placement().space.clone());
+    let define!(Target) = element;
+    match &this.kind() {
+        TileKind::PlanePartition(partition) => {
+            decoded_for_grid::<Target>(this, operand, partition, &out)
         }
+        TileKind::PlaneTile(fragment) => fragment_for::<Target>(operand, fragment, &out),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::dequantized: an operand is dequantized for the fragments it meets")
+        }
+    }
+}
+
+/// [`dequantized`] for the grid of fragments `partition` that `this` holds.
+#[cube]
+fn decoded_for_grid<T: Numeric>(
+    this: &Tile,
+    operand: &Tile,
+    partition: &PlanePartition,
+    #[comptime] out: &Space,
+) -> Tile {
+    let own = comptime!(operand.placement().space.clone());
+    let grid = partition.grid();
+    let fragment = partition.frags.index(0usize).instruction();
+    // A manual-mma sum returned above: this one's fragments are the fragment API's,
+    // which load no deeper than their instruction.
+    match comptime!(Descent::of(
+        grid,
+        fragment,
+        false,
+        &this.placement(),
+        &own,
+        &own
+    )) {
+        Descent::Here => fragment_for::<T>(operand, &partition.at(0usize, 0usize), out),
+        Descent::Cells(instruction) => {
+            PlanePartition::operand::<T>(operand, this, instruction, DeepLoad::Steps)
+        }
+        Descent::Steps(instruction) => match comptime!(instruction) {
+            Instruction::Cmma => operand.landed::<T>(comptime!(Side::of(&own, out)), out),
+            Instruction::Mma { .. } | Instruction::Registers { .. } | Instruction::Wgmma => {
+                panic!(
+                    "Tile::dequantized: a grid that steps its contraction through \
+                     manual-mma fragments holds each region's operand only while it \
+                     contracts; walk the regions and dequantize each one into the \
+                     accumulator's region"
+                )
+            }
+        },
     }
 }
 
 /// This operand as the fragment the one-fragment `acc`'s leaf loads it into, at `T`.
 #[cube]
 fn fragment_for<T: Numeric>(this: &Tile, acc: &PlaneTile, #[comptime] out: &Space) -> Tile {
-    let own = comptime!(this.placement().space.clone());
-    let side = comptime!(Side::of(&own, out));
-    let ident = comptime!(match side {
-        Side::Lhs => MatrixIdent::A,
-        Side::Rhs => MatrixIdent::B,
-    });
     let fragment = match acc {
-        PlaneTile::Cmma(_) => {
-            let order = this.stage_order();
-            let read = comptime!(FragmentRead::new(side, &own, out, order));
-            let fragment = this.cmma_fragment::<T>(ident, read.clone());
-            PlaneTile::new_Cmma(CmmaData {
-                fragment: unsafe { fragment.downcast_unchecked::<Held>() },
-                ident,
-                layout: read.layout,
-                shape: comptime!((read.m, read.n)),
-                scratch: ComptimeOption::new_None(),
-            })
-        }
+        PlaneTile::Cmma(_) => cmma_fragment_for::<T>(this, out),
         PlaneTile::Mma(_) => panic!(
             "Tile::dequantized: a manual-mma sum decodes its factor as its contraction loads it"
         ),
@@ -134,6 +139,28 @@ fn fragment_for<T: Numeric>(this: &Tile, acc: &PlaneTile, #[comptime] out: &Spac
         TileKind::new_PlaneTile(fragment),
         comptime!(this.placement().clone()),
     )
+}
+
+/// This operand loaded into a cmma fragment at `T`, on the side of the product it fills against
+/// `out`.
+#[cube]
+fn cmma_fragment_for<T: Numeric>(this: &Tile, #[comptime] out: &Space) -> PlaneTile {
+    let own = comptime!(this.placement().space.clone());
+    let side = comptime!(Side::of(&own, out));
+    let ident = comptime!(match side {
+        Side::Lhs => MatrixIdent::A,
+        Side::Rhs => MatrixIdent::B,
+    });
+    let order = this.stage_order();
+    let read = comptime!(FragmentRead::new(side, &own, out, order));
+    let fragment = this.cmma_fragment::<T>(ident, read.clone());
+    PlaneTile::new_Cmma(CmmaData {
+        fragment: unsafe { fragment.downcast_unchecked::<Held>() },
+        ident,
+        layout: read.layout,
+        shape: comptime!((read.m, read.n)),
+        scratch: ComptimeOption::new_None(),
+    })
 }
 
 #[cube]
@@ -163,14 +190,7 @@ fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
 fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
     let stored = reads_codes_as_stored(&*this);
     let mma = contracts_through_mma(&*this);
-    // The manual-mma instruction takes its factors by position.
-    if comptime!(mma) {
-        comptime!(Side::refuse_misplaced(
-            &lhs.placement().space,
-            &rhs.placement().space,
-            &this.placement().space
-        ));
-    }
+    refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
     let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
     let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
     // A manual-mma instruction multiplies two factors of one element, so a packed factor
@@ -183,29 +203,47 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
                 _ => (lhs_read, rhs_read),
             }
         );
+    let (lhs_element, rhs_element) = comptime!(if stored {
+        (lhs.element(), rhs.element())
+    } else {
+        (lhs_read, rhs_read)
+    });
     let define!(Served) = this.element();
-    let define!(Lhs) = comptime!(if stored { lhs.element() } else { lhs_read });
-    let define!(Rhs) = comptime!(if stored { rhs.element() } else { rhs_read });
+    let define!(Lhs) = lhs_element;
+    let define!(Rhs) = rhs_element;
     Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs)
+}
+
+/// Refuses factors out of place for an accumulator contracting through the manual-mma
+/// instruction, which takes its factors by position.
+#[cube]
+fn refuse_misplaced_for_mma(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] mma: bool) {
+    if comptime!(mma) {
+        comptime!(Side::refuse_misplaced(
+            &lhs.placement().space,
+            &rhs.placement().space,
+            &this.placement().space
+        ));
+    }
 }
 
 /// Whether this accumulator's fragments contract through the vendor's fragment API.
 #[cube]
 fn contracts_through_cmma(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::PlaneTile(tile) => {
-            let instruction = tile.instruction();
-            comptime!(instruction == Instruction::Cmma)
-        }
-        TileKind::PlanePartition(partition) => {
-            let instruction = partition.at(0usize, 0usize).instruction();
-            comptime!(instruction == Instruction::Cmma)
-        }
+        TileKind::PlaneTile(tile) => is_cmma(tile.instruction()),
+        TileKind::PlanePartition(partition) => is_cmma(partition.at(0usize, 0usize).instruction()),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// Whether `instruction` is the vendor's fragment API.
+#[cube]
+fn is_cmma(#[comptime] instruction: Instruction) -> comptime_type!(bool) {
+    comptime!(instruction == Instruction::Cmma)
 }
 
 /// Whether this accumulator's fragments contract through the device's manual MMA.
@@ -275,16 +313,7 @@ pub fn accumulating(
     #[comptime] semiring: Semiring,
 ) -> Tile {
     match &this.kind() {
-        TileKind::Memory(g) => {
-            let mut g = g.clone();
-            g.set_contraction(comptime!(WindowContraction { matmul, semiring }));
-            Tile::from_parts(
-                TileKind::new_Memory(g),
-                this.carried_scales().clone(),
-                comptime!(this.placement().clone()),
-                comptime!(this.element()),
-            )
-        }
+        TileKind::Memory(g) => window_accumulating(this, g, matmul, semiring),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
@@ -294,6 +323,24 @@ pub fn accumulating(
              plane-resident accumulator states it when opened (Tile::accumulator)"
         ),
     }
+}
+
+/// [`accumulating`] for the memory window `g` that `this` is.
+#[cube]
+fn window_accumulating(
+    this: &Tile,
+    g: &Memory,
+    #[comptime] matmul: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) -> Tile {
+    let mut g = g.clone();
+    g.set_contraction(comptime!(WindowContraction { matmul, semiring }));
+    Tile::from_parts(
+        TileKind::new_Memory(g),
+        this.carried_scales().clone(),
+        comptime!(this.placement().clone()),
+        comptime!(this.element()),
+    )
 }
 
 #[cube]
@@ -306,64 +353,9 @@ impl PlaneTile {
         #[comptime] out: &Space,
     ) {
         match self {
-            PlaneTile::Cmma(d) => {
-                let (lhs_window, rhs_window) = comptime!(window_layouts(
-                    &lhs.placement().space,
-                    &rhs.placement().space
-                ));
-                let lhs_along_m = read_col_major(lhs, lhs_window);
-                let rhs_along_k = read_col_major(rhs, rhs_window);
-                strided_2d(lhs, rhs, out, lhs_along_m, rhs_along_k);
-                d.mma::<E, EL, ER>(lhs, rhs, out)
-            }
-            PlaneTile::Mma(d) => {
-                // The manual-mma instruction reads registers, where a scaled factor cannot land,
-                // unless the device's block-scaled instruction takes the scales beside the values,
-                // or a fragment deeper than its instruction decodes them into its registers as it
-                // loads, a step at a time out of shared memory
-                // ([`steps`](crate::tile::kind::plane::mma::steps)) or in lane runs out of global
-                // memory ([`lane_runs`](crate::tile::kind::plane::mma::lane_runs)), each of which
-                // says why where it cannot.
-                // A left factor held as a run of accumulators along the contraction is as deep as
-                // the run, one instruction a call ([`accumulators_as_a`]); every other factor
-                // contracts at the leaf the accumulator was opened at.
-                let run = match &lhs.kind() {
-                    TileKind::PlanePartition(_) => comptime!(true),
-                    TileKind::PlaneTile(_)
-                    | TileKind::Memory(_)
-                    | TileKind::TmaGmem(_)
-                    | TileKind::Procedural(_)
-                    | TileKind::Lines(_) => comptime!(false),
-                };
-                let (m, n) = comptime!((d.m, d.n));
-                let k = comptime!(match run {
-                    true => lhs.placement().space.contracted_extent(out),
-                    false => d.k,
-                });
-                let form = comptime!(d.operands.block_scaled());
-                let block_scaled = form.is_some();
-                // An operand already in fragments was held to the instruction as it loaded
-                // (`PlanePartition::operand`), and a fragment no longer states its storage.
-                let (lhs_in_memory, rhs_in_memory) = (lhs.is_memory(), rhs.is_memory());
-                if comptime!(block_scaled && lhs_in_memory) {
-                    assert_block_scaled::<EL>(lhs, form.unwrap(), MatrixIdent::A, m, n, k);
-                }
-                if comptime!(block_scaled && rhs_in_memory) {
-                    assert_block_scaled::<ER>(rhs, form.unwrap(), MatrixIdent::B, m, n, k);
-                }
-                let steps = lane_run_steps::<EL>(m, n, k);
-                if comptime!(!block_scaled && steps == 1) {
-                    lhs.refuse_factor("PlaneTile::Mma");
-                    rhs.refuse_factor("PlaneTile::Mma");
-                }
-                flattened_k(lhs, rhs, out);
-                d.mma::<E, EL, ER>(lhs, rhs, k)
-            }
-            PlaneTile::Wgmma(d) => {
-                lhs.refuse_factor("PlaneTile::Wgmma");
-                rhs.refuse_factor("PlaneTile::Wgmma");
-                d.mma::<E, EL, ER>(lhs, rhs, out)
-            }
+            PlaneTile::Cmma(d) => cmma_mma::<E, EL, ER>(d, lhs, rhs, out),
+            PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out),
+            PlaneTile::Wgmma(d) => wgmma_mma::<E, EL, ER>(d, lhs, rhs, out),
             PlaneTile::Registers(d) => match &lhs.kind() {
                 TileKind::PlaneTile(block) => match block {
                     PlaneTile::Registers(block) => d.mma_block::<E, EL, ER>(block, rhs),
@@ -380,21 +372,137 @@ impl PlaneTile {
                 TileKind::Memory(_)
                 | TileKind::TmaGmem(_)
                 | TileKind::Procedural(_)
-                | TileKind::Lines(_) => {
-                    let rhs_along_k = comptime!(
-                        lhs.placement().space.contains(
-                            rhs.placement()
-                                .space
-                                .dimension_at(rhs.placement().space.rank() - 1)
-                        )
-                    );
-                    // A register block reads its lhs along `k`.
-                    strided_2d(lhs, rhs, out, false, rhs_along_k);
-                    d.mma::<E, EL, ER>(lhs, rhs, out)
-                }
+                | TileKind::Lines(_) => registers_mma_from_memory::<E, EL, ER>(d, lhs, rhs, out),
             },
         }
     }
+}
+
+/// [`PlaneTile::mma`] into a cmma fragment.
+#[cube]
+fn cmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut CmmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    let (lhs_window, rhs_window) = comptime!(window_layouts(
+        &lhs.placement().space,
+        &rhs.placement().space
+    ));
+    let lhs_along_m = read_col_major(lhs, lhs_window);
+    let rhs_along_k = read_col_major(rhs, rhs_window);
+    strided_2d(lhs, rhs, out, lhs_along_m, rhs_along_k);
+    d.mma::<E, EL, ER>(lhs, rhs, out)
+}
+
+/// [`PlaneTile::mma`] into a manual-mma fragment.
+///
+/// The manual-mma instruction reads registers, where a scaled factor cannot land, unless the
+/// device's block-scaled instruction takes the scales beside the values, or a fragment deeper
+/// than its instruction decodes them into its registers as it loads, a step at a time out of
+/// shared memory ([`steps`](crate::tile::kind::plane::mma::steps)) or in lane runs out of global
+/// memory ([`lane_runs`](crate::tile::kind::plane::mma::lane_runs)), each of which says why where
+/// it cannot.
+#[cube]
+fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut MmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    // A left factor held as a run of accumulators along the contraction is as deep as
+    // the run, one instruction a call ([`accumulators_as_a`]); every other factor
+    // contracts at the leaf the accumulator was opened at.
+    let run = match &lhs.kind() {
+        TileKind::PlanePartition(_) => comptime!(true),
+        TileKind::PlaneTile(_)
+        | TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    };
+    let (m, n) = comptime!((d.m, d.n));
+    let k = comptime!(match run {
+        true => lhs.placement().space.contracted_extent(out),
+        false => d.k,
+    });
+    let form = comptime!(d.operands.block_scaled());
+    assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, m, n, k);
+    assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, m, n, k);
+    let steps = lane_run_steps::<EL>(m, n, k);
+    let refuses = comptime!(form.is_none() && steps == 1);
+    refuse_factors_for_mma_where(lhs, rhs, refuses);
+    flattened_k(lhs, rhs, out);
+    d.mma::<E, EL, ER>(lhs, rhs, k)
+}
+
+/// Asserts that `factor` fits the block-scaled instruction `form`, where there is one and
+/// `factor` lies in memory.
+///
+/// An operand already in fragments was held to the instruction as it loaded
+/// (`PlanePartition::operand`), and a fragment no longer states its storage.
+#[cube]
+fn assert_block_scaled_in_memory<F: Numeric>(
+    factor: &Tile,
+    #[comptime] form: Option<BlockScaledOperands>,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+) {
+    let in_memory = factor.is_memory();
+    if comptime!(form.is_some() && in_memory) {
+        assert_block_scaled::<F>(factor, form.unwrap(), ident, m, n, k);
+    }
+}
+
+/// Refuses scaled factors into a manual-mma fragment where `refuses`.
+#[cube]
+fn refuse_factors_for_mma_where(lhs: &Tile, rhs: &Tile, #[comptime] refuses: bool) {
+    if comptime!(refuses) {
+        refuse_factors_for_mma(lhs, rhs)
+    }
+}
+
+/// Refuses scaled factors into a manual-mma fragment.
+#[cube]
+fn refuse_factors_for_mma(lhs: &Tile, rhs: &Tile) {
+    lhs.refuse_factor("PlaneTile::Mma");
+    rhs.refuse_factor("PlaneTile::Mma");
+}
+
+/// [`PlaneTile::mma`] into a plane group's MMA accumulator.
+#[cube]
+fn wgmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut WgmmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    lhs.refuse_factor("PlaneTile::Wgmma");
+    rhs.refuse_factor("PlaneTile::Wgmma");
+    d.mma::<E, EL, ER>(lhs, rhs, out)
+}
+
+/// [`PlaneTile::mma`] into a register block, from factors it does not hold.
+#[cube]
+fn registers_mma_from_memory<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut RegisterData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    let rhs_along_k = comptime!(
+        lhs.placement().space.contains(
+            rhs.placement()
+                .space
+                .dimension_at(rhs.placement().space.rank() - 1)
+        )
+    );
+    // A register block reads its lhs along `k`.
+    strided_2d(lhs, rhs, out, false, rhs_along_k);
+    d.mma::<E, EL, ER>(lhs, rhs, out)
 }
 
 /// Asserts that operands are not gathered and read as one matrix each.
@@ -413,18 +521,9 @@ fn strided_2d(
             Space::merge(&[&lhs.placement().space, &rhs.placement().space]).contracted_extent(out);
         let dimensions = MatrixDimensions::accumulator(out, &lhs.placement().space);
         let cols = dimensions.cols(out);
-        let rhs_matrix = if rhs_along_k {
-            MatrixDimensions::new(&rhs.placement().space, cols, kc)
-        } else {
-            MatrixDimensions::new(&rhs.placement().space, kc, cols)
-        };
         let rows = dimensions.rows(out);
-        let lhs_matrix = if lhs_along_m {
-            MatrixDimensions::new(&lhs.placement().space, kc, rows)
-        } else {
-            MatrixDimensions::new(&lhs.placement().space, rows, kc)
-        };
-        lhs_matrix.is_ok() && rhs_matrix.is_ok()
+        reads_as_matrix(&rhs.placement().space, kc, cols, !rhs_along_k)
+            && reads_as_matrix(&lhs.placement().space, kc, rows, lhs_along_m)
     });
     comptime!(assert!(
         !lhs_gathered && !rhs_gathered && flat,
@@ -435,6 +534,17 @@ fn strided_2d(
         lhs.placement().space,
         rhs.placement().space
     ));
+}
+
+/// Whether `space` reads as one matrix with `kc` contracted against `edge` rows or columns, the
+/// contraction its rows where `k_rows`.
+fn reads_as_matrix(space: &Space, kc: usize, edge: usize, k_rows: bool) -> bool {
+    let matrix = if k_rows {
+        MatrixDimensions::new(space, kc, edge)
+    } else {
+        MatrixDimensions::new(space, edge, kc)
+    };
+    matrix.is_ok()
 }
 
 /// Whether `factor` is read col-major: a col-major cmma fragment, or a staged window laid out as

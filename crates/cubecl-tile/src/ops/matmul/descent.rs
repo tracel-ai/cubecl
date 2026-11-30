@@ -99,35 +99,34 @@ impl Descent {
     fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
         match &acc.kind() {
             TileKind::PlanePartition(p) => {
-                let grid = p.grid();
-                let fragment = p.frags.index(0usize).instruction();
-                let loads_deep = fragment_loads_deep(fragment, lhs.element());
-                comptime!(Descent::of(
-                    grid,
-                    fragment,
-                    loads_deep,
-                    &acc.placement(),
-                    &lhs.placement().space,
-                    &rhs.placement().space
-                ))
+                Self::of_fragments(acc, lhs, rhs, p.grid(), p.frags.index(0usize).instruction())
             }
-            TileKind::PlaneTile(t) => {
-                let fragment = t.instruction();
-                let loads_deep = fragment_loads_deep(fragment, lhs.element());
-                comptime!(Descent::of(
-                    None,
-                    fragment,
-                    loads_deep,
-                    &acc.placement(),
-                    &lhs.placement().space,
-                    &rhs.placement().space
-                ))
-            }
+            TileKind::PlaneTile(t) => Self::of_fragments(acc, lhs, rhs, None, t.instruction()),
             TileKind::Memory(_)
             | TileKind::TmaGmem(_)
             | TileKind::Procedural(_)
             | TileKind::Lines(_) => comptime!(Descent::Here),
         }
+    }
+
+    /// [`Descent::of`] an accumulator of fragments of `fragment`, a grid contracting through
+    /// `grid`'s instruction or `None` where it holds one.
+    fn of_fragments(
+        acc: &Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] grid: Option<Instruction>,
+        #[comptime] fragment: Instruction,
+    ) -> comptime_type!(Descent) {
+        let loads_deep = fragment_loads_deep(fragment, lhs.element());
+        comptime!(Descent::of(
+            grid,
+            fragment,
+            loads_deep,
+            &acc.placement(),
+            &lhs.placement().space,
+            &rhs.placement().space
+        ))
     }
 
     /// The leaf contraction `acc += lhs · rhs`, dispatched on the accumulator's form.
@@ -219,25 +218,43 @@ impl Descent {
         match tile_kind {
             TileKind::PlaneTile(t) => t.mma::<E, Lhs, Rhs>(lhs, rhs, &space),
             TileKind::PlanePartition(p) => {
-                let mut t = p.at(0usize, 0usize);
-                t.mma::<E, Lhs, Rhs>(lhs, rhs, &space)
+                Self::into_first_fragment::<E, Lhs, Rhs>(&*p, lhs, rhs, &space)
             }
-            TileKind::Memory(g) => {
-                let contraction = g.stated_contraction();
-                memory::contract::<E, Lhs, Rhs>(
-                    g,
-                    lhs,
-                    rhs,
-                    &space,
-                    contraction.matmul,
-                    contraction.semiring,
-                )
-            }
+            TileKind::Memory(g) => Self::into_window::<E, Lhs, Rhs>(g, lhs, rhs, &space),
             TileKind::TmaGmem(_) => panic!("mma: a tma source is not an accumulator sink"),
             TileKind::Procedural(_) | TileKind::Lines(_) => {
                 panic!("mma: a procedural tile and the plane's units are not an accumulator sink")
             }
         }
+    }
+
+    /// [`Descent::Here`] into the one fragment the grid `p` holds.
+    fn into_first_fragment<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        p: &PlanePartition,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] space: &Space,
+    ) {
+        let mut t = p.at(0usize, 0usize);
+        t.mma::<E, Lhs, Rhs>(lhs, rhs, space)
+    }
+
+    /// [`Descent::Here`] into the memory window `g`, contracted as it states.
+    fn into_window<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        g: &mut Memory,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] space: &Space,
+    ) {
+        let contraction = g.stated_contraction();
+        memory::contract::<E, Lhs, Rhs>(
+            g,
+            lhs,
+            rhs,
+            space,
+            contraction.matmul,
+            contraction.semiring,
+        )
     }
 }
 
