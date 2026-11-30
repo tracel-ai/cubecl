@@ -10,7 +10,7 @@ use crate::*;
 impl Memory {
     /// `self[i, s] = self[i, s] · scale + bias[i, s]` over this window over `space`, `dimension`
     /// its innermost.
-    pub(crate) fn scale_add_along<E: Float>(
+    pub fn scale_add_along<E: Float>(
         &mut self,
         scale: E,
         bias: &Procedural,
@@ -41,7 +41,7 @@ impl Memory {
 
     /// `self[i, s] = self[i, s] · exp(bias[i, s])` over this window over `space`, `dimension`
     /// its innermost ([`DimensionSlices::mul_exp`]).
-    pub(crate) fn mul_exp_along<E: Float>(
+    pub fn mul_exp_along<E: Float>(
         &mut self,
         bias: &Procedural,
         #[comptime] space: &Space,
@@ -74,7 +74,7 @@ impl Memory {
 
     /// Each slice's max over this window over `space`, `dimension` its innermost, starting from
     /// `seed`'s.
-    pub(crate) fn maxima_along<E: Float>(
+    pub fn maxima_along<E: Float>(
         &self,
         seed: &Array<E>,
         #[comptime] space: &Space,
@@ -105,7 +105,7 @@ impl Memory {
 
     /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])` over this window over `space`,
     /// `dimension` its innermost ([`DimensionSlices::exp2_scaled_minus_cell`]).
-    pub(crate) fn exp2_scaled_minus_along<E: Float>(
+    pub fn exp2_scaled_minus_along<E: Float>(
         &mut self,
         scale: E,
         offsets: &Array<E>,
@@ -141,7 +141,7 @@ impl Memory {
     }
 
     /// Each slice's sum over this window over `space`, `dimension` its innermost.
-    pub(crate) fn sums_along<E: Float>(
+    pub fn sums_along<E: Float>(
         &self,
         #[comptime] space: &Space,
         #[comptime] dimension: Dimension,
@@ -170,7 +170,7 @@ impl Memory {
     }
 
     /// `self[i, s] *= factors[i]` over this window over `space`, `dimension` its innermost.
-    pub(crate) fn mul_along<E: Float>(
+    pub fn mul_along<E: Float>(
         &mut self,
         factors: &Array<E>,
         #[comptime] space: &Space,
@@ -190,7 +190,7 @@ impl Memory {
 
     /// `self[c] = exp(self[c] · scale + bias[c] − logsumexp[c])` over this window over `space`,
     /// `logsumexp` the cells of a tile it broadcasts over ([`DimensionSlices::probabilities`]).
-    pub(crate) fn probabilities_along<E: Float>(
+    pub fn probabilities_along<E: Float>(
         &mut self,
         scale: E,
         bias: &Procedural,
@@ -233,7 +233,7 @@ impl Memory {
     /// `self[c] = probabilities[c] · (self[c] − delta[c])` over this window and `probabilities`,
     /// both over `space`, `delta` the cells of a tile they broadcast over
     /// ([`DimensionSlices::softmax_gradient`]).
-    pub(crate) fn softmax_gradient_along<E: Float>(
+    pub fn softmax_gradient_along<E: Float>(
         &mut self,
         probabilities: &Memory,
         delta: &Array<E>,
@@ -278,7 +278,7 @@ impl Memory {
 
     /// The `count` cells of this window in order, every unit of its holder reading them all: a
     /// window holding one value a slice of something else, as the rows of a softmax.
-    pub(crate) fn cells<E: Float>(&self, #[comptime] count: usize) -> Array<E> {
+    pub fn cells<E: Float>(&self, #[comptime] count: usize) -> Array<E> {
         let width = comptime!(self.store.vector_size);
         comptime!(assert!(
             width == 1,
@@ -296,7 +296,7 @@ impl Memory {
 
     /// Write `values` over the `count` cells of this window, held by `holder`: every unit writes
     /// its own window, and a plane's first unit the plane's.
-    pub(crate) fn set_cells<E: Float>(
+    pub fn set_cells<E: Float>(
         &mut self,
         values: &Array<E>,
         #[comptime] count: usize,

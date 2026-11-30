@@ -243,7 +243,7 @@ impl Memory {
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
     // The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
     #[allow(clippy::needless_range_loop)]
-    pub(crate) fn global(operand: GlobalOperand) -> Memory {
+    pub fn global(operand: GlobalOperand) -> Memory {
         let backing = operand.backing;
         let geometry = operand.geometry;
         let paging = operand.paging;

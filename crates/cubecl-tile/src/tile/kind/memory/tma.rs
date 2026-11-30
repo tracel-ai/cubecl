@@ -17,31 +17,31 @@ use crate::*;
 /// since the engine lands bytes as they lie and decodes nothing.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct TmaData {
+pub struct TmaData {
     /// The tensor map, at the element it holds.
     map: Raw<TiledMap>,
     /// Where a position in the operand's space lands in the map.
     layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
     pos: CoordsDyn,
-    pub(crate) bound: CoordsDyn,
+    pub bound: CoordsDyn,
     /// The launch's cube size, `0` when unknown ([`TileSpec::units`](crate::TileSpec)).
     #[cube(comptime)]
-    pub(crate) units: usize,
+    pub units: usize,
     /// How the values sit in the cells the descriptor moves.
     #[cube(comptime)]
-    pub(crate) packing: Packing,
+    pub packing: Packing,
     /// The cells a line of a stage it fills holds ([`TileTensorLaunch::served_wide`]).
     #[cube(comptime)]
-    pub(crate) width: usize,
+    pub width: usize,
     /// How the operand's dimensions lie in what the descriptor moves: direct, or a gather's,
     /// whose stage is the compacted window it reads
     /// ([`TileTensorLaunch::tensor_map_with_coordinates_through`]).
     #[cube(comptime)]
-    pub(crate) projection: Projection,
+    pub projection: Projection,
     /// Whether a box may be stored into the map: one served from a `TileTensor` taken by `&` is
     /// read-only ([`READ_ONLY`]).
     #[cube(comptime)]
-    pub(crate) writable: bool,
+    writable: bool,
 }
 
 #[cube]
@@ -49,7 +49,7 @@ impl TmaData {
     /// Wrap a TMA tensor `map`, `layout` landing a position in it, as a `TmaGmem` tile payload,
     /// positioned at the origin.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_tensor_map<T: Numeric>(
+    pub fn from_tensor_map<T: Numeric>(
         map: TensorMap<T, Tiled>,
         layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
         #[comptime] rank: usize,
@@ -80,7 +80,7 @@ impl TmaData {
 
     /// Issue the `tensor_map_load` into `dst` on `barrier` without arriving or waiting; who issues
     /// it, and when, is the TMA engine's ([`issue_box`](crate::stage::issue_box)).
-    pub(crate) fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
+    pub fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
         // A box lands its rows dense, swizzled by the descriptor where the stage keeps them
         // swizzled; the launch built the descriptor off the same answer
         // (`StageStorage::tma_swizzle`).
@@ -110,7 +110,7 @@ impl TmaData {
     /// and meets the others on a cube barrier, then one unit issues the store and waits until the
     /// engine has read `src`, and the cube meets again, so no unit writes `src` before the engine
     /// is done with it. What lies past the tensor is not written: the descriptor clips the box.
-    pub(crate) fn store_from<T: Numeric>(&self, src: &Memory) {
+    pub fn store_from<T: Numeric>(&self, src: &Memory) {
         comptime!(assert!(self.writable, "TmaData::store_from: {READ_ONLY}"));
         comptime!(assert!(
             src.address == AddressSpace::Shared,
@@ -145,7 +145,7 @@ impl TmaData {
     /// Window down to `step`: advance the global box origin by each dimension's tile offset.
     // The layout is `Copy`, but its expand is an `Arc` that the expansion moves: clone it.
     #[allow(clippy::clone_on_copy)]
-    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
         let mut pos = CoordsDyn::new();
 
         #[unroll]

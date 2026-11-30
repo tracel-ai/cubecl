@@ -70,26 +70,26 @@ pub fn view_mut<T: Numeric, W: Size>(this: &mut Tile) -> ViewMut<'_, Vector<T, W
 #[cube]
 impl Memory {
     /// State what the accumulation being lowered starts from.
-    pub(crate) fn set_init_from(&mut self, #[comptime] init_from: InitFrom) {
+    pub fn set_init_from(&mut self, #[comptime] init_from: InitFrom) {
         comptime!({
             self.init_from = init_from;
         });
     }
 
     /// State how a contraction into this window runs.
-    pub(crate) fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
+    pub fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
         comptime!({
             self.contraction = Some(contraction);
         });
     }
 
     /// Zero this window; a checked window skips cells past the logical bound.
-    pub(crate) fn zero<T: Numeric>(&mut self) {
+    pub fn zero<T: Numeric>(&mut self) {
         self.init::<T>(T::from_int(0));
     }
 
     /// Initialize this window with `val`; a checked window skips cells past the logical bound.
-    pub(crate) fn init<T: Numeric>(&mut self, val: T) {
+    pub fn init<T: Numeric>(&mut self, val: T) {
         let size!(W) = comptime!(self.store.vector_size);
         let mut d = self.flat_mut::<T, W>();
         let total = d.shape();
@@ -102,7 +102,7 @@ impl Memory {
     /// a word. Staged as words, a packed operand takes a fraction of the shared memory its values
     /// would; a field as wide as its word takes the same either way, so it is staged decoded, as
     /// the values a reader asks for, which a matrix fragment can load where words it cannot.
-    pub(crate) fn stage_element(&self) -> comptime_type!(StageElement) {
+    pub fn stage_element(&self) -> comptime_type!(StageElement) {
         comptime!(match self.store.packing {
             Packing::Plain | Packing::Words { .. } => StageElement::Served,
             Packing::Packed { field } if field.per_word() == 1 => StageElement::Decoded,
@@ -111,12 +111,12 @@ impl Memory {
     }
 
     /// How this store's values sit in memory, as stated at construction.
-    pub(crate) fn packing(&self) -> comptime_type!(Packing) {
+    pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(self.store.packing)
     }
 
     /// This buffer's byte length: the transaction count a TMA fill into it lands.
-    pub(crate) fn size_bytes<T: Numeric>(&self) -> u32 {
+    pub fn size_bytes<T: Numeric>(&self) -> u32 {
         let wp = comptime!(self.store.packing.physical(self.store.vector_size) as u32);
         match comptime!(self.store.packing) {
             Packing::Plain | Packing::Words { .. } => {
@@ -129,7 +129,7 @@ impl Memory {
     }
 
     /// The base layout: a `[grid…, tile…]` split (`levels > 0`) or plain strided (`levels = 0`).
-    pub(crate) fn base(&self) -> BufferLayout {
+    pub fn base(&self) -> BufferLayout {
         self.layout.clone()
     }
 
@@ -188,7 +188,7 @@ impl Memory {
     }
 
     /// The backing as a [`View`] addressed by `layout`: the read path.
-    pub(crate) fn read_view<T: Numeric, W: Size>(
+    pub fn read_view<T: Numeric, W: Size>(
         &self,
         layout: BufferLayout,
     ) -> View<'_, Vector<T, W>, CoordsDyn> {
@@ -245,7 +245,7 @@ impl Memory {
     }
 
     /// [`window_view`](Memory::window_view) at the storage element `I`, grouped `WP` wide.
-    pub(crate) fn window_view_storage<I: Numeric, WP: Size>(
+    pub fn window_view_storage<I: Numeric, WP: Size>(
         &self,
         #[comptime] guard: Guard,
     ) -> View<'_, Vector<I, WP>, CoordsDyn> {
@@ -324,7 +324,7 @@ impl Memory {
     }
 
     /// The mutable twin of [`lines_storage`](Memory::lines_storage).
-    pub(crate) fn lines_storage_mut<I: Numeric, W: Size>(&mut self) -> &mut [Vector<I, W>] {
+    pub fn lines_storage_mut<I: Numeric, W: Size>(&mut self) -> &mut [Vector<I, W>] {
         self.store
             .buffer_mut::<I>()
             .as_vectorized_mut()
@@ -332,7 +332,7 @@ impl Memory {
     }
 
     /// The buffer from the window origin on, rows stepping by [`row_stride`](Memory::row_stride).
-    pub(crate) fn window_slice<T: Numeric>(&self) -> &[T] {
+    pub fn window_slice<T: Numeric>(&self) -> &[T] {
         let offset = self.window_offset();
         self.store
             .buffer::<T>()
@@ -340,7 +340,7 @@ impl Memory {
     }
 
     /// The mutable twin of [`window_slice`](Memory::window_slice).
-    pub(crate) fn window_slice_mut<T: Numeric>(&mut self) -> &mut [T] {
+    pub fn window_slice_mut<T: Numeric>(&mut self) -> &mut [T] {
         let offset = self.window_offset();
         let end = self.store.buffer::<T>().len();
         self.store.buffer_mut::<T>().slice_mut(offset, end)
@@ -393,7 +393,7 @@ impl Memory {
     /// Scalar stride between matrix rows, `row` the coordinate a direct window's rows step along:
     /// its axis in an untiled store, its innermost carrier in a tiled one. A gathered window steps
     /// along its second-to-last axis.
-    pub(crate) fn row_stride_at(&self, #[comptime] row: usize) -> u32 {
+    pub fn row_stride_at(&self, #[comptime] row: usize) -> u32 {
         let rank = comptime!(self.layout.projection.physical_rank());
         let row = comptime!({
             let positional = &self.layout.projection;
@@ -417,7 +417,7 @@ impl Memory {
     /// read with no overhang to mask, and every dimension of `space` but the last two a single cell. The second-to-last dimension
     /// then steps through the rows by [`row_stride_at`](Memory::row_stride_at) and the last through
     /// a row's cells, so a cell lies its row times the stride plus its column past the first.
-    pub(crate) fn rows_step_by_stride(&self, #[comptime] space: &Space) -> comptime_type!(bool) {
+    pub fn rows_step_by_stride(&self, #[comptime] space: &Space) -> comptime_type!(bool) {
         comptime!({
             let rank = space.rank();
             self.access.storage == WindowStorage::Stored(Storage::Strided)
@@ -435,7 +435,7 @@ impl Memory {
     }
 
     /// Re-view this buffer through `layout` as a [`Masked`] carrying its own mask flag.
-    pub(crate) fn masked<T: Numeric, W: Size, C: Coordinates, L: TileLayout<C>>(
+    pub fn masked<T: Numeric, W: Size, C: Coordinates, L: TileLayout<C>>(
         &self,
         layout: L,
         #[comptime] guard: Guard,
@@ -456,7 +456,7 @@ impl Memory {
     /// operand's window names ([`Boundary::Identity`]), or zero where it names none. A stage
     /// filled through the registers reads its source this way too, so it holds what a read of
     /// the operand would.
-    pub(crate) fn edged<'b, T: Numeric, W: Size, C: Coordinates + 'b>(
+    pub fn edged<'b, T: Numeric, W: Size, C: Coordinates + 'b>(
         &self,
         view: View<'b, Vector<T, W>, C>,
         #[comptime] check: bool,
@@ -484,7 +484,7 @@ impl Memory {
     }
 
     /// The mutable twin of [`masked`](Memory::masked).
-    pub(crate) fn masked_mut<T: Numeric, W: Size, C: Coordinates, L: TileLayout<C>>(
+    pub fn masked_mut<T: Numeric, W: Size, C: Coordinates, L: TileLayout<C>>(
         &mut self,
         layout: L,
     ) -> MaskedMut<'_, Vector<T, W>, C> {
@@ -500,7 +500,7 @@ impl Memory {
     }
 
     /// Re-view this buffer as a flat 1-D [`FlatView`] over its [`Window`] extent.
-    pub(crate) fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
+    pub fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
         comptime!(self.projection.refuse_backward("Memory::flat"));
         self.edged::<T, W, Coords1d>(
             self.window_view::<T, W>(comptime!(Guard::Checked))
@@ -510,7 +510,7 @@ impl Memory {
     }
 
     /// [`flat`](Memory::flat) unpacked through [`Packing`]; `WP` is the physical line.
-    pub(crate) fn flat_unpacked<T: Numeric, WP: Size, W: Size>(
+    pub fn flat_unpacked<T: Numeric, WP: Size, W: Size>(
         &self,
     ) -> FlatView<'_, Vector<T, W>> {
         self.unpacked::<T, WP, W, Coords1d, FlatLayout>(
@@ -521,7 +521,7 @@ impl Memory {
 
     /// [`masked`](Memory::masked) unpacked through [`Packing`].
     /// `WP` is the physical line, `W` the served one.
-    pub(crate) fn unpacked<
+    pub fn unpacked<
         T: Numeric,
         WP: Size,
         W: Size,
@@ -549,7 +549,7 @@ impl Memory {
     }
 
     /// [`unpacked`](Memory::unpacked) with the physical line taken from this store's [`Packing`].
-    pub(crate) fn packed<T: Numeric, W: Size, C: Coordinates + 'static, L: TileLayout<C>>(
+    pub fn packed<T: Numeric, W: Size, C: Coordinates + 'static, L: TileLayout<C>>(
         &self,
         layout: L,
         #[comptime] guard: Guard,
@@ -570,7 +570,7 @@ impl Memory {
     }
 
     /// The raw words of a packed store over the tile's whole logical box.
-    pub(crate) fn nd_words<WP: Size>(
+    pub fn nd_words<WP: Size>(
         &self,
         layout: ProjectionInKernel,
         #[comptime] guard: Guard,
@@ -580,7 +580,7 @@ impl Memory {
 
     /// [`nd_words`](Memory::nd_words) read as `I`, an element a caller binds to `u32` at
     /// expansion: what a register fetch holds a packed load in, its registers typed by the walk.
-    pub(crate) fn nd_words_as<I: Numeric, WP: Size>(
+    pub fn nd_words_as<I: Numeric, WP: Size>(
         &self,
         layout: ProjectionInKernel,
         #[comptime] guard: Guard,
@@ -598,7 +598,7 @@ impl Memory {
 
     /// The mutable twin of [`nd_words`](Memory::nd_words): a packed store's raw words, each written
     /// whole by a writer that packed every field of it.
-    pub(crate) fn nd_words_mut<WP: Size>(
+    pub fn nd_words_mut<WP: Size>(
         &mut self,
         layout: ProjectionInKernel,
     ) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
@@ -617,14 +617,14 @@ impl Memory {
     /// The identity step over this window's physical box, for callers that evaluate the map
     /// themselves. It masks against the physical box only: the caller owes in-range logical
     /// coordinates.
-    pub(crate) fn physical_box(&self) -> CompactionStep {
+    pub fn physical_box(&self) -> CompactionStep {
         comptime!(self.projection.refuse_backward("Memory::physical_box"));
         let rank = comptime!(self.projection.physical_rank());
         CompactionStep::new(self.window.extent.clone(), comptime!(vec![1; rank]))
     }
 
     /// The `i`-th batch matrix of this window over `dimensions`, through the operand's mapping.
-    pub(crate) fn batch_matrix(
+    pub fn batch_matrix(
         &self,
         #[comptime] space: &Space,
         #[comptime] dimensions: MatrixDimensions,
@@ -646,7 +646,7 @@ impl Memory {
     }
 
     /// This window's whole logical box as a `rows x cols` matrix, through the operand's mapping.
-    pub(crate) fn whole_matrix(
+    pub fn whole_matrix(
         &self,
         #[comptime] space: &Space,
         #[comptime] rows: usize,
@@ -666,7 +666,7 @@ impl Memory {
 
     /// The operand's [`Projection`] applied to this window's logical box: the N-D read surface,
     /// each dimension counted in this memory's loads ([`vector_tile`](Memory::vector_tile)).
-    pub(crate) fn dimension_projection(&self, #[comptime] space: &Space) -> ProjectionInKernel {
+    pub fn dimension_projection(&self, #[comptime] space: &Space) -> ProjectionInKernel {
         let load = self.vector_tile(space);
         ProjectionInKernel::new(
             Coords::constant(comptime!(load.counts(space))),
@@ -678,7 +678,7 @@ impl Memory {
     }
 
     /// The mutable twin of [`flat`](Memory::flat).
-    pub(crate) fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
+    pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
         comptime!(self.projection.refuse_backward("Memory::flat_mut"));
         if comptime!(!self.store.packing.as_stored()) {
             panic!("Tile::flat_mut: writing a packed tile requires repacking")
@@ -693,7 +693,7 @@ impl Memory {
     }
 
     /// The `i`-th batch matrix as a writable 2-D view.
-    pub(crate) fn matrix_mut<T: Numeric, W: Size>(
+    pub fn matrix_mut<T: Numeric, W: Size>(
         &mut self,
         i: usize,
         #[comptime] dimensions: MatrixDimensions,
@@ -709,7 +709,7 @@ impl Memory {
     }
 
     /// The [`AccumulateView`] over batch matrix `i`, carrying its share, [`Monoid`] and init.
-    pub(crate) fn matrix_accumulate<T: Numeric, W: Size>(
+    pub fn matrix_accumulate<T: Numeric, W: Size>(
         &mut self,
         i: usize,
         #[comptime] dimensions: MatrixDimensions,
@@ -731,7 +731,7 @@ impl Memory {
     }
 
     /// The [`AccumulateView`] over flat elements.
-    pub(crate) fn flat_accumulate<T: Numeric, W: Size>(
+    pub fn flat_accumulate<T: Numeric, W: Size>(
         &mut self,
         #[comptime] monoid: Monoid,
     ) -> AccumulateView<'_, T, W, Coords1d> {
@@ -759,7 +759,7 @@ impl Memory {
     }
 
     /// Window down to the region `step` names, re-boxing the same buffer; `bound` carries through.
-    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> Memory {
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> Memory {
         let rank = comptime!(self.projection.physical_rank());
         let (origin, extent, advances, map) = if comptime!(self.projection.is_direct()) {
             self.direct_descent(step, space)
@@ -971,7 +971,7 @@ impl Memory {
 
     /// This store taking its pages from `entry` where a cut names its cell
     /// ([`Tile::with_page_entry`]).
-    pub(crate) fn with_page_entry(&self, entry: &PageEntry) -> Memory {
+    pub fn with_page_entry(&self, entry: &PageEntry) -> Memory {
         self.relaid(
             self.layout.with_page_entry(entry),
             self.window.clone(),
@@ -1017,7 +1017,7 @@ impl Memory {
 
     /// This window filled by the units of `holder` where they are fewer than the ones that fill
     /// its buffer: a plane's window of a buffer the cube fills is the plane's to fill.
-    pub(crate) fn filled_by(&self, #[comptime] holder: ComputeScope) -> Memory {
+    pub fn filled_by(&self, #[comptime] holder: ComputeScope) -> Memory {
         let fill = comptime!(self.access.copy.clone().held_by(holder));
         self.moved_to(
             self.window.clone(),
@@ -1039,7 +1039,7 @@ impl Memory {
     /// dimension is one axis of the buffer, which the storage tiling of the others leaves whole, so
     /// the window moves by its stride.
     #[allow(dead_code)] // Reached through its expand, from [`Tile::indexed_at`](crate::Tile::indexed_at).
-    pub(crate) fn placed_at(&self, #[comptime] dimension: Dimension, coord: u32) -> Memory {
+    pub fn placed_at(&self, #[comptime] dimension: Dimension, coord: u32) -> Memory {
         let proj = comptime!(self.projection.clone());
         let rank = proj.physical_rank();
         let at = comptime!(
@@ -1091,7 +1091,7 @@ impl Memory {
 
     /// This window placed at element `from` on `dimension`, reading up to `until` (zero past it). A
     /// `from` known at expansion to be 0 keeps the window's pages.
-    pub(crate) fn within(
+    pub fn within(
         &self,
         #[comptime] dimension: Dimension,
         from: usize,

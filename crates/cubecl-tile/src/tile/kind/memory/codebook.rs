@@ -10,7 +10,7 @@ use cubecl_std::tensor::layout::CoordsDyn;
 use crate::*;
 
 /// A table as the values read it.
-pub(crate) trait CodebookRead {
+trait CodebookRead {
     /// The table's entry at `index`, widened to `f32`.
     fn entry(&self, scope: &Scope, index: NativeExpand<u32>) -> NativeExpand<f32>;
 }
@@ -49,35 +49,35 @@ fn look_up<T: Numeric, V: Size>(codebook: &Codebook, indices: Vector<T, V>) -> V
 
 /// The table these values index, if any. Empty is values that are numbers.
 #[derive(Clone)]
-pub(crate) struct Codebook;
+pub struct Codebook;
 
 #[derive(Clone, Default)]
-pub(crate) struct CodebookExpand {
+pub struct CodebookExpand {
     table: Option<Arc<dyn CodebookRead>>,
 }
 
 impl Codebook {
     /// No table: what every operand carries until [`Tile::lookup`](crate::Tile::lookup).
-    pub(crate) fn none() -> Codebook {
+    pub fn none() -> Codebook {
         unexpanded!()
     }
 
     /// The entry the stored `index` names.
-    pub(crate) fn entry(&self, _index: u32) -> f32 {
+    pub fn entry(&self, _index: u32) -> f32 {
         unexpanded!()
     }
 
     /// Every value of `indices` replaced by its entry; unchanged when there is no table.
-    pub(crate) fn entries<T: Numeric, V: Size>(&self, _indices: Vector<T, V>) -> Vector<T, V> {
+    pub fn entries<T: Numeric, V: Size>(&self, _indices: Vector<T, V>) -> Vector<T, V> {
         unexpanded!()
     }
 
     /// Whether these values index a table at all.
-    pub(crate) fn present(&self) -> comptime_type!(bool) {
+    pub fn present(&self) -> comptime_type!(bool) {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_none(_scope: &Scope) -> CodebookExpand {
+    pub fn __expand_none(_scope: &Scope) -> CodebookExpand {
         CodebookExpand::default()
     }
 }
@@ -86,22 +86,22 @@ impl CodebookExpand {
     /// A codebook reading `table`.
     // Expand-time data, held by one thread: `Arc` as the erased tensors hold theirs.
     #[allow(clippy::arc_with_non_send_sync)]
-    pub(crate) fn of(table: &TileExpand) -> Self {
+    pub fn of(table: &TileExpand) -> Self {
         CodebookExpand {
             table: Some(Arc::new(table.clone())),
         }
     }
 
     /// Whether these values index a table at all.
-    pub(crate) fn present(&self) -> bool {
+    pub fn present(&self) -> bool {
         self.table.is_some()
     }
 
-    pub(crate) fn __expand_present_method(&self, _scope: &Scope) -> bool {
+    pub fn __expand_present_method(&self, _scope: &Scope) -> bool {
         self.present()
     }
 
-    pub(crate) fn __expand_entries_method<T: Numeric, V: Size>(
+    pub fn __expand_entries_method<T: Numeric, V: Size>(
         &self,
         scope: &Scope,
         indices: NativeExpand<Vector<T, V>>,
@@ -112,7 +112,7 @@ impl CodebookExpand {
         }
     }
 
-    pub(crate) fn __expand_entry_method(
+    pub fn __expand_entry_method(
         &self,
         scope: &Scope,
         index: NativeExpand<u32>,

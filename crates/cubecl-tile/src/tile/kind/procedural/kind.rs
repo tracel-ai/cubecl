@@ -451,7 +451,7 @@ impl Procedural {
 impl ProceduralExpand {
     /// Whether this source is `identity` everywhere, and says so.
     pub(crate) fn states(&self, identity: Identity) -> bool {
-        self.recipe.identity == Some(identity)
+        self.recipe.identity() == Some(identity)
     }
 
     pub fn __expand_normalized_method(
