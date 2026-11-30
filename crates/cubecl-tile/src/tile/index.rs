@@ -41,7 +41,9 @@ impl Indexing {
             Indexing::Coordinate(dimension) | Indexing::Run(dimension) => *dimension,
         }
     }
+}
 
+impl Indexing {
     /// What an operand of `values` owes an index keyed by `keys`, checked as the table is bound.
     ///
     /// # Errors

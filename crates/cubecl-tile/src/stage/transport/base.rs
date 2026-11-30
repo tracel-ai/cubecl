@@ -78,7 +78,9 @@ impl TransportKind {
         }
         kind
     }
+}
 
+impl TransportKind {
     /// Why an engine moving memory to memory cannot move `src`'s lines into `dst` by this
     /// transport, `None` where it can or where no such engine moves them. Such an engine, as the
     /// copy engine, moves a source line's bytes to one destination line, by address, without a

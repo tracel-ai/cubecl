@@ -39,25 +39,10 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
         }
     }
 
-    /// The value at `pos`, or past the overhang the fill: the one given, or zero.
-    fn read_masked(&self, pos: C) -> T {
-        if comptime!(self.fill.is_some()) {
-            self.view.read_masked(pos, self.fill.unwrap())
-        } else {
-            self.view.read_checked(pos)
-        }
-    }
-
     /// The value at `pos`, untested: the reader proved it in bounds, so reading past them is out
     /// of bounds, not masked.
     pub fn read_unchecked(&self, pos: C) -> T {
         self.view.read_unchecked(pos)
-    }
-
-    /// Whether the launch proved every access in bounds, so a read tests nothing and an address is
-    /// the value's.
-    pub(crate) fn reads_unmasked(&self) -> comptime_type!(bool) {
-        comptime!(!self.check)
     }
 
     /// Whether `pos` lands on real data; always `true` when `check` is `false`.
@@ -69,6 +54,28 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
         }
     }
 
+    pub fn shape(&self) -> C {
+        self.view.shape()
+    }
+}
+
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
+    /// The value at `pos`, or past the overhang the fill: the one given, or zero.
+    fn read_masked(&self, pos: C) -> T {
+        if comptime!(self.fill.is_some()) {
+            self.view.read_masked(pos, self.fill.unwrap())
+        } else {
+            self.view.read_checked(pos)
+        }
+    }
+
+    /// Whether the launch proved every access in bounds, so a read tests nothing and an address is
+    /// the value's.
+    pub(crate) fn reads_unmasked(&self) -> comptime_type!(bool) {
+        comptime!(!self.check)
+    }
+
     /// Whether the non-empty box at `pos` with `extent` is wholly in bounds.
     pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         if comptime!(self.check) {
@@ -76,10 +83,6 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
         } else {
             true.runtime()
         }
-    }
-
-    pub fn shape(&self) -> C {
-        self.view.shape()
     }
 }
 
@@ -160,6 +163,13 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
         }
     }
 
+    pub fn shape(&self) -> C {
+        self.view.shape()
+    }
+}
+
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
     /// Mutable counterpart to [`Masked::block_in_bounds`].
     pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         if comptime!(self.check) {
@@ -167,10 +177,6 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
         } else {
             true.runtime()
         }
-    }
-
-    pub fn shape(&self) -> C {
-        self.view.shape()
     }
 }
 

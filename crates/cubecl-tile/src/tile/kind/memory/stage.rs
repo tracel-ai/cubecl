@@ -505,6 +505,38 @@ impl StageForm {
         }
     }
 
+    /// Where each line of a block row is kept.
+    pub fn rows(&self) -> &RowArrangement {
+        &self.rows
+    }
+
+    /// The buffer's rank: how many physical axes its layout addresses.
+    pub fn physical_rank(&self) -> usize {
+        self.projection.physical_rank()
+    }
+
+    pub fn cells(&self) -> usize {
+        self.pitched().iter().product()
+    }
+
+    /// Lines a dense stage over `space` holds, its rows' padding among them: the count of the
+    /// form [`dense`](Self::dense) builds, without the projections it addresses its lines
+    /// through, which a stage's size never reads.
+    pub fn dense_cells(
+        space: &Space,
+        vector_size: usize,
+        stage: &StageStorage,
+        line: LineBytes,
+    ) -> usize {
+        let (extents, rows, _, innermost) =
+            StageForm::dense_layout(space, vector_size, stage, line);
+        StageForm::pitched_over(&extents, &rows, innermost)
+            .iter()
+            .product()
+    }
+}
+
+impl StageForm {
     /// The compacted row-major window a gathered operand stages into ([`Compaction`]).
     fn gathered(
         space: &Space,
@@ -551,20 +583,6 @@ impl StageForm {
             .collect()
     }
 
-    /// Where each line of a block row is kept.
-    pub fn rows(&self) -> &RowArrangement {
-        &self.rows
-    }
-
-    /// The buffer's rank: how many physical axes its layout addresses.
-    pub fn physical_rank(&self) -> usize {
-        self.projection.physical_rank()
-    }
-
-    pub fn cells(&self) -> usize {
-        self.pitched().iter().product()
-    }
-
     /// Strides over [`extents`](StageForm::extents) laid down in the buffer's order, the
     /// innermost axis last, rows pitched past their padding: row-major in the source's order.
     fn strides(&self) -> Vec<usize> {
@@ -589,22 +607,6 @@ impl StageForm {
             .filter(|&axis| axis != innermost)
             .chain([innermost])
             .collect()
-    }
-
-    /// Lines a dense stage over `space` holds, its rows' padding among them: the count of the
-    /// form [`dense`](Self::dense) builds, without the projections it addresses its lines
-    /// through, which a stage's size never reads.
-    pub fn dense_cells(
-        space: &Space,
-        vector_size: usize,
-        stage: &StageStorage,
-        line: LineBytes,
-    ) -> usize {
-        let (extents, rows, _, innermost) =
-            StageForm::dense_layout(space, vector_size, stage, line);
-        StageForm::pitched_over(&extents, &rows, innermost)
-            .iter()
-            .product()
     }
 
     /// A dense stage's physical line extents and row arrangement over `space` held as `stage`,

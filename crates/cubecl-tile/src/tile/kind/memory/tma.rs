@@ -150,6 +150,37 @@ impl TmaData {
         sync_cube();
     }
 
+    /// Window down to `step`: advance the global box origin by each dimension's tile offset.
+    // The layout is `Copy`, but its expand is an `Arc` that the expansion moves: clone it.
+    #[allow(clippy::clone_on_copy)]
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
+        let mut pos = CoordsDyn::new();
+
+        #[unroll]
+        for p in 0..space.rank() {
+            let dimension = space.dimension_at(p);
+            match comptime!(step.level.tile(dimension)) {
+                Some(tile) => pos.push(self.pos[p] + (step.coord(dimension) * tile) as u32),
+                None => pos.push(self.pos[p]),
+            }
+        }
+
+        TmaData {
+            map: self.map.clone(),
+            layout: self.layout.clone(),
+            pos,
+            bound: self.bound.clone(),
+            units: self.units,
+            packing: self.packing,
+            width: self.width,
+            projection: comptime!(self.projection.clone()),
+            writable: self.writable,
+        }
+    }
+}
+
+#[cube]
+impl TmaData {
     /// Issue the store of `src` into this box and wait until the engine has read it.
     fn store_box<T: Numeric>(&self, src: &Memory) {
         // As `stage_into`: a packed stage holds words the descriptor names at `T`.
@@ -180,34 +211,6 @@ impl TmaData {
         self.view::<T>()
             .tensor_map_store(words, self.pos.clone())
             .wait()
-    }
-
-    /// Window down to `step`: advance the global box origin by each dimension's tile offset.
-    // The layout is `Copy`, but its expand is an `Arc` that the expansion moves: clone it.
-    #[allow(clippy::clone_on_copy)]
-    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
-        let mut pos = CoordsDyn::new();
-
-        #[unroll]
-        for p in 0..space.rank() {
-            let dimension = space.dimension_at(p);
-            match comptime!(step.level.tile(dimension)) {
-                Some(tile) => pos.push(self.pos[p] + (step.coord(dimension) * tile) as u32),
-                None => pos.push(self.pos[p]),
-            }
-        }
-
-        TmaData {
-            map: self.map.clone(),
-            layout: self.layout.clone(),
-            pos,
-            bound: self.bound.clone(),
-            units: self.units,
-            packing: self.packing,
-            width: self.width,
-            projection: comptime!(self.projection.clone()),
-            writable: self.writable,
-        }
     }
 }
 

@@ -70,21 +70,6 @@ impl Window {
         valid
     }
 
-    /// The scalar physical-axis check behind [`axes_in_bounds`](Self::axes_in_bounds).
-    fn axis_in_bounds(&self, pos: u32, #[comptime] axis: usize) -> bool {
-        if comptime!(
-            self.boundaries
-                .get(axis)
-                .copied()
-                .flatten()
-                .is_some_and(Boundary::masks)
-        ) {
-            self.lands(pos, axis)
-        } else {
-            true.runtime()
-        }
-    }
-
     /// Whether `pos` lands inside the buffer on every axis a read does not clamp onto its edge.
     ///
     /// Every axis, not only those the window masks ([`Boundary::masks`]): a window opened at a
@@ -100,24 +85,6 @@ impl Window {
             }
         }
         valid
-    }
-
-    /// Whether `pos` along `axis` lands inside the buffer.
-    fn lands(&self, pos: u32, #[comptime] axis: usize) -> bool {
-        let abs = self.origin.at(axis).plus(pos.cast::<i32>());
-        if comptime!(self.signed) {
-            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
-        } else {
-            abs.cast::<u32>() < self.bound.at(axis)
-        }
-    }
-
-    /// `shifted` along `axis` clamped onto the edge cell of the buffer.
-    fn clamped(&self, shifted: u32, #[comptime] axis: usize) -> u32 {
-        let bound = self.bound.at(axis);
-        let edge = select(shifted >= bound, bound.minus(1u32), shifted);
-        // Both arms evaluate: a zero-extent axis's wrapped `bound - 1` is discarded.
-        select(bound == 0u32, 0u32, edge)
     }
 
     /// This window under `guard`: [`Guard::Proved`] drops clamping and [`Boundary`] modes.
@@ -150,6 +117,42 @@ impl Window {
             signed: comptime!(self.signed),
             boundaries: comptime!(SmallVec::from_elem(Some(Boundary::Clamp), rank)),
         }
+    }
+}
+
+#[cube]
+impl Window {
+    /// The scalar physical-axis check behind [`axes_in_bounds`](Self::axes_in_bounds).
+    fn axis_in_bounds(&self, pos: u32, #[comptime] axis: usize) -> bool {
+        if comptime!(
+            self.boundaries
+                .get(axis)
+                .copied()
+                .flatten()
+                .is_some_and(Boundary::masks)
+        ) {
+            self.lands(pos, axis)
+        } else {
+            true.runtime()
+        }
+    }
+
+    /// Whether `pos` along `axis` lands inside the buffer.
+    fn lands(&self, pos: u32, #[comptime] axis: usize) -> bool {
+        let abs = self.origin.at(axis).plus(pos.cast::<i32>());
+        if comptime!(self.signed) {
+            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
+        } else {
+            abs.cast::<u32>() < self.bound.at(axis)
+        }
+    }
+
+    /// `shifted` along `axis` clamped onto the edge cell of the buffer.
+    fn clamped(&self, shifted: u32, #[comptime] axis: usize) -> u32 {
+        let bound = self.bound.at(axis);
+        let edge = select(shifted >= bound, bound.minus(1u32), shifted);
+        // Both arms evaluate: a zero-extent axis's wrapped `bound - 1` is discarded.
+        select(bound == 0u32, 0u32, edge)
     }
 }
 
@@ -199,7 +202,10 @@ impl SourceWindow {
         }
         valid
     }
+}
 
+#[cube]
+impl SourceWindow {
     /// Whether `stage_origin + pos` on `axis` lands inside the source.
     fn axis_in_bounds(&self, stage_origin: i32, pos: u32, #[comptime] axis: usize) -> bool {
         if comptime!(

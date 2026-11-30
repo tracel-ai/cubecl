@@ -170,7 +170,10 @@ impl TileMatrix {
             cols / vector_size,
         )
     }
+}
 
+#[cube]
+impl TileMatrix {
     /// The leading (batch) extents a matrix index unravels over, in the space's dimension order.
     fn leading_extents(
         bound: &Coords<u32>,

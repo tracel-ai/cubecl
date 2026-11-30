@@ -42,7 +42,10 @@ impl<O: Float, W: Size> Decoded<O, W> {
         ));
         self.read_under(row, line, comptime!(Guard::Proved))
     }
+}
 
+#[cube]
+impl<O: Float, W: Size> Decoded<O, W> {
     fn read_under(&self, row: usize, line: usize, #[comptime] guard: Guard) -> Vector<O, W> {
         let packing = self.window.packing();
         match comptime!(packing) {
