@@ -89,50 +89,62 @@ impl TransportKind {
         if src.delivery.route() != Route::MemoryToMemory {
             return None;
         }
-        if self == TransportKind::Transposed {
-            return Some(
+        match self {
+            TransportKind::Transposed => Some(
                 "a copy moved memory to memory moves whole source lines, and this stage lays each \
                  one's values apart along its run"
                     .to_string(),
-            );
-        }
-        if matches!(self, TransportKind::Scanned(_)) {
-            return Some(
+            ),
+            TransportKind::Scanned(_) => Some(
                 "a copy moved memory to memory fills a whole, unmasked stage that replaces, and \
                  this destination is windowed, masked, summing or a sink"
                     .to_string(),
-            );
+            ),
+            TransportKind::Packed | TransportKind::Straight => line_move_refusal(dst, src),
         }
-        if dst.vector_size != src.vector_size {
-            return Some(format!(
-                "a copy moved memory to memory moves whole source lines, but this stage is served \
-                 in {}-wide lines out of {}-wide ones",
-                dst.vector_size, src.vector_size
-            ));
-        }
-        (!src.addressed).then(|| {
-            "a copy moved memory to memory reads its source by address, and this one is an \
-             erased call"
-                .to_string()
-        })
     }
 
     /// The transport the two forms and the destination's access leave, before any claim a
     /// delivery adds.
     fn choose(dst: StoreForm, src: StoreForm, access: &Access, space: &Space) -> Self {
+        let kind = Self::claimed(dst, src, access, space);
+        kind.assert_fills(dst, src, access);
+        kind
+    }
+
+    /// The transport the two forms and the destination's access claim, before checking it can
+    /// fill the destination ([`assert_fills`](TransportKind::assert_fills)).
+    fn claimed(dst: StoreForm, src: StoreForm, access: &Access, space: &Space) -> Self {
         if !dst.packing.as_stored() {
-            assert!(
+            return TransportKind::Packed;
+        }
+        if dst.order != StageOrder::AsSource {
+            return TransportKind::Transposed;
+        }
+        if access.whole
+            && !access.overhang.masks()
+            && src.packing.as_stored()
+            && access.write == Write::Replace
+            && dst.addressed
+            && src.addressed
+        {
+            return TransportKind::Straight;
+        }
+        TransportKind::Scanned(Scan::new(dst, src, space))
+    }
+
+    /// Refuses a transport that cannot fill `dst` from `src` under `access`.
+    fn assert_fills(self, dst: StoreForm, src: StoreForm, access: &Access) {
+        match self {
+            TransportKind::Packed => assert!(
                 access.whole
                     && !access.overhang.masks()
                     && src.packing == dst.packing
                     && dst.vector_size == src.vector_size,
                 "TransportKind: a packed stage is a fresh whole buffer filled from the window it \
                  was shaped over, at the same packing and width"
-            );
-            return TransportKind::Packed;
-        }
-        if dst.order != StageOrder::AsSource {
-            assert!(
+            ),
+            TransportKind::Transposed => assert!(
                 access.whole
                     && !access.overhang.masks()
                     && access.write == Write::Replace
@@ -143,27 +155,37 @@ impl TransportKind {
                     && src.addressed,
                 "TransportKind: a stage laid along a run is a whole buffer one value a line that \
                  replaces, filled from a plain operand as it lies"
-            );
-            return TransportKind::Transposed;
-        }
-        if access.whole
-            && !access.overhang.masks()
-            && src.packing.as_stored()
-            && access.write == Write::Replace
-            && dst.addressed
-            && src.addressed
-        {
+            ),
             // A padded stage assembles each destination line from scalar source cells.
-            assert!(
+            TransportKind::Straight => assert!(
                 dst.vector_size == src.vector_size || src.vector_size == 1,
                 "TransportKind: a padded stage is filled from a plain scalar operand, but its \
                  source serves {}-wide lines",
                 src.vector_size
-            );
-            return TransportKind::Straight;
+            ),
+            TransportKind::Scanned(_) => {}
         }
-        TransportKind::Scanned(Scan::new(dst, src, space))
     }
+}
+
+/// Why an engine moving memory to memory cannot move `src`'s whole lines into `dst` one for one,
+/// `None` where it can.
+fn line_move_refusal(dst: StoreForm, src: StoreForm) -> Option<String> {
+    if dst.vector_size != src.vector_size {
+        return Some(format!(
+            "a copy moved memory to memory moves whole source lines, but this stage is served \
+             in {}-wide lines out of {}-wide ones",
+            dst.vector_size, src.vector_size
+        ));
+    }
+    if !src.addressed {
+        return Some(
+            "a copy moved memory to memory reads its source by address, and this one is an \
+             erased call"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// Cooperative cyclic copy of `src` into `dest`, whole lines at `dest`'s width.

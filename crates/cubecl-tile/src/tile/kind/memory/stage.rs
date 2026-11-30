@@ -63,11 +63,20 @@ impl StageOwner {
         match self {
             StageOwner::Cube { fillers: 0 } => Level::copied_by_cube(cube_units),
             StageOwner::Cube { fillers: planes } => Level::copied_by_fillers(planes),
-            StageOwner::Plane { planes } => Level::copied_by(
-                ComputeScope::Plane,
-                (cube_units > 0 && cube_units.is_multiple_of(planes)).then(|| cube_units / planes),
-            ),
+            StageOwner::Plane { planes } => {
+                Level::copied_by(ComputeScope::Plane, plane_share(cube_units, planes))
+            }
         }
+    }
+}
+
+/// The units each of `planes` planes takes of a cube of `cube_units`, where that is a whole,
+/// known count.
+fn plane_share(cube_units: usize, planes: usize) -> Option<usize> {
+    if cube_units > 0 && cube_units.is_multiple_of(planes) {
+        Some(cube_units / planes)
+    } else {
+        None
     }
 }
 
@@ -726,9 +735,10 @@ fn storage_layout(#[comptime] form: StageForm) -> (Coords<u32>, Coords<u32>) {
 /// of one copy per plane: rounded up so the next copy starts on `alignment` bytes (`0` = the
 /// element's own, which every line already keeps).
 fn aligned_cells(cells: usize, line_bytes: usize, alignment: usize) -> usize {
-    match alignment > line_bytes && alignment.is_multiple_of(line_bytes) {
-        true => cells.next_multiple_of(alignment / line_bytes),
-        false => cells,
+    if alignment > line_bytes && alignment.is_multiple_of(line_bytes) {
+        cells.next_multiple_of(alignment / line_bytes)
+    } else {
+        cells
     }
 }
 

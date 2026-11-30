@@ -19,10 +19,13 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
     let w = comptime!(this.store().vector_size());
     // A direct stage with no source window holds its logical box, whatever the source gathers.
     let dense = comptime!(this.projection().is_direct() && this.source_window().is_none());
-    let compaction = comptime!(match dense {
-        true => None,
-        false => stage_compaction(&src.projection(), &this.projection(), w, space),
-    });
+    let compaction = comptime!(compaction_unless_dense(
+        dense,
+        &src.projection(),
+        &this.projection(),
+        w,
+        space
+    ));
     comptime!(assert!(
         !dense
             || src.projection().is_direct()
@@ -32,38 +35,26 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
          map, which a padded or rational fill does not"
     ));
     // Empty when the window has no holes to skip.
-    let steps = comptime!(match &compaction {
-        Some(c) if !c.is_dense() => c.steps().to_vec(),
-        _ => Vec::new(),
-    });
+    let steps = comptime!(
+        compaction
+            .as_ref()
+            .filter(|c| !c.is_dense())
+            .map(|c| c.steps().to_vec())
+            .unwrap_or_default()
+    );
     let shape = this.layout().physical_shape.clone();
     let plen = shape.len().comptime();
     let total = this.stage_lines();
     let layout = this.layout().clone();
     let extent = comptime!(fill_extent(space, sw, w, check));
     let src_rank = comptime!(src.projection().physical_rank());
-    let padding = comptime!((sw != w).then(|| {
-        // `source_component` only addresses the source when both boxes share a rank.
-        assert!(
-            src_rank == plen,
-            "Memory::fill_straight: a padded stage is a rank-{plen} box filled from a \
-             rank-{src_rank} source, so a destination coordinate does not address it"
-        );
-        Padding {
-            width: w,
-            extent,
-            rank: src_rank,
-        }
-    }));
+    let padding = comptime!(padding_where_narrower(sw, w, extent, src_rank, plen));
     let fill = comptime!(this.access().copy.clone());
     let total_c = total.constant();
     // A gathered destination's line count must equal the compacted window's.
     let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
     comptime!(assert!(
-        match cells {
-            Some(n) => matches!(total_c, Some(t) if t as usize == n),
-            None => true,
-        },
+        cells.is_none_or(|n| total_c.is_some_and(|t| t as usize == n)),
         "Memory::fill_straight: a gathered source fills a destination of {total_c:?} lines, \
          but its compacted window is {cells:?}"
     ));
@@ -77,8 +68,8 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
             && (src_rank != plen || src.projection().composition() != Composition::Disjoint)
     );
     let d = this.lines_storage_mut::<I2, WP2>();
-    if sw == w {
-        fill_whole_lines::<I2, WP2>(
+    match padding {
+        None => fill_whole_lines::<I2, WP2>(
             d,
             src,
             space,
@@ -89,11 +80,56 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
             through_projection,
             check,
             fill,
-        );
-    } else {
-        fill_padded_lines::<I2, WP2>(
+        ),
+        Some(_) => fill_padded_lines::<I2, WP2>(
             d, src, &shape, &layout, total, steps, plen, w, check, fill, padding,
-        );
+        ),
+    }
+}
+
+/// The compacted window a stage filled from `src` holds, none where the stage is `dense`.
+fn compaction_unless_dense(
+    dense: bool,
+    src: &Projection,
+    dst: &Projection,
+    w: usize,
+    space: &Space,
+) -> Option<Compaction> {
+    if dense {
+        None
+    } else {
+        stage_compaction(src, dst, w, space)
+    }
+}
+
+/// How a stage of `w`-wide lines widens a source of `sw`-wide ones, none where they match.
+fn padding_where_narrower(
+    sw: usize,
+    w: usize,
+    extent: Option<usize>,
+    src_rank: usize,
+    plen: usize,
+) -> Option<Padding> {
+    if sw == w {
+        None
+    } else {
+        Some(padding(w, extent, src_rank, plen))
+    }
+}
+
+/// The padding of a stage of `w`-wide lines over a rank-`plen` box, filled from a
+/// rank-`src_rank` source.
+fn padding(w: usize, extent: Option<usize>, src_rank: usize, plen: usize) -> Padding {
+    // `source_component` only addresses the source when both boxes share a rank.
+    assert!(
+        src_rank == plen,
+        "Memory::fill_straight: a padded stage is a rank-{plen} box filled from a \
+         rank-{src_rank} source, so a destination coordinate does not address it"
+    );
+    Padding {
+        width: w,
+        extent,
+        rank: src_rank,
     }
 }
 

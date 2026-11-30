@@ -180,13 +180,13 @@ fn stage_values<S: Numeric>(
     let source_width = operand.vector_size();
     let vector_size = comptime!(match width {
         Some(width) => padded_vector_size(source_width, width),
-        // A decoding fill writes the stage value by value, so its lines need only
-        // divide the source's loads: as wide as every region below the stage cuts
-        // whole along its innermost dimension, or a step would start mid-line.
-        None if decodes =>
-            decoded_vector_size(&space, operand.placement().below_level(level), source_width),
-        // A stage laid along a run holds one value a line, of every source line's.
-        None => storage.order().line_width(source_width),
+        None => unpadded_vector_size(
+            &space,
+            operand.placement().below_level(level),
+            source_width,
+            storage.order(),
+            decodes,
+        ),
     });
     // A TMA-filled stage's buffer must be TMA-aligned, a gathered one's too: a box of
     // words a gather reads lands as the compacted window the gather stages.
@@ -297,6 +297,26 @@ fn padded_vector_size(source_width: usize, width: usize) -> usize {
          1-wide lines (got {width})"
     );
     width
+}
+
+/// The line width of a stage over `space` at no width of its own, from `source_width`-wide
+/// source lines, laid in `order`, its fill decoding where `decodes`.
+fn unpadded_vector_size(
+    space: &Space,
+    below: &[Level],
+    source_width: usize,
+    order: StageOrder,
+    decodes: bool,
+) -> usize {
+    // A decoding fill writes the stage value by value, so its lines need only divide the
+    // source's loads: as wide as every region below the stage cuts whole along its innermost
+    // dimension, or a step would start mid-line. A stage laid along a run holds one value a line,
+    // of every source line's.
+    if decodes {
+        decoded_vector_size(space, below, source_width)
+    } else {
+        order.line_width(source_width)
+    }
 }
 
 /// The values one line of a decoded stage over `space` holds, its operand served `source_width`

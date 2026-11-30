@@ -155,9 +155,10 @@ fn scales_per_load(this: &Tile, #[comptime] lands: VectorTile) -> comptime_type!
     let load = this.vector_tile();
     let space = comptime!(this.placement().space.clone());
     let shared = this.carried_scales().broadcasts_over(&load, space);
-    comptime!(match shared {
-        true => 1,
-        false => load.values() / lands.values(),
+    comptime!(if shared {
+        1
+    } else {
+        load.values() / lands.values()
     })
 }
 
@@ -321,9 +322,10 @@ pub fn decoded_fetch_turns(this: &Tile, src: &Tile) -> comptime_type!(Option<usi
             && delivery.route() == Route::Registers
             && cells.is_multiple_of(load.values())
             && load.values().is_multiple_of(lands.values());
-        match fetchable {
-            true => fill.held_by(holder).copy_turns(loads),
-            false => None,
+        if fetchable {
+            fill.held_by(holder).copy_turns(loads)
+        } else {
+            None
         }
     })
 }

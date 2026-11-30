@@ -87,9 +87,17 @@ pub fn init<T: Numeric>(this: &mut Memory, val: T) {
 pub fn stage_element(this: &Memory) -> comptime_type!(StageElement) {
     comptime!(match this.store().packing() {
         Packing::Plain | Packing::Words { .. } => StageElement::Served,
-        Packing::Packed { field } if field.per_word() == 1 => StageElement::Decoded,
-        Packing::Packed { .. } => StageElement::Stored,
+        Packing::Packed { field } => packed_stage_element(field.per_word()),
     })
+}
+
+/// What a stage of a packed store holds, `per_word` fields a word.
+fn packed_stage_element(per_word: usize) -> StageElement {
+    if per_word == 1 {
+        StageElement::Decoded
+    } else {
+        StageElement::Stored
+    }
 }
 
 #[cube]
@@ -354,21 +362,39 @@ fn window_offset(this: &Memory) -> usize {
 #[cube]
 pub fn row_stride_at(this: &Memory, #[comptime] row: usize) -> u32 {
     let rank = comptime!(this.layout().projection.physical_rank());
-    let row = comptime!({
-        let positional = &this.layout().projection;
-        match (this.projection().is_direct(), positional.is_tiled()) {
-            (true, true) => *positional
-                .carriers(positional.dimensions()[row])
-                .last()
-                .unwrap(),
-            (true, false) => row,
-            (false, _) => rank - 2,
-        }
-    });
+    let row = comptime!(row_axis(
+        &this.layout().projection,
+        this.projection().is_direct(),
+        row,
+        rank
+    ));
     this.layout()
         .physical_strides
         .at(row)
         .times(comptime!(this.store().vector_size() as u32).runtime())
+}
+
+/// The physical axis `row` steps along over a `rank`-axis buffer laid by `positional`: its own
+/// where the mapping is `direct`, else the next to innermost.
+fn row_axis(positional: &Projection, direct: bool, row: usize, rank: usize) -> usize {
+    if direct {
+        direct_row_axis(positional, row)
+    } else {
+        rank - 2
+    }
+}
+
+/// [`row_axis`] under the direct mapping: the outermost carrier of `row` where `positional` tiles
+/// it.
+fn direct_row_axis(positional: &Projection, row: usize) -> usize {
+    if positional.is_tiled() {
+        *positional
+            .carriers(positional.dimensions()[row])
+            .last()
+            .unwrap()
+    } else {
+        row
+    }
 }
 
 #[cube]
@@ -715,33 +741,58 @@ pub fn flat_accumulate<T: Numeric, W: Size>(
 
 #[cube]
 pub fn at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
-    let rank = comptime!(this.projection().physical_rank());
-    let (origin, extent, advances, map) = if comptime!(this.projection().is_direct()) {
-        direct_descent(this, step, space)
+    if comptime!(this.projection().is_direct()) {
+        direct_at(this, step, space)
     } else {
-        gathered_descent(this, step)
-    };
+        gathered_at(this, step, space)
+    }
+}
+
+/// [`at`](Memory::at) under the direct mapping.
+#[cube]
+fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
+    let rank = comptime!(this.projection().physical_rank());
+    let (origin, extent, advances, map) = direct_descent(this, step, space);
+    // The window's extent along each axis in loads where the level fixes it: the edges
+    // `direct_descent` cut.
+    let edges = comptime!(level_edges(
+        &this.store().stored_tiles(),
+        this.store().vector_size(),
+        &step.level,
+        space,
+        rank,
+    ));
+    let paged = comptime!(this.layout().paging.is_some());
+    let cut = comptime!(level_cut(edges, paged, &step.level, space, rank));
+    descended_to(this, step, space, origin, extent, advances, map, cut)
+}
+
+/// [`at`](Memory::at) under a gathering mapping.
+#[cube]
+fn gathered_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
+    let (origin, extent, advances, map) = gathered_descent(this, step);
+    let cut = comptime!(shifted_cut_unless_paged(this.layout().paging.is_some()));
+    descended_to(this, step, space, origin, extent, advances, map, cut)
+}
+
+/// This store one level down, at the tile `step` names: its window at `origin`, `extent` wide,
+/// its start moved by `advances` along each axis, cut from this one as `cut` says.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn descended_to(
+    this: &Memory,
+    step: &Step,
+    #[comptime] space: &Space,
+    origin: Coords<i32>,
+    extent: Coords<u32>,
+    advances: Coords<u32>,
+    map: RuntimeMap,
+    #[comptime] cut: WindowCut,
+) -> Memory {
+    let rank = comptime!(this.projection().physical_rank());
     let start = this
         .window_start()
         .plus(advances.sum(comptime!((0..rank).collect::<Vec<_>>())));
-    // The window's extent along each axis in loads where the level fixes it; it is direct, so
-    // these are the edges `direct_descent` cut.
-    let edges = comptime!(match this.projection().is_direct() {
-        true => Some(level_edges(
-            &this.store().stored_tiles(),
-            this.store().vector_size(),
-            &step.level,
-            space,
-            rank,
-        )),
-        false => None,
-    });
-    let paged = comptime!(this.layout().paging.is_some());
-    let cut = comptime!(match edges {
-        None => shifted_cut(paged),
-        Some(edges) => level_cut(edges, paged, &step.level, space, rank),
-    });
-
     moved_to(
         this,
         Window::new(
@@ -1054,14 +1105,7 @@ pub fn within(
     let mut bound = Coords::<u32>::new();
     #[unroll]
     for p in 0..rank {
-        let (start, edge) = if p == at {
-            (
-                this.window().origin.at(p).plus(from.cast::<i32>()),
-                this.window().bound.at(p).min_with(until.cast::<u32>()),
-            )
-        } else {
-            (this.window().origin.at(p), this.window().bound.at(p))
-        };
+        let (start, edge) = within_axis(this, p, at, from, until);
         origin.push(start);
         bound.push(edge);
     }
@@ -1085,20 +1129,14 @@ pub fn within(
             comptime!(this.window().signed),
             comptime!(zeroed_along(&this.window().boundaries, rank, at)),
         ),
-        comptime!(match moved {
-            true => WindowCut::Shifted,
-            false => WindowCut::Unmoved,
-        }),
+        comptime!(cut_where_moved(moved)),
         start,
         this.map().clone(),
         // `until` is a runtime bound, so the window masks from here down; where it masked
         // nothing before, only the run's end needs it.
         comptime!(Access {
             whole: false,
-            overhang: match this.access().overhang {
-                Overhang::Never | Overhang::Fits => Overhang::Run,
-                overhang => overhang,
-            },
+            overhang: overhang_within_run(this.access().overhang),
             write: this.access().write,
             copy: this.access().copy.clone(),
             storage: this.access().storage,
@@ -1107,6 +1145,54 @@ pub fn within(
         comptime!(this.unit_share()),
         comptime!(this.split_share()),
     )
+}
+
+/// Axis `p` of a window placed [`within`](Memory::within) `from..until` along axis `at`: its
+/// origin and its bound.
+#[cube]
+fn within_axis(
+    this: &Memory,
+    #[comptime] p: usize,
+    #[comptime] at: usize,
+    from: usize,
+    until: usize,
+) -> (i32, u32) {
+    if p == at {
+        placed_axis_within(this, p, from, until)
+    } else {
+        (this.window().origin.at(p), this.window().bound.at(p))
+    }
+}
+
+/// Axis `p` of a window moved `from` elements on and bounded at `until`: its origin and its bound.
+#[cube]
+fn placed_axis_within(
+    this: &Memory,
+    #[comptime] p: usize,
+    from: usize,
+    until: usize,
+) -> (i32, u32) {
+    (
+        this.window().origin.at(p).plus(from.cast::<i32>()),
+        this.window().bound.at(p).min_with(until.cast::<u32>()),
+    )
+}
+
+/// The cut of a window placed within a range, shifted where its start `moved`.
+fn cut_where_moved(moved: bool) -> WindowCut {
+    if moved {
+        WindowCut::Shifted
+    } else {
+        WindowCut::Unmoved
+    }
+}
+
+/// `overhang` under a runtime bound: a window that masked nothing masks the run's end.
+fn overhang_within_run(overhang: Overhang) -> Overhang {
+    match overhang {
+        Overhang::Never | Overhang::Fits => Overhang::Run,
+        overhang => overhang,
+    }
 }
 
 /// Where the cut starts along each folded dimension: the window's start plus the cut's.
@@ -1153,13 +1239,8 @@ fn gathered_dimension_descent(
     for t in 0..n {
         let term = comptime!(axis_map.terms()[t]);
         let edge = comptime!(cut.level.extent_in(&cut.space, term.dimension).get());
-        let (moved, span) = match term.scale {
-            Scale::Static(s) if term.digit.is_some() => digit_term(term, edge, s),
-            Scale::Static(s) => static_term(cut, term, edge, s, lined, vector_size),
-            // No line division: `Projection::validate` keeps the innermost dimension a static
-            // identity.
-            Scale::Dynamic { .. } => dynamic_term(cut, map, projection, term, edge, pa, t),
-        };
+        let (moved, span) =
+            term_descent(cut, map, projection, term, edge, lined, vector_size, pa, t);
         terms.push(moved);
         spans.push(span);
     }
@@ -1169,6 +1250,30 @@ fn gathered_dimension_descent(
         whole_descent(projection, cut, &spans, advance, lined, vector_size, pa)
     } else {
         rational_descent(projection, map, &spans, advance, pa)
+    }
+}
+
+/// Term `t` of gathered axis `pa`, `edge` wide under the cut: its move and its receptive-field
+/// span, in lines of `vector_size` where the axis is `lined`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn term_descent(
+    cut: &Step,
+    map: &RuntimeMap,
+    #[comptime] projection: &Projection,
+    #[comptime] term: DimensionTerm,
+    #[comptime] edge: usize,
+    #[comptime] lined: bool,
+    #[comptime] vector_size: usize,
+    #[comptime] pa: usize,
+    #[comptime] t: usize,
+) -> (u32, u32) {
+    match (term.scale, term.digit) {
+        (Scale::Static(s), Some(_)) => digit_term(term, edge, s),
+        (Scale::Static(s), None) => static_term(cut, term, edge, s, lined, vector_size),
+        // No line division: `Projection::validate` keeps the innermost dimension a static
+        // identity.
+        (Scale::Dynamic { .. }, _) => dynamic_term(cut, map, projection, term, edge, pa, t),
     }
 }
 
@@ -1382,7 +1487,7 @@ fn load_edge(
 }
 
 /// The cut of a gathered window, whose origin moves by runtime amounts; never a `paged` one.
-fn shifted_cut(paged: bool) -> WindowCut {
+fn shifted_cut_unless_paged(paged: bool) -> WindowCut {
     assert!(
         !paged,
         "Memory::at: a pool of pages is read through a direct mapping only"

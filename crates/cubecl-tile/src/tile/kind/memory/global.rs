@@ -204,10 +204,7 @@ impl GlobalOperand {
             Packing::Plain | Packing::Words { .. } => held_as::<T, E>(tensor),
             Packing::Packed { .. } => held_as::<u32, E>(tensor),
         };
-        let backing = match writable {
-            true => Backing::new_Buffer(raw),
-            false => Backing::new_ReadBuffer(raw),
-        };
+        let backing = backing_where_writable(raw, writable);
         let pool = RuntimeGeometry::of_tensor::<E>(tensor, rank);
         #[comptime]
         let geometry = match &paging {
@@ -225,6 +222,16 @@ impl GlobalOperand {
             offsets,
             paging,
         }
+    }
+}
+
+/// `raw` as a buffer a tile may write where `writable`, else as one it only reads.
+#[cube]
+fn backing_where_writable(raw: Raw<Slice>, #[comptime] writable: bool) -> Backing {
+    if writable {
+        Backing::new_Buffer(raw)
+    } else {
+        Backing::new_ReadBuffer(raw)
     }
 }
 

@@ -79,25 +79,16 @@ impl Indexing {
     /// The [`Decline`] naming the first rule `spec` breaks.
     pub(crate) fn places(&self, spec: &TileSpec, width: usize) -> Result<(), Decline> {
         let projection = &spec.projection();
-        let tiled = projection.is_tiled() || !spec.stored_tiles().is_empty();
-        let stated = spec.paging().is_some()
-            || match self {
-                Indexing::Coordinate(dimension) => {
-                    spec.stored_tiles().iter().any(|&(d, _)| d == *dimension)
-                }
-                Indexing::Run(_) => tiled || !projection.is_direct(),
-            };
-        let axis = placed_axis(projection, self.dimension());
-        match axis {
-            _ if stated => Err(Decline::IndexOfAStatedLayout),
-            None => Err(Decline::IndexOfAStatedLayout),
-            Some(axis)
-                if axis + 1 == projection.physical_rank()
-                    && (width > 1 || !spec.packing().as_stored()) =>
-            {
-                Err(Decline::IndexAlongALine(self.dimension()))
-            }
-            Some(_) => Ok(()),
+        if spec.paging().is_some() || self.meets_stated_layout(spec) {
+            return Err(Decline::IndexOfAStatedLayout);
+        }
+        let Some(axis) = placed_axis(projection, self.dimension()) else {
+            return Err(Decline::IndexOfAStatedLayout);
+        };
+        if axis + 1 == projection.physical_rank() && (width > 1 || !spec.packing().as_stored()) {
+            Err(Decline::IndexAlongALine(self.dimension()))
+        } else {
+            Ok(())
         }
     }
 
@@ -123,16 +114,46 @@ impl Indexing {
             return Err(Decline::IndexKeysCutApart(keys.to_vec()));
         }
         let dimension = self.dimension();
-        let placed_by_a_level = match (self, at) {
-            (Indexing::Coordinate(_), _) => levels.iter().any(|level| cuts(level, dimension)),
-            (Indexing::Run(_), Some(at)) => {
-                levels[..=at].iter().any(|level| cuts(level, dimension))
+        if self.placed_by_a_level(levels, at) {
+            Err(Decline::IndexedDimensionCut(dimension))
+        } else {
+            Ok(at)
+        }
+    }
+}
+
+impl Indexing {
+    /// Whether `spec` states a layout of its own along what this places: a stored tile spanning
+    /// the placed dimension for a coordinate; for a run, any storage tiling or gather.
+    fn meets_stated_layout(&self, spec: &TileSpec) -> bool {
+        let projection = &spec.projection();
+        match self {
+            Indexing::Coordinate(dimension) => {
+                spec.stored_tiles().iter().any(|&(d, _)| d == *dimension)
             }
+            Indexing::Run(_) => {
+                projection.is_tiled() || !spec.stored_tiles().is_empty() || !projection.is_direct()
+            }
+        }
+    }
+
+    /// The dimension a run places, none for a coordinate.
+    fn run_dimension(&self) -> Option<Dimension> {
+        match self {
+            Indexing::Run(dimension) => Some(*dimension),
+            Indexing::Coordinate(_) => None,
+        }
+    }
+
+    /// Whether a level of `levels` cuts the placed dimension: any for a coordinate, for a run one
+    /// at or above `at`, the level the table is read at.
+    fn placed_by_a_level(&self, levels: &[Level], at: Option<usize>) -> bool {
+        let dimension = self.dimension();
+        let cuts = |level: &Level| level.count(dimension).is_some();
+        match (self, at) {
+            (Indexing::Coordinate(_), _) => levels.iter().any(cuts),
+            (Indexing::Run(_), Some(at)) => levels[..=at].iter().any(cuts),
             (Indexing::Run(_), None) => false,
-        };
-        match placed_by_a_level {
-            true => Err(Decline::IndexedDimensionCut(dimension)),
-            false => Ok(at),
         }
     }
 }
@@ -452,20 +473,15 @@ fn with_extent(space: &Space, #[comptime] p: usize, extent: usize) -> Space {
 /// Whether the entry this tile's table placed it with names something, where it holds a
 /// table it has read.
 fn read_entry_in_range(this: &TileExpand) -> Option<NativeExpand<bool>> {
-    match held_table(this) {
-        Some(table) if table.placed => Some(table.in_range),
-        _ => None,
-    }
+    held_table(this)
+        .filter(|table| table.placed)
+        .map(|table| table.in_range)
 }
 
 pub fn run_dimension(this: &TileExpand) -> Option<Dimension> {
-    match held_table(this) {
-        Some(table) if table.placed => match table.indexing {
-            Indexing::Run(dimension) => Some(dimension),
-            Indexing::Coordinate(_) => None,
-        },
-        _ => None,
-    }
+    held_table(this)
+        .filter(|table| table.placed)
+        .and_then(|table| table.indexing.run_dimension())
 }
 
 pub fn expand_inside_run(this: &TileExpand, _scope: &Scope) -> TileExpand {
@@ -509,10 +525,10 @@ pub fn expand_stage_operand(this: &TileExpand, scope: &Scope) -> StageOperand {
 }
 
 pub fn pending_keys(this: &TileExpand) -> Vec<Dimension> {
-    match held_table(this) {
-        Some(table) if !table.placed => table.keys.clone(),
-        _ => Vec::new(),
-    }
+    held_table(this)
+        .filter(|table| !table.placed)
+        .map(|table| table.keys.clone())
+        .unwrap_or_default()
 }
 
 pub fn expand_shaped_for(this: &TileExpand, _scope: &Scope, level: Level) -> TileExpand {
