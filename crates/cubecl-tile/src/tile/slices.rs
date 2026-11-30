@@ -7,13 +7,9 @@ use crate::*;
 
 /// Who keeps a tile's slices, and so how a slice is read whole.
 #[allow(clippy::large_enum_variant)]
-#[expect(
-    dead_code,
-    reason = "built through the expand type's generated constructors"
-)]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) enum DimensionSlicesKind {
+pub enum DimensionSlicesKind {
     /// A register block a unit holds whole: a slice runs along its columns, in its registers.
     Registers(RegisterData),
     /// A window of shared memory a plane holds: its units take a slice's cells in turns and meet
@@ -54,14 +50,7 @@ pub fn along(this: &Tile, #[comptime] dimension: Dimension) -> DimensionSlices {
     let kind = match &this.kind() {
         TileKind::PlanePartition(partition) => partition.slices(),
         TileKind::PlaneTile(tile) => tile.slices(),
-        TileKind::Memory(window) => {
-            comptime!(assert!(
-                holder == ComputeScope::Plane,
-                "Tile::along: a window of shared memory is read slice by slice by the plane \
-                 that holds it; this one is held by {holder:?}"
-            ));
-            DimensionSlicesKind::new_Window(window.clone())
-        }
+        TileKind::Memory(window) => window_slices(window, holder),
         TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => panic!(
             "Tile::along: a register block, a plane's fragments, or a plane's window holds \
              slices"
@@ -74,16 +63,24 @@ pub fn along(this: &Tile, #[comptime] dimension: Dimension) -> DimensionSlices {
     }
 }
 
+/// [`along`] of a window, which the plane that holds it reads slice by slice.
+#[cube]
+fn window_slices(window: &Memory, #[comptime] holder: ComputeScope) -> DimensionSlicesKind {
+    comptime!(assert!(
+        holder == ComputeScope::Plane,
+        "Tile::along: a window of shared memory is read slice by slice by the plane \
+         that holds it; this one is held by {holder:?}"
+    ));
+    DimensionSlicesKind::new_Window(window.clone())
+}
+
 #[cube]
 pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
     let define!(Served) = this.element();
     let every = comptime!(this.placement().space.slices_along(dimension));
     match &this.kind() {
         TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
-            PlaneTile::Mma(fragment) => {
-                let rows = fragment.rows_per_unit::<Served>();
-                comptime!(partition.m_tiles * rows)
-            }
+            PlaneTile::Mma(fragment) => fragments_slices_per_unit::<Served>(partition, &fragment),
             PlaneTile::Cmma(_) | PlaneTile::Registers(_) => comptime!(every),
             PlaneTile::Wgmma(_) => panic!(
                 "Tile::slices_per_unit: a plane group accumulator's slices are not read in \
@@ -105,6 +102,16 @@ pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptim
     }
 }
 
+/// [`slices_per_unit`] of a plane's manual-mma fragments: the rows a unit holds of each.
+#[cube]
+fn fragments_slices_per_unit<Served: Numeric>(
+    partition: &PlanePartition,
+    fragment: &MmaData,
+) -> comptime_type!(usize) {
+    let rows = fragment.rows_per_unit::<Served>();
+    comptime!(partition.m_tiles * rows)
+}
+
 #[cube]
 impl DimensionSlices {
     /// `self[i, s] = self[i, s] · scale + bias[i, s]`, the procedural `bias` read at each cell's
@@ -122,10 +129,12 @@ impl DimensionSlices {
             DimensionSlicesKind::Fragments(partition) => {
                 partition.scale_add_along::<E>(scale, recipe, &self.space)
             }
-            DimensionSlicesKind::Fragment(tile) => {
-                let mut fragment = tile.manual_fragment();
-                fragment.scale_add_along::<E>(scale, recipe, &self.space, (0usize, 0usize))
-            }
+            DimensionSlicesKind::Fragment(tile) => tile.manual_fragment().scale_add_along::<E>(
+                scale,
+                recipe,
+                &self.space,
+                (0usize, 0usize),
+            ),
         }
     }
 
@@ -158,8 +167,8 @@ impl DimensionSlices {
                 partition.mul_exp_along::<E>(recipe, &self.space)
             }
             DimensionSlicesKind::Fragment(tile) => {
-                let mut fragment = tile.manual_fragment();
-                fragment.mul_exp_along::<E>(recipe, &self.space, (0usize, 0usize))
+                tile.manual_fragment()
+                    .mul_exp_along::<E>(recipe, &self.space, (0usize, 0usize))
             }
         }
     }
@@ -190,10 +199,9 @@ impl DimensionSlices {
             DimensionSlicesKind::Fragments(partition) => {
                 partition.exp2_scaled_minus_along::<E>(scale, offsets)
             }
-            DimensionSlicesKind::Fragment(tile) => {
-                let mut fragment = tile.manual_fragment();
-                fragment.exp2_scaled_minus_along(scale, offsets, 0usize)
-            }
+            DimensionSlicesKind::Fragment(tile) => tile
+                .manual_fragment()
+                .exp2_scaled_minus_along(scale, offsets, 0usize),
         }
     }
 
@@ -274,17 +282,14 @@ impl DimensionSlices {
                 &self.space,
                 broadcast,
             ),
-            DimensionSlicesKind::Fragment(tile) => {
-                let mut fragment = tile.manual_fragment();
-                fragment.probabilities_along::<E>(
-                    scale,
-                    recipe,
-                    logsumexp.mem("DimensionSlices::probabilities"),
-                    &self.space,
-                    broadcast,
-                    (0usize, 0usize),
-                )
-            }
+            DimensionSlicesKind::Fragment(tile) => tile.manual_fragment().probabilities_along::<E>(
+                scale,
+                recipe,
+                logsumexp.mem("DimensionSlices::probabilities"),
+                &self.space,
+                broadcast,
+                (0usize, 0usize),
+            ),
         }
     }
 
@@ -332,8 +337,7 @@ impl DimensionSlices {
                 broadcast,
             ),
             (DimensionSlicesKind::Fragment(tile), DimensionSlicesKind::Fragment(probabilities)) => {
-                let mut fragment = tile.manual_fragment();
-                fragment.softmax_gradient_along::<E>(
+                tile.manual_fragment().softmax_gradient_along::<E>(
                     &probabilities.manual_fragment(),
                     delta.mem("DimensionSlices::softmax_gradient"),
                     broadcast,
@@ -410,12 +414,12 @@ impl DimensionSlices {
 /// some of its dimensions, which it broadcasts over: the read cell is an offset for each slice plus
 /// one step for each position along the slice.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Broadcast {
+pub struct Broadcast {
     /// The cell of the broadcast tile each slice's first position reads.
-    pub(crate) slice: Vec<usize>,
+    pub slice: Vec<usize>,
     /// Cells of the broadcast tile one position along a slice moves: zero where the slices run
     /// along an omitted dimension.
-    pub(crate) position: usize,
+    pub position: usize,
 }
 
 impl Broadcast {
@@ -425,7 +429,7 @@ impl Broadcast {
     /// # Panics
     ///
     /// Where a dimension of `broadcast` is neither.
-    pub(crate) fn new(space: &Space, broadcast: &Space) -> Self {
+    pub fn new(space: &Space, broadcast: &Space) -> Self {
         assert!(
             broadcast
                 .dimensions()
@@ -468,7 +472,7 @@ impl Broadcast {
     }
 
     /// The broadcast tile's cell that position `position` of slice `slice` reads.
-    pub(crate) fn at(&self, slice: usize, position: usize) -> usize {
+    pub fn at(&self, slice: usize, position: usize) -> usize {
         self.slice[slice] + position * self.position
     }
 
@@ -480,7 +484,7 @@ impl Broadcast {
     /// # Panics
     ///
     /// Where the slices do not step evenly.
-    pub(crate) fn strides(&self) -> (usize, usize, usize) {
+    pub fn strides(&self) -> (usize, usize, usize) {
         let first = self.slice[0];
         let per_slice = self.slice.get(1).map_or(0, |second| second - first);
         assert!(

@@ -12,26 +12,26 @@ use crate::*;
 /// A cell of a sum's window.
 #[allow(dead_code)] // Read through its expand.
 #[derive(CubeType, Clone)]
-pub(crate) struct HeldCell {
-    pub(crate) row: u32,
-    pub(crate) col: u32,
+pub struct HeldCell {
+    pub row: u32,
+    pub col: u32,
     /// Where the cell lies in the window for the holder's first unit, where that is known as the
     /// kernel expands: two cells in one row or column for that unit are in one for every unit.
     #[cube(comptime)]
-    pub(crate) first_unit: Option<(usize, usize)>,
+    pub first_unit: Option<(usize, usize)>,
 }
 
 /// The scales a sum's cells are under, read for the cells one unit holds. A scale is read once for
 /// all the cells it Broadcasts to among those whose places are known as the kernel expands.
 #[derive(Clone)]
-pub(crate) struct CellScales;
+pub struct CellScales;
 
 /// The cells a scale value Broadcasts to: their row, where the scale varies along the rows, and
 /// their column.
 type Broadcasting = (Option<usize>, Option<usize>);
 
 #[derive(Clone)]
-pub(crate) struct CellScalesExpand {
+pub struct CellScalesExpand {
     /// Each scale, read alone, by its index (Position).
     scales: Vec<TileExpand>,
     /// The sum's window and the dimensions its rows and columns lie along.
@@ -61,7 +61,7 @@ impl CellScales {
 #[cube]
 impl CellScales {
     /// `line`, which holds `cells` a lane each, or one cell in every lane, under the scales.
-    pub(crate) fn applied<T: Numeric, N: Size>(
+    pub fn applied<T: Numeric, N: Size>(
         &mut self,
         line: Vector<T, N>,
         cells: &Sequence<HeldCell>,
@@ -98,7 +98,7 @@ impl CellScales {
 impl CellScalesExpand {
     /// The scales of `factor`, for cells of a sum over `sum` whose rows and columns lie along
     /// `dimensions`. A scale with one value for every cell is read now.
-    pub(crate) fn new(
+    pub fn new(
         scope: &Scope,
         factor: &FactorExpand,
         sum: Space,

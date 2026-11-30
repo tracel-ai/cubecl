@@ -170,7 +170,7 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
 }
 
 /// The erased tensors over a shared buffer of slots.
-pub(crate) trait SmemSlotsSink<E: Numeric> {
+pub trait SmemSlotsSink<E: Numeric> {
     /// The sink that replaces cells of the slot `len` scalars long starting at `start` in
     /// `values`, in lines `W` scalars wide.
     fn of_smem_slot<W: Size>(
@@ -199,7 +199,7 @@ pub(crate) trait SmemSlotsSink<E: Numeric> {
 impl<E: Numeric> SmemSlotsSink<E> for ErasedTensor<E, WriteOnly> {}
 
 /// The source that sums the slots of a shared buffer of plain `A`, served as `T`.
-pub(crate) trait SmemSlotsSumSource<T: Numeric> {
+pub trait SmemSlotsSumSource<T: Numeric> {
     /// The source that sums the `writers` slots of `values`, cast to `T`, in lines `W` scalars
     /// wide.
     fn of_smem_slots_sum<A: Numeric, W: Size>(

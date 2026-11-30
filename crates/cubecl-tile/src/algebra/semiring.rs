@@ -50,9 +50,19 @@ impl Semiring {
         if comptime!(semiring == Semiring::SumProd && element.is_float()) {
             fma(lhs, rhs, acc)
         } else {
-            let product = semiring.mul().combine::<T>(lhs, rhs);
-            semiring.add().combine::<T>(product, acc)
+            Semiring::step_apart::<T>(lhs, rhs, acc, semiring)
         }
+    }
+
+    /// [`step_of`](Self::step_of) as a product, then a sum.
+    fn step_apart<T: Carrier + CubePrimitive>(
+        lhs: T,
+        rhs: T,
+        acc: T,
+        #[comptime] semiring: Semiring,
+    ) -> T {
+        let product = semiring.mul().combine::<T>(lhs, rhs);
+        semiring.add().combine::<T>(product, acc)
     }
 }
 

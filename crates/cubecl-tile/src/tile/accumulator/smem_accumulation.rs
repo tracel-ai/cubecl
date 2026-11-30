@@ -102,7 +102,7 @@ pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
 }
 
 /// The erased tensors over a shared buffer of atomics.
-pub(crate) trait SmemAccumulateSink<E: Numeric> {
+pub trait SmemAccumulateSink<E: Numeric> {
     /// The sink that adds into `values`, one scalar per line.
     fn of_smem_accumulate(_values: &Shared<[Atomic<E>]>) -> ErasedTensor<E, WriteOnly> {
         unexpanded!()
@@ -122,7 +122,7 @@ pub(crate) trait SmemAccumulateSink<E: Numeric> {
 impl<E: Numeric> SmemAccumulateSink<E> for ErasedTensor<E, WriteOnly> {}
 
 /// The source that loads out of a buffer of atomics summing in `A`, served as `T`.
-pub(crate) trait SmemLoadSource<T: Numeric> {
+pub trait SmemLoadSource<T: Numeric> {
     /// The source that loads `values`, cast to `T`, one scalar per line.
     fn of_smem_load<A: Numeric>(_values: &Shared<[Atomic<A>]>) -> ErasedTensor<T, ReadOnly> {
         unexpanded!()

@@ -13,7 +13,7 @@ use cubecl::quant::scheme::ScaleDtype;
 
 /// How an operand's values sit in memory.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Packing {
+pub enum Packing {
     /// Served as stored.
     Plain,
     /// Several `field`-wide values per stored `u32`, unpacked at the read.
@@ -370,7 +370,7 @@ impl Field {
 
 /// How a stored field reads back ([`Field::decode`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum FieldDecode {
+pub enum FieldDecode {
     /// An integer slot: the top bit is its sign, so the value sign-extends out of its bits.
     SignExtended,
     /// An index slot: its bits, unsigned.
@@ -401,7 +401,7 @@ impl Packing {
     /// # Panics
     ///
     /// For a store no value is quantized to.
-    pub(crate) fn quantized_value(self, element: ElemType) -> QuantValue {
+    pub fn quantized_value(self, element: ElemType) -> QuantValue {
         match (self, element) {
             (Packing::Packed { field }, _) => field.quantized_value(),
             (Packing::Plain, ElemType::Int(IntKind::I8)) => QuantValue::Q8S,
@@ -422,7 +422,7 @@ impl Packing {
     /// # Panics
     ///
     /// For a store no scale is held in.
-    pub(crate) fn scale_dtype(self, element: ElemType) -> ScaleDtype {
+    pub fn scale_dtype(self, element: ElemType) -> ScaleDtype {
         match (self, element) {
             (Packing::Packed { field } | Packing::Words { field }, _) => field.scale_dtype(),
             (Packing::Plain, ElemType::Float(kind)) => Field::of_float(kind).scale_dtype(),
@@ -431,7 +431,7 @@ impl Packing {
     }
 
     /// This packing read placed ([`Field::placed`]).
-    pub(crate) fn placed(self) -> Packing {
+    pub fn placed(self) -> Packing {
         match self {
             Packing::Packed { field } => Packing::Packed {
                 field: field.placed(),
@@ -441,7 +441,7 @@ impl Packing {
     }
 
     /// What its values are short of ([`Field::lift`]).
-    pub(crate) fn lift(self) -> f64 {
+    pub fn lift(self) -> f64 {
         match self {
             Packing::Packed { field } => field.lift(),
             Packing::Plain | Packing::Words { .. } => 1.0,
@@ -449,7 +449,7 @@ impl Packing {
     }
 
     /// This packing as the device `client` reads it ([`Field::read_on`]).
-    pub(crate) fn read_on(self, client: &Client) -> Packing {
+    pub fn read_on(self, client: &Client) -> Packing {
         match self {
             Packing::Packed { field } => Packing::Packed {
                 field: field.read_on(client),
@@ -460,7 +460,7 @@ impl Packing {
 
     /// Whether the values are served as they are stored, one a stored element: plain, or words
     /// read whole.
-    pub(crate) fn as_stored(self) -> bool {
+    pub fn as_stored(self) -> bool {
         matches!(self, Packing::Plain | Packing::Words { .. })
     }
 }
@@ -475,12 +475,12 @@ impl Packing {
     }
 
     /// The physical line a `served`-wide logical line occupies.
-    pub(crate) fn physical(&self, served: usize) -> usize {
+    pub fn physical(&self, served: usize) -> usize {
         served / self.factor()
     }
 
     /// The width a binding `bound` wide serves.
-    pub(crate) fn served(&self, bound: usize) -> usize {
+    pub fn served(&self, bound: usize) -> usize {
         bound * self.factor()
     }
 }

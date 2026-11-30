@@ -75,14 +75,25 @@ fn insert_value<E: Numeric, N: Size, K: Size>(
 ) {
     ordered_only(monoid);
     let k = K::value();
+    if !every_lane::<N>(stays_ahead::<E, N>(this.values[k - 1], value, monoid)) {
+        enter::<E, N, K>(this, value, monoid);
+    }
+}
+
+/// `value` entering the list it beats the last slot of.
+#[cube]
+fn enter<E: Numeric, N: Size, K: Size>(
+    this: &mut TopValues<E, N, K>,
+    value: Vector<E, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
     let lanes = N::value();
     let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
-    if !every_lane::<N>(stays_ahead::<E, N>(this.values[k - 1], value, monoid)) {
-        if comptime!(unrolled || lanes > 1) {
-            this.walk(value, monoid, unrolled);
-        } else {
-            this.shift_in(value, monoid);
-        }
+    if comptime!(unrolled || lanes > 1) {
+        this.walk(value, monoid, unrolled);
+    } else {
+        this.shift_in(value, monoid);
     }
 }
 
@@ -279,36 +290,50 @@ impl<E: Numeric, N: Size, K: Size> Carrier for TopValues<E, N, K> {
         );
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
-            UnitShare::Plane => {
-                let k = K::value();
-                let lanes = N::value();
-                if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
-                    TopValues::<E, N, K>::across_plane_by_shifts(value, monoid)
-                } else {
-                    TopValues::<E, N, K>::across_plane_by_cursor(value, monoid)
-                }
-            }
+            UnitShare::Plane => TopValues::<E, N, K>::across_plane(value, monoid),
             UnitShare::Group { unit_bits } => {
-                let k = K::value();
-                let mut total = value;
-                #[unroll]
-                for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-                    if comptime!(unit_bits & (1 << bit) != 0) {
-                        let mask = 1u32 << bit;
-                        let mut other = Array::new(k);
-                        #[unroll]
-                        for j in 0..k {
-                            other[j] = plane_shuffle_xor(total.values[j], mask);
-                        }
-                        total = TopValues::<E, N, K>::combine(
-                            total,
-                            TopValues::<E, N, K>::new(other),
-                            monoid,
-                        );
-                    }
-                }
-                total
+                TopValues::<E, N, K>::across_group(value, unit_bits, monoid)
             }
         }
+    }
+}
+
+#[cube]
+impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
+    /// The `K` best of the plane's lists, by shifts where the lists unroll or hold several lanes,
+    /// by cursor otherwise.
+    fn across_plane(value: Self, #[comptime] monoid: Monoid) -> Self {
+        let k = K::value();
+        let lanes = N::value();
+        if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
+            TopValues::<E, N, K>::across_plane_by_shifts(value, monoid)
+        } else {
+            TopValues::<E, N, K>::across_plane_by_cursor(value, monoid)
+        }
+    }
+
+    /// The lists of the units whose index differs only in `unit_bits`, swapped and combined one
+    /// bit at a time.
+    fn across_group(value: Self, #[comptime] unit_bits: usize, #[comptime] monoid: Monoid) -> Self {
+        let mut total = value;
+        #[unroll]
+        for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
+            if comptime!(unit_bits & (1 << bit) != 0) {
+                total = TopValues::<E, N, K>::combined_across_bit(total, bit, monoid);
+            }
+        }
+        total
+    }
+
+    /// `total` combined with the list of the unit whose index differs in bit `bit`.
+    fn combined_across_bit(total: Self, #[comptime] bit: u32, #[comptime] monoid: Monoid) -> Self {
+        let k = K::value();
+        let mask = 1u32 << bit;
+        let mut other = Array::new(k);
+        #[unroll]
+        for j in 0..k {
+            other[j] = plane_shuffle_xor(total.values[j], mask);
+        }
+        TopValues::<E, N, K>::combine(total, TopValues::<E, N, K>::new(other), monoid)
     }
 }

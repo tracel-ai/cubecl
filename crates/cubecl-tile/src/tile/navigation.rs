@@ -91,6 +91,18 @@ pub fn at_from(this: &Tile, region: &Region, #[comptime] i: usize) -> Tile {
     }
 }
 
+/// [`at_step`] of a plane tile, which passes through: legal only where the level cuts nothing on
+/// m/n.
+#[cube]
+fn plane_tile_at(tile: &PlaneTile, step: &Step, #[comptime] space: &Space) -> TileKind {
+    comptime!(assert!(
+        !MatrixGrid::new(&step.level, space).cuts(),
+        "Tile::at: a level that cuts tiles cannot select into a single plane \
+         tile (it needs a partition, or a memory output)"
+    ));
+    TileKind::new_PlaneTile(tile.clone())
+}
+
 #[cube]
 pub fn at_step(this: &Tile, step: &Step) -> Tile {
     let tile_kind = match &this.kind() {
@@ -99,14 +111,7 @@ pub fn at_step(this: &Tile, step: &Step) -> Tile {
         TileKind::Procedural(p) => TileKind::new_Procedural(p.at(step, &this.placement().space)),
         TileKind::Lines(c) => TileKind::new_Lines(c.at(step, &this.placement().space)),
         // A plane tile passes through; legal only where the level cuts nothing on m/n.
-        TileKind::PlaneTile(t) => {
-            comptime!(assert!(
-                !MatrixGrid::new(&step.level, &this.placement().space).cuts(),
-                "Tile::at: a level that cuts tiles cannot select into a single plane \
-                 tile (it needs a partition, or a memory output)"
-            ));
-            TileKind::new_PlaneTile(t.clone())
-        }
+        TileKind::PlaneTile(t) => plane_tile_at(t, step, &this.placement().space),
         TileKind::PlanePartition(p) => p.at_step(step, &this.placement().space),
     };
     let windowed = Tile::from_parts(
@@ -191,35 +196,50 @@ pub fn over(this: &Tile, #[comptime] level: &Level) -> Walk {
 pub fn witnessed_space(#[comptime] space: &Space, a: &Tile, b: &Tile, c: &Tile) -> Space {
     let mut sizes = Sequence::<usize>::new();
     if !space.is_static() {
-        #[unroll]
-        for p in 0..space.rank() {
-            let dimension = space.dimension_at(p);
-            // Evaluate `Static` dimensions here so one `Dynamic` dimension doesn't require a bound
-            // for the rest.
-            let size = match space.extent_raw(dimension) {
-                Extent::Static(n) => comptime!(n).runtime(),
-                Extent::Dynamic => {
-                    let by_a = a.witnesses(dimension);
-                    let by_b = b.witnesses(dimension);
-                    let by_c = c.witnesses(dimension);
-                    if comptime!(by_a) {
-                        a.runtime_extent(dimension)
-                    } else if comptime!(by_b) {
-                        b.runtime_extent(dimension)
-                    } else if comptime!(by_c) {
-                        c.runtime_extent(dimension)
-                    } else {
-                        panic!(
-                            "witnessed_space: {dimension:?} is Dynamic and no operand states its size; \
-                             every operand spanning it gathers over it, holds it Static, or is a \
-                             fragment. Keep it Static in the kernel space, or give the operation \
-                             an operand that maps it identically"
-                        )
-                    }
-                }
-            };
-            sizes.push(size);
-        }
+        push_witnessed_sizes(&mut sizes, space, a, b, c);
     }
     Space::with_sizes(space, sizes)
+}
+
+/// Pushes each dimension's size of `space` onto `sizes`, a [`Dynamic`](crate::Extent) one sized
+/// by the first of `a`, `b`, `c` that witnesses it.
+#[cube]
+fn push_witnessed_sizes(
+    sizes: &mut Sequence<usize>,
+    #[comptime] space: &Space,
+    a: &Tile,
+    b: &Tile,
+    c: &Tile,
+) {
+    #[unroll]
+    for p in 0..space.rank() {
+        let dimension = space.dimension_at(p);
+        // Evaluate `Static` dimensions here so one `Dynamic` dimension doesn't require a bound
+        // for the rest.
+        let size = match space.extent_raw(dimension) {
+            Extent::Static(n) => comptime!(n).runtime(),
+            Extent::Dynamic => witnessed_extent(dimension, a, b, c),
+        };
+        sizes.push(size);
+    }
+}
+
+/// The extent of the [`Dynamic`](crate::Extent) `dimension` the first of `a`, `b`, `c` that
+/// [`witnesses`](Tile::witnesses) it states.
+#[cube]
+fn witnessed_extent(#[comptime] dimension: Dimension, a: &Tile, b: &Tile, c: &Tile) -> usize {
+    let by_a = a.witnesses(dimension);
+    let by_b = b.witnesses(dimension);
+    let by_c = c.witnesses(dimension);
+    match comptime!((by_a, by_b, by_c)) {
+        (true, _, _) => a.runtime_extent(dimension),
+        (false, true, _) => b.runtime_extent(dimension),
+        (false, false, true) => c.runtime_extent(dimension),
+        (false, false, false) => panic!(
+            "witnessed_space: {dimension:?} is Dynamic and no operand states its size; \
+             every operand spanning it gathers over it, holds it Static, or is a \
+             fragment. Keep it Static in the kernel space, or give the operation \
+             an operand that maps it identically"
+        ),
+    }
 }
