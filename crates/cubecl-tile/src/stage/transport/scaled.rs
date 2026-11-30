@@ -25,19 +25,33 @@ pub fn copy_scaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
     let sw = comptime!(load.values());
     let packing = src.packing();
     match comptime!(packing) {
-        Packing::Plain | Packing::Words { .. } => {
-            let size!(SW) = sw;
-            copy_decoded::<S, R, R, SW>(
-                this,
-                src,
-                src.nd_packed::<R, SW>(comptime!(Guard::Checked)),
-            );
-        }
+        Packing::Plain | Packing::Words { .. } => copy_decoded_from_values::<S, R>(this, src, sw),
         Packing::Packed { field: _ } => {
-            let size!(WP) = comptime!(packing.physical(sw));
-            copy_decoded::<S, R, u32, WP>(this, src, src.nd_words::<WP>(comptime!(Guard::Checked)));
+            copy_decoded_from_words::<S, R>(this, src, comptime!(packing.physical(sw)))
         }
     }
+}
+
+/// [`copy_decoded`] over the source's values as it serves them, `sw` a load.
+#[cube]
+fn copy_decoded_from_values<S: Numeric, R: Numeric>(
+    this: &mut Tile,
+    src: &Tile,
+    #[comptime] sw: usize,
+) {
+    let size!(SW) = sw;
+    copy_decoded::<S, R, R, SW>(this, src, src.nd_packed::<R, SW>(comptime!(Guard::Checked)));
+}
+
+/// [`copy_decoded`] over the source's words as stored, `wp` a load.
+#[cube]
+fn copy_decoded_from_words<S: Numeric, R: Numeric>(
+    this: &mut Tile,
+    src: &Tile,
+    #[comptime] wp: usize,
+) {
+    let size!(WP) = wp;
+    copy_decoded::<S, R, u32, WP>(this, src, src.nd_words::<WP>(comptime!(Guard::Checked)));
 }
 
 /// The copy, over `stored`: the source's loads as its buffer holds them, cyclically across
@@ -387,19 +401,40 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
     #[unroll]
     for t in 0..turns {
         if lines.takes_turn(t) {
-            let line = lines.region(t).coord(Level::COPIED) as u32;
-            let start = load.start(line, &space);
-            raw[t] = stored.read(load.index(&start, &space));
-            #[unroll]
-            for c in 0..per_load {
-                let offset = comptime!(c * sw / per_load);
-                let at = line_coords(&start, &load, offset, &space);
-                // The scale's word as stored, nothing computed on it: a wait for the load
-                // here would be a wait for every load issued before it.
-                let own = inner.scale_coords(&at, &space);
-                scales[t * per_load + c] = inner.scale_word_at(&own, comptime!(Guard::Checked));
-            }
+            fetch_decoded_turn::<I, WP>(
+                &stored, &inner, &lines, raw, scales, t, &load, &space, per_load,
+            );
         }
+    }
+}
+
+/// [`fetch_decoded_from`]'s turn `t` over `lines`: read its load of `stored` into `raw`, and
+/// the word of each of the load's `per_load` scales, kept by `inner`, into `scales`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn fetch_decoded_turn<I: Numeric, WP: Size>(
+    stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
+    inner: &Tile,
+    lines: &Walk,
+    raw: &mut Array<Vector<I, WP>>,
+    scales: &mut Array<u32>,
+    #[comptime] t: usize,
+    #[comptime] load: &VectorTile,
+    #[comptime] space: &Space,
+    #[comptime] per_load: usize,
+) {
+    let sw = comptime!(load.values());
+    let line = lines.region(t).coord(Level::COPIED) as u32;
+    let start = load.start(line, space);
+    raw[t] = stored.read(load.index(&start, space));
+    #[unroll]
+    for c in 0..per_load {
+        let offset = comptime!(c * sw / per_load);
+        let at = line_coords(&start, load, offset, space);
+        // The scale's word as stored, nothing computed on it: a wait for the load
+        // here would be a wait for every load issued before it.
+        let own = inner.scale_coords(&at, space);
+        scales[t * per_load + c] = inner.scale_word_at(&own, comptime!(Guard::Checked));
     }
 }
 
@@ -458,33 +493,74 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[unroll]
     for t in 0..turns {
         if lines.takes_turn(t) {
-            let line = lines.region(t).coord(Level::COPIED) as u32;
-            let start = load.start(line, &space);
-            let held = raw[t];
-            #[unroll]
-            for s in 0..per_load {
-                let lines_under = comptime!(sw / vw / per_load);
-                let own = inner.scale_coords(
-                    &line_coords(&start, &load, s * lines_under * vw, &space),
-                    &space,
-                );
-                let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
-                let decode = ScaledDecode::under::<O>(block * coarse, through_products);
-                decode.write_lines::<S, O, I, WP, VW>(
-                    held,
-                    &mut out,
-                    &start,
-                    s * lines_under,
-                    lines_under,
-                    &load,
-                    &space,
-                    &dst,
-                    &lands,
-                    mem,
-                    stored_as,
-                );
-            }
+            store_decoded_turn::<S, O, I, WP, VW>(
+                raw,
+                scales,
+                &mut out,
+                &inner,
+                &lines,
+                coarse,
+                through_products,
+                mem,
+                t,
+                &load,
+                &space,
+                &dst,
+                &lands,
+                per_load,
+                stored_as,
+            );
         }
+    }
+}
+
+/// [`store_decoded_lines`]'s turn `t` over `lines`: decode the load `raw` holds under the scales
+/// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    raw: &Array<Vector<I, WP>>,
+    scales: &Array<u32>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    inner: &Tile,
+    lines: &Walk,
+    coarse: f32,
+    #[comptime] through_products: bool,
+    mem: &Memory,
+    #[comptime] t: usize,
+    #[comptime] load: &VectorTile,
+    #[comptime] space: &Space,
+    #[comptime] dst: &Space,
+    #[comptime] lands: &VectorTile,
+    #[comptime] per_load: usize,
+    #[comptime] stored_as: Packing,
+) {
+    let (sw, vw) = comptime!((load.values(), lands.values()));
+    let line = lines.region(t).coord(Level::COPIED) as u32;
+    let start = load.start(line, space);
+    let held = raw[t];
+    #[unroll]
+    for s in 0..per_load {
+        let lines_under = comptime!(sw / vw / per_load);
+        let own = inner.scale_coords(
+            &line_coords(&start, load, s * lines_under * vw, space),
+            space,
+        );
+        let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
+        let decode = ScaledDecode::under::<O>(block * coarse, through_products);
+        decode.write_lines::<S, O, I, WP, VW>(
+            held,
+            out,
+            &start,
+            s * lines_under,
+            lines_under,
+            load,
+            space,
+            dst,
+            lands,
+            mem,
+            stored_as,
+        );
     }
 }
 

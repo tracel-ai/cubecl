@@ -33,9 +33,13 @@ pub fn copy_quantized_from<F: Float>(this: &mut Tile, src: &Tile) {
         Packing::Plain | Packing::Words { .. } => {
             copy_encoded_as_stored::<F>(&*this, src, &mut into, coarse, sw)
         }
-        Packing::Packed { field: _ } => {
-            copy_encoded_as_words::<F>(&*this, src, &mut into, coarse, comptime!(packing.physical(sw)))
-        }
+        Packing::Packed { field: _ } => copy_encoded_as_words::<F>(
+            &*this,
+            src,
+            &mut into,
+            coarse,
+            comptime!(packing.physical(sw)),
+        ),
     }
 }
 
@@ -174,7 +178,11 @@ fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
             let inner = comptime!(load.offset_along(offset, space.dimension_at(p)) as u32);
             let coord = start.at(p) + inner;
             at.push(coord);
-            push_where_spanned(&mut to, coord, comptime!(from.contains(space.dimension_at(p))));
+            push_where_spanned(
+                &mut to,
+                coord,
+                comptime!(from.contains(space.dimension_at(p))),
+            );
         }
         held[c] = read.read(line.index(&to, from));
         if fused {

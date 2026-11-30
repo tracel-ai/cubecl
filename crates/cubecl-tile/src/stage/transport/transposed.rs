@@ -366,13 +366,9 @@ impl Memory {
                 &fill,
                 lines,
             ),
-            None => fill_block_by_block::<T, R, SW>(
-                d,
-                &s,
-                &layout,
-                comptime!(blocks.clone()),
-                &fill,
-            ),
+            None => {
+                fill_block_by_block::<T, R, SW>(d, &s, &layout, comptime!(blocks.clone()), &fill)
+            }
         }
     }
 
