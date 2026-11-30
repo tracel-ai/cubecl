@@ -50,6 +50,19 @@ enum Takes {
 }
 
 /// A partitioning stated from the leaf up.
+///
+/// # Assumptions
+///
+/// Every count, and every number of cubes or planes a level is dealt to, is at least one. A
+/// modifier ([`across`](Self::across), [`ordered`](Self::ordered), [`shared_by`](Self::shared_by),
+/// [`batches`](Self::batches), [`filled_by`](Self::filled_by), [`interleaved`](Self::interleaved),
+/// [`reversed`](Self::reversed)) follows the level it modifies, and `across` and `ordered` follow a
+/// cube level.
+///
+/// # Guarantees
+///
+/// [`build`](Self::build) returns the levels outermost first, each level's tile the product of
+/// what was stated below it.
 #[derive(Clone, Debug)]
 pub struct Levels {
     /// What one tile of each dimension covers so far, leaf up.
@@ -71,6 +84,10 @@ impl Levels {
     }
 
     /// Every worker steps through this many of the level below.
+    ///
+    /// # Panics
+    ///
+    /// Where a count is zero.
     pub fn walk(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Walk, counts)
     }
@@ -81,6 +98,10 @@ impl Levels {
     }
 
     /// This many of the thing below, one per unit of the plane.
+    ///
+    /// # Panics
+    ///
+    /// Where a count is zero.
     pub fn units(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Distribute(ComputeScope::Unit), counts)
     }
@@ -100,12 +121,20 @@ impl Levels {
     }
 
     /// This many of the level below, one per plane of the cube.
+    ///
+    /// # Panics
+    ///
+    /// Where a count is zero.
     pub fn planes(self, counts: &[(Dimension, usize)]) -> Self {
         self.state(Coverage::Distribute(ComputeScope::Plane), counts)
     }
 
     /// This many of the level below, one per group of `planes` consecutive planes of the cube: an
     /// instruction the group's planes issue together, a plane group MMA's four, takes each tile.
+    ///
+    /// # Panics
+    ///
+    /// Where `planes` is one or fewer, or a count is zero.
     pub fn plane_groups(self, planes: usize, counts: &[(Dimension, usize)]) -> Self {
         assert!(
             planes > 1,
@@ -120,7 +149,15 @@ impl Levels {
     /// Every tile of the level below along `dimension`, dealt to `planes` planes of the cube in
     /// runs: the planes need not divide the tiles, and a plane past the last whole run takes the
     /// rest. What splits a walk between the planes where its steps have no factor the planes fit.
+    ///
+    /// # Panics
+    ///
+    /// Where `planes` is zero.
     pub fn planes_across(self, dimension: Dimension, planes: usize) -> Self {
+        assert!(
+            planes > 0,
+            "Levels::planes_across: the tiles should go to at least one plane"
+        );
         let mut levels = self.every(Coverage::Distribute(ComputeScope::Plane), &[dimension]);
         levels.last("planes_across").across = Some((dimension, planes));
         levels
@@ -190,7 +227,15 @@ impl Levels {
 
     /// Distribute `dimension` of the cube level just stated across `cubes` cubes, each a run
     /// (split-K).
+    ///
+    /// # Panics
+    ///
+    /// Where `cubes` is zero, or the level just stated is no cube level naming `dimension`.
     pub fn across(mut self, dimension: Dimension, cubes: usize) -> Self {
+        assert!(
+            cubes > 0,
+            "Levels::across: the runs should go to at least one cube"
+        );
         let stated = self.last("across");
         assert!(
             stated.coverage == Coverage::Distribute(ComputeScope::Cube),
@@ -206,7 +251,15 @@ impl Levels {
     }
 
     /// Distribute this level's tiles to `cubes` cubes as one flat index (stream-K).
+    ///
+    /// # Panics
+    ///
+    /// Where `cubes` is zero.
     pub fn shared_by(mut self, cubes: usize) -> Self {
+        assert!(
+            cubes > 0,
+            "Levels::shared_by: the tiles should go to at least one cube"
+        );
         self.last("shared_by").shared_by = Some(cubes);
         self
     }
@@ -348,6 +401,10 @@ impl Levels {
     }
 
     fn grow(&mut self, dimension: Dimension, count: usize) {
+        assert!(
+            count > 0,
+            "Levels: {dimension:?} should be stated a count of at least one tile"
+        );
         assert!(
             !self.closed.contains(&dimension),
             "Levels: {dimension:?} was taken whole by a level below, so nothing above it may state a \

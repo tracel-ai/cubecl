@@ -135,7 +135,12 @@ impl TmaTerm {
     }
 
     /// This term over `divisor`: a position the box's origin only ever takes at multiples of it.
+    ///
+    /// # Panics
+    ///
+    /// Where `divisor` is zero.
     pub fn over(self, divisor: u32) -> Self {
+        assert!(divisor > 0, "TmaTerm::over: the divisor should not be zero");
         Self { divisor, ..self }
     }
 

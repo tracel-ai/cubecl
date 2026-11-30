@@ -19,7 +19,19 @@ pub enum CubeOrder {
 
 impl CubeOrder {
     /// A strip one box wide is [`RowMajor`](CubeOrder::RowMajor).
+    ///
+    /// # Assumptions
+    ///
+    /// A swizzle's strips are at least one box wide.
+    ///
+    /// # Panics
+    ///
+    /// On a swizzle zero boxes wide.
     pub fn canonicalize(self) -> Self {
+        assert!(
+            !matches!(self, CubeOrder::SwizzleRow(0) | CubeOrder::SwizzleCol(0)),
+            "CubeOrder: a swizzle's strip should be at least one box wide"
+        );
         match self {
             CubeOrder::SwizzleRow(1) | CubeOrder::SwizzleCol(1) => CubeOrder::RowMajor,
             other => other,
