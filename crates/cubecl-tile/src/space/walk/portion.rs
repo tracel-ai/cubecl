@@ -73,7 +73,10 @@ impl Portion {
     pub fn run(&self) -> usize {
         self.run
     }
+}
 
+#[cube]
+impl Portion {
     /// Whether `run`, one of the [`nth_holders`](Portion::nth_holders) of the `i`-th region the portion
     /// touches, starts there rather than in a region before it.
     pub(crate) fn starts_in(&self, i: usize, run: usize) -> bool {

@@ -99,23 +99,6 @@ impl DimensionDistribution {
         })
     }
 
-    /// Whether every worker's run along a dimension is the full one.
-    fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
-        match level.cut(dimension).count {
-            Count::AllAcross(workers) => match space.extent_raw(dimension) {
-                Extent::Static(extent) => extent
-                    .div_ceil(level.cut(dimension).tile)
-                    .is_multiple_of(workers),
-                Extent::Dynamic => false,
-            },
-            Count::InTurns { units, .. } => match (level.tiles_const(space, dimension), units) {
-                (Some(tiles), Some(units)) => tiles.is_multiple_of(units),
-                _ => false,
-            },
-            Count::Stated(_) | Count::All => true,
-        }
-    }
-
     /// The instance counts of same-dimension dimensions inside `dimension` that `space` does not
     /// span. Panics where such a dimension has no comptime count.
     pub fn unspanned_weight(level: &Level, space: &Space, dimension: Dimension) -> usize {
@@ -212,6 +195,25 @@ impl DimensionDistribution {
             ComputeScope::Plane | ComputeScope::PlaneGroup { .. } | ComputeScope::Unit => {
                 ComputeScope::position(compute_scope)
             }
+        }
+    }
+}
+
+impl DimensionDistribution {
+    /// Whether every worker's run along a dimension is the full one.
+    fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
+        match level.cut(dimension).count {
+            Count::AllAcross(workers) => match space.extent_raw(dimension) {
+                Extent::Static(extent) => extent
+                    .div_ceil(level.cut(dimension).tile)
+                    .is_multiple_of(workers),
+                Extent::Dynamic => false,
+            },
+            Count::InTurns { units, .. } => match (level.tiles_const(space, dimension), units) {
+                (Some(tiles), Some(units)) => tiles.is_multiple_of(units),
+                _ => false,
+            },
+            Count::Stated(_) | Count::All => true,
         }
     }
 }
