@@ -1,4 +1,4 @@
-use core::{any::TypeId, cell::RefCell, fmt::Display, hash::Hash};
+use core::{cell::RefCell, fmt::Display, hash::Hash};
 
 use alloc::string::ToString;
 use cubecl_environment::collections::HashMap;
@@ -26,13 +26,13 @@ use pliron::{
     opts::constants::BranchOpFoldInterface,
     printable::{Printable, indented_nl},
     symbol_table::SymbolTableCollection,
-    utils::table::{ISet, SmallSet},
+    utils::table::SmallSet,
 };
 use smallvec::SmallVec;
 
 use crate::analyses::{
     dataflow_solver::{
-        AnalysisState, ChangeResult, DataflowAnalysis, ProgramPoint, SolverWorkItem,
+        AnalysisId, AnalysisState, ChangeResult, DataflowAnalysis, ProgramPoint, SolverWorkItem,
         sccp::{
             ConstantLattice, ConstantValue, DummySparseConstantPropagation,
             SparseConstantPropagationAnalysis,
@@ -90,8 +90,8 @@ impl Printable for ControlFlowAnchor {
 pub struct Executable {
     anchor: ControlFlowAnchor,
     live: bool,
-    dependents: RefCell<ISet<SolverWorkItem>>,
-    subscribers: RefCell<SmallSet<TypeId, 4>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
+    subscribers: RefCell<SmallSet<AnalysisId, 4>>,
 }
 
 impl Printable for Executable {
@@ -128,8 +128,8 @@ impl Executable {
         }
     }
 
-    pub fn block_content_subscribe<A: 'static>(&self) {
-        self.subscribers.borrow_mut().insert(TypeId::of::<A>());
+    pub fn block_content_subscribe(&self, analysis: AnalysisId) {
+        self.subscribers.borrow_mut().insert(analysis);
     }
 }
 
@@ -160,10 +160,8 @@ impl AnalysisState for Executable {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver) {
@@ -197,7 +195,7 @@ pub struct PredecessorState {
     all_known: bool,
     known_predecessors: SmallSet<Ptr<Operation>, 4>,
     successor_inputs: HashMap<Ptr<Operation>, Vec<Value>>,
-    dependents: RefCell<ISet<SolverWorkItem>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
 }
 
 impl Printable for PredecessorState {
@@ -294,10 +292,8 @@ impl AnalysisState for PredecessorState {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, _ctx: &Context, solver: &DataflowSolver) {
@@ -394,7 +390,7 @@ impl DeadCodeAnalysis {
                 solver
                     .get_or_create::<Executable>(block.into())
                     .deref()
-                    .block_content_subscribe::<Self>();
+                    .block_content_subscribe(solver.analysis_id::<Self>());
             }
             self.visit(solver, ctx, ProgramPoint::after_op(ctx, op))?;
         }
@@ -490,7 +486,7 @@ impl DeadCodeAnalysis {
         let mut operands = SmallVec::with_capacity(op.deref(ctx).get_num_operands());
         for operand in op.deref(ctx).operands() {
             let cv = solver.get_or_create::<ConstantLattice>(operand);
-            cv.deref().use_def_subscribe::<Self>();
+            cv.deref().use_def_subscribe(solver.analysis_id::<Self>());
             // Not yet initialized, skip until SCCP runs
             if matches!(cv.deref().value(), ConstantValue::Uninitialized) {
                 return None;
