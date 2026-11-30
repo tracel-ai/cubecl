@@ -73,15 +73,33 @@ pub fn cube_positions(
     let (count_x, count_y) = cubes;
     match order.canonicalize() {
         CubeOrder::RowMajor => (flat.remainder(count_x), flat.divided_by(count_x)),
-        CubeOrder::SwizzleRow(width) => {
-            let (step, along) = swizzle_ragged(flat, count_y, comptime!(width as u32), count_x);
-            (along as usize, step as usize)
-        }
-        CubeOrder::SwizzleCol(width) => {
-            let (step, along) = swizzle_ragged(flat, count_x, comptime!(width as u32), count_y);
-            (step as usize, along as usize)
-        }
+        CubeOrder::SwizzleRow(width) => along_first(swizzle_ragged(
+            flat,
+            count_y,
+            comptime!(width as u32),
+            count_x,
+        )),
+        CubeOrder::SwizzleCol(width) => step_first(swizzle_ragged(
+            flat,
+            count_x,
+            comptime!(width as u32),
+            count_y,
+        )),
     }
+}
+
+/// A swizzle's `(step, along)` as positions, in that order.
+#[cube]
+fn step_first(swizzled: Coords2d) -> (usize, usize) {
+    let (step, along) = swizzled;
+    (step as usize, along as usize)
+}
+
+/// A swizzle's `(step, along)` as positions, `along` first.
+#[cube]
+fn along_first(swizzled: Coords2d) -> (usize, usize) {
+    let (step, along) = swizzled;
+    (along as usize, step as usize)
 }
 
 /// [`swizzle`](fn@swizzle) over strips cut from a dimension of `strip_dimension` elements that
@@ -244,12 +262,10 @@ mod tests {
         match order.canonicalize() {
             CubeOrder::RowMajor => (flat % count_x, flat / count_x),
             CubeOrder::SwizzleRow(width) => {
-                let (step, along) = swizzle_ragged(flat, count_y, width as u32, count_x);
-                (along as usize, step as usize)
+                along_first(swizzle_ragged(flat, count_y, width as u32, count_x))
             }
             CubeOrder::SwizzleCol(width) => {
-                let (step, along) = swizzle_ragged(flat, count_x, width as u32, count_y);
-                (step as usize, along as usize)
+                step_first(swizzle_ragged(flat, count_x, width as u32, count_y))
             }
         }
     }

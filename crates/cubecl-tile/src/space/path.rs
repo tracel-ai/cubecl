@@ -83,10 +83,7 @@ impl Path {
     /// The dimensions the root's partitioning distributes across a cube's planes that `along`
     /// admits, each with its count of planes, outermost first: the planes holding the same box of a
     /// tile that lacks those dimensions, or splitting the same slices of one that runs along them.
-    pub fn planes_along(
-        &self,
-        along: impl Fn(Dimension) -> bool,
-    ) -> Vec<(Dimension, usize)> {
+    pub fn planes_along(&self, along: impl Fn(Dimension) -> bool) -> Vec<(Dimension, usize)> {
         let mut handed = self.root.space().clone();
         let mut planes = Vec::new();
         for level in self.root.levels() {

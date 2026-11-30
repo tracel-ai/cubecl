@@ -4,7 +4,8 @@
 use cubecl::prelude::*;
 
 use crate::{
-    ComputeScope, Count, CubeAxis, Dimension, Extent, Integer, IntegerExpand, Level, Space, Spread,
+    ComputeScope, Coords, Count, CubeAxis, Dimension, Extent, Integer, IntegerExpand, Level, Space,
+    Spread,
 };
 
 /// One dimension of a level: walked whole by every instance, or distributed over the level's scope.
@@ -152,17 +153,7 @@ impl DimensionDistribution {
         if divides {
             run
         } else {
-            match spread {
-                Spread::Contiguous => {
-                    let start = pos.times(run);
-                    run.min_with(grid.max_with(start).minus(start))
-                }
-                Spread::Interleaved => grid
-                    .max_with(pos)
-                    .minus(pos)
-                    .plus(instances.minus(1usize))
-                    .divided_by(instances),
-            }
+            DimensionDistribution::clamped_tiles(grid, pos, instances, run, spread)
         }
     }
 
@@ -189,14 +180,24 @@ impl DimensionDistribution {
     /// This unit's place among the units [`units_within`](DimensionDistribution::units_within)
     /// counts: its place in its instance of `within` ([`ComputeScope::unit`]), among the filling
     /// planes' units where the cube sets the last `fillers` aside.
-    pub fn unit_within(
-        #[comptime] within: ComputeScope,
-        #[comptime] fillers: usize,
-    ) -> usize {
+    pub fn unit_within(#[comptime] within: ComputeScope, #[comptime] fillers: usize) -> usize {
         match fillers {
             0 => ComputeScope::unit(within),
             fillers => (UNIT_POS - (CUBE_DIM - comptime!(fillers as u32) * CUBE_DIM_X)) as usize,
         }
+    }
+
+    /// Pushes a dimension every instance walks whole onto a walk's coordinates: position `0`,
+    /// every one of the `extent` tiles, one apart.
+    pub fn push_walked(
+        extent: usize,
+        positions: &mut Coords<usize>,
+        counts: &mut Coords<usize>,
+        scales: &mut Coords<usize>,
+    ) {
+        positions.push(0usize);
+        counts.push(extent);
+        scales.push(1usize);
     }
 
     /// The raw hardware position of the instances this distribution hands tiles to.
@@ -212,5 +213,33 @@ impl DimensionDistribution {
                 ComputeScope::position(compute_scope)
             }
         }
+    }
+}
+
+#[cube]
+impl DimensionDistribution {
+    /// [`tiles`](DimensionDistribution::tiles) where a run may reach past the grid: the run
+    /// clamped to the tiles left from where it starts.
+    fn clamped_tiles(
+        grid: usize,
+        pos: usize,
+        instances: usize,
+        run: usize,
+        #[comptime] spread: Spread,
+    ) -> usize {
+        match spread {
+            Spread::Contiguous => DimensionDistribution::contiguous_tiles(grid, pos, run),
+            Spread::Interleaved => grid
+                .max_with(pos)
+                .minus(pos)
+                .plus(instances.minus(1usize))
+                .divided_by(instances),
+        }
+    }
+
+    /// The tiles left of a `grid` in the run of `run` tiles instance `pos` starts.
+    fn contiguous_tiles(grid: usize, pos: usize, run: usize) -> usize {
+        let start = pos.times(run);
+        run.min_with(grid.max_with(start).minus(start))
     }
 }

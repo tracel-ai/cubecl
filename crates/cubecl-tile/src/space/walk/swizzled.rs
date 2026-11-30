@@ -15,18 +15,34 @@ pub fn swizzled_positions(
 ) -> Coords<usize> {
     let mut out = Coords::<usize>::new();
     if level.order().swizzles() {
-        let (x_at, y_at) = comptime!(in_plane_dimensions(space, level));
-        let (count_x, count_y) = (instances.at(x_at), instances.at(y_at));
-        let flat =
-            CubeAxis::position(CubeAxis::X).plus(CubeAxis::position(CubeAxis::Y).times(count_x));
-        let (x, y) = cube_positions(flat, (count_x, count_y), level.order());
-        out.push(x);
-        out.push(y);
+        push_cube_positions(space, level, instances, &mut out);
     } else {
-        out.push(0usize);
-        out.push(0usize);
+        push_origin(&mut out);
     }
     out
+}
+
+/// Pushes onto `out` the two in-plane positions the swizzled cube level puts this cube at.
+#[cube]
+fn push_cube_positions(
+    #[comptime] space: &Space,
+    #[comptime] level: &Level,
+    instances: &Coords<usize>,
+    out: &mut Coords<usize>,
+) {
+    let (x_at, y_at) = comptime!(in_plane_dimensions(space, level));
+    let (count_x, count_y) = (instances.at(x_at), instances.at(y_at));
+    let flat = CubeAxis::position(CubeAxis::X).plus(CubeAxis::position(CubeAxis::Y).times(count_x));
+    let (x, y) = cube_positions(flat, (count_x, count_y), level.order());
+    out.push(x);
+    out.push(y);
+}
+
+/// Pushes two zero positions onto `out`.
+#[cube]
+fn push_origin(out: &mut Coords<usize>) {
+    out.push(0usize);
+    out.push(0usize);
 }
 
 /// Where this space holds the cube level's two in-plane dimensions, `(x, y)`. Panics unless each
