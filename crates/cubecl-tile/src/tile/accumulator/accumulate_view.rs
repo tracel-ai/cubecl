@@ -113,15 +113,16 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     /// Reduce a finished block across the plane; one unit writes the total.
     pub fn commit(&mut self, pos: C, value: Vector<E, V>) {
         match comptime!(self.drain) {
-            Drain::PlaneReduce => {
-                let combined = self.units.reduce::<Vector<E, V>>(value, self.monoid);
-                self.commit_shared(pos, combined, UNIT_POS_X == 0);
-            }
-            Drain::GroupReduce { unit_bits } => {
-                let combined = self.units.reduce::<Vector<E, V>>(value, self.monoid);
-                let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
-                self.commit_shared(pos, combined, unit_in_group == 0);
-            }
+            Drain::PlaneReduce => self.commit_shared(
+                pos,
+                self.units.reduce::<Vector<E, V>>(value, self.monoid),
+                UNIT_POS_X == 0,
+            ),
+            Drain::GroupReduce { unit_bits } => self.commit_shared(
+                pos,
+                self.units.reduce::<Vector<E, V>>(value, self.monoid),
+                (UNIT_POS_X & comptime!(unit_bits as u32)) == 0,
+            ),
             // A combine from repeating units would land once per unit, so one makes it.
             Drain::UnitZero => self.commit_shared(pos, value, UNIT_POS_X == 0),
             Drain::EachUnit => self.values.write(pos, value),
@@ -132,14 +133,17 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     fn commit_shared(&mut self, pos: C, combined: Vector<E, V>, leader: bool) {
         if leader {
             match comptime!(self.cell_read) {
-                CellRead::AtCommit => {
-                    let old = self.values.read(pos.clone());
-                    self.values
-                        .write(pos, self.monoid.combine::<Vector<E, V>>(old, combined));
-                }
+                CellRead::AtCommit => self.combine_into_cell(pos, combined),
                 CellRead::AtSeed | CellRead::Never => self.values.write(pos, combined),
             }
         }
+    }
+
+    /// `combined` combined into the cell at `pos`, read at commit.
+    fn combine_into_cell(&mut self, pos: C, combined: Vector<E, V>) {
+        let old = self.values.read(pos.clone());
+        self.values
+            .write(pos, self.monoid.combine::<Vector<E, V>>(old, combined));
     }
 }
 

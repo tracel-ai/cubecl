@@ -78,10 +78,7 @@ pub fn delivery(this: &Tile) -> comptime_type!(Delivery) {
 #[cube]
 pub fn fetches_straight_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::Memory(stage) => {
-            let feeds = feeds_straight(src, stage);
-            comptime!(this.element() == src.element() && feeds)
-        }
+        TileKind::Memory(stage) => fetches_straight_into(this, src, stage),
         TileKind::TmaGmem(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
@@ -90,21 +87,33 @@ pub fn fetches_straight_from(this: &Tile, src: &Tile) -> comptime_type!(bool) {
     }
 }
 
+/// [`fetches_straight_from`] into a window: `src` feeds the window `stage` as its lines lie, at
+/// this tile's element.
+#[cube]
+fn fetches_straight_into(this: &Tile, src: &Tile, stage: &Memory) -> comptime_type!(bool) {
+    let feeds = feeds_straight(src, stage);
+    comptime!(this.element() == src.element() && feeds)
+}
+
 /// Whether these values fill `stage` as their lines lie: memory its fill does not decode.
 #[cube]
 pub fn feeds_straight(this: &Tile, stage: &Memory) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::Memory(source) => {
-            let decodes = this.decodes();
-            let straight = stage.fetches_straight(source);
-            comptime!(!decodes && straight)
-        }
+        TileKind::Memory(source) => feeds_straight_from_memory(this, stage, source),
         TileKind::TmaGmem(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// [`feeds_straight`] of values in the window `source`.
+#[cube]
+fn feeds_straight_from_memory(this: &Tile, stage: &Memory, source: &Memory) -> comptime_type!(bool) {
+    let decodes = this.decodes();
+    let straight = stage.fetches_straight(source);
+    comptime!(!decodes && straight)
 }
 
 #[cube]
@@ -114,19 +123,26 @@ pub fn fragments_bounce(
     #[comptime] from_registers: bool,
 ) -> comptime_type!(bool) {
     match &this.kind() {
-        TileKind::Memory(m) => {
-            let addressed = m.store.addressed();
-            comptime!(
-                FragmentDrain::of(&m.access, addressed, in_place, from_registers)
-                    == FragmentDrain::Bounce
-            )
-        }
+        TileKind::Memory(m) => window_bounces(m, in_place, from_registers),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// [`fragments_bounce`] into the window `m`.
+#[cube]
+fn window_bounces(
+    m: &Memory,
+    #[comptime] in_place: bool,
+    #[comptime] from_registers: bool,
+) -> comptime_type!(bool) {
+    let addressed = m.store.addressed();
+    comptime!(
+        FragmentDrain::of(&m.access, addressed, in_place, from_registers) == FragmentDrain::Bounce
+    )
 }
 
 #[cube]
@@ -174,13 +190,7 @@ pub fn copy_level(this: &Tile) -> comptime_type!(Level) {
 #[cube]
 pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
     match &this.kind() {
-        TileKind::Memory(d) => {
-            let load = d.vector_tile(&this.placement().space);
-            comptime!(
-                load.along_one_dimension("a reader asking Tile::vector_size")
-                    .1
-            )
-        }
+        TileKind::Memory(d) => window_vector_size(d, &this.placement().space),
         TileKind::Lines(c) => c.line(),
         // The cells a line its readers take: words of a packed field's values.
         TileKind::TmaGmem(t) => comptime!(t.packing.served(t.width)),
@@ -188,6 +198,13 @@ pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
             comptime!(1usize)
         }
     }
+}
+
+/// [`vector_size`] of the window `d` over `space`: the values its load runs along one dimension.
+#[cube]
+fn window_vector_size(d: &Memory, #[comptime] space: &Space) -> comptime_type!(usize) {
+    let load = d.vector_tile(space);
+    comptime!(load.along_one_dimension("a reader asking Tile::vector_size").1)
 }
 
 #[cube]
@@ -199,11 +216,28 @@ pub fn vector_tile(this: &Tile) -> comptime_type!(VectorTile) {
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
-        | TileKind::Procedural(_) => {
-            let width = this.vector_size();
-            comptime!(VectorTile::run(space.dimension_at(space.rank() - 1), width))
-        }
+        | TileKind::Procedural(_) => innermost_run(this, &space),
     }
+}
+
+/// [`vector_tile`] of a tile that is no window: a run of its vector size along the innermost
+/// dimension of `space`.
+#[cube]
+fn innermost_run(this: &Tile, #[comptime] space: &Space) -> comptime_type!(VectorTile) {
+    let width = this.vector_size();
+    comptime!(VectorTile::run(space.dimension_at(space.rank() - 1), width))
+}
+
+/// [`request_init_from`] of the window `d`: what it opens from, the identity where it adds into
+/// what it holds.
+#[cube]
+fn window_init_from(d: &mut Memory, #[comptime] init_from: InitFrom) -> comptime_type!(InitFrom) {
+    let init_from = comptime!(match d.access.write {
+        Write::Accumulate | Write::Exclusive(_) => InitFrom::Identity,
+        Write::Replace => init_from,
+    });
+    d.set_init_from(comptime!(init_from));
+    comptime!(init_from)
 }
 
 #[cube]
@@ -212,14 +246,7 @@ pub fn request_init_from(
     #[comptime] init_from: InitFrom,
 ) -> comptime_type!(InitFrom) {
     match this.kind_mut() {
-        TileKind::Memory(d) => {
-            let init_from = comptime!(match d.access.write {
-                Write::Accumulate | Write::Exclusive(_) => InitFrom::Identity,
-                Write::Replace => init_from,
-            });
-            d.set_init_from(comptime!(init_from));
-            comptime!(init_from)
-        }
+        TileKind::Memory(d) => window_init_from(d, init_from),
         TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_)
         | TileKind::TmaGmem(_)
