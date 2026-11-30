@@ -368,12 +368,12 @@ impl Stages<OperandPair> {
 }
 
 // Line widths of a register-staged fill, bound by `fetch_buffers`.
-define_size!(pub(crate) FL);
-define_size!(pub(crate) FR);
+define_size!(pub FL);
+define_size!(pub FR);
 
 /// Registers holding one unit's register-staged fill of both operands: each operand's lines, and
 /// the scales of the lines a decoded operand lands (one unused scale for a straight one).
-pub(crate) type FetchBuffers<Lhs, Rhs> = (
+pub type FetchBuffers<Lhs, Rhs> = (
     Array<Vector<Lhs, FL>>,
     Array<Vector<Rhs, FR>>,
     Array<u32>,
@@ -382,7 +382,7 @@ pub(crate) type FetchBuffers<Lhs, Rhs> = (
 
 /// How a register fetch holds one operand's fill between the fetch and the store.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum FetchedFill {
+pub enum FetchedFill {
     /// The source's lines as they lie, stored as they were read.
     Straight,
     /// The packed source's loads as stored and the scale of every line they land, decoded at the

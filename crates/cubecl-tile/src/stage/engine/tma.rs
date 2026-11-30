@@ -30,9 +30,15 @@ pub fn issue_box<T: Numeric>(
     elected: u32,
 ) {
     if UNIT_POS == elected {
-        full.expect_tx(dest.size_bytes::<T>());
-        src.stage_into::<T>(dest, full);
+        announce_and_issue_box::<T>(dest, src, full);
     }
+}
+
+/// [`issue_box`] on the elected unit: announce the stage's bytes on `full`, then issue the box.
+#[cube]
+fn announce_and_issue_box<T: Numeric>(dest: &mut Memory, src: &TmaData, full: &Shared<Barrier>) {
+    full.expect_tx(dest.size_bytes::<T>());
+    src.stage_into::<T>(dest, full);
 }
 
 /// Bulk-copy `src`'s box into the stage `dest` and wait for it, on a barrier of its own: what a

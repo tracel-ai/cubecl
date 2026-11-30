@@ -6,7 +6,7 @@ use crate::*;
 
 /// What a stage of an operand holds, and so how its fill lands it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum StageElement {
+pub enum StageElement {
     /// The values the operand serves, which are what it stores: copied as they lie.
     Served,
     /// The values the operand serves, decoded by the fill: from scales, a codebook, packed fields
@@ -19,7 +19,7 @@ pub(crate) enum StageElement {
 
 impl StageElement {
     /// Whether the stage holds the values the operand serves, rather than its words.
-    pub(crate) fn holds_values(self) -> bool {
+    pub fn holds_values(self) -> bool {
         self != Self::Stored
     }
 }
@@ -28,11 +28,7 @@ impl StageElement {
 impl Memory {
     /// Cooperatively materialize a procedural source into this plain, direct scalar tile.
     /// Every unit its fill's level names ([`Level::copied_by`]) must own this window.
-    pub(crate) fn fill_procedural<T: Numeric>(
-        &mut self,
-        src: &Procedural,
-        #[comptime] space: &Space,
-    ) {
+    pub fn fill_procedural<T: Numeric>(&mut self, src: &Procedural, #[comptime] space: &Space) {
         comptime!(assert!(
             self.store.packing.as_stored()
                 && self.projection.is_direct()
@@ -59,7 +55,7 @@ impl Memory {
     /// ([`stage_element_for`](Tile::stage_element_for)). A plain operand staged as it lies is laid
     /// out in the order the fragments reading it take, `contracted` the Dimension its caller
     /// states a contraction sums it along ([`StageStorage::ordered_for_fragments`]).
-    pub(crate) fn stage<S: Numeric>(
+    pub fn stage<S: Numeric>(
         operand: &Tile,
         #[comptime] level: &Level,
         #[comptime] storage: StageStorage,
@@ -71,22 +67,32 @@ impl Memory {
         match storage.clone() {
             // The plane holds the units at the depth of one region of `level`.
             StageStorage::Lines { read } => {
-                owner.refuse_for_a_plane("held in the plane's units");
-                Tile::from_parts(
-                    TileKind::new_Lines(Lines::new(operand, level, comptime!(read))),
-                    Factor::none(),
-                    comptime!(Placement::new(
-                        level.child(&operand.placement().space),
-                        operand.placement().depth + 1,
-                        operand.placement().levels.clone()
-                    )),
-                    elem_type_of::<S>(),
-                )
+                Memory::stage_in_units::<S>(operand, level, read, owner)
             }
             _ => Memory::stage_memory::<S>(
                 operand, level, storage, width, owner, decoded, contracted,
             ),
         }
+    }
+
+    /// [`stage`](Memory::stage) in the plane's units, read as `read`.
+    fn stage_in_units<S: Numeric>(
+        operand: &Tile,
+        #[comptime] level: &Level,
+        #[comptime] read: UnitRead,
+        #[comptime] owner: StageOwner,
+    ) -> Tile {
+        owner.refuse_for_a_plane("held in the plane's units");
+        Tile::from_parts(
+            TileKind::new_Lines(Lines::new(operand, level, comptime!(read))),
+            Factor::none(),
+            comptime!(Placement::new(
+                level.child(&operand.placement().space),
+                operand.placement().depth + 1,
+                operand.placement().levels.clone()
+            )),
+            elem_type_of::<S>(),
+        )
     }
 
     /// [`stage`](Memory::stage) in shared memory.
@@ -161,67 +167,84 @@ impl Memory {
     ) -> Tile {
         match element {
             StageElement::Served | StageElement::Decoded => {
-                let space = comptime!(level.child(&operand.placement().space));
-                let projection = operand.projection();
-                let units = operand.units();
-                let source_width = operand.vector_size();
-                let vector_size = comptime!(match width {
-                    Some(width) => {
-                        assert!(
-                            source_width == 1,
-                            "Memory::stage: a padded stage assembles its lines from scalar \
-                             source cells, so the operand it pads must be unvectorized (it is \
-                             served {source_width} wide)"
-                        );
-                        assert!(
-                            width > 1,
-                            "Memory::stage: a padded stage width must widen the operand's own \
-                             1-wide lines (got {width})"
-                        );
-                        width
-                    }
-                    // A decoding fill writes the stage value by value, so its lines need only
-                    // divide the source's loads: as wide as every region below the stage cuts
-                    // whole along its innermost dimension, or a step would start mid-line.
-                    None if decodes => {
-                        let innermost = space.dimension_at(space.rank() - 1);
-                        space
-                            .leaf(operand.placement().below_level(level))
-                            .whole_run(innermost, source_width)
-                    }
-                    // A stage laid along a run holds one value a line, of every source line's.
-                    None => storage.order().line_width(source_width),
-                });
-                // A TMA-filled stage's buffer must be TMA-aligned, a gathered one's too: a box of
-                // words a gather reads lands as the compacted window the gather stages.
-                let delivery = operand.delivery();
-                let alignment = comptime!(delivery.engine().stage_alignment);
-                // A decoded stage is dense over the values' dimensions whatever the source's map,
-                // and so is a tiled one, which an instruction reads as one matrix.
-                let tiled = comptime!(matches!(storage, StageStorage::Tiled { .. }));
-                if comptime!(projection.is_direct() || decodes || tiled) {
-                    Memory::smem_owned::<S>(&space, vector_size, storage, units, alignment, owner)
-                } else {
-                    owner.refuse_for_a_plane("gathered");
-                    Memory::smem_gathered::<S>(
-                        &space,
-                        vector_size,
-                        storage,
-                        units,
-                        projection,
-                        &operand.runtime_map(),
-                        operand.window_signed(),
-                        operand.window_boundaries(),
-                        alignment,
-                        owner,
-                    )
-                }
+                Memory::stage_values::<S>(operand, level, storage, width, owner, decodes)
             }
-            StageElement::Stored => {
-                owner.refuse_for_a_plane("kept in its stored form");
-                Memory::smem_stored::<S>(operand, level, storage, owner)
-            }
+            StageElement::Stored => Memory::smem_stored::<S>(operand, level, storage, owner),
         }
+    }
+
+    /// [`stage_memory_as_served`](Memory::stage_memory_as_served) of a stage holding the values
+    /// the operand serves, decoded by its fill where `decodes`.
+    fn stage_values<S: Numeric>(
+        operand: &Tile,
+        #[comptime] level: &Level,
+        #[comptime] storage: StageStorage,
+        #[comptime] width: Option<usize>,
+        #[comptime] owner: StageOwner,
+        #[comptime] decodes: bool,
+    ) -> Tile {
+        let space = comptime!(level.child(&operand.placement().space));
+        let projection = operand.projection();
+        let units = operand.units();
+        let source_width = operand.vector_size();
+        let vector_size = comptime!(match width {
+            Some(width) => padded_vector_size(source_width, width),
+            // A decoding fill writes the stage value by value, so its lines need only
+            // divide the source's loads: as wide as every region below the stage cuts
+            // whole along its innermost dimension, or a step would start mid-line.
+            None if decodes =>
+                decoded_vector_size(&space, operand.placement().below_level(level), source_width),
+            // A stage laid along a run holds one value a line, of every source line's.
+            None => storage.order().line_width(source_width),
+        });
+        // A TMA-filled stage's buffer must be TMA-aligned, a gathered one's too: a box of
+        // words a gather reads lands as the compacted window the gather stages.
+        let delivery = operand.delivery();
+        let alignment = comptime!(delivery.engine().stage_alignment);
+        // A decoded stage is dense over the values' dimensions whatever the source's map,
+        // and so is a tiled one, which an instruction reads as one matrix.
+        let tiled = comptime!(matches!(storage, StageStorage::Tiled { .. }));
+        if comptime!(projection.is_direct() || decodes || tiled) {
+            Memory::smem_owned::<S>(&space, vector_size, storage, units, alignment, owner)
+        } else {
+            Memory::stage_gathered::<S>(
+                operand,
+                &space,
+                vector_size,
+                storage,
+                units,
+                projection,
+                alignment,
+                owner,
+            )
+        }
+    }
+
+    /// [`stage_values`](Memory::stage_values) of an operand whose projection gathers its cells.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_gathered<S: Numeric>(
+        operand: &Tile,
+        #[comptime] space: &Space,
+        #[comptime] vector_size: usize,
+        #[comptime] storage: StageStorage,
+        #[comptime] units: usize,
+        #[comptime] projection: Projection,
+        #[comptime] alignment: usize,
+        #[comptime] owner: StageOwner,
+    ) -> Tile {
+        owner.refuse_for_a_plane("gathered");
+        Memory::smem_gathered::<S>(
+            space,
+            vector_size,
+            storage,
+            units,
+            projection,
+            &operand.runtime_map(),
+            operand.window_signed(),
+            operand.window_boundaries(),
+            alignment,
+            owner,
+        )
     }
 
     /// [`stage`](Memory::stage) in the element the operand is stored in, for the cube `owner`
@@ -232,6 +255,7 @@ impl Memory {
         #[comptime] storage: StageStorage,
         #[comptime] owner: StageOwner,
     ) -> Tile {
+        owner.refuse_for_a_plane("kept in its stored form");
         let space = comptime!(level.child(&operand.placement().space));
         let vector_size = operand.vector_size();
         let units = operand.units();
@@ -265,6 +289,30 @@ impl Memory {
             ),
         }
     }
+}
+
+/// The values one line of a padded stage holds, `width`, its operand served `source_width` wide.
+fn padded_vector_size(source_width: usize, width: usize) -> usize {
+    assert!(
+        source_width == 1,
+        "Memory::stage: a padded stage assembles its lines from scalar \
+         source cells, so the operand it pads must be unvectorized (it is \
+         served {source_width} wide)"
+    );
+    assert!(
+        width > 1,
+        "Memory::stage: a padded stage width must widen the operand's own \
+         1-wide lines (got {width})"
+    );
+    width
+}
+
+/// The values one line of a decoded stage over `space` holds, its operand served `source_width`
+/// wide and cut by `below`, the levels under the stage: as wide as every region they cut whole
+/// along its innermost dimension.
+fn decoded_vector_size(space: &Space, below: &[Level], source_width: usize) -> usize {
+    let innermost = space.dimension_at(space.rank() - 1);
+    space.leaf(below).whole_run(innermost, source_width)
 }
 
 #[cfg(test)]

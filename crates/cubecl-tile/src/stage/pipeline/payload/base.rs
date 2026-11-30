@@ -6,33 +6,33 @@ use crate::*;
 
 /// One operand as a slot plans it.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) struct StageOperand {
+pub struct StageOperand {
     /// Who moves this operand's bytes into its stage.
-    pub(crate) delivery: Delivery,
+    pub delivery: Delivery,
     /// The dimensions the operand spans.
-    pub(crate) space: Space,
+    pub space: Space,
     /// The keys of a table the operand has yet to read ([`Indexing`]): its window moves along
     /// them too, though it spans none of them.
-    pub(crate) keys: Vec<Dimension>,
+    pub keys: Vec<Dimension>,
 }
 
 /// What shapes a slot's buffers: level, depth, storage, optional line width, and who holds them.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) struct StageSpec {
-    pub(crate) level: Level,
-    pub(crate) depth: usize,
-    pub(crate) storage: StageStorage,
-    pub(crate) width: Option<usize>,
+pub struct StageSpec {
+    pub level: Level,
+    pub depth: usize,
+    pub storage: StageStorage,
+    pub width: Option<usize>,
     /// The Dimension a contraction sums the staged operands along, where the caller states one.
-    pub(crate) contracted: Option<Dimension>,
+    pub contracted: Option<Dimension>,
     /// The element a stage that decodes its operand holds; `f32` where `None`.
-    pub(crate) decoded: Option<ElemType>,
-    pub(crate) owner: StageOwner,
+    pub decoded: Option<ElemType>,
+    pub owner: StageOwner,
 }
 
 /// One operand or two, staged and filled as one.
 #[cube]
-pub(crate) trait Payload<Me: CubeType>: CubeType {
+pub trait Payload<Me: CubeType>: CubeType {
     /// These operands as a slot plans them, in the order this payload holds them: `None` for one
     /// read where it lies.
     fn operands(&self) -> comptime_type!(Vec<Option<StageOperand>>);
@@ -74,7 +74,7 @@ pub(crate) trait Payload<Me: CubeType>: CubeType {
 /// The nest's levels come with it: a plane's window of the stage is the plane's, and a landing
 /// out of it takes a window for every plane the levels lay out.
 #[cube]
-pub(crate) fn stage_one(operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
+pub fn stage_one(operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
     // An operand whose table this level reads stages one region of it: one slab, not the stack.
     let shaped = operand.shaped_for(spec.level.clone());
     let operand = &shaped;
@@ -97,4 +97,18 @@ pub(crate) fn stage_one(operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
         )),
     );
     stage.with_scales_staged(operand, comptime!(spec))
+}
+
+/// Fill `operand` with `src`'s window at `region` behind `meeting`, where it is `refilled`.
+#[cube]
+pub fn bring_if_refilled(
+    operand: &mut Tile,
+    src: &Tile,
+    meeting: &Meeting,
+    region: &Region,
+    #[comptime] refilled: bool,
+) {
+    if refilled {
+        meeting.fill(operand, &src.at(region));
+    }
 }

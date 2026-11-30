@@ -10,7 +10,7 @@ use crate::*;
 impl Memory {
     /// Straight half of [`fill_from`](Memory::fill_from); `I2`/`WP2` are the storage element and
     /// width.
-    pub(crate) fn fill_straight<I2: Numeric, WP2: Size>(
+    pub fn fill_straight<I2: Numeric, WP2: Size>(
         &mut self,
         src: &Memory,
         #[comptime] space: &Space,
@@ -129,7 +129,7 @@ impl Memory {
 
 /// The innermost extent of `space` in cells, checked against both widths; `None` when `Dynamic`.
 /// The extent must be a whole number of `sw`-wide source lines.
-pub(crate) fn fill_extent(space: &Space, sw: usize, w: usize, check: bool) -> Option<usize> {
+pub fn fill_extent(space: &Space, sw: usize, w: usize, check: bool) -> Option<usize> {
     match space.extent_raw(space.dimension_at(space.rank() - 1)) {
         Extent::Static(e) => {
             assert!(

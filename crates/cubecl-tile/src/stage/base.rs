@@ -49,7 +49,7 @@ pub enum StageOrder {
 impl StageOrder {
     /// The bytes one store of a fill transposing into a stage laid along a run writes, widest
     /// first: a chunk ([`RowChunks::CHUNK_BYTES`]), then half and a quarter of one.
-    pub(crate) const STORED_RUN_BYTES: [usize; 3] = [16, 8, 4];
+    const STORED_RUN_BYTES: [usize; 3] = [16, 8, 4];
 
     /// The values one line of a stage laid in this order holds, its source served `source_width`
     /// wide: the source's width in the source's order, one value where each source line's values
@@ -355,20 +355,7 @@ impl StageStorage {
                 block,
                 chunks,
                 order: StageOrder::AsSource,
-            } => {
-                let order = StageOrder::for_fragments(stage, block, *chunks, mma);
-                // A fragment's lanes read neighbouring rows of the run a row apart, and so do the
-                // fill's stores: rows of a whole number of bank passes would put them on one bank.
-                let chunks = match order {
-                    StageOrder::AlongRun { .. } => RowChunks::Padded,
-                    StageOrder::AsSource => *chunks,
-                };
-                Self::Tiled {
-                    block: block.clone(),
-                    chunks,
-                    order,
-                }
-            }
+            } => Self::tiled_for_fragments(block, *chunks, stage, mma),
             other => other.clone(),
         }
     }
@@ -421,6 +408,28 @@ impl StageStorage {
             }
             StageStorage::Tiled { block, .. } => block_space(block, space),
             StageStorage::Strided { .. } => None,
+        }
+    }
+
+    /// A tiled stage in the source's order, blocks of `block` whose rows are arranged as
+    /// `chunks`, as [`ordered_for_fragments`](Self::ordered_for_fragments) lays it out.
+    fn tiled_for_fragments(
+        block: &[(Dimension, usize)],
+        chunks: RowChunks,
+        stage: &FactorStage,
+        mma: &MmaProperties,
+    ) -> Self {
+        let order = StageOrder::for_fragments(stage, block, chunks, mma);
+        // A fragment's lanes read neighbouring rows of the run a row apart, and so do the
+        // fill's stores: rows of a whole number of bank passes would put them on one bank.
+        let chunks = match order {
+            StageOrder::AlongRun { .. } => RowChunks::Padded,
+            StageOrder::AsSource => chunks,
+        };
+        Self::Tiled {
+            block: block.to_vec(),
+            chunks,
+            order,
         }
     }
 }

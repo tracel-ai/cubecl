@@ -11,7 +11,7 @@ use crate::*;
 /// Most 32-bit registers of both operands' stages one unit may hold beside an accumulator: a
 /// quarter of the 256 a unit addresses on the GPUs this was measured on, the 128 halves a stage
 /// was first held at.
-pub(crate) const MOST_FETCHED_REGISTERS: usize = 64;
+pub const MOST_FETCHED_REGISTERS: usize = 64;
 
 #[cube]
 impl Memory {
@@ -35,7 +35,7 @@ impl Memory {
     /// Scalars of this stage one unit holds in registers between fetch and store, unless its share
     /// is unknown.
     #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
-    pub(crate) fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
+    pub fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         let turns = self.known_turns();
         comptime!(turns.map(|turns| turns * self.store.vector_size))
     }
@@ -43,7 +43,7 @@ impl Memory {
     /// Whether this stage is filled from `src` by copying its lines as they lie, each unit's share
     /// known, in its source's order: all [`fetch_straight`](Memory::fetch_straight) moves.
     #[allow(dead_code)] // Reached through its expand, from `Tile::fetches_straight_from`.
-    pub(crate) fn fetches_straight(&self, src: &Memory) -> comptime_type!(bool) {
+    pub fn fetches_straight(&self, src: &Memory) -> comptime_type!(bool) {
         let turns = self.known_turns();
         comptime!(
             turns.is_some()
@@ -60,7 +60,7 @@ impl Memory {
     }
 
     /// This stage's line count.
-    pub(crate) fn stage_lines(&self) -> usize {
+    pub fn stage_lines(&self) -> usize {
         let shape = self.layout.physical_shape.clone();
         let plen = shape.len().comptime();
         shape
@@ -71,7 +71,7 @@ impl Memory {
     /// Read this unit's lines of `src` into `fetched`; only a plain, direct, whole stage at its
     /// source's width.
     #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
-    pub(crate) fn fetch_straight<T: Numeric, W: Size>(
+    pub fn fetch_straight<T: Numeric, W: Size>(
         &self,
         src: &Memory,
         #[comptime] space: &Space,
@@ -113,7 +113,7 @@ impl Memory {
     /// before (after the stage's last read) and after (before the next read): the cube, or the plane
     /// for a stage a plane owns.
     #[allow(dead_code)] // Reached through its expand, from `Stages::prefetched`.
-    pub(crate) fn store_fetched<T: Numeric, W: Size>(&mut self, fetched: &Array<Vector<T, W>>) {
+    pub fn store_fetched<T: Numeric, W: Size>(&mut self, fetched: &Array<Vector<T, W>>) {
         let turns = self.turns();
         let lines = Walk::copy(&comptime!(self.access.copy.clone()), self.stage_lines());
         let layout = self.layout.clone();

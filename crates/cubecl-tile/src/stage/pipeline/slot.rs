@@ -8,7 +8,7 @@ use super::payload::base::{Payload, PayloadExpand};
 use super::payload::pair::OperandPair;
 use crate::*;
 
-pub(crate) const FIRST_SLOT: usize = 0;
+pub const FIRST_SLOT: usize = 0;
 
 /// One slot of a buffered walk: payload `T` and the rendezvous sequencing fill against read.
 #[derive(CubeType)]
@@ -69,11 +69,25 @@ impl<P: Payload<P> + CubeType<ExpandType: Clone>> Slot<P> {
         let refills = comptime!(self.refills.clone());
         let writes = refills.contains(&only);
         if comptime!(writes || only == Refill::EveryRegion) {
-            self.meeting.acquire_write();
-            self.data
-                .bring(src, &self.meeting, region, comptime!(refills), only);
-            self.meeting.release_write();
+            self.bring_behind_meeting(src, region, comptime!(refills), only);
         }
+    }
+}
+
+#[cube]
+impl<P: Payload<P> + CubeType<ExpandType: Clone>> Slot<P> {
+    /// [`refill`](Slot::refill) once it writes: bring `src`'s window at `region` into this slot
+    /// between taking and handing back its write side.
+    fn bring_behind_meeting(
+        &mut self,
+        src: &P,
+        region: &Region,
+        #[comptime] refills: Vec<Refill>,
+        #[comptime] only: Refill,
+    ) {
+        self.meeting.acquire_write();
+        self.data.bring(src, &self.meeting, region, refills, only);
+        self.meeting.release_write();
     }
 }
 

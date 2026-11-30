@@ -449,7 +449,7 @@ where
 mod shared {
     use super::*;
 
-    pub(super) fn run<T: CubeType, Fill, F>(
+    pub fn run<T: CubeType, Fill, F>(
         scope: &Scope,
         walk: WalkExpand,
         stages: &mut StagesExpand<T>,

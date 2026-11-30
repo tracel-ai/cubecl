@@ -521,7 +521,7 @@ fn line_coords(
 /// What a copy through scales rests on, `reader` the copy: the packed side spans `src`, read or
 /// written in `load`s, and the float side `dst`, written or read `vw` wide. `varies` is whether
 /// the scales vary along the float side's innermost dimension.
-pub(super) fn check_scaled_copy(
+pub fn check_scaled_copy(
     reader: &str,
     src: &Space,
     dst: &Space,

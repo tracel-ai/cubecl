@@ -8,16 +8,16 @@ use crate::*;
 
 /// What a padded fill needs beyond the two boxes: source cells per line and the padding extent.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Padding {
-    pub(crate) width: usize,
-    pub(crate) extent: Option<usize>,
+pub struct Padding {
+    pub width: usize,
+    pub extent: Option<usize>,
     /// The physical rank both boxes share.
-    pub(crate) rank: usize,
+    pub rank: usize,
 }
 
 /// Read one destination line at `pos`, whole or assembled from scalar cells ([`widen_line`]).
 #[cube]
-pub(crate) fn read_stage_line<I2: Numeric, WP2: Size, SW: Size>(
+pub fn read_stage_line<I2: Numeric, WP2: Size, SW: Size>(
     s: &Masked<'_, Vector<I2, SW>, CoordsDyn>,
     pos: &CoordsDyn,
     #[comptime] padding: Option<Padding>,
@@ -94,7 +94,7 @@ fn source_component(pos: &CoordsDyn, #[comptime] rank: usize, cell: u32) -> Coor
 
 /// Express a padded destination's innermost physical extent in scalar source elements.
 #[cube]
-pub(crate) fn widened_shape(
+pub fn widened_shape(
     shape: &Coords<u32>,
     #[comptime] rank: usize,
     #[comptime] width: usize,
