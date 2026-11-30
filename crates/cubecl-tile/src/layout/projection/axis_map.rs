@@ -185,6 +185,16 @@ pub(crate) enum Addressed {
 }
 
 impl PhysicalAxisMap {
+    /// One axis cut into blocks, stated in extents, coarsest first:
+    /// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`.
+    ///
+    /// # Panics
+    ///
+    /// On no extents, or an extent of zero.
+    pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
+        super::axes_builder::split(extents)
+    }
+
     /// A map addressing no dimension: every position resolves to the same element.
     pub fn broadcast() -> Self {
         PhysicalAxisMap::scaled(&[])

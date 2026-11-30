@@ -20,17 +20,7 @@ pub enum Grid {
     FromLevels,
 }
 
-/// Whether a device of `hardware` spawns `cube_count` cubes of `cube_dim` units, or the
-/// [`Decline`] saying why not.
-///
-/// Three caps, and a launch clears all of them: the cube's unit product, the cube's per-dimension
-/// shape, and the grid's per-dimension extent. Checking only the product passes a cube legal in
-/// size and illegal in shape: a CPU runtime reports its core count on every dimension, and a cube
-/// of many planes overruns `max_cube_dim.1` long before the product notices.
-///
-/// A zero dimension is no launch rather than a small grid: cubecl's CUDA server returns before
-/// dispatching one, so the outputs keep what they held and the call is timed as though it ran.
-/// A dynamic count lives on the device, and the kernel reading one owns its bound.
+/// Whether the device spawns `cube_count` cubes of `cube_dim` ([`Launcher::spawnable`]).
 pub fn spawnable(
     hardware: &HardwareProperties,
     cube_dim: CubeDim,
@@ -85,6 +75,31 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// Whether a device of `hardware` spawns `cube_count` cubes of `cube_dim` units, or the
+    /// [`Decline`] saying why not.
+    ///
+    /// Three caps, and a launch clears all of them: the cube's unit product, the cube's per-dimension
+    /// shape, and the grid's per-dimension extent. Checking only the product passes a cube legal in
+    /// size and illegal in shape: a CPU runtime reports its core count on every dimension, and a cube
+    /// of many planes overruns `max_cube_dim.1` long before the product notices.
+    ///
+    /// A zero dimension is no launch rather than a small grid: cubecl's CUDA server returns before
+    /// dispatching one, so the outputs keep what they held and the call is timed as though it ran.
+    /// A dynamic count lives on the device, and the kernel reading one owns its bound.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::CubePastDevice`], [`Decline::CubeShapePastDevice`] or
+    /// [`Decline::GridPastDevice`] for the cap the launch passes, and [`Decline::NoUnits`] or
+    /// [`Decline::NoCubes`] for a zero dimension.
+    pub fn spawnable(
+        hardware: &HardwareProperties,
+        cube_dim: CubeDim,
+        cube_count: &CubeCount,
+    ) -> Result<(), Decline> {
+        spawnable(hardware, cube_dim, cube_count)
+    }
+
     /// `partitioning` over `concrete`'s real extents, on `grid`, or the [`Decline`] saying why the
     /// device cannot run it.
     pub fn new(

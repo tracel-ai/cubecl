@@ -37,7 +37,7 @@ pub mod kind {
 
 /// Tiles whose values are computed from their coordinates.
 pub mod procedural {
-    pub use crate::tile::kind::procedural::affine::{AffineCoordinate, affine_along};
+    pub use crate::tile::kind::procedural::affine::AffineCoordinate;
     pub use crate::tile::kind::procedural::base::{Reads, Recipe, RecipeCoords, RecipeExpand};
     pub use crate::tile::kind::procedural::constant::Constant;
     pub use crate::tile::kind::procedural::kind::Procedural;
@@ -45,7 +45,7 @@ pub mod procedural {
     pub use crate::tile::kind::procedural::normalization::{DivGuard, TapSupport};
     pub use crate::tile::kind::procedural::phase::Phase;
     pub use crate::tile::kind::procedural::separable::Factors;
-    pub use crate::tile::kind::procedural::sum::{Sum, sum_of};
+    pub use crate::tile::kind::procedural::sum::Sum;
 }
 
 pub(crate) use comptime_only::comptime_only;

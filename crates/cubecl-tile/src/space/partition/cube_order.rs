@@ -99,8 +99,20 @@ pub(crate) fn swizzle_ragged(
 }
 
 #[cube]
-/// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
-/// of `step_length` (> 0) elements each.
+impl CubeOrder {
+    /// Maps a linear `index` to 2D zigzag coordinates `(x, y)` within strips of `num_steps` steps
+    /// of `step_length` elements each; the last strip is ragged.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `step_length` is zero.
+    pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
+        swizzle(index, num_steps, step_length)
+    }
+}
+
+/// [`CubeOrder::swizzle`].
+#[cube]
 pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
     comptime!(assert!(
         step_length > 0,

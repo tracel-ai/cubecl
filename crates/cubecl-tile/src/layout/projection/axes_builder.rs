@@ -94,8 +94,7 @@ impl From<Dimension> for PhysicalAxisMap {
     }
 }
 
-/// One axis cut into blocks, stated in extents, coarsest first:
-/// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`. Panics on no terms or extent 0.
+/// One axis cut into blocks ([`PhysicalAxisMap::split`]).
 pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
     assert!(
         !extents.is_empty(),

@@ -9,10 +9,12 @@ pub struct Sum<A: CubeType, B: CubeType> {
     pub rhs: B,
 }
 
-/// Construct a [`Sum`].
 #[cube]
-pub fn sum_of<A: CubeType, B: CubeType>(lhs: A, rhs: B) -> Sum<A, B> {
-    Sum::<A, B> { lhs, rhs }
+impl<A: CubeType, B: CubeType> Sum<A, B> {
+    /// The recipe evaluating to `lhs`'s value plus `rhs`'s.
+    pub fn of(lhs: A, rhs: B) -> Self {
+        Sum::<A, B> { lhs, rhs }
+    }
 }
 
 #[cube]
