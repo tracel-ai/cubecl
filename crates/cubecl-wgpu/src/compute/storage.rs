@@ -23,6 +23,8 @@ pub struct WgpuStorage {
     buffer_usages: BufferUsages,
     #[cfg_attr(not(feature = "spirv"), allow(unused))]
     vk_storage: bool,
+    #[cfg(feature = "spirv")]
+    host_importer: Option<crate::backend::vulkan::host_memory::HostImporter>,
 }
 
 impl core::fmt::Debug for WgpuStorage {
@@ -99,6 +101,9 @@ impl WgpuStorage {
     /// Create a new storage on the given [device](wgpu::Device).
     pub fn new(device: wgpu::Device, usages: BufferUsages, vk_storage: bool) -> Self {
         Self {
+            #[cfg(feature = "spirv")]
+            host_importer: vk_storage
+                .then(|| crate::backend::vulkan::host_memory::HostImporter::new(&device)),
             memory: HashMap::new(),
             imported: HashMap::new(),
             allocated: 0,
@@ -190,12 +195,8 @@ impl StorageAllocator for WgpuStorage {
 impl WgpuStorage {
     fn import_buffer(&self, host: &HostRange) -> Result<WgpuMemory, IoError> {
         #[cfg(feature = "spirv")]
-        if self.vk_storage {
-            return crate::backend::vulkan::host_memory::import_host_memory(
-                &self.device,
-                host,
-                self.buffer_usages,
-            );
+        if let Some(importer) = &self.host_importer {
+            return importer.import(host, self.buffer_usages);
         }
         Err(IoError::HostMemoryRefused {
             reason: format!("this device imports no host memory ({host:?})").into(),
