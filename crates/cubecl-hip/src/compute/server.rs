@@ -947,6 +947,14 @@ fn scan_launch(stream: cubecl_hip_sys::hipStream_t, kernel_id: &KernelId, resour
             hash = (hash ^ *byte as u64).wrapping_mul(0x100000001b3);
         }
         let nan16 = bytes.chunks_exact(2).filter(|w| w == &[0xFF, 0xFF]).count();
+        if let Some(dir) = std::env::var_os("CUBECL_SCAN_DUMP")
+            && std::env::var("CUBECL_SCAN_DUMP_LAUNCHES")
+                .map(|v| v.split(',').any(|l| l == launch.to_string()))
+                .unwrap_or(false)
+        {
+            let path = std::path::Path::new(&dir).join(format!("{launch}_{index}.bin"));
+            let _ = std::fs::write(path, &bytes);
+        }
         line += &format!(" {index}:{}:{hash:016x}:{nan16}:{status}", bytes.len());
     }
     std::eprintln!("{line}");
