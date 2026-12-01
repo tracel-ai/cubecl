@@ -396,7 +396,7 @@ impl<'a> StatedStoragePartitioning<'a> {
         tile: &[(Dimension, usize)],
         extents: &[(Dimension, usize)],
     ) -> Result<(), TileMisfit> {
-        let mut pieces = self.pieces(extents, &self.rest_counts)?;
+        let mut pieces = self.pieces(extents, self.rest_counts)?;
         pieces.reverse();
         for &(dimension, count) in tile {
             if count == 0 {
@@ -418,7 +418,7 @@ impl<'a> StatedStoragePartitioning<'a> {
         &self,
         extents: &[(Dimension, usize)],
     ) -> PieceList<SmallVec<[(Dimension, usize); MAX_RANK]>> {
-        let Ok(pieces) = self.pieces(extents, &self.rest_counts) else {
+        let Ok(pieces) = self.pieces(extents, self.rest_counts) else {
             return PieceList::new();
         };
         let mut tiles = PieceList::new();
