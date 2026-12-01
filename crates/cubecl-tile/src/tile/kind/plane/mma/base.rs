@@ -2,6 +2,7 @@
 
 use cubecl::{
     cmma::{LdMatrixForm, MatrixIdent, MatrixLayout, MmaDefinition},
+    ir::ElementPositions,
     prelude::*,
 };
 
@@ -540,26 +541,37 @@ impl MmaData {
 
     /// `factors[first + r]` for each row `r` this unit holds cells of, in the order
     /// [`mul_along`](Self::mul_along) reads them, from `factors` holding every row of the
-    /// fragment. Each row is picked among the fragment's rows by comparison rather than read at
-    /// an index the unit computes, so `factors` stays in registers.
+    /// fragment. Each row is picked by select among the rows its element can sit in on any lane,
+    /// rather than read at an index the unit computes, so `factors` stays in registers.
+    #[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
     pub fn held_rows<E: Numeric>(&self, factors: &Array<E>, #[comptime] first: usize) -> Array<E> {
         let def = self.definition::<E>();
         let vector_size = def.vector_size(MatrixIdent::Accumulator);
+        let elems = def.num_elems(MatrixIdent::Accumulator);
+        let elems_per_lane = def.elems_per_lane(MatrixIdent::Accumulator);
+        let positions = def.element_positions(MatrixIdent::Accumulator);
+        let positions = comptime!(
+            positions.expect("a device with a manual mma should state its lanes' positions")
+        );
         let rows = self.rows_per_unit::<E>();
         let mut held = Array::<E>::new(rows);
         #[unroll]
         for i in 0..rows {
-            let (row, _) = def.position_of_nth(
-                UNIT_POS_PLANE,
-                comptime!((i * vector_size) as u32),
-                MatrixIdent::Accumulator,
-            );
-            let mut factor = factors[first];
+            let nth = comptime!(i * vector_size);
+            let (row, _) =
+                def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::Accumulator);
+            // The rows any lane's element can sit in, a few of the fragment's rows: the factor is
+            // picked among them with selects, kept in registers with no branch.
+            let candidates = comptime!(rows_of_nth(&positions, elems / elems_per_lane, nth));
+            let mut factor = factors[comptime!(first + candidates[0])];
             #[unroll]
-            for r in 1..self.spec.shape.m {
-                if row == comptime!(r as u32) {
-                    factor = factors[first + r];
-                }
+            for c in 1..candidates.len() {
+                let candidate = comptime!(candidates[c]);
+                factor = select(
+                    row == comptime!(candidate as u32),
+                    factors[first + candidate],
+                    factor,
+                );
             }
             held[i] = factor;
         }
@@ -1938,9 +1950,20 @@ impl MmaDataExpand {
     }
 }
 
+/// The rows, ascending, that the `nth` element of any of `lanes` lanes sits in.
+fn rows_of_nth(positions: &ElementPositions, lanes: usize, nth: usize) -> Vec<usize> {
+    let mut rows: Vec<usize> = (0..lanes)
+        .map(|lane| positions.of_nth(lane, nth).0)
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::ir::{CoordinatePart, ElementIndex};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
@@ -1983,5 +2006,21 @@ mod tests {
     #[test]
     fn a_transposed_strided_cell_steps_rows_by_its_column() {
         assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true), 50);
+    }
+
+    /// Two rows per lane group of 16, as RDNA3's accumulator: row `2 · nth + lane / 16`.
+    fn two_lane_groups() -> ElementPositions {
+        ElementPositions {
+            row: vec![
+                CoordinatePart::of(ElementIndex::Nth).spaced_by(2),
+                CoordinatePart::of(ElementIndex::Lane).in_runs_of(16),
+            ],
+            col: vec![CoordinatePart::of(ElementIndex::Lane).counted_over(16)],
+        }
+    }
+
+    #[test]
+    fn rows_of_nth_lists_each_row_once() {
+        assert_eq!(rows_of_nth(&two_lane_groups(), 32, 3), vec![6, 7]);
     }
 }

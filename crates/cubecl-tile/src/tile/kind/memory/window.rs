@@ -68,7 +68,7 @@ impl Window {
                     .flatten()
                     .is_some_and(Boundary::masks)
             ) {
-                valid = valid && self.axis_in_bounds(pos[i], i);
+                valid &= self.axis_in_bounds(pos[i], i);
             }
         }
         valid
@@ -85,7 +85,9 @@ impl Window {
         #[unroll]
         for i in 0..self.origin.len() {
             if comptime!(self.boundaries.get(i).copied().flatten() != Some(Boundary::Clamp)) {
-                valid = valid && self.lands(pos[i], i);
+                // Branchless, as each axis's comparison is cheaper than a branch: this runs per
+                // cell of every checked read and write.
+                valid &= self.lands(pos[i], i);
             }
         }
         valid
@@ -145,7 +147,7 @@ impl Window {
     fn lands(&self, pos: u32, #[comptime] axis: usize) -> bool {
         let abs = self.origin.at(axis).plus(pos.cast::<i32>());
         if comptime!(self.signed) {
-            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
+            (abs >= 0i32) & (abs.cast::<u32>() < self.bound.at(axis))
         } else {
             abs.cast::<u32>() < self.bound.at(axis)
         }
@@ -232,7 +234,7 @@ impl SourceWindow {
         let cell = (stage_origin + pos.cast::<i32>()) * step;
         let abs = self.origin.at(axis) + cell;
         if comptime!(self.signed) {
-            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
+            (abs >= 0i32) & (abs.cast::<u32>() < self.bound.at(axis))
         } else {
             abs.cast::<u32>() < self.bound.at(axis)
         }
