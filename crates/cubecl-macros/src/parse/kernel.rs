@@ -16,7 +16,7 @@ use syn::{
     punctuated::Punctuated, visit_mut::VisitMut,
 };
 
-use super::{desugar::Desugar, harness::HarnessGate};
+use super::{check::Check, desugar::Desugar, harness::HarnessGate};
 
 #[derive(Default, FromMeta, Clone)]
 pub(crate) struct KernelArgs {
@@ -34,6 +34,9 @@ pub(crate) struct KernelArgs {
     pub expand_only: Flag,
     /// Generate a harness, gated by `cfg(test)` unless another gate is given.
     pub harness: Option<HarnessGate>,
+    /// Check the function over the values of its parameters, implying a harness.
+    #[darling(multiple)]
+    pub check: Vec<Check>,
     pub cluster_dim: Option<Expr>,
     pub src_file: Option<LitStr>,
     /// Base traits for a split expand trait
@@ -67,6 +70,16 @@ pub fn from_tokens<T: FromMeta>(tokens: TokenStream) -> syn::Result<T> {
 impl KernelArgs {
     pub fn is_launch(&self) -> bool {
         self.launch.is_present() || self.launch_unchecked.is_present()
+    }
+
+    /// The gate of the function's harness: the one `harness` names, or the
+    /// default one a `check` implies.
+    pub fn harness_gate(&self) -> Option<HarnessGate> {
+        match (&self.harness, self.check.is_empty()) {
+            (Some(gate), _) => Some(gate.clone()),
+            (None, true) => None,
+            (None, false) => Some(HarnessGate::default()),
+        }
     }
 
     /// Whether the expansion records source locations. The kernel settings decide at run time

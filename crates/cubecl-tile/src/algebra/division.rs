@@ -14,7 +14,7 @@ pub fn gcd(a: usize, b: usize) -> usize {
 /// # Assumptions
 ///
 /// `d > 0`.
-#[cube(harness)]
+#[cube(check(n in -64..64, d in 1..16, oracle = n.div_euclid(d)))]
 fn floor_div(n: i32, d: i32) -> i32 {
     let q = n / d;
     select(n % d < 0, q - 1, q)
@@ -25,40 +25,12 @@ fn floor_div(n: i32, d: i32) -> i32 {
 /// # Assumptions
 ///
 /// `d > 0`.
-#[cube(harness)]
+#[cube(check(
+    n in -64..64,
+    d in 1..16,
+    oracle = (n.div_euclid(d), n.rem_euclid(d)),
+))]
 pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
     let q = floor_div(n, d);
     (q, n.minus(q.times(d)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
-
-    /// Every numerator in `-64..64` over every divisor in `1..16`.
-    fn quotients() -> Vec<(i32, i32)> {
-        (-64..64)
-            .flat_map(|n| (1..16).map(move |d| (n, d)))
-            .collect()
-    }
-
-    #[test]
-    fn floor_div_is_the_euclidean_quotient_of_a_positive_divisor() {
-        for ((n, d), q) in floor_div::table::<TestRuntime>(&quotients()) {
-            assert_eq!(q, n.div_euclid(d), "floor_div({n}, {d})");
-        }
-    }
-
-    #[test]
-    fn floor_div_rem_is_the_euclidean_quotient_and_remainder() {
-        for ((n, d), (q, r)) in floor_div_rem::table::<TestRuntime>(&quotients()) {
-            assert_eq!(
-                (q, r),
-                (n.div_euclid(d), n.rem_euclid(d)),
-                "floor_div_rem({n}, {d})"
-            );
-        }
-    }
 }

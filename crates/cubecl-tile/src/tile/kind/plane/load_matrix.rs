@@ -284,27 +284,18 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    /// [`ldmatrix_lane`] as its matrix and its row.
-    #[cube(harness)]
+    /// [`ldmatrix_lane`] as its matrix and its row, checked against the row PTX's `ldmatrix`
+    /// reads from every unit of a plane of 32 or 64 units for 1, 2 or 4 matrices: thread `l`
+    /// gives the address of row `l % 8` of matrix `l / 8`. PTX reads no address from the threads
+    /// past the matrices' rows, which repeat the first.
+    #[cube(check(
+        matrices in [1u32, 2, 4],
+        unit in 0..64u32,
+        oracle = (unit / 8 % matrices, unit % 8),
+    ))]
     fn ldmatrix_lane_parts(unit: u32, #[comptime] matrices: u32) -> (u32, u32) {
         let lane = ldmatrix_lane(unit, matrices);
         (lane.matrix, lane.row)
-    }
-
-    /// Every unit of a plane of 32 or 64 units addresses the row PTX's `ldmatrix` reads from it
-    /// for 1, 2 or 4 matrices: thread `l` gives the address of row `l % 8` of matrix `l / 8`.
-    /// PTX reads no address from the threads past the matrices' rows, which repeat the first.
-    #[test]
-    fn every_unit_addresses_its_ldmatrix_row() {
-        for units in [32u32, 64] {
-            for matrices in [1u32, 2, 4] {
-                let plane = (0..units).collect::<Vec<_>>();
-                for (unit, lane) in ldmatrix_lane_parts::table::<TestRuntime>(matrices, &plane) {
-                    let ptx = (unit % (8 * matrices) / 8, unit % 8);
-                    assert_eq!(lane, ptx, "unit {unit} of {units}, {matrices} matrices");
-                }
-            }
-        }
     }
 
     /// On a plane of 32 or 64 units, every row of each of 1, 2 or 4 matrices is addressed by as

@@ -7,6 +7,7 @@ use syn::{
 pub mod asm;
 pub mod assign;
 pub mod autotune;
+pub mod check;
 pub mod cube_impl;
 pub mod cube_trait;
 pub mod cube_type;

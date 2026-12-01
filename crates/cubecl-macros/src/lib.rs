@@ -58,6 +58,17 @@ mod statement;
 ///     evaluated in the crate using the macro, so `feature = "..."` names one of its features.
 ///   * `harness(always)` - ungated
 ///
+///   A function whose runtime parameters and return are scalars or tuples of them also gets
+///   `f::table::<R>(comptime.., &inputs)`, which runs it once per input in one launch.
+/// * `check(<param> in <values>, .., requires = <condition>, oracle = <expected>)` - implies
+///   `harness`, and generates `f::check::<R>()` with a `#[test]` running it on the test runtime.
+///   Every parameter takes the values of a host expression, which may read the parameters named
+///   before it. The check launches the table once per combination of comptime values, on the
+///   runtime values `requires` keeps, and fails if none is kept or a result differs from
+///   `oracle` as `CheckEq` compares them. `holds = |out| <condition>` replaces `oracle` with a
+///   property of the result. Repeat `check(..)` for several checks, named `check`, `check_2`
+///   and on.
+///
 /// # Trait arguments
 /// * `expand_base_traits` - base traits for the expanded "second half" of a trait with methods.
 ///
@@ -68,6 +79,15 @@ mod statement;
 /// #[cube]
 /// fn my_addition(a: u32, b: u32) -> u32 {
 ///     a + b
+/// }
+/// ```
+///
+/// # Check example
+///
+/// ```ignored
+/// #[cube(check(n in -64..64, d in 1..16, oracle = (n.div_euclid(d), n.rem_euclid(d))))]
+/// fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
+///     ..
 /// }
 /// ```
 ///
@@ -96,7 +116,7 @@ fn cube_impl(args: TokenStream, input: TokenStream) -> syn::Result<TokenStream> 
     let mut item: Item = syn::parse(input)?;
     let args: KernelArgs = from_tokens(args.into())?;
 
-    if args.harness.is_some() && !matches!(item, Item::Fn(_)) {
+    if args.harness_gate().is_some() && !matches!(item, Item::Fn(_)) {
         return Err(syn::Error::new_spanned(
             item,
             "`harness` is only supported on functions",

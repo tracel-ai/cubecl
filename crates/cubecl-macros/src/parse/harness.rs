@@ -24,6 +24,15 @@ impl HarnessGate {
             HarnessGate::Always => TokenStream::new(),
         }
     }
+
+    /// The attribute of a `#[test]` beside the harness, or `None` for an
+    /// ungated harness, whose crate runs it under runtimes of its own.
+    pub fn test_attr(&self) -> Option<TokenStream> {
+        match self {
+            HarnessGate::Cfg(predicate) => Some(quote![#[cfg(all(test, #predicate))]]),
+            HarnessGate::Always => None,
+        }
+    }
 }
 
 impl Default for HarnessGate {

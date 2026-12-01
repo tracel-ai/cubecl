@@ -46,7 +46,8 @@
 //!
 //! A function whose runtime parameters and return are buffer scalars or tuples
 //! of them also gets a `table`, which runs it on many inputs in one launch: see
-//! `table.rs`.
+//! `table.rs`. A `check(..)` runs the table over the values it gives each
+//! parameter: see `check.rs`.
 //!
 //! The harness is only compiled in tests unless another gate is given, with
 //! `harness(cfg(<predicate>))` or `harness(always)`. A function that isn't
@@ -60,7 +61,7 @@ use syn::{
     WherePredicate, parse_quote,
 };
 
-use super::table::TableGenerator;
+use super::{check::CheckGenerator, table::TableGenerator};
 use crate::{
     parse::{
         harness::HarnessGate,
@@ -371,13 +372,13 @@ impl HarnessGenerics {
 
 impl Launch {
     pub fn harness(&self) -> TokenStream {
-        let Some(gate) = &self.args.harness else {
+        let Some(gate) = self.args.harness_gate() else {
             return TokenStream::new();
         };
 
         match self.harness_plan() {
             Some(plan) => self
-                .harness_tokens(&plan, gate)
+                .harness_tokens(&plan, &gate)
                 .unwrap_or_else(|err| err.into_compile_error()),
             None => syn::Error::new_spanned(
                 &self.func.sig.name,
@@ -930,10 +931,18 @@ impl Launch {
             true => TableGenerator::new(self, plan).generate(gate)?,
             false => TokenStream::new(),
         };
+        let checks = self
+            .args
+            .check
+            .iter()
+            .enumerate()
+            .map(|(index, check)| CheckGenerator::new(self, plan, check, index).generate(gate))
+            .collect::<syn::Result<Vec<_>>>()?;
         let gate = gate.attr();
 
         Ok(quote! {
             #table
+            #(#checks)*
 
             #gate
             #[doc(hidden)]

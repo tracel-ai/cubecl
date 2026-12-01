@@ -10,7 +10,7 @@ use cubecl_runtime::runtime::Runtime;
 
 use crate::{self as cubecl, prelude::*};
 
-#[cube(harness(always))]
+#[cube(harness(always), check(x in 0..1000u32, holds = |out| out % 2 == 0 && out / 2 == x))]
 fn double(x: u32) -> u32 {
     x * 2
 }
@@ -49,7 +49,7 @@ fn answer() -> u32 {
     42
 }
 
-#[cube(harness(always))]
+#[cube(harness(always), check(a in 0..60u32, b in 1..9u32, oracle = (a / b, a % b)))]
 fn div_rem(a: u32, b: u32) -> (u32, u32) {
     (a / b, a % b)
 }
@@ -63,6 +63,26 @@ fn split<F: Float>(x: F) -> (F, i32, u32) {
 #[cube(harness(always))]
 fn wrap(x: i32) -> (i32,) {
     (x + 1,)
+}
+
+#[cube(harness(always), check(by in [0u32, 3, 7], x in 0..64u32, oracle = x << by))]
+fn shift(x: u32, #[comptime] by: u32) -> u32 {
+    x << by
+}
+
+#[cube(harness(always), check(a in -20..20, b in -5..5, requires = b != 0, oracle = a / b))]
+fn quotient(a: i32, b: i32) -> i32 {
+    a / b
+}
+
+#[cube(harness(always), check(x in 3..5u32, oracle = x))]
+fn successor(x: u32) -> u32 {
+    x + 1
+}
+
+#[cube(harness(always), check(a in 0..4, b in [0], requires = b != 0, oracle = 0))]
+fn never_divided(a: i32, b: i32) -> i32 {
+    a / b
 }
 
 #[cube(harness(always))]
@@ -370,6 +390,36 @@ pub fn test_table_comptime_generic<R: Runtime>() {
 pub fn test_table_tuple_input<R: Runtime>() {
     let rows = span::table::<R>(&[(2, (9, -1)), (0, (4, 3))]);
     assert_eq!(rows, [((2, (9, -1)), 6), ((0, (4, 3)), 7)]);
+}
+
+/// A check holds each row to its oracle.
+pub fn test_check_oracle<R: Runtime>() {
+    div_rem::check::<R>();
+}
+
+/// A check holds each row to a property of its result.
+pub fn test_check_holds<R: Runtime>() {
+    double::check::<R>();
+}
+
+/// A check launches its table once per comptime value.
+pub fn test_check_comptime_list<R: Runtime>() {
+    shift::check::<R>();
+}
+
+/// A check runs only the inputs `requires` keeps.
+pub fn test_check_requires<R: Runtime>() {
+    quotient::check::<R>();
+}
+
+/// A failing check names the first failing row's inputs and the harness call reproducing it.
+pub fn test_check_failure_reports_the_inputs<R: Runtime>() {
+    successor::check::<R>();
+}
+
+/// A check whose `requires` keeps no input fails.
+pub fn test_check_without_inputs_fails<R: Runtime>() {
+    never_divided::check::<R>();
 }
 
 /// An empty table launches nothing.
@@ -740,6 +790,43 @@ macro_rules! testgen_harness {
             #[$crate::runtime_tests::test_log::test]
             fn table_tuple_input() {
                 cubecl_core::runtime_tests::harness::test_table_tuple_input::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn check_oracle() {
+                cubecl_core::runtime_tests::harness::test_check_oracle::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn check_holds() {
+                cubecl_core::runtime_tests::harness::test_check_holds::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn check_comptime_list() {
+                cubecl_core::runtime_tests::harness::test_check_comptime_list::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn check_requires() {
+                cubecl_core::runtime_tests::harness::test_check_requires::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            #[should_panic(
+                expected = "x = 3 gave 4, expected 3. Reproduce with successor::harness::<R>(3)"
+            )]
+            fn check_failure_reports_the_inputs() {
+                cubecl_core::runtime_tests::harness::test_check_failure_reports_the_inputs::<
+                    TestRuntime,
+                >();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            #[should_panic(expected = "keeps no input")]
+            fn check_without_inputs_fails() {
+                cubecl_core::runtime_tests::harness::test_check_without_inputs_fails::<TestRuntime>(
+                );
             }
 
             #[$crate::runtime_tests::test_log::test]

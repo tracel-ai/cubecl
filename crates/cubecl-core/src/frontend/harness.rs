@@ -502,3 +502,53 @@ macro_rules! table_tuple {
 }
 
 all_tuples!(table_tuple, 1, 12, T, t);
+
+/// Equality as a `#[cube(check(.., oracle = ..))]` holds a result to its oracle.
+///
+/// # Guarantees
+///
+/// Integers and truths compare with `==`. Floats compare by bits, so `-0.0` differs from `0.0`,
+/// except that every NaN equals every other: backends keep neither a NaN's payload nor its sign.
+/// Tuples compare element by element.
+pub trait CheckEq {
+    /// Whether `self` passes as `expected`.
+    fn check_eq(&self, expected: &Self) -> bool;
+}
+
+macro_rules! check_eq_exact {
+    ($($ty:ty),*) => {
+        $(impl CheckEq for $ty {
+            fn check_eq(&self, expected: &Self) -> bool {
+                self == expected
+            }
+        })*
+    };
+}
+
+check_eq_exact!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, bool);
+
+macro_rules! check_eq_float {
+    ($($ty:ty),*) => {
+        $(impl CheckEq for $ty {
+            fn check_eq(&self, expected: &Self) -> bool {
+                (self.is_nan() && expected.is_nan()) || self.to_bits() == expected.to_bits()
+            }
+        })*
+    };
+}
+
+check_eq_float!(f32, f64, half::f16, half::bf16);
+
+macro_rules! check_eq_tuple {
+    ($(($T:ident, $t:ident, $e:ident)),*) => {
+        impl<$($T: CheckEq),*> CheckEq for ($($T,)*) {
+            fn check_eq(&self, expected: &Self) -> bool {
+                let ($($t,)*) = self;
+                let ($($e,)*) = expected;
+                true $(&& $t.check_eq($e))*
+            }
+        }
+    };
+}
+
+all_tuples!(check_eq_tuple, 1, 12, T, t, e);
