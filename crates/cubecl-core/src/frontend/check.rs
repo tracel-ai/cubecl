@@ -133,7 +133,6 @@ fn describe(
 /// `table`. Each domain is a host expression yielding values for one parameter, bound by its
 /// name:
 ///
-/// - `types(f32, i32)` names the scalar generics of the function, in order.
 /// - `comptime(a in .., b in ..)` groups the comptime parameters, in parameter order, each
 ///   reading the earlier ones. The table is launched once per combination.
 /// - the runtime parameters follow, each reading every comptime one and the earlier domains,
@@ -144,19 +143,20 @@ fn describe(
 ///   `holds = |out| <bool>`, a property of the result over the parameters, `out` being any
 ///   closure parameter pattern.
 ///
-/// `check!(name = my_test, f, ..)` names the test, for a function with several checks.
+/// `check!(name = my_test, f, ..)` names the test, for a function with several checks, and
+/// `f::<f32, i32>` names the scalar generics of a generic function.
 #[macro_export]
 macro_rules! check {
-    (name = $name:ident, $f:ident, $($rest:tt)*) => {
+    (name = $name:ident, $f:ident $(::<$($t:ty),*>)?, $($rest:tt)*) => {
         #[test]
         fn $name() {
             extern crate cubecl as __cubecl_test;
-            $crate::check_on!(__cubecl_test::TestRuntime, $f, $($rest)*);
+            $crate::check_on!(__cubecl_test::TestRuntime, $f $(::<$($t),*>)?, $($rest)*);
         }
     };
-    ($f:ident, $($rest:tt)*) => {
+    ($f:ident $(::<$($t:ty),*>)?, $($rest:tt)*) => {
         $crate::__private::paste! {
-            $crate::check!(name = [<$f _check>], $f, $($rest)*);
+            $crate::check!(name = [<$f _check>], $f $(::<$($t),*>)?, $($rest)*);
         }
     };
 }
@@ -164,8 +164,8 @@ macro_rules! check {
 /// [`check!`] on the given runtime, as a statement instead of a test.
 #[macro_export]
 macro_rules! check_on {
-    ($runtime:ty, $f:ident, $($rest:tt)*) => {
-        $crate::__check_parse!([$runtime, $f] [] [] [] [] $($rest)* ,)
+    ($runtime:ty, $f:ident $(::<$($t:ty),*>)?, $($rest:tt)*) => {
+        $crate::__check_parse!([$runtime, $f $($(, $t)*)?] [] [] [] [] $($rest)* ,)
     };
 }
 
@@ -176,12 +176,6 @@ macro_rules! __check_parse {
         comptime($($cp:ident in $cd:expr),* $(,)?), $($rest:tt)*) => {
         $crate::__check_parse!(
             [$($head)*] [$($c)* $(($cp, $cd))*] [$($p)*] [$($q)*] [$($a)*] $($rest)*
-        )
-    };
-    ([$r:ty, $f:ident] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
-        types($($t:ty),* $(,)?), $($rest:tt)*) => {
-        $crate::__check_parse!(
-            [$r, $f $(, $t)*] [$($c)*] [$($p)*] [$($q)*] [$($a)*] $($rest)*
         )
     };
     ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]

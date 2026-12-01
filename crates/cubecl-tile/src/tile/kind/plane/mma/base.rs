@@ -1965,18 +1965,19 @@ mod tests {
     use super::*;
     use cubecl::ir::{CoordinatePart, ElementIndex};
 
-    check!(name = rows_read_as_laid_are_the_rows_themselves, key_row,
-        comptime(keys in [KeyOrder::AsLaid]),
-        row in 0..64u32,
-        oracle = row);
-
-    // Under a run of 8-bit accumulators, each `k` of a 16-wide half reads the accumulator column
-    // the `A` holds there: `k = group · 4 + parity · 2 + cell` reads `parity · 8 + group · 2 +
-    // cell`, within the half's own base.
-    check!(name = a_run_of_accumulators_reads_the_column_its_a_holds, key_row,
-        comptime(keys in [KeyOrder::AccumulatorRun]),
-        row in 0..64u32,
-        oracle = row / 16 * 16 + (row % 16 / 2 % 2) * 8 + (row % 16 / 4) * 2 + row % 2);
+    // Read as laid, a row is itself. Under a run of 8-bit accumulators, each `k` of a 16-wide half
+    // reads the accumulator column the `A` holds there, within the half's own base: the table is
+    // the column of `k = group · 4 + parity · 2 + cell`.
+    check!(name = a_row_is_read_as_laid_or_as_the_accumulator_column_its_a_holds, key_row,
+    comptime(keys in [KeyOrder::AsLaid, KeyOrder::AccumulatorRun]),
+    row in 0..64u32,
+    oracle = match keys {
+        KeyOrder::AsLaid => row,
+        KeyOrder::AccumulatorRun => {
+            row / 16 * 16
+                + [0u32, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15][row as usize % 16]
+        }
+    });
 
     // The window's rows lie `stride` apart, the fragment's row and column swapped where the
     // window holds it transposed.

@@ -716,6 +716,7 @@ mod tests {
     use cubecl_runtime::TestRuntime;
 
     // A unit past the shares holds nothing and calibrates the first block again.
+    // Share `s` goes to unit `s % width` at turn `s / width`.
     check!(name = a_unit_calibrates_the_block_its_turn_reaches_or_the_first_unheld, calibrated_block,
     comptime(n in [1u32, 4]),
     turn in 0..3u32,
@@ -724,10 +725,10 @@ mod tests {
     shares in [1u32, 10],
     per in [1u32, 3],
     holds = |CalibratedBlock { load, in_load, held }| {
-        let at = turn * width + unit;
-        held == (at < shares)
+        let share = (0..shares).find(|s| s / width == turn && s % width == unit);
+        held == share.is_some()
             && in_load < n
-            && (load * n + in_load == if held { at * per } else { 0 })
+            && load * n + in_load == share.map_or(0, |s| s * per)
     });
 
     #[test]

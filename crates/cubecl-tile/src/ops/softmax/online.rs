@@ -543,13 +543,12 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    // Reciprocals of powers of two are exact on every device.
-    check!(name = a_live_sum_reads_its_reciprocal_and_a_masked_one_zero, live_recip,
-    types(f32),
-    sum in [0.0, 0.25, 0.5, 1.0, 4.0, 1024.0],
+    // The reciprocal of a power of two is exact where the backend's division is correctly rounded.
+    check!(name = a_live_sum_reads_its_reciprocal_and_a_masked_one_zero, live_recip::<f32>,
+    sum in [0.0, -0.0, f32::NAN, 0.25, 0.5, 1.0, 4.0, 1024.0],
     holds = |out| match sum > 0.0 {
         true => out * sum == 1.0,
-        false => out == 0.0,
+        false => out.to_bits() == 0,
     });
 
     #[test]

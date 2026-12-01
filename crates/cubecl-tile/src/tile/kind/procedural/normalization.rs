@@ -93,9 +93,9 @@ mod tests {
         fallback: 7.0,
     };
 
-    // Reciprocals of powers of two are exact on every device.
-    check!(name = a_denominator_beyond_epsilon_takes_its_reciprocal_else_the_fallback, guarded_recip,
-    types(f32),
+    // The reciprocal of a power of two is exact where the backend's division is correctly rounded.
+    check!(name = a_denominator_beyond_epsilon_takes_its_reciprocal_else_the_fallback,
+    guarded_recip::<f32>,
     comptime(guard in [GUARD]),
     d in [4.0, -4.0, 0.5, -0.25, 1024.0, 0.0, -0.0, 1.0e-4, -1.0e-4, EPSILON, -EPSILON, f32::NAN],
     holds = |out| match d.abs() > guard.epsilon {
