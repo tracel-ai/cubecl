@@ -38,7 +38,6 @@ cubecl-cpu = { path = "crates/cubecl-cpu", version = "0.12.0-pre.3", default-fea
 cubecl-cuda = { path = "crates/cubecl-cuda", version = "0.12.0-pre.3", default-features = false }
 cubecl-environment = { path = "crates/cubecl-environment", version = "0.12.0-pre.3", default-features = false }
 cubecl-hip = { path = "crates/cubecl-hip", version = "0.12.0-pre.3", default-features = false }
-cubecl-inspect = { path = "crates/cubecl-inspect", version = "0.12.0-pre.3", default-features = false }
 cubecl-ir = { path = "crates/cubecl-ir", version = "0.12.0-pre.3", default-features = false }
 cubecl-llvm = { path = "crates/cubecl-llvm", version = "0.12.0-pre.3", default-features = false }
 cubecl-macros = { path = "crates/cubecl-macros", version = "0.12.0-pre.3", default-features = false }
@@ -81,9 +80,6 @@ approx = { version = "^0.5.1", default-features = false }
 test-log = { version = "^0.2", default-features = false }
 
 
-opentelemetry = "^0.32.0"
-opentelemetry-otlp = "^0.32.0"
-opentelemetry_sdk = "^0.32.0"
 
 
 ciborium = { version = "0.2.2", default-features = false }
