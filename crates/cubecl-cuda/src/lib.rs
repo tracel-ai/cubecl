@@ -78,6 +78,8 @@ mod tests {
     cubecl_core::testgen_all!(f32: [f16, bf16, f32, f64], i32: [i8, i16, i32, i64], u32: [u8, u16, u32, u64]);
     // The launch counts shared memory as the allocator lays it out, freed bytes reused.
     cubecl_core::testgen_shared_freed_in_a_loop!();
+    // `asinh` is the LLVM backend's polyfill here, not a driver's (with `cpp`, it is CUDA's).
+    cubecl_core::testgen_asinh_full_range!();
 
     cubecl_core::testgen_launch_dynamic_count!();
     cubecl_std::testgen!();
