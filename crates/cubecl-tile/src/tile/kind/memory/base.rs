@@ -531,12 +531,11 @@ impl Memory {
     ///
     /// # Assumptions
     ///
-    /// The operand's projection steps no axis backward: a backward coefficient reaches below the
-    /// window's physical box.
+    /// As [`flat`](Memory::flat).
     ///
     /// # Panics
     ///
-    /// As the kernel expands, where the projection breaks that Assumption.
+    /// As [`flat`](Memory::flat).
     pub fn physical_box(&self) -> CompactionStep {
         access::physical_box(self)
     }
@@ -571,12 +570,11 @@ impl Memory {
     ///
     /// # Assumptions
     ///
-    /// The operand's projection steps no axis backward: a backward coefficient reaches below the
-    /// window's physical box.
+    /// As [`flat`](Memory::flat).
     ///
     /// # Panics
     ///
-    /// As the kernel expands, where the projection breaks that Assumption.
+    /// As [`flat`](Memory::flat).
     pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
         access::flat_mut::<T, W>(self)
     }

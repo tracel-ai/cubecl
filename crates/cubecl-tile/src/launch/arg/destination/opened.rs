@@ -17,7 +17,7 @@ use crate::{Region, Tile, TileExpand};
 ///
 /// # Guarantees
 ///
-/// Every implementation's [`consume`](Self::consume) uses no plane operation and no
+/// Every implementation's `consume` uses no plane operation and no
 /// synchronization unless the routine says otherwise.
 #[cube]
 pub trait OpenedDestination: CubeType {

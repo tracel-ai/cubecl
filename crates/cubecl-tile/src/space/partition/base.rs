@@ -117,7 +117,7 @@ impl Partitioning {
 
     /// The leaf the levels reach.
     pub fn leaf(&self) -> Space {
-        self.stated().leaf()
+        self.as_stated().leaf()
     }
 
     /// Whether some level's tile reaches past the extent of `dimension` handed to it
@@ -131,17 +131,17 @@ impl Partitioning {
     ///
     /// Where `dimension` breaks that Assumption.
     pub fn overhangs(&self, dimension: Dimension) -> bool {
-        self.stated().overhangs(dimension)
+        self.as_stated().overhangs(dimension)
     }
 
     /// The one level distributed over `scope`'s workers, if any.
     pub fn level_distributed(&self, scope: ComputeScope) -> Option<&Level> {
-        self.stated().level_distributed(scope)
+        self.as_stated().level_distributed(scope)
     }
 
     /// The tiles along `dimension` that a level hands its units in turns, where one does.
     pub fn distributed(&self, dimension: Dimension) -> Option<usize> {
-        self.stated().distributed(dimension)
+        self.as_stated().distributed(dimension)
     }
 
     /// The box one of `scope`'s instances covers: the space cut down through the innermost level
@@ -155,35 +155,35 @@ impl Partitioning {
     ///
     /// Where `scope` breaks that Assumption.
     pub fn box_of(&self, scope: ComputeScope) -> Space {
-        self.stated().box_of(scope)
+        self.as_stated().box_of(scope)
     }
 
     /// The cube grid these levels distribute to.
     pub fn cube_count(&self) -> CubeCount {
-        self.stated().cube_count()
+        self.as_stated().cube_count()
     }
 
     /// Planes one cube holds: the levels' plane cuts, each plane group's planes, plus any that
     /// only fill; where the planes or units span the launch, the cubes their order groups them in.
     pub fn planes_per_cube(&self) -> u32 {
-        self.stated().planes_per_cube()
+        self.as_stated().planes_per_cube()
     }
 
     /// Planes the cube holds that fill a walk's stages and take no tile
     /// ([`Levels::filled_by`](crate::Levels::filled_by)).
     pub fn fillers(&self) -> u32 {
-        self.stated().fillers()
+        self.as_stated().fillers()
     }
 
     /// Units one instance holds; `1` where no level cuts to units or they take tiles in turns.
     pub fn units(&self) -> u32 {
-        self.stated().units()
+        self.as_stated().units()
     }
 
     /// The cube this partitioning asks for at `plane_size`; where the units span the launch, the
     /// cube they are grouped in, whatever `plane_size`.
     pub fn cube_dim(&self, plane_size: u32) -> CubeDim {
-        self.stated().cube_dim(plane_size)
+        self.as_stated().cube_dim(plane_size)
     }
 }
 
@@ -269,22 +269,22 @@ impl Partitioning {
     /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
     /// order, in one walk down the levels.
     pub(crate) fn overhanging(&self) -> Vec<Dimension> {
-        self.stated().overhanging()
+        self.as_stated().overhanging()
     }
 
     /// Instances `coverage` distributes the space to.
     pub(crate) fn instances(&self, coverage: Coverage) -> u32 {
-        self.stated().instances(coverage)
+        self.as_stated().instances(coverage)
     }
 
     /// The dimensions some tile reaches past the end of at some extent: `overhanging`, those it
     /// reaches past at the launch's extents, then every dynamic one a level may cut short.
     pub(crate) fn may_overhang(&self, overhanging: &[Dimension]) -> Vec<Dimension> {
-        self.stated().may_overhang(overhanging)
+        self.as_stated().may_overhang(overhanging)
     }
 
     /// This partitioning's space and levels, as the data its queries read.
-    pub(crate) fn stated(&self) -> StatedPartitioning<'_> {
+    pub(crate) fn as_stated(&self) -> StatedPartitioning<'_> {
         StatedPartitioning {
             space: &self.space,
             levels: &self.levels,
@@ -351,8 +351,8 @@ mod tests {
         assert_eq!(filled.units(), plain.units());
         for cube_axis in [CubeAxis::X, CubeAxis::Y, CubeAxis::Z] {
             assert_eq!(
-                filled.stated().cube_instances(cube_axis),
-                plain.stated().cube_instances(cube_axis)
+                filled.as_stated().cube_instances(cube_axis),
+                plain.as_stated().cube_instances(cube_axis)
             );
         }
     }

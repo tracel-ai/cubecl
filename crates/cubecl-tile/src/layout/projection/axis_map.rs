@@ -326,10 +326,12 @@ impl PhysicalAxisMap {
     ///
     /// # Assumptions
     ///
-    /// The terms partition the axis: each coefficient is at least the span of every finer term,
-    /// so no two positions land on one cell. Nothing checks it, and an operand addressed through a
-    /// false claim skips the check that it is addressable
-    /// ([`Projection::is_addressable`](crate::Projection::is_addressable)).
+    /// The terms partition the axis with no offset: each coefficient is exactly the product of
+    /// the extents of every finer term, so no two positions land on one cell. An operand
+    /// addressed through a false claim would skip the check that it is addressable
+    /// ([`Projection::is_addressable`](crate::Projection::is_addressable)), so
+    /// [`GlobalOperand::tile`](crate::kind::GlobalOperand::tile) checks the claim as the kernel
+    /// expands.
     ///
     /// # Panics
     ///
@@ -473,7 +475,7 @@ impl PhysicalAxisMap {
     ///
     /// Where it is `Dynamic`.
     pub fn scale(&self, dimension: Dimension) -> isize {
-        self.stated().scale_of(dimension)
+        self.as_stated().scale_of(dimension)
     }
 }
 
@@ -582,7 +584,7 @@ impl PhysicalAxisMap {
 
     /// What this physical axis is addressed by.
     pub(crate) fn addressed(&self) -> Addressed {
-        self.stated().addressed()
+        self.as_stated().addressed()
     }
 
     pub(crate) fn terms(&self) -> &[DimensionTerm] {
@@ -590,7 +592,7 @@ impl PhysicalAxisMap {
     }
 
     /// This map's terms, offset, divisor and composition, as the data its queries read.
-    pub(crate) fn stated(&self) -> StatedAxisMap<'_> {
+    pub(crate) fn as_stated(&self) -> StatedAxisMap<'_> {
         StatedAxisMap {
             terms: &self.terms,
             offset: self.offset,
@@ -601,7 +603,7 @@ impl PhysicalAxisMap {
 
     /// The dimension this axis reads a digit of, `None` when it reads none.
     pub(crate) fn digit_dimension(&self) -> Option<Dimension> {
-        self.stated().digit_dimension()
+        self.as_stated().digit_dimension()
     }
 
     /// How many of the pieces its dimension is stored as are coarser.
@@ -623,7 +625,7 @@ impl PhysicalAxisMap {
     /// The `(dimension, coefficient)` radices a disjoint map claims, coarsest first; empty
     /// otherwise.
     pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); MAX_RANK]> {
-        self.stated().claimed_radices()
+        self.as_stated().claimed_radices()
     }
 
     /// The divisor, [`Static(1)`](Divisor::Static) unless [`over`](Self::over) made it rational.
@@ -655,58 +657,58 @@ impl PhysicalAxisMap {
     ///   under `AddsCoefficient(u)`, and `0` under `Holds`; under a division, the axis's value
     ///   moves so whatever its other terms.
     pub(crate) fn term_step(&self, term: usize, coords_per_count: usize, lines: usize) -> TermStep {
-        self.stated().term_step(term, coords_per_count, lines)
+        self.as_stated().term_step(term, coords_per_count, lines)
     }
 
     /// Whether term `term` is summed inside this axis's floor rather than stepped past it: a term
     /// of a rational axis whose coefficient the divisor does not divide.
     pub(crate) fn kept_in_floor(&self, term: usize) -> bool {
-        self.stated().kept_in_floor(term)
+        self.as_stated().kept_in_floor(term)
     }
 
     /// Term `term`'s static step outside the rational floor, where `scale / divisor` is exact.
     pub(crate) fn static_offset_step(&self, term: usize) -> Option<usize> {
-        self.stated().static_offset_step(term)
+        self.as_stated().static_offset_step(term)
     }
 
     /// Whether this dimension divides by anything but `1`.
     pub(crate) fn is_rational(&self) -> bool {
-        self.stated().is_rational()
+        self.as_stated().is_rational()
     }
 
     /// The physical cell the logical origin lands on, `⌊offset / divisor⌋`; `None` if dynamic.
     pub(crate) fn origin(&self) -> Option<isize> {
-        self.stated().origin()
+        self.as_stated().origin()
     }
 
     /// The division's starting phase, `offset - divisor * origin`; `None` if dynamic.
     pub(crate) fn residue(&self) -> Option<usize> {
-        self.stated().residue()
+        self.as_stated().residue()
     }
 
     /// How many of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
     pub(crate) fn dynamic_scale_count(&self) -> usize {
-        self.stated().dynamic_scale_count()
+        self.as_stated().dynamic_scale_count()
     }
 
     /// Whether any of this dimension's coefficients steps it backward.
     pub(crate) fn has_negative_scale(&self) -> bool {
-        self.stated().has_negative_scale()
+        self.as_stated().has_negative_scale()
     }
 
     /// Whether any of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
     pub(crate) fn has_dynamic_scale(&self) -> bool {
-        self.stated().has_dynamic_scale()
+        self.as_stated().has_dynamic_scale()
     }
 
     /// Whether `dimension` addresses this physical axis at all.
     pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
-        self.stated().addresses(dimension)
+        self.as_stated().addresses(dimension)
     }
 
     /// The one [`Dimension`] this map is the identity of, `None` otherwise.
     pub(crate) fn identity_dimension(&self) -> Option<Dimension> {
-        self.stated().identity_dimension()
+        self.as_stated().identity_dimension()
     }
 
     /// The dimensions this buffer axis is made of, when it is one index over several dimensions
@@ -720,13 +722,13 @@ impl PhysicalAxisMap {
         &self,
         space: &Space,
     ) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
-        self.stated().flattened_dimensions(space)
+        self.as_stated().flattened_dimensions(space)
     }
 
     /// Whether this physical axis is exactly `dimension` at coefficient `1`, offset `0`, no
     /// division.
     pub(crate) fn is_identity(&self, dimension: Dimension) -> bool {
-        self.stated().is_identity(dimension)
+        self.as_stated().is_identity(dimension)
     }
 }
 

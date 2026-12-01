@@ -406,7 +406,7 @@ impl<'a> StatedStoragePartitioning<'a> {
                     tile: count,
                 });
             }
-            self.take_tile(&mut pieces, dimension, count)?;
+            pieces = self.take_tile(pieces, dimension, count)?;
         }
         Ok(())
     }
@@ -442,14 +442,14 @@ impl<'a> StatedStoragePartitioning<'a> {
         tiles
     }
 
-    /// Takes `count` values along `dimension` off `pieces`, finest last, dividing the piece that
-    /// finishes the run where the rest of a dimension may be divided.
+    /// `pieces`, finest last, with `count` values along `dimension` taken off them, the piece that
+    /// finishes the run divided where the rest of a dimension may be.
     pub fn take_tile(
         &self,
-        pieces: &mut PieceList<Piece>,
+        mut pieces: PieceList<Piece>,
         dimension: Dimension,
         count: usize,
-    ) -> Result<(), TileMisfit> {
+    ) -> Result<PieceList<Piece>, TileMisfit> {
         let mut run = 1;
         while run < count {
             let piece = pieces.pop().ok_or(
@@ -458,22 +458,23 @@ impl<'a> StatedStoragePartitioning<'a> {
                         TileMisfit::Unnested { dimension }
                     }),
             )?;
-            run = StatedStoragePartitioning::run_past(pieces, piece, dimension, count, run)?;
+            (pieces, run) =
+                StatedStoragePartitioning::run_past(pieces, piece, dimension, count, run)?;
         }
-        Ok(())
+        Ok(pieces)
     }
 
     /// The run of `count` values along `dimension` once `piece` is taken past the `run` already
-    /// taken, the piece's remainder put back on `pieces` where it is divided.
+    /// taken, the piece's remainder put back on `pieces` where it is divided; with `pieces`.
     pub fn run_past(
-        pieces: &mut PieceList<Piece>,
+        mut pieces: PieceList<Piece>,
         mut piece: Piece,
         dimension: Dimension,
         count: usize,
         run: usize,
-    ) -> Result<usize, TileMisfit> {
+    ) -> Result<(PieceList<Piece>, usize), TileMisfit> {
         if piece.count == 1 {
-            return Ok(run);
+            return Ok((pieces, run));
         }
         if piece.dimension != dimension {
             return Err(TileMisfit::Interleaved {
@@ -483,7 +484,7 @@ impl<'a> StatedStoragePartitioning<'a> {
         }
         let missing = count / run;
         if missing.is_multiple_of(piece.count) {
-            return Ok(run * piece.count);
+            return Ok((pieces, run * piece.count));
         }
         if piece.stated || !piece.count.is_multiple_of(missing) {
             return Err(TileMisfit::Overshoots {
@@ -494,7 +495,7 @@ impl<'a> StatedStoragePartitioning<'a> {
         }
         piece.count /= missing;
         pieces.push(piece);
-        Ok(count)
+        Ok((pieces, count))
     }
 
     /// How many buffer axes each of `dimensions` is stored as: one per stated tile along it, and

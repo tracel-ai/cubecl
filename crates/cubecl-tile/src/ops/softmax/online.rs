@@ -161,7 +161,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// state walks on unchanged.
     pub fn state(&self) -> OnlineSoftmaxState<E> {
         self.refuse_merging("OnlineSoftmax::state");
-        self.running.copied()
+        self.running.to_state()
     }
 
     /// Every slice's running max and sum as they stand, written into `max` and `sum`, a plane's
@@ -208,7 +208,7 @@ impl<E: Float> OnlineSoftmax<E> {
     fn step_biased(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
         let mut slices = score.along(self.dimension);
         slices.scale_add::<E>(scale, bias);
-        let max = self.followed(&slices.maxima::<E>(self.running.max()));
+        let max = self.followed(&slices.maxima::<E>(&self.running.state().max));
         self.exp_minus(&mut slices, E::from_int(1), &max);
         self.take_in(&slices, &max)
     }
@@ -363,15 +363,15 @@ impl<E: Float> OnlineSoftmax<E> {
 
     /// [`store_rows`](OnlineSoftmax::store_rows) of a state every unit holds whole.
     fn store_every_row(&self, max: &mut Tile, sum: &mut Tile) {
-        max.set_cells(self.running.max(), self.slices);
-        sum.set_cells(self.running.sum(), self.slices);
+        max.set_cells(&self.running.state().max, self.slices);
+        sum.set_cells(&self.running.state().sum, self.slices);
     }
 
     /// [`store_rows`](OnlineSoftmax::store_rows) of a state each unit holds its own rows of.
     fn store_held_rows(&self, score: &Tile, max: &mut Tile, sum: &mut Tile) {
         let slices = score.along(self.dimension);
-        slices.store_held::<E>(self.running.max(), max);
-        slices.store_held::<E>(self.running.sum(), sum);
+        slices.store_held::<E>(&self.running.state().max, max);
+        slices.store_held::<E>(&self.running.state().sum, sum);
     }
 
     /// Whether any slice's `max` rose past its `m`, every factor set to one, where the state is

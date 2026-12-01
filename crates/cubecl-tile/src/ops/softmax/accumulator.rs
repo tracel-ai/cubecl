@@ -11,15 +11,17 @@ use super::online::{
 /// Accumulates the running max and sum of each of `slices` slices of a score, block after block,
 /// in its holder's registers.
 ///
+/// # Assumptions
+///
+/// Every array and shared slice it is handed holds at least `slices` values a plane.
+///
 /// # Guarantees
 ///
 /// It holds exactly `slices` maxima and sums: every function reads and writes within them.
 #[derive(CubeType)]
 pub struct SoftmaxAccumulator<E: Float> {
-    /// Each slice's running max: a Position Usage by slice.
-    max: Array<E>,
-    /// Each slice's running sum of `exp(score − max)`: a Position Usage by slice.
-    sum: Array<E>,
+    /// Each slice's running max and sum.
+    state: OnlineSoftmaxState<E>,
     #[cube(comptime)]
     slices: usize,
 }
@@ -36,27 +38,25 @@ impl<E: Float> SoftmaxAccumulator<E> {
             max[i] = E::min_value();
             sum[i] = E::from_int(0);
         }
-        SoftmaxAccumulator::<E> { max, sum, slices }
+        SoftmaxAccumulator::<E> {
+            state: OnlineSoftmaxState::<E> { max, sum },
+            slices,
+        }
     }
 
-    /// Each slice's running max.
-    pub fn max(&self) -> &Array<E> {
-        &self.max
-    }
-
-    /// Each slice's running sum.
-    pub fn sum(&self) -> &Array<E> {
-        &self.sum
+    /// Every slice's running max and sum.
+    pub fn state(&self) -> &OnlineSoftmaxState<E> {
+        &self.state
     }
 
     /// A copy of every slice's max and sum.
-    pub fn copied(&self) -> OnlineSoftmaxState<E> {
+    pub fn to_state(&self) -> OnlineSoftmaxState<E> {
         let mut max = Array::<E>::new(self.slices);
         let mut sum = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            max[i] = self.max[i];
-            sum[i] = self.sum[i];
+            max[i] = self.state.max[i];
+            sum[i] = self.state.sum[i];
         }
         OnlineSoftmaxState::<E> { max, sum }
     }
@@ -66,7 +66,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
         let mut recip = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            recip[i] = live_recip::<E>(self.sum[i]);
+            recip[i] = live_recip::<E>(self.state.sum[i]);
         }
         recip
     }
@@ -88,7 +88,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
         let mut values = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            values[i] = live_logsumexp::<E>(self.max[i], self.sum[i]);
+            values[i] = live_logsumexp::<E>(self.state.max[i], self.state.sum[i]);
         }
         values
     }
@@ -119,7 +119,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
         let mut max = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            max[i] = self.max[i].max(raw[i] * scale);
+            max[i] = self.state.max[i].max(raw[i] * scale);
         }
         max
     }
@@ -133,7 +133,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
         for i in 0..self.slices {
             followed[i] = match headroom {
                 0 => max[i],
-                _ => max_past_headroom::<E>(max[i], self.max[i], room),
+                _ => max_past_headroom::<E>(max[i], self.state.max[i], room),
             };
         }
         followed
@@ -145,7 +145,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
         let mut correction = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            correction[i] = (self.max[i] - merged[i]).exp();
+            correction[i] = (self.state.max[i] - merged[i]).exp();
         }
         correction
     }
@@ -170,7 +170,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
         let mut moved = false;
         #[unroll]
         for i in 0..self.slices {
-            moved = moved || max[i] > self.max[i];
+            moved = moved || max[i] > self.state.max[i];
             factors[i] = E::from_int(1);
         }
         moved
@@ -180,7 +180,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
     pub fn accumulate_sums(&mut self, sum: &Array<E>) {
         #[unroll]
         for i in 0..self.slices {
-            self.sum[i] += sum[i];
+            self.state.sum[i] += sum[i];
         }
     }
 
@@ -189,9 +189,9 @@ impl<E: Float> SoftmaxAccumulator<E> {
     pub fn accumulate_moved_on(&mut self, factors: &mut Array<E>, max: &Array<E>) {
         #[unroll]
         for i in 0..self.slices {
-            factors[i] = (self.max[i] - max[i]).exp();
-            self.sum[i] *= factors[i];
-            self.max[i] = max[i];
+            factors[i] = (self.state.max[i] - max[i]).exp();
+            self.state.sum[i] *= factors[i];
+            self.state.max[i] = max[i];
         }
     }
 
@@ -211,8 +211,8 @@ impl<E: Float> SoftmaxAccumulator<E> {
             for p in 0..planes {
                 sum += sums[plane_slot(p, slices, i)];
             }
-            self.sum[i] = sum;
-            self.max[i] = max[i];
+            self.state.sum[i] = sum;
+            self.state.max[i] = max[i];
         }
     }
 
@@ -220,7 +220,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
     pub fn write_maxima(&self, maxima: &mut Shared<[E]>, plane: usize) {
         #[unroll]
         for i in 0..self.slices {
-            maxima[plane_slot(plane, self.slices, i)] = self.max[i];
+            maxima[plane_slot(plane, self.slices, i)] = self.state.max[i];
         }
     }
 
@@ -233,7 +233,7 @@ impl<E: Float> SoftmaxAccumulator<E> {
     ) {
         #[unroll]
         for i in 0..self.slices {
-            sums[plane_slot(plane, self.slices, i)] = correction[i] * self.sum[i];
+            sums[plane_slot(plane, self.slices, i)] = correction[i] * self.state.sum[i];
         }
     }
 }

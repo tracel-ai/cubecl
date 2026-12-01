@@ -9,17 +9,19 @@ use serde::{Deserialize, Serialize};
 pub struct Dimension(pub u8);
 
 /// A comptime map from [`Dimension`] to a value, in declared (canonical) order.
+///
+/// # Assumptions
+///
+/// Its entries name each dimension once.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct DimensionMap<T: Copy> {
-    entries: SmallVec<[(Dimension, T); MAX_RANK]>,
+    /// Each dimension with its value: a Keyed Usage by dimension, a Position Usage by index, and
+    /// an Arrival Usage for the declared order.
+    pub entries: SmallVec<[(Dimension, T); MAX_RANK]>,
 }
 
 impl<T: Copy> DimensionMap<T> {
     /// A map of `entries`, iterated in the order given.
-    ///
-    /// # Assumptions
-    ///
-    /// `entries` name each dimension once: a lookup reads the first entry of a dimension.
     pub fn new(entries: &[(Dimension, T)]) -> Self {
         DimensionMap {
             entries: SmallVec::from_slice(entries),
@@ -36,11 +38,10 @@ impl<T: Copy> DimensionMap<T> {
     ///
     /// Where it does not.
     pub fn get(&self, dimension: Dimension) -> T {
-        self.entries
-            .iter()
-            .find(|(a, _)| *a == dimension)
-            .expect("DimensionMap::get: the map should hold the dimension")
-            .1
+        let at = self
+            .index_of(dimension)
+            .expect("DimensionMap::get: the map should hold the dimension");
+        self.entries[at].1
     }
 
     /// The `i`-th dimension in order.
@@ -73,14 +74,12 @@ impl<T: Copy> DimensionMap<T> {
     ///
     /// Where it does not.
     pub fn position(&self, dimension: Dimension) -> usize {
-        self.entries
-            .iter()
-            .position(|(a, _)| *a == dimension)
+        self.index_of(dimension)
             .expect("DimensionMap::position: the map should hold the dimension")
     }
 
     pub fn contains(&self, dimension: Dimension) -> bool {
-        self.entries.iter().any(|(a, _)| *a == dimension)
+        self.index_of(dimension).is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -89,5 +88,12 @@ impl<T: Copy> DimensionMap<T> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+impl<T: Copy> DimensionMap<T> {
+    /// Where `dimension`'s entry sits, `None` where the map holds none.
+    fn index_of(&self, dimension: Dimension) -> Option<usize> {
+        self.entries.iter().position(|(a, _)| *a == dimension)
     }
 }

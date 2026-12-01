@@ -46,7 +46,7 @@ impl Extent {
 ///
 /// # Assumptions
 ///
-/// Every function that reads an extent's comptime size reads a [`Static`](Extent::Static) one,
+/// Every function that reads an extent's comptime size reads a `Static` one,
 /// of a dimension the shape holds.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Shape {
