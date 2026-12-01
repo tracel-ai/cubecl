@@ -1152,6 +1152,15 @@ pub fn within(
         this.store().vector_size()
     ));
 
+    // Past `until` the window reads zero, and a masked read fills every axis with one value.
+    let boundaries = comptime!(zeroed_along(&this.window().boundaries, rank, at));
+    comptime!(assert!(
+        Boundary::edge_identity(&boundaries).is_none(),
+        "Memory::within: a window reads zero past `until` along {dimension:?}, so no other \
+         dimension of it should read a monoid's identity past its edge; it reads {:?}'s",
+        Boundary::edge_identity(&boundaries)
+    ));
+
     let mut origin = Coords::<i32>::new();
     let mut bound = Coords::<u32>::new();
     #[unroll]
@@ -1178,7 +1187,7 @@ pub fn within(
             this.window().extent.clone(),
             bound,
             comptime!(this.window().signed),
-            comptime!(zeroed_along(&this.window().boundaries, rank, at)),
+            comptime!(boundaries.clone()),
         ),
         comptime!(cut_where_moved(moved)),
         start,

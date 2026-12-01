@@ -403,6 +403,15 @@ impl Tile {
     /// This operand's window at `from` on `dimension`, reading zero past `until` (both in
     /// elements), and the scales it carries that span `dimension` windowed with it. A `from` known
     /// at expansion to be 0 moves neither.
+    ///
+    /// # Assumptions
+    ///
+    /// No other dimension of the operand reads a monoid's identity past its edge: a window reads
+    /// one fill.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where another dimension breaks that Assumption.
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {
         navigation::within(self, dimension, from, until)
     }
