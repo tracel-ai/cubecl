@@ -460,6 +460,15 @@ impl Memory {
     }
 
     /// Re-view this buffer as a flat 1-D [`FlatView`] over its [`Window`] extent.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand's projection steps no axis backward: a backward coefficient reaches below the
+    /// window's physical box.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the projection breaks that Assumption.
     pub fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
         access::flat::<T, W>(self)
     }
@@ -519,6 +528,15 @@ impl Memory {
     /// The identity step over this window's physical box, for callers that evaluate the map
     /// themselves. It masks against the physical box only: the caller owes in-range logical
     /// coordinates.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand's projection steps no axis backward: a backward coefficient reaches below the
+    /// window's physical box.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the projection breaks that Assumption.
     pub fn physical_box(&self) -> CompactionStep {
         access::physical_box(self)
     }
@@ -550,6 +568,15 @@ impl Memory {
     }
 
     /// The mutable twin of [`flat`](Memory::flat).
+    ///
+    /// # Assumptions
+    ///
+    /// The operand's projection steps no axis backward: a backward coefficient reaches below the
+    /// window's physical box.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the projection breaks that Assumption.
     pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
         access::flat_mut::<T, W>(self)
     }

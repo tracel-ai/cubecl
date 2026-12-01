@@ -130,6 +130,17 @@ impl GlobalOperand {
     }
 
     /// This operand as a [`Tile`] at the top of `levels`.
+    ///
+    /// # Assumptions
+    ///
+    /// The spec's projection is valid at the operand's width, every axis it claims partitioned
+    /// ([`PhysicalAxisMap::disjoint`]) is, its paging is one a table resolves, its boundaries name
+    /// every coordinate dimension, and it clamps no line wider than one along the innermost
+    /// dimension. Each of these, broken, would read or write the wrong cells with no error.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the operand breaks one of those Assumptions.
     pub fn tile<T: Numeric>(self, #[comptime] levels: Vec<Level>) -> Tile {
         let place = comptime!(Placement::root(
             self.space.subspace(self.spec.dimensions()),
