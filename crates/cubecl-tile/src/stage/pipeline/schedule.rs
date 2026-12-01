@@ -207,7 +207,13 @@ fn steps_ahead(
         // Step 0's loads and the fetch stay ahead of the decode the store runs.
         schedule_barrier::expand(scope);
         // One slot: every unit has read the last region's stage before any overwrites it.
-        this.publish(scope, FIRST_SLOT);
+        // R15 spike: `R15_ONE_WAIT` makes that barrier a storage one, which on AMD waits for every
+        // load in flight once, as the fork does, before the decode and the contractions.
+        if std::env::var("R15_ONE_WAIT").is_ok() {
+            cubecl::prelude::sync_storage::expand(scope);
+        } else {
+            this.publish(scope, FIRST_SLOT);
+        }
         this.__expand_store_method::<Lhs, Rhs>(
             scope,
             FIRST_SLOT,
