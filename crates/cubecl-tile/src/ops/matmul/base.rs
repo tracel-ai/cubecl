@@ -213,7 +213,7 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
     match comptime!(descent) {
         Descent::Cells(instruction) => {
             let load = deep_load(&a, &b);
-            if comptime!(in_a) {
+            if in_a {
                 PlanePartition::operand::<A>(&a, this, instruction, load)
             } else {
                 let keys = a.rhs_keys();
@@ -226,7 +226,7 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
             }
         }
         Descent::Here | Descent::Steps(_) => {
-            if comptime!(in_a) {
+            if in_a {
                 a
             } else {
                 b

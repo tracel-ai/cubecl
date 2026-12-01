@@ -581,7 +581,7 @@ fn fetched_shape(
     src: &Tile,
     #[comptime] staged: bool,
 ) -> comptime_type!((usize, usize, usize)) {
-    if comptime!(staged) {
+    if staged {
         register_fetched_shape(this, src)
     } else {
         comptime!((1usize, 1usize, 1usize))
@@ -739,10 +739,10 @@ impl Stages<OperandPair> {
     ) {
         let staged = self.slots.index(slot);
         let operands = comptime!(staged.data().staged);
-        if comptime!(operands.lhs()) {
+        if operands.lhs() {
             register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
         }
-        if comptime!(operands.rhs()) {
+        if operands.rhs() {
             register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
         }
     }
@@ -763,7 +763,7 @@ impl Stages<OperandPair> {
     ) {
         let slot = self.slot_mut(slot);
         let operands = comptime!(slot.data().staged);
-        if comptime!(operands.lhs()) {
+        if operands.lhs() {
             register_store(
                 &mut slot.data_mut().lhs,
                 &sources.lhs.at(region),
@@ -771,7 +771,7 @@ impl Stages<OperandPair> {
                 lhs_scales,
             );
         }
-        if comptime!(operands.rhs()) {
+        if operands.rhs() {
             register_store(
                 &mut slot.data_mut().rhs,
                 &sources.rhs.at(region),
