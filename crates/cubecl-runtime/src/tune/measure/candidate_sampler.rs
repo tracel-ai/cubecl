@@ -286,7 +286,7 @@ fn logged(error: AutotuneError) -> AutotuneError {
 }
 
 /// What `task` returns, or the panic it stopped on. Without `std` a panic is never caught.
-fn caught<R>(task: impl FnOnce() -> R) -> Result<R, ServerError> {
+pub fn caught<R>(task: impl FnOnce() -> R) -> Result<R, ServerError> {
     #[cfg(feature = "std")]
     {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).map_err(|payload| {
