@@ -232,11 +232,10 @@ impl<T: CubeType> Stages<T> {
 }
 
 impl Stages<OperandPair> {
-    /// Walk `walk`'s stages with the schedule `prefetch` selects.
-    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
-    where
-        F: FnMut(&mut Slot<OperandPair>, &Region),
-    {
+    /// Walk `walk`'s stages with the schedule `prefetch` selects, `contractor` contracting each
+    /// stage: whole ([`WholeStage`]), or step by step where the schedule leads the steps
+    /// ([`Prefetch::StepAhead`]).
+    pub fn walk<C>(&mut self, _walk: Walk, _prefetch: Prefetch, _contractor: C) {
         unexpanded!()
     }
 }
@@ -574,6 +573,21 @@ fn decoded_fetched_shape(
     (width, turns, turns * per_load)
 }
 
+/// [`register_fetched_shape`] of an operand the stages hold (`staged`); a line, a turn and a scale
+/// for one they read where it lies, whose buffers no fetch writes.
+#[cube]
+fn fetched_shape(
+    this: &Tile,
+    src: &Tile,
+    #[comptime] staged: bool,
+) -> comptime_type!((usize, usize, usize)) {
+    if comptime!(staged) {
+        register_fetched_shape(this, src)
+    } else {
+        comptime!((1usize, 1usize, 1usize))
+    }
+}
+
 /// Read this unit's share of this stage's fill from `src` into `lines` and `scales`.
 #[cube]
 fn register_fetch_from<T: Numeric, W: Size>(
@@ -625,6 +639,17 @@ fn register_store_blocks<T: Numeric, W: Size>(this: &mut Tile, lines: &Array<Vec
     this.mem_mut("store_fetched").store_blocks(&space, lines)
 }
 
+/// The 32-bit registers a unit holds of `stage`'s fill from `src` between its loads and its
+/// stores, `None` where they cannot hold it: scales kept beside the values, a delivery that lands
+/// without the units, or a fill a register fetch does not hold.
+#[cube]
+fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
+    let beside = src.scales_beside();
+    let delivery = src.delivery();
+    let registers = stage.register_fetched_registers(src);
+    comptime!(registers.filter(|_| !beside && delivery.holds(Prefetch::InRegisters).is_ok()))
+}
+
 #[cube]
 impl Stages<OperandPair> {
     /// Whether every unit can hold its share of both operands' fill of a slot in registers
@@ -634,30 +659,36 @@ impl Stages<OperandPair> {
         let staged = self.slots.index(FIRST_SLOT);
         let operands = comptime!(staged.data().staged);
         let fixed = staged.has_fixed();
-        let lhs_beside = self.sources.lhs.scales_beside();
-        let rhs_beside = self.sources.rhs.scales_beside();
-        let lhs_delivery = self.sources.lhs.delivery();
-        let rhs_delivery = self.sources.rhs.delivery();
-        let lhs_registers = staged
-            .data()
-            .lhs
-            .register_fetched_registers(&self.sources.lhs);
-        let rhs_registers = staged
-            .data()
-            .rhs
-            .register_fetched_registers(&self.sources.rhs);
+        let lhs = registers_holding_fill(&staged.data().lhs, &self.sources.lhs);
+        let rhs = registers_holding_fill(&staged.data().rhs, &self.sources.rhs);
         comptime!(
             operands == StagedOperands::Both
                 && !fixed
-                && !lhs_beside
-                && !rhs_beside
                 && self.fillers == 0
-                && lhs_delivery.holds(Prefetch::InRegisters).is_ok()
-                && rhs_delivery.holds(Prefetch::InRegisters).is_ok()
-                && matches!(
-                    (lhs_registers, rhs_registers),
-                    (Some(l), Some(r)) if Prefetch::fits_registers(l + r)
-                )
+                && matches!((lhs, rhs), (Some(l), Some(r)) if Prefetch::fits_registers(l + r))
+        )
+    }
+
+    /// Whether a walk can load the operand these stages read where it lies a step ahead of the
+    /// contraction reading it, the staged operand's fill held in registers meanwhile: the cases
+    /// [`Prefetch::StepAhead`] lists.
+    #[allow(dead_code)] // Reached through its expand, from the step-ahead schedule.
+    pub(crate) fn leads_steps(&self) -> comptime_type!(bool) {
+        let staged = self.slots.index(FIRST_SLOT);
+        let operands = comptime!(staged.data().staged);
+        let fixed = staged.has_fixed();
+        let lhs = registers_holding_fill(&staged.data().lhs, &self.sources.lhs);
+        let rhs = registers_holding_fill(&staged.data().rhs, &self.sources.rhs);
+        let registers = comptime!(match operands {
+            StagedOperands::Lhs => lhs,
+            StagedOperands::Rhs => rhs,
+            StagedOperands::Both => None,
+        });
+        comptime!(
+            self.depth == 1
+                && !fixed
+                && self.fillers == 0
+                && registers.is_some_and(Prefetch::fits_registers)
         )
     }
 
@@ -681,8 +712,9 @@ impl Stages<OperandPair> {
     #[allow(dead_code)] // Reached through its expand, from `prefetched`.
     pub(crate) fn fetch_buffers<Lhs: Numeric, Rhs: Numeric>(&self) -> FetchBuffers<Lhs, Rhs> {
         let staged = self.slots.index(FIRST_SLOT);
-        let lhs_shape = register_fetched_shape(&staged.data().lhs, &self.sources.lhs);
-        let rhs_shape = register_fetched_shape(&staged.data().rhs, &self.sources.rhs);
+        let operands = comptime!(staged.data().staged);
+        let lhs_shape = fetched_shape(&staged.data().lhs, &self.sources.lhs, operands.lhs());
+        let rhs_shape = fetched_shape(&staged.data().rhs, &self.sources.rhs, operands.rhs());
         register_fetched_widths(comptime!(lhs_shape.0), comptime!(rhs_shape.0));
         (
             Array::<Vector<Lhs, FL>>::new(comptime!(lhs_shape.1)),
@@ -706,8 +738,13 @@ impl Stages<OperandPair> {
         rhs_scales: &mut Array<u32>,
     ) {
         let staged = self.slots.index(slot);
-        register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
-        register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
+        let operands = comptime!(staged.data().staged);
+        if comptime!(operands.lhs()) {
+            register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
+        }
+        if comptime!(operands.rhs()) {
+            register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
+        }
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -725,18 +762,23 @@ impl Stages<OperandPair> {
         rhs_scales: &Array<u32>,
     ) {
         let slot = self.slot_mut(slot);
-        register_store(
-            &mut slot.data_mut().lhs,
-            &sources.lhs.at(region),
-            lhs,
-            lhs_scales,
-        );
-        register_store(
-            &mut slot.data_mut().rhs,
-            &sources.rhs.at(region),
-            rhs,
-            rhs_scales,
-        );
+        let operands = comptime!(slot.data().staged);
+        if comptime!(operands.lhs()) {
+            register_store(
+                &mut slot.data_mut().lhs,
+                &sources.lhs.at(region),
+                lhs,
+                lhs_scales,
+            );
+        }
+        if comptime!(operands.rhs()) {
+            register_store(
+                &mut slot.data_mut().rhs,
+                &sources.rhs.at(region),
+                rhs,
+                rhs_scales,
+            );
+        }
     }
 
     /// Fill slot `slot` from `sources` at `region` through registers: every unit issues its
@@ -799,16 +841,14 @@ impl StagesExpand<OperandPair> {
 }
 
 impl StagesExpand<OperandPair> {
-    pub fn __expand_walk_method<F>(
+    pub fn __expand_walk_method(
         &mut self,
         scope: &Scope,
         walk: WalkExpand,
         prefetch: Prefetch,
-        compute: F,
-    ) where
-        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-    {
-        schedule::expand_walk::<F>(self, scope, walk, prefetch, compute)
+        contractor: StageContractor<'_>,
+    ) {
+        schedule::expand_walk(self, scope, walk, prefetch, contractor)
     }
 }
 
