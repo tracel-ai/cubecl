@@ -170,17 +170,68 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
 fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
-    let mma = contracts_through_mma(&*this);
-    let cmma = contracts_through_cmma(&*this);
-    let reversed = comptime!({
-        let lhs_side = Side::of(&lhs.placement().space, &this.placement().space);
-        let rhs_side = Side::of(&rhs.placement().space, &this.placement().space);
-        lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
-    });
+    let reversed = factors_reversed(&*this, lhs, rhs);
     if reversed {
         mma_in_order(this, rhs, lhs)
     } else {
         mma_in_order(this, lhs, rhs)
+    }
+}
+
+/// Whether this accumulator's contraction of `lhs · rhs` takes `rhs` as its instruction's `A`:
+/// the factor carrying the accumulator's rows fills `A`, whichever order they are handed over in.
+#[cube]
+fn factors_reversed(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(bool) {
+    let mma = contracts_through_mma(this);
+    let cmma = contracts_through_cmma(this);
+    comptime!({
+        let lhs_side = Side::of(&lhs.placement().space, &this.placement().space);
+        let rhs_side = Side::of(&rhs.placement().space, &this.placement().space);
+        lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
+    })
+}
+
+/// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
+/// [`mma`](Tile::mma) of them loads it into, at the element that contraction decodes it at; the
+/// factor as it is where the contraction loads no grid of its own (one fragment, or a walk of
+/// steps). What a kernel issues ahead of the contraction, handing `mma` the fragments of both
+/// factors after.
+#[cube]
+pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
+    let reversed = factors_reversed(this, lhs, rhs);
+    // As `mma_in_order` takes them: `a` fills the instruction's `A`.
+    let (a, b) = if comptime!(reversed) {
+        (rhs.clone(), lhs.clone())
+    } else {
+        (lhs.clone(), rhs.clone())
+    };
+    let in_a = comptime!((side == Side::Lhs) != reversed);
+    let (a_element, b_element) = read_elements(this, &a, &b);
+    let define!(A) = a_element;
+    let define!(B) = b_element;
+    let descent = Descent::of_tile(this, &a, &b);
+    match comptime!(descent) {
+        Descent::Cells(instruction) => {
+            let load = deep_load(&a, &b);
+            if comptime!(in_a) {
+                PlanePartition::operand::<A>(&a, this, instruction, load)
+            } else {
+                let keys = a.rhs_keys();
+                PlanePartition::operand::<B>(
+                    &b,
+                    this,
+                    comptime!(instruction.reading_keys(keys)),
+                    load,
+                )
+            }
+        }
+        Descent::Here | Descent::Steps(_) => {
+            if comptime!(in_a) {
+                a
+            } else {
+                b
+            }
+        }
     }
 }
 
@@ -198,28 +249,35 @@ fn decoded_against(mma: bool, own: (ElemType, bool), other: (ElemType, bool)) ->
 /// [`mma`](Tile::mma) with `lhs` filling the instruction's `A`.
 #[cube]
 fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
-    let stored = reads_codes_as_stored(&*this);
     let mma = contracts_through_mma(&*this);
     refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
-    let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
-    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
-    let (lhs_read, rhs_read) = comptime!({
-        let lhs = (lhs_read, lhs_packing.as_stored());
-        let rhs = (rhs_read, rhs_packing.as_stored());
-        (
-            decoded_against(mma, lhs, rhs),
-            decoded_against(mma, rhs, lhs),
-        )
-    });
-    let (lhs_element, rhs_element) = comptime!(if stored {
-        (lhs.element(), rhs.element())
-    } else {
-        (lhs_read, rhs_read)
-    });
+    let (lhs_element, rhs_element) = read_elements(&*this, lhs, rhs);
     let define!(Served) = this.element();
     let define!(Lhs) = lhs_element;
     let define!(Rhs) = rhs_element;
     Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs)
+}
+
+/// The elements this accumulator's contraction reads `lhs` and `rhs` at, `lhs` filling the
+/// instruction's `A`: their codes as stored where the instruction reads them so, else each
+/// factor's read element, a packed one decoded at the other's against a manual-mma instruction.
+#[cube]
+fn read_elements(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!((ElemType, ElemType)) {
+    let stored = reads_codes_as_stored(this);
+    let mma = contracts_through_mma(this);
+    let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
+    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
+    comptime!({
+        let lhs_pair = (lhs_read, lhs_packing.as_stored());
+        let rhs_pair = (rhs_read, rhs_packing.as_stored());
+        match stored {
+            true => (lhs.element(), rhs.element()),
+            false => (
+                decoded_against(mma, lhs_pair, rhs_pair),
+                decoded_against(mma, rhs_pair, lhs_pair),
+            ),
+        }
+    })
 }
 
 /// Refuses factors out of place for an accumulator contracting through the manual-mma

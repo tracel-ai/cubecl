@@ -103,6 +103,14 @@ impl Tile {
         matmul::dequantized(self, operand, element)
     }
 
+    /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
+    /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
+    /// handing `mma` both factors' fragments after. The factor as it is where the contraction
+    /// loads no grid of its own.
+    pub fn factor_fragments(&self, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
+        matmul::factor_fragments(self, lhs, rhs, side)
+    }
+
     /// `c += a · b`, added to what the accumulator or memory window holds. A packed factor is
     /// decoded into `f32`, unless the kernel [`dequantized`](Tile::dequantized) it at another
     /// element first, a manual-mma instruction decodes it at its other factor's element, or the

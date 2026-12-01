@@ -138,8 +138,9 @@ impl Delivery {
     /// units.
     pub fn holds(self, prefetch: Prefetch) -> Result<(), Decline> {
         match (prefetch, self.landing()) {
-            (Prefetch::InSlots, _) | (Prefetch::InRegisters, Landing::OnReturn) => Ok(()),
-            (Prefetch::InRegisters, Landing::Arrivals | Landing::Bytes) => {
+            (Prefetch::InSlots, _)
+            | (Prefetch::InRegisters | Prefetch::StepAhead, Landing::OnReturn) => Ok(()),
+            (Prefetch::InRegisters | Prefetch::StepAhead, Landing::Arrivals | Landing::Bytes) => {
                 Err(Decline::PrefetchPastDelivery(self))
             }
         }

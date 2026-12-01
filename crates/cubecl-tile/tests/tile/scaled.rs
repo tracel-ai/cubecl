@@ -24,7 +24,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::stage::{Prefetch, RowChunks, UnitRead};
+use cubecl_tile::stage::{Prefetch, RowChunks, UnitRead, WholeStage};
 use cubecl_tile::*;
 use half::f16;
 
@@ -3114,21 +3114,27 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
                 "where the stage waits under {prefetch:?}"
             ));
         }
-        stages.walk(run, prefetch, |slot, stage| {
-            let sum_stage = sum.at(stage);
-            let scale_stage = scale_cube.at(stage);
-            slot.consume(|a_stage, b_stage| {
-                for plane in stage {
-                    let mut sum_plane = sum_stage.at(&plane);
-                    let b_plane = match unpacked {
-                        Unpacked::ByEachPlane => b_stage.at(&plane).mul(&scale_stage.at(&plane)),
-                        Unpacked::ByTheFill => b_stage.at(&plane),
-                    };
-                    let b_plane = sum_plane.dequantized(&b_plane, decoded);
-                    sum_plane.mma(&a_stage.at(&plane), &b_plane);
-                }
-            });
-        });
+        stages.walk(
+            run,
+            prefetch,
+            WholeStage::new(|slot, stage| {
+                let sum_stage = sum.at(stage);
+                let scale_stage = scale_cube.at(stage);
+                slot.consume(|a_stage, b_stage| {
+                    for plane in stage {
+                        let mut sum_plane = sum_stage.at(&plane);
+                        let b_plane = match unpacked {
+                            Unpacked::ByEachPlane => {
+                                b_stage.at(&plane).mul(&scale_stage.at(&plane))
+                            }
+                            Unpacked::ByTheFill => b_stage.at(&plane),
+                        };
+                        let b_plane = sum_plane.dequantized(&b_plane, decoded);
+                        sum_plane.mma(&a_stage.at(&plane), &b_plane);
+                    }
+                });
+            }),
+        );
         sum.drained_into(&c_cube);
     }
 }

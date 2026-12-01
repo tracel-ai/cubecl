@@ -11,7 +11,7 @@ use cubecl::{ir::ElemType, prelude::*, std::tensor::TensorHandle, zspace::shape}
 
 use cubecl_tile::launch::Grid;
 use cubecl_tile::space::CubeOrder;
-use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands};
+use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands, WholeStage};
 use cubecl_tile::*;
 
 use half::f16;
@@ -271,12 +271,16 @@ fn matmul_smem_ring_scheduled(
                 "where a plain SyncPerUnit pair at depth {depth} waits"
             ));
         }
-        stages.walk(walk, schedule, |slot, region| {
-            let c_r = c.at(region);
-            slot.consume(|a_s, b_s| {
-                contract_on_the_last_unit(&c_r, a_s, b_s);
-            });
-        });
+        stages.walk(
+            walk,
+            schedule,
+            WholeStage::new(|slot, region| {
+                let c_r = c.at(region);
+                slot.consume(|a_s, b_s| {
+                    contract_on_the_last_unit(&c_r, a_s, b_s);
+                });
+            }),
+        );
     }
 }
 

@@ -141,7 +141,7 @@ fn steps_contraction_only(acc: &Placement) -> bool {
 #[cube]
 impl Descent {
     /// The descent a contraction into `acc` takes.
-    fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
+    pub(crate) fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
         match &acc.kind() {
             TileKind::PlanePartition(p) => {
                 Self::of_fragments(acc, lhs, rhs, p.grid(), p.fragment_instruction())
