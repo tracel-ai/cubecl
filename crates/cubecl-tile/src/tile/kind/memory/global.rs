@@ -566,7 +566,7 @@ fn divided_origin(
 /// One physical axis of a buffer read in loads, as [`axis_in_loads`] counts it.
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
 #[expand(derive(Clone))]
-pub(crate) struct AxisInLoads {
+pub struct AxisInLoads {
     /// The axis's extent, in the parts of it one load covers.
     pub extent: u32,
     /// The stride that steps the axis, in loads of `width` values.

@@ -3,11 +3,10 @@
 use cubecl::{prelude::*, unexpanded};
 
 use crate::{
-    ComputeScope, Count, Coverage, CubeAxis, Dimension, Level, LevelTable, Region, RegionExpand,
-    Space, Walk,
+    ComputeScope, Coverage, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk,
 };
 
-use super::{LevelCutter, PlaneOrder, UnitCube};
+use super::StatedPartitioning;
 use crate::launch::arg::last_arrival;
 use crate::launch::arg::relay;
 
@@ -94,26 +93,11 @@ impl Partitioning {
     /// `space` cut by `levels`, outermost first: a scope's instances take one level's tiles, and a
     /// cube one tile of each cube level riding its own grid axes.
     pub fn new(space: Space, levels: Vec<Level>) -> Self {
-        let plane_levels: Vec<Coverage> = levels
-            .iter()
-            .map(Level::coverage)
-            .filter(|coverage| {
-                matches!(
-                    coverage,
-                    Coverage::Distribute(ComputeScope::Plane | ComputeScope::PlaneGroup { .. })
-                )
-            })
-            .collect();
-        assert!(
-            plane_levels.windows(2).all(|pair| pair[0] == pair[1]),
-            "Partitioning::new: a cube's planes are dealt singly or in groups of one size, by one \
-             level"
-        );
-        for i in 0..levels.len() {
-            Partitioning::assert_scope_dealt_once(&levels, i);
-            Partitioning::assert_launch_span_outermost(&levels, i);
-            Partitioning::assert_unit_cube_holds_no_plane(&levels, i);
+        StatedPartitioning {
+            space: &space,
+            levels: &levels,
         }
+        .assert_valid();
         Self { space, levels }
     }
 
@@ -133,7 +117,7 @@ impl Partitioning {
 
     /// The leaf the levels reach.
     pub fn leaf(&self) -> Space {
-        self.cuts().cut_to_leaf()
+        self.stated().leaf()
     }
 
     /// Whether some level's tile reaches past the extent of `dimension` handed to it
@@ -147,30 +131,17 @@ impl Partitioning {
     ///
     /// Where `dimension` breaks that Assumption.
     pub fn overhangs(&self, dimension: Dimension) -> bool {
-        assert!(
-            !self.space.is_dynamic(dimension),
-            "Partitioning::overhangs: dimension {dimension:?} should be static; ask the concrete space"
-        );
-        self.cuts()
-            .any(|(level, space)| level.overhangs(&space, &space, dimension))
+        self.stated().overhangs(dimension)
     }
 
     /// The one level distributed over `scope`'s workers, if any.
     pub fn level_distributed(&self, scope: ComputeScope) -> Option<&Level> {
-        let coverage = Coverage::Distribute(scope);
-        self.levels
-            .iter()
-            .find(|level| level.coverage() == coverage)
+        self.stated().level_distributed(scope)
     }
 
     /// The tiles along `dimension` that a level hands its units in turns, where one does.
     pub fn distributed(&self, dimension: Dimension) -> Option<usize> {
-        self.levels
-            .iter()
-            .find_map(|level| match level.count(dimension) {
-                Some(Count::InTurns { tiles, .. }) => tiles,
-                _ => None,
-            })
+        self.stated().distributed(dimension)
     }
 
     /// The box one of `scope`'s instances covers: the space cut down through the innermost level
@@ -184,60 +155,35 @@ impl Partitioning {
     ///
     /// Where `scope` breaks that Assumption.
     pub fn box_of(&self, scope: ComputeScope) -> Space {
-        let coverage = Coverage::Distribute(scope);
-        let (level, space) = self
-            .cuts()
-            .filter(|(level, _)| level.coverage() == coverage)
-            .last()
-            .unwrap_or_else(|| {
-                panic!("Partitioning::box_of: some level should distribute over {scope:?}")
-            });
-        level.child(&space)
+        self.stated().box_of(scope)
     }
 
     /// The cube grid these levels distribute to.
     pub fn cube_count(&self) -> CubeCount {
-        match self.levels.first().and_then(Level::launch_order) {
-            Some(order) => self.launch_cube_count(&order),
-            None => CubeCount::Static(
-                self.cube_instances(CubeAxis::X),
-                self.cube_instances(CubeAxis::Y),
-                self.cube_instances(CubeAxis::Z),
-            ),
-        }
+        self.stated().cube_count()
     }
 
     /// Planes one cube holds: the levels' plane cuts, each plane group's planes, plus any that
     /// only fill; where the planes or units span the launch, the cubes their order groups them in.
     pub fn planes_per_cube(&self) -> u32 {
-        match (
-            self.levels.first().and_then(Level::plane_order),
-            self.unit_cube(),
-        ) {
-            (Some(order), _) => order.planes_per_cube() as u32,
-            (None, Some(cube)) => cube.plane_count as u32,
-            (None, None) => self.dealt_planes_per_cube(),
-        }
+        self.stated().planes_per_cube()
     }
 
     /// Planes the cube holds that fill a walk's stages and take no tile
     /// ([`Levels::filled_by`](crate::Levels::filled_by)).
     pub fn fillers(&self) -> u32 {
-        self.levels.iter().map(|level| level.fillers() as u32).sum()
+        self.stated().fillers()
     }
 
     /// Units one instance holds; `1` where no level cuts to units or they take tiles in turns.
     pub fn units(&self) -> u32 {
-        self.instances(Coverage::Distribute(ComputeScope::Unit))
+        self.stated().units()
     }
 
     /// The cube this partitioning asks for at `plane_size`; where the units span the launch, the
     /// cube they are grouped in, whatever `plane_size`.
     pub fn cube_dim(&self, plane_size: u32) -> CubeDim {
-        match self.unit_cube() {
-            Some(cube) => CubeDim::new_2d(cube.plane_unit_count as u32, cube.plane_count as u32),
-            None => CubeDim::new_2d(plane_size, self.planes_per_cube()),
-        }
+        self.stated().cube_dim(plane_size)
     }
 }
 
@@ -321,214 +267,35 @@ impl Iterable for &PartitioningExpand {
 
 impl Partitioning {
     /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
-    /// order.
-    ///
-    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
-    /// asked dimension by dimension would cut the space down through every level once per
-    /// dimension, and a launch asks this of every operand it binds, on every call.
+    /// order, in one walk down the levels.
     pub(crate) fn overhanging(&self) -> Vec<Dimension> {
-        let dimensions: Vec<Dimension> = self.space.dimensions().collect();
-        for &dimension in &dimensions {
-            assert!(
-                !self.space.is_dynamic(dimension),
-                "Partitioning::overhanging: dimension {dimension:?} is Dynamic; ask the concrete space"
-            );
-        }
-        let mut overhanging = vec![false; dimensions.len()];
-        for (level, space) in self.cuts() {
-            for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
-                *hangs |= level.overhangs(&space, &space, dimension);
-            }
-        }
-        dimensions
-            .into_iter()
-            .zip(overhanging)
-            .filter(|&(_, hangs)| hangs)
-            .map(|(dimension, _)| dimension)
-            .collect()
-    }
-
-    /// The cube grid of a launch whose planes or units, outermost, `order` groups in cubes.
-    fn launch_cube_count(&self, order: &PlaneOrder) -> CubeCount {
-        let (x, y) = order.grid(&self.levels[0], &self.space);
-        CubeCount::Static(x as u32, y as u32, 1)
-    }
-
-    /// Planes one cube holds where no plane or unit level spans the launch: the levels' plane
-    /// cuts, each plane group's planes, plus any that only fill.
-    fn dealt_planes_per_cube(&self) -> u32 {
-        // `Levels` deals plane groups by one level, beside no plane level.
-        let grouped = self.levels.iter().find_map(|level| {
-            let scope = level.coverage().scope()?;
-            let planes = scope.planes().filter(|_| scope != ComputeScope::Plane)?;
-            Some(self.instances(level.coverage()) * planes as u32)
-        });
-        grouped.unwrap_or_else(|| self.instances(Coverage::Distribute(ComputeScope::Plane)))
-            + self.fillers()
+        self.stated().overhanging()
     }
 
     /// Instances `coverage` distributes the space to.
     pub(crate) fn instances(&self, coverage: Coverage) -> u32 {
-        match coverage {
-            Coverage::Distribute(ComputeScope::Cube) => [CubeAxis::X, CubeAxis::Y, CubeAxis::Z]
-                .into_iter()
-                .map(|cube_axis| self.cube_instances(cube_axis))
-                .product(),
-            Coverage::Distribute(ComputeScope::Plane)
-            | Coverage::Distribute(ComputeScope::PlaneGroup { .. })
-            | Coverage::Distribute(ComputeScope::Unit) => {
-                self.count_instances(|level| level.coverage() == coverage, |_, _| true)
-            }
-            Coverage::Walk => 1,
-        }
-    }
-
-    /// Cubes on grid axis `cube_axis`.
-    fn cube_instances(&self, cube_axis: CubeAxis) -> u32 {
-        self.count_instances(
-            |level| {
-                level.coverage() == Coverage::Distribute(ComputeScope::Cube)
-                    && (level.shared_by().is_none() || cube_axis == CubeAxis::X)
-            },
-            |level, dimension| level.cube_axis(dimension) == Some(cube_axis),
-        )
-    }
-
-    /// The product over the selected levels of their instance counts; partial tiles count.
-    fn count_instances(
-        &self,
-        levels: impl Fn(&Level) -> bool,
-        dimensions: impl Fn(&Level, Dimension) -> bool,
-    ) -> u32 {
-        // A unit of a level spanning the launch takes one tile, and asks for no units of its own.
-        self.cuts()
-            .filter(|(level, _)| levels(level) && level.unit_cube().is_none())
-            .map(|(level, space)| Partitioning::level_instances(level, &space, &dimensions))
-            .product()
-    }
-
-    /// Each level, outermost first, with the space it cuts.
-    pub(crate) fn cuts(&self) -> LevelCutter<'_> {
-        LevelCutter::new(&self.space, &self.levels)
+        self.stated().instances(coverage)
     }
 
     /// The dimensions some tile reaches past the end of at some extent: `overhanging`, those it
-    /// reaches past at the launch's extents, then every dimension the space leaves dynamic that a
-    /// level cuts in tiles wider than one or launches in an order that can overrun it. A tile of
-    /// one divides every extent.
+    /// reaches past at the launch's extents, then every dynamic one a level may cut short.
     pub(crate) fn may_overhang(&self, overhanging: &[Dimension]) -> Vec<Dimension> {
-        let cut_short = |dimension: Dimension| {
-            self.levels.iter().any(|level| {
-                level
-                    .tile(dimension)
-                    .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
-            })
-        };
-        let dynamic = self
-            .space
-            .dimensions()
-            .filter(|&dimension| self.space.is_dynamic(dimension))
-            .filter(|&dimension| cut_short(dimension) && !overhanging.contains(&dimension));
-        overhanging.iter().copied().chain(dynamic).collect()
+        self.stated().may_overhang(overhanging)
     }
 
-    /// The cubes the launch's units are grouped in, where a unit level spans the launch.
-    pub(crate) fn unit_cube(&self) -> Option<UnitCube> {
-        self.levels.first().and_then(Level::unit_cube)
-    }
-
-    /// The instances `level` deals over `space`: its workers where it shares its tiles, else the
-    /// product over the dimensions it distributes that `dimensions` selects.
-    fn level_instances(
-        level: &Level,
-        space: &Space,
-        dimensions: &impl Fn(&Level, Dimension) -> bool,
-    ) -> u32 {
-        match level.shared_by() {
-            Some(workers) => workers as u32,
-            None => space
-                .dimensions()
-                .filter(|&dimension| level.distributes(dimension) && dimensions(level, dimension))
-                .map(|dimension| Partitioning::dimension_instances(level, space, dimension))
-                .product(),
+    /// This partitioning's space and levels, as the data its queries read.
+    pub(crate) fn stated(&self) -> StatedPartitioning<'_> {
+        StatedPartitioning {
+            space: &self.space,
+            levels: &self.levels,
         }
-    }
-
-    /// The instances `level` deals `dimension` of `space` to; partial tiles count.
-    fn dimension_instances(level: &Level, space: &Space, dimension: Dimension) -> u32 {
-        match level.count(dimension) {
-            Some(Count::AllAcross(workers)) => workers as u32,
-            // Launch-sized units ask for none of their own.
-            Some(Count::InTurns { .. }) => 1,
-            _ => level.tiles(space, dimension) as u32,
-        }
-    }
-
-    /// The grid axes `level`'s dimensions ride.
-    fn cube_axes(level: &Level) -> Vec<CubeAxis> {
-        level
-            .dimensions()
-            .filter_map(|dimension| level.cube_axis(dimension))
-            .collect()
-    }
-
-    /// Panics where a level below `levels[i]` distributes over its scope, unless both are cube
-    /// levels riding different grid axes.
-    fn assert_scope_dealt_once(levels: &[Level], i: usize) {
-        let level = &levels[i];
-        let Some(scope) = level.coverage().scope() else {
-            return;
-        };
-        let cubes = Coverage::Distribute(ComputeScope::Cube);
-        assert!(
-            levels[i + 1..].iter().all(|other| {
-                other.coverage() != level.coverage()
-                    || (level.coverage() == cubes
-                        && Partitioning::cube_axes(other)
-                            .iter()
-                            .all(|cube_axis| !Partitioning::cube_axes(level).contains(cube_axis)))
-            }),
-            "Partitioning::new: two levels distribute over {scope:?}"
-        );
-    }
-
-    /// Panics where `levels[i]` spans the launch yet is not the outermost level, or beside a cube
-    /// level or a filling plane.
-    fn assert_launch_span_outermost(levels: &[Level], i: usize) {
-        let spans = levels[i].spans_launch();
-        assert!(
-            !spans || i == 0,
-            "Partitioning::new: a level spanning the launch is the outermost level, and \
-             this one sits {i} levels down"
-        );
-        assert!(
-            !spans
-                || levels.iter().all(|other| other.coverage()
-                    != Coverage::Distribute(ComputeScope::Cube)
-                    && other.fillers() == 0),
-            "Partitioning::new: the launch's planes or units take the outermost level, so \
-             no cube level groups them and no plane only fills a cube's stages"
-        );
-    }
-
-    /// Panics where `levels[i]` deals the launch's units beside a plane level.
-    fn assert_unit_cube_holds_no_plane(levels: &[Level], i: usize) {
-        assert!(
-            levels[i].unit_cube().is_none()
-                || levels.iter().all(|other| !matches!(
-                    other.coverage(),
-                    Coverage::Distribute(ComputeScope::Plane | ComputeScope::PlaneGroup { .. })
-                )),
-            "Partitioning::new: the launch's units take the outermost level, so no plane \
-             level holds them"
-        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Levels;
+    use crate::{CubeAxis, Levels};
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -584,8 +351,8 @@ mod tests {
         assert_eq!(filled.units(), plain.units());
         for cube_axis in [CubeAxis::X, CubeAxis::Y, CubeAxis::Z] {
             assert_eq!(
-                filled.cube_instances(cube_axis),
-                plain.cube_instances(cube_axis)
+                filled.stated().cube_instances(cube_axis),
+                plain.stated().cube_instances(cube_axis)
             );
         }
     }

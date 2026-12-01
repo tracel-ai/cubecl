@@ -4,14 +4,14 @@ use crate::{Level, Space};
 
 /// Cuts a space down a sequence of levels, outermost first, yielding each level with the space it
 /// cuts.
-pub(crate) struct LevelCutter<'a> {
+pub struct LevelCutter<'a> {
     levels: core::slice::Iter<'a, Level>,
     space: Space,
 }
 
 impl<'a> LevelCutter<'a> {
     /// `space` about to be cut by `levels`, outermost first.
-    pub(crate) fn new(space: &Space, levels: &'a [Level]) -> Self {
+    pub fn new(space: &Space, levels: &'a [Level]) -> Self {
         LevelCutter {
             levels: levels.iter(),
             space: space.clone(),
@@ -19,7 +19,7 @@ impl<'a> LevelCutter<'a> {
     }
 
     /// The space every level left cuts down to: the leaf.
-    pub(crate) fn cut_to_leaf(mut self) -> Space {
+    pub fn cut_to_leaf(mut self) -> Space {
         self.by_ref().for_each(drop);
         self.space
     }

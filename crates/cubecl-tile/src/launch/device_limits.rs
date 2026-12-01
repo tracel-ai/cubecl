@@ -8,14 +8,14 @@ use crate::Decline;
 /// The limits a device's Hardware Properties put on one launch: the cubes it spawns and the shared
 /// memory a cube holds.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DeviceLimits<'a> {
+pub struct DeviceLimits<'a> {
     pub hardware: &'a HardwareProperties,
 }
 
 impl DeviceLimits<'_> {
     /// Whether the device spawns `cube_count` cubes of `cube_dim` units, as
     /// [`Launcher::spawnable`](crate::Launcher::spawnable) states it.
-    pub(crate) fn spawns(&self, cube_dim: CubeDim, cube_count: &CubeCount) -> Result<(), Decline> {
+    pub fn spawns(&self, cube_dim: CubeDim, cube_count: &CubeCount) -> Result<(), Decline> {
         let hardware = self.hardware;
         let units = cube_dim.num_elems();
         if units > hardware.max_units_per_cube {
@@ -52,7 +52,7 @@ impl DeviceLimits<'_> {
 
     /// Whether a cube holds `bytes` of shared memory: what the device gives a cube, less what it
     /// reserves for cube-scoped matrices.
-    pub(crate) fn holds_shared_memory(&self, bytes: usize) -> Result<(), Decline> {
+    pub fn holds_shared_memory(&self, bytes: usize) -> Result<(), Decline> {
         let most = self
             .hardware
             .max_shared_memory_size

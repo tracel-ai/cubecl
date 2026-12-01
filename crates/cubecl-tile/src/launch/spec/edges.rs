@@ -5,7 +5,7 @@ use crate::{Boundary, Decline, Delivery, Issuer, Monoid, Packing, Storage};
 /// The facts of an operand's spec that decide how a launch reads its edges: the mode of each
 /// coordinate dimension, and the packing, storage and delivery those edges are read through.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Edges<'a> {
+pub struct Edges<'a> {
     /// The mode of each coordinate dimension, empty where every one is unchecked: a Position
     /// Usage, and read in order.
     pub modes: &'a [Option<Boundary>],
@@ -17,7 +17,7 @@ pub(crate) struct Edges<'a> {
 impl Edges<'_> {
     /// Whether a launch can serve these edges, as
     /// [`TileSpec::servable`](crate::TileSpec) states it.
-    pub(crate) fn servability(&self) -> Result<(), Decline> {
+    pub fn servability(&self) -> Result<(), Decline> {
         for &boundary in self.modes.iter().flatten() {
             self.delivery.reads_edge(boundary)?;
         }
@@ -62,7 +62,7 @@ impl Edges<'_> {
     /// [`Decline::UncheckableVectorEdge`] where, for an operand served `vector_size` values a line
     /// with `vector_size` above one, the innermost dimension gains a check or a masking check
     /// there turns into a clamp: either could cut a line.
-    pub(crate) fn with_stated(
+    pub fn with_stated(
         &self,
         stated: &[Option<Boundary>],
         vector_size: usize,
