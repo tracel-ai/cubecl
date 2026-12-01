@@ -52,7 +52,7 @@ impl DeviceLimits<'_> {
 
     /// Whether a cube holds `bytes` of shared memory: what the device gives a cube, less what it
     /// reserves for cube-scoped matrices.
-    pub fn holds_shared_memory(&self, bytes: usize) -> Result<(), Decline> {
+    pub fn holds_shared_bytes(&self, bytes: usize) -> Result<(), Decline> {
         let most = self
             .hardware
             .max_shared_memory_size
@@ -173,14 +173,14 @@ mod tests {
 
     /// A cube holds what the device gives, less what it reserves for cube-scoped matrices.
     #[test]
-    fn a_cube_holds_shared_memory_up_to_the_unreserved_part() {
+    fn a_cube_holds_shared_bytes_up_to_the_unreserved_part() {
         let hardware = hardware();
         let limits = DeviceLimits {
             hardware: &hardware,
         };
-        assert_eq!(limits.holds_shared_memory(31 * 1024), Ok(()));
+        assert_eq!(limits.holds_shared_bytes(31 * 1024), Ok(()));
         assert!(matches!(
-            limits.holds_shared_memory(31 * 1024 + 1),
+            limits.holds_shared_bytes(31 * 1024 + 1),
             Err(Decline::SharedMemoryPastDevice { .. })
         ));
     }

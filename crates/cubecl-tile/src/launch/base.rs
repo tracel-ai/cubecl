@@ -147,7 +147,7 @@ impl Launcher {
         DeviceLimits {
             hardware: &self.client.properties().hardware,
         }
-        .holds_shared_memory(bytes)?;
+        .holds_shared_bytes(bytes)?;
         Ok(self)
     }
 
@@ -257,7 +257,7 @@ impl Launcher {
     /// that a level cuts in tiles wider than one or launches in an order that can overrun it. A
     /// tile of one divides every extent.
     pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
-        self.partitioning.may_overhang(&self.overhanging)
+        self.partitioning.may_overhang(&self.overhanging).collect()
     }
 
     /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was. The

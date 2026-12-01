@@ -30,7 +30,7 @@ pub struct SoftmaxAccumulator<E: Float> {
 impl<E: Float> SoftmaxAccumulator<E> {
     /// The state of `slices` slices before any block is taken in: each max the minimum value, each
     /// sum zero.
-    pub fn empty(#[comptime] slices: usize) -> SoftmaxAccumulator<E> {
+    pub fn empty_of_slices(#[comptime] slices: usize) -> SoftmaxAccumulator<E> {
         let mut max = Array::<E>::new(slices);
         let mut sum = Array::<E>::new(slices);
         #[unroll]

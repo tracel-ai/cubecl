@@ -287,7 +287,10 @@ impl Partitioning {
     /// reaches past at the launch's extents, then every dimension the space leaves dynamic that a
     /// level cuts in tiles wider than one or launches in an order that can overrun it. A tile of
     /// one divides every extent.
-    pub(crate) fn may_overhang(&self, overhanging: &[Dimension]) -> Vec<Dimension> {
+    pub(crate) fn may_overhang<'b>(
+        &self,
+        overhanging: &'b [Dimension],
+    ) -> impl Iterator<Item = Dimension> + use<'_, 'b> {
         self.as_stated().may_overhang(overhanging)
     }
 

@@ -297,7 +297,7 @@ impl<E: Float> OnlineSoftmax<E> {
         #[comptime] slots: SliceSlots,
     ) -> OnlineSoftmax<E> {
         OnlineSoftmax::<E> {
-            running: SoftmaxAccumulator::<E>::empty(slices),
+            running: SoftmaxAccumulator::<E>::empty_of_slices(slices),
             slices,
             dimension,
             slots,

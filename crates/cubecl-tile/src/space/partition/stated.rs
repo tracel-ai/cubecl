@@ -35,9 +35,9 @@ impl<'a> StatedPartitioning<'a> {
              level"
         );
         for i in 0..self.levels.len() {
-            self.assert_scope_dealt_once(i);
-            self.assert_launch_span_outermost(i);
-            self.assert_unit_cube_holds_no_plane(i);
+            self.assert_scope_dealt_once_at_level(i);
+            self.assert_launch_span_outermost_at_level(i);
+            self.assert_unit_cube_holds_no_plane_at_level(i);
         }
     }
 
@@ -217,20 +217,24 @@ impl<'a> StatedPartitioning<'a> {
     }
 
     /// As [`Partitioning::may_overhang`](crate::Partitioning::may_overhang).
-    pub fn may_overhang(&self, overhanging: &[Dimension]) -> Vec<Dimension> {
-        let cut_short = |dimension: Dimension| {
-            self.levels.iter().any(|level| {
+    pub fn may_overhang<'b>(
+        &self,
+        overhanging: &'b [Dimension],
+    ) -> impl Iterator<Item = Dimension> + use<'a, 'b> {
+        let levels = self.levels;
+        let space = self.space;
+        let cut_short = move |dimension: Dimension| {
+            levels.iter().any(|level| {
                 level
                     .tile(dimension)
                     .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
             })
         };
-        let dynamic = self
-            .space
+        let dynamic = space
             .dimensions()
-            .filter(|&dimension| self.space.is_dynamic(dimension))
-            .filter(|&dimension| cut_short(dimension) && !overhanging.contains(&dimension));
-        overhanging.iter().copied().chain(dynamic).collect()
+            .filter(move |&dimension| space.is_dynamic(dimension))
+            .filter(move |&dimension| cut_short(dimension) && !overhanging.contains(&dimension));
+        overhanging.iter().copied().chain(dynamic)
     }
 
     /// The cubes the launch's units are grouped in, where a unit level spans the launch.
@@ -275,7 +279,7 @@ impl<'a> StatedPartitioning<'a> {
 
     /// Panics where a level below `levels[i]` distributes over its scope, unless both are cube
     /// levels riding different grid axes.
-    pub fn assert_scope_dealt_once(&self, i: usize) {
+    pub fn assert_scope_dealt_once_at_level(&self, i: usize) {
         let levels = self.levels;
         let level = &levels[i];
         let Some(scope) = level.coverage().scope() else {
@@ -298,7 +302,7 @@ impl<'a> StatedPartitioning<'a> {
 
     /// Panics where `levels[i]` spans the launch yet is not the outermost level, or beside a cube
     /// level or a filling plane.
-    pub fn assert_launch_span_outermost(&self, i: usize) {
+    pub fn assert_launch_span_outermost_at_level(&self, i: usize) {
         let levels = self.levels;
         let spans = levels[i].spans_launch();
         assert!(
@@ -317,7 +321,7 @@ impl<'a> StatedPartitioning<'a> {
     }
 
     /// Panics where `levels[i]` deals the launch's units beside a plane level.
-    pub fn assert_unit_cube_holds_no_plane(&self, i: usize) {
+    pub fn assert_unit_cube_holds_no_plane_at_level(&self, i: usize) {
         let levels = self.levels;
         assert!(
             levels[i].unit_cube().is_none()
