@@ -482,7 +482,7 @@ exit:
         // acquire must reach memory, where a scalar load is served from a cache it does not
         // invalidate. `weights`, which no cube writes, keeps its promises.
         let ir = r#"
-define void @k(ptr addrspace(1) %turns, ptr addrspace(1) %carry, ptr addrspace(1) %weights, ptr addrspace(1) %out) {
+define void @k(ptr addrspace(1) %turns, ptr addrspace(1) %carry, ptr addrspace(1) %weights, ptr addrspace(1) %out, ptr addrspace(1) %metadata) {
 entry:
   br label %spin
 spin:
@@ -515,8 +515,8 @@ taken:
             .unwrap();
         for written in ["%turns", "%carry", "%out"] {
             assert!(
-                !signature.contains(&format!("noalias {written}")),
-                "{written} is written by some cube within the launch:\n{signature}"
+                signature.contains(&format!("ptr addrspace(1) {written}")),
+                "{written} is written by some cube within the launch, so it is promised nothing:\n{signature}"
             );
         }
         assert!(
@@ -530,6 +530,68 @@ taken:
         assert_eq!(
             scalar_loads, 1,
             "the weight alone is a scalar load, the carry is not:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn a_read_after_a_storage_barrier_handoff_is_not_scalar() {
+        // The first unit writes `slots`, the cube meets at a storage barrier, then every unit
+        // reads the one address back: the read must reach memory after the barrier, where a
+        // scalar load of a buffer promised to nobody else is hoisted above it. `weights`, which
+        // no unit writes, keeps its promises.
+        let ir = r#"
+declare i32 @llvm.amdgcn.workitem.id.x()
+declare void @llvm.amdgcn.s.barrier()
+
+define void @k(ptr addrspace(1) %slots, ptr addrspace(1) %weights, ptr addrspace(1) %out, ptr addrspace(1) %metadata) {
+entry:
+  %unit = call i32 @llvm.amdgcn.workitem.id.x()
+  %first = icmp eq i32 %unit, 0
+  br i1 %first, label %write, label %meet
+write:
+  store float 3.0, ptr addrspace(1) %slots, align 4
+  br label %meet
+meet:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+  %slot = load float, ptr addrspace(1) %slots, align 4
+  %weight = load float, ptr addrspace(1) %weights, align 4
+  %sum = fadd float %slot, %weight
+  %at = getelementptr float, ptr addrspace(1) %out, i32 %unit
+  store float %sum, ptr addrspace(1) %at, align 4
+  ret void
+}
+"#;
+        let arch = GfxArch::parse("gfx1201");
+        let io = [
+            BufferIOAttr::ReadWrite,
+            BufferIOAttr::ReadOnly,
+            BufferIOAttr::WriteOnly,
+        ];
+        let finalized =
+            finalize_ir(ir, "k", &arch, Dim3::new_1d(64), &io, AtomicReads::None).unwrap();
+        let signature = finalized
+            .lines()
+            .find(|line| line.starts_with("define"))
+            .unwrap();
+        for written in ["%slots", "%out"] {
+            assert!(
+                signature.contains(&format!("ptr addrspace(1) {written}")),
+                "{written} is written by a unit within the launch, so it is promised nothing:\n{signature}"
+            );
+        }
+        assert!(
+            signature.contains("noalias readonly %weights"),
+            "no unit writes the weights:\n{signature}"
+        );
+
+        let (_, asm) = compile_to_object(&finalized, &arch, Assembly::Keep).unwrap();
+        let asm = asm.unwrap();
+        let scalar_loads = asm.matches("s_load_b32").count();
+        assert_eq!(
+            scalar_loads, 1,
+            "the weight alone is a scalar load, the slot is not:\n{asm}"
         );
     }
 
