@@ -278,14 +278,6 @@ impl<'a> StatedPartitioning<'a> {
         }
     }
 
-    /// The grid axes `level`'s dimensions ride.
-    pub fn cube_axes(level: &Level) -> Vec<CubeAxis> {
-        level
-            .dimensions()
-            .filter_map(|dimension| level.cube_axis(dimension))
-            .collect()
-    }
-
     /// Panics where a level below `levels[i]` distributes over its scope, unless both are cube
     /// levels riding different grid axes.
     pub fn assert_scope_dealt_once_at_level(&self, i: usize) {
@@ -299,11 +291,9 @@ impl<'a> StatedPartitioning<'a> {
             levels[i + 1..].iter().all(|other| {
                 other.coverage() != level.coverage()
                     || (level.coverage() == cubes
-                        && StatedPartitioning::cube_axes(other)
-                            .iter()
-                            .all(|cube_axis| {
-                                !StatedPartitioning::cube_axes(level).contains(cube_axis)
-                            }))
+                        && other
+                            .cube_axes()
+                            .all(|cube_axis| level.cube_axes().all(|axis| axis != cube_axis)))
             }),
             "Partitioning::new: two levels distribute over {scope:?}"
         );

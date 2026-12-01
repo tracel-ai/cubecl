@@ -534,6 +534,12 @@ impl Level {
         Some(cube_axes[position])
     }
 
+    /// The grid axes this level's dimensions ride, none off a cube level.
+    pub(crate) fn cube_axes(&self) -> impl Iterator<Item = CubeAxis> + '_ {
+        self.dimensions()
+            .filter_map(|dimension| self.cube_axis(dimension))
+    }
+
     /// The extent one region of this level covers along `dimension` of `space`.
     pub(crate) fn extent_in(&self, space: &Space, dimension: Dimension) -> Extent {
         match self.tile(dimension) {
