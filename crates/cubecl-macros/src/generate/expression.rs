@@ -56,15 +56,19 @@ impl Expression {
 
     fn to_tokens_inner(&self, context: &mut Context) -> TokenStream {
         match self {
-            // `||` and `&&` short-circuit via if/else over the left operand.
-            // Pure operands fall through to the eager binary path below.
+            // `||` and `&&` short-circuit via if/else over the left operand. A comptime left
+            // operand picks the branch on the host. Otherwise pure operands fall through to the
+            // eager binary path below.
             Expression::Binary {
                 left,
                 operator: op @ (Operator::Or | Operator::And),
                 right,
                 span,
                 ..
-            } if !left.is_always_pure() || !right.is_always_pure() => {
+            } if left.is_const() || !left.is_always_pure() || !right.is_always_pure() => {
+                if let Some(tokens) = comptime_short_circuit(left, *op, right, context) {
+                    return tokens;
+                }
                 let path = frontend_path();
                 let native = frontend_type("NativeExpand");
                 let mut operands = Operands::new(context);
@@ -1191,6 +1195,35 @@ fn debug_position(context: &mut Context, span: Option<Span>) -> TokenStream {
     span.and_then(|span| debug_pos_call(context, span))
         .map(|call| quote![#call;])
         .unwrap_or_default()
+}
+
+/// `left && right` or `left || right` over a comptime `left`, as a host `if` that emits no op and no
+/// branch: `if left { right } else { false }` and `if left { true } else { right }`. The value is
+/// comptime when `right` is. `None` when `left` has no host value, as for a compiler intrinsic.
+fn comptime_short_circuit(
+    left: &Expression,
+    op: Operator,
+    right: &Expression,
+    context: &mut Context,
+) -> Option<TokenStream> {
+    if !left.is_const() {
+        return None;
+    }
+    let left = left.as_const(context)?;
+    let native = frontend_type("NativeExpand");
+    // The right operand runs only on one side of the host `if`.
+    let (pos, count) = (context.debug_pos, context.debug_pos_count);
+    let right = into_expand(right.to_tokens(context));
+    context.debug_pos = if context.debug_pos_count == count {
+        pos
+    } else {
+        None
+    };
+    let tokens = match op {
+        Operator::Or => quote![if #left { #native::from_lit(scope, true) } else { #right }],
+        _ => quote![if #left { #right } else { #native::from_lit(scope, false) }],
+    };
+    Some(tokens)
 }
 
 /// The debug position of the operands of one expression.

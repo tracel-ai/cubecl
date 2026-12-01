@@ -41,11 +41,11 @@ pub fn steps_decline<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] shape: MmaShape,
 ) -> comptime_type!(Option<&'static str>) {
-    let (m, n, k) = comptime!(shape);
-    let depth = instruction_depth::<T>(m, n, k);
-    let map = LaneMap::new(m, n, depth);
+    let k = shape.k;
+    let depth = instruction_depth::<T>(shape);
+    let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
@@ -81,24 +81,25 @@ pub fn steps_decline<T: Numeric>(
 }
 
 /// Fill `fragment`, `ident`'s registers of every step one after another, from `src`, a
-/// shared-memory window `shape` deep.
+/// shared-memory window `spec.shape` deep.
 #[cube]
 pub fn load_in_steps<T: Numeric, N: Size>(
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] spec: MmaFragmentSpec,
 ) {
+    let MmaFragmentSpec {
+        shape, layout, io, ..
+    } = spec;
     let decline = steps_decline::<T>(src, ident, layout, shape);
     comptime!(if let Some(why) = decline {
         panic!(
             "MmaData::load: a fragment deeper than its instruction loads a step at a time: {why}"
         )
     });
-    let (m, n, k) = comptime!(shape);
-    let depth = instruction_depth::<T>(m, n, k);
+    let MmaShape { m, n, k } = shape;
+    let depth = instruction_depth::<T>(shape);
     let def = MmaDefinition::<T, T, T>::new(m, n, depth);
     let edges = comptime!(match ident {
         MatrixIdent::A => (m, k),
@@ -138,8 +139,13 @@ fn load_plain_steps<T: Numeric, N: Size>(
     #[unroll]
     for s in 0..k / depth {
         let mut step = Array::<Vector<T, N>>::new(per_step);
-        let offset = s * depth;
-        load_fragment(src, &mut step, def, ident, layout, io, edges, offset);
+        let window = comptime!(FragmentWindow {
+            ident,
+            layout,
+            edges,
+            k_offset: s * depth,
+        });
+        load_fragment(src, &mut step, def, window, io);
         #[unroll]
         for i in 0..per_step {
             fragment[comptime!(s * per_step + i)] = step[i];
@@ -178,7 +184,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     // The unit's column, and its byte of every word as a shift: a runtime index into a vector of
     // registers lowers to local memory, a shift stays in registers.
     let (first, column) = def.position_of_nth(UNIT_POS_PLANE, 0u32, MatrixIdent::B);
-    let shift = first / 2u32 * 8u32;
+    let shift = e2m1_pair_shift(first);
 
     let mut codes = Array::<Vector<u32, WP>>::new(k / values);
     #[unroll]
@@ -226,5 +232,33 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
             cells.insert(1usize, decoded.extract(1usize));
             fragment[2 * s + i] = cells;
         }
+    }
+}
+
+/// The shift that brings down the byte of a word of `e2m1` codes holding the pair at `k` of a
+/// column: a byte holds two codes, so `k` and `k + 1` share it.
+#[cube(harness)]
+fn e2m1_pair_shift(k: u32) -> u32 {
+    k / 2u32 * 8u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Both codes of a pair sit in one byte, the word's lowest for the first pair.
+    #[test]
+    fn a_pair_of_codes_shares_its_byte() {
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(0), 0);
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(1), 0);
+    }
+
+    /// Each later pair sits one byte up, to the word's highest.
+    #[test]
+    fn each_later_pair_sits_one_byte_up() {
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(2), 8);
+        assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(7), 24);
     }
 }

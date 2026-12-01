@@ -592,6 +592,26 @@ impl ShapedInstruction {
     }
 }
 
+/// The `m × n × k` a matrix fragment covers in device code: `A` is `m × k`, `B` is `k × n` and
+/// the accumulator `m × n`. A fragment's `k` may run deeper than one instruction's, which then
+/// walks it in steps.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct MmaShape {
+    /// The rows of `A` and of the accumulator, in cells.
+    pub m: usize,
+    /// The columns of `B` and of the accumulator, in cells.
+    pub n: usize,
+    /// The contraction depth, the columns of `A` and the rows of `B`, in cells.
+    pub k: usize,
+}
+
+impl MmaShape {
+    /// The shape `m × n × k`.
+    pub const fn new(m: usize, n: usize, k: usize) -> Self {
+        Self { m, n, k }
+    }
+}
+
 /// One transport's call over a leaf: the cell it fills and the depth of the contraction it takes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Call {

@@ -10,6 +10,27 @@ use crate::tile::kind::plane::load_matrix::PairAxis;
 use crate::tile::slices::DimensionSlicesKind;
 use crate::*;
 
+/// How a plane-resident accumulator holds its sum.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AccumulatorSpec {
+    /// The instruction the sum contracts through.
+    pub form: Instruction,
+    /// How a register block's cells are shaped; `Some` exactly where `form` is
+    /// [`Instruction::Registers`].
+    pub register_cells: Option<RegisterCellShape>,
+    /// What the sum accumulates under.
+    pub accumulation: Accumulation,
+}
+
+/// How the cells of a register block accumulator are shaped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegisterCellShape {
+    /// The cells each of the block's lines holds, in cells.
+    pub vector_size: usize,
+    /// The values of a cell one step of the rhs brings, in values.
+    pub contracted_per_step: usize,
+}
+
 /// One plane-level tile, by encoding ([`Instruction`]). A plane group MMA's is a plane group's
 /// rather than one plane's: the group's planes hold it between them, as one plane's units hold a
 /// fragment.
@@ -90,43 +111,40 @@ impl PlaneTile {
         }
     }
 
-    /// An uninitialized accumulator tile over the whole `m × n` MMA tile, in `form`.
-    #[allow(clippy::too_many_arguments)]
+    /// An uninitialized accumulator tile over the whole `m × n` MMA tile of `shape`, held as
+    /// `spec` says.
     pub fn acc<T: Numeric>(
-        #[comptime] form: Instruction,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
+        #[comptime] shape: MmaShape,
         #[comptime] dimensions: MatrixDimensions,
-        #[comptime] k: usize,
-        #[comptime] vector_size: usize,
-        #[comptime] contracted_per_step: usize,
-        #[comptime] accumulation: Accumulation,
+        #[comptime] spec: AccumulatorSpec,
     ) -> PlaneTile {
-        match form {
+        let MmaShape { m, n, .. } = shape;
+        match spec.form {
             Instruction::Cmma => PlaneTile::new_Cmma(CmmaData::alloc::<T>(
                 MatrixIdent::Accumulator,
-                m,
-                n,
-                k,
+                shape,
                 MatrixLayout::RowMajor,
             )),
-            Instruction::Mma { io, operands } => PlaneTile::new_Mma(MmaData::acc::<T>(
-                m,
-                n,
-                k,
-                MatrixLayout::RowMajor,
-                io,
-                operands,
-            )),
+            Instruction::Mma { io, operands } => {
+                PlaneTile::new_Mma(MmaData::acc::<T>(comptime!(MmaFragmentSpec {
+                    shape,
+                    layout: MatrixLayout::RowMajor,
+                    io,
+                    operands,
+                })))
+            }
             Instruction::Registers { config } => {
+                let cells = spec.register_cells.expect(
+                    "PlaneTile::acc: a register block's spec should state its cells' shape",
+                );
                 PlaneTile::new_Registers(RegisterData::alloc::<T>(
                     m,
                     n,
                     dimensions,
-                    vector_size,
-                    contracted_per_step,
+                    cells.vector_size,
+                    cells.contracted_per_step,
                     config,
-                    accumulation,
+                    spec.accumulation,
                 ))
             }
             Instruction::Wgmma => PlaneTile::new_Wgmma(WgmmaData::new::<T>(m, n, dimensions)),
@@ -134,20 +152,24 @@ impl PlaneTile {
     }
 
     /// An uninitialized operand tile in role `ident`, loaded in `layout`, of the form `form`
-    /// names. `k` is the operand's own contraction depth, not the instruction's.
+    /// names. `shape.k` is the operand's own contraction depth, not the instruction's.
     pub fn operand<T: Numeric>(
         #[comptime] form: Instruction,
         #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
+        #[comptime] shape: MmaShape,
         #[comptime] layout: MatrixLayout,
     ) -> PlaneTile {
         match form {
-            Instruction::Cmma => PlaneTile::new_Cmma(CmmaData::alloc::<T>(ident, m, n, k, layout)),
-            Instruction::Mma { io, operands } => {
-                PlaneTile::new_Mma(MmaData::operand::<T>(ident, m, n, k, layout, io, operands))
-            }
+            Instruction::Cmma => PlaneTile::new_Cmma(CmmaData::alloc::<T>(ident, shape, layout)),
+            Instruction::Mma { io, operands } => PlaneTile::new_Mma(MmaData::operand::<T>(
+                ident,
+                comptime!(MmaFragmentSpec {
+                    shape,
+                    layout,
+                    io,
+                    operands,
+                }),
+            )),
             Instruction::Registers { .. } => {
                 panic!("PlaneTile::operand: the software form stages no operand plane tile")
             }
@@ -435,6 +457,7 @@ impl PlaneTile {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct PlanePartition {
+    /// The grid's tiles, row-major, read by position.
     frags: Sequence<PlaneTile>,
     #[cube(comptime)]
     m_tiles: usize,
@@ -625,37 +648,23 @@ impl PlanePartition {
         }
     }
 
-    /// An uninitialized plane-resident accumulator partition mirroring `space`'s grid.
-    #[allow(clippy::too_many_arguments)]
+    /// An uninitialized plane-resident accumulator partition mirroring the grid of `place`, each
+    /// tile held as `spec` says.
     pub fn mirror<T: Numeric>(
-        #[comptime] space: &Space,
+        #[comptime] place: &Placement,
         #[comptime] dimensions: MatrixDimensions,
-        #[comptime] form: Instruction,
         #[comptime] grid: GridShape,
-        #[comptime] vector_size: usize,
-        #[comptime] contracted_per_step: usize,
-        #[comptime] accumulation: Accumulation,
-        #[comptime] depth: usize,
-        #[comptime] levels: Vec<Level>,
+        #[comptime] spec: AccumulatorSpec,
     ) -> Tile {
         let (m_tiles, n_tiles) = grid.tiles;
-        let (m, n, k) = comptime!((grid.m, grid.n, grid.k));
+        let MmaShape { m, n, .. } = grid.shape;
 
         let mut frags = Sequence::<PlaneTile>::new();
         #[unroll]
         for _mi in 0..m_tiles {
             #[unroll]
             for _ni in 0..n_tiles {
-                frags.push(PlaneTile::acc::<T>(
-                    form,
-                    m,
-                    n,
-                    dimensions,
-                    k,
-                    vector_size,
-                    contracted_per_step,
-                    accumulation,
-                ));
+                frags.push(PlaneTile::acc::<T>(grid.shape, dimensions, spec));
             }
         }
         // A `Dynamic` extent here is never read; fragments were sized from the statement.
@@ -670,7 +679,7 @@ impl PlanePartition {
                 held: Scratch::None,
             }),
             Factor::none(),
-            comptime!(Placement::new(space.clone(), depth, levels)),
+            place.clone(),
             elem_type_of::<T>(),
         )
     }
@@ -1155,19 +1164,17 @@ impl PlanePartition {
         }
     }
 
-    /// Uninitialized operand fragments for one region under `out`'s contraction, of the form
-    /// `form` names. `m`/`n` are the accumulator fragment's.
-    #[allow(clippy::too_many_arguments)]
+    /// Uninitialized operand fragments for one region under `out`'s contraction, at `place`, of
+    /// the form `form` names. `m`/`n` are the accumulator fragment's.
     fn store<T: Numeric>(
-        #[comptime] window: &Space,
+        #[comptime] place: &Placement,
         #[comptime] form: Instruction,
         #[comptime] out: &Space,
         #[comptime] grid: (usize, usize),
         #[comptime] m: usize,
         #[comptime] n: usize,
-        #[comptime] depth: usize,
-        #[comptime] levels: Vec<Level>,
     ) -> Tile {
+        let window = &place.space;
         let edges = comptime!(MatrixDimensions::operand(window, out));
         let a0 = window.dimension_at(edges.row_split);
         let a1 = window.dimension_at(edges.col_split);
@@ -1199,7 +1206,12 @@ impl PlanePartition {
         for _i in 0..t0 {
             #[unroll]
             for _j in 0..t1 {
-                frags.push(PlaneTile::operand::<T>(form, ident, m, n, k, layout));
+                frags.push(PlaneTile::operand::<T>(
+                    form,
+                    ident,
+                    comptime!(MmaShape::new(m, n, k)),
+                    layout,
+                ));
             }
         }
         Tile::from_parts(
@@ -1213,7 +1225,7 @@ impl PlanePartition {
                 held: Scratch::None,
             }),
             Factor::none(),
-            comptime!(Placement::new(window.clone(), depth, levels)),
+            place.clone(),
             elem_type_of::<T>(),
         )
     }
@@ -1248,21 +1260,21 @@ impl PlanePartition {
             Instruction::Cmma | Instruction::Registers { .. } | Instruction::Wgmma => None,
         });
         let block_scaled = scaled_form.is_some();
+        let shape = comptime!(MmaShape::new(m, n, k));
         if block_scaled {
-            assert_block_scaled_operand::<T>(src, acc, scaled_form.unwrap(), m, n, k);
+            assert_block_scaled_operand::<T>(src, acc, scaled_form.unwrap(), shape);
         }
+        let place = comptime!(src.placement().clone());
         let mut frags = PlanePartition::store::<T>(
-            &src.placement().space,
+            &place,
             comptime!(form),
             &acc.placement().space,
             comptime!(grid),
             comptime!(m),
             comptime!(n),
-            comptime!(src.placement().depth),
-            comptime!(src.placement().levels.clone()),
         );
         let lane_runs = match form {
-            Instruction::Mma { .. } => lane_run_steps::<T>(m, n, k),
+            Instruction::Mma { .. } => lane_run_steps::<T>(shape),
             Instruction::Cmma | Instruction::Registers { .. } | Instruction::Wgmma => {
                 comptime!(1usize)
             }
@@ -1458,15 +1470,13 @@ fn constant_coord(
 }
 
 /// [`assert_block_scaled`] of `src`, an operand contracting into `acc` through `form`'s
-/// `m × n × k` instruction.
+/// instruction of `shape`.
 #[cube]
 fn assert_block_scaled_operand<T: Numeric>(
     src: &Tile,
     acc: &Tile,
     #[comptime] form: BlockScaledOperands,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
     let ident = comptime!(
         match Side::of(&src.placement().space, &acc.placement().space) {
@@ -1474,7 +1484,7 @@ fn assert_block_scaled_operand<T: Numeric>(
             Side::Rhs => MatrixIdent::B,
         }
     );
-    assert_block_scaled::<T>(src, form, ident, m, n, k);
+    assert_block_scaled::<T>(src, form, ident, shape);
 }
 
 /// The role and tile count of an operand of [`PlanePartition::store`] whose free dimension is

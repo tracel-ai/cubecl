@@ -13,7 +13,6 @@ use cubecl::frontend::{buffer_len::expand_buffer_length_native, slice};
 use cubecl::ir::pliron::value::Value;
 use cubecl::ir::{ElemType, Scope, types::VectorType};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     layout::{CoordsDyn, VirtualLayout, VirtualLayoutExpand},
     view::launch::{VirtualViewLayoutCompilationArg, VirtualViewLayoutLaunch},
@@ -60,27 +59,28 @@ pub struct TileTensor<'a> {
     _values: PhantomData<&'a ()>,
 }
 
-impl TileTensor<'_> {
+#[cube]
+impl<'a> TileTensor<'a> {
     /// The spec this operand was bound under, known as the kernel expands.
-    pub fn spec(&self) -> TileSpec {
-        unexpanded!()
+    pub fn spec(&self) -> comptime_type!(TileSpec) {
+        intrinsic!(|_| self.spec.clone())
     }
 
     /// The element its buffer holds, known as the kernel expands: its values', or the `u32` words
     /// a packed buffer stores its fields in.
-    pub fn element(&self) -> ElemType {
-        unexpanded!()
+    pub fn element(&self) -> comptime_type!(ElemType) {
+        intrinsic!(|_| self.element)
     }
 
     /// Serve the operand as a read-only [`Tile`] over the kernel's one `partitioning`, under its
     /// scales.
-    pub fn tile(&self, _partitioning: &Partitioning) -> Tile {
-        unexpanded!()
+    pub fn tile(&self, partitioning: &Partitioning) -> Tile {
+        intrinsic!(|scope| self.served(scope, partitioning, false))
     }
 
     /// [`tile`](TileTensor::tile), written: the operand's values and scales may be stored into.
-    pub fn tile_mut(&mut self, _partitioning: &Partitioning) -> Tile {
-        unexpanded!()
+    pub fn tile_mut(&mut self, partitioning: &Partitioning) -> Tile {
+        intrinsic!(|scope| self.served(scope, partitioning, true))
     }
 
     /// The buffer as lines of `V` of `E`: what a write that adds into a line reads and writes it
@@ -94,13 +94,10 @@ impl TileTensor<'_> {
     /// # Panics
     ///
     /// As the kernel expands, where its Assumption is broken.
-    pub fn lines<E: Numeric, V: Size>(&self) -> &Tensor<Vector<E, V>> {
-        unexpanded!()
+    pub fn lines<E: Numeric, V: Size>(&self) -> &'a Tensor<Vector<E, V>> {
+        intrinsic!(|scope| self.lines_of::<E, V>(scope))
     }
-}
 
-#[cube]
-impl<'a> TileTensor<'a> {
     /// This operand as the slots of a [`LastArrival`] at the `i`-th box `portion` touches, under
     /// `partitioning`, whose cube level shares its steps ([`shared_by`](Levels::shared_by)). The
     /// operand is laid out as [`Partitioning::arrival_slots`] says for its dimensions.
@@ -178,16 +175,7 @@ fn tensor_map_tile<E: Numeric>(
 ) -> Tile {
     let space = comptime!(partitioning.clone());
     let own = space.space().subspace(spec.dimensions());
-    let data = TmaData::from_tensor_map(
-        map,
-        layout,
-        own.rank(),
-        spec.units(),
-        spec.packing(),
-        width,
-        spec.projection().clone(),
-        writable,
-    );
+    let data = TmaData::from_tensor_map(map, layout, own.rank(), &spec, width, writable);
     Tile::new::<E>(
         TileKind::new_TmaGmem(data),
         comptime!(Placement::root(own.clone(), space.levels().to_vec())),
@@ -201,7 +189,8 @@ pub struct TileTensorExpand<'a> {
     spec: TileSpec,
     /// The element the buffer holds.
     element: ElemType,
-    /// What the values are multiplied by, the innermost first ([`Tile::mul`]).
+    /// What the values are multiplied by ([`Tile::mul`]), read in order from the innermost
+    /// level.
     scales: Vec<TileTensorExpand<'static>>,
     /// The table that places the values' windows, and what its entry places ([`Indexing`]).
     index: Option<(Box<TileTensorExpand<'static>>, Indexing)>,
@@ -240,35 +229,12 @@ impl<'a> TileTensorExpand<'a> {
     pub fn element(&self) -> ElemType {
         self.element
     }
+}
 
-    pub fn __expand_spec_method(&self, _scope: &Scope) -> TileSpec {
-        self.spec.clone()
-    }
-
-    pub fn __expand_element_method(&self, _scope: &Scope) -> ElemType {
-        self.element
-    }
-
-    pub fn __expand_tile_method(
-        &self,
-        scope: &Scope,
-        partitioning: &PartitioningExpand,
-    ) -> TileExpand {
-        self.served(scope, partitioning, false)
-    }
-
-    pub fn __expand_tile_mut_method(
-        &mut self,
-        scope: &Scope,
-        partitioning: &PartitioningExpand,
-    ) -> TileExpand {
-        self.served(scope, partitioning, true)
-    }
-
-    pub fn __expand_lines_method<E: Numeric, V: Size>(
-        &self,
-        scope: &Scope,
-    ) -> &'a TensorExpand<Vector<E, V>> {
+impl<'a> TileTensorExpand<'a> {
+    /// The buffer as lines of `V` of `E`, declared for the kernel; panics where
+    /// [`lines`](TileTensor::lines)' Assumption is broken.
+    fn lines_of<E: Numeric, V: Size>(&self, scope: &Scope) -> &'a TensorExpand<Vector<E, V>> {
         let ValuesExpand::Tensor {
             buffer,
             meta,
@@ -298,9 +264,7 @@ impl<'a> TileTensorExpand<'a> {
         );
         scope.create_kernel_ref(TensorExpand::__expand_from_parts(*meta, lines))
     }
-}
 
-impl<'a> TileTensorExpand<'a> {
     /// The operand as a tile, its values and scales written only where `writable`.
     fn served(
         &self,
@@ -483,13 +447,15 @@ impl<'a> TileTensorExpand<'a> {
     }
 }
 
-/// The host side of a [`TileTensor`]: its values, its spec, the element its buffer holds and its
-/// scales. The spec is shared: the compilation argument it registers as reads the one its launch
-/// was settled with.
+/// The host side of a [`TileTensor`]: an operand bound for one launch, with the tables and the
+/// scales it is read through. The kernel compiles with the spec its launch was settled with,
+/// shared rather than copied.
 pub struct TileTensorLaunch {
     values: ValuesLaunch,
     spec: Arc<TileSpec>,
     element: ElemType,
+    /// The levels of scales the values are read under ([`scales`](Self::scales)), added at the
+    /// end and read in order from the innermost.
     scales: Vec<TileTensorLaunch>,
     index: Option<(Box<TileTensorLaunch>, Indexing)>,
     codebook: Option<Box<TileTensorLaunch>>,
@@ -1187,6 +1153,7 @@ impl AsMutExpand for TileTensorExpand<'_> {
 #[cfg(test)]
 mod tests {
     use cubecl::ir::FloatKind;
+    use cubecl::quant::scheme::QuantValue;
     use cubecl::zspace;
 
     use super::*;
@@ -1210,6 +1177,24 @@ mod tests {
             TileTensorLaunch::new(tensor, element, 1, spec),
             &mut launcher,
         );
+    }
+
+    /// A packed operand is bound at the words its buffer holds: at any other element its buffer
+    /// would be read as values it does not hold.
+    #[test]
+    #[should_panic(
+        expected = "TileTensorLaunch: a packed operand is bound at the u32 words its buffer holds, \
+                    not"
+    )]
+    fn a_packed_operand_is_bound_at_its_words() {
+        let words = TensorArg::Alias {
+            input_pos: 0,
+            strides: zspace::Strides::new(&[1, 1]),
+            shape: zspace::Shape::new([1, 1]),
+        };
+        let spec = TileSpec::direct(&[Dimension(0), Dimension(1)])
+            .packed(crate::kind::Field::Quant(QuantValue::E2M1));
+        TileTensorLaunch::new(words, ElemType::Float(FloatKind::F16), 1, spec);
     }
 
     /// A one-axis buffer of `f32`, expanded as a kernel argument outside any launch.

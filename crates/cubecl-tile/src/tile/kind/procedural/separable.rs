@@ -8,6 +8,7 @@ use super::{FactorReads, Reads, Recipe, RecipeCoords, RecipeExpand, Separable, S
 /// Each factor must read a distinct dimension; this is not checked.
 #[derive(CubeType, Clone)]
 pub struct Factors<R: CubeType> {
+    /// The factors in contraction order, read by position.
     pub factors: Sequence<R>,
 }
 

@@ -218,6 +218,19 @@ impl DimensionDistribution {
     }
 }
 
+/// `dividend` divided by `divisor`, rounded up: the runs of `divisor` tiles that cover `dividend`
+/// tiles, the last ragged, or the tiles each of `divisor` workers takes in runs of `dividend`.
+///
+/// # Assumptions
+///
+/// `divisor` is at least one.
+#[cube(harness)]
+pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
+    dividend
+        .plus((divisor - 1).runtime())
+        .divided_by(divisor.runtime())
+}
+
 #[cube]
 impl DimensionDistribution {
     /// [`tiles`](DimensionDistribution::tiles) where a run may reach past the grid: the run
@@ -243,5 +256,32 @@ impl DimensionDistribution {
     fn contiguous_tiles(grid: usize, pos: usize, run: usize) -> usize {
         let start = pos.times(run);
         run.min_with(grid.max_with(start).minus(start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_whole_quotient_is_kept() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(8, 4), 2);
+    }
+
+    #[test]
+    fn a_ragged_quotient_rounds_up() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(9, 4), 3);
+    }
+
+    #[test]
+    fn nothing_divided_is_nothing() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(0, 4), 0);
+    }
+
+    #[test]
+    fn a_divisor_of_one_keeps_the_dividend() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(5, 1), 5);
     }
 }

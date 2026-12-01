@@ -14,27 +14,36 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
     rhs: &Tile,
     #[comptime] k: usize,
 ) {
-    let m = comptime!(this.m());
-    let n = comptime!(this.n());
-    let io = comptime!(this.io());
-    let operands = comptime!(this.operands());
+    let spec = comptime!(this.spec());
+    let shape = comptime!(MmaShape { k, ..spec.shape });
+    let operands = spec.operands;
     let (lhs_layout, rhs_layout) = comptime!(window_layouts(
         &lhs.placement().space,
         &rhs.placement().space
     ));
     let load = deep_load(lhs, rhs);
     let keys = lhs.rhs_keys();
-    let rhs_io = comptime!(MmaIo {
-        rhs_keys: keys,
-        ..io
+    let lhs_spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout: lhs_layout,
+        ..spec
     });
-    let a = lhs.mma_operand::<L>(MatrixIdent::A, m, n, k, lhs_layout, io, operands, load);
-    let b = rhs.mma_operand::<R>(MatrixIdent::B, m, n, k, rhs_layout, rhs_io, operands, load);
+    let rhs_spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout: rhs_layout,
+        io: MmaIo {
+            rhs_keys: keys,
+            ..spec.io
+        },
+        ..spec
+    });
+    let a = lhs.mma_operand::<L>(MatrixIdent::A, lhs_spec, load);
+    let b = rhs.mma_operand::<R>(MatrixIdent::B, rhs_spec, load);
 
     match this.fragment_mut() {
         MmaFragment::Acc(acc) => match (a.fragment(), b.fragment()) {
             (MmaFragment::Lhs(af), MmaFragment::Rhs(bf)) => {
-                mma_execute::<L, R, A>(af.at::<L>(), bf.at::<R>(), acc.at_mut::<A>(), m, n, k)
+                mma_execute::<L, R, A>(af.at::<L>(), bf.at::<R>(), acc.at_mut::<A>(), shape)
             }
             (
                 MmaFragment::LhsBlockScaled(af, a_scales),
@@ -48,9 +57,7 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
                 operands
                     .block_scaled()
                     .expect("MmaData::mma: block-scaled fragments are contracted under their form"),
-                m,
-                n,
-                k,
+                shape,
             ),
             _ => panic!(
                 "MmaData::mma: operands must carry the Lhs/Rhs roles, both block-scaled or \
@@ -70,19 +77,14 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
 pub fn mma_operand<T: Numeric>(
     this: &Tile,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] operands: MmaOperands,
+    #[comptime] spec: MmaFragmentSpec,
     #[comptime] load: DeepLoad,
 ) -> MmaData {
     match &this.kind() {
         TileKind::PlaneTile(tile) => match tile {
             PlaneTile::Mma(data) => match data.fragment() {
                 // A left factor held as an accumulator, a run of one.
-                MmaFragment::Acc(_) => accumulator_as_a::<T>(tile, ident, m, n, k, io, operands),
+                MmaFragment::Acc(_) => accumulator_as_a::<T>(tile, ident, spec),
                 MmaFragment::Lhs(_)
                 | MmaFragment::Rhs(_)
                 | MmaFragment::LhsBlockScaled(..)
@@ -94,12 +96,8 @@ pub fn mma_operand<T: Numeric>(
         },
         // A left factor held as accumulators along `k`: an instruction deeper than they are
         // wide reads them as one `A`, as an attention's value reads its scores.
-        TileKind::PlanePartition(partition) => {
-            grid_as_a::<T>(partition, ident, m, n, k, layout, io, operands)
-        }
-        TileKind::Memory(_) => {
-            loaded_operand::<T>(this, ident, m, n, k, layout, io, operands, load)
-        }
+        TileKind::PlanePartition(partition) => grid_as_a::<T>(partition, ident, spec),
+        TileKind::Memory(_) => loaded_operand::<T>(this, ident, spec, load),
         TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => {
             panic!("Tile::mma_operand: an operand must be a fragment or a memory window")
         }
@@ -111,11 +109,7 @@ pub fn mma_operand<T: Numeric>(
 fn accumulator_as_a<T: Numeric>(
     tile: &PlaneTile,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-    #[comptime] io: MmaIo,
-    #[comptime] operands: MmaOperands,
+    #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
     comptime!(assert!(
         ident == MatrixIdent::A,
@@ -123,7 +117,7 @@ fn accumulator_as_a<T: Numeric>(
     ));
     let mut run = Sequence::<PlaneTile>::new();
     run.push(tile.clone());
-    accumulators_as_a::<T>(&run, m, n, k, io, operands)
+    accumulators_as_a::<T>(&run, spec)
 }
 
 /// The grid of accumulators `partition`, one along `m`, reread as the `A` operand of one
@@ -132,19 +126,16 @@ fn accumulator_as_a<T: Numeric>(
 fn grid_as_a<T: Numeric>(
     partition: &PlanePartition,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] operands: MmaOperands,
+    #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
     comptime!(assert!(
-        ident == MatrixIdent::A && partition.tiles().0 == 1 && layout == MatrixLayout::RowMajor,
+        ident == MatrixIdent::A
+            && partition.tiles().0 == 1
+            && spec.layout == MatrixLayout::RowMajor,
         "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
          along the contraction, read as the A operand of one instruction"
     ));
-    accumulators_as_a::<T>(partition.fragments(), m, n, k, io, operands)
+    accumulators_as_a::<T>(partition.fragments(), spec)
 }
 
 /// A new `ident` fragment loaded from the memory window `this` is.
@@ -152,15 +143,10 @@ fn grid_as_a<T: Numeric>(
 fn loaded_operand<T: Numeric>(
     this: &Tile,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] operands: MmaOperands,
+    #[comptime] spec: MmaFragmentSpec,
     #[comptime] load: DeepLoad,
 ) -> MmaData {
-    let mut data = MmaData::operand::<T>(ident, m, n, k, layout, io, operands);
+    let mut data = MmaData::operand::<T>(ident, spec);
     data.load_window::<T>(this, load);
     data
 }

@@ -10,7 +10,6 @@ use cubecl::frontend::{
 };
 use cubecl::ir::{ElemType, ExpandValue, Scope, VectorSize};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     ErasedIo, ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, ReadsLines,
     WriteOnly, WritesLines,
@@ -60,53 +59,42 @@ pub struct RawExpand<K: RawKind> {
     _kind: PhantomData<K>,
 }
 
+#[cube]
 impl<K: RawKind> Raw<K> {
     /// `value`, its element kept beside it.
-    pub fn of<T: Numeric>(_value: K::At<T>) -> Raw<K> {
-        unexpanded!()
-    }
-
-    /// The value, named at `T`, the element it holds.
-    pub fn at<T: Numeric>(&self) -> &K::At<T> {
-        unexpanded!()
-    }
-
-    /// The mutable twin of [`at`](Self::at).
-    pub fn at_mut<T: Numeric>(&mut self) -> &mut K::At<T> {
-        unexpanded!()
-    }
-
-    pub fn __expand_of<T: Numeric>(scope: &Scope, value: NativeExpand<K::At<T>>) -> RawExpand<K> {
-        RawExpand {
+    pub fn of<T: Numeric>(value: K::At<T>) -> Raw<K> {
+        intrinsic!(|scope| RawExpand {
             value: value.expand,
             held: T::elem_type(scope),
             _kind: PhantomData,
-        }
+        })
+    }
+
+    /// The value, named at `T`, the element it holds.
+    pub fn at<'a, T: Numeric>(&self) -> &'a K::At<T> {
+        intrinsic!(|scope| scope.create_kernel_ref(self.typed::<T>(scope)))
+    }
+
+    /// The mutable twin of [`at`](Self::at).
+    pub fn at_mut<'a, T: Numeric>(&mut self) -> &'a mut K::At<T> {
+        intrinsic!(|scope| scope.create_kernel_ref(self.typed::<T>(scope)))
     }
 }
 
-impl<K: RawKind> RawExpand<K> {
-    pub fn __expand_at_method<'a, T: Numeric>(&self, scope: &Scope) -> &'a NativeExpand<K::At<T>> {
-        scope.create_kernel_ref(self.typed::<T>(scope))
-    }
-
-    pub fn __expand_at_mut_method<'a, T: Numeric>(
-        &mut self,
-        scope: &Scope,
-    ) -> &'a mut NativeExpand<K::At<T>> {
-        scope.create_kernel_ref(self.typed::<T>(scope))
-    }
-}
-
-impl RawExpand<Slice> {
-    pub fn __expand_free_method(&self, scope: &Scope) {
-        // The list a slice is a window of is the same whatever element the slice is named at.
-        let slice: NativeExpand<Box<[u32]>> = self.value.into();
-        let list = slice.__extract_list(scope);
-        scope.register(&cubecl::ir::dialect::general::FreeOp::new(
-            scope.ctx_mut(),
-            list,
-        ));
+#[cube]
+impl Raw<Slice> {
+    /// Free the shared memory this slice is a window of, which the allocation traces back to its
+    /// declaration.
+    pub fn free(&self) {
+        intrinsic!(|scope| {
+            // The list a slice is a window of is the same whatever element the slice is named at.
+            let slice: NativeExpand<Box<[u32]>> = self.value.into();
+            let list = slice.__extract_list(scope);
+            scope.register(&cubecl::ir::dialect::general::FreeOp::new(
+                scope.ctx_mut(),
+                list,
+            ));
+        })
     }
 }
 
@@ -120,14 +108,6 @@ impl<K: RawKind> RawExpand<K> {
             self.held
         );
         self.value.into()
-    }
-}
-
-impl Raw<Slice> {
-    /// Free the shared memory this slice is a window of, which the allocation traces back to its
-    /// declaration.
-    pub fn free(&self) {
-        unexpanded!()
     }
 }
 
@@ -156,46 +136,24 @@ impl<IO> Clone for RawCallExpand<IO> {
     }
 }
 
+#[cube]
 impl<IO: RenamedIo> RawCall<IO> {
     /// `call`, its element kept beside it.
-    pub fn of<T: Numeric>(_call: ErasedTensor<T, IO>) -> RawCall<IO> {
-        unexpanded!()
+    pub fn of<T: Numeric>(call: ErasedTensor<T, IO>) -> RawCall<IO> {
+        intrinsic!(|scope| RawCallExpand {
+            call: IO::renamed(call),
+            held: T::elem_type(scope),
+        })
     }
 
     /// The call, named at `T`, the element it holds.
-    pub fn call_mut<T: Numeric>(&mut self) -> &mut ErasedTensor<T, IO> {
-        unexpanded!()
+    pub fn call_mut<'a, T: Numeric>(&mut self) -> &'a mut ErasedTensor<T, IO> {
+        intrinsic!(|scope| scope.create_kernel_ref(self.named::<T>(scope)))
     }
 
     /// The read-only twin of [`call_mut`](Self::call_mut).
-    pub fn call<T: Numeric>(&self) -> &ErasedTensor<T, IO> {
-        unexpanded!()
-    }
-
-    pub fn __expand_of<T: Numeric>(
-        scope: &Scope,
-        call: ErasedTensorExpand<T, IO>,
-    ) -> RawCallExpand<IO> {
-        RawCallExpand {
-            call: IO::renamed(call),
-            held: T::elem_type(scope),
-        }
-    }
-}
-
-impl<IO: RenamedIo> RawCallExpand<IO> {
-    pub fn __expand_call_mut_method<'a, T: Numeric>(
-        &mut self,
-        scope: &Scope,
-    ) -> &'a mut ErasedTensorExpand<T, IO> {
-        scope.create_kernel_ref(self.named::<T>(scope))
-    }
-
-    pub fn __expand_call_method<'a, T: Numeric>(
-        &self,
-        scope: &Scope,
-    ) -> &'a ErasedTensorExpand<T, IO> {
-        scope.create_kernel_ref(self.named::<T>(scope))
+    pub fn call<'a, T: Numeric>(&self) -> &'a ErasedTensor<T, IO> {
+        intrinsic!(|scope| scope.create_kernel_ref(self.named::<T>(scope)))
     }
 }
 

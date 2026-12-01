@@ -6,7 +6,7 @@ use cubecl::ir::Scope;
 use cubecl::prelude::*;
 use cubecl::unexpanded;
 
-use super::payload::base::{Payload, PayloadExpand, StageSpec};
+use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
 use super::schedule::{Prefetch, StagesFill};
@@ -109,16 +109,13 @@ impl Stages<OperandPair> {
         #[comptime] depth: usize,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
-        Stages::pair(
-            walk,
-            lhs,
-            rhs,
-            staged,
-            comptime!(None),
+        let request = comptime!(StageRequest {
             storage,
-            depth,
+            width: None,
+            contracted: None,
             decoded,
-        )
+        });
+        Stages::pair(walk, lhs, rhs, staged, request, depth)
     }
 
     /// [`smem_staging`](Stages::smem_staging) for the factors of a contraction summed along
@@ -144,8 +141,13 @@ impl Stages<OperandPair> {
         #[comptime] depth: usize,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
-        let contracted = comptime!(Some(contracted));
-        Stages::pair(walk, lhs, rhs, staged, contracted, storage, depth, decoded)
+        let request = comptime!(StageRequest {
+            storage,
+            width: None,
+            contracted: Some(contracted),
+            decoded,
+        });
+        Stages::pair(walk, lhs, rhs, staged, request, depth)
     }
 }
 
@@ -159,15 +161,13 @@ impl Stages<Tile> {
         #[comptime] depth: usize,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<Tile> {
-        Stages::new(
-            walk,
-            input,
+        let request = comptime!(StageRequest {
             storage,
-            comptime!(None),
-            comptime!(None),
-            depth,
+            width: None,
+            contracted: None,
             decoded,
-        )
+        });
+        Stages::new(walk, input, request, depth)
     }
 
     /// [`smem_single`](Stages::smem_single) with the stage served in `width`-wide lines.
@@ -179,7 +179,13 @@ impl Stages<Tile> {
         #[comptime] depth: usize,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<Tile> {
-        Stages::new(walk, input, storage, width, comptime!(None), depth, decoded)
+        let request = comptime!(StageRequest {
+            storage,
+            width,
+            contracted: None,
+            decoded,
+        });
+        Stages::new(walk, input, request, depth)
     }
 }
 
@@ -275,21 +281,16 @@ impl<T: CubeType> Stages<T> {
 
 #[cube]
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
-    /// Build the `depth` slots staging `sources` into shared memory laid out as `storage`.
+    /// Build the `depth` slots staging `sources` into shared memory as `request` asks.
     ///
-    /// `width` overrides the stage's line width; the operand must then be scalar and unpacked.
-    /// `decoded` is the element a stage whose fill decodes its operand holds, `f32` where `None`.
-    /// `contracted` is the Dimension a contraction sums the staged operands along, where the
-    /// caller states one.
+    /// `request.width` overrides the stage's line width; the operand must then be scalar and
+    /// unpacked.
     #[allow(dead_code)]
     fn new(
         walk: &Walk,
         sources: &P,
-        #[comptime] storage: StageStorage,
-        #[comptime] width: Option<usize>,
-        #[comptime] contracted: Option<Dimension>,
+        #[comptime] request: StageRequest,
         #[comptime] depth: usize,
-        #[comptime] decoded: Option<ElemType>,
     ) -> Stages<P> {
         let operands = sources.operands();
         let owner = walk.stage_owner();
@@ -302,10 +303,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         let spec = comptime!(StageSpec {
             level: walk.level().clone(),
             depth: walk.depth(),
-            storage,
-            width,
-            contracted,
-            decoded,
+            request,
             owner: plan.owner(),
         });
 
@@ -345,33 +343,21 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
 
 #[cube]
 impl Stages<OperandPair> {
-    /// The slots staging the operands `staged` names, `contracted` the Dimension a contraction
-    /// sums them along where the caller states one.
-    #[allow(clippy::too_many_arguments)]
+    /// The `depth` slots staging the operands `staged` names as `request` asks.
     fn pair(
         walk: &Walk,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] staged: StagedOperands,
-        #[comptime] contracted: Option<Dimension>,
-        #[comptime] storage: StageStorage,
+        #[comptime] request: StageRequest,
         #[comptime] depth: usize,
-        #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
         let sources = OperandPair {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
             staged,
         };
-        Stages::new(
-            walk,
-            &sources,
-            storage,
-            comptime!(None),
-            contracted,
-            depth,
-            decoded,
-        )
+        Stages::new(walk, &sources, request, depth)
     }
 }
 

@@ -250,7 +250,7 @@ where
     let steady = steady_laps(scope, total, 1 + held_back, depth);
     let mut steady_body = |scope: &Scope, lap: NativeExpand<usize>| {
         for j in 0..depth {
-            let target = (j + 1) % depth;
+            let target = slot_after(j, depth);
             let region_idx = lap
                 .__expand_times_method(scope, depth.into_expand(scope))
                 .__expand_plus_method(scope, j.into_expand(scope));
@@ -329,7 +329,7 @@ fn prefetching_laps<F>(
     // The last laps, where the walk runs out under them.
     let mut body = |scope: &Scope, lap: NativeExpand<usize>| {
         for j in 0..depth {
-            let target = (j + 1) % depth;
+            let target = slot_after(j, depth);
             let region_idx = lap
                 .__expand_times_method(scope, depth.into_expand(scope))
                 .__expand_plus_method(scope, j.into_expand(scope));
@@ -622,7 +622,7 @@ mod shared {
             fill(
                 scope,
                 stages,
-                (j + depth - 1) % depth,
+                slot_before(j, depth),
                 &prefetch,
                 Reach::Walked,
             );
@@ -672,7 +672,7 @@ mod shared {
                     .__expand_plus_method(scope, j.into_expand(scope));
                 let ahead = region_idx.__expand_plus_method(scope, (depth - 1).into_expand(scope));
                 let prefetch = walk.__expand_region_method(scope, ahead);
-                fill(scope, stages, (j + depth - 1) % depth, &prefetch);
+                fill(scope, stages, slot_before(j, depth), &prefetch);
                 publish_lone_slot(scope, stages, depth);
                 let region = walk.__expand_region_method(scope, region_idx);
                 let slot = stages.placed_slot(scope, j, &region);

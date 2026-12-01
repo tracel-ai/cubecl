@@ -3,7 +3,7 @@
 
 use cubecl::prelude::*;
 
-use super::registers;
+use super::registers::{self, block_cell};
 use super::scale::Side;
 use crate::ops::matmul::base::contracted_matrix;
 use crate::*;
@@ -107,14 +107,16 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &rhs_scales,
         data,
         lw,
-        contracted_per_step,
         lined_along_k,
         comptime!(rhs_load.values() / vw),
-        mr,
-        nr,
         kc,
-        unroll,
         component_fanout,
+        comptime!(RegisterBlock {
+            mr,
+            nr,
+            contracted_per_step,
+            unroll,
+        }),
         semiring,
     );
 }
@@ -183,7 +185,7 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
             let a = Vector::<T, RA>::cast_from(line.extract(comptime!(k % lw)));
             #[unroll(unroll)]
             for n in 0..nr {
-                let at = i * nr + n;
+                let at = block_cell(i, n, nr);
                 data[at] = semiring.step::<Vector<T, RA>>(a, b[n], data[at]);
             }
         }

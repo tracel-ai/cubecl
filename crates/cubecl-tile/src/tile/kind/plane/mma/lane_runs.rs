@@ -133,19 +133,17 @@ impl TryFrom<&TargetProperties> for LaneMap {
 
 #[cube]
 impl LaneMap {
-    /// The target's lane map of its `m × n` 16-bit instruction `depth` deep, where it lays that
-    /// one out: a 32-unit plane of 32-bit registers, `A` along its rows and `B` along its columns,
-    /// every cell held once (NVIDIA's `m16n8k16`) or by both halves of the plane (RDNA3's
-    /// `16 × 16`). The duplication says which layout the target's is, the shape whether this
-    /// instruction is one it lays out.
-    pub(crate) fn new(
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] depth: usize,
-    ) -> comptime_type!(Option<LaneMap>) {
+    /// The target's lane map of its 16-bit `instruction`, where it lays that one out: a 32-unit
+    /// plane of 32-bit registers, `A` along its rows and `B` along its columns, every cell held
+    /// once (NVIDIA's `m16n8k16`) or by both halves of the plane (RDNA3's `16 × 16`). The
+    /// duplication says which layout the target's is, the shape whether this instruction is one
+    /// it lays out.
+    pub(crate) fn new(#[comptime] instruction: MmaShape) -> comptime_type!(Option<LaneMap>) {
         intrinsic!(|scope| {
             let map = LaneMap::try_from(&scope.state().target_properties).ok()?;
-            Some(map).filter(|map| map.edges == (m, n) && map.depths.contains(&depth))
+            Some(map).filter(|map| {
+                map.edges == (instruction.m, instruction.n) && map.depths.contains(&instruction.k)
+            })
         })
     }
 }
@@ -156,12 +154,9 @@ impl LaneMap {
 // `T` is read by the expansion, which is where a type has its element.
 #[allow(clippy::extra_unused_type_parameters)]
 #[cube]
-pub fn instruction_depth<T: Numeric>(
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-) -> comptime_type!(usize) {
+pub fn instruction_depth<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!(usize) {
     intrinsic!(|scope| {
+        let MmaShape { m, n, k } = shape;
         let element = T::elem_type(scope);
         let Some(properties) = scope.state().device_properties.as_ref() else {
             return k;
@@ -192,13 +187,9 @@ pub fn instruction_depth<T: Numeric>(
 /// Instructions one `m × n × k` fragment of `T` holds along `k`: one, unless it is deeper than its
 /// instruction, when it holds `k` in lane runs.
 #[cube]
-pub fn lane_run_steps<T: Numeric>(
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
-) -> comptime_type!(usize) {
-    let depth = instruction_depth::<T>(m, n, k);
-    comptime!(k / depth)
+pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!(usize) {
+    let depth = instruction_depth::<T>(shape);
+    comptime!(shape.k / depth)
 }
 
 /// Why `src`, a window of an `m × n × k` fragment of `T` in role `ident`, cannot load in lane
@@ -213,11 +204,11 @@ pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] shape: MmaShape,
 ) -> comptime_type!(Option<&'static str>) {
-    let (m, n, k) = comptime!(shape);
-    let depth = instruction_depth::<T>(m, n, k);
-    let map = LaneMap::new(m, n, depth);
+    let k = shape.k;
+    let depth = instruction_depth::<T>(shape);
+    let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
@@ -336,14 +327,14 @@ impl LaneRun {
     fn new<T: Numeric>(
         src: &Tile,
         #[comptime] ident: MatrixIdent,
-        #[comptime] shape: (usize, usize, usize),
+        #[comptime] shape: MmaShape,
     ) -> comptime_type!(LaneRun) {
-        let (m, n, k) = comptime!(shape);
-        let depth = instruction_depth::<T>(m, n, k);
+        let MmaShape { m, n, k } = shape;
+        let depth = instruction_depth::<T>(shape);
         let def = MmaDefinition::<T, T, T>::new(m, n, depth);
         let registers_per_step = def.vectors_per_lane(ident);
         let cells_per_register = def.vector_size(ident);
-        let map = LaneMap::new(m, n, depth);
+        let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
         let space = comptime!(&src.placement().space);
         comptime!({
             let map = map.expect("lane_runs_decline admits a target with a lane map alone");
@@ -414,7 +405,7 @@ pub fn load_lane_runs<T: Numeric, N: Size>(
     fragment: &mut Array<Vector<T, N>>,
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] shape: MmaShape,
 ) {
     let decline = lane_runs_decline::<T>(src, ident, layout, shape);
     comptime!(if let Some(why) = decline {

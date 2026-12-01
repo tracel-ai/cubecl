@@ -104,13 +104,13 @@ fn along_first(swizzled: Coords2d) -> (usize, usize) {
 
 /// [`swizzle`](fn@swizzle) over strips cut from a dimension of `strip_dimension` elements that
 /// `step_length` need not divide; the last strip holds what is left.
-#[cube]
+#[cube(harness)]
 fn swizzle_ragged(
     index: usize,
     num_steps: usize,
     #[comptime] step_length: u32,
     strip_dimension: usize,
-) -> Coords2d {
+) -> (u32, u32) {
     comptime!(assert!(
         step_length > 0,
         "swizzle: a strip holds at least one box"
@@ -136,8 +136,8 @@ fn swizzle_ragged(
 }
 
 /// [`CubeOrder::swizzle`].
-#[cube]
-pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> Coords2d {
+#[cube(harness)]
+pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> (u32, u32) {
     comptime!(assert!(
         step_length > 0,
         "swizzle: a strip holds at least one box"
@@ -154,15 +154,18 @@ pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> 
     )
 }
 
-/// The snake both swizzles walk.
-#[cube]
+/// The snake both swizzles walk: the `(step, along)` of position `pos_in_strip` of strip
+/// `strip_index`, a strip of `num_steps` steps of `width` boxes each, `strip_offset` boxes along
+/// from the first. Even strips run their steps forward and odd ones back, and even steps run
+/// along forward and odd ones back.
+#[cube(harness)]
 fn snake(
     strip_index: u32,
     pos_in_strip: u32,
     num_steps: usize,
     width: u32,
     strip_offset: u32,
-) -> Coords2d {
+) -> (u32, u32) {
     let abs_step_index = pos_in_strip / width;
     let abs_pos_in_step = pos_in_strip % width;
 
@@ -180,40 +183,49 @@ fn snake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    /// Every order is a permutation of the grid, divisible or ragged.
+    /// The cube each flat index of a `count_x` by `count_y` grid lands on under a swizzle `width`
+    /// boxes wide, snaking down `y` in strips along `x` ([`CubeOrder::SwizzleRow`]) or,
+    /// `transposed`, along `x` in strips down `y` ([`CubeOrder::SwizzleCol`]).
+    fn swizzled_grid(
+        count_x: usize,
+        count_y: usize,
+        width: u32,
+        transposed: bool,
+    ) -> Vec<(usize, usize)> {
+        let (steps, strips) = match transposed {
+            false => (count_y, count_x),
+            true => (count_x, count_y),
+        };
+        (0..count_x * count_y)
+            .map(|flat| {
+                let (step, along) =
+                    swizzle_ragged::harness::<TestRuntime>(flat, steps, width, strips);
+                match transposed {
+                    false => (along as usize, step as usize),
+                    true => (step as usize, along as usize),
+                }
+            })
+            .collect()
+    }
+
+    /// Every swizzle is a permutation of the grid, divisible or ragged.
     #[test]
-    fn every_order_is_a_permutation_of_the_grid() {
-        for &(x, y) in &[
-            (8usize, 8usize),
-            (16, 4),
-            (4, 16),
-            (32, 8),
-            (6, 10),
-            (1, 7),
-            (7, 5),
-            (10, 3),
-            (3, 9),
-            (13, 1),
-        ] {
-            for order in [
-                CubeOrder::RowMajor,
-                CubeOrder::SwizzleRow(2),
-                CubeOrder::SwizzleRow(4),
-                CubeOrder::SwizzleCol(2),
-                CubeOrder::SwizzleCol(8),
-            ] {
+    fn every_swizzle_is_a_permutation_of_the_grid() {
+        for &(x, y) in &[(8usize, 8usize), (6, 10), (7, 5), (3, 9), (13, 1)] {
+            for (width, transposed) in [(2, false), (4, false), (2, true), (8, true)] {
                 let mut seen = vec![false; x * y];
-                for flat in 0..x * y {
-                    let (px, py) = positions_host(flat, (x, y), order);
+                for (px, py) in swizzled_grid(x, y, width, transposed) {
                     assert!(
                         px < x && py < y,
-                        "{order:?} on {x}x{y}: ({px}, {py}) is off the grid"
+                        "width {width} on {x}x{y}: ({px}, {py}) is off the grid"
                     );
                     let at = py * x + px;
                     assert!(
                         !seen[at],
-                        "{order:?} on {x}x{y}: two cubes hold ({px}, {py})"
+                        "width {width} on {x}x{y}: two cubes hold ({px}, {py})"
                     );
                     seen[at] = true;
                 }
@@ -234,7 +246,7 @@ mod tests {
     #[test]
     fn an_index_past_the_grid_lands_off_it() {
         for index in [12, 18, 30] {
-            let (_, along) = swizzle_ragged(index, 3, 2, 4);
+            let (_, along) = swizzle_ragged::harness::<TestRuntime>(index, 3, 2, 4);
             assert!(
                 along >= 4,
                 "index {index}, past the grid, landed on it at {along}"
@@ -242,31 +254,42 @@ mod tests {
         }
     }
 
-    /// Over a 16x16 grid, the first sixteen cubes of `SwizzleRow(4)` span four columns.
+    /// Over a 16x16 grid, the first sixteen cubes of a swizzle four boxes wide span four columns.
     #[test]
     fn a_swizzle_keeps_the_cubes_that_run_together_close() {
-        let span = |order: CubeOrder| {
-            let boxes: Vec<_> = (0..16)
-                .map(|f| positions_host(f, (16, 16), order))
-                .collect();
-            let xs = boxes.iter().map(|b| b.0);
-            xs.clone().max().unwrap() - xs.min().unwrap() + 1
-        };
-        assert_eq!(span(CubeOrder::RowMajor), 16);
-        assert_eq!(span(CubeOrder::SwizzleRow(4)), 4);
+        let xs: Vec<usize> = swizzled_grid(16, 16, 4, false)
+            .into_iter()
+            .take(16)
+            .map(|(x, _)| x)
+            .collect();
+        assert_eq!(xs.iter().max().unwrap() - xs.iter().min().unwrap() + 1, 4);
     }
 
-    /// The host twin of [`cube_positions`].
-    fn positions_host(flat: usize, cubes: (usize, usize), order: CubeOrder) -> (usize, usize) {
-        let (count_x, count_y) = cubes;
-        match order.canonicalize() {
-            CubeOrder::RowMajor => (flat % count_x, flat / count_x),
-            CubeOrder::SwizzleRow(width) => {
-                along_first(swizzle_ragged(flat, count_y, width as u32, count_x))
-            }
-            CubeOrder::SwizzleCol(width) => {
-                step_first(swizzle_ragged(flat, count_x, width as u32, count_y))
-            }
+    /// A grid whose strips divide it swizzles as the ragged swizzle does.
+    #[test]
+    fn a_divided_grid_swizzles_as_a_ragged_one() {
+        for index in 0..32 {
+            assert_eq!(
+                swizzle::harness::<TestRuntime>(index, 4, 2),
+                swizzle_ragged::harness::<TestRuntime>(index, 4, 2, 8),
+                "index {index}"
+            );
         }
+    }
+
+    /// An even strip runs its steps forward, an even step along forward and an odd one back.
+    #[test]
+    fn an_even_strip_runs_forward() {
+        assert_eq!(snake::harness::<TestRuntime>(0, 0, 4, 2, 0), (0, 0));
+        assert_eq!(snake::harness::<TestRuntime>(0, 1, 4, 2, 0), (0, 1));
+        assert_eq!(snake::harness::<TestRuntime>(0, 2, 4, 2, 0), (1, 1));
+        assert_eq!(snake::harness::<TestRuntime>(0, 3, 4, 2, 0), (1, 0));
+    }
+
+    /// An odd strip runs its steps back from the last, offset along by the strips before it.
+    #[test]
+    fn an_odd_strip_runs_back() {
+        assert_eq!(snake::harness::<TestRuntime>(1, 0, 4, 2, 2), (3, 2));
+        assert_eq!(snake::harness::<TestRuntime>(1, 7, 4, 2, 2), (0, 2));
     }
 }

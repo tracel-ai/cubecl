@@ -19,7 +19,7 @@ use cubecl::prelude::TensorMapSwizzle;
 pub enum StageStorage {
     /// Shared memory grouped into `block`-sized tiles, one edge per dimension of the operation.
     Tiled {
-        /// The edge of a block along each dimension, read by its dimension (a Keyed Usage).
+        /// The edge of a block along each dimension, looked up by its dimension.
         block: Vec<(Dimension, usize)>,
         chunks: RowChunks,
         order: StageOrder,
