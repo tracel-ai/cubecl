@@ -309,28 +309,6 @@ mod tests {
 
     const MAX_EDGE: [Option<Boundary>; 2] = [None, Some(Boundary::Identity(Monoid::Max))];
 
-    /// An engine that moves memory to memory fills past the edge with zero, never a max's
-    /// identity.
-    #[test]
-    fn an_identity_edge_moved_memory_to_memory_is_not_servable() {
-        let spec = TileSpec::direct(&[M, K])
-            .delivery(Delivery::AsyncPerUnit)
-            .with_modes(&MAX_EDGE);
-        assert_eq!(
-            spec.servable(),
-            Err(Decline::IdentityEdgePastDelivery(Delivery::AsyncPerUnit))
-        );
-    }
-
-    /// A packed word is not one value, so no value's identity fills it.
-    #[test]
-    fn an_identity_edge_of_packed_values_is_not_servable() {
-        let spec = TileSpec::direct(&[M, K])
-            .packed(Field::Index { bits: 4 })
-            .with_modes(&MAX_EDGE);
-        assert_eq!(spec.servable(), Err(Decline::IdentityEdgeOfPackedValues));
-    }
-
     /// The builders refuse what a launch could not serve, whatever order they are called in.
     #[test]
     #[should_panic(expected = "TileSpec::boundaries")]
@@ -353,40 +331,6 @@ mod tests {
     #[should_panic(expected = "TileSpec::delivery")]
     fn a_tensor_spec_is_not_moved_as_a_tensor_map() {
         let _ = TileSpec::direct(&[M, K]).delivery(Delivery::Tma);
-    }
-
-    /// A masked read fills every position past an edge with one value, so two masking modes that
-    /// fill differently are refused.
-    #[test]
-    fn masked_edges_reading_different_values_are_not_servable() {
-        let mixed = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), MAX_EDGE[1]]);
-        assert_eq!(mixed.servable(), Err(Decline::MixedEdgeFills));
-    }
-
-    /// A clamp fills nothing, so it sits beside any mask.
-    #[test]
-    fn a_clamp_beside_a_mask_is_servable() {
-        let clamped = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Clamp), MAX_EDGE[1]]);
-        assert_eq!(clamped.servable(), Ok(()));
-    }
-
-    /// Zero is the sum's identity, so the two fill alike.
-    #[test]
-    fn zero_beside_the_sums_identity_is_servable() {
-        let sum = Some(Boundary::Identity(Monoid::Sum));
-        let spec = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), sum]);
-        assert_eq!(spec.servable(), Ok(()));
-    }
-
-    /// A checked operand read inside its storage tile cannot be masked window by window.
-    #[test]
-    fn a_checked_operand_inside_its_storage_tile_is_not_servable() {
-        let mut spec = TileSpec::direct(&[M, K]).with_modes(&MAX_EDGE);
-        spec.storage = Storage::Tiled(Some(1));
-        assert_eq!(
-            spec.servable(),
-            Err(Decline::CheckedInsideStorageTile { level: 1 })
-        );
     }
 
     /// The edges that are servable are kept, and an all-unchecked statement stores none.

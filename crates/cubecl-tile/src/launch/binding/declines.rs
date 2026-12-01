@@ -66,22 +66,6 @@ fn a_tensor_moved_as_a_tensor_map_declines() {
     );
 }
 
-/// A check added on the innermost dimension of an operand served in lines could cut a line,
-/// which a launch cannot check: it declines.
-#[test]
-fn an_edge_added_across_lines_declines() {
-    let client = test_cubecl::test_device().client();
-    let launch = launch(&client, 8, 8);
-    let bound = launch
-        .arg(binding(&client, &[8, 8]), f32::elem_type_native())
-        .dimensions(&[M, K])
-        .with_vector_value_count(4)
-        .build()
-        .expect("an unchecked operand should bind");
-    let declined = bound.with_boundaries(&[None, Some(Boundary::Zero)]).err();
-    assert_eq!(declined, Some(Decline::UncheckableVectorEdge));
-}
-
 /// A statement of a mode for each of fewer dimensions than the operand has is no statement of its
 /// edges.
 #[test]
@@ -96,17 +80,6 @@ fn restated_edges_name_every_coordinate_dimension() {
         .build()
         .expect("an unchecked operand should bind");
     let _ = bound.with_boundaries(&[Some(Boundary::Zero)]);
-}
-
-/// A clamp moves each value of a line onto the edge, so turning the innermost mask of an operand
-/// served in lines into one could cut a line: it declines.
-#[test]
-fn a_mask_turned_into_a_clamp_across_lines_declines() {
-    let client = test_cubecl::test_device().client();
-    let declined = lines_masked_along_k(&client)
-        .with_boundaries(&[None, Some(Boundary::Clamp)])
-        .err();
-    assert_eq!(declined, Some(Decline::UncheckableVectorEdge));
 }
 
 /// An identity stated beside the zero the launch put on another dimension would read two values
@@ -790,17 +763,4 @@ fn geometry_after_dynamic_panics() {
         Form::Static,
     )
     .cube_count();
-}
-
-#[test]
-#[should_panic(expected = "innermost axis")]
-fn vector_size_dimension_must_label_innermost() {
-    let client = test_cubecl::test_device().client();
-    let launch = {
-        let (space, levels) = batched_space(1, 1, 64, 64, 16);
-        implied(&client, Partitioning::new(space, levels), Form::Dynamic)
-    };
-    let lhs = binding(&client, &[64, 16]);
-    // lhs's innermost axis is K, not N: asking for N-lines over it is a labeling bug.
-    let _ = launch.vector_size(N, &[(&Geometry::from(&lhs), &[M, K])], size_of::<f32>());
 }

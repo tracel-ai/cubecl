@@ -113,7 +113,7 @@ impl Shape {
     /// As [`Space::count_along`](crate::Space::count_along).
     pub fn count_along(&self, dimension: Dimension, tile: &Shape) -> Option<usize> {
         let (whole, part) = (self.along(dimension), tile.along(dimension));
-        if whole == 0 || part == 0 {
+        if whole == 0 {
             return None;
         }
         whole.is_multiple_of(part).then(|| whole / part)
@@ -357,7 +357,19 @@ mod tests {
     use crate::*;
 
     const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
     const K: Dimension = Dimension(2);
+    const R: Dimension = Dimension(3);
+    // Two independent batch dimensions, a second contracted dimension and one a walk routes.
+    const B0: Dimension = Dimension(4);
+    const B1: Dimension = Dimension(5);
+    const K2: Dimension = Dimension(6);
+    const EXPERT: Dimension = Dimension(7);
+
+    /// The box a static space of `extents` spans.
+    fn shape(extents: &[(Dimension, usize)]) -> Shape {
+        Space::new(extents).shape().clone()
+    }
 
     /// A dimension the box does not name reaches one.
     #[test]
@@ -428,5 +440,183 @@ mod tests {
     #[test]
     fn a_whole_run_divides_the_extent() {
         assert_eq!(Space::new(&[(K, 12)]).shape().whole_run(K, 8), 4);
+    }
+
+    /// A dimension the space does not have would be dropped silently, leaving the kernel
+    /// specialized along the dimension the caller meant to free.
+    #[test]
+    #[should_panic(expected = "should be a dimension of this space")]
+    fn dynamic_along_an_unknown_dimension_panics() {
+        let _ = shape(&[(M, 4), (N, 4)]).with_dynamic(&[R]);
+    }
+
+    /// A box holds its tiles side by side, one serving every position along a dimension it does
+    /// not name.
+    #[test]
+    fn a_box_counts_the_tiles_it_holds() {
+        let region = shape(&[(K, 16), (N, 16)]);
+        let tiles = [
+            shape(&[(K, 8)]),
+            shape(&[(K, 16), (N, 16)]),
+            shape(&[(K, 16), (N, 2)]),
+        ];
+        assert_eq!(tiles.map(|tile| region.tiles(&tile)), [2, 1, 8]);
+    }
+
+    /// A box divides another whose extent it divides along each of its own dimensions, whatever
+    /// the other's along the rest.
+    #[test]
+    fn a_box_divides_along_its_own_dimensions() {
+        let tile = shape(&[(K, 8)]);
+        assert!(tile.divides(&shape(&[(N, 3), (K, 16)])));
+    }
+
+    /// A box a whole number of tiles long counts them.
+    #[test]
+    fn a_box_whole_tiles_long_counts_them() {
+        let window = shape(&[(K, 64)]);
+        assert_eq!(window.count_along(K, &shape(&[(K, 16)])), Some(4));
+    }
+
+    /// A box that cuts a tile short counts none.
+    #[test]
+    fn a_box_that_cuts_a_tile_short_counts_none() {
+        let step = shape(&[(K, 16)]);
+        assert_eq!(step.count_along(K, &shape(&[(K, 32)])), None);
+    }
+
+    /// A dimension the other box does not name is one wide, which only a box one wide divides.
+    #[test]
+    fn a_box_divides_no_box_lacking_a_dimension_it_reaches() {
+        let tile = shape(&[(N, 2), (K, 8)]);
+        assert!(!tile.divides(&shape(&[(K, 16)])));
+    }
+
+    /// A matmul's `k` is its one contracted dimension.
+    #[test]
+    fn a_matmul_contracts_its_one_dimension() {
+        let lhs = shape(&[(M, 8), (K, 4)]);
+        let out = shape(&[(M, 8), (N, 8)]);
+        assert_eq!(lhs.contracted_extent(&out), 4);
+    }
+
+    /// A convolution's `k` is taps times channels.
+    #[test]
+    fn a_convolution_contracts_taps_times_channels() {
+        let lhs = shape(&[(M, 8), (R, 3), (K, 4)]);
+        let out = shape(&[(M, 8), (N, 8)]);
+        assert_eq!(lhs.contracted_extent(&out), 12);
+    }
+
+    /// Contracting nothing is `k = 1`.
+    #[test]
+    fn contracting_nothing_is_a_unit_depth() {
+        let lhs = shape(&[(M, 8), (N, 8)]);
+        let out = shape(&[(M, 8), (N, 8)]);
+        assert_eq!(lhs.contracted_extent(&out), 1);
+    }
+
+    /// Same contraction order on both operands.
+    #[test]
+    fn operands_listing_one_contraction_order_agree() {
+        let lhs = shape(&[(M, 8), (R, 3), (K, 4)]);
+        let rhs = shape(&[(R, 3), (K, 4), (N, 8)]);
+        let out = shape(&[(M, 8), (N, 8)]);
+        assert!(Shape::contraction_agrees(&lhs, &rhs, &out));
+    }
+
+    /// A permuted contraction order disagrees.
+    #[test]
+    fn a_permuted_contraction_order_disagrees() {
+        let lhs = shape(&[(M, 8), (R, 3), (K, 4)]);
+        let rhs = shape(&[(K, 4), (R, 3), (N, 8)]);
+        let out = shape(&[(M, 8), (N, 8)]);
+        assert!(!Shape::contraction_agrees(&lhs, &rhs, &out));
+    }
+
+    #[test]
+    fn merge_assembles_two_batch_broadcast() {
+        // lhs carries B0, rhs carries B1; each omits (broadcasts) the other's batch dimension.
+        // The merge rebuilds the full {B0, B1, M, N, K} operation space.
+        let lhs = shape(&[(B0, 4), (M, 16), (K, 8)]);
+        let rhs = shape(&[(B1, 3), (K, 8), (N, 4)]);
+        let out = shape(&[(B0, 4), (B1, 3), (M, 16), (N, 4)]);
+
+        let merged = Shape::merge([&out, &lhs, &rhs]);
+        assert_eq!(merged.rank(), 5);
+        assert_eq!(merged.extent(B0), 4);
+        assert_eq!(merged.extent(B1), 3);
+        assert_eq!(merged.extent(K), 8);
+        // First-appearance order: out's dimensions lead, K (only on the operands) comes last.
+        assert_eq!(merged.dimension_at(0), B0);
+        assert_eq!(merged.dimension_at(1), B1);
+        assert_eq!(merged.dimension_at(4), K);
+    }
+
+    #[test]
+    fn merge_shared_size_one_dimension_broadcasts() {
+        // A shared dimension where one side is size 1 broadcasts to the other (numpy rule).
+        let lhs = shape(&[(B0, 1), (M, 16)]);
+        let rhs = shape(&[(B0, 4), (M, 16)]);
+        assert_eq!(Shape::merge([&lhs, &rhs]).extent(B0), 4);
+    }
+
+    #[test]
+    fn merge_omitted_dimension_broadcasts_wholesale() {
+        let lhs = shape(&[(B0, 12), (M, 16), (K, 8)]);
+        let rhs = shape(&[(K, 8), (N, 4)]);
+
+        let merged = Shape::merge([&lhs, &rhs]);
+        assert!(merged.contains(B0));
+        assert_eq!(merged.extent(B0), 12);
+    }
+
+    #[test]
+    fn merge_plain_shared_dimension_agrees() {
+        let lhs = shape(&[(M, 16), (K, 8)]);
+        let rhs = shape(&[(K, 8), (N, 4)]);
+        let merged = Shape::merge([&lhs, &rhs]);
+        assert_eq!(merged.extent(K), 8);
+        assert_eq!(merged.rank(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting extents")]
+    fn merge_conflicting_extent_panics() {
+        let lhs = shape(&[(M, 16), (K, 8)]);
+        let rhs = shape(&[(K, 4), (N, 4)]); // K disagrees: 8 vs 4
+        let _ = Shape::merge([&lhs, &rhs]);
+    }
+
+    /// A routed dimension, as the leaf sees it: it holds one value, only the rhs spans it, and the
+    /// output does not carry it. It pairs with nothing and contracts nothing, so it is not one of
+    /// the contracted dimensions, and the fastest one is the one both operands line along.
+    #[test]
+    fn a_routed_dimension_is_not_contracted() {
+        let lhs = shape(&[(M, 1), (K, 8)]);
+        let rhs = shape(&[(EXPERT, 1), (N, 4), (K, 8)]);
+        let out = shape(&[(M, 1), (N, 4)]);
+        assert_eq!(&Shape::contracted([&lhs, &rhs], &out)[..], &[K]);
+    }
+
+    /// An rhs-only dimension holding more than one value is a contraction the walk has to step,
+    /// and stays.
+    #[test]
+    fn a_dimension_one_operand_spans_is_contracted_while_it_varies() {
+        let lhs = shape(&[(M, 1), (K, 8)]);
+        let rhs = shape(&[(EXPERT, 3), (N, 4), (K, 8)]);
+        let out = shape(&[(M, 1), (N, 4)]);
+        assert_eq!(&Shape::contracted([&lhs, &rhs], &out)[..], &[K, EXPERT]);
+    }
+
+    /// A one-tap window on both dimensions of a separable filter, as nearest interpolation
+    /// contracts: every operand spans both dimensions, so both stay, and each factor keeps the
+    /// dimension it names by position.
+    #[test]
+    fn a_one_value_dimension_every_operand_spans_is_contracted() {
+        let weights = shape(&[(M, 4), (K, 1), (K2, 1)]);
+        let input = shape(&[(M, 4), (K, 1), (K2, 1), (N, 4)]);
+        let out = shape(&[(M, 4), (N, 4)]);
+        assert_eq!(&Shape::contracted([&weights, &input], &out)[..], &[K, K2]);
     }
 }

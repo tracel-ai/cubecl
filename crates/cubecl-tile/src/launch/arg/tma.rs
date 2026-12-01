@@ -363,6 +363,11 @@ mod tests {
     #[test]
     fn a_batched_descriptor_reads_its_row_and_column_after_the_batch() {
         assert_eq!(row_col_positions_after_batch(true), (1, 2));
+    }
+
+    /// An unbatched descriptor reads its row and column first.
+    #[test]
+    fn an_unbatched_descriptor_reads_its_row_and_column_first() {
         assert_eq!(row_col_positions_after_batch(false), (0, 1));
     }
 
@@ -370,6 +375,11 @@ mod tests {
     #[test]
     fn a_transposed_descriptor_takes_its_column_first() {
         assert_eq!(descriptor_order((0, 1), true), (1, 0));
+    }
+
+    /// A descriptor as it lies takes its row first.
+    #[test]
+    fn a_descriptor_as_it_lies_takes_its_row_first() {
         assert_eq!(descriptor_order((0, 1), false), (0, 1));
     }
 }

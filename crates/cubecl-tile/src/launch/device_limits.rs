@@ -67,6 +67,7 @@ impl DeviceLimits<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as test_cubecl;
 
     fn hardware() -> HardwareProperties {
         HardwareProperties {
@@ -111,6 +112,20 @@ mod tests {
                 "{count:?}"
             );
         }
+    }
+
+    /// A count the device reads at run time is the kernel's to bound: the grid caps skip it.
+    #[test]
+    fn a_dynamic_count_skips_the_grid_caps() {
+        let hardware = hardware();
+        let limits = DeviceLimits {
+            hardware: &hardware,
+        };
+        // Zeros a static count would decline, read off a buffer only at run time.
+        let client = test_cubecl::test_device().client();
+        let zeros = client.create_from_slice(u32::as_bytes(&[0, 0, 0]));
+        let count = CubeCount::Dynamic(zeros.binding());
+        assert_eq!(limits.spawns(CubeDim::new_2d(32, 1), &count), Ok(()));
     }
 
     /// A grid inside every cap spawns.

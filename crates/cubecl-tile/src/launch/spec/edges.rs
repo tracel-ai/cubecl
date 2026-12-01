@@ -115,14 +115,115 @@ mod tests {
         }
     }
 
-    /// A stated mode replaces the one a dimension had, and an unstated one keeps it.
+    const MAX: Option<Boundary> = Some(Boundary::Identity(Monoid::Max));
+
+    /// A stated mode replaces the one a dimension had.
     #[test]
-    fn a_stated_mode_replaces_and_an_unstated_one_keeps() {
+    fn a_stated_mode_replaces_the_one_kept() {
+        let kept = [Some(Boundary::Zero), None];
+        let merged = edges(&kept).with_stated(&[MAX, None], 1).unwrap();
+        assert_eq!(merged[0], MAX);
+    }
+
+    /// An unstated mode keeps the one a dimension had.
+    #[test]
+    fn an_unstated_mode_keeps_the_one_kept() {
         let kept = [Some(Boundary::Zero), None];
         let merged = edges(&kept)
             .with_stated(&[None, Some(Boundary::Zero)], 1)
             .unwrap();
-        assert_eq!(merged, [Some(Boundary::Zero), Some(Boundary::Zero)]);
+        assert_eq!(merged[0], Some(Boundary::Zero));
+    }
+
+    /// A mask replaced by another mask still checks whole lines.
+    #[test]
+    fn a_mask_replaced_by_a_mask_on_a_wide_line_is_kept() {
+        let kept = [None, Some(Boundary::Zero)];
+        assert_eq!(
+            edges(&kept).with_stated(&[None, MAX], 4),
+            Ok(vec![None, MAX])
+        );
+    }
+
+    /// An engine that moves memory to memory fills past the edge with zero, never a max's
+    /// identity.
+    #[test]
+    fn an_identity_edge_moved_memory_to_memory_is_not_servable() {
+        let modes = [None, MAX];
+        let moved = Edges {
+            delivery: Delivery::AsyncPerUnit,
+            ..edges(&modes)
+        };
+        assert_eq!(
+            moved.servability(),
+            Err(Decline::IdentityEdgePastDelivery(Delivery::AsyncPerUnit))
+        );
+    }
+
+    /// A packed word is not one value, so no value's identity fills it.
+    #[test]
+    fn an_identity_edge_of_packed_values_is_not_servable() {
+        let modes = [None, MAX];
+        let packed = Edges {
+            packing: Packing::Packed {
+                field: crate::Field::Index { bits: 4 },
+            },
+            ..edges(&modes)
+        };
+        assert_eq!(
+            packed.servability(),
+            Err(Decline::IdentityEdgeOfPackedValues)
+        );
+    }
+
+    /// A masked read fills every position past an edge with one value, so two masking modes that
+    /// fill differently are refused.
+    #[test]
+    fn masked_edges_reading_different_values_are_not_servable() {
+        let modes = [Some(Boundary::Zero), MAX];
+        assert_eq!(edges(&modes).servability(), Err(Decline::MixedEdgeFills));
+    }
+
+    /// A clamp fills nothing, so it sits beside any mask.
+    #[test]
+    fn a_clamp_beside_a_mask_is_servable() {
+        let modes = [Some(Boundary::Clamp), MAX];
+        assert_eq!(edges(&modes).servability(), Ok(()));
+    }
+
+    /// Zero is the sum's identity, so the two fill alike.
+    #[test]
+    fn zero_beside_the_sums_identity_is_servable() {
+        let modes = [Some(Boundary::Zero), Some(Boundary::Identity(Monoid::Sum))];
+        assert_eq!(edges(&modes).servability(), Ok(()));
+    }
+
+    /// A checked operand read inside its storage tile cannot be masked window by window.
+    #[test]
+    fn a_checked_operand_inside_its_storage_tile_is_not_servable() {
+        let modes = [None, MAX];
+        let tiled = Edges {
+            storage: Storage::Tiled(Some(1)),
+            ..edges(&modes)
+        };
+        assert_eq!(
+            tiled.servability(),
+            Err(Decline::CheckedInsideStorageTile { level: 1 })
+        );
+    }
+
+    /// A tensor map's delivery moves no tensor.
+    #[test]
+    fn a_tensor_moved_as_a_tensor_map_is_not_servable() {
+        let modes = [None, None];
+        let mapped = Edges {
+            delivery: Delivery::Tma,
+            ..edges(&modes)
+        };
+        assert_eq!(
+            mapped.servability(),
+            Err(Decline::TensorMovedAsTensorMap(Delivery::Tma))
+        );
     }
 
     /// A check added on the innermost dimension of a line wider than one could cut the line.

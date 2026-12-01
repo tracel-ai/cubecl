@@ -334,3 +334,42 @@ impl<'a> StatedPartitioning<'a> {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CubeOrder, Spread};
+
+    const M: Dimension = Dimension(0);
+
+    fn plane_launch() -> Level {
+        Level::spanning_launch(&[(M, 2)], PlaneOrder::new(&[], CubeOrder::RowMajor))
+    }
+
+    fn assert_valid(levels: &[Level]) {
+        let space = Space::new(&[(M, 64)]);
+        StatedPartitioning {
+            space: &space,
+            levels,
+        }
+        .assert_valid();
+    }
+
+    /// The launch's planes take the outermost level, never one below another.
+    #[test]
+    #[should_panic(expected = "a level spanning the launch is the outermost level")]
+    fn a_launch_span_below_another_level_panics() {
+        assert_valid(&[Level::every(&[(M, 8)]), plane_launch()]);
+    }
+
+    /// The launch's planes are grouped by their order, so no cube level groups them too.
+    #[test]
+    #[should_panic(expected = "no cube level groups them")]
+    fn a_launch_span_beside_a_cube_level_panics() {
+        let cubes = Level::new(
+            Coverage::Distribute(ComputeScope::Cube),
+            &[(M, 4, Count::All, Spread::Contiguous)],
+        );
+        assert_valid(&[plane_launch(), cubes]);
+    }
+}

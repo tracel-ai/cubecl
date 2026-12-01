@@ -3,9 +3,9 @@
 use cubecl::prelude::*;
 use cubecl::zspace::Tiling;
 
-use crate::launch::{Bound, Grid};
+use crate::launch::Grid;
 use crate::layout::{Offset, PhysicalAxisMap, StorageLevels};
-use crate::{Boundary, Dimension, Launcher, Level, Levels, Partitioning, Projection, Space};
+use crate::{Dimension, Launcher, Level, Levels, Partitioning, Projection, Space};
 
 pub const M: Dimension = Dimension(0);
 pub const N: Dimension = Dimension(1);
@@ -133,18 +133,4 @@ pub fn overhanging_launch(client: &Client, m: usize, k: usize) -> Launcher {
         },
     )
     .expect("one unit in one cube should launch")
-}
-
-/// An operand over `8 × 12` in lines of 4 whose leaves overhang `k`: the launch masks the
-/// innermost dimension with zero, which whole lines check.
-pub fn lines_masked_along_k(client: &Client) -> Bound {
-    let launch = overhanging_launch(client, 8, 12);
-    let bound = launch
-        .arg(binding(client, &[8, 12]), f32::elem_type_native())
-        .dimensions(&[M, K])
-        .with_vector_value_count(4)
-        .build()
-        .expect("an operand whose lines lie wholly on either side of the edge should bind");
-    assert_eq!(bound.spec().boundary_modes(), &[None, Some(Boundary::Zero)]);
-    bound
 }
