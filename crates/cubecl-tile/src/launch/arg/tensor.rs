@@ -515,18 +515,13 @@ impl TileTensorLaunch {
         else {
             return Err(Decline::CodebookOfValuesNotIndices);
         };
-        let ValuesLaunch::Tensor { tensor, width } = &table.values else {
+        let Some(tensor) = table.plain_table() else {
             return Err(Decline::CodebookTableNotPlain);
         };
-        let plain = *width == 1
-            && tensor.shape().len() == 1
+        let one_axis = tensor.shape().len() == 1
             && table.spec.dimensions().len() == 1
-            && table.spec.packing().as_stored()
-            && table.spec.projection().is_direct()
-            && table.scales.is_empty()
-            && table.index.is_none()
             && table.codebook.is_none();
-        if !plain {
+        if !one_axis {
             return Err(Decline::CodebookTableNotPlain);
         }
         let entries = tensor.shape()[0];
@@ -707,6 +702,20 @@ impl TileTensorLaunch {
         &self.spec
     }
 
+    /// The tensor this launch reads where it can serve as a table: a tensor read one value a line
+    /// through a direct projection, its values as stored, under no scales and placed by no table.
+    fn plain_table(&self) -> Option<&TensorArg> {
+        let ValuesLaunch::Tensor { tensor, width } = &self.values else {
+            return None;
+        };
+        let plain = *width == 1
+            && self.spec.packing().as_stored()
+            && self.spec.projection().is_direct()
+            && self.scales.is_empty()
+            && self.index.is_none();
+        plain.then_some(tensor)
+    }
+
     /// A tensor map landing through `layout`, holding the element its descriptor moves, as `spec`
     /// reads it, under no scales.
     pub(crate) fn of_tensor_map(
@@ -755,16 +764,10 @@ impl TileTensorLaunch {
             self.index.is_none(),
             "TileTensorLaunch::indexed: a table already places these values' windows"
         );
-        let ValuesLaunch::Tensor { tensor, width } = &table.values else {
+        let Some(tensor) = table.plain_table() else {
             return Err(Decline::IndexTableNotU32);
         };
-        let plain_u32 = table.element == u32::elem_type_native()
-            && *width == 1
-            && table.spec.packing().as_stored()
-            && table.spec.projection().is_direct()
-            && table.scales.is_empty()
-            && table.index.is_none();
-        if !plain_u32 {
+        if table.element != u32::elem_type_native() {
             return Err(Decline::IndexTableNotU32);
         }
         let keys = table.spec.dimensions();

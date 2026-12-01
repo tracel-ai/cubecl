@@ -52,7 +52,7 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
     let fill = comptime!(this.access().copy.clone());
     let total_c = total.constant();
     // A gathered destination's line count must equal the compacted window's.
-    let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
+    let cells = comptime!(compaction.as_ref().map(|c| c.cells_in_lines_of(w)));
     comptime!(assert!(
         cells.is_none_or(|n| total_c.is_some_and(|t| t as usize == n)),
         "Memory::fill_straight: a gathered source fills a destination of {total_c:?} lines, \

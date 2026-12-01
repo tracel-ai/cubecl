@@ -8,11 +8,28 @@ use crate::{Dimension, DimensionTerm, Divisor, Offset, PhysicalAxisMap, Projecti
 
 /// The compacted stage of a [`Projection`]: per physical axis, its cell count and source step,
 /// plus the projection addressing it.
+///
+/// # Assumptions
+///
+/// The projection it compacts reads forward along every axis, is not flattened, and is valid at
+/// the width it is compacted for.
+///
+/// # Panics
+///
+/// Where [`new`](Self::new) is given a projection that breaks that Assumption.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Compaction {
-    steps: SmallVec<[usize; MAX_RANK]>,
-    extents: SmallVec<[usize; MAX_RANK]>,
+    axes: StageAxes,
     projection: Projection,
+}
+
+/// The physical axes of a compacted stage: each one's cell count and source step.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct StageAxes {
+    /// The step per physical axis: a Position Usage by axis.
+    pub steps: SmallVec<[usize; MAX_RANK]>,
+    /// The cell count per physical axis, in elements: a Position Usage by axis.
+    pub extents: SmallVec<[usize; MAX_RANK]>,
 }
 
 impl Compaction {
@@ -59,8 +76,7 @@ impl Compaction {
         }
 
         Compaction {
-            steps,
-            extents,
+            axes: StageAxes { steps, extents },
             projection,
         }
     }
@@ -72,28 +88,45 @@ impl Compaction {
 
     /// The step per physical axis: stage coordinate times step is the source coordinate.
     pub fn steps(&self) -> &[usize] {
-        &self.steps
+        &self.axes.steps
     }
 
     /// The cell count per physical axis, in elements.
     pub fn extents(&self) -> &[usize] {
-        &self.extents
+        &self.axes.extents
     }
 
-    /// How many cells the stage allocates, in lines.
-    pub fn cells(&self, vector_size: usize) -> usize {
-        self.line_extents(vector_size).iter().product()
+    /// How many cells the stage allocates, in lines of `vector_size` values.
+    pub fn cells_in_lines_of(&self, vector_size: usize) -> usize {
+        self.axes.cells_in_lines_of(vector_size)
     }
 }
 
 impl Compaction {
     /// Whether the window has no holes, so a fill reads the source box straight through.
     pub(crate) fn is_dense(&self) -> bool {
-        self.steps.iter().all(|&g| g == 1)
+        self.axes.is_dense()
     }
 
     /// [`extents`](Compaction::extents) with the innermost in `vector_size`-wide lines.
     pub(crate) fn line_extents(&self, vector_size: usize) -> Vec<usize> {
+        self.axes.line_extents(vector_size)
+    }
+}
+
+impl StageAxes {
+    /// [`Compaction::cells_in_lines_of`].
+    fn cells_in_lines_of(&self, vector_size: usize) -> usize {
+        self.line_extents(vector_size).iter().product()
+    }
+
+    /// [`Compaction::is_dense`].
+    fn is_dense(&self) -> bool {
+        self.steps.iter().all(|&g| g == 1)
+    }
+
+    /// [`Compaction::line_extents`].
+    fn line_extents(&self, vector_size: usize) -> Vec<usize> {
         let last = self.extents.len() - 1;
         assert!(
             self.steps[last] == 1,
@@ -260,7 +293,7 @@ mod tests {
         let c = Compaction::new(&conv(1, 1), 4, extents(8, 3, 16));
         assert!(c.is_dense());
         assert_eq!(c.extents(), &[10, 16]);
-        assert_eq!(c.cells(4), 10 * 4);
+        assert_eq!(c.cells_in_lines_of(4), 10 * 4);
     }
 
     #[test]
