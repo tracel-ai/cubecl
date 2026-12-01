@@ -176,3 +176,44 @@ fn a_dynamic_count_written_on_the_stream_is_read_after_it() {
 
     assert_eq!(read_u32(&client, output), 9);
 }
+
+#[test]
+fn two_streams_parked_together_read_their_bytes() {
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for value in [3u32, 4] {
+            let together = &together;
+            scope.spawn(move || {
+                let client = client();
+                let input = client.create_from_slice(u32::as_bytes(&[value]));
+                let output = client.empty(size_of::<u32>());
+                together.wait();
+                launch_add(&client, &input, &output, 500 + value);
+                assert_eq!(read_u32(&client, output), 2 * value + 500);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_lone_read_is_answered_after_the_delay() {
+    let client = client();
+    let input = client.create_from_slice(u32::as_bytes(&[6]));
+    let output = client.empty(size_of::<u32>());
+    launch_add(&client, &input, &output, 600);
+
+    assert_eq!(read_u32(&client, output), 606);
+}
+
+#[test]
+fn a_sync_on_a_parked_stream_answers() {
+    let client = client();
+    let input = client.create_from_slice(u32::as_bytes(&[7]));
+    let output = client.empty(size_of::<u32>());
+    launch_add(&client, &input, &output, 700);
+
+    cubecl_environment::future::reader::read_sync(client.sync_buffers([&output]))
+        .expect("the sync should answer once the launch ran");
+
+    assert_eq!(read_u32(&client, output), 707);
+}

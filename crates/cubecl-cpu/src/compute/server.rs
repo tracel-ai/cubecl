@@ -4,11 +4,15 @@ use cubecl_server::memory_management::relocation::DeviceRelocator;
 
 use crate::compute::{
     cpu_kernel::CpuCompiledKernel,
-    deferral::{Backlog, LaunchDeferrer, PendingLaunch},
+    deferral::{
+        Backlog, LaunchDeferrer, PARK_DELAY, ParkedWait, ParkedWaiter, PendingLaunch, parked_due,
+    },
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
     schedule::{BindingsResource, ScheduleTask, ScheduledCpuBackend},
     shared_kernel::SharedKernel,
 };
+use cubecl_common::device::DeviceId;
+use cubecl_common::device_handle::DeviceHandle;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::ServerStorage;
 use cubecl_core::{
@@ -36,13 +40,17 @@ use cubecl_server::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Instant;
 
 /// The CPU device's server.
 ///
 /// A launch issued for the work whose kernel is not loaded waits for it rather than compiling
-/// on arrival, and every launch issued for the work after it waits behind it. The first call
-/// that runs or observes work compiles the kernels of every waiting launch, of every stream, in
-/// one batch, then runs the launches in the order they arrived.
+/// on arrival, and every launch issued for the work after it waits behind it. A read or a sync
+/// while launches wait parks behind them. Once enough waiters parked, or the first waited
+/// [`PARK_DELAY`], or a call that observes work arrives, the kernels of every waiting launch, of
+/// every stream, compile in one batch, then the launches run and the waiters are answered in
+/// the order they arrived.
 ///
 /// # Assumptions
 ///
@@ -53,9 +61,12 @@ use std::sync::Arc;
 /// - Every launch has the observable effect of one compiled and registered when it arrived: the
 ///   same outputs, the same failure on its outputs, the same order against every operation on a
 ///   buffer it shares.
-/// - `read`, `sync`, `flush`, `check`, `get_resource`, `start_profile`, `end_profile`,
-///   `memory_cleanup`, and a `write` into memory a waiting launch binds, see every earlier launch
-///   registered.
+/// - `flush`, `check`, `get_resource`, `start_profile`, `end_profile`, `memory_cleanup`, and a
+///   `write` into memory a waiting launch or a parked waiter binds, see every earlier launch
+///   registered. A parked `read` or `sync` answers as it would have on arrival, and sees no
+///   launch or write issued after it.
+/// - A parked `read` or `sync` is answered within about [`PARK_DELAY`] while the device serves,
+///   and answers a `ServerError` once the server is dropped with it parked.
 /// - The kernels of the launches that waited between two resolutions compile in one batch,
 ///   while no kernel of this server runs whenever the batch compiles a kernel not loaded before.
 /// - A launch of a loaded kernel issued while no launch waits runs on arrival.
@@ -73,6 +84,11 @@ pub struct CpuServer {
     loaded: HashSet<ArtifactId<BufferAlignment>>,
     /// Scratch Usage: the launches one resolution runs, kept for its capacity.
     resolving: Vec<PendingLaunch>,
+    /// Scratch Usage: the waiters one resolution answers, kept for its capacity.
+    answering: Vec<(usize, ParkedWaiter)>,
+    /// The device this server serves, which a parked waiter asks to resolve once it waited
+    /// [`PARK_DELAY`].
+    device_id: DeviceId,
     // A buffer that can be used to store stream id without extra allocations.
     streams_pool: Vec<StreamId>,
     written_pool: Vec<BufferBinding>,
@@ -94,6 +110,7 @@ impl WriteScoped for CpuServer {
 
 impl CpuServer {
     pub fn new(
+        device_id: DeviceId,
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
         f16_evaluation: F16Evaluation,
@@ -131,6 +148,8 @@ impl CpuServer {
             deferrer: LaunchDeferrer::new(),
             loaded: HashSet::new(),
             resolving: Vec::new(),
+            answering: Vec::new(),
+            device_id,
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
         }
@@ -239,6 +258,7 @@ impl CpuServer {
             stream: stream_id,
         });
         self.resolve_when_full();
+        self.resolve_when_parked_due();
     }
 
     /// Resolves once [`MAX_PENDING_LAUNCHES`](crate::compute::deferral::MAX_PENDING_LAUNCHES)
@@ -249,8 +269,8 @@ impl CpuServer {
         }
     }
 
-    /// Resolves before a host write into memory a waiting launch binds, so the write lands
-    /// where it would have had the launch registered on arrival.
+    /// Resolves before a host write into memory a waiting launch or a parked waiter binds, so the
+    /// write lands where it would have had they run on arrival.
     fn resolve_for_write(&mut self, binding: &BufferBinding) {
         if self.deferrer.binds(binding) {
             self.resolve_pending()
@@ -258,7 +278,8 @@ impl CpuServer {
     }
 
     /// Compiles the kernels of every waiting launch, of every stream, in one batch, then runs
-    /// the launches in the order they arrived, each as it would have run on arrival.
+    /// the launches in the order they arrived, each as it would have run on arrival, answering
+    /// each parked waiter before the launches that arrived after it.
     ///
     /// The launches leave the deferrer only once the batch is compiled, so a panic while it
     /// compiles leaves them waiting for the next resolution.
@@ -269,11 +290,17 @@ impl CpuServer {
         self.pause_when_compiling();
         self.kernels.compile_queued(&self.scheduler.logger);
         let mut resolving = core::mem::take(&mut self.resolving);
-        self.deferrer.drain_into(&mut resolving);
+        let mut answering = core::mem::take(&mut self.answering);
+        self.deferrer.drain_into(&mut resolving, &mut answering);
         // Only launches issued for the work wait, so they run as the work's, whatever launch
         // or call resolves them: a race's launch resolving them must not count their failures.
         let work = IssuedLaunch::new(LaunchPurpose::Work);
-        for launch in resolving.drain(..) {
+        let mut waiters = answering.drain(..).peekable();
+        for (index, launch) in resolving.drain(..).enumerate() {
+            // A waiter answers before every launch that arrived after it parked.
+            while let Some((_, waiter)) = waiters.next_if(|(before, _)| *before <= index) {
+                self.answer(waiter);
+            }
             let PendingLaunch {
                 kernel,
                 id,
@@ -283,7 +310,9 @@ impl CpuServer {
             } = launch;
             work.run(|| self.run_launch(kernel.as_kernel(), id, count, bindings, stream));
         }
+        waiters.for_each(|(_, waiter)| self.answer(waiter));
         self.resolving = resolving;
+        self.answering = answering;
     }
 
     /// Waits for the kernels running on the threadpool when the batch compiles a kernel not
@@ -458,6 +487,139 @@ impl CpuServer {
         [dimension(0), dimension(4), dimension(8)]
     }
 
+    /// Today's read: the claim check, the streams the buffers align with run, the reader's
+    /// stream flushes, and the bytes are read in place.
+    fn read_now(
+        &mut self,
+        descriptors: Vec<CopyDescriptor>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+        // Buffers another stream wrote are only as good as the work that wrote
+        // them; see `StreamPool::ensure_written`.
+        if let Err(err) = self
+            .scheduler
+            .ensure_written(descriptors.iter().map(|d| &d.handle))
+        {
+            return Box::pin(async move { Err(err) });
+        }
+
+        let mut streams = vec![stream_id];
+        let mut results = Vec::with_capacity(descriptors.len());
+        let mut resources = Vec::with_capacity(descriptors.len());
+
+        // Since we do a zero-copy read, we can collect bytes before synching the streams.
+        for desc in descriptors {
+            for stream in self.scheduler.streams_to_align(&desc.handle) {
+                if !streams.contains(&stream) {
+                    streams.push(stream);
+                }
+            }
+            // The resource lives in the memory management of the stream that
+            // owns the handle, which is not always the reader's.
+            let stream = self.scheduler.stream(&desc.handle.stream);
+            let result = stream.read_async(desc);
+            results.push(result);
+        }
+
+        self.scheduler.execute_streams(streams);
+
+        // The reader's own errors, on the way out: a launch that failed here
+        // never wrote the buffers either, so the bytes below are stale.
+        if let Err(err) = self.scheduler.stream(&stream_id).flush(stream_id) {
+            return Box::pin(async move { Err(err) });
+        }
+
+        Box::pin(async move {
+            for result in results {
+                match result.await {
+                    Ok(val) => resources.push(val),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            Ok(resources)
+        })
+    }
+
+    /// Today's sync: the stream's work runs and flushes, then the claim check of `handles`.
+    fn sync_now(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<(), ServerError>> {
+        self.scheduler.execute_streams(vec![stream_id]);
+        let stream = self.scheduler.stream(&stream_id);
+        let mut result = stream.flush(stream_id);
+        // The claim check a read would have made, without the read.
+        if result.is_ok() {
+            result = self.scheduler.ensure_written(handles.iter());
+        }
+
+        Box::pin(async move { result })
+    }
+
+    /// Parks a read behind the waiting launches: the device thread stays free for other streams,
+    /// and the caller waits on the answer on its own thread.
+    fn park_read(
+        &mut self,
+        descriptors: Vec<CopyDescriptor>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+        let (answer, waiting) = mpsc::channel();
+        self.park(ParkedWaiter {
+            stream: stream_id,
+            wait: ParkedWait::Read {
+                descriptors,
+                answer,
+            },
+        });
+        Box::pin(parked_answer(waiting, self.device_id))
+    }
+
+    /// Parks a sync behind the waiting launches, as [`park_read`](Self::park_read) does.
+    fn park_sync(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<(), ServerError>> {
+        let (answer, waiting) = mpsc::channel();
+        self.park(ParkedWaiter {
+            stream: stream_id,
+            wait: ParkedWait::Sync { handles, answer },
+        });
+        Box::pin(parked_answer(waiting, self.device_id))
+    }
+
+    fn park(&mut self, waiter: ParkedWaiter) {
+        self.deferrer.park(waiter, Instant::now());
+        self.resolve_when_parked_due();
+    }
+
+    /// Resolves once enough waiters parked, or the first of them waited long enough.
+    fn resolve_when_parked_due(&mut self) {
+        if parked_due(
+            self.deferrer.parked_count(),
+            self.deferrer.parked_for(Instant::now()),
+        ) {
+            self.resolve_pending()
+        }
+    }
+
+    /// Answers a parked waiter as its call would have answered had it not parked. A waiter that
+    /// stopped waiting needs no answer.
+    fn answer(&mut self, waiter: ParkedWaiter) {
+        let stream = waiter.stream;
+        match waiter.wait {
+            ParkedWait::Read {
+                descriptors,
+                answer,
+            } => answer.send(self.read_now(descriptors, stream)).ok(),
+            ParkedWait::Sync { handles, answer } => {
+                answer.send(self.sync_now(handles, stream)).ok()
+            }
+        };
+    }
+
     pub(crate) fn utilities(&self) -> Arc<ServerUtilities> {
         self.utilities.clone()
     }
@@ -509,52 +671,10 @@ impl Server for CpuServer {
         descriptors: Vec<CopyDescriptor>,
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
-        self.resolve_pending();
-        // Buffers another stream wrote are only as good as the work that wrote
-        // them; see `StreamPool::ensure_written`.
-        if let Err(err) = self
-            .scheduler
-            .ensure_written(descriptors.iter().map(|d| &d.handle))
-        {
-            return Box::pin(async move { Err(err) });
+        match self.deferrer.backlog() {
+            Backlog::Empty => self.read_now(descriptors, stream_id),
+            Backlog::Waiting | Backlog::Full => self.park_read(descriptors, stream_id),
         }
-
-        let mut streams = vec![stream_id];
-        let mut results = Vec::with_capacity(descriptors.len());
-        let mut resources = Vec::with_capacity(descriptors.len());
-
-        // Since we do a zero-copy read, we can collect bytes before synching the streams.
-        for desc in descriptors {
-            for stream in self.scheduler.streams_to_align(&desc.handle) {
-                if !streams.contains(&stream) {
-                    streams.push(stream);
-                }
-            }
-            // The resource lives in the memory management of the stream that
-            // owns the handle, which is not always the reader's.
-            let stream = self.scheduler.stream(&desc.handle.stream);
-            let result = stream.read_async(desc);
-            results.push(result);
-        }
-
-        self.scheduler.execute_streams(streams);
-
-        // The reader's own errors, on the way out: a launch that failed here
-        // never wrote the buffers either, so the bytes below are stale.
-        if let Err(err) = self.scheduler.stream(&stream_id).flush(stream_id) {
-            return Box::pin(async move { Err(err) });
-        }
-
-        Box::pin(async move {
-            for result in results {
-                match result.await {
-                    Ok(val) => resources.push(val),
-                    Err(err) => return Err(err.into()),
-                }
-            }
-
-            Ok(resources)
-        })
     }
 
     fn write(&mut self, descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId) {
@@ -696,16 +816,10 @@ impl Server for CpuServer {
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> DynFut<Result<(), ServerError>> {
-        self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
-        let mut result = stream.flush(stream_id);
-        // The claim check a read would have made, without the read.
-        if result.is_ok() {
-            result = self.scheduler.ensure_written(handles.iter());
+        match self.deferrer.backlog() {
+            Backlog::Empty => self.sync_now(handles, stream_id),
+            Backlog::Waiting | Backlog::Full => self.park_sync(handles, stream_id),
         }
-
-        Box::pin(async move { result })
     }
 
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
@@ -745,6 +859,32 @@ impl ServerCommunication for CpuServer {}
 /// issued in, which only a launch running on arrival still has.
 fn deferrable(purpose: LaunchPurpose, override_open: bool) -> bool {
     purpose == LaunchPurpose::Work && !override_open
+}
+
+/// The answer of a parked call: whatever the server sends, asking the device to resolve each
+/// time [`PARK_DELAY`] passes without one, so a lone waiter is never left parked.
+///
+/// Polled on the caller's thread, which it blocks while it waits, as `read_sync` does.
+async fn parked_answer<T: Send + 'static>(
+    waiting: Receiver<DynFut<Result<T, ServerError>>>,
+    device_id: DeviceId,
+) -> Result<T, ServerError> {
+    loop {
+        match waiting.recv_timeout(PARK_DELAY) {
+            Ok(answer) => return answer.await,
+            Err(RecvTimeoutError::Timeout) => DeviceHandle::<CpuServer>::new(device_id)
+                .submit(|server: &mut CpuServer| server.resolve_pending()),
+            Err(RecvTimeoutError::Disconnected) => return Err(server_dropped()),
+        }
+    }
+}
+
+/// What a parked call answers once its server is gone without answering it.
+fn server_dropped() -> ServerError {
+    ServerError::Generic {
+        reason: "the CPU server was dropped while this call waited for its launches".into(),
+        backtrace: BackTrace::capture(),
+    }
 }
 
 pub(crate) fn contiguous_strides(shape: &Shape) -> Strides {
@@ -804,6 +944,19 @@ mod contiguous_strides_tests {
 #[cfg(test)]
 mod deferrable_tests {
     use super::*;
+
+    #[test]
+    fn a_parked_answer_from_a_dropped_server_is_an_error() {
+        let (answer, waiting) = mpsc::channel::<DynFut<Result<(), ServerError>>>();
+        drop(answer);
+
+        let answered = cubecl_environment::future::block_on(parked_answer(
+            waiting,
+            DeviceId::new(u16::MAX, u16::MAX),
+        ));
+
+        assert!(answered.is_err());
+    }
 
     #[test]
     fn deferrable_takes_a_plain_work_launch() {
