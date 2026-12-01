@@ -473,10 +473,7 @@ impl PhysicalAxisMap {
     ///
     /// Where it is `Dynamic`.
     pub fn scale(&self, dimension: Dimension) -> isize {
-        self.terms
-            .iter()
-            .find(|t| t.dimension == dimension)
-            .map_or(0, |t| t.scale.get())
+        Terms(&self.terms).scale_of(dimension)
     }
 }
 
@@ -726,22 +723,22 @@ impl PhysicalAxisMap {
 
     /// How many of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
     pub(crate) fn dynamic_scale_count(&self) -> usize {
-        self.terms.iter().filter(|t| t.scale.is_dynamic()).count()
+        Terms(&self.terms).dynamic_scale_count()
     }
 
     /// Whether any of this dimension's coefficients steps it backward.
     pub(crate) fn has_negative_scale(&self) -> bool {
-        self.terms.iter().any(|t| t.scale.is_negative())
+        Terms(&self.terms).has_negative_scale()
     }
 
     /// Whether any of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
     pub(crate) fn has_dynamic_scale(&self) -> bool {
-        self.terms.iter().any(|t| t.scale.is_dynamic())
+        Terms(&self.terms).has_dynamic_scale()
     }
 
     /// Whether `dimension` addresses this physical axis at all.
     pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
-        self.terms.iter().any(|t| t.dimension == dimension)
+        Terms(&self.terms).addresses(dimension)
     }
 
     /// The one [`Dimension`] this map is the identity of, `None` otherwise.
@@ -802,6 +799,51 @@ impl PhysicalAxisMap {
     /// division.
     pub(crate) fn is_identity(&self, dimension: Dimension) -> bool {
         self.identity_dimension() == Some(dimension)
+    }
+}
+
+/// The terms a physical axis sums, coarsest first, as data: the queries that read them alone.
+#[derive(Clone, Copy, Debug)]
+pub struct Terms<'a>(
+    /// The terms: an Arrival Usage, and a Keyed Usage searched for a dimension's term.
+    pub &'a [DimensionTerm],
+);
+
+impl Terms<'_> {
+    /// `dimension`'s coefficient, `0` where no term reads it.
+    ///
+    /// # Assumptions
+    ///
+    /// The coefficient is `Static`.
+    ///
+    /// # Panics
+    ///
+    /// Where it is `Dynamic`.
+    pub fn scale_of(&self, dimension: Dimension) -> isize {
+        self.0
+            .iter()
+            .find(|t| t.dimension == dimension)
+            .map_or(0, |t| t.scale.get())
+    }
+
+    /// How many coefficients are [`Dynamic`](Scale::Dynamic).
+    pub fn dynamic_scale_count(&self) -> usize {
+        self.0.iter().filter(|t| t.scale.is_dynamic()).count()
+    }
+
+    /// Whether a coefficient steps backward.
+    pub fn has_negative_scale(&self) -> bool {
+        self.0.iter().any(|t| t.scale.is_negative())
+    }
+
+    /// Whether a coefficient is [`Dynamic`](Scale::Dynamic).
+    pub fn has_dynamic_scale(&self) -> bool {
+        self.0.iter().any(|t| t.scale.is_dynamic())
+    }
+
+    /// Whether a term reads `dimension`.
+    pub fn addresses(&self, dimension: Dimension) -> bool {
+        self.0.iter().any(|t| t.dimension == dimension)
     }
 }
 
