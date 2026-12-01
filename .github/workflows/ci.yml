@@ -128,7 +128,9 @@ jobs:
         part: [tile, rest]
         include:
           - part: tile
-            test-args: --target crates --only cubecl-tile
+            # The CPU runtime compiles the kernels of every test thread together, where lavapipe
+            # compiles them one at a time on its device thread.
+            test-args: --target crates --only cubecl-tile --features cubecl/cpu
           - part: rest
             test-args: --exclude cubecl-tile
           - rust: stable
@@ -153,6 +155,13 @@ jobs:
         uses: tracel-ai/github-actions/install-vulkan-sdk@v12
       # --------------------------------------------------------------------------------
       - name: Tests
+        env:
+          # Every test expands and compiles its kernels at launch, which at opt-level 0 is most
+          # of the suite's time. Debug assertions and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
+          # Full debug info at opt-level 1 fills the runner's disk once trybuild builds its own
+          # copy of the dependencies. Line tables still turn on the kernels' own debug info.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: xtask test --ci ${{ matrix.test-args }}
 
   linux-miri-tests:
