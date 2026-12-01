@@ -4,13 +4,13 @@
 use cubecl::prelude::*;
 
 use super::leaf::{Side, deep_load, memory};
-use crate::tile::base::witnessed_space;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
+use crate::tile::navigation::witnessed_space;
 use crate::*;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Descent {
+pub enum Descent {
     /// `acc` holds one fragment or block, or is a memory window: its instruction runs here.
     Here,
     /// `acc` is a grid of fragments and the level below steps the contraction, or one cmma
@@ -32,7 +32,7 @@ impl Descent {
     /// where the target lays out no lane runs to load deeper ones in, so one such fragment under a
     /// level that walks the contraction steps it: run here, it would ask the device for a
     /// fragment as deep as the whole walk.
-    pub(crate) fn of(
+    pub fn of(
         grid: Option<Instruction>,
         fragment: Instruction,
         loads_deep: bool,
@@ -41,27 +41,72 @@ impl Descent {
         rhs: &Space,
     ) -> Self {
         let operands = Space::merge(&[lhs, rhs]);
-        let walks_contraction = |level: &Level| {
-            level
-                .dimensions()
-                .iter()
-                .any(|&dimension| operands.contains(dimension) && !acc.space.contains(dimension))
-        };
-        let below = acc.below();
-        let Some(instruction) = grid else {
-            return match !loads_deep && below.iter().any(walks_contraction) {
-                true => Descent::Steps(fragment),
-                false => Descent::Here,
-            };
-        };
-        let below = below.first().unwrap_or_else(|| {
-            panic!("mma: a grid of fragments contracts at a level with its cells below it")
-        });
-        match walks_contraction(below) {
-            true => Descent::Steps(instruction),
-            false => Descent::Cells(instruction),
+        match grid {
+            None => Self::of_fragment(fragment, loads_deep, acc, &operands),
+            Some(instruction) => Self::of_grid(instruction, acc, &operands),
         }
     }
+}
+
+#[cube]
+impl Descent {
+    /// The leaf contraction `acc += lhs · rhs`, dispatched on the accumulator's form.
+    pub fn contract<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &mut Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+    ) {
+        // A clone holds the same fragments: writes through it land in `acc`.
+        let grid = acc.clone();
+        let descent = Self::of_tile(&grid, lhs, rhs);
+        match comptime!(descent) {
+            Descent::Here => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs),
+            Descent::Steps(instruction) => Self::steps::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
+            Descent::Cells(instruction) => Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
+        }
+    }
+}
+
+impl Descent {
+    /// [`Descent::of`] one fragment of `fragment`: stepped where it cannot load as deep as a
+    /// level below `acc` walks the contraction.
+    fn of_fragment(
+        fragment: Instruction,
+        loads_deep: bool,
+        acc: &Placement,
+        operands: &Space,
+    ) -> Self {
+        let walked = acc
+            .below()
+            .iter()
+            .any(|level| walks_contraction(level, acc, operands));
+        if !loads_deep && walked {
+            Descent::Steps(fragment)
+        } else {
+            Descent::Here
+        }
+    }
+
+    /// [`Descent::of`] a grid contracting through `instruction`, from the level right below `acc`.
+    fn of_grid(instruction: Instruction, acc: &Placement, operands: &Space) -> Self {
+        let below = acc.below().first().unwrap_or_else(|| {
+            panic!("mma: a grid of fragments contracts at a level with its cells below it")
+        });
+        if walks_contraction(below, acc, operands) {
+            Descent::Steps(instruction)
+        } else {
+            Descent::Cells(instruction)
+        }
+    }
+}
+
+/// Whether `level` steps a dimension of `operands` that the accumulator placed at `acc` lacks: a
+/// dimension of the contraction.
+fn walks_contraction(level: &Level, acc: &Placement, operands: &Space) -> bool {
+    level
+        .dimensions()
+        .iter()
+        .any(|&dimension| operands.contains(dimension) && !acc.space.contains(dimension))
 }
 
 /// Whether one fragment of `fragment` takes factors of `element` deeper than its instruction
@@ -97,32 +142,11 @@ fn steps_contraction_only(acc: &Placement) -> bool {
 impl Descent {
     /// The descent a contraction into `acc` takes.
     pub(crate) fn of_tile(acc: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(Descent) {
-        match &acc.kind {
+        match &acc.kind() {
             TileKind::PlanePartition(p) => {
-                let grid = p.grid();
-                let fragment = p.frags.index(0usize).instruction();
-                let loads_deep = fragment_loads_deep(fragment, lhs.element);
-                comptime!(Descent::of(
-                    grid,
-                    fragment,
-                    loads_deep,
-                    &acc.place,
-                    &lhs.place.space,
-                    &rhs.place.space
-                ))
+                Self::of_fragments(acc, lhs, rhs, p.grid(), p.fragment_instruction())
             }
-            TileKind::PlaneTile(t) => {
-                let fragment = t.instruction();
-                let loads_deep = fragment_loads_deep(fragment, lhs.element);
-                comptime!(Descent::of(
-                    None,
-                    fragment,
-                    loads_deep,
-                    &acc.place,
-                    &lhs.place.space,
-                    &rhs.place.space
-                ))
-            }
+            TileKind::PlaneTile(t) => Self::of_fragments(acc, lhs, rhs, None, t.instruction()),
             TileKind::Memory(_)
             | TileKind::TmaGmem(_)
             | TileKind::Procedural(_)
@@ -130,20 +154,24 @@ impl Descent {
         }
     }
 
-    /// The leaf contraction `acc += lhs · rhs`, dispatched on the accumulator's form.
-    pub(crate) fn contract<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
-        acc: &mut Tile,
+    /// [`Descent::of`] an accumulator of fragments of `fragment`, a grid contracting through
+    /// `grid`'s instruction or `None` where it holds one.
+    fn of_fragments(
+        acc: &Tile,
         lhs: &Tile,
         rhs: &Tile,
-    ) {
-        // A clone holds the same fragments: writes through it land in `acc`.
-        let grid = acc.clone();
-        let descent = Self::of_tile(&grid, lhs, rhs);
-        match comptime!(descent) {
-            Descent::Here => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs),
-            Descent::Steps(instruction) => Self::steps::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
-            Descent::Cells(instruction) => Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
-        }
+        #[comptime] grid: Option<Instruction>,
+        #[comptime] fragment: Instruction,
+    ) -> comptime_type!(Descent) {
+        let loads_deep = fragment_loads_deep(fragment, lhs.element());
+        comptime!(Descent::of(
+            grid,
+            fragment,
+            loads_deep,
+            &acc.placement(),
+            &lhs.placement().space,
+            &rhs.placement().space
+        ))
     }
 
     /// [`Descent::Steps`]: each region of the level below, walked over the whole contraction's box
@@ -158,25 +186,25 @@ impl Descent {
         rhs: &Tile,
         #[comptime] instruction: Instruction,
     ) {
-        let out = comptime!(acc.place.space.clone());
+        let out = comptime!(acc.placement().space.clone());
         let lhs = lhs.landed_for::<Lhs>(comptime!(Side::Lhs), &out, instruction);
         let rhs = rhs.landed_for::<Rhs>(comptime!(Side::Rhs), &out, instruction);
         let operands = comptime!(Space::merge(&[
-            &acc.place.space,
-            &lhs.place.space,
-            &rhs.place.space
+            &acc.placement().space,
+            &lhs.placement().space,
+            &rhs.placement().space
         ]));
         let space = witnessed_space(&operands, acc, &lhs, &rhs);
         let walk = Region::rooted(
             &space,
-            comptime!(acc.place.levels.clone()),
-            comptime!(acc.place.depth),
+            comptime!(acc.placement().levels.clone()),
+            comptime!(acc.placement().depth),
         )
         .walk();
         // A level that steps the contraction alone, over operands in memory, only offsets their
         // windows and never picks a fragment of the sum: one rolled loop, so a deep walk is not
         // expanded step by step.
-        let contraction_only = comptime!(steps_contraction_only(&acc.place));
+        let contraction_only = comptime!(steps_contraction_only(&acc.placement()));
         let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
         let walk = if comptime!(contraction_only && lhs_memory && rhs_memory) {
             walk
@@ -214,30 +242,48 @@ impl Descent {
     /// [`Descent::Here`]: `acc += lhs · rhs` into the one fragment or block `acc` holds, or the
     /// memory window it is.
     fn here<E: Numeric, Lhs: Numeric, Rhs: Numeric>(acc: &mut Tile, lhs: &Tile, rhs: &Tile) {
-        let space = comptime!(acc.place.space.clone());
-        let tile_kind = &mut acc.kind;
+        let space = comptime!(acc.placement().space.clone());
+        let tile_kind = acc.kind_mut();
         match tile_kind {
             TileKind::PlaneTile(t) => t.mma::<E, Lhs, Rhs>(lhs, rhs, &space),
             TileKind::PlanePartition(p) => {
-                let mut t = p.at(0usize, 0usize);
-                t.mma::<E, Lhs, Rhs>(lhs, rhs, &space)
+                Self::contract_first_fragment::<E, Lhs, Rhs>(&*p, lhs, rhs, &space)
             }
-            TileKind::Memory(g) => {
-                let contraction = g.stated_contraction();
-                memory::contract::<E, Lhs, Rhs>(
-                    g,
-                    lhs,
-                    rhs,
-                    &space,
-                    contraction.matmul,
-                    contraction.semiring,
-                )
-            }
+            TileKind::Memory(g) => Self::contract_window::<E, Lhs, Rhs>(g, lhs, rhs, &space),
             TileKind::TmaGmem(_) => panic!("mma: a tma source is not an accumulator sink"),
             TileKind::Procedural(_) | TileKind::Lines(_) => {
                 panic!("mma: a procedural tile and the plane's units are not an accumulator sink")
             }
         }
+    }
+
+    /// [`Descent::Here`] into the one fragment the grid `p` holds.
+    fn contract_first_fragment<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        p: &PlanePartition,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] space: &Space,
+    ) {
+        let mut t = p.at(0usize, 0usize);
+        t.mma::<E, Lhs, Rhs>(lhs, rhs, space)
+    }
+
+    /// [`Descent::Here`] into the memory window `g`, contracted as it states.
+    fn contract_window<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        g: &mut Memory,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] space: &Space,
+    ) {
+        let contraction = g.stated_contraction();
+        memory::contract::<E, Lhs, Rhs>(
+            g,
+            lhs,
+            rhs,
+            space,
+            contraction.matmul,
+            contraction.semiring,
+        )
     }
 }
 

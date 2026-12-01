@@ -217,9 +217,10 @@ impl Row {
 
     /// `dimension`'s extent, or the mark a dynamic one prints as.
     fn extent(space: &Space, dimension: Dimension) -> String {
-        match space.is_dynamic(dimension) {
-            true => "?".to_string(),
-            false => space.extent(dimension).to_string(),
+        if space.is_dynamic(dimension) {
+            "?".to_string()
+        } else {
+            space.extent(dimension).to_string()
         }
     }
 }

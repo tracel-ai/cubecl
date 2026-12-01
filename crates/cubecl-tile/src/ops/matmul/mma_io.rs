@@ -31,7 +31,7 @@ pub enum KeyOrder {
 
 /// The vectors a lane holds its cells of one operand of a call in.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
-pub(crate) struct LaneVectors {
+pub struct LaneVectors {
     pub width: usize,
     pub count: usize,
 }
@@ -44,21 +44,21 @@ impl KeyOrder {
     /// vectors of one row side by side: the `mma.sync` layouts', two accumulator vectors a lane
     /// beside four `A` vectors. `None` for any other.
     pub(crate) fn rereading(bytes: usize, acc: LaneVectors, a: LaneVectors) -> Option<Self> {
-        match (
-            bytes,
-            a.width.is_multiple_of(acc.width),
-            a.width / acc.width,
-        ) {
-            (2, true, _) | (1, true, 1) => Some(KeyOrder::AsLaid),
-            (1, true, 2) if (acc.count, a.count) == (2, 4) => Some(KeyOrder::AccumulatorRun),
+        match (bytes, a.width / acc.width, a.width % acc.width) {
+            (2, _, 0) | (1, 1, 0) => Some(KeyOrder::AsLaid),
+            (1, 2, 0) if (acc.count, a.count) == (2, 4) => Some(KeyOrder::AccumulatorRun),
             _ => None,
         }
     }
 }
 
+/// How a fragment's units move it between memory and their registers.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum LoadMethod {
+    /// Each unit reads or writes the values it holds itself.
     Manual,
+    /// The plane moves the fragment together with `ldmatrix`, each unit naming the rows it
+    /// fetches for the others.
     LoadMatrix,
 }
 

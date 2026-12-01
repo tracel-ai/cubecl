@@ -46,10 +46,13 @@ mod statement;
 ///   testing.
 /// * `harness` - generates a `harness` function that runs the function on a single unit of a
 ///   runtime and returns its result to the host, so a test can call `f::harness::<R>(..)` instead
-///   of writing a kernel, buffers and a read back by hand. Every parameter must be a scalar, a
-///   slice or array of scalars, a comptime scalar or a cube type that derives `CubeHarness`, and
-///   the function must return them or a tuple of them, or nothing when it writes into a mutable
-///   slice. The harness is gated:
+///   of writing a kernel, buffers and a read back by hand. Every parameter must be a scalar
+///   (`bool`, `usize` and `isize` included), a slice or array of scalars, a comptime value, a cube
+///   type that derives `CubeHarness` or implements `HarnessInput`, or a tuple of scalars and cube
+///   types. The function must return scalars (`bool` and `usize` included, not `isize`), arrays or
+///   vectors of them, cube types that derive `CubeHarness`, or a tuple of them, or nothing when
+///   it writes into a mutable slice. A comptime value must be `Eq` and `Hash`, since it is part of
+///   the kernel's identity. The harness is gated:
 ///   * `harness` - same as `harness(cfg(test))`
 ///   * `harness(cfg(<predicate>))` - compiled under `#[cfg(<predicate>)]`. The predicate is
 ///     evaluated in the crate using the macro, so `feature = "..."` names one of its features.
@@ -179,7 +182,9 @@ pub fn module_derive_cube_type(input: TokenStream) -> TokenStream {
 
 /// Derive macro to let a cube type cross between the host and a cube
 /// function's `harness`, as an input or an output. The type must also derive
-/// `CubeType` and `CubeLaunch`.
+/// `CubeType` and `CubeLaunch`. Its fields may be scalars, `bool` and `usize`
+/// included, and other cube types deriving `CubeHarness`. As an input it is its
+/// own `HarnessInput` carrier.
 ///
 /// Its impls are gated like a harness, by `cfg(test)` unless another gate is
 /// given with `#[cube(harness(cfg(<predicate>)))]` or `#[cube(harness(always))]`.

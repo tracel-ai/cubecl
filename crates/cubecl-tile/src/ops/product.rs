@@ -3,74 +3,69 @@
 
 use cubecl::prelude::*;
 
-use cubecl_std::tensor::layout::CoordsDyn;
+use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
 use crate::ops::contraction::{AccCoords, resolve_nd_coords};
 use crate::*;
 
 #[cube]
-impl Tile {
-    /// `dst = a ⊗ b`, elementwise over the destination's box.
-    pub fn product(&mut self, a: &Tile, b: &Tile) {
-        a.refuse_factor("Tile::product");
-        b.refuse_factor("Tile::product");
-        let define!(Served) = self.element;
-        let define!(Lhs) = a.read_element();
-        let define!(Rhs) = b.read_element();
-        self.mul_from::<Served, Lhs, Rhs>(a, b)
-    }
+pub fn product(this: &mut Tile, a: &Tile, b: &Tile) {
+    a.refuse_factor("Tile::product");
+    b.refuse_factor("Tile::product");
+    let define!(Served) = this.element();
+    let define!(Lhs) = a.read_element();
+    let define!(Rhs) = b.read_element();
+    mul_from::<Served, Lhs, Rhs>(this, a, b)
+}
 
-    /// The transport: every unit of the cube strides the destination's groups.
-    fn mul_from<D: Numeric, A: Numeric, B: Numeric>(&mut self, a: &Tile, b: &Tile) {
-        let space = comptime!(self.place.space.clone());
-        let width = self.vector_size();
-        let per_read = b.vector_size();
-        let split = comptime!(GroupWalk::of(&space, &b.place.space, width, per_read));
-        let size!(W) = width;
-        let size!(F) = per_read;
-        let a_reader = a.nd_split::<A, W>();
-        let b_reader = b.nd_split::<B, F>();
+/// The transport: every unit of the cube strides the destination's groups.
+#[cube]
+fn mul_from<D: Numeric, A: Numeric, B: Numeric>(this: &mut Tile, a: &Tile, b: &Tile) {
+    let space = comptime!(this.placement().space.clone());
+    let width = this.vector_size();
+    let per_read = b.vector_size();
+    let split = comptime!(GroupWalk::of(&space, &b.placement().space, width, per_read));
+    let size!(W) = width;
+    let size!(F) = per_read;
+    let a_reader = a.nd_split::<A, W>();
+    let b_reader = b.nd_split::<B, F>();
 
-        let a_step_at = comptime!(a.place.space.position(split.dimension));
-        let extents = Coords::constant(split.groups.clone());
-        let total = split.groups.iter().product::<usize>();
+    let extents = Coords::constant(split.groups.clone());
+    let total = split.groups.iter().product::<usize>();
 
-        let mut dst = self.nd_mut::<D, W>();
-        let workers = CUBE_DIM as usize;
-        let mut i = UNIT_POS as usize;
-        while i < total {
-            let group = group_line(&extents.unravel(i.cast::<u32>()), split.clone());
-            let (a_base, b_base) = bases(
-                &group,
-                &space,
-                &a.place.space,
-                &b.place.space,
-                width,
-                per_read,
-            );
+    let mut dst = this.nd_mut::<D, W>();
+    let workers = CUBE_DIM as usize;
+    let mut i = UNIT_POS as usize;
+    while i < total {
+        let group = group_line(&extents.unravel(i.cast::<u32>()), split.clone());
+        let (a_base, b_base) = bases(
+            &group,
+            &space,
+            &a.placement().space,
+            &b.placement().space,
+            width,
+            per_read,
+        );
 
-            // The step is a unit of `b`'s read, so its address is the group's.
-            let scales = b_reader
-                .view
-                .read(b_reader.map.anchor(b_base, comptime!(Vec::new())));
-            // `a`'s address moves with the step: its map is evaluated once here, each step an
-            // addition.
-            let moving = comptime!(vec![split.dimension]);
-            let a_anchor = a_reader.map.anchor(a_base.clone(), moving.clone());
+        // The step is a unit of `b`'s read, so its address is the group's.
+        let scales = b_reader.view.read(b_reader.map.to_source_pos(b_base));
+        // `a`'s address moves with the step: its map is evaluated once here, and each step
+        // walks `f` coordinates on from it.
+        let walk = comptime!(WalkUnits::along(split.dimension, 1));
+        let a_anchor = a_reader.map.anchor(a_base, &walk);
 
-            #[unroll]
-            for f in 0..split.per_read {
-                let value = a_reader.view.read(a_reader.map.advance(
-                    &a_anchor,
-                    stepped(&a_base, comptime!(a_step_at), f),
-                    moving.clone(),
-                ));
-                let left = Vector::<D, W>::cast_from(value);
-                let right = Vector::<D, W>::cast_from(scales.extract(f));
-                dst.write(stepped(&group, split.at, f), left * right);
-            }
-            i += workers;
+        #[unroll]
+        for f in 0..split.per_read {
+            let value = a_reader.view.read(a_reader.map.advance(
+                &a_anchor,
+                &Coords::constant(comptime!(vec![f])),
+                &walk,
+            ));
+            let left = Vector::<D, W>::cast_from(value);
+            let right = Vector::<D, W>::cast_from(scales.extract(f));
+            dst.write(stepped(&group, split.at, f), left * right);
         }
+        i += workers;
     }
 }
 
@@ -79,13 +74,13 @@ impl Tile {
 #[derive(Clone, Debug)]
 struct GroupWalk {
     /// The dimension a read's values step: the one the broadcast operand's own lines run along.
-    dimension: Dimension,
+    pub dimension: Dimension,
     /// Its position in the destination's box.
-    at: usize,
+    pub at: usize,
     /// Values one read of that operand serves.
-    per_read: usize,
+    pub per_read: usize,
     /// The destination's box in lines, cut at [`at`](Self::at) into groups of one read.
-    groups: Vec<usize>,
+    pub groups: Vec<usize>,
 }
 
 impl GroupWalk {
@@ -121,9 +116,10 @@ fn group_line(at: &Coords<u32>, #[comptime] split: GroupWalk) -> CoordsDyn {
     let mut out = CoordsDyn::new();
     #[unroll]
     for p in 0..split.groups.len() {
-        let coord = match p == split.at {
-            true => at.at(p).times(comptime!(split.per_read as u32)),
-            false => at.at(p),
+        let coord = if p == split.at {
+            at.at(p).times(comptime!(split.per_read as u32))
+        } else {
+            at.at(p)
         };
         out.push(coord);
     }
@@ -143,9 +139,10 @@ fn bases(
     let mut cells = Coords::<u32>::new();
     #[unroll]
     for p in 0..dst.rank() {
-        cells.push(group[p].times(comptime!(match p == dst.rank() - 1 {
-            true => width as u32,
-            false => 1u32,
+        cells.push(group[p].times(comptime!(if p == dst.rank() - 1 {
+            width as u32
+        } else {
+            1u32
         })));
     }
     let empty = Coords::<u32>::new();
@@ -170,9 +167,10 @@ fn stepped(base: &CoordsDyn, #[comptime] at: usize, #[comptime] f: usize) -> Coo
     let mut out = CoordsDyn::new();
     #[unroll]
     for p in 0..comptime!(base.len()) {
-        let coord = match p == at {
-            true => base[p] + comptime!(f as u32),
-            false => base[p],
+        let coord = if p == at {
+            base[p] + comptime!(f as u32)
+        } else {
+            base[p]
         };
         out.push(coord);
     }

@@ -24,7 +24,6 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::layout::split;
 use cubecl_tile::stage::{Prefetch, RowChunks, UnitRead};
 use cubecl_tile::*;
 use half::f16;
@@ -2317,15 +2316,18 @@ enum TileScales {
     Ue4m3,
     /// `ue8m0` bytes, four to a word: what MXFP4 carries, a power of two each.
     Ue8m0,
+    /// `ue8m0` bytes stored plain, a byte each: MXFP4's scales where a word of them would span
+    /// more steps than a stage holds.
+    Ue8m0Plain,
 }
 
 impl TileScales {
-    /// Whether these scales are packed words, which a decoding fill holds as stored across a
-    /// contraction.
-    fn in_words(self) -> bool {
+    /// Whether a decoding fill holds these scales as stored across a contraction: packed words,
+    /// or plain bytes held one to a word.
+    fn held_as_stored(self) -> bool {
         match self {
             TileScales::F32 => false,
-            TileScales::Ue4m3 | TileScales::Ue8m0 => true,
+            TileScales::Ue4m3 | TileScales::Ue8m0 | TileScales::Ue8m0Plain => true,
         }
     }
 }
@@ -2448,7 +2450,10 @@ impl TileOrdered {
             .gathered(
                 Projection::axes()
                     .axis(M)
-                    .axis(split(&[(KB, self.k_tiles), (KI, self.tile)]))
+                    .axis(PhysicalAxisMap::split(&[
+                        (KB, self.k_tiles),
+                        (KI, self.tile),
+                    ]))
                     .build(),
             )
             .vectorize(32 / Self::FIELD.size_bits())
@@ -2537,6 +2542,25 @@ impl TileOrdered {
                     .build()
                     .unwrap()
             }
+            TileScales::Ue8m0Plain => {
+                let ue8m0 = ElemType::Float(cubecl::ir::FloatKind::UE8M0);
+                let bytes: Vec<u8> = self
+                    .s
+                    .iter()
+                    .map(|&v| (v.log2().round() as i32 + 127) as u8)
+                    .collect();
+                let s_t = TensorHandle::new_contiguous(
+                    shape.clone(),
+                    client.create(Bytes::from_elems(bytes)),
+                    ue8m0,
+                );
+                launcher
+                    .arg(s_t.binding(), ue8m0)
+                    .gathered(dimensions)
+                    .vectorize(served)
+                    .build()
+                    .unwrap()
+            }
             TileScales::Ue4m3 | TileScales::Ue8m0 => {
                 let per_word = 4;
                 let byte = |v: f32| match scales {
@@ -2581,7 +2605,10 @@ impl TileOrdered {
             .gathered(
                 Projection::axes()
                     .axis(M)
-                    .axis(split(&[(NB, self.n_tiles), (NI, self.tile)]))
+                    .axis(PhysicalAxisMap::split(&[
+                        (NB, self.n_tiles),
+                        (NI, self.tile),
+                    ]))
                     .build(),
             )
             .build()
@@ -3204,11 +3231,11 @@ fn check_staged_stepped_over(
     let rows = plane_rows * planes.rows;
     let w = TileOrdered::new(rows, n_tiles, k_tiles);
     let w = match scales {
-        TileScales::Ue8m0 => w.under_powers_of_two(),
+        TileScales::Ue8m0 | TileScales::Ue8m0Plain => w.under_powers_of_two(),
         TileScales::F32 | TileScales::Ue4m3 => w,
     };
     let in_registers = match (unpacked, prefetch) {
-        (Unpacked::ByTheFill, Prefetch::InRegisters) => Some(scales.in_words()),
+        (Unpacked::ByTheFill, Prefetch::InRegisters) => Some(scales.held_as_stored()),
         _ => None,
     };
     let client = cubecl::test_device().client();
@@ -3266,6 +3293,20 @@ fn check_staged_stepped_over(
 fn a_stage_decoded_out_of_registers_under_e8m0_scales_contracts_as_its_values() {
     check_staged_stepped(
         TileScales::Ue8m0,
+        f16::elem_type_native(),
+        PlaneGrid::ONE,
+        Unpacked::ByTheFill,
+        StagesHeld::Strided,
+        Prefetch::InRegisters,
+    );
+}
+
+/// MXFP4's `ue8m0` block scales stored plain, a byte each, are held one to a word: the fill holds
+/// them across the contraction and decodes at the store, as it does packed ones.
+#[test]
+fn a_stage_decoded_out_of_registers_under_plain_e8m0_scales_contracts_as_its_values() {
+    check_staged_stepped(
+        TileScales::Ue8m0Plain,
         f16::elem_type_native(),
         PlaneGrid::ONE,
         Unpacked::ByTheFill,

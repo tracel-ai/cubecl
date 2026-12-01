@@ -10,7 +10,6 @@
 use core::{
     cell::{Cell, Ref},
     fmt,
-    ops::Deref,
 };
 
 use alloc::{format, rc::Rc};
@@ -32,7 +31,6 @@ use cubecl_ir::{
     rewrite::WALKCONFIG_ANY,
 };
 use derive_more::{Deref, DerefMut};
-use derive_new::new;
 use hi_sparse_bitset::ops;
 use itertools::Itertools;
 use pliron::{
@@ -46,7 +44,7 @@ use smallvec::SmallVec;
 use crate::{
     BitSetExt, BitsetLatticeExt, SparseBitSet,
     analyses::{
-        MaybeUninitBitset,
+        LazyBitSet, MaybeUninitBitset,
         dataflow_solver::{
             DataflowAnalysis, ProgramPoint, SmallPtrVec, SolverConfig,
             dead_code::{Executable, PredecessorState, is_block_live},
@@ -54,7 +52,7 @@ use crate::{
                 DenseBackwardDataflowAnalysis, DenseForwardDataflowAnalysis, DenseLattice,
                 LatticeValue,
             },
-            speculatability::{NotSpeculatable, SpeculatableBackward},
+            speculatability::{NotSpeculatable, SpeculatableAnalysis, SpeculatableBackward},
             value_dependents::{DependentsLattice, ValueDependentsAnalysis},
             value_numbering::{ValueNumberLattice, ValueNumberingAnalysis},
             value_uniformity::{DynamicUniformityAnalysis, DynamicUniformityLattice},
@@ -101,14 +99,13 @@ pub fn compute_lcm_analyses(
     solver.load(ValueNumberingAnalysis::default());
     solver.initialize_and_run(ctx, op)?;
 
-    solver.load(ComputesAnalysis);
     solver.load(ValueDependentsAnalysis::default());
     solver.initialize_filtered_and_run(ctx, op, |analysis| {
-        analysis.is::<ComputesAnalysis>() || analysis.is::<ValueDependentsAnalysis>()
+        analysis.is::<ValueDependentsAnalysis>()
     })?;
 
     let finished_analyses = solver.loaded_analyses().to_vec();
-    let memory_kill_sets = collect_memory_kill_sets(ctx, &solver, op);
+    let memory_kill_sets = Rc::new(collect_memory_kill_sets(ctx, &solver, op));
 
     let should_init =
         |analysis: &dyn DataflowAnalysis| !finished_analyses.contains(&analysis.type_id());
@@ -121,7 +118,7 @@ pub fn compute_lcm_analyses(
     }
 
     solver.load(AvailableAnalysis::default());
-    solver.load(AnticipatedBackwards::new(memory_kill_sets.clone()));
+    solver.load(AnticipatedBackwards::new(Rc::clone(&memory_kill_sets)));
     solver.initialize_filtered_and_run(ctx, op, should_init)?;
 
     if mode == AnticipatedMode::Speculative {
@@ -145,7 +142,33 @@ pub fn compute_lcm_analyses(
         }
     }
 
+    release_anticipation(&mut solver);
     Ok(solver)
+}
+
+/// Drops the analyses and states only anticipation reads, keeping the anticipated sets.
+///
+/// Nothing the insertion phase changes is read by anticipation, so it never runs again. Unloading
+/// it also keeps a later visit from reading the cleared dependents as empty kill sets.
+fn release_anticipation(solver: &mut DataflowSolver) {
+    solver.unload::<AnticipatedAnalysis>();
+    solver.unload::<ValueDependentsAnalysis>();
+    solver.unload::<SpeculatableAnalysis>();
+    solver.unload::<DynamicUniformityAnalysis>();
+    solver.clear_states_of_type::<DependentsLattice>();
+    solver.clear_states_of_type::<SpeculativelyAnticipated>();
+    solver.clear_states_of_type::<NotSpeculatable>();
+    solver.clear_states_of_type::<DynamicUniformityLattice>();
+}
+
+/// Drops the analyses and states only the insertion phase reads, keeping the available sets, the
+/// value numbers and liveness that placing leaders reads.
+pub fn release_insertion(solver: &mut DataflowSolver) {
+    solver.unload::<InsertedAnalysis>();
+    solver.unload::<SparseInsertedAnalysis>();
+    solver.clear_states_of_type::<Anticipated>();
+    solver.clear_states_of_type::<Inserted>();
+    solver.clear_states_of_type::<DenseLattice<ComputedOnImmediateEdge>>();
 }
 
 pub fn compute_pruned_insertion_points(
@@ -180,7 +203,7 @@ pub fn compute_pruned_insertion_points(
     let inserted = solver.states_of_type::<Inserted>();
     for inserted in inserted {
         let point = inserted.deref().anchor();
-        let mut inserted = inserted.deref().value().0.clone();
+        let mut inserted = inserted.deref().value().0.to_set();
         // Clean up inserts that were later made redundant
         if let Some(op) = point.prev_op(ctx)
             && let Some(avail) = solver.lookup_state::<Available>(ProgramPoint::before_op(ctx, op))
@@ -194,89 +217,32 @@ pub fn compute_pruned_insertion_points(
     Ok(out)
 }
 
-#[derive(Deref, DerefMut, PartialEq, Eq, Default)]
-pub struct ComputesSet(pub SparseBitSet);
-
-impl Printable for ComputesSet {
-    fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let set = self.0.iter().map(|i| format!("e{i}")).join(", ");
-        write!(f, "Computes({{{}}})", set)
+/// The value numbers of `op`'s results, or `None` when its block is dead or one of its results has
+/// no number.
+///
+/// Value numbering and dead code have converged before this is read, so readers register no
+/// dependency on them.
+pub fn values_computed_by(
+    solver: &DataflowSolver,
+    ctx: &Context,
+    op: Ptr<Operation>,
+) -> Option<SparseBitSet> {
+    let block_is_live = op.deref(ctx).get_parent_block().is_none_or(|block| {
+        solver
+            .lookup_state::<Executable>(block.into())
+            .is_some_and(|executable| executable.deref().is_live())
+    });
+    if !block_is_live {
+        return None;
     }
-}
-
-impl LatticeValue for ComputesSet {
-    fn join(&mut self, rhs: &Self) -> ChangeResult {
-        self.0.unite_changed(&rhs.0)
-    }
-
-    fn meet(&mut self, rhs: &Self) -> ChangeResult {
-        self.0.unite_changed(&rhs.0)
-    }
-}
-
-pub type Computes = DenseLattice<ComputesSet>;
-
-#[derive(new, Default)]
-pub struct ComputesAnalysis;
-
-impl ComputesAnalysis {
-    fn update_op(
-        &self,
-        solver: &DataflowSolver,
-        ctx: &Context,
-        point: ProgramPoint,
-        op: Ptr<Operation>,
-    ) {
-        let mut values = SparseBitSet::new();
-        for res in op.deref(ctx).results() {
-            let value = solver.get_or_create_for::<Self, ValueNumberLattice>(point, res);
-            match value.deref().value().value() {
-                Some(value) => values.insert(value as usize),
-                None => return,
-            }
-        }
-        let computes_lattice = solver.get_or_create_mut::<Computes>(point);
-
-        solver.update_state(ctx, &computes_lattice, |it| it.meet(&ComputesSet(values)));
-    }
-}
-
-impl DataflowAnalysis for ComputesAnalysis {
-    fn on_load(&self, solver: &mut DataflowSolver) {
-        solver.ensure_loaded(ValueNumberingAnalysis::default);
-    }
-
-    fn initialize(
-        &mut self,
-        solver: &DataflowSolver,
-        ctx: &Context,
-        root: Ptr<Operation>,
-    ) -> Result<()> {
-        walk_op(
-            ctx,
-            &mut (self, solver),
-            &WALKCONFIG_ANY,
-            root,
-            |ctx, (this, solver), node| {
-                let IRNode::Operation(op) = node else {
-                    return;
-                };
-                let point = ProgramPoint::after_op(ctx, op);
-                if !is_block_live::<Self>(solver, point) {
-                    return;
-                }
-                this.update_op(solver, ctx, point, op);
-            },
-        );
-        Ok(())
-    }
-
-    fn visit(&self, solver: &DataflowSolver, ctx: &Context, point: ProgramPoint) -> Result<()> {
-        if let Some(op) = point.prev_op(ctx) {
-            self.update_op(solver, ctx, point, op);
-        }
-        Ok(())
-    }
+    op.deref(ctx)
+        .results()
+        .map(|result| {
+            let number = solver.lookup_state::<ValueNumberLattice>(result)?;
+            let number = number.deref().value().value()?;
+            Some(number as usize)
+        })
+        .collect()
 }
 
 #[derive(Deref, DerefMut, PartialEq, Eq, Default)]
@@ -327,7 +293,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
     type LatticeValue = AvailableSet;
 
     fn on_load(&self, solver: &mut DataflowSolver) {
-        solver.ensure_loaded(ComputesAnalysis::new);
+        solver.ensure_loaded(ValueNumberingAnalysis::default);
     }
 
     fn visit_operation(
@@ -339,7 +305,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
         after: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()> {
         let point = ProgramPoint::after_op(ctx, op);
-        let computes = solver.get_or_create_for::<AvailableAnalysis, Computes>(point, point);
+        let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
         let inserted = solver.get_or_create_for::<AvailableAnalysis, Inserted>(point, point);
 
         if after == before {
@@ -352,11 +318,14 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
             return Ok(());
         };
 
-        let union = before
-            .union(&computes.deref().value().0)
-            .union(&inserted.deref().value().0)
-            .into();
-        solver.update_state(ctx, after, |it| it.join(&AvailableSet(union)));
+        let union = inserted
+            .deref()
+            .value()
+            .0
+            .added_to(before.union(&computes).into());
+        solver.update_state(ctx, after, |it| {
+            it.join(&AvailableSet(MaybeUninitBitset::Initialized(union)))
+        });
         Ok(())
     }
 
@@ -382,7 +351,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
             if let Some(callable) = parent_op.cast::<dyn CallableOpInterface>(ctx)
                 && callable.callable_region(ctx) == Some(parent_region)
             {
-                let callsites = solver.get_or_create_for::<Self, PredecessorState>(
+                let callsites = solver.get_or_create_for::<AvailableAnalysis, PredecessorState>(
                     point,
                     ProgramPoint::after_op(ctx, parent_op),
                 );
@@ -392,14 +361,9 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
                 }
             }
 
-            let computes = solver.get_or_create_for::<AvailableAnalysis, Computes>(point, point);
+            // No op computes anything before a block's first op.
             let inserted = solver.get_or_create_for::<AvailableAnalysis, Inserted>(point, point);
-            let mut init = computes
-                .deref()
-                .value()
-                .0
-                .union(&inserted.deref().value().0)
-                .into();
+            let mut init = inserted.deref().value().0.to_set();
             Self::extend_from_values(solver, point, &mut init, block.deref(ctx).arguments());
             let available = this.get_lattice_mut(solver, point);
             solver.update_state(ctx, &available, |it| {
@@ -474,14 +438,19 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
             };
 
             let point = predecessor.deref().anchor();
-            let computes = solver.get_or_create_for::<AvailableAnalysis, Computes>(point, point);
+            let computes = point
+                .prev_op(ctx)
+                .and_then(|op| values_computed_by(solver, ctx, op))
+                .unwrap_or_default();
             let inserted = solver.get_or_create_for::<AvailableAnalysis, Inserted>(point, point);
-            let union = pred
-                .union(&computes.deref().value().0)
-                .union(&inserted.deref().value().0)
-                .union(&extra)
-                .into();
-            solver.update_state(ctx, after, |it| it.join(&AvailableSet(union)));
+            let union = inserted
+                .deref()
+                .value()
+                .0
+                .added_to(pred.union(&computes).union(&extra).into());
+            solver.update_state(ctx, after, |it| {
+                it.join(&AvailableSet(MaybeUninitBitset::Initialized(union)))
+            });
         }
     }
 
@@ -549,8 +518,8 @@ pub(crate) fn collect_memory_kill_sets(
     root: Ptr<Operation>,
 ) -> HMap<MemoryValue, SparseBitSet> {
     solver
-        .require_loaded::<ComputesAnalysis>()
-        .expect("Missing `Computes` state");
+        .require_loaded::<ValueNumberingAnalysis>()
+        .expect("Missing value numbers");
     solver
         .require_loaded::<ValueDependentsAnalysis>()
         .expect("Missing `Dependents` state");
@@ -576,8 +545,7 @@ pub(crate) fn collect_memory_kill_sets(
                 return;
             };
             let current = out.get(&mem_val);
-            let Some(computes) = solver.lookup_state::<Computes>(ProgramPoint::after_op(ctx, op))
-            else {
+            let Some(computes) = values_computed_by(solver, ctx, op) else {
                 return;
             };
 
@@ -615,11 +583,11 @@ pub(super) fn collect_expression_dependents(solver: &DataflowSolver) -> HMap<u64
 
 fn op_transitive_kill_set(
     solver: &DataflowSolver,
-    computes: &ReadRef<Computes>,
+    computes: &SparseBitSet,
     values: impl Iterator<Item = Value>,
 ) -> SparseBitSet {
     let mut res = values_transitive_kill_set(solver, values);
-    res.unite(&computes.deref().value().0);
+    res.unite(computes);
     res
 }
 
@@ -677,11 +645,11 @@ pub type Anticipated = DenseLattice<AnticipatedSet>;
 pub type AnticipatedAnalysis = DenseBackward<AnticipatedBackwards>;
 
 pub struct AnticipatedBackwards {
-    memory_kill_sets: HMap<MemoryValue, SparseBitSet>,
+    memory_kill_sets: Rc<HMap<MemoryValue, SparseBitSet>>,
 }
 
 impl AnticipatedBackwards {
-    pub fn new(memory_kill_sets: HMap<MemoryValue, SparseBitSet>) -> AnticipatedAnalysis {
+    pub fn new(memory_kill_sets: Rc<HMap<MemoryValue, SparseBitSet>>) -> AnticipatedAnalysis {
         DenseBackward::new(Self { memory_kill_sets })
     }
 }
@@ -690,7 +658,7 @@ impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
     type LatticeValue = AnticipatedSet;
 
     fn on_load(&self, solver: &mut DataflowSolver) {
-        solver.ensure_loaded(ComputesAnalysis::new);
+        solver.ensure_loaded(ValueNumberingAnalysis::default);
     }
 
     fn visit_operation(
@@ -714,14 +682,10 @@ impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
             return Ok(());
         };
 
-        let point = ProgramPoint::before_op(ctx, op);
-        let after_point = ProgramPoint::after_op(ctx, op);
         let is_deterministic = op.impls::<dyn Deterministic>(ctx);
-        let computes =
-            solver.get_or_create_for::<AnticipatedAnalysis, Computes>(point, after_point);
-        let computes = computes.deref();
+        let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
         let before_set = match is_deterministic {
-            true => after.union(&**computes.value()).into(),
+            true => after.union(&computes).into(),
             false => after.clone(),
         };
 
@@ -825,13 +789,11 @@ fn seed_speculative(
         ) -> ChangeResult {
             let not_speculatable = solver.lookup_state::<NotSpeculatable>(succ_point).unwrap();
             let arg_kills = successor_args_kill(ctx, solver, succ_point);
-            let not_speculatable = not_speculatable.deref();
+            let excluded = not_speculatable.deref().value().0.added_to(arg_kills);
             let antic = solver.lookup_state::<Anticipated>(succ_point).unwrap();
             let antic = antic.deref();
             let antic = antic.value().0.unwrap();
-            let spec_antic_succ = antic
-                .difference(&not_speculatable.value().0)
-                .difference(&arg_kills);
+            let spec_antic_succ = antic.difference(&excluded);
 
             let def = match succ_point.is_block_start(ctx) {
                 true => self
@@ -989,8 +951,9 @@ fn is_region_terminator_divergent(
     term.successor_region_uniformity(ctx, &operands) <= Uniformity::None
 }
 
-#[derive(Deref, DerefMut, PartialEq, Eq, Default)]
-pub struct InsertedSet(pub SparseBitSet);
+/// The expressions inserted at a point. Most points insert none.
+#[derive(PartialEq, Eq, Default)]
+pub struct InsertedSet(pub LazyBitSet);
 
 impl Printable for InsertedSet {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1001,7 +964,7 @@ impl Printable for InsertedSet {
 
 impl LatticeValue for InsertedSet {
     fn join(&mut self, rhs: &Self) -> ChangeResult {
-        self.unite_changed(rhs)
+        self.0.unite_changed(&rhs.0)
     }
 }
 
@@ -1025,7 +988,7 @@ impl InsertedLazy {
         new_insert: SparseBitSet,
     ) {
         solver.update_state(ctx, state, |it| {
-            let changed = it.join(&InsertedSet(new_insert));
+            let changed = it.join(&InsertedSet(LazyBitSet::new(new_insert)));
             self.changed.update(|it| it | changed);
             changed
         });
@@ -1154,8 +1117,8 @@ impl DenseForwardDataflowAnalysis for InsertedLazy {
 /// `Computed` propagated backwards through single-successor single-predecessor points.
 /// Used to hoist computations that are computed on any direct successor edges, i.e. in the `then`
 /// or `else` branches, but not computations that are after the `if` entirely.
-#[derive(Deref, DerefMut, PartialEq, Eq, Default)]
-pub struct ComputedOnImmediateEdge(pub SparseBitSet);
+#[derive(PartialEq, Eq, Default)]
+pub struct ComputedOnImmediateEdge(pub LazyBitSet);
 
 impl Printable for ComputedOnImmediateEdge {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1166,7 +1129,7 @@ impl Printable for ComputedOnImmediateEdge {
 
 impl LatticeValue for ComputedOnImmediateEdge {
     fn meet(&mut self, rhs: &Self) -> ChangeResult {
-        self.unite_changed(rhs)
+        self.0.unite_changed(&rhs.0)
     }
 }
 
@@ -1190,7 +1153,7 @@ impl InsertedSparse {
         new_insert: &SparseBitSet,
     ) {
         solver.update_state(ctx, state, |it| {
-            let changed = it.join(&InsertedSet(new_insert.clone()));
+            let changed = it.join(&InsertedSet(LazyBitSet::new(new_insert.clone())));
             self.changed.update(|it| it | changed);
             changed
         });
@@ -1207,12 +1170,9 @@ impl InsertedSparse {
         // Hoist all expressions that are computed on any successors, are anticipated, and not available
         let avail = solver.get_or_create_for::<SparseInsertedAnalysis, Available>(point, point);
         let antic = solver.get_or_create_for::<SparseInsertedAnalysis, Anticipated>(point, point);
-        let successors = successors
-            .iter()
-            .map(|it| Ref::map(it.deref(), |it| &it.value().0))
-            .collect::<SmallVec<[_; 4]>>();
-        let computed_any_succs =
-            reduce_bitset(ops::Or, successors.iter().map(Deref::deref)).unwrap();
+        let computed_any_succs = successors.iter().fold(SparseBitSet::new(), |any, succ| {
+            succ.deref().value().0.added_to(any)
+        });
         let new_insert: SparseBitSet = computed_any_succs
             .intersection(antic.deref().value().0.unwrap())
             .difference(avail.deref().value().0.unwrap())
@@ -1222,7 +1182,7 @@ impl InsertedSparse {
 
         self.update_inserted(ctx, solver, &insert, &new_insert);
         solver.update_state(ctx, before, |it| {
-            it.meet(&ComputedOnImmediateEdge(new_insert))
+            it.meet(&ComputedOnImmediateEdge(LazyBitSet::new(new_insert)))
         });
     }
 }
@@ -1240,19 +1200,16 @@ impl DenseBackwardDataflowAnalysis for InsertedSparse {
     ) -> Result<()> {
         let before_op = ProgramPoint::before_op(ctx, op);
         let after_op = ProgramPoint::after_op(ctx, op);
-        let computes =
-            solver.get_or_create_for::<SparseInsertedAnalysis, Computes>(before_op, after_op);
+        let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
         let inserted =
             solver.get_or_create_for::<SparseInsertedAnalysis, Inserted>(before_op, after_op);
-        let before_val = after
+        let before_val = inserted
             .deref()
             .value()
             .0
-            .union(&computes.deref().value().0)
-            .union(&inserted.deref().value().0)
-            .into();
+            .added_to(after.deref().value().0.added_to(computes));
         solver.update_state(ctx, before, |it| {
-            it.meet(&ComputedOnImmediateEdge(before_val))
+            it.meet(&ComputedOnImmediateEdge(LazyBitSet::new(before_val)))
         });
         Ok(())
     }

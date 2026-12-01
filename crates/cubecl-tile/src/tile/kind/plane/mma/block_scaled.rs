@@ -13,7 +13,7 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::widths::*;
 use crate::ops::matmul::instruction::code_of;
-use crate::tile::kind::plane::load_matrix::LDMATRIX_ROW_BYTES;
+use crate::tile::kind::plane::load_matrix::{LDMATRIX_ROW_BYTES, ldmatrix_lane, window_cell};
 use crate::*;
 
 /// Words one `ldmatrix` row holds.
@@ -21,7 +21,7 @@ const LDMATRIX_ROW_WORDS: usize = LDMATRIX_ROW_BYTES / size_of::<u32>();
 
 /// Bind a block-scaled fragment's widths in role `ident`: its values' and its scales'.
 #[cube]
-pub(crate) fn register_scaled_sizes(
+pub fn register_scaled_sizes(
     def: &MmaDefinition<LhsCodes, RhsCodes, f32>,
     #[comptime] ident: MatrixIdent,
 ) {
@@ -42,7 +42,7 @@ pub(crate) fn register_scaled_sizes(
 /// Bind the elements `form` names: each role's codes and the scales', so either fragment's
 /// instruction names both inputs.
 #[cube]
-pub(crate) fn register_scaled_elements(#[comptime] form: BlockScaledOperands) {
+pub fn register_scaled_elements(#[comptime] form: BlockScaledOperands) {
     intrinsic!(|scope| {
         scope.register_type::<LhsCodes>(ElemType::Float(form.lhs));
         scope.register_type::<RhsCodes>(ElemType::Float(form.rhs));
@@ -53,12 +53,11 @@ pub(crate) fn register_scaled_elements(#[comptime] form: BlockScaledOperands) {
 /// The device's block-scaled instruction of `m × n × k` over `form`'s codes under its scales,
 /// summing in `CD`: one scale every `form.block` values of `k`.
 #[cube]
-pub(crate) fn block_scaled_definition<CD: Numeric>(
+pub fn block_scaled_definition<CD: Numeric>(
     #[comptime] form: BlockScaledOperands,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) -> MmaDefinition<LhsCodes, RhsCodes, CD> {
+    let MmaShape { m, n, k } = shape;
     MmaDefinition::<LhsCodes, RhsCodes, CD>::new_scaled::<BlockScale>(m, n, k, k / form.block)
 }
 
@@ -76,41 +75,42 @@ pub(crate) fn block_scaled_definition<CD: Numeric>(
 /// of the instruction's scale type and hold the scales of one step of it. A per-tensor factor
 /// above them is the product's to apply: the instruction holds one level.
 #[cube]
-pub(crate) fn assert_block_scaled<T: Numeric>(
+pub fn assert_block_scaled<T: Numeric>(
     src: &Tile,
     #[comptime] form: BlockScaledOperands,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
-    match &src.kind {
+    match &src.kind() {
         TileKind::PlaneTile(_) => {}
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
         | TileKind::Lines(_)
-        | TileKind::PlanePartition(_) => refuse_unless_block_scaled::<T>(src, form, ident, m, n, k),
+        | TileKind::PlanePartition(_) => refuse_unless_block_scaled::<T>(src, form, ident, shape),
     }
 }
 
 /// [`assert_block_scaled`] of an operand still in memory.
+/// One refusal of a block-scaled load: whether it holds, and the reason it names, each
+/// evaluated only once the refusals before it have not held.
+type Refusal<'a> = (&'a dyn Fn() -> bool, &'a dyn Fn() -> String);
+
 #[cube]
 fn refuse_unless_block_scaled<T: Numeric>(
     src: &Tile,
     #[comptime] form: BlockScaledOperands,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
     let packing = src.packing();
     let shared = src.is_shared();
     let levels = src.factor_levels();
     let word_field = src.innermost_factor().word_field();
-    let offered = offers_block_scaled(form, m, n, k);
+    let MmaShape { m, n, k } = shape;
+    let offered = offers_block_scaled(form, shape);
     let as_stored = served_as_stored::<T>();
-    let registers = codes_per_register(form, ident, m, n, k);
+    let registers = codes_per_register(form, ident, shape);
     comptime!({
         let held = form.codes(ident);
         let stored = match packing {
@@ -119,55 +119,72 @@ fn refuse_unless_block_scaled<T: Numeric>(
         };
         let scale_field = Field::of_float(form.scales);
         let step_scales = k / form.block;
-        let decline = if !offered {
-            Some(format!(
-                "the device offers no block-scaled instruction of {m}x{n}x{k} over {form:?}"
-            ))
-        } else if ElemType::Float(held).size_bits() != 8 {
-            Some(format!(
-                "a register of the instruction holds its {held:?} codes one a byte, which no \
-                 packed word stores"
-            ))
-        } else if stored.map(|(code, _)| code) != code_of(held) {
-            Some(format!(
-                "the operand is stored as {packing:?}, not packed {held:?} codes"
-            ))
-        } else if stored.map(|(_, per_word)| per_word) != Some(registers) {
-            Some(format!(
-                "the operand stores {packing:?} words, and a register of the instruction holds \
-                 {registers} {held:?} codes"
-            ))
-        } else if !as_stored {
-            Some(
+        // Each refusal, in the order they are checked: the first that holds is the one named.
+        let refusals: [Refusal<'_>; 10] = [
+            (&|| !offered, &|| {
+                format!(
+                    "the device offers no block-scaled instruction of {m}x{n}x{k} over {form:?}"
+                )
+            }),
+            (&|| ElemType::Float(held).size_bits() != 8, &|| {
+                format!(
+                    "a register of the instruction holds its {held:?} codes one a byte, which no \
+                     packed word stores"
+                )
+            }),
+            (&|| stored.map(|(code, _)| code) != code_of(held), &|| {
+                format!("the operand is stored as {packing:?}, not packed {held:?} codes")
+            }),
+            (
+                &|| stored.map(|(_, per_word)| per_word) != Some(registers),
+                &|| {
+                    format!(
+                        "the operand stores {packing:?} words, and a register of the instruction \
+                     holds {registers} {held:?} codes"
+                    )
+                },
+            ),
+            (&|| !as_stored, &|| {
                 "the operand is served at a 16-bit float, which a fragment decodes the codes into \
                  as it loads; state the instruction's operands `MmaOperands::Plain`"
-                    .to_string(),
-            )
-        } else if !shared {
-            Some("the operand is not in shared memory; stage it as stored".to_string())
-        } else if levels != 1 {
-            Some(format!(
-                "the operand carries {levels} levels of scales and the instruction reads one; \
-                 take the coarser ones out for the sum (`Tile::factor`)"
-            ))
-        } else if !k.is_multiple_of(form.block) {
-            Some(format!(
-                "a depth of {k} is not whole blocks of {}",
-                form.block
-            ))
-        } else if word_field.is_some_and(|field| field != scale_field) {
-            Some(format!(
-                "the scales are words of {word_field:?}, and the instruction reads {:?}",
-                form.scales
-            ))
-        } else if word_field.is_some_and(|field| field.per_word() != step_scales) {
-            Some(format!(
-                "a word holds {} scales, and one step of the instruction reads {step_scales}",
-                scale_field.per_word()
-            ))
-        } else {
-            None
-        };
+                    .to_string()
+            }),
+            (&|| !shared, &|| {
+                "the operand is not in shared memory; stage it as stored".to_string()
+            }),
+            (&|| levels != 1, &|| {
+                format!(
+                    "the operand carries {levels} levels of scales and the instruction reads \
+                     one; take the coarser ones out for the sum (`Tile::factor`)"
+                )
+            }),
+            (&|| !k.is_multiple_of(form.block), &|| {
+                format!("a depth of {k} is not whole blocks of {}", form.block)
+            }),
+            (
+                &|| word_field.is_some_and(|field| field != scale_field),
+                &|| {
+                    format!(
+                        "the scales are words of {word_field:?}, and the instruction reads {:?}",
+                        form.scales
+                    )
+                },
+            ),
+            (
+                &|| word_field.is_some_and(|field| field.per_word() != step_scales),
+                &|| {
+                    format!(
+                        "a word holds {} scales, and one step of the instruction reads \
+                     {step_scales}",
+                        scale_field.per_word()
+                    )
+                },
+            ),
+        ];
+        let decline = refusals
+            .into_iter()
+            .find(|(refused, _)| refused())
+            .map(|(_, why)| why());
         if let Some(decline) = decline {
             panic!("MmaOperands::BlockScaled: {decline}");
         }
@@ -180,12 +197,10 @@ fn refuse_unless_block_scaled<T: Numeric>(
 fn codes_per_register(
     #[comptime] form: BlockScaledOperands,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) -> comptime_type!(usize) {
     register_scaled_elements(form);
-    let def = block_scaled_definition::<f32>(form, m, n, k);
+    let def = block_scaled_definition::<f32>(form, shape);
     let elements = def.vector_size(ident);
     comptime!(elements * BlockScaledOperands::values_per_element(form.codes(ident)))
 }
@@ -210,12 +225,10 @@ fn served_as_stored<T: Numeric>() -> comptime_type!(bool) {
 #[cube]
 fn offers_block_scaled(
     #[comptime] form: BlockScaledOperands,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) -> comptime_type!(bool) {
     intrinsic!(|scope| {
-        let wanted = form.instruction(m, n, k);
+        let wanted = form.instruction(shape.m, shape.n, shape.k);
         scope
             .state()
             .device_properties
@@ -227,30 +240,31 @@ fn offers_block_scaled(
 /// Load a block-scaled operand of `form`: each unit's words of `src`'s stored codes where the
 /// instruction places its registers, each a run of a word's codes along `k`, and the scales of the
 /// row (for `A`) or column (for `B`) its scale register serves, one every `form.block` values of
-/// the instruction's `k`. `layout` is the window's: an `A` read along its rows, a `B` along its
-/// columns where it lies col-major, the stored words running along `k` either way.
+/// the instruction's `k`. `spec.layout` is the window's: an `A` read along its rows, a `B` along
+/// its columns where it lies col-major, the stored words running along `k` either way.
 ///
-/// The words come in one `ldmatrix` for the whole fragment where `io` lets the role load through
-/// it and a stage in shared memory holds them ([`load_block_scaled_ldmatrix`]); a word at a time
+/// The words come in one `ldmatrix` for the whole fragment where `spec.io` lets the role load
+/// through it and a stage in shared memory holds them ([`load_block_scaled_ldmatrix`]); a word at a time
 /// otherwise.
 ///
 /// Scales stored as [words](Packing::Words) of a step's scales, as a checkpoint packs them, are one
 /// load each, straight into the register; scales stored one to a value are read and narrowed one
 /// at a time.
 #[cube]
-pub(crate) fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
+pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     src: &Tile,
     values: &mut Array<Vector<C, NV>>,
     scales: &mut Array<Vector<BlockScale, NS>>,
     #[comptime] form: BlockScaledOperands,
     #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] io: MmaIo,
-    #[comptime] shape: (usize, usize, usize),
+    #[comptime] spec: MmaFragmentSpec,
 ) {
-    let (m, n, k) = comptime!(shape);
-    let def = block_scaled_definition::<f32>(form, m, n, k);
-    let space = comptime!(src.place.space.clone());
+    let MmaFragmentSpec {
+        shape, layout, io, ..
+    } = spec;
+    let MmaShape { m, n, k } = shape;
+    let def = block_scaled_definition::<f32>(form, shape);
+    let space = comptime!(src.placement().space.clone());
     // The window's rows are the served dimension, its columns the contraction, however many
     // dimensions make it up: a block-split space states `k` as its blocks and the position inside
     // one.
@@ -302,72 +316,169 @@ pub(crate) fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     let offered = loads_words_as_matrix();
     let shared = src.is_shared();
     let gathered = src.gathered();
-    let method = comptime!(match offered && shared && !gathered {
-        true => io.load_method(ident),
-        false => LoadMethod::Manual,
+    let method = comptime!(words_load_method(io, ident, offered && shared && !gathered));
+    let window = comptime!(CodesWindow {
+        form,
+        ident,
+        dimensions,
+        transposed,
+        line_words,
+        per_word,
     });
     match method {
-        LoadMethod::LoadMatrix => {
-            load_block_scaled_ldmatrix(
-                src, &words, values, &def, form, ident, dimensions, transposed, line_words,
-                per_word,
-            );
-        }
-        LoadMethod::Manual => {
-            // An element of the register holds `per_element` codes: an `e2m1x2` two.
-            let per_register = def.vector_size(ident);
-            let per_element = comptime!(BlockScaledOperands::values_per_element(form.codes(ident)));
-            let registers = def.vectors_per_lane(ident);
-            #[unroll]
-            for i in 0..registers {
-                let (row, col) = def.position_of_nth(
-                    unit,
-                    comptime!((i * per_register * per_element) as u32),
-                    ident,
-                );
-                let (window_row, window_col) = if transposed { (col, row) } else { (row, col) };
-                let at = TileMatrix::value_coords(
-                    window_row, window_col, 0usize, &space, dimensions, 1usize,
-                );
-                // The window's columns run along `k` whichever its layout.
-                let line = words.read(load.index(&at, &space));
-                let word = window_col / comptime!(per_word as u32) % comptime!(line_words as u32);
-                values[i] =
-                    Vector::<C, NV>::reinterpret(line.extract_dynamic(word.cast::<usize>()));
-            }
-        }
+        LoadMethod::LoadMatrix => load_block_scaled_ldmatrix(src, &words, values, &def, window),
+        LoadMethod::Manual => load_block_scaled_words(src, &words, values, &def, unit, window),
     }
-    // The row of `A` or the column of `B` this unit's scale register serves, its scales along
-    // `k` one a block.
+    load_block_scales::<NS>(src, scales, &def, unit, form, ident, &space, dimensions, k);
+}
+
+/// The window a block-scaled operand's codes load from.
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+struct CodesWindow {
+    /// The instruction's form.
+    pub form: BlockScaledOperands,
+    /// The operand's role.
+    pub ident: MatrixIdent,
+    /// Where the window's rows and `k` lie.
+    pub dimensions: MatrixDimensions,
+    /// Whether the window lies transposed to the matrix.
+    pub transposed: bool,
+    /// The stored words one of the window's lines holds, in words.
+    pub line_words: usize,
+    /// The codes one word holds, in codes.
+    pub per_word: usize,
+}
+
+/// How a block-scaled operand's words load: as `io` has the role load where `ldmatrix_serves`
+/// them, a word at a time otherwise.
+fn words_load_method(io: MmaIo, ident: MatrixIdent, ldmatrix_serves: bool) -> LoadMethod {
+    if ldmatrix_serves {
+        io.load_method(ident)
+    } else {
+        LoadMethod::Manual
+    }
+}
+
+/// [`load_block_scaled`]'s scales of the row of `A` or the column of `B` this unit's scale
+/// register serves, its scales along `k` one a block: a word's load where they are stored as
+/// words, one scale at a time otherwise.
+#[cube]
+fn load_block_scales<NS: Size>(
+    src: &Tile,
+    scales: &mut Array<Vector<BlockScale, NS>>,
+    def: &MmaDefinition<LhsCodes, RhsCodes, f32>,
+    unit: u32,
+    #[comptime] form: BlockScaledOperands,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] space: &Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] k: usize,
+) {
     let served = def.scales_index(unit, ident);
     let factor = src.innermost_factor();
     let packed_scales = factor.holds_words();
-    if comptime!(packed_scales) {
-        // The step's scales as the operand stores them: one word, the register itself
-        // (`assert_block_scaled` holds a word to a step's scales).
-        let at =
-            TileMatrix::value_coords(served, 0u32.runtime(), 0usize, &space, dimensions, 1usize);
-        let word = factor.word_at(&at, space.clone());
-        scales[0] = Vector::<BlockScale, NS>::reinterpret(word);
+    scales[0] = if comptime!(packed_scales) {
+        scale_word::<NS>(&factor, served, space, dimensions)
     } else {
-        let mut register = Vector::<BlockScale, NS>::empty();
-        #[unroll]
-        for b in 0..(k / form.block) {
-            // The window's rows are the served dimension whichever its layout: an `A`'s rows, a
-            // `B`'s columns lying col-major.
-            let along_k = comptime!((b * form.block) as u32);
-            let at = TileMatrix::value_coords(
-                served,
-                along_k.runtime(),
-                0usize,
-                &space,
-                dimensions,
-                1usize,
-            );
-            let scale = factor.at_coords(&at, space.clone(), comptime!(Guard::Checked));
-            register.insert(b, BlockScale::cast_from(scale));
-        }
-        scales[0] = register;
+        block_scales::<NS>(
+            &factor,
+            served,
+            space,
+            dimensions,
+            k / form.block,
+            form.block,
+        )
+    };
+}
+
+/// [`load_block_scaled`]'s codes a word at a time, each register's word picked out of the line
+/// of words that holds it.
+#[cube]
+fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
+    src: &Tile,
+    words: &Masked<'_, Vector<u32, WP>, CoordsDyn>,
+    values: &mut Array<Vector<C, NV>>,
+    def: &MmaDefinition<LhsCodes, RhsCodes, f32>,
+    unit: u32,
+    #[comptime] window: CodesWindow,
+) {
+    let CodesWindow {
+        form,
+        ident,
+        dimensions,
+        transposed,
+        line_words,
+        per_word,
+    } = window;
+    let space = comptime!(src.placement().space.clone());
+    let load = src.vector_tile();
+    // An element of the register holds `per_element` codes: an `e2m1x2` two.
+    let per_register = def.vector_size(ident);
+    let per_element = comptime!(BlockScaledOperands::values_per_element(form.codes(ident)));
+    let registers = def.vectors_per_lane(ident);
+    #[unroll]
+    for i in 0..registers {
+        let (row, col) = def.position_of_nth(
+            unit,
+            comptime!((i * per_register * per_element) as u32),
+            ident,
+        );
+        let (window_row, window_col) = window_cell(row, col, transposed);
+        let at =
+            TileMatrix::value_coords(window_row, window_col, 0usize, &space, dimensions, 1usize);
+        // The window's columns run along `k` whichever its layout.
+        let line = words.read(load.index(&at, &space));
+        let word = window_col / comptime!(per_word as u32) % comptime!(line_words as u32);
+        values[i] = Vector::<C, NV>::reinterpret(line.extract_dynamic(word.cast::<usize>()));
+    }
+}
+
+/// The step's scales of row `served` as the operand stores them: one word, the register itself
+/// (`assert_block_scaled` holds a word to a step's scales).
+#[cube]
+fn scale_word<NS: Size>(
+    factor: &Factor,
+    served: u32,
+    #[comptime] space: &Space,
+    #[comptime] dimensions: MatrixDimensions,
+) -> Vector<BlockScale, NS> {
+    let at = TileMatrix::value_coords(served, 0u32.runtime(), 0usize, space, dimensions, 1usize);
+    let word = factor.word_at(&at, space.clone());
+    Vector::<BlockScale, NS>::reinterpret(word)
+}
+
+/// The step's `blocks` scales of row `served`, one a block of `block` along `k`, each read and
+/// narrowed on its own.
+#[cube]
+fn block_scales<NS: Size>(
+    factor: &Factor,
+    served: u32,
+    #[comptime] space: &Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] blocks: usize,
+    #[comptime] block: usize,
+) -> Vector<BlockScale, NS> {
+    let mut register = Vector::<BlockScale, NS>::empty();
+    #[unroll]
+    for b in 0..blocks {
+        // The window's rows are the served dimension whichever its layout: an `A`'s rows, a
+        // `B`'s columns lying col-major.
+        let along_k = comptime!((b * block) as u32);
+        let at =
+            TileMatrix::value_coords(served, along_k.runtime(), 0usize, space, dimensions, 1usize);
+        let scale = factor.at_coords(&at, space.clone(), comptime!(Guard::Checked));
+        register.insert(b, BlockScale::cast_from(scale));
+    }
+    register
+}
+
+/// The extent of a run of `values` along one dimension of an `ldmatrix` row, counted in lines of
+/// `line_values` values along the `innermost` dimension and in values along the others.
+fn run_extent(values: usize, innermost: bool, line_values: usize) -> u32 {
+    if innermost {
+        (values / line_values) as u32
+    } else {
+        values as u32
     }
 }
 
@@ -387,14 +498,17 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
     words: &Masked<'_, Vector<u32, WP>, CoordsDyn>,
     values: &mut Array<Vector<C, NV>>,
     def: &MmaDefinition<LhsCodes, RhsCodes, f32>,
-    #[comptime] form: BlockScaledOperands,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] dimensions: MatrixDimensions,
-    #[comptime] transposed: bool,
-    #[comptime] line_words: usize,
-    #[comptime] per_word: usize,
+    #[comptime] window: CodesWindow,
 ) {
-    let space = comptime!(src.place.space.clone());
+    let CodesWindow {
+        form,
+        ident,
+        dimensions,
+        transposed,
+        line_words,
+        per_word,
+    } = window;
+    let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();
     let rank = space.rank();
     // An element of the register holds `per_element` codes, an `e2m1x2` two; a register is one
@@ -402,33 +516,26 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
     let per_register = def.vector_size(ident);
     let per_element = comptime!(BlockScaledOperands::values_per_element(form.codes(ident)));
     let registers = def.vectors_per_lane(ident);
-    let unit = UNIT_POS_PLANE;
-    let row_in_matrix = unit % 8;
-    let nth_matrix = unit / 8 % comptime!(registers as u32);
+    let lane = ldmatrix_lane(UNIT_POS_PLANE, comptime!(registers as u32));
     let (row, col) = def.position_of_nth(
         0,
-        nth_matrix * comptime!((per_register * per_element) as u32),
+        lane.matrix * comptime!((per_register * per_element) as u32),
         ident,
     );
     // The window's rows are the served dimension whichever its layout, its words along `k`.
-    let (window_row, window_col) = if transposed {
-        (col + row_in_matrix, row)
-    } else {
-        (row + row_in_matrix, col)
-    };
+    let (window_row, window_col) = window_cell(row, col, transposed);
+    let window_row = window_row + lane.row;
     let at = TileMatrix::value_coords(window_row, window_col, 0usize, &space, dimensions, 1usize);
     let mut run = CoordsDyn::new();
     #[unroll]
     for p in 0..rank {
         // One row of a matrix: sixteen bytes of words along `k`, the innermost dimension in its
         // lines.
-        let extent = comptime!({
-            let values = dimensions.col_run(&space, LDMATRIX_ROW_WORDS * per_word)[p];
-            match p == rank - 1 {
-                true => (values / (line_words * per_word)) as u32,
-                false => values as u32,
-            }
-        });
+        let extent = comptime!(run_extent(
+            dimensions.col_run(&space, LDMATRIX_ROW_WORDS * per_word)[p],
+            p == rank - 1,
+            line_words * per_word,
+        ));
         run.push(extent.runtime());
     }
     let row_slice = words.line_slice(load.index(&at, &space), run);
@@ -462,19 +569,17 @@ fn loads_words_as_matrix() -> comptime_type!(bool) {
 /// `MmaDefinition::execute_scaled`, each fragment's registers named at the elements it holds
 /// ([`MmaFragment::LhsBlockScaled`]).
 #[cube]
-pub(crate) fn mma_execute_block_scaled<A: Numeric>(
+pub fn mma_execute_block_scaled<A: Numeric>(
     lhs: &Raw<Registers<NLB>>,
     lhs_scales: &Raw<Registers<NSB>>,
     rhs: &Raw<Registers<NRB>>,
     rhs_scales: &Raw<Registers<NSB>>,
     acc: &mut Array<Vector<A, NA>>,
     #[comptime] form: BlockScaledOperands,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
     register_scaled_elements(form);
-    let def = block_scaled_definition::<A>(form, m, n, k);
+    let def = block_scaled_definition::<A>(form, shape);
     let out = def.execute_scaled(
         lhs.at::<LhsCodes>(),
         rhs.at::<RhsCodes>(),

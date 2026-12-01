@@ -16,8 +16,6 @@ use cubecl_tile::procedural::Factors;
 use cubecl_tile::procedural::Procedural;
 use cubecl_tile::procedural::Sum;
 use cubecl_tile::procedural::TapSupport;
-use cubecl_tile::procedural::affine_along;
-use cubecl_tile::procedural::sum_of;
 use cubecl_tile::*;
 use cubecl_tile::{kind::Boundary, launch::BoundaryPolicy};
 
@@ -52,13 +50,13 @@ fn factor_value(f: usize, tap: usize, row: usize) -> f32 {
 
 #[cube]
 fn factor<E: Float>(#[comptime] f: usize) -> Factor<E> {
-    sum_of(
-        affine_along(
+    Sum::of(
+        AffineCoordinate::along(
             comptime!(TAP[f]),
             E::new(comptime!(f64::from(OFFSET[f]))),
             E::new(comptime!(f64::from(COEFFICIENT[f]))),
         ),
-        affine_along(
+        AffineCoordinate::along(
             ROW,
             E::new(0.0),
             E::new(comptime!(f64::from(ROW_COEFFICIENT[f]))),
@@ -495,7 +493,7 @@ fn procedural_mask_kernel<E: Float>(
 ) {
     let rhs = Procedural::new::<E, AffineCoordinate<E>>(
         comptime!(space.space().subspace(&[TAP[0], COL])),
-        affine_along(TAP[0], E::new(1.0), E::new(1.0)),
+        AffineCoordinate::along(TAP[0], E::new(1.0), E::new(1.0)),
     )
     .tile::<E>();
     let mut output = output.tile_mut(&space);
@@ -505,7 +503,7 @@ fn procedural_mask_kernel<E: Float>(
         let rhs = rhs.at(&region);
         let child = comptime!(level.clone().child(&space.space().clone()));
         let mut factors = Sequence::new();
-        factors.push(affine_along(TAP[0], E::new(1.0), E::new(0.0)));
+        factors.push(AffineCoordinate::along(TAP[0], E::new(1.0), E::new(0.0)));
         let weights = Procedural::separable::<E, Factors<AffineCoordinate<E>>>(
             comptime!(child.subspace(&[ROW, TAP[0]])),
             Factors::new(factors),
@@ -1016,9 +1014,9 @@ fn zero_sum_fallback_kernel<E: Float>(
     let input = input.tile(&space);
     let mut factors = Sequence::new();
     // Factor 0: taps at k=0 (1.0) and k=1 (-1.0), sum = 0.0
-    factors.push(affine_along(TAP[0], E::new(1.0), E::new(-2.0)));
+    factors.push(AffineCoordinate::along(TAP[0], E::new(1.0), E::new(-2.0)));
     // Factor 1: taps at k=0 (2.0) and k=1 (2.0), sum = 4.0
-    factors.push(affine_along(TAP[1], E::new(2.0), E::new(0.0)));
+    factors.push(AffineCoordinate::along(TAP[1], E::new(2.0), E::new(0.0)));
     let weights = Procedural::separable::<E, Factors<AffineCoordinate<E>>>(
         comptime!(space.space().subspace(&[ROW, TAP[0], TAP[1]])),
         Factors::new(factors),
@@ -1138,11 +1136,11 @@ fn separable_scaled_kernel<E: Float>(
 #[test]
 fn a_separable_lhs_contracts_a_packed_scaled_rhs() {
     use crate::support::{TileInput, ValidationResult};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue, ScaleDtype};
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 
     let client = cubecl::test_device().client();
     let scheme = QuantScheme::default()
-        .per_tensor(ScaleDtype::F32)
+        .with_levels([BlockScale::per_tensor(ScaleDtype::F32)])
         .with_store(QuantStore::PackedU32(0))
         .with_value(QuantValue::Q8S);
     let pack = scheme.num_quants();

@@ -8,16 +8,16 @@ use crate::*;
 
 /// What a padded fill needs beyond the two boxes: source cells per line and the padding extent.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Padding {
-    pub(crate) width: usize,
-    pub(crate) extent: Option<usize>,
+pub struct Padding {
+    pub width: usize,
+    pub extent: Option<usize>,
     /// The physical rank both boxes share.
-    pub(crate) rank: usize,
+    pub rank: usize,
 }
 
 /// Read one destination line at `pos`, whole or assembled from scalar cells ([`widen_line`]).
 #[cube]
-pub(crate) fn read_stage_line<I2: Numeric, WP2: Size, SW: Size>(
+pub fn read_stage_line<I2: Numeric, WP2: Size, SW: Size>(
     s: &Masked<'_, Vector<I2, SW>, CoordsDyn>,
     pos: &CoordsDyn,
     #[comptime] padding: Option<Padding>,
@@ -61,11 +61,7 @@ fn widen_line<T: Numeric, W: Size, SW: Size>(
         let cell = line
             .times(comptime!(width as u32))
             .plus(comptime!(l as u32));
-        let valid = if guarded {
-            cell < comptime!(padding.extent.unwrap() as u32)
-        } else {
-            true.runtime()
-        };
+        let valid = cell_in_extent(cell, guarded, padding.extent);
         if valid {
             out.insert(
                 l,
@@ -75,6 +71,17 @@ fn widen_line<T: Numeric, W: Size, SW: Size>(
         }
     }
     out
+}
+
+/// Whether source cell `cell` lies inside the innermost `extent`: every cell does where the
+/// extent is not `guarded`, a whole number of lines.
+#[cube(harness)]
+fn cell_in_extent(cell: u32, #[comptime] guarded: bool, #[comptime] extent: Option<usize>) -> bool {
+    if guarded {
+        cell < comptime!(extent.unwrap() as u32)
+    } else {
+        true.runtime()
+    }
 }
 
 /// Replace the destination line coordinate with its scalar source-cell coordinate.
@@ -94,7 +101,7 @@ fn source_component(pos: &CoordsDyn, #[comptime] rank: usize, cell: u32) -> Coor
 
 /// Express a padded destination's innermost physical extent in scalar source elements.
 #[cube]
-pub(crate) fn widened_shape(
+pub fn widened_shape(
     shape: &Coords<u32>,
     #[comptime] rank: usize,
     #[comptime] width: usize,
@@ -109,4 +116,22 @@ pub(crate) fn widened_shape(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_guarded_cell_lies_inside_only_below_the_extent() {
+        assert!(cell_in_extent::harness::<TestRuntime>(5, true, Some(6)));
+        assert!(!cell_in_extent::harness::<TestRuntime>(6, true, Some(6)));
+    }
+
+    #[test]
+    fn an_unguarded_cell_always_lies_inside() {
+        assert!(cell_in_extent::harness::<TestRuntime>(100, false, None));
+    }
 }

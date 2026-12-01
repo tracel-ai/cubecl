@@ -1,4 +1,4 @@
-use core::{any::TypeId, cell::RefCell};
+use core::cell::RefCell;
 
 use cubecl_ir::{
     dialect::{BlockPtrExt, RegionPtrExt},
@@ -18,7 +18,7 @@ use pliron::{
     linked_list::ContainsLinkedList,
     printable::Printable,
     symbol_table::SymbolTableCollection,
-    utils::table::ISet,
+    utils::table::SmallSet,
 };
 use smallvec::SmallVec;
 
@@ -43,7 +43,7 @@ pub trait LatticeValue: Default + PartialEq + Printable + Sized + 'static {
 pub struct DenseLattice<T: LatticeValue> {
     anchor: ProgramPoint,
     pub value: T,
-    dependents: RefCell<ISet<SolverWorkItem>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
 }
 
 impl<T: LatticeValue> Printable for DenseLattice<T> {
@@ -94,10 +94,8 @@ impl<T: LatticeValue> AnalysisState for DenseLattice<T> {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, _ctx: &Context, solver: &DataflowSolver) {

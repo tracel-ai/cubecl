@@ -10,7 +10,7 @@ use pliron::{
     linked_list::ContainsLinkedList,
 };
 
-use crate::CoordsExpand;
+use crate::LevelTilesExpand;
 
 /// The tiles one instance takes at a level distributed over a scope: which tile is whose.
 ///
@@ -29,24 +29,21 @@ use crate::CoordsExpand;
 #[op_traits(RecursiveMemoryEffects, RecursiveSideEffects, RecursivelySpeculatable)]
 pub struct LevelOp;
 
-/// A walk's `(counts, positions, scales)`, as traced.
-type TilesExpand = (
-    CoordsExpand<usize>,
-    CoordsExpand<usize>,
-    CoordsExpand<usize>,
-);
-
 impl LevelOp {
-    /// The `(counts, positions, scales)` `body` traces, inside a `tile.level` op.
-    pub(crate) fn trace(scope: &Scope, body: impl FnOnce(&Scope) -> TilesExpand) -> TilesExpand {
+    /// The tiles `body` traces, inside a `tile.level` op.
+    pub(crate) fn trace(
+        scope: &Scope,
+        body: impl FnOnce(&Scope) -> LevelTilesExpand,
+    ) -> LevelTilesExpand {
         let block = BasicBlock::new(scope.ctx_mut(), None, vec![]);
         let child = scope.branch_child(OpInserter::new_at_block_end(block));
-        let (mut counts, mut positions, mut scales) = body(&child);
+        let mut tiles = body(&child);
 
-        let mut runtime = counts
+        let mut runtime = tiles
+            .counts
             .runtime_mut()
-            .chain(positions.runtime_mut())
-            .chain(scales.runtime_mut())
+            .chain(tiles.positions.runtime_mut())
+            .chain(tiles.scales.runtime_mut())
             .collect::<Vec<_>>();
         let yielded = runtime
             .iter()
@@ -71,7 +68,7 @@ impl LevelOp {
         for (i, v) in runtime.iter_mut().enumerate() {
             **v = ExpandValue::Value(op.deref(scope.ctx()).get_result(i)).into();
         }
-        (counts, positions, scales)
+        tiles
     }
 
     /// Moves the region's code before the op, and the values it yields in place of the results.

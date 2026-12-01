@@ -30,7 +30,7 @@ impl<'a, E: Numeric> AccumulateArg<'a, E> {
         // An atomic element is scalar, so these strides are already in scalars.
         let geometry = RuntimeGeometry::of_tensor::<Atomic<E>>(
             self.tensor,
-            comptime!(self.spec.projection.physical_rank()),
+            comptime!(self.spec.projection().physical_rank()),
         );
         let sink = atomic_sink::<E>(self.tensor, comptime!(self.width));
         GlobalOperand::sink(
@@ -56,7 +56,7 @@ fn atomic_sink<E: Numeric>(
 mod atomic_sink {
     use super::*;
 
-    pub(super) fn expand<E: Numeric>(
+    pub fn expand<E: Numeric>(
         _scope: &Scope,
         values: &<Tensor<Atomic<E>> as CubeType>::ExpandType,
         width: usize,
@@ -114,14 +114,34 @@ fn accumulate_line<E: Numeric, N: Size>(
 ) {
     let (width, adds) = (N::value(), adds_lines::<E, N>());
     if comptime!(width > 1 && adds) {
-        let lines = values.as_slice().with_vector_size::<N>();
-        lines[index].fetch_add(value);
+        add_whole_line::<E, N>(values, index, value);
     } else {
-        let base = index * N::value();
-        #[unroll]
-        for k in 0..N::value() {
-            values[base + k].fetch_add(value.extract(k));
-        }
+        add_line_by_values::<E, N>(values, index, value);
+    }
+}
+
+/// Accumulate one line into the buffer with one atomic add of the whole line.
+#[cube]
+fn add_whole_line<E: Numeric, N: Size>(
+    values: &Tensor<Atomic<E>>,
+    index: usize,
+    value: Vector<E, N>,
+) {
+    let lines = values.as_slice().with_vector_size::<N>();
+    lines[index].fetch_add(value);
+}
+
+/// Accumulate one line into the buffer with an atomic add of each of its `N` values.
+#[cube]
+fn add_line_by_values<E: Numeric, N: Size>(
+    values: &Tensor<Atomic<E>>,
+    index: usize,
+    value: Vector<E, N>,
+) {
+    let base = index * N::value();
+    #[unroll]
+    for k in 0..N::value() {
+        values[base + k].fetch_add(value.extract(k));
     }
 }
 

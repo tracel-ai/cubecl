@@ -1,5 +1,6 @@
 //! One physical axis of a buffer as an affine combination of dimensions, and its coefficients.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::space::extent::Extent;
@@ -35,12 +36,14 @@ impl Scale {
         }
     }
 
-    pub(crate) fn is_negative(self) -> bool {
-        matches!(self, Scale::Static(n) if n < 0)
-    }
-
     pub fn is_dynamic(self) -> bool {
         matches!(self, Scale::Dynamic { .. })
+    }
+}
+
+impl Scale {
+    fn is_negative(self) -> bool {
+        matches!(self, Scale::Static(n) if n < 0)
     }
 }
 
@@ -93,7 +96,9 @@ impl Divisor {
             Divisor::Dynamic { min } => min,
         }
     }
+}
 
+impl Divisor {
     /// Whether this divides by `1`; a `Dynamic` divisor never is.
     pub(crate) fn is_unit(self) -> bool {
         self == Divisor::Static(1)
@@ -106,31 +111,96 @@ impl From<usize> for Divisor {
     }
 }
 
-/// One digit of a coordinate folded from several dimensions ([`Projection::folded`](crate::Projection::folded)):
-/// `(coordinate / place_value) % extent`, or the whole quotient for the outermost dimension of
-/// the fold ([`Quotient::Whole`]), so a position past the fold never wraps onto another
-/// position's data; the operand bounding the fold masks it.
+/// One digit of a coordinate: `(coordinate / place_value) % extent`, or the whole quotient for
+/// the coarsest digit ([`Quotient::Whole`]), so a position past the coordinate's extent never wraps
+/// onto another position's data; the operand bounding it masks it. A coordinate flattened from
+/// several dimensions ([`Projection::flattened`](crate::Projection::flattened)) is read as its digits,
+/// and so is a coordinate a buffer stores as several pieces
+/// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Digit {
-    /// The product of the extents of the dimensions folded inside this one.
-    pub place_value: usize,
-    pub extent: usize,
+pub struct Digit {
+    /// The product of the extents of the digits inside this one.
+    pub place_value: Radix,
+    pub extent: Radix,
     pub quotient: Quotient,
+}
+
+/// A digit's place value or extent: known where the kernel is written, or read off the buffer
+/// when it runs, from the runtime map's digit radices.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Radix {
+    Static(usize),
+    Dynamic,
+}
+
+/// A radix read in the kernel's expansion, where it is only ever known at compile time.
+mod radix_expand {
+    use super::Radix;
+    use crate::comptime_only;
+    use cubecl::prelude::*;
+
+    comptime_only!(Radix);
+}
+
+/// How one term of a physical axis moves when its dimension is walked one count of a compile-time
+/// unit ([`PhysicalAxisMap::term_step`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TermStep {
+    /// By this constant, in the physical axis's units.
+    Adds(isize),
+    /// By the term's runtime coefficient, read off the runtime map, times this many coordinates.
+    AddsCoefficient(usize),
+    /// Not at all.
+    Holds,
+    /// By no constant: the term is evaluated again where the walk lands.
+    Reevaluates,
+}
+
+impl Digit {
+    /// How this digit moves when its coordinate moves `coords_per_count` a count, in the digit's
+    /// own units, before its term's coefficient: a coarsest digit adds the quotient once its place
+    /// value divides the unit, a digit inside another holds once its period does, and any other
+    /// digit, or one whose radix the rule reads is [`Radix::Dynamic`], is evaluated again. A
+    /// coarsest digit's extent is never read, and a digit never answers
+    /// [`TermStep::AddsCoefficient`]: its coefficient is static.
+    pub fn step_by_coords(&self, coords_per_count: usize) -> TermStep {
+        match (self.quotient, self.place_value, self.extent) {
+            (Quotient::Whole, Radix::Static(place), _)
+                if coords_per_count.is_multiple_of(place) =>
+            {
+                TermStep::Adds((coords_per_count / place) as isize)
+            }
+            (Quotient::Modulo, Radix::Static(place), Radix::Static(extent))
+                if coords_per_count.is_multiple_of(place * extent) =>
+            {
+                TermStep::Holds
+            }
+            _ => TermStep::Reevaluates,
+        }
+    }
+}
+
+impl Radix {
+    /// The radix a value known as `constant` where the kernel expands is: [`Radix::Static`] where
+    /// it is a constant, [`Radix::Dynamic`] where it is only read when the kernel runs.
+    pub fn from_constant(constant: Option<u64>) -> Self {
+        constant.map_or(Radix::Dynamic, |value| Radix::Static(value as usize))
+    }
 }
 
 /// What a [`Digit`] keeps of `coordinate / place_value`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Quotient {
-    /// Its remainder by the digit's extent: a dimension folded inside another.
+pub enum Quotient {
+    /// Its remainder by the digit's extent: a dimension flattened inside another.
     Modulo,
-    /// All of it: the outermost dimension of the fold.
+    /// All of it: the outermost of the flattened dimensions.
     Whole,
 }
 
 /// One dimension's contribution to one physical axis: its coordinate, or one [`Digit`] of it,
 /// times `scale`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct DimensionTerm {
+pub struct DimensionTerm {
     pub dimension: Dimension,
     pub scale: Scale,
     pub digit: Option<Digit>,
@@ -140,9 +210,14 @@ impl DimensionTerm {
     /// The largest coordinate the term takes over a region `extent` long. For a digit this is
     /// its own `extent - 1`, an upper bound whatever extent and start the region has, since a
     /// window is never moved along a digit.
-    pub(crate) fn largest_coordinate(&self, extent: usize) -> usize {
-        match self.digit {
-            Some(digit) => digit.extent - 1,
+    pub fn largest_coordinate(&self, extent: usize) -> usize {
+        match self.digit.map(|digit| digit.extent) {
+            Some(Radix::Static(digits)) => digits - 1,
+            Some(Radix::Dynamic) => panic!(
+                "DimensionTerm::largest_coordinate: {:?}'s digit should have a static extent to span \
+                 a known range, and this one is read off the buffer",
+                self.dimension
+            ),
             None => extent - 1,
         }
     }
@@ -150,7 +225,7 @@ impl DimensionTerm {
 
 /// Whether a physical axis's terms can land on the same cell, as stated by the caller.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Composition {
+pub enum Composition {
     /// No two logical positions share a cell: the terms partition the dimension.
     Disjoint,
     /// No two logical positions share a cell, but the cells start at an offset: a partition
@@ -162,10 +237,21 @@ pub(crate) enum Composition {
     Overlapping,
 }
 
+impl Composition {
+    /// What these terms are once moved by an offset: a partition stays one cell a position,
+    /// translated.
+    pub fn shifted(self) -> Composition {
+        match self {
+            Composition::Disjoint | Composition::Translated => Composition::Translated,
+            Composition::Overlapping => Composition::Overlapping,
+        }
+    }
+}
+
 /// One buffer axis as `(Σ coordinate(dimension) * scale + offset) / divisor`, floored.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PhysicalAxisMap {
-    terms: SmallVec<[DimensionTerm; Space::MAX_RANK]>,
+    terms: SmallVec<[DimensionTerm; MAX_RANK]>,
     offset: Offset,
     divisor: Divisor,
     composition: Composition,
@@ -175,16 +261,30 @@ pub struct PhysicalAxisMap {
 
 /// What a physical axis is addressed by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Addressed {
+pub enum Addressed {
     /// The leading dimension of this map's terms, naming its coordinate group.
     By(Dimension),
-    /// A digit of a folded dimension: a coordinate of its own, never grouped with another axis.
+    /// A digit of a flattened dimension: a coordinate of its own, never grouped with another axis.
     ByDigit,
     /// Nothing: every position resolves to the same element.
     Broadcast,
 }
 
 impl PhysicalAxisMap {
+    /// One axis cut into blocks, stated in extents, coarsest first:
+    /// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`.
+    ///
+    /// # Assumptions
+    ///
+    /// `extents` names at least one dimension, each at least one wide.
+    ///
+    /// # Panics
+    ///
+    /// On no extents, or an extent of zero.
+    pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
+        super::axes_builder::split(extents)
+    }
+
     /// A map addressing no dimension: every position resolves to the same element.
     pub fn broadcast() -> Self {
         PhysicalAxisMap::scaled(&[])
@@ -193,21 +293,6 @@ impl PhysicalAxisMap {
     /// `dimension` whole, or the coarsest of the pieces it is stored as.
     pub fn of(dimension: Dimension) -> Self {
         PhysicalAxisMap::piece_of(dimension, 0)
-    }
-
-    /// One of the pieces `dimension` is stored as, an axis each, `piece` of them coarser.
-    pub fn piece_of(dimension: Dimension, piece: usize) -> Self {
-        PhysicalAxisMap {
-            terms: SmallVec::from_slice(&[DimensionTerm {
-                dimension,
-                scale: Scale::Static(1),
-                digit: None,
-            }]),
-            offset: Offset::Static(0),
-            divisor: Divisor::Static(1),
-            composition: Composition::Disjoint,
-            piece,
-        }
     }
 
     /// This physical axis partitioned by several logical ones, coarsest first:
@@ -220,7 +305,7 @@ impl PhysicalAxisMap {
 
     /// An affine combination, e.g. `affine(&[(Oh, stride), (Rh, dilation)])`.
     pub fn affine(terms: &[(Dimension, usize)]) -> Self {
-        let terms: SmallVec<[(Dimension, Scale); Space::MAX_RANK]> = terms
+        let terms: SmallVec<[(Dimension, Scale); MAX_RANK]> = terms
             .iter()
             .map(|&(dimension, scale)| {
                 (
@@ -272,56 +357,9 @@ impl PhysicalAxisMap {
             "PhysicalAxisMap::shifted: shift once, before `over`"
         );
         if offset != Offset::Static(0) {
-            self.composition = match self.composition {
-                Composition::Disjoint | Composition::Translated => Composition::Translated,
-                Composition::Overlapping => Composition::Overlapping,
-            };
+            self.composition = self.composition.shifted();
         }
         self.offset = offset;
-        self
-    }
-
-    /// The same map with each term on a dimension of `fold` read as its digit of `into`
-    /// ([`Projection::folded`](crate::Projection::folded)), `fold` outermost first.
-    pub(crate) fn folded(mut self, into: Dimension, fold: &[(Dimension, usize)]) -> Self {
-        let mut read = false;
-        for term in self.terms.iter_mut() {
-            let Some(at) = fold.iter().position(|&(d, _)| d == term.dimension) else {
-                continue;
-            };
-            assert!(
-                !read,
-                "PhysicalAxisMap::folded: this axis reads two dimensions of the fold; one digit an \
-                 axis"
-            );
-            assert!(
-                matches!(term.scale, Scale::Static(s) if s > 0),
-                "PhysicalAxisMap::folded: {:?} steps by {:?}; a digit takes a static forward \
-                 coefficient",
-                term.dimension,
-                term.scale
-            );
-            read = true;
-            *term = DimensionTerm {
-                dimension: into,
-                scale: term.scale,
-                digit: Some(Digit {
-                    place_value: fold[at + 1..].iter().map(|&(_, e)| e).product(),
-                    extent: fold[at].1,
-                    quotient: match at {
-                        0 => Quotient::Whole,
-                        _ => Quotient::Modulo,
-                    },
-                }),
-            };
-        }
-        if read {
-            assert!(
-                self.divisor.is_unit(),
-                "PhysicalAxisMap::folded: a digit under a division is refused"
-            );
-            self.composition = Composition::Overlapping;
-        }
         self
     }
 
@@ -352,6 +390,103 @@ impl PhysicalAxisMap {
         self.reduced()
     }
 
+    /// The offset of this physical axis.
+    pub fn offset(&self) -> Offset {
+        self.offset
+    }
+
+    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
+    /// dynamic.
+    pub fn scale(&self, dimension: Dimension) -> isize {
+        self.terms
+            .iter()
+            .find(|t| t.dimension == dimension)
+            .map_or(0, |t| t.scale.get())
+    }
+}
+
+impl PhysicalAxisMap {
+    /// One of the pieces `dimension` is stored as, an axis each, `piece` of them coarser.
+    pub(crate) fn piece_of(dimension: Dimension, piece: usize) -> Self {
+        PhysicalAxisMap {
+            terms: SmallVec::from_slice(&[DimensionTerm {
+                dimension,
+                scale: Scale::Static(1),
+                digit: None,
+            }]),
+            offset: Offset::Static(0),
+            divisor: Divisor::Static(1),
+            composition: Composition::Disjoint,
+            piece,
+        }
+    }
+
+    /// One `digit` of `dimension`'s coordinate at coefficient `1`: a buffer axis storing a piece
+    /// of the coordinate, read as the digit it is
+    /// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
+    pub(crate) fn digit_of(dimension: Dimension, digit: Digit) -> Self {
+        PhysicalAxisMap {
+            terms: SmallVec::from_slice(&[DimensionTerm {
+                dimension,
+                scale: Scale::Static(1),
+                digit: Some(digit),
+            }]),
+            offset: Offset::Static(0),
+            divisor: Divisor::Static(1),
+            composition: Composition::Overlapping,
+            piece: 0,
+        }
+    }
+}
+
+impl PhysicalAxisMap {
+    /// The same map with each term on a dimension of `merged` read as its digit of `into`
+    /// ([`Projection::flattened`](crate::Projection::flattened)), `merged` outermost first.
+    pub(crate) fn flattened(mut self, into: Dimension, merged: &[(Dimension, usize)]) -> Self {
+        let mut read = false;
+        for term in self.terms.iter_mut() {
+            let Some(at) = merged.iter().position(|&(d, _)| d == term.dimension) else {
+                continue;
+            };
+            assert!(
+                !read,
+                "PhysicalAxisMap::flattened: this axis reads two of the flattened dimensions; one digit an \
+                 axis"
+            );
+            assert!(
+                matches!(term.scale, Scale::Static(s) if s > 0),
+                "PhysicalAxisMap::flattened: {:?} steps by {:?}; a digit takes a static forward \
+                 coefficient",
+                term.dimension,
+                term.scale
+            );
+            read = true;
+            *term = DimensionTerm {
+                dimension: into,
+                scale: term.scale,
+                digit: Some(Digit {
+                    place_value: Radix::Static(merged[at + 1..].iter().map(|&(_, e)| e).product()),
+                    extent: Radix::Static(merged[at].1),
+                    quotient: match at {
+                        0 => Quotient::Whole,
+                        _ => Quotient::Modulo,
+                    },
+                }),
+            };
+        }
+        if read { self.reading_a_digit() } else { self }
+    }
+
+    /// The same map once a term reads a digit: such a map overlaps.
+    fn reading_a_digit(mut self) -> Self {
+        assert!(
+            self.divisor.is_unit(),
+            "PhysicalAxisMap::flattened: a digit under a division is refused"
+        );
+        self.composition = Composition::Overlapping;
+        self
+    }
+
     /// The same mapping without a divisor, when every static coefficient is divisible by it.
     fn reduced(mut self) -> Self {
         let (Divisor::Static(d), Offset::Static(o)) = (self.divisor, self.offset) else {
@@ -375,12 +510,10 @@ impl PhysicalAxisMap {
 
     /// What this physical axis is addressed by.
     pub(crate) fn addressed(&self) -> Addressed {
-        if self.digit_dimension().is_some() {
-            return Addressed::ByDigit;
-        }
-        match self.terms().first() {
-            Some(term) => Addressed::By(term.dimension),
-            None => Addressed::Broadcast,
+        match (self.digit_dimension(), self.terms().first()) {
+            (Some(_), _) => Addressed::ByDigit,
+            (None, Some(term)) => Addressed::By(term.dimension),
+            (None, None) => Addressed::Broadcast,
         }
     }
 
@@ -414,7 +547,7 @@ impl PhysicalAxisMap {
 
     /// The `(dimension, coefficient)` radices a disjoint map claims, coarsest first; empty
     /// otherwise.
-    pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); Space::MAX_RANK]> {
+    pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); MAX_RANK]> {
         match self.composition {
             Composition::Overlapping | Composition::Translated => SmallVec::new(),
             Composition::Disjoint => self
@@ -425,43 +558,62 @@ impl PhysicalAxisMap {
         }
     }
 
-    /// The offset of this physical axis.
-    pub fn offset(&self) -> Offset {
-        self.offset
-    }
-
     /// The divisor, [`Static(1)`](Divisor::Static) unless [`over`](Self::over) made it rational.
     pub(crate) fn divisor(&self) -> Divisor {
         self.divisor
     }
 
-    /// Whether stepping term `term` is an addition: its dimension is not kept inside a floor or
-    /// read as a digit, which wraps, so the ends of a run along it do not bound its middle.
-    pub(crate) fn steps_by_add(&self, term: usize) -> bool {
-        self.terms[term].digit.is_none()
-            && (!self.is_rational() || self.static_offset_step(term).is_some())
+    /// How term `term` moves when its dimension moves `coords_per_count` a count, in this axis's
+    /// units read `lines` values a line ([`TermStep`]):
+    /// - a digit as [`Digit::step_by_coords`] says, an `Adds` scaled by its coefficient;
+    /// - a plain term of static coefficient `s` under a static divisor `d` (`1` on an integer
+    ///   axis) adds `coords_per_count·s / (d·lines)` where that division is exact;
+    /// - a plain term of dynamic coefficient on an integer axis adds its coefficient times
+    ///   `coords_per_count`;
+    /// - every other term is evaluated again, a term under a dynamic divisor and a dynamic
+    ///   coefficient under a divisor among them, whatever its coefficient.
+    ///
+    /// # Assumptions
+    ///
+    /// - `term` is one of this axis's terms.
+    /// - `coords_per_count` counts the units the term's coordinate counts.
+    /// - `lines` is the values a line of this axis holds where the term's coefficient is read in
+    ///   lines, `1` where it is read in values.
+    ///
+    /// # Guarantees
+    ///
+    /// - For every coordinate `x` and count `n`, the term's value at `x + n·coords_per_count`
+    ///   less its value at `x` is `n·c` under `Adds(c)`, `n·u` times its runtime coefficient
+    ///   under `AddsCoefficient(u)`, and `0` under `Holds`; under a division, the axis's value
+    ///   moves so whatever its other terms.
+    pub(crate) fn term_step(&self, term: usize, coords_per_count: usize, lines: usize) -> TermStep {
+        let at = self.terms[term];
+        match at.digit.map(|digit| digit.step_by_coords(coords_per_count)) {
+            Some(TermStep::Adds(digits)) => TermStep::Adds(digits * at.scale.get()),
+            Some(step) => step,
+            None => self.plain_step(at.scale, coords_per_count, lines),
+        }
     }
 
-    /// Term `term`'s static additive step, `None` if dynamic; panics for one kept inside a floor
-    /// and for a digit, which has no step.
-    pub(crate) fn additive_step(&self, term: usize) -> Option<isize> {
-        assert!(
-            self.terms[term].digit.is_none(),
-            "PhysicalAxisMap::additive_step: {:?} is read as a digit, which has no step",
-            self.terms()[term].dimension
-        );
-        assert!(
-            self.steps_by_add(term),
-            "PhysicalAxisMap::additive_step: {:?} stays inside this dimension's floor, so stepping \
-             it is not an addition and the map has to be summed at every position",
-            self.terms()[term].dimension
-        );
-        if self.is_rational() {
-            return self.static_offset_step(term).map(|step| step as isize);
-        }
-        match self.terms()[term].scale {
-            Scale::Static(s) => Some(s),
-            Scale::Dynamic { .. } => None,
+    /// Whether term `term` is summed inside this axis's floor rather than stepped past it: a term
+    /// of a rational axis whose coefficient the divisor does not divide.
+    pub(crate) fn kept_in_floor(&self, term: usize) -> bool {
+        self.is_rational() && self.static_offset_step(term).is_none()
+    }
+
+    /// [`term_step`](Self::term_step) of a plain term of coefficient `scale`: the move over the
+    /// divisor and the line together, so a step a line division makes fractional is no constant.
+    fn plain_step(&self, scale: Scale, coords_per_count: usize, lines: usize) -> TermStep {
+        let moved = coords_per_count as isize;
+        let whole = |d: usize| (d * lines) as isize;
+        match (self.divisor, scale) {
+            (Divisor::Static(d), Scale::Static(s)) if (moved * s).rem_euclid(whole(d)) == 0 => {
+                TermStep::Adds(moved * s / whole(d))
+            }
+            (Divisor::Static(1), Scale::Dynamic { .. }) => {
+                TermStep::AddsCoefficient(coords_per_count)
+            }
+            _ => TermStep::Reevaluates,
         }
     }
 
@@ -517,15 +669,6 @@ impl PhysicalAxisMap {
         self.terms.iter().any(|t| t.dimension == dimension)
     }
 
-    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
-    /// dynamic.
-    pub fn scale(&self, dimension: Dimension) -> isize {
-        self.terms
-            .iter()
-            .find(|t| t.dimension == dimension)
-            .map_or(0, |t| t.scale.get())
-    }
-
     /// The one [`Dimension`] this map is the identity of, `None` otherwise.
     pub(crate) fn identity_dimension(&self) -> Option<Dimension> {
         match self.terms.as_slice() {
@@ -550,7 +693,7 @@ impl PhysicalAxisMap {
     pub(crate) fn flattened_dimensions(
         &self,
         space: &Space,
-    ) -> Option<SmallVec<[Dimension; Space::MAX_RANK]>> {
+    ) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
         if self.terms.is_empty()
             || self.offset != Offset::Static(0)
             || !self.divisor.is_unit()
@@ -565,7 +708,7 @@ impl PhysicalAxisMap {
                 Scale::Static(scale) => usize::try_from(scale).ok().map(|s| (term.dimension, s)),
                 Scale::Dynamic { .. } => None,
             })
-            .collect::<Option<SmallVec<[(Dimension, usize); Space::MAX_RANK]>>>()?;
+            .collect::<Option<SmallVec<[(Dimension, usize); MAX_RANK]>>>()?;
         terms.sort_by_key(|&(_, scale)| scale);
         let mut next_scale = Some(1);
         for &(dimension, scale) in &terms {
@@ -597,28 +740,210 @@ mod tests {
     #[test]
     fn a_plain_affine_term_steps_by_its_coefficient() {
         let map = PhysicalAxisMap::affine(&[(A, 2), (B, 3)]);
-        assert_eq!(map.additive_step(0), Some(2));
-        assert_eq!(map.additive_step(1), Some(3));
+        assert_eq!(map.term_step(1, 4, 1), TermStep::Adds(12));
+    }
+
+    /// A digit of place `7`: whole, it adds once the unit is a multiple of `7`.
+    #[test]
+    fn a_whole_digit_adds_when_the_unit_is_a_multiple_of_its_place_value() {
+        let digit = Digit {
+            place_value: Radix::Static(7),
+            extent: Radix::Static(5),
+            quotient: Quotient::Whole,
+        };
+        assert_eq!(digit.step_by_coords(14), TermStep::Adds(2));
+    }
+
+    /// A digit of place `2` inside another, `3` of it: one count of `6` wraps it whole.
+    #[test]
+    fn a_modulo_digit_holds_when_the_unit_spans_its_period() {
+        let digit = Digit {
+            place_value: Radix::Static(2),
+            extent: Radix::Static(3),
+            quotient: Quotient::Modulo,
+        };
+        assert_eq!(digit.step_by_coords(6), TermStep::Holds);
     }
 
     #[test]
-    fn a_dynamic_coefficient_has_no_static_step() {
+    fn a_whole_digit_reevaluates_when_its_place_does_not_divide_the_unit() {
+        let whole = Digit {
+            place_value: Radix::Static(7),
+            extent: Radix::Static(5),
+            quotient: Quotient::Whole,
+        };
+        assert_eq!(whole.step_by_coords(3), TermStep::Reevaluates);
+    }
+
+    /// A unit that is a multiple of the digit's place, not of its period, moves it by no constant.
+    #[test]
+    fn a_modulo_digit_reevaluates_inside_its_period() {
+        let inside = Digit {
+            place_value: Radix::Static(2),
+            extent: Radix::Static(7),
+            quotient: Quotient::Modulo,
+        };
+        assert_eq!(inside.step_by_coords(4), TermStep::Reevaluates);
+    }
+
+    #[test]
+    fn a_modulo_digit_whose_extent_is_read_off_the_buffer_reevaluates() {
+        let inside = Digit {
+            place_value: Radix::Static(1),
+            extent: Radix::Dynamic,
+            quotient: Quotient::Modulo,
+        };
+        assert_eq!(inside.step_by_coords(16), TermStep::Reevaluates);
+    }
+
+    /// The coarsest digit never reads its extent, so the buffer's runtime count of its tiles does
+    /// not stop it from adding.
+    #[test]
+    fn a_whole_digit_adds_whatever_its_extent() {
+        let coarsest = Digit {
+            place_value: Radix::Static(16),
+            extent: Radix::Dynamic,
+            quotient: Quotient::Whole,
+        };
+        assert_eq!(coarsest.step_by_coords(32), TermStep::Adds(2));
+    }
+
+    #[test]
+    fn a_digit_whose_place_value_is_read_off_the_buffer_reevaluates() {
+        let unstated = Digit {
+            place_value: Radix::Dynamic,
+            extent: Radix::Dynamic,
+            quotient: Quotient::Whole,
+        };
+        assert_eq!(unstated.step_by_coords(16), TermStep::Reevaluates);
+    }
+
+    /// `⌊(3a + 4b)/2⌋`: `a` walked by two moves the floor by three.
+    #[test]
+    fn a_floored_term_adds_once_the_unit_makes_it_whole() {
+        let map = PhysicalAxisMap::affine(&[(A, 3), (B, 4)]).over(2);
+        assert_eq!(map.term_step(0, 2, 1), TermStep::Adds(3));
+    }
+
+    /// `⌊(3a + 4b)/2⌋`: `a` walked by one moves the floor by no constant.
+    #[test]
+    fn a_floored_term_reevaluates_while_the_unit_leaves_it_fractional() {
+        let map = PhysicalAxisMap::affine(&[(A, 3), (B, 4)]).over(2);
+        assert_eq!(map.term_step(0, 1, 1), TermStep::Reevaluates);
+    }
+
+    /// `⌊(2a + b)/4⌋` read two values a line, `a` walked by two: `a`'s move is one value past the
+    /// floor, half a line, so no constant.
+    #[test]
+    fn a_step_a_line_makes_fractional_reevaluates() {
+        let map = PhysicalAxisMap::affine(&[(A, 2), (B, 1)]).over(4);
+        assert_eq!(map.term_step(0, 2, 1), TermStep::Adds(1));
+        assert_eq!(map.term_step(0, 2, 2), TermStep::Reevaluates);
+    }
+
+    #[test]
+    fn a_dynamic_coefficient_adds_its_coefficient() {
         let map = PhysicalAxisMap::scaled(&[(A, Scale::Static(2)), (B, Scale::Dynamic { max: 4 })]);
-        assert_eq!(map.additive_step(1), None);
-    }
-
-    /// `⌊(x + m·4)/2⌋` moves by `2` per `m`.
-    #[test]
-    fn a_divisible_term_steps_by_what_the_floor_factors_out() {
-        let map = PhysicalAxisMap::affine(&[(A, 3), (B, 4)]).over(2);
-        assert_eq!(map.additive_step(1), Some(2));
+        assert_eq!(map.term_step(1, 3, 1), TermStep::AddsCoefficient(3));
     }
 
     #[test]
-    #[should_panic(expected = "stays inside this dimension's floor")]
-    fn an_indivisible_term_under_a_floor_cannot_be_stepped() {
+    fn a_dynamic_divisor_reevaluates() {
+        let divided = PhysicalAxisMap::affine(&[(A, 4)]).over(Divisor::Dynamic { min: 2 });
+        assert_eq!(divided.term_step(0, 2, 1), TermStep::Reevaluates);
+    }
+
+    #[test]
+    fn a_term_whose_coefficient_the_divisor_does_not_divide_is_kept_in_the_floor() {
         let map = PhysicalAxisMap::affine(&[(A, 3), (B, 4)]).over(2);
-        map.additive_step(0);
+        assert!(map.kept_in_floor(0));
+        assert!(!map.kept_in_floor(1));
+    }
+
+    /// The step a digit answers is the difference of its values at both ends of the walk,
+    /// wherever it starts, for every place, extent, coefficient and unit.
+    #[test]
+    fn a_digit_step_matches_evaluating_the_digit() {
+        let digit_value = |place: usize, extent: usize, quotient, x: usize| match quotient {
+            Quotient::Whole => x / place,
+            Quotient::Modulo => x / place % extent,
+        };
+        for place in 1..5 {
+            for extent in 1..5 {
+                for quotient in [Quotient::Whole, Quotient::Modulo] {
+                    for scale in 1..4isize {
+                        let digit = Digit {
+                            place_value: Radix::Static(place),
+                            extent: Radix::Static(extent),
+                            quotient,
+                        };
+                        let map = PhysicalAxisMap {
+                            terms: SmallVec::from_slice(&[DimensionTerm {
+                                dimension: A,
+                                scale: Scale::Static(scale),
+                                digit: Some(digit),
+                            }]),
+                            offset: Offset::Static(0),
+                            divisor: Divisor::Static(1),
+                            composition: Composition::Overlapping,
+                            piece: 0,
+                        };
+                        for unit in 1..13 {
+                            let step = map.term_step(0, unit, 1);
+                            let constant = match step {
+                                TermStep::Adds(c) => Some(c),
+                                TermStep::Holds => Some(0),
+                                TermStep::AddsCoefficient(_) | TermStep::Reevaluates => None,
+                            };
+                            for (x, n) in (0..24).flat_map(|x| (0..4).map(move |n| (x, n))) {
+                                let moved = (digit_value(place, extent, quotient, x + n * unit)
+                                    as isize
+                                    - digit_value(place, extent, quotient, x) as isize)
+                                    * scale;
+                                if let Some(c) = constant {
+                                    assert_eq!(moved, n as isize * c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The step a plain term under a divisor answers is the difference of the axis's values at
+    /// both ends of the walk, and it is a constant exactly where the divisor divides the move.
+    #[test]
+    fn a_floored_step_matches_evaluating_the_axis() {
+        let plain = |dimension, scale| DimensionTerm {
+            dimension,
+            scale: Scale::Static(scale),
+            digit: None,
+        };
+        for divisor in 1..5usize {
+            for scale in 0..6isize {
+                // Built whole, as `over` would reduce a divisor every coefficient cancels.
+                let map = PhysicalAxisMap {
+                    terms: SmallVec::from_slice(&[plain(A, scale), plain(B, 3)]),
+                    offset: Offset::Static(0),
+                    divisor: Divisor::Static(divisor),
+                    composition: Composition::Overlapping,
+                    piece: 0,
+                };
+                let axis = |a: isize, b: isize| (a * scale + b * 3).div_euclid(divisor as isize);
+                for unit in 1..7 {
+                    let step = map.term_step(0, unit, 1);
+                    let whole = (unit as isize * scale).rem_euclid(divisor as isize) == 0;
+                    assert_eq!(step != TermStep::Reevaluates, whole);
+                    let TermStep::Adds(c) = step else { continue };
+                    for (a, b) in (0..6).flat_map(|a| (0..6).map(move |b| (a, b))) {
+                        for n in 0..4isize {
+                            assert_eq!(axis(a + n * unit as isize, b) - axis(a, b), n * c);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -657,7 +982,7 @@ mod tests {
         let map =
             PhysicalAxisMap::scaled(&[(A, Scale::Static(1)), (B, Scale::Static(-2))]).shifted(3);
         assert_eq!(map.scale(B), -2);
-        assert_eq!(map.additive_step(1), Some(-2));
+        assert_eq!(map.term_step(1, 1, 1), TermStep::Adds(-2));
         assert!(map.has_negative_scale());
         assert!(!PhysicalAxisMap::scaled(&[(A, Scale::Static(-1))]).is_identity(A));
 
@@ -893,40 +1218,39 @@ mod tests {
     const C: Dimension = Dimension(2);
     const P: Dimension = Dimension(3);
     /// `P = a * 7 + b`, `a` under 5.
-    const FOLD: [(Dimension, usize); 2] = [(A, 5), (B, 7)];
+    const MERGED: [(Dimension, usize); 2] = [(A, 5), (B, 7)];
 
-    /// `h = a * 2 + tap - 1` folded: `a`'s term becomes the outermost digit of `P`, in place, and
+    /// `h = a * 2 + tap - 1` flattened: `a`'s term becomes the outermost digit of `P`, in place, and
     /// the axis is a coordinate of its own.
     #[test]
-    fn a_folded_term_reads_its_digit_in_place() {
+    fn a_flattened_term_reads_its_digit_in_place() {
         let map = PhysicalAxisMap::affine(&[(A, 2), (C, 1)])
             .shifted(-1)
-            .folded(P, &FOLD);
+            .flattened(P, &MERGED);
         assert_eq!(map.digit_dimension(), Some(P));
         assert_eq!(map.addressed(), Addressed::ByDigit);
         assert_eq!(
             map.terms()[0].digit,
             Some(Digit {
-                place_value: 7,
-                extent: 5,
+                place_value: Radix::Static(7),
+                extent: Radix::Static(5),
                 quotient: Quotient::Whole
             })
         );
         assert_eq!(map.scale(P), 2);
         assert_eq!(map.offset(), Offset::Static(-1));
-        assert!(!map.steps_by_add(0));
-        assert_eq!(map.additive_step(1), Some(1));
+        assert_eq!(map.term_step(0, 7, 1), TermStep::Adds(2));
         assert_eq!(map.composition(), Composition::Overlapping);
         assert!(map.claimed_radices().is_empty());
         assert_eq!(map.terms()[0].largest_coordinate(64), 4);
         assert_eq!(map.terms()[1].largest_coordinate(3), 2);
 
-        let columns = PhysicalAxisMap::affine(&[(C, 1), (B, 1)]).folded(P, &FOLD);
+        let columns = PhysicalAxisMap::affine(&[(C, 1), (B, 1)]).flattened(P, &MERGED);
         assert_eq!(
             columns.terms()[1].digit,
             Some(Digit {
-                place_value: 1,
-                extent: 7,
+                place_value: Radix::Static(1),
+                extent: Radix::Static(7),
                 quotient: Quotient::Modulo
             })
         );

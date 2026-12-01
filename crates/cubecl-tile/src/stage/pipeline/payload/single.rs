@@ -4,7 +4,7 @@ use cubecl::prelude::*;
 
 use crate::*;
 
-use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, stage_one};
+use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, bring_if_refilled, stage_one};
 
 #[cube]
 impl Payload<Tile> for Tile {
@@ -47,8 +47,6 @@ impl Payload<Tile> for Tile {
         #[comptime] refills: Vec<Refill>,
         #[comptime] only: Refill,
     ) {
-        if comptime!(refills[0] == only) {
-            meeting.fill(self, &src.at(region));
-        }
+        bring_if_refilled(self, src, meeting, region, comptime!(refills[0] == only));
     }
 }
