@@ -122,6 +122,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         }),
         mem,
     );
+    let products = mem.products();
     let scales = scales_per_load(this, lands.clone());
     let lines_under = comptime!(sw / vw / scales);
     #[unroll]
@@ -131,6 +132,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             this.carried_scales()
                 .at_coords(&first, space.clone(), comptime!(Guard::Checked)),
             through_products,
+            products,
         );
         decode.write_lines::<S, O, I, WP, VW>(
             held,
@@ -219,9 +221,13 @@ struct ScaledDecode {
 
 #[cube]
 impl ScaledDecode {
-    fn under<O: Numeric>(scale: f32, #[comptime] through_products: bool) -> ScaledDecode {
+    fn under<O: Numeric>(
+        scale: f32,
+        #[comptime] through_products: bool,
+        products: &ComptimeOption<ProductTable>,
+    ) -> ScaledDecode {
         let (products_low, products_high) = if through_products {
-            e2m1_products_scaled_by::<O>(scale)
+            e2m1_products_of::<O>(scale, products)
         } else {
             (0u32.runtime(), 0u32.runtime())
         };
@@ -547,7 +553,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             space,
         );
         let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
-        let decode = ScaledDecode::under::<O>(block * coarse, through_products);
+        let decode = ScaledDecode::under::<O>(block * coarse, through_products, mem.products());
         decode.write_lines::<S, O, I, WP, VW>(
             held,
             out,
@@ -679,6 +685,118 @@ fn e2m1_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32) {
         e2m1_products_from::<O>(scale, FP8_PER_WORD),
     )
 }
+
+/// [`e2m1_products_scaled_by`], out of `products` where a table is held and holds `scale`'s.
+#[cube]
+fn e2m1_products_of<O: Numeric>(scale: f32, products: &ComptimeOption<ProductTable>) -> (u32, u32) {
+    #[comptime]
+    match products {
+        ComptimeOption::Some(table) => e2m1_products_through::<O>(scale, table),
+        ComptimeOption::None => e2m1_products_scaled_by::<O>(scale),
+    }
+}
+
+/// [`e2m1_products_scaled_by`] read out of `table` for a power of two no larger than its first
+/// entry's, built for any other `scale`. A scale below its last entry's reads the last, whose
+/// products are zero as every smaller one's are.
+#[cube]
+fn e2m1_products_through<O: Numeric>(scale: f32, table: &ProductTable) -> (u32, u32) {
+    let bits = u32::reinterpret(scale);
+    let exponent = i32::cast_from(bits >> F32_MANTISSA_BITS) - F32_EXPONENT_BIAS;
+    let tabled = (bits & F32_MANTISSA) == 0 && exponent <= PRODUCT_TABLE_TOP;
+    if tabled {
+        let below = min(
+            PRODUCT_TABLE_TOP - exponent,
+            PRODUCT_TABLE_ENTRIES as i32 - 1,
+        );
+        table.entry(u32::cast_from(below))
+    } else {
+        e2m1_products_scaled_by::<O>(scale)
+    }
+}
+
+/// The table of [`e2m1_products_scaled_by`] in `e4m3` of every block scale from `2^6` down to
+/// `2^-15` ([`ProductTable`]), built by the cube's units together.
+///
+/// # Assumptions
+///
+/// - Every unit of the cube runs it: they meet once it is filled.
+#[cube]
+pub(crate) fn e2m1_product_table() -> ProductTable {
+    let define!(E4m3) = comptime!(ElemType::Float(FloatKind::E4M3));
+    let mut words = Shared::<[u32]>::new_slice(PRODUCT_TABLE_BYTES / 4);
+    for entry in range_stepped(UNIT_POS, PRODUCT_TABLE_ENTRIES as u32, CUBE_DIM) {
+        let exponent = PRODUCT_TABLE_TOP - i32::cast_from(entry) + F32_EXPONENT_BIAS;
+        let scale = f32::reinterpret(u32::cast_from(exponent) << F32_MANTISSA_BITS);
+        let (low, high) = e2m1_products_scaled_by::<E4m3>(scale);
+        let first = (entry * 2) as usize;
+        words[first] = low;
+        words[first + 1] = high;
+    }
+    sync_cube();
+    ProductTable::over(words)
+}
+
+/// `src` carrying the table of its products ([`ProductTable`]) where stages decode its `e2m1`
+/// codes under `ue8m0` block scales into `decoded`, `e4m3`; `src` as it is otherwise. The table is
+/// built where this is called.
+///
+/// # Assumptions
+///
+/// - Every unit of the cube runs it, as the table's build needs.
+pub(crate) fn through_product_table(_src: &Tile, _decoded: Option<ElemType>) -> Tile {
+    cubecl::unexpanded!()
+}
+
+pub(crate) mod through_product_table {
+    use super::*;
+
+    pub(crate) fn expand(scope: &Scope, src: &TileExpand, decoded: Option<ElemType>) -> TileExpand {
+        if !reads_product_table(scope, src, decoded) {
+            return src.clone();
+        }
+        let table = e2m1_product_table::expand(scope);
+        let mut out = src.clone();
+        match out.kind_mut() {
+            TileKindExpand::Memory(memory) => memory.set_products(table),
+            TileKindExpand::PlaneTile(_)
+            | TileKindExpand::PlanePartition(_)
+            | TileKindExpand::TmaGmem(_)
+            | TileKindExpand::Procedural(_)
+            | TileKindExpand::Lines(_) => {
+                unreachable!("through_product_table: the codes it tables lie in memory")
+            }
+        }
+        out
+    }
+
+    /// Whether a decode of `src` into `decoded` reads a [`ProductTable`]: `e2m1` codes in memory
+    /// under `ue8m0` block scales, decoded into `e4m3`.
+    fn reads_product_table(scope: &Scope, src: &TileExpand, decoded: Option<ElemType>) -> bool {
+        let into_e4m3 = decoded == Some(ElemType::Float(FloatKind::E4M3));
+        let in_memory = matches!(src.kind(), TileKindExpand::Memory(_));
+        let e2m1 = matches!(
+            src.__expand_packing_method(scope),
+            Packing::Packed {
+                field: Field::Quant(QuantValue::E2M1)
+                    | Field::Placed {
+                        value: QuantValue::E2M1,
+                        ..
+                    }
+            }
+        );
+        let scales = src.carried_scales();
+        let ue8m0 = scales.__expand_scaled_method(scope)
+            && scales.__expand_innermost_scale_method(scope).element()
+                == ElemType::Float(FloatKind::UE8M0);
+        into_e4m3 && in_memory && e2m1 && ue8m0
+    }
+}
+
+/// An `f32`'s mantissa bits, below its exponent's.
+const F32_MANTISSA_BITS: u32 = 23;
+const F32_MANTISSA: u32 = (1 << F32_MANTISSA_BITS) - 1;
+const F32_EXPONENT_BIAS: i32 = 127;
 
 /// [`e2m1_products_scaled_by`] of the four codes from `first` on.
 #[cube]

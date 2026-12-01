@@ -12,6 +12,7 @@ use super::plan::StagePlan;
 use super::schedule::{Prefetch, StagesFill};
 use crate::stage::pipeline::async_stage;
 use crate::stage::pipeline::schedule;
+use crate::stage::transport::scaled::through_product_table;
 use crate::stage::transport::transposed::RunBlocks;
 use crate::*;
 
@@ -145,7 +146,12 @@ impl Stages<OperandPair> {
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
         let contracted = comptime!(Some(contracted));
-        Stages::pair(walk, lhs, rhs, staged, contracted, storage, depth, decoded)
+        // A decode of `e2m1` codes into `e4m3` reads its products out of a table built here.
+        let lhs = through_product_table(lhs, decoded);
+        let rhs = through_product_table(rhs, decoded);
+        Stages::pair(
+            walk, &lhs, &rhs, staged, contracted, storage, depth, decoded,
+        )
     }
 }
 
