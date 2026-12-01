@@ -195,6 +195,9 @@ impl Driver for Hip {
         queue: <Stream as DeviceStream>::Signal,
     ) -> Result<(), IoError> {
         debug_assert_eq!(source.size, target.size);
+        if std::env::var_os("CUBECL_SCAN").is_some() {
+            std::eprintln!("RELOCATE {:?} -> {:?} {}", source.ptr, target.ptr, source.size);
+        }
         // SAFETY: the caller guarantees two live, same-sized, disjoint device
         // allocations left alone until the stream is synchronized.
         let status = unsafe {
@@ -208,6 +211,9 @@ impl Driver for Hip {
         byte: u8,
         queue: <Stream as DeviceStream>::Signal,
     ) -> Result<(), IoError> {
+        if std::env::var_os("CUBECL_SCAN").is_some() {
+            std::eprintln!("FILL {:?} {}", target.ptr, target.size);
+        }
         // SAFETY: the caller guarantees a live device allocation left alone
         // until the work enqueued after the fill.
         let status = unsafe {
