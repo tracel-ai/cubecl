@@ -61,8 +61,9 @@ mod statement;
 ///   A function without generics whose runtime parameters and return are scalars (`bool` and
 ///   `usize` included, not `isize`), or tuples of them also gets
 ///   `f::table::<R>(comptime.., &inputs)`, which runs the function once per input in one launch,
-///   assumes every `usize` input fits the device's address width, and guarantees result `i` is
-///   the function's on input `i`. The runtime parameters cross as a tuple, even of one. The
+///   assumes every `usize` input fits the device's address width and the function reads no unit
+///   or cube position and calls no plane operation, and guarantees result `i` is the function's
+///   on input `i`. The runtime parameters cross as a tuple, even of one. The
 ///   `check!` macro runs it over whole domains.
 /// * `table` - implies `harness`, and generates the `table` for a function with a struct input
 ///   deriving `CubeHarness`, which only a table asked for gets.

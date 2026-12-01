@@ -26,6 +26,10 @@ pub struct LdmatrixLane {
 /// The row unit `unit` addresses of an `ldmatrix` reading `matrices` matrices: row `unit % 8` of
 /// matrix `unit / 8`, as PTX reads it from thread `unit`, wrapping onto the matrices where the
 /// plane has more units than they rows, whose addresses PTX does not read.
+///
+/// # Assumptions
+///
+/// `matrices` is 1, 2 or 4, the counts of `ldmatrix`.
 #[cube(harness)]
 pub fn ldmatrix_lane(unit: u32, #[comptime] matrices: u32) -> LdmatrixLane {
     let row = unit % 8;
@@ -285,13 +289,13 @@ mod tests {
 
     // The first check's oracle is the PTX ISA's `ldmatrix`: thread `l` addresses row `l % 8` of
     // matrix `l / 8`.
-    check!(ldmatrix_lane,
+    check!(name = ldmatrix_lane_is_the_row_ptx_reads_for_its_unit, ldmatrix_lane,
         comptime(matrices in [1u32, 2, 4]),
         unit in 0..64u32,
         requires = unit < 8 * matrices,
         oracle = LdmatrixLane { matrix: unit / 8, row: unit % 8 });
 
-    check!(name = ldmatrix_lane_check_2, ldmatrix_lane,
+    check!(name = ldmatrix_lane_wraps_onto_the_matrices_past_the_plane, ldmatrix_lane,
         comptime(matrices in [1u32, 2, 4]),
         unit in 0..64u32,
         requires = unit >= 8 * matrices,

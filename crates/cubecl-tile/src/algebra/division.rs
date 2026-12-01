@@ -35,13 +35,13 @@ pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
 mod tests {
     use super::*;
 
-    check!(floor_div,
+    check!(name = floor_div_rounds_toward_minus_infinity, floor_div,
         n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
         d in (1..16).chain([i32::MAX]),
         oracle = n.div_euclid(d));
 
-    check!(floor_div_rem,
+    check!(name = floor_div_rem_splits_n_into_quotient_and_remainder, floor_div_rem,
         n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
         d in (1..16).chain([i32::MAX]),
-        oracle = (n.div_euclid(d), n.rem_euclid(d)));
+        holds = |(q, r)| q as i64 * d as i64 + r as i64 == n as i64 && (0..d).contains(&r));
 }

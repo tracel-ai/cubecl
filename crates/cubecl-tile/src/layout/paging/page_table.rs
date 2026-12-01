@@ -501,6 +501,10 @@ fn last_index(count: u32) -> u32 {
 /// page's offset along the sequence axis, by `sequence_stride`, less the line's along the position
 /// axis, by `position_stride`. Wrapping where the line's offset passes the page's: a base is only
 /// ever added to the offset of a line at or past `line`.
+///
+/// # Assumptions
+///
+/// `page * sequence_stride` and `line * position_stride` fit a `u32`.
 #[cube(harness)]
 fn page_base(page: u32, line: u32, sequence_stride: u32, position_stride: u32) -> u32 {
     page.times(sequence_stride)
@@ -522,11 +526,11 @@ fn positions_past(coordinate: u32, #[comptime] unit: u32, start: u32) -> u32 {
 mod tests {
     use super::*;
 
-    check!(last_index,
+    check!(name = last_index_stops_at_zero, last_index,
         count in (0..64u32).chain([u32::MAX]),
         oracle = count.saturating_sub(1));
 
-    check!(page_base,
+    check!(name = page_base_wraps_back_to_its_page, page_base,
         page in 0..8u32,
         line in 0..40u32,
         sequence_stride in [64u32, 1024],

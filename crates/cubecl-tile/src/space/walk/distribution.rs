@@ -263,7 +263,7 @@ impl DimensionDistribution {
 mod tests {
     use super::*;
 
-    check!(quotient_rounded_up,
+    check!(name = quotient_rounded_up_is_the_ceiling_division, quotient_rounded_up,
         comptime(divisor in [1usize, 2, 3, 4, 8, 16, 32]),
         dividend in (0..64).chain((0..3).map(|k| u32::MAX as usize - (divisor - 1) - k)),
         oracle = dividend.div_ceil(divisor));

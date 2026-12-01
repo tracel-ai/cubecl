@@ -209,12 +209,12 @@ pub fn portion_of(this: Walk, steps: usize) -> Portion {
 mod tests {
     use super::*;
 
-    check!(region_share,
+    check!(name = region_share_splits_a_region_among_its_runs, region_share,
         bounds in every_run(),
         i in 0..bounds.touched,
         oracle = shared(bounds, i));
 
-    check!(portion_bounds,
+    check!(name = portion_bounds_cuts_the_steps_into_runs, portion_bounds,
         comptime(instances in INSTANCES),
         regions in REGIONS,
         stride in STRIDES,
@@ -223,14 +223,14 @@ mod tests {
 
     // The instances, regions and steps per region the portion is checked over: no region, odd and
     // even counts, more instances than steps, and runs straddling regions.
-    pub const INSTANCES: [usize; 5] = [1, 2, 3, 5, 8];
-    pub const REGIONS: core::ops::Range<usize> = 0..14;
-    pub const STRIDES: core::ops::Range<usize> = 1..6;
+    const INSTANCES: [usize; 5] = [1, 2, 3, 5, 8];
+    const REGIONS: core::ops::Range<usize> = 0..14;
+    const STRIDES: core::ops::Range<usize> = 1..6;
 
     /// Run `run` of `regions` regions of `stride` steps cut into `instances` runs, found by
     /// walking the steps: the shortest length that lets the runs cover them, and the regions
     /// holding a step of the run.
-    pub fn cut(regions: usize, stride: usize, run: usize, instances: usize) -> PortionBounds {
+    fn cut(regions: usize, stride: usize, run: usize, instances: usize) -> PortionBounds {
         let steps = regions * stride;
         let run_length = (0..)
             .find(|length| length * instances >= steps)
@@ -251,7 +251,7 @@ mod tests {
     }
 
     /// Every run [`cut`] makes over the regions and instances `portion_bounds` is checked on.
-    pub fn every_run() -> impl Iterator<Item = PortionBounds> {
+    fn every_run() -> impl Iterator<Item = PortionBounds> {
         INSTANCES.into_iter().flat_map(|instances| {
             REGIONS.flat_map(move |regions| {
                 STRIDES.flat_map(move |stride| {
@@ -263,7 +263,7 @@ mod tests {
 
     /// How region `bounds.first + i` is shared, found by walking its steps: those the run holds,
     /// and the runs holding any.
-    pub fn shared(bounds: PortionBounds, i: usize) -> RegionShare {
+    fn shared(bounds: PortionBounds, i: usize) -> RegionShare {
         let region_start = (bounds.first + i) * bounds.stride;
         let region = region_start..region_start + bounds.stride;
         let held = region

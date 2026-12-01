@@ -131,13 +131,13 @@ pub struct HarnessPlan {
 
 impl HarnessPlan {
     /// Whether the function gets a `table`: it tabulates, has no generics, and takes only plain
-    /// inputs or `asked` for it.
-    fn has_table(&self, asked: bool) -> bool {
+    /// inputs or has the `table` flag.
+    fn has_table(&self, table: &Flag) -> bool {
         let plain = self
             .params
             .iter()
             .all(|(_, value)| matches!(value, HarnessValue::Comptime(_)) || value.is_plain());
-        self.tabulates && self.generics.is_empty() && (asked || plain)
+        self.tabulates && self.generics.is_empty() && (table.is_present() || plain)
     }
 }
 
@@ -152,14 +152,14 @@ impl HarnessValue {
         }
     }
 
-    /// Whether the value crosses a table as a row: a scalar but an `isize`, a
-    /// generic scalar, a cube type, or a tuple of them.
+    /// Whether the value crosses a table as a row: a scalar but an `isize`, a cube type, or a
+    /// tuple of them.
     fn is_row(&self) -> bool {
         match self {
             HarnessValue::Scalar(ty) => {
                 !matches!(ty, Type::Path(path) if path.path.is_ident("isize"))
             }
-            HarnessValue::Generic(_) | HarnessValue::Cube(_) => true,
+            HarnessValue::Cube(_) => true,
             HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_row),
             _ => false,
         }
@@ -890,7 +890,7 @@ impl Launch {
              If the kernel fails to compile or run."
         );
 
-        let table = match plan.has_table(self.args.table.is_present()) {
+        let table = match plan.has_table(&self.args.table) {
             true => TableGenerator::new(self, plan).generate(gate)?,
             false => TokenStream::new(),
         };

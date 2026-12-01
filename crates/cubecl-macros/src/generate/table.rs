@@ -50,9 +50,14 @@ impl<'a> TableGenerator<'a> {
         let doc = format!(
             "Run [{name}()] once per input, each on a unit of its own in one launch of the given \
              runtime, and return the results in the order of the inputs.\n\n\
+             # Assumptions\n\n\
+             The function reads no unit or cube position and calls no plane operation.\n\n\
              # Panics\n\n\
              If the kernel fails to compile or run."
         );
+        let comptime_strs = comptime_names.iter().map(|name| name.to_string());
+        let (_, runtime) = self.params();
+        let runtime_strs = runtime.iter().map(|param| param.name.to_string());
         let gate = gate.attr();
 
         Ok(quote! {
@@ -64,6 +69,14 @@ impl<'a> TableGenerator<'a> {
 
             #gate
             #kernel
+
+            /// The comptime parameters of [`table`] in order.
+            #gate
+            pub const TABLE_COMPTIME: &[&str] = &[#(#comptime_strs),*];
+
+            /// The runtime parameters of [`table`] in order, which `check!` matches its domains to.
+            #gate
+            pub const TABLE_PARAMS: &[&str] = &[#(#runtime_strs),*];
 
             #gate
             #[allow(dead_code, clippy::too_many_arguments)]

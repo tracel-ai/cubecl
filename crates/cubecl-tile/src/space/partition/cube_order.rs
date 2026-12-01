@@ -103,8 +103,15 @@ fn along_first(swizzled: Coords2d) -> (usize, usize) {
 }
 
 /// [`swizzle`](fn@swizzle) over strips cut from a dimension of `strip_dimension` elements that
-/// `step_length` need not divide; the last strip holds what is left. An index past the grid lands
-/// off it.
+/// `step_length` need not divide; the last strip holds what is left.
+///
+/// # Assumptions
+///
+/// `num_steps` is at least one.
+///
+/// # Guarantees
+///
+/// An index past the grid lands off it.
 #[cube(harness)]
 fn swizzle_ragged(
     index: usize,
@@ -137,6 +144,10 @@ fn swizzle_ragged(
 }
 
 /// [`CubeOrder::swizzle`].
+///
+/// # Assumptions
+///
+/// `num_steps` is at least one.
 #[cube(harness)]
 pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> (u32, u32) {
     comptime!(assert!(
@@ -185,7 +196,7 @@ fn snake(
 mod tests {
     use super::*;
 
-    check!(swizzle_ragged,
+    check!(name = swizzle_ragged_walks_the_snake_over_a_ragged_last_strip, swizzle_ragged,
         comptime(step_length in [1u32, 2, 3, 4, 8]),
         num_steps in 1..17usize,
         strip_dimension in 1..17usize,
@@ -193,7 +204,7 @@ mod tests {
         args(index, num_steps, strip_dimension),
         oracle = walked(num_steps, step_length, strip_dimension)[index]);
 
-    check!(name = swizzle_ragged_check_2, swizzle_ragged,
+    check!(name = swizzle_ragged_lands_off_the_grid_past_it, swizzle_ragged,
         comptime(step_length in [1u32, 2, 4]),
         num_steps in 1..6usize,
         strip_dimension in 1..9usize,
@@ -201,14 +212,14 @@ mod tests {
         args(index, num_steps, strip_dimension),
         holds = |(step, along)| step as usize >= num_steps || along as usize >= strip_dimension);
 
-    check!(swizzle,
+    check!(name = swizzle_walks_the_snake_over_whole_strips, swizzle,
         comptime(step_length in [1u32, 2, 3, 4]),
         num_steps in 1..6usize,
         index in 0..num_steps * 4 * step_length as usize,
         args(index, num_steps),
         oracle = walked(num_steps, step_length, 4 * step_length as usize)[index]);
 
-    check!(snake,
+    check!(name = snake_runs_strips_and_steps_back_and_forth, snake,
         strip_index in 0..4u32,
         num_steps in 1..5usize,
         width in 1..4u32,
@@ -222,7 +233,7 @@ mod tests {
     /// The `(step, along)` of every box of strip `strip`, in the order the snake walks them: its
     /// steps first to last on an even strip and last to first on an odd one, each step's `width`
     /// boxes first to last on an even turn and last to first on an odd one, `offset` boxes along.
-    pub fn snaked(strip: u32, steps: usize, width: u32, offset: u32) -> Vec<(u32, u32)> {
+    fn snaked(strip: u32, steps: usize, width: u32, offset: u32) -> Vec<(u32, u32)> {
         let steps = 0..steps as u32;
         let steps: Vec<u32> = match strip % 2 {
             0 => steps.collect(),
@@ -242,7 +253,7 @@ mod tests {
     /// Every box of a grid of `steps` steps by `strip_dimension` boxes, in the order the swizzle
     /// walks them: strips `step_length` wide, the last holding what is left, each snaked in turn.
     /// Built once per grid, since a check reads it once per box.
-    pub fn walked(steps: usize, step_length: u32, strip_dimension: usize) -> Rc<[(u32, u32)]> {
+    fn walked(steps: usize, step_length: u32, strip_dimension: usize) -> Rc<[(u32, u32)]> {
         thread_local! {
             static WALKS: RefCell<HashMap<(usize, u32, usize), Rc<[(u32, u32)]>>> =
                 RefCell::default();

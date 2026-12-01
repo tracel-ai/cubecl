@@ -589,11 +589,7 @@ impl CubeTypeStruct {
                 ) -> #core::__private::vec::Vec<Self> {
                     #(let mut #outs = <#tys as #harness_output>::read(bytes, rows, lens).into_iter();)*
                     (0..rows)
-                        .map(|_| Self {
-                            #(#names: #outs
-                                .next()
-                                .expect("every field should hold a value for every row"),)*
-                        })
+                        .map(|_| Self { #(#names: #outs.next().expect("every column should hold a value for every row"),)* })
                         .collect()
                 }
             }

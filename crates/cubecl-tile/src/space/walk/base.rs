@@ -914,7 +914,7 @@ mod tests {
         }
     }
 
-    check!(reached_tile,
+    check!(name = reached_tile_follows_the_spread_and_direction, reached_tile,
         comptime(
             spread in [None, Some(Spread::Contiguous), Some(Spread::Interleaved)],
             reversed in [false, true],

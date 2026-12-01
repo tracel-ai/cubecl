@@ -711,11 +711,11 @@ mod tests {
         Field::Float(FloatKind::BF16),
     ];
 
-    check!(f16_bits_to_f32,
+    check!(name = f16_bits_decode_to_f32, f16_bits_to_f32,
         bits in 0..=0xFFFFu32,
         oracle = half::f16::from_bits(bits as u16).to_f32());
 
-    check!(f32_bits_to_f16,
+    check!(name = f32_bits_encode_to_f16, f32_bits_to_f16,
         bits in (0..=u16::MAX)
             .map(half::f16::from_bits)
             .filter(|value| value.is_finite())
@@ -737,20 +737,28 @@ mod tests {
         )
     }
 
-    check!(unpacked_and_repacked,
+    check!(name = a_slot_unpacks_to_its_decoded_value, unpacked_and_repacked,
     comptime(field in FIELDS),
     slot in 0..slot_count(field),
     word in [0, top_finite_code(field)]
         .into_iter()
         .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
     args(word, slot),
-    holds = |(value, packed)| {
+    holds = |(value, _)| {
         let expected = decoded(field, code_in(field, word, slot));
-        let finite = (0..slot_count(field))
-            .all(|other| decoded(field, code_in(field, word, other)).is_finite());
-        (value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan())
-            && (packed == word || !finite)
+        value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan()
     });
+
+    check!(name = a_line_of_finite_codes_repacks_to_its_word, unpacked_and_repacked,
+        comptime(field in FIELDS),
+        slot in 0..slot_count(field),
+        word in [0, top_finite_code(field)]
+            .into_iter()
+            .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
+        args(word, slot),
+        requires = (0..slot_count(field))
+            .all(|other| decoded(field, code_in(field, word, other)).is_finite()),
+        holds = |(_, packed)| packed == word);
 
     /// The value `field`'s code `code` stands for, decoded on the host.
     fn decoded(field: Field, code: u32) -> f32 {

@@ -252,10 +252,12 @@ fn push_one_tile(counts: &mut Coords<usize>, scales: &mut Coords<usize>) {
 mod tests {
     use super::*;
 
-    check!(tiles_from,
+    check!(name = tiles_from_counts_the_tiles_left_of_a_dimension, tiles_from,
         stride in [1usize, 2, 3, 4, 5, 1024],
         extent in (0..12).chain((0..3).map(|k| u32::MAX as usize - (stride - 1) - k)),
-        tile in (0..16).chain(extent.checked_sub(1)),
+        tile in (0..16)
+            .chain(extent.checked_sub(1))
+            .chain([extent, u32::MAX as usize]),
         args(tile, extent, stride),
         oracle = extent.saturating_sub(tile).div_ceil(stride));
 }

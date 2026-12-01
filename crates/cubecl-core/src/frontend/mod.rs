@@ -11,6 +11,7 @@ pub mod wgmma;
 pub mod comptime;
 
 mod base;
+mod check;
 pub mod comptime_error;
 mod comptime_option;
 mod const_expand;
@@ -36,6 +37,7 @@ mod validation;
 pub use asm::*;
 pub use base::*;
 pub use branch::*;
+pub use check::*;
 pub use comptime_option::*;
 pub use const_expand::*;
 pub use container::*;

@@ -250,7 +250,7 @@ mod tests {
         (moved, swizzled_line(swizzle, moved, row))
     }
 
-    check!(swizzled_line_twice,
+    check!(name = a_swizzle_permutes_each_row_within_its_chunks, swizzled_line_twice,
     comptime(swizzle in swizzles()),
     line in 0..row_lines(&swizzle),
     row in 0..64u32,
@@ -259,8 +259,14 @@ mod tests {
         back == line
             && moved < row_lines(&swizzle)
             && moved % lines_per_chunk == line % lines_per_chunk
-            && (swizzle.tma().is_none() || moved == tma_line(&swizzle, line, row))
     });
+
+    check!(name = a_tma_swizzle_lands_where_the_engine_does, swizzled_line_twice,
+        comptime(swizzle in swizzles()),
+        line in 0..row_lines(&swizzle),
+        row in 0..64u32,
+        requires = swizzle.tma().is_some(),
+        holds = |(moved, _)| moved == tma_line(&swizzle, line, row));
 
     /// A row cycles the keys the largest power of two dividing its chunks allows: four for the
     /// twelve chunks of a head dim of 96 `f16` values, two for the six of 48.
