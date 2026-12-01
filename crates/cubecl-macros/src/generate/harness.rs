@@ -291,13 +291,6 @@ pub fn assembled(
     }
 }
 
-/// The statement taking a tuple parameter apart into its leaves on the host,
-/// which cross one by one.
-pub fn take_apart(param: &Ident, value: &HarnessValue) -> TokenStream {
-    let pattern = assembled(param, value, &|leaf| quote![#leaf]);
-    quote![let #pattern = #param;]
-}
-
 /// The type the host passes for a parameter that crosses by value.
 pub fn host_type(value: &HarnessValue) -> TokenStream {
     let harness_input = prelude_type("HarnessInput");
@@ -616,22 +609,11 @@ impl Launch {
             return None;
         }
 
-        fn column_returnable(ty: &Type, classify: &dyn Fn(&Type) -> Option<HarnessValue>) -> bool {
-            match ty {
-                Type::Tuple(tuple) => {
-                    !tuple.elems.is_empty()
-                        && tuple.elems.iter().all(|ty| column_returnable(ty, classify))
-                }
-                ty => classify(ty).as_ref().is_some_and(HarnessValue::is_column),
-            }
-        }
-        let runtime_params = params
-            .iter()
-            .filter(|(_, value)| !matches!(value, HarnessValue::Comptime(_)))
-            .collect::<Vec<_>>();
-        let tabulates = !runtime_params.is_empty()
-            && runtime_params.iter().all(|(_, value)| value.is_column())
-            && column_returnable(returns, &classify);
+        let tabulates = params.iter().any(|(_, value)| value.is_column())
+            && params
+                .iter()
+                .all(|(_, value)| value.is_column() || matches!(value, HarnessValue::Comptime(_)))
+            && classify_input(returns, &classify).is_some_and(|value| value.is_column());
 
         Some(HarnessPlan {
             generics,
@@ -781,15 +763,11 @@ impl Launch {
         };
         let probe = returns_array(ret);
         let kernel_args = KernelArgs {
-            launch: Flag::present(),
             create_dummy_kernel: match probe {
                 true => Flag::present(),
                 false => Flag::default(),
             },
-            debug_symbols: self.args.debug_symbols,
-            no_debug_symbols: self.args.no_debug_symbols,
-            src_file: self.args.src_file.clone(),
-            ..Default::default()
+            ..self.args.generated_kernel()
         };
         let kernel = Launch::from_item_fn(kernel, kernel_args)?;
 
@@ -797,8 +775,12 @@ impl Launch {
             let ty = host_type(value);
             quote![#param: #ty]
         });
+        // A tuple is taken apart into its leaves, which cross one by one.
         let take_apart = plan.params.iter().filter_map(|(param, value)| match value {
-            HarnessValue::Tuple(_) => Some(take_apart(param, value)),
+            HarnessValue::Tuple(_) => {
+                let pattern = assembled(param, value, &|leaf| quote![#leaf]);
+                Some(quote![let #pattern = #param;])
+            }
             _ => None,
         });
         let slice_handle = |param: &Ident| format_ident!("__harness_{param}");

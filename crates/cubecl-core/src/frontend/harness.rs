@@ -515,29 +515,21 @@ pub trait CheckEq {
     fn check_eq(&self, expected: &Self) -> bool;
 }
 
-macro_rules! check_eq_exact {
-    ($($ty:ty),*) => {
+macro_rules! check_eq {
+    ($($ty:ty),* => |$out:ident, $expected:ident| $eq:expr) => {
         $(impl CheckEq for $ty {
-            fn check_eq(&self, expected: &Self) -> bool {
-                self == expected
+            fn check_eq(&self, $expected: &Self) -> bool {
+                let $out = self;
+                $eq
             }
         })*
     };
 }
 
-check_eq_exact!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, bool);
-
-macro_rules! check_eq_float {
-    ($($ty:ty),*) => {
-        $(impl CheckEq for $ty {
-            fn check_eq(&self, expected: &Self) -> bool {
-                (self.is_nan() && expected.is_nan()) || self.to_bits() == expected.to_bits()
-            }
-        })*
-    };
-}
-
-check_eq_float!(f32, f64, half::f16, half::bf16);
+check_eq!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, bool => |out, expected| out == expected);
+check_eq!(f32, f64, half::f16, half::bf16 => |out, expected| {
+    (out.is_nan() && expected.is_nan()) || out.to_bits() == expected.to_bits()
+});
 
 macro_rules! check_eq_tuple {
     ($(($T:ident, $t:ident, $e:ident)),*) => {

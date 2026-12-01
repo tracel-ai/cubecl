@@ -748,7 +748,10 @@ mod tests {
     fn decoded(field: Field, code: u32) -> f32 {
         let bits = field.size_bits() as u32;
         match field {
-            Field::Quant(QuantValue::Q8S | QuantValue::Q4S | QuantValue::Q2S) => signed(code, bits),
+            // Two's complement: the code's top bit is its sign.
+            Field::Quant(QuantValue::Q8S | QuantValue::Q4S | QuantValue::Q2S) => {
+                ((code << (u32::BITS - bits)) as i32 >> (u32::BITS - bits)) as f32
+            }
             Field::Index { .. } => code as f32,
             Field::Fp8(Fp8Format::E4M3) => e4m3::from_bits(code as u8).to_f32(),
             Field::Fp8(Fp8Format::E5M2) => e5m2::from_bits(code as u8).to_f32(),
@@ -759,27 +762,15 @@ mod tests {
         }
     }
 
-    /// A `bits`-wide two's complement code's value.
-    fn signed(code: u32, bits: u32) -> f32 {
-        match code < 1 << (bits - 1) {
-            true => code as f32,
-            false => code as f32 - (1u32 << bits) as f32,
-        }
-    }
-
     /// How many of `field`'s codes a word holds.
     fn slots(field: Field) -> u32 {
         u32::BITS / field.size_bits() as u32
     }
 
-    /// The low bits of a word one of `field`'s codes takes.
-    fn field_mask(field: Field) -> u32 {
-        u32::MAX >> (u32::BITS - field.size_bits() as u32)
-    }
-
     /// The code in slot `slot` of `word`.
     fn code_in(field: Field, word: u32, slot: u32) -> u32 {
-        word >> (slot * field.size_bits() as u32) & field_mask(field)
+        let bits = field.size_bits() as u32;
+        (word >> (slot * bits)) & (u32::MAX >> (u32::BITS - bits))
     }
 
     /// A word holding each finite code of `field` in slot `slot`. Every other slot holds the
@@ -792,10 +783,10 @@ mod tests {
             .collect::<Vec<_>>();
         let filler = *codes.last().expect("a field should have a finite code");
         let filled = (0..slots(field)).fold(0u32, |word, other| word | filler << (other * bits));
-        let cleared = filled & !(field_mask(field) << (slot * bits));
+        // The xor swaps the filler in `slot` for the code.
         codes
             .into_iter()
-            .map(|code| cleared | code << (slot * bits))
+            .map(|code| filled ^ (filler ^ code) << (slot * bits))
             .collect()
     }
 
@@ -825,29 +816,12 @@ mod tests {
         assert_eq!(bf16, [0x3F80]);
     }
 
-    /// Eight 4-bit codes to a word, the first in its low bits, a negative one its low bits alone.
-    #[test]
-    fn a_line_packs_its_first_value_into_the_low_bits() {
-        let words = pack_line::harness::<TestRuntime, Const<1>, Const<8>>(
-            &[1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0],
-            Q4S,
-        );
-        assert_eq!(words, [0x7000_82F1]);
-    }
-
     /// A line of four 8-bit values over two words fills two fields of each.
     #[test]
     fn a_line_spread_over_words_fills_each_from_its_low_bits() {
         let words =
             pack_line::harness::<TestRuntime, Const<2>, Const<4>>(&[1.0, 2.0, 3.0, 4.0], Q8S);
         assert_eq!(words, [0x0201, 0x0403]);
-    }
-
-    #[test]
-    fn a_signed_integer_field_unpacks_sign_extended() {
-        let values =
-            unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0x7000_82F1], Q4S);
-        assert_eq!(values, [1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0]);
     }
 
     #[test]

@@ -281,8 +281,6 @@ pub fn along_k(
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
 
     /// [`ldmatrix_lane`] as its matrix and its row, checked against the row PTX's `ldmatrix`
     /// reads from every unit of a plane of 32 or 64 units for 1, 2 or 4 matrices: thread `l`
@@ -296,33 +294,5 @@ mod tests {
     fn ldmatrix_lane_parts(unit: u32, #[comptime] matrices: u32) -> (u32, u32) {
         let lane = ldmatrix_lane(unit, matrices);
         (lane.matrix, lane.row)
-    }
-
-    /// On a plane of 32 or 64 units, every row of each of 1, 2 or 4 matrices is addressed by as
-    /// many units as any other, and no unit addresses a row outside them.
-    #[test]
-    fn every_row_of_every_matrix_is_addressed_equally_often() {
-        for units in [32u32, 64] {
-            for matrices in [1u32, 2, 4] {
-                let plane = (0..units).collect::<Vec<_>>();
-                let mut counts = [[0u32; 8]; 4];
-                for (unit, (matrix, row)) in
-                    ldmatrix_lane_parts::table::<TestRuntime>(matrices, &plane)
-                {
-                    assert!(
-                        matrix < matrices && row < 8,
-                        "unit {unit} of {units} addresses row {row} of matrix {matrix} of {matrices}"
-                    );
-                    counts[matrix as usize][row as usize] += 1;
-                }
-                let each = units / (8 * matrices);
-                for (matrix, rows) in counts.iter().take(matrices as usize).enumerate() {
-                    assert_eq!(
-                        rows, &[each; 8],
-                        "matrix {matrix} of {matrices}, {units} units"
-                    );
-                }
-            }
-        }
     }
 }

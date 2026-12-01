@@ -99,20 +99,14 @@ impl Parse for Check {
 
 impl FromMeta for Check {
     fn from_meta(item: &Meta) -> darling::Result<Self> {
-        match item {
-            Meta::List(list) => syn::parse2(list.tokens.clone()).map_err(darling::Error::from),
-            item => Err(darling::Error::custom(
-                "expected `check(<param> in <values>, .., oracle = ..)`",
-            )
-            .with_span(item)),
-        }
+        Ok(item.require_list()?.parse_args()?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quote::{ToTokens, quote};
+    use quote::quote;
 
     fn parse(tokens: proc_macro2::TokenStream) -> syn::Result<Check> {
         syn::parse2(tokens)
@@ -123,23 +117,10 @@ mod tests {
         let check =
             parse(quote![n in -64..64, d in [1, 2], requires = d != 0, oracle = n / d,]).unwrap();
 
-        let domains = check
-            .domains
-            .iter()
-            .map(|domain| {
-                (
-                    domain.param.to_string(),
-                    domain.values.to_token_stream().to_string(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            domains,
-            [
-                ("n".to_string(), quote![-64..64].to_string()),
-                ("d".to_string(), quote![[1, 2]].to_string()),
-            ]
-        );
+        let params = check.domains.iter().map(|domain| domain.param.to_string());
+        assert_eq!(params.collect::<Vec<_>>(), ["n", "d"]);
+        let values = &check.domains[1].values;
+        assert_eq!(quote![#values].to_string(), quote![[1, 2]].to_string());
         assert!(check.requires.is_some());
         assert!(matches!(check.verdict, Verdict::Oracle(_)));
     }

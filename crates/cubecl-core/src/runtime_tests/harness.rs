@@ -369,17 +369,6 @@ pub fn test_harness_outputs<R: Runtime>() {
     assert_eq!(wrap::harness::<R>(-8), (-7,));
 }
 
-/// A table runs a function once per input in one launch spanning several cubes, the inputs of
-/// several parameters as a tuple and a tuple return as one.
-pub fn test_table<R: Runtime>() {
-    let inputs = (0..1000u32)
-        .map(|a| (a, a % 7 + 1))
-        .collect::<alloc::vec::Vec<_>>();
-    for ((a, b), (q, r)) in div_rem::table::<R>(&inputs) {
-        assert_eq!((q, r), (a / b, a % b), "div_rem({a}, {b})");
-    }
-}
-
 /// Comptime arguments are the same for every input, and a generic scalar crosses as a column.
 pub fn test_table_comptime_generic<R: Runtime>() {
     let rows = scale::table::<R, f32>(3, &[1.0, -2.5, 0.0]);
@@ -392,23 +381,12 @@ pub fn test_table_tuple_input<R: Runtime>() {
     assert_eq!(rows, [((2, (9, -1)), 6), ((0, (4, 3)), 7)]);
 }
 
-/// A check holds each row to its oracle.
-pub fn test_check_oracle<R: Runtime>() {
+/// A true check passes: against an oracle, on a property of the result over rows spanning
+/// several cubes, once per comptime value, and on only the inputs `requires` keeps.
+pub fn test_check_passes<R: Runtime>() {
     div_rem::check::<R>();
-}
-
-/// A check holds each row to a property of its result.
-pub fn test_check_holds<R: Runtime>() {
     double::check::<R>();
-}
-
-/// A check launches its table once per comptime value.
-pub fn test_check_comptime_list<R: Runtime>() {
     shift::check::<R>();
-}
-
-/// A check runs only the inputs `requires` keeps.
-pub fn test_check_requires<R: Runtime>() {
     quotient::check::<R>();
 }
 
@@ -778,11 +756,6 @@ macro_rules! testgen_harness {
             }
 
             #[$crate::runtime_tests::test_log::test]
-            fn table() {
-                cubecl_core::runtime_tests::harness::test_table::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
             fn table_comptime_generic() {
                 cubecl_core::runtime_tests::harness::test_table_comptime_generic::<TestRuntime>();
             }
@@ -793,23 +766,8 @@ macro_rules! testgen_harness {
             }
 
             #[$crate::runtime_tests::test_log::test]
-            fn check_oracle() {
-                cubecl_core::runtime_tests::harness::test_check_oracle::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn check_holds() {
-                cubecl_core::runtime_tests::harness::test_check_holds::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn check_comptime_list() {
-                cubecl_core::runtime_tests::harness::test_check_comptime_list::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn check_requires() {
-                cubecl_core::runtime_tests::harness::test_check_requires::<TestRuntime>();
+            fn check_passes() {
+                cubecl_core::runtime_tests::harness::test_check_passes::<TestRuntime>();
             }
 
             #[$crate::runtime_tests::test_log::test]

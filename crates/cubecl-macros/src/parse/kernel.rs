@@ -82,6 +82,18 @@ impl KernelArgs {
         }
     }
 
+    /// The arguments of a kernel generated beside this one, to launch it: the
+    /// same debug settings, launchable.
+    pub fn generated_kernel(&self) -> KernelArgs {
+        KernelArgs {
+            launch: Flag::present(),
+            debug_symbols: self.debug_symbols,
+            no_debug_symbols: self.no_debug_symbols,
+            src_file: self.src_file.clone(),
+            ..Default::default()
+        }
+    }
+
     /// Whether the expansion records source locations. The kernel settings decide at run time
     /// whether they are kept.
     pub fn captures_locations(&self) -> bool {

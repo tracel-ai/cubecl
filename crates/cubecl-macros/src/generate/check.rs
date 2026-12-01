@@ -10,7 +10,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
-use syn::{Expr, Ident};
+use syn::Ident;
 
 use super::harness::{HarnessPlan, HarnessValue};
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
         harness::HarnessGate,
         kernel::Launch,
     },
-    paths::{core_path, core_type, prelude_type},
+    paths::{core_path, prelude_type},
 };
 
 /// Generates one check of a harnessed function, as a function generic over
@@ -42,30 +42,37 @@ impl<'a> CheckGenerator<'a> {
         }
     }
 
-    /// The check function and its test, both behind `gate`.
-    ///
-    /// # Errors
-    ///
-    /// When the function has no table, takes generics, or the check's domains
-    /// are not exactly its parameters.
+    /// The check function and its test, both behind `gate`, or the reason the
+    /// function can't run the check.
     pub fn generate(&self, gate: &HarnessGate) -> syn::Result<TokenStream> {
         self.validate()?;
-        let runtime = core_type("__private");
-        let runtime = quote![#runtime::Runtime];
         let core = core_path();
-        let name_str = self.name().to_string();
-        let check_fn = self.check_fn();
+        let name = self.launch.func.sig.name.to_string();
+        let number = self.index + 1;
+        // `check` for a function's first check, `check_2` for its second, and on.
+        let check_fn = match self.index {
+            0 => format_ident!("check"),
+            _ => format_ident!("check_{number}"),
+        };
 
-        let params = self
-            .plan
-            .params
+        let is_comptime = |param: &Ident| {
+            self.plan
+                .params
+                .iter()
+                .any(|(name, value)| name == param && matches!(value, HarnessValue::Comptime(_)))
+        };
+        let params = self.plan.params.iter().map(|(param, _)| param);
+        let (comptime, runtime): (Vec<_>, Vec<_>) =
+            params.clone().partition(|&param| is_comptime(param));
+        let params = params.collect::<Vec<_>>();
+        let (comptime_domains, runtime_domains): (Vec<_>, Vec<_>) = self
+            .check
+            .domains
             .iter()
-            .map(|(param, _)| param)
-            .collect::<Vec<_>>();
-        let comptime = self.params_where(true);
-        let runtime_params = self.params_where(false);
-        let input = match &runtime_params[..] {
-            [param] => param.to_token_stream(),
+            .partition(|domain| is_comptime(&domain.param));
+        // The table's input: one runtime parameter as it is, several as a tuple.
+        let input = match &runtime[..] {
+            [param] => quote![#param],
             params => quote![(#(#params,)*)],
         };
         let requires = self
@@ -74,59 +81,59 @@ impl<'a> CheckGenerator<'a> {
             .as_ref()
             .map_or_else(|| quote![true], ToTokens::to_token_stream);
         let gather = nest(
-            &self.domains_where(false),
+            &runtime_domains,
             quote![if #requires { __inputs.push(#input); }],
         );
         let (verdict, passes, why) = self.verdict();
         let failure = format!(
-            "{} gave {{:?}}, {{}}. Reproduce with {}::harness::<R>({})",
+            "{} gave {{:?}}, {{}}. Reproduce with {name}::harness::<R>({})",
             described(&params),
-            name_str,
-            placeholders(params.len()),
+            vec!["{:?}"; params.len()].join(", "),
         );
-        let number = self.index + 1;
         let empty = match comptime.is_empty() {
-            true => format!("check {number} of `{name_str}` keeps no input"),
+            true => format!("check {number} of `{name}` keeps no input"),
             false => format!(
-                "check {number} of `{name_str}` keeps no input for {}",
+                "check {number} of `{name}` keeps no input for {}",
                 described(&comptime)
             ),
         };
-        let body = quote! {
-            let mut __inputs = #core::__private::vec::Vec::new();
-            #gather
-            if __inputs.is_empty() {
-                panic!(#empty, #(#comptime),*);
-            }
-            __rows += __inputs.len();
-            for (__input, __out) in table::<__R>(
-                #(::core::clone::Clone::clone(&#comptime),)*
-                &__inputs,
-            ) {
-                let #input = __input;
-                #verdict
-                if !(#passes) {
-                    __failed += 1;
-                    if __first.is_none() {
-                        __first = ::core::option::Option::Some(#core::__private::format!(
-                            #failure,
-                            #(#params,)*
-                            __out,
-                            #why,
-                            #(#params,)*
-                        ));
+        let loops = nest(
+            &comptime_domains,
+            quote! {
+                let mut __inputs = #core::__private::vec::Vec::new();
+                #gather
+                if __inputs.is_empty() {
+                    panic!(#empty, #(#comptime),*);
+                }
+                __rows += __inputs.len();
+                for (__input, __out) in table::<__R>(
+                    #(::core::clone::Clone::clone(&#comptime),)*
+                    &__inputs,
+                ) {
+                    let #input = __input;
+                    #verdict
+                    if !(#passes) {
+                        __failed += 1;
+                        if __first.is_none() {
+                            __first = ::core::option::Option::Some(#core::__private::format!(
+                                #failure,
+                                #(#params,)*
+                                __out,
+                                #why,
+                                #(#params,)*
+                            ));
+                        }
                     }
                 }
-            }
-        };
-        let loops = nest(&self.domains_where(true), body);
+            },
+        );
         let doc = format!(
-            "Run check {number} of [{name_str}()] on the given runtime.\n\n\
+            "Run check {number} of [{name}()] on the given runtime.\n\n\
              # Panics\n\n\
              When a row fails it, or `requires` keeps no input."
         );
         let test = gate.test_attr().map(|test_attr| {
-            let test_fn = format_ident!("{}_{check_fn}", self.name());
+            let test_fn = format_ident!("{name}_{check_fn}");
             quote! {
                 #test_attr
                 #[test]
@@ -142,7 +149,7 @@ impl<'a> CheckGenerator<'a> {
             #gate
             #[allow(unused_variables, unused_mut, clippy::all)]
             #[doc = #doc]
-            pub fn #check_fn<__R: #runtime>() {
+            pub fn #check_fn<__R: #core::__private::Runtime>() {
                 let mut __rows = 0usize;
                 let mut __failed = 0usize;
                 let mut __first = ::core::option::Option::None;
@@ -151,7 +158,7 @@ impl<'a> CheckGenerator<'a> {
                     panic!(
                         "check {} of `{}` failed on {} of {} rows. First: {}",
                         #number,
-                        #name_str,
+                        #name,
                         __failed,
                         __rows,
                         __first,
@@ -165,40 +172,6 @@ impl<'a> CheckGenerator<'a> {
 }
 
 impl<'a> CheckGenerator<'a> {
-    fn name(&self) -> &Ident {
-        &self.launch.func.sig.name
-    }
-
-    /// `check` for a function's first check, `check_2` for its second, and on.
-    fn check_fn(&self) -> Ident {
-        match self.index {
-            0 => format_ident!("check"),
-            index => format_ident!("check_{}", index + 1),
-        }
-    }
-
-    /// The function's parameters, in declaration order, that are comptime or
-    /// that are not.
-    fn params_where(&self, comptime: bool) -> Vec<&Ident> {
-        self.plan
-            .params
-            .iter()
-            .filter(|(_, value)| matches!(value, HarnessValue::Comptime(_)) == comptime)
-            .map(|(param, _)| param)
-            .collect()
-    }
-
-    /// The check's domains, in its order, of comptime parameters or of the
-    /// others.
-    fn domains_where(&self, comptime: bool) -> Vec<&Domain> {
-        let params = self.params_where(comptime);
-        self.check
-            .domains
-            .iter()
-            .filter(|domain| params.contains(&&domain.param))
-            .collect()
-    }
-
     /// The statement computing what the verdict needs, the condition a passing
     /// row meets, and the reason a failing row gives.
     fn verdict(&self) -> (TokenStream, TokenStream, TokenStream) {
@@ -218,7 +191,7 @@ impl<'a> CheckGenerator<'a> {
                     }
                 },
                 quote![__holds(::core::clone::Clone::clone(&__out), #property)],
-                failed_property(property),
+                format!("`{}` does not hold", property.to_token_stream()).into_token_stream(),
             ),
         }
     }
@@ -226,7 +199,15 @@ impl<'a> CheckGenerator<'a> {
     /// Refuses a check its function can't run: no table, generics, or domains
     /// that are not exactly its parameters.
     fn validate(&self) -> syn::Result<()> {
-        let name = self.name();
+        let name = &self.launch.func.sig.name;
+        let domains = &self.check.domains;
+        let params = self.plan.params.iter().map(|(param, _)| param);
+        let named = |param: &Ident| {
+            domains
+                .iter()
+                .filter(|domain| domain.param == *param)
+                .count()
+        };
         if !self.plan.tabulates {
             return Err(syn::Error::new_spanned(
                 name,
@@ -240,34 +221,16 @@ impl<'a> CheckGenerator<'a> {
                 "a check takes no generics: check a wrapper that names them",
             ));
         }
-        for domain in self.check.domains.iter() {
-            let count = self
-                .check
-                .domains
-                .iter()
-                .filter(|other| other.param == domain.param)
-                .count();
-            if !self
-                .plan
-                .params
-                .iter()
-                .any(|(param, _)| *param == domain.param)
-                || count > 1
-            {
-                return Err(syn::Error::new_spanned(
-                    &domain.param,
-                    "a check names each parameter of its function once",
-                ));
-            }
-        }
-        match self.plan.params.iter().find(|(param, _)| {
-            !self
-                .check
-                .domains
-                .iter()
-                .any(|domain| domain.param == *param)
+        if let Some(domain) = domains.iter().find(|domain| {
+            named(&domain.param) > 1 || params.clone().all(|param| *param != domain.param)
         }) {
-            Some((param, _)) => Err(syn::Error::new_spanned(
+            return Err(syn::Error::new_spanned(
+                &domain.param,
+                "a check names each parameter of its function once",
+            ));
+        }
+        match params.clone().find(|&param| named(param) == 0) {
+            Some(param) => Err(syn::Error::new_spanned(
                 param,
                 format!(
                     "check {} of `{name}` gives `{param}` no values",
@@ -294,17 +257,6 @@ fn described(params: &[&Ident]) -> String {
         .map(|param| format!("{param} = {{:?}}"))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// `{:?}, {:?}` for two arguments.
-fn placeholders(count: usize) -> String {
-    vec!["{:?}"; count].join(", ")
-}
-
-/// The reason a row failing `property` gives.
-fn failed_property(property: &Expr) -> TokenStream {
-    let reason = format!("`{}` does not hold", property.to_token_stream());
-    quote![#reason]
 }
 
 #[cfg(test)]
