@@ -66,18 +66,6 @@ mod statement;
 ///   `check!` macro runs it over whole domains.
 /// * `table` - implies `harness`, and generates the `table` for a function with a struct input
 ///   deriving `CubeHarness`, which only a table asked for gets.
-/// * `check(<param> in <values>, .., requires = <condition>, oracle = <expected>)` - implies
-///   `harness`, and generates `f::check::<R>()` with a `#[test]` running it on the test runtime,
-///   over the function's `table`.
-///   Every parameter takes the values of a host expression: a comptime parameter's may read the
-///   comptime parameters named before it, a runtime parameter's every comptime parameter and the
-///   runtime parameters named before it. The check launches the table once per combination of
-///   comptime values, on the runtime values `requires` keeps, and fails if there is no
-///   combination, if one keeps no input, or if a result differs in bits from `oracle`, every NaN
-///   alike. `holds = |out| <condition>` replaces `oracle` with a property of the result. A check
-///   assumes its expressions panic on no value it gives, and guarantees that a pass means every
-///   kept row meets its verdict. Repeat `check(..)` for several checks, named `check`, `check_2`
-///   and on.
 ///
 /// # Trait arguments
 /// * `expand_base_traits` - base traits for the expanded "second half" of a trait with methods.
@@ -206,7 +194,7 @@ pub fn module_derive_cube_type(input: TokenStream) -> TokenStream {
 /// `CubeType`, `CubeLaunch` and `Clone`. Its fields may be scalars, `bool` and
 /// `usize` included, and other cube types deriving `CubeHarness`. As an input it
 /// is its own `HarnessInput` carrier. With 1 to 12 fields it is also a
-/// `TableInput`, so a check can take it.
+/// `TableInput`, so `check!` can take it.
 ///
 /// Its impls are gated like a harness, by `cfg(test)` unless another gate is
 /// given with `#[cube(harness(cfg(<predicate>)))]` or `#[cube(harness(always))]`.

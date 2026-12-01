@@ -45,9 +45,8 @@
 //! type a kernel takes as comptime: a scalar, or a configuration like an enum.
 //!
 //! A function with no generics whose runtime parameters and return are table
-//! rows also gets a `table`, which runs it on many inputs in one launch: see
-//! `table.rs`. A `check(..)` runs the function over the values it gives each
-//! parameter through it: see `check.rs`.
+//! rows also gets a `table`, which runs it on many inputs in one launch, as
+//! `check!` does over a whole domain: see `table.rs`.
 //!
 //! The harness is only compiled in tests unless another gate is given, with
 //! `harness(cfg(<predicate>))` or `harness(always)`. A function that isn't
@@ -61,7 +60,7 @@ use syn::{
     WherePredicate, parse_quote,
 };
 
-use super::{check::CheckGenerator, table::TableGenerator};
+use super::table::TableGenerator;
 use crate::{
     parse::{
         harness::HarnessGate,
@@ -132,7 +131,7 @@ pub struct HarnessPlan {
 
 impl HarnessPlan {
     /// Whether the function gets a `table`: it tabulates, has no generics, and takes only plain
-    /// inputs or `asked` for one.
+    /// inputs or `asked` for it.
     fn has_table(&self, asked: bool) -> bool {
         let plain = self
             .params
@@ -891,23 +890,14 @@ impl Launch {
              If the kernel fails to compile or run."
         );
 
-        let asked = self.args.table.is_present() || !self.args.check.is_empty();
-        let table = match plan.has_table(asked) {
+        let table = match plan.has_table(self.args.table.is_present()) {
             true => TableGenerator::new(self, plan).generate(gate)?,
             false => TokenStream::new(),
         };
-        let checks = self
-            .args
-            .check
-            .iter()
-            .enumerate()
-            .map(|(index, check)| CheckGenerator::new(self, plan, check, index).generate(gate))
-            .collect::<syn::Result<Vec<_>>>()?;
         let gate = gate.attr();
 
         Ok(quote! {
             #table
-            #(#checks)*
 
             #gate
             #[doc(hidden)]

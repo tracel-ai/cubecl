@@ -16,7 +16,7 @@ use syn::{
     punctuated::Punctuated, visit_mut::VisitMut,
 };
 
-use super::{check::Check, desugar::Desugar, harness::HarnessGate};
+use super::{desugar::Desugar, harness::HarnessGate};
 
 #[derive(Default, FromMeta, Clone)]
 pub(crate) struct KernelArgs {
@@ -36,9 +36,6 @@ pub(crate) struct KernelArgs {
     pub harness: Option<HarnessGate>,
     /// Generate a `table` for a harness with a cube type input, implying a harness.
     pub table: Flag,
-    /// Check the function over the values of its parameters, implying a harness.
-    #[darling(multiple)]
-    pub check: Vec<Check>,
     pub cluster_dim: Option<Expr>,
     pub src_file: Option<LitStr>,
     /// Base traits for a split expand trait
@@ -75,11 +72,11 @@ impl KernelArgs {
     }
 
     /// The gate of the function's harness: the one `harness` names, or the
-    /// default one a `check` or `table` implies.
+    /// default one a `table` implies.
     pub fn harness_gate(&self) -> Option<HarnessGate> {
-        self.harness.clone().or_else(|| {
-            (!self.check.is_empty() || self.table.is_present()).then(HarnessGate::default)
-        })
+        self.harness
+            .clone()
+            .or_else(|| self.table.is_present().then(HarnessGate::default))
     }
 
     /// The arguments of a kernel generated beside this one, to launch it: the

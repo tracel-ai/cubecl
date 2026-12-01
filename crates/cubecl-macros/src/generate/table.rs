@@ -4,7 +4,7 @@
 //! comes back as a `HarnessOutput` of one row per input.
 
 use proc_macro2::TokenStream;
-use quote::{ToTokens, format_ident, quote};
+use quote::{format_ident, quote};
 use syn::{Ident, ItemFn, parse_quote};
 
 use super::harness::HarnessPlan;
@@ -107,20 +107,18 @@ impl<'a> TableGenerator<'a> {
             }
         })
     }
+}
 
+impl<'a> TableGenerator<'a> {
     /// The type the runtime parameters cross as.
-    pub fn input(&self) -> TokenStream {
+    fn input(&self) -> TokenStream {
         let (_, runtime) = self.params();
-        tupled(
-            runtime
-                .iter()
-                .map(|param| param.ty.to_token_stream())
-                .collect(),
-        )
+        let types = runtime.iter().map(|param| &param.ty);
+        quote![(#(#types,)*)]
     }
 
     /// The function's comptime parameters, then its runtime ones.
-    pub fn params(&self) -> (Vec<&'a KernelParam>, Vec<&'a KernelParam>) {
+    fn params(&self) -> (Vec<&'a KernelParam>, Vec<&'a KernelParam>) {
         self.launch
             .func
             .sig
@@ -128,9 +126,7 @@ impl<'a> TableGenerator<'a> {
             .iter()
             .partition(|param| param.is_const)
     }
-}
 
-impl<'a> TableGenerator<'a> {
     /// The kernel: each unit whose position is an input's index loads that
     /// input's row, calls the function and stores its result in the same row.
     fn kernel(&self, kernel_name: &Ident) -> ItemFn {
@@ -139,12 +135,8 @@ impl<'a> TableGenerator<'a> {
         let ret = &self.plan.returns;
         let (comptime, runtime) = self.params();
         let input = self.input();
-        let pattern = tupled(
-            runtime
-                .iter()
-                .map(|param| param.name.to_token_stream())
-                .collect(),
-        );
+        let names = runtime.iter().map(|param| &param.name);
+        let pattern = quote![(#(#names,)*)];
         let comptime_params = comptime.iter().map(|param| {
             let (name, ty) = (&param.name, &param.ty);
             quote![#[comptime] #name: #ty]
@@ -184,10 +176,4 @@ impl<'a> TableGenerator<'a> {
             }
         }
     }
-}
-
-/// The runtime parameters' parts as a tuple, even of one: the table's input
-/// type, or the pattern taking it apart.
-pub fn tupled(parts: Vec<TokenStream>) -> TokenStream {
-    quote![(#(#parts,)*)]
 }

@@ -4,7 +4,6 @@ pub mod asm;
 pub mod assign;
 pub mod autotune;
 pub mod branch;
-pub mod check;
 pub mod cube_impl;
 pub mod cube_trait;
 pub mod cube_type;
