@@ -358,7 +358,7 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn the_pending_fallback_runs_a_candidate_whose_priority_panicked_last() {
+    fn the_pending_fallback_still_runs_a_candidate_whose_priority_panicked() {
         let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
         let operations = set()
             .with(answers("unpriced", 0).group(&group, |_| -> i8 { panic!("no estimate") }))

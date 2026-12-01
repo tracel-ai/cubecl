@@ -8,7 +8,7 @@ use cubecl_environment::collections::{HashMap, HashSet};
 
 #[cfg(persistence)]
 use crate::tune::cache::record::{Placement, PlannedCandidate};
-use crate::tune::measure::candidate_sampler::caught;
+use crate::tune::panic_containment::caught;
 use crate::tune::plan::batch::Batch;
 use crate::tune::plan::group::{GroupId, Patience, TuneGroup};
 use crate::tune::plan::membership::GroupMembership;
@@ -96,7 +96,7 @@ impl TunePlanner {
     /// priced.
     ///
     /// A membership whose group priority or priority panics is left out of the plan, as a
-    /// negative priority leaves it: a defect in one candidate's estimate costs that candidate,
+    /// negative priority leaves it: a defect in one candidate's priority costs that candidate,
     /// not the tune. Without `std` the panic is not caught.
     pub fn new<'m, K: Debug + 'm>(
         key: &K,
@@ -1066,6 +1066,20 @@ mod tests {
         let plan = plan_of(&FakeAutotuneKey, &tunables);
 
         assert_eq!(plan.order(), vec![(1, Some(0)), (0, None)]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_priority_in_one_group_keeps_the_candidate_in_its_other_groups() {
+        let broken = TuneGroup::<FakeAutotuneKey>::new("broken", |_| 2);
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let tunables = [Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel)
+            .group(&broken, panicking)
+            .group(&group, |_| 1)];
+
+        let plan = plan_of(&FakeAutotuneKey, &tunables);
+
+        assert_eq!(plan.order(), vec![(0, Some(0))]);
     }
 
     #[cfg(feature = "std")]
