@@ -22,7 +22,6 @@ pub(crate) use extent::*;
 pub(crate) use matrix::*;
 pub(crate) use partition::*;
 pub(crate) use path::Path;
-pub(crate) use region::*;
 pub(crate) use share::*;
 pub(crate) use step::*;
 pub(crate) use walk::*;

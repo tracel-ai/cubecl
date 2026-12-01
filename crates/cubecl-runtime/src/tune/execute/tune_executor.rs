@@ -356,6 +356,25 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_pending_fallback_still_runs_a_candidate_whose_priority_panicked() {
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let operations = set()
+            .with(answers("unpriced", 0).group(&group, |_| -> i8 { panic!("no estimate") }))
+            .with(fails("planned").group(&group, |_| 1));
+
+        assert_eq!(
+            execute_in_plan_order(
+                &operations,
+                &operations.order_candidates(&FakeAutotuneKey),
+                ()
+            )
+            .ok(),
+            Some(0)
+        );
+    }
+
     #[test]
     fn a_pending_fallback_nothing_launches_hands_back_every_failure() {
         let nothing = set().with(fails("fails"));

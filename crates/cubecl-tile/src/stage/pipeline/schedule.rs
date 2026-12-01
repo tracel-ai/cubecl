@@ -69,6 +69,15 @@ pub enum Prefetch {
     /// decoding fill whose scales are not held as words, a stage whose per-unit share is unknown,
     /// and loads past [`fits_registers`](Prefetch::fits_registers).
     InRegisters,
+    /// One slot, the operand the stages read where it lies loaded a step ahead of the
+    /// contraction reading it: each region's staged operand is fetched into registers, the first
+    /// step's operand loaded beside it, and the stage stored and decoded once both are issued;
+    /// each step then contracts while the next step's operand loads. Takes
+    /// [`InSlots`](Prefetch::InSlots) where it cannot lead: both operands staged, a depth past 1,
+    /// filler planes, fixed operands, a staged operand whose registers cannot hold its fill (the
+    /// cases [`InRegisters`](Prefetch::InRegisters) lists), and a walk that contracts its stages
+    /// whole ([`Stages::walk`]).
+    StepAhead,
 }
 
 impl Prefetch {
@@ -129,9 +138,99 @@ pub fn expand_walk<F>(
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
     match prefetch {
-        Prefetch::InSlots => pipelined_through_registers(this, scope, walk, compute),
+        Prefetch::InSlots | Prefetch::StepAhead => {
+            pipelined_through_registers(this, scope, walk, compute)
+        }
         Prefetch::InRegisters => this.__expand_prefetched_method(scope, walk, compute),
     }
+}
+
+pub fn expand_walk_steps(
+    this: &mut StagesExpand<OperandPair>,
+    scope: &Scope,
+    walk: WalkExpand,
+    prefetch: Prefetch,
+    mut contractor: BoxedStepContractor<'_>,
+) {
+    match prefetch {
+        Prefetch::StepAhead if this.__expand_leads_steps_method(scope) => {
+            steps_ahead(this, scope, walk, contractor)
+        }
+        _ => expand_walk(this, scope, walk, prefetch, move |scope, slot, region| {
+            contractor.contract_stage(scope, slot, region)
+        }),
+    }
+}
+
+/// Each region: the staged operand fetched into registers and step 0's unstaged operand loaded,
+/// the stage stored and published once both are issued, then each of the contractor's steps
+/// contracted while the next one's unstaged operand loads.
+fn steps_ahead(
+    this: &mut StagesExpand<OperandPair>,
+    scope: &Scope,
+    walk: WalkExpand,
+    mut contractor: BoxedStepContractor<'_>,
+) {
+    define_scalar!(Lhs);
+    define_scalar!(Rhs);
+    let (lhs_element, rhs_element) = this.__expand_fetched_elements_method(scope);
+    let _lhs = scope.define_type::<Lhs>(lhs_element);
+    let _rhs = scope.define_type::<Rhs>(rhs_element);
+    let (mut lhs, mut rhs, mut lhs_scales, mut rhs_scales) =
+        this.__expand_fetch_buffers_method::<Lhs, Rhs>(scope);
+    let total = walk.__expand_total_method(scope);
+    let mut body = |scope: &Scope, index: NativeExpand<usize>| {
+        let region = walk.__expand_region_method(scope, index);
+        let sources = this.sources().clone();
+        this.__expand_fetch_method::<Lhs, Rhs>(
+            scope,
+            FIRST_SLOT,
+            &sources,
+            &region,
+            &mut lhs,
+            &mut rhs,
+            &mut lhs_scales,
+            &mut rhs_scales,
+        );
+        let steps = contractor.steps(scope, &region);
+        let placed = this.placed_slot(scope, FIRST_SLOT, &region).data().clone();
+        let mut held = Some(contractor.load(scope, &placed.lhs, &placed.rhs, &region, 0));
+        // Step 0's loads and the fetch stay ahead of the decode the store runs.
+        schedule_barrier::expand(scope);
+        // One slot: every unit has read the last region's stage before any overwrites it.
+        this.publish(scope, FIRST_SLOT);
+        this.__expand_store_method::<Lhs, Rhs>(
+            scope,
+            FIRST_SLOT,
+            &sources,
+            &region,
+            &lhs,
+            &rhs,
+            &lhs_scales,
+            &rhs_scales,
+        );
+        this.publish(scope, FIRST_SLOT);
+        let slot = this.placed_slot(scope, FIRST_SLOT, &region);
+        slot.__expand_consume_method(scope, |scope, lhs, rhs| {
+            for step in 0..steps {
+                let current = held
+                    .take()
+                    .expect("steps_ahead: each step should hold what its load read");
+                contractor.contract(scope, lhs, rhs, &region, step, current);
+                held =
+                    (step + 1 < steps).then(|| contractor.load(scope, lhs, rhs, &region, step + 1));
+                // Each step's contraction and the next step's loads stay in their step.
+                schedule_barrier::expand(scope);
+            }
+        });
+    };
+    run_laps(
+        scope,
+        0usize.into_expand(scope),
+        total,
+        walk.unroll(),
+        &mut body,
+    );
 }
 
 /// [`pipelined`](Stages::pipelined), each slot filled through registers where every unit can

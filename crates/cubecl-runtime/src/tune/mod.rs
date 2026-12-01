@@ -29,6 +29,7 @@
 mod bounds;
 mod device_access;
 mod error;
+mod panic_containment;
 
 #[cfg(not(target_family = "wasm"))]
 mod adaptive;

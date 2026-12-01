@@ -323,15 +323,15 @@ pub fn decoded_fetch_turns(this: &Tile, src: &Tile) -> comptime_type!(Option<usi
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let stage = comptime!(this.placement().space.clone());
-    // The fetch holds each block scale's word as stored, so the block scales are packed words
-    // and the only level of scales that varies within a region.
-    let as_words = src.carried_scales().fetches_as_words();
+    // The fetch holds each block scale as stored, so the block scales are held a word each or
+    // packed in words, and are the only level of scales that varies within a region.
+    let as_stored = src.carried_scales().fetches_as_stored();
     comptime!({
         // Counted off the stage: the walk asks before it windows the source to a region.
         let cells = stage.cells();
         let loads = cells / load.values();
         let fetchable = matches!(packing, Packing::Packed { .. })
-            && as_words
+            && as_stored
             && delivery.route() == Route::Registers
             && cells.is_multiple_of(load.values())
             && load.values().is_multiple_of(lands.values());

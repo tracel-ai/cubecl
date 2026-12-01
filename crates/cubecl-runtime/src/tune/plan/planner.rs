@@ -3,10 +3,12 @@ use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::fmt::Debug;
 use cubecl_environment::collections::{HashMap, HashSet};
 
 #[cfg(persistence)]
 use crate::tune::cache::record::{Placement, PlannedCandidate};
+use crate::tune::panic_containment::caught;
 use crate::tune::plan::batch::Batch;
 use crate::tune::plan::group::{GroupId, Patience, TuneGroup};
 use crate::tune::plan::membership::GroupMembership;
@@ -92,7 +94,11 @@ impl TunePlanner {
     /// Each of the caller's priority functions is asked once and its answer carried: an ordered
     /// group's level is its best member's priority, which is known only once every member is
     /// priced.
-    pub fn new<'m, K: 'm>(
+    ///
+    /// A membership whose group priority or priority panics is left out of the plan, as a
+    /// negative priority leaves it: a defect in one candidate's priority costs that candidate,
+    /// not the tune. Without `std` the panic is not caught.
+    pub fn new<'m, K: Debug + 'm>(
         key: &K,
         memberships: impl Iterator<Item = &'m [GroupMembership<K>]>,
     ) -> Self {
@@ -101,12 +107,9 @@ impl TunePlanner {
             .iter()
             .enumerate()
             .flat_map(|(index, groups)| {
-                groups.iter().map(move |membership| PricedMembership {
-                    index,
-                    group: membership.group(),
-                    group_priority: membership.group().priority(key),
-                    priority: membership.priority(key),
-                })
+                groups
+                    .iter()
+                    .filter_map(move |membership| priced(index, membership, key))
             })
             .collect();
 
@@ -258,6 +261,30 @@ impl TunePlanner {
     }
 }
 
+/// `membership` of the tunable at `index` priced for `key`, or `None`, logged, where pricing it
+/// panicked.
+fn priced<'g, K: Debug>(
+    index: usize,
+    membership: &'g GroupMembership<K>,
+    key: &K,
+) -> Option<PricedMembership<'g, K>> {
+    let group = membership.group();
+    caught(|| (group.priority(key), membership.priority(key)))
+        .inspect_err(|err| {
+            log::error!(
+                "The priority of autotune candidate {index} in group `{}` panicked for key {key:?}; the candidate is left out of that group's plan: {err}",
+                group.name()
+            );
+        })
+        .ok()
+        .map(|(group_priority, priority)| PricedMembership {
+            index,
+            group,
+            group_priority,
+            priority,
+        })
+}
+
 /// The plan of each group priority of `priced`, an ordered group as one level at its best
 /// member's priority.
 fn group_plans<K>(priced: &[PricedMembership<'_, K>]) -> BTreeMap<i8, GroupPlan> {
@@ -321,7 +348,7 @@ mod tests {
     use alloc::string::String;
 
     /// The plan of `tunables` for `key`.
-    fn plan_of<K, F: TuneInputs, Out: 'static, Id>(
+    fn plan_of<K: Debug, F: TuneInputs, Out: 'static, Id>(
         key: &K,
         tunables: &[Tunable<K, F, Out, Id>],
     ) -> TunePlanner {
@@ -1004,6 +1031,69 @@ mod tests {
     fn test_plan_top_hands_over_the_whole_plan_when_nothing_serves() {
         let plan = ordered_plan(&[2, 1]);
         assert_eq!(queued(plan, 1, &[0, 1, 2]), vec![0, 1, 2]);
+    }
+
+    /// A priority that panics, as an estimate reading a dimension its key lacks would.
+    #[cfg(feature = "std")]
+    fn panicking(_: &FakeAutotuneKey) -> i8 {
+        panic!("dimension not present")
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_priority_leaves_only_its_candidate_out() {
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let tunables = [
+            Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&group, panicking),
+            Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&group, |_| 1),
+        ];
+
+        let plan = plan_of(&FakeAutotuneKey, &tunables);
+
+        assert_eq!(plan.order(), vec![(1, Some(0)), (0, None)]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_group_priority_leaves_its_members_out() {
+        let broken = TuneGroup::<FakeAutotuneKey>::new("broken", panicking);
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let tunables = [
+            Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&broken, |_| 2),
+            Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&group, |_| 1),
+        ];
+
+        let plan = plan_of(&FakeAutotuneKey, &tunables);
+
+        assert_eq!(plan.order(), vec![(1, Some(0)), (0, None)]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_priority_in_one_group_keeps_the_candidate_in_its_other_groups() {
+        let broken = TuneGroup::<FakeAutotuneKey>::new("broken", |_| 2);
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let tunables = [Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel)
+            .group(&broken, panicking)
+            .group(&group, |_| 1)];
+
+        let plan = plan_of(&FakeAutotuneKey, &tunables);
+
+        assert_eq!(plan.order(), vec![(0, Some(0))]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn every_priority_panicking_plans_no_batch() {
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let tunables = [
+            Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&group, panicking),
+            Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&group, panicking),
+        ];
+
+        let mut plan = plan_of(&FakeAutotuneKey, &tunables);
+
+        assert!(plan.plan_next().is_empty());
     }
 
     fn fake_kernel(_: ()) -> Result<(), String> {
