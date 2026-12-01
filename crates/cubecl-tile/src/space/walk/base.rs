@@ -22,12 +22,17 @@ use crate::space::walk::portion::{self, Portion};
 pub struct Walk {
     /// The level's tiles along each dimension, which a reversed dimension counts back from.
     tiles: Coords<usize>,
+    /// The steps the walk takes along each dimension: a Position Usage by dimension.
     counts: Coords<usize>,
+    /// This instance's position along each dimension: a Position Usage by dimension.
     positions: Coords<usize>,
+    /// The steps between this instance's tiles along each dimension: a Position Usage by
+    /// dimension.
     scales: Coords<usize>,
     /// Per-dimension routed coordinate ([`routed`](Walk::routed)), `0` elsewhere.
     route: Coords<u32>,
-    /// Which dimensions [`route`](Self::route) speaks for.
+    /// Which dimensions [`route`](Self::route) speaks for: a Membership Usage, asked whether it
+    /// holds a dimension's position.
     #[cube(comptime)]
     routed_at: Vec<usize>,
     base: usize,
@@ -40,7 +45,7 @@ pub struct Walk {
     space: Space,
     #[cube(comptime)]
     level: Level,
-    /// How the level distributes each dimension of the space, in dimension order.
+    /// How the level distributes each dimension of the space: a Position Usage by dimension.
     #[cube(comptime)]
     distributes: Vec<DimensionDistribution>,
     /// Whether iterating this walk unrolls.

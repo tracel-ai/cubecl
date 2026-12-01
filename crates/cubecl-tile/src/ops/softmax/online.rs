@@ -23,7 +23,9 @@ use crate::*;
 /// meets the holder before what a function writes into shared memory is read.
 #[derive(CubeType)]
 pub struct OnlineSoftmax<E: Float> {
+    /// Each slice's running max: a Position Usage by slice.
     m: Array<E>,
+    /// Each slice's running sum: a Position Usage by slice.
     l: Array<E>,
     #[cube(comptime)]
     slices: usize,

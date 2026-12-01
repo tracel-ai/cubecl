@@ -275,6 +275,8 @@ impl Composition {
 /// One buffer axis as `(Σ coordinate(dimension) * scale + offset) / divisor`, floored.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PhysicalAxisMap {
+    /// The terms the axis sums, coarsest first: an Arrival Usage, read in that order, and a
+    /// Keyed Usage, searched for a dimension's term.
     terms: SmallVec<[DimensionTerm; MAX_RANK]>,
     offset: Offset,
     divisor: Divisor,

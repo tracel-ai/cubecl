@@ -13,9 +13,11 @@ use crate::{
 /// An operand's dimensions mapped onto its buffer's physical axes.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Projection {
-    /// One entry per physical axis, in buffer order.
+    /// One entry per physical axis, in buffer order: a Position Usage by axis, and an Arrival
+    /// Usage for that order.
     physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
-    /// The dimensions, in tile order; the last is the vectorized dimension.
+    /// The dimensions, in tile order, the last the vectorized one: an Arrival Usage for that
+    /// order, and a Keyed Usage, searched for a dimension's position.
     dimensions: SmallVec<[Dimension; MAX_RANK]>,
 }
 

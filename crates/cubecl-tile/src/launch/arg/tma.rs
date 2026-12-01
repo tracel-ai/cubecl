@@ -159,6 +159,8 @@ impl TmaTerm {
 /// outermost first, the order the descriptor states its axes in.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TmaCoordinates {
+    /// The terms of each descriptor axis, outermost first: an Arrival Usage, each axis's terms
+    /// summed in order.
     pub axes: Vec<Vec<TmaTerm>>,
 }
 

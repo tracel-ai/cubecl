@@ -15,6 +15,8 @@ pub const COPIED_LINE_DIMENSION: Dimension = Dimension(0);
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Level {
     coverage: Coverage,
+    /// How the level cuts each dimension it names: a Keyed Usage by dimension, and an Arrival
+    /// Usage for the order it named them in.
     cuts: DimensionMap<Cut>,
     /// Dimensions a cube level hands one tile of, riding the grid's `Z`
     /// ([`batching`](Level::batching)): asked whether it holds a dimension, and

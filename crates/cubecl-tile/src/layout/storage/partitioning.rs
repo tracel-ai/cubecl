@@ -26,6 +26,8 @@ pub type PieceList<T> = SmallVec<[T; PIECES]>;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct StoragePartitioning {
     /// Stated tiles, finest first: each `(dimension, count)` holds `count` of the piece below it.
+    /// An Arrival Usage, read in that order, and a Membership Usage, searched for the tiles of a
+    /// dimension.
     tiles: PieceList<(Dimension, usize)>,
     /// The rest of each dimension, finest first; its counts are what the extents leave. Read in
     /// that order, and searched for how often it names a dimension.

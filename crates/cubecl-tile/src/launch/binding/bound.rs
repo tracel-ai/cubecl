@@ -131,8 +131,12 @@ impl Bound {
         Ok(self)
     }
 
-    /// The width the binding is declared at, narrower than `vector_size` when packed: a packed
-    /// binding served fewer values a line than a word holds is still read a whole word at a time.
+    /// The width the binding is declared at, narrower than `vector_size` when packed.
+    ///
+    /// # Guarantees
+    ///
+    /// At least one: a packed binding served fewer values a line than a word holds is still read
+    /// a whole word at a time.
     pub fn bound_width(&self) -> usize {
         self.spec.packing().physical(self.vector_size).max(1)
     }

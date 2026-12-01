@@ -19,14 +19,16 @@ const CUBES_PER_GRID_DIMENSION: usize = 65_535;
 /// is right: the planes share nothing, so the order only says which tiles the planes of one cube
 /// take together.
 ///
+/// # Guarantees
+///
 /// Every plane the launch spawns walks one tile, as every plane of a cube level's cube does: a
 /// plane past the last tile, of a block the edge cuts short or of a cube past the last block,
-/// walks one past the grid, which the binding masks (`PlaneOrder::overruns`). So the
-/// planes of a cube all reach any barrier one of them meets.
+/// walks one past the grid, which the binding masks (`PlaneOrder::overruns`). So the planes of a
+/// cube all reach any barrier one of them meets.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PlaneOrder {
     /// Tiles one block holds along each dimension it names, in the order named; along a dimension
-    /// it does not name, one.
+    /// it does not name, one. A Keyed Usage by dimension, and an Arrival Usage in the order named.
     block: Space,
     block_order: CubeOrder,
     /// The launch's `y`.

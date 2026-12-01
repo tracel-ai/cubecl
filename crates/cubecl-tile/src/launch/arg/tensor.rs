@@ -459,6 +459,8 @@ pub struct TileTensorLaunch {
     scales: Vec<TileTensorLaunch>,
     index: Option<(Box<TileTensorLaunch>, Indexing)>,
     codebook: Option<Box<TileTensorLaunch>>,
+    /// The projection's dynamic coefficients and divisors, then its dynamic offsets: an Arrival
+    /// Usage each, handed to the kernel in order.
     runtime_map: (Vec<u32>, Vec<i32>),
 }
 
@@ -911,6 +913,8 @@ pub struct TileTensorCompilationArg {
     values: ValuesCompilationArg,
     spec: Arc<TileSpec>,
     element: ElemType,
+    /// The compilation arguments of the levels of scales: an Arrival Usage, in the order the
+    /// launch added them.
     scales: Vec<TileTensorCompilationArg>,
     index: Option<(Box<TileTensorCompilationArg>, Indexing)>,
     codebook: Option<Box<TileTensorCompilationArg>>,
