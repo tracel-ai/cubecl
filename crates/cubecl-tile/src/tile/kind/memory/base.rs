@@ -340,7 +340,11 @@ impl Memory {
         #[comptime] reader: &str,
     ) -> comptime_type!(usize) {
         let load = self.vector_tile(space);
-        comptime!(load.width_along_slices(space.dimension_at(space.rank() - 1), length, reader))
+        comptime!(load.as_stated().width_along_slices(
+            space.dimension_at(space.rank() - 1),
+            length,
+            reader
+        ))
     }
 
     /// How a contraction into this window runs, as stated with

@@ -662,7 +662,7 @@ pub fn whole_matrix(
 pub fn projection_in_kernel(this: &Memory, #[comptime] space: &Space) -> ProjectionInKernel {
     let load = this.vector_tile(space);
     ProjectionInKernel::new(
-        Coords::constant(comptime!(load.counts(space))),
+        Coords::constant(comptime!(load.as_stated().counts(space))),
         this.map().clone(),
         space.clone(),
         comptime!(this.projection().clone()),
@@ -918,7 +918,7 @@ fn cut_axis(
 ) -> AxisCut {
     let dimension = space.dimension_at(p);
     // The edge counts loads: along a dimension a load spans, over its extent there.
-    let edge = comptime!(load.loads_in(
+    let edge = comptime!(load.as_stated().loads_in(
         dimension,
         step.level.extent_in(space, dimension).get(),
         space.extent_raw(dimension)
@@ -1558,7 +1558,10 @@ fn load_edge(
 ) -> Option<usize> {
     match level.extent_in(space, dimension) {
         Extent::Dynamic => None,
-        edge => Some(load.loads_in(dimension, edge.get(), space.extent_raw(dimension))),
+        edge => Some(
+            load.as_stated()
+                .loads_in(dimension, edge.get(), space.extent_raw(dimension)),
+        ),
     }
 }
 

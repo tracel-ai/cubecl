@@ -28,7 +28,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     let lw = lhs.vector_size();
     // One column's run of a rhs load: the whole load unless it is stored across columns.
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.run_length());
+    let rw = comptime!(rhs_load.as_stated().run_length());
     let aw = comptime!(acc.store().vector_size());
     // One value at a time along the contraction, the rhs reads as no matrix: the N-D nest
     // addresses it at the cell.

@@ -290,7 +290,9 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
             for p in 0..rank {
                 at.push(
                     start.at(p)
-                        + comptime!(load.offset_along(offset, space.dimension_at(p)) as u32),
+                        + comptime!(
+                            load.as_stated().offset_along(offset, space.dimension_at(p)) as u32
+                        ),
                 );
             }
             let mut values = Vector::<S, RUN>::empty();

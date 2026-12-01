@@ -499,7 +499,7 @@ pub fn position_in_load(this: &Tile, coords: &Coords<u32>) -> u32 {
             position += coords
                 .at(p)
                 .remainder(extent)
-                .times(comptime!(load.step_along(axis) as u32));
+                .times(comptime!(load.as_stated().step_along(axis) as u32));
         }
     }
     position

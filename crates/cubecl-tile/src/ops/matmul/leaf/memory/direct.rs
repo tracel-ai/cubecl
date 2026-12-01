@@ -28,7 +28,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 
     let lw = lhs.vector_size();
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.run_length());
+    let rw = comptime!(rhs_load.as_stated().run_length());
     let aw = comptime!(acc.store().vector_size());
     comptime!(assert!(
         rw == aw || contracted_per_step > 1,

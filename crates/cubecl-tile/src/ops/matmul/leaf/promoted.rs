@@ -20,7 +20,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     register_line_width(this.vector_size());
     // A load stored across several columns reads as their runs along the contraction.
     let rhs_load = rhs.vector_tile();
-    let vw = comptime!(rhs_load.run_length());
+    let vw = comptime!(rhs_load.as_stated().run_length());
     let lw = lhs.vector_size();
     let contracted_per_step = comptime!(this.contracted_per_step());
     // A packed rhs is served at its packing factor, so this checks the block was opened by it:
