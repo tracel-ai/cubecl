@@ -17,7 +17,6 @@ pub(crate) mod vector_region;
 pub(crate) mod walk;
 
 pub(crate) use base::*;
-pub(crate) use dimension::*;
 pub(crate) use extent::*;
 pub(crate) use matrix::*;
 pub(crate) use partition::*;

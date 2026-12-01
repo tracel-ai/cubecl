@@ -148,6 +148,8 @@ fn storage_tiled_alignment(binding: &TensorBinding) -> ElemAlignment {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// A row viewed out of a column keeps the column's stride on its single row, which steps
     /// nowhere: it is as aligned as the dense row it is.
     #[test]
@@ -200,10 +202,6 @@ mod tests {
         assert!(ElemAlignment::in_stride_order(&[4, k, n], &[k * n, n, 1]).admits(16));
     }
 
-    use super::*;
-
-    /// A dense row is aligned to its length; padding past it to what the pad
-    /// divides too; a strided innermost axis to one element.
     /// A view's start aligns it to its offset in elements: any width at its buffer's start, the
     /// offset's divisors partway in, one element where the start splits an element.
     #[test]

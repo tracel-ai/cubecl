@@ -266,7 +266,7 @@ impl Display for Decline {
             Decline::WidthNotServed { width, why } => {
                 write!(
                     f,
-                    "Arg::vectorized_at_width: this operand cannot be served {width} wide: {why}"
+                    "Arg::with_vector_value_count: this operand cannot be served {width} wide: {why}"
                 )
             }
             Decline::UncheckableVectorEdge => write!(

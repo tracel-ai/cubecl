@@ -65,7 +65,7 @@ fn folded_copy(a: usize, k: usize, c: usize, rows: usize, width: usize, b_last: 
         launcher
             .arg(binding, f32_ty)
             .dimensions(&[B, K, B])
-            .vectorized_at_width(width)
+            .with_vector_value_count(width)
             .build()
             .expect("a dimension spanning two axes is served along its innermost one")
     };
@@ -147,7 +147,7 @@ fn copy_stride_ordered_fold(
         .arg(input.binding(), dtype)
         .dimensions(&[B, B])
         .in_stride_order()
-        .vectorized_at_width(width)
+        .with_vector_value_count(width)
         .build()
         .unwrap();
     copy_lines_kernel::launch(

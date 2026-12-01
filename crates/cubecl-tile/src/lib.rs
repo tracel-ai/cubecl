@@ -2,8 +2,8 @@
 //! [`Partitioning`], whose loops hand out [`Region`]s; the [`Launcher`] reads the grid off the same
 //! levels.
 //!
-//! The space and how it is cut: [`Space`] and its [`Shape`], [`Levels`] stating
-//! [`Level`]s from the leaf up, [`Partitioning`] and its [`LevelTable`], the
+//! The space and how it is cut: [`Space`] and its [`Shape`], a [`DimensionMap`] of extents,
+//! [`Levels`] stating [`Level`]s from the leaf up, [`Partitioning`] and its [`LevelTable`], the
 //! [`PlaneOrder`] a launch's planes take, the [`BaseRegion`] and
 //! [`VectorRegion`] it counts in, and the [`Region`]s, [`Leaves`], [`Planes`], [`Walk`]s,
 //! [`Portion`]s and [`Coords`] its loops hand out.
@@ -125,7 +125,7 @@ pub use ops::matmul::software_matmul::SoftwareMatmul;
 pub use ops::matmul::step::{ProductStep, StepCost};
 pub use space::base::Space;
 pub use space::base_region::BaseRegion;
-pub use space::dimension::Dimension;
+pub use space::dimension::{Dimension, DimensionMap};
 pub use space::leaves::Leaves;
 pub use space::partition::base::Partitioning;
 pub use space::partition::level::Level;

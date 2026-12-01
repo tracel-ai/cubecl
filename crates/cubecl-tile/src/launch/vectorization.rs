@@ -205,7 +205,6 @@ impl<O: Copy + Eq> Requirements<O> {
             .filter_map(move |requirement| requirement.restated(&operand))
     }
 
-    /// [`Vectorization::width`].
     fn width(&self, operand: O, widest: impl Fn(O) -> usize) -> usize {
         self.lined(operand)
             .into_iter()

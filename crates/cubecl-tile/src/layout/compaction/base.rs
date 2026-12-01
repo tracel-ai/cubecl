@@ -115,17 +115,14 @@ impl Compaction {
 }
 
 impl StageAxes {
-    /// [`Compaction::cells_in_lines_of`].
     fn cells_in_lines_of(&self, vector_size: usize) -> usize {
         self.line_extents(vector_size).iter().product()
     }
 
-    /// [`Compaction::is_dense`].
     fn is_dense(&self) -> bool {
         self.steps.iter().all(|&g| g == 1)
     }
 
-    /// [`Compaction::line_extents`].
     fn line_extents(&self, vector_size: usize) -> Vec<usize> {
         let last = self.extents.len() - 1;
         assert!(

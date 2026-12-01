@@ -265,7 +265,7 @@ fn serving_geometry(promoted: bool, units_cut: bool) {
             ],
         ))
         .packed(field)
-        .vectorized_at_width(factor)
+        .with_vector_value_count(factor)
         .build()
         .unwrap();
     let x_projection = if promoted {
@@ -288,7 +288,7 @@ fn serving_geometry(promoted: bool, units_cut: bool) {
     let x_op = launcher
         .arg(x_tensor.binding(), dtype)
         .gathered(x_projection)
-        .vectorized_at_width(if promoted { 1 } else { factor })
+        .with_vector_value_count(if promoted { 1 } else { factor })
         .build()
         .unwrap();
     // One scale per `(row, block of K)`: `KI` is carried and addressed by nothing.

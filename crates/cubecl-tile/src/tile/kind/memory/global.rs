@@ -341,8 +341,8 @@ pub fn global(operand: GlobalOperand) -> Memory {
             part,
             comptime!(vector_size as u32),
         );
-        physical_shape.push(axis.extent);
-        physical_strides.push(axis.stride);
+        physical_shape.push(axis.extent_part_count);
+        physical_strides.push(axis.stride_load_count);
     }
     let gmem_projection = projection.positional();
     // The product of the physical shape, so tiled (padded) operands get the logical extent.
@@ -568,9 +568,9 @@ fn divided_origin(
 #[expand(derive(Clone))]
 pub struct AxisInLoads {
     /// The axis's extent, in the parts of it one load covers.
-    pub extent: u32,
+    pub extent_part_count: u32,
     /// The stride that steps the axis, in loads of `width` values.
-    pub stride: u32,
+    pub stride_load_count: u32,
 }
 
 /// An axis of `extent` values stepped by `stride` values, read in loads of `width` values that
@@ -587,8 +587,8 @@ fn axis_in_loads(
     #[comptime] width: u32,
 ) -> AxisInLoads {
     AxisInLoads {
-        extent: extent / part,
-        stride: stride * part / width,
+        extent_part_count: extent / part,
+        stride_load_count: stride * part / width,
     }
 }
 
@@ -629,8 +629,8 @@ mod tests {
         assert_eq!(
             axis,
             AxisInLoads {
-                extent: 16,
-                stride: 1
+                extent_part_count: 16,
+                stride_load_count: 1
             }
         );
     }
@@ -642,8 +642,8 @@ mod tests {
         assert_eq!(
             axis,
             AxisInLoads {
-                extent: 8,
-                stride: 16
+                extent_part_count: 8,
+                stride_load_count: 16
             }
         );
     }

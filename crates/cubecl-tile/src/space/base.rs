@@ -159,7 +159,7 @@ impl Space {
 
 impl Space {
     pub fn new(extents: &[(Dimension, usize)]) -> Self {
-        let extents: Vec<_> = extents
+        let extents: SmallVec<[(Dimension, Extent); MAX_RANK]> = extents
             .iter()
             .map(|&(a, n)| (a, Extent::Static(n)))
             .collect();

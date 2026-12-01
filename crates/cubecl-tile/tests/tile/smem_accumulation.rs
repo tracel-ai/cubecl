@@ -223,7 +223,7 @@ fn run(
                 launcher
                     .arg(handle.clone().binding(), handle.dtype)
                     .dimensions(dimensions)
-                    .vectorized_at_width(out_width)
+                    .with_vector_value_count(out_width)
                     .build()
                     .unwrap()
             };
@@ -567,7 +567,7 @@ fn short_window_matmul(copies: bool, out_width: usize) {
         launcher
             .arg(binding, element)
             .dimensions(dimensions)
-            .vectorized_at_width(width)
+            .with_vector_value_count(width)
             .build()
             .unwrap()
     };

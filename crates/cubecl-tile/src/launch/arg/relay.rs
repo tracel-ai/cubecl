@@ -191,7 +191,7 @@ impl<'a> Relay<'a> {
         } else {
             walk.position_at(p)
         };
-        mixed_radix_digit(counter, radix, position)
+        counted_in(counter, radix, position)
     }
 
     /// The turns along `split` whose run holds a tile: the leading ones, a run being
@@ -277,7 +277,7 @@ fn contiguous_holders(grid: usize, #[comptime] workers: usize) -> usize {
 
 /// `counter` with one more mixed-radix digit, `position` of `radix`, counted in below it.
 #[cube(harness)]
-fn mixed_radix_digit(counter: usize, radix: usize, position: usize) -> usize {
+fn counted_in(counter: usize, radix: usize, position: usize) -> usize {
     counter.times(radix).plus(position)
 }
 
@@ -354,6 +354,6 @@ mod tests {
     /// A digit is counted in below the ones before it.
     #[test]
     fn a_digit_counts_in_below_the_counter() {
-        assert_eq!(mixed_radix_digit::harness::<TestRuntime>(2, 3, 1), 7);
+        assert_eq!(counted_in::harness::<TestRuntime>(2, 3, 1), 7);
     }
 }

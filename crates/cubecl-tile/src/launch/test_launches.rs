@@ -142,7 +142,7 @@ pub fn lines_masked_along_k(client: &Client) -> Bound {
     let bound = launch
         .arg(binding(client, &[8, 12]), f32::elem_type_native())
         .dimensions(&[M, K])
-        .vectorized_at_width(4)
+        .with_vector_value_count(4)
         .build()
         .expect("an operand whose lines lie wholly on either side of the edge should bind");
     assert_eq!(bound.spec().boundary_modes(), &[None, Some(Boundary::Zero)]);
