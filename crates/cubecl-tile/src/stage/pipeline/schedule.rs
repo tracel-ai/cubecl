@@ -194,7 +194,16 @@ fn steps_ahead(
         );
         let steps = contractor.steps(scope, &region);
         let placed = this.placed_slot(scope, FIRST_SLOT, &region).data().clone();
-        let mut held = Some(contractor.load(scope, &placed.lhs, &placed.rhs, &region, 0));
+        // R15 spike: `R15_LEAD=n` loads the first n steps (all with `all`) before the decode, then
+        // each contraction issues the load n steps ahead.
+        let lead = match std::env::var("R15_LEAD").ok().as_deref() {
+            Some("all") => steps,
+            Some(n) => n.parse::<usize>().expect("R15_LEAD").clamp(1, steps),
+            None => 1,
+        };
+        let mut held: std::collections::VecDeque<TileExpand> = (0..lead)
+            .map(|step| contractor.load(scope, &placed.lhs, &placed.rhs, &region, step))
+            .collect();
         // Step 0's loads and the fetch stay ahead of the decode the store runs.
         schedule_barrier::expand(scope);
         // One slot: every unit has read the last region's stage before any overwrites it.
@@ -214,11 +223,12 @@ fn steps_ahead(
         slot.__expand_consume_method(scope, |scope, lhs, rhs| {
             for step in 0..steps {
                 let current = held
-                    .take()
+                    .pop_front()
                     .expect("steps_ahead: each step should hold what its load read");
                 contractor.contract(scope, lhs, rhs, &region, step, current);
-                held =
-                    (step + 1 < steps).then(|| contractor.load(scope, lhs, rhs, &region, step + 1));
+                if step + lead < steps {
+                    held.push_back(contractor.load(scope, lhs, rhs, &region, step + lead));
+                }
                 // Each step's contraction and the next step's loads stay in their step.
                 schedule_barrier::expand(scope);
             }
