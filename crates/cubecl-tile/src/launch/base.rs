@@ -274,33 +274,13 @@ impl Launcher {
     /// that a level cuts in tiles wider than one or launches in an order that can overrun it. A
     /// tile of one divides every extent.
     pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
-        let kernel = self.partitioning.space();
-        let levels = self.partitioning.levels();
-        let mut dimensions = self.overhanging.to_vec();
-        for dimension in kernel
-            .dimensions()
-            .filter(|&dimension| kernel.is_dynamic(dimension))
-        {
-            let cut_short = levels.iter().any(|level| {
-                level
-                    .tile(dimension)
-                    .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
-            });
-            if cut_short && !dimensions.contains(&dimension) {
-                dimensions.push(dimension);
-            }
-        }
-        dimensions
+        self.partitioning.may_overhang(&self.overhanging)
     }
 
-    /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was.
+    /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was. The
+    /// leaf holds every dimension of the concrete space.
     fn leaf_edge(&self, dimension: Dimension) -> usize {
-        self.leaf
-            .extents()
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map(|&(_, edge)| edge)
-            .unwrap_or_else(|| self.concrete.extent(dimension))
+        self.leaf.extent(dimension)
     }
 }
 

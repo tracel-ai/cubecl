@@ -388,11 +388,7 @@ impl<'a> Arg<'a, Labelled> {
                 .iter()
                 .zip(window)
                 .all(|(&dimension, &(extent, dynamic))| {
-                    let stored = tile
-                        .iter()
-                        .find(|&&(a, _)| a == dimension)
-                        .map_or(1, |&(_, e)| e);
-                    !dynamic && extent == Extent::Static(stored)
+                    !dynamic && extent == Extent::Static(crate::Space::new(tile).along(dimension))
                 })
         };
         let level = tiles

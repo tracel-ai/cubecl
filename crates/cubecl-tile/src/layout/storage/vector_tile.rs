@@ -95,16 +95,13 @@ impl VectorTile {
 
     /// How many values the load brings.
     pub fn values(&self) -> usize {
-        self.extents.iter().map(|&(_, extent)| extent).product()
+        self.space().cells()
     }
 
     /// How far one load reaches along `dimension`: its extent there, `1` off the dimensions it
     /// spans.
     pub fn extent_along(&self, dimension: Dimension) -> usize {
-        self.extents
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map_or(1, |&(_, extent)| extent)
+        self.space().along(dimension)
     }
 
     /// The loads along each dimension of `space` a `run` holds, multiplied up from one load: the stored

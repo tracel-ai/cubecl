@@ -646,7 +646,7 @@ fn flattened_k(lhs: &Tile, rhs: &Tile, #[comptime] out: &Space) {
         Space::contraction_agrees(&lhs.placement().space, &rhs.placement().space, out),
         "mma: the operands list their contracted dimensions in different orders ({:?} against {:?}), \
          so their `k` edges do not line up",
-        lhs.placement().space.difference(out),
-        rhs.placement().space.difference(out)
+        lhs.placement().space.difference(out).collect::<Vec<_>>(),
+        rhs.placement().space.difference(out).collect::<Vec<_>>()
     ));
 }

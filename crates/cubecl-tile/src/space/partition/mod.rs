@@ -4,6 +4,7 @@
 pub(crate) mod base;
 pub(crate) mod compute_scope;
 pub(crate) mod count;
+pub(crate) mod cutter;
 pub(crate) mod coverage;
 pub(crate) mod cube_axis;
 pub(crate) mod cube_order;
@@ -17,6 +18,7 @@ pub(crate) mod table;
 pub(crate) use base::*;
 pub(crate) use compute_scope::*;
 pub(crate) use count::*;
+pub(crate) use cutter::*;
 pub(crate) use coverage::*;
 pub(crate) use cube_axis::*;
 pub(crate) use cube_order::*;

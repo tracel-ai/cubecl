@@ -7,7 +7,7 @@ use crate::{
     Space, Walk,
 };
 
-use super::{PlaneOrder, UnitCube};
+use super::{LevelCutter, PlaneOrder, UnitCube};
 use crate::launch::arg::last_arrival;
 use crate::launch::arg::relay;
 
@@ -114,7 +114,7 @@ impl Partitioning {
 
     /// The leaf the levels reach.
     pub fn leaf(&self) -> Space {
-        self.space.leaf(&self.levels)
+        self.cuts().cut_to_leaf()
     }
 
     /// Whether some level's tile reaches past the extent of `dimension` handed to it
@@ -124,14 +124,8 @@ impl Partitioning {
             !self.space.is_dynamic(dimension),
             "Partitioning::overhangs: dimension {dimension:?} is Dynamic; ask the concrete space"
         );
-        let mut space = self.space.clone();
-        for level in &self.levels {
-            if level.overhangs(&space, &space, dimension) {
-                return true;
-            }
-            space = level.child(&space);
-        }
-        false
+        self.cuts()
+            .any(|(level, space)| level.overhangs(&space, &space, dimension))
     }
 
     /// The one level distributed over `scope`'s workers, if any.
@@ -153,18 +147,25 @@ impl Partitioning {
     }
 
     /// The box one of `scope`'s instances covers: the space cut down through the innermost level
-    /// distributed over it. Panics where no level distributes over `scope`.
+    /// distributed over it.
+    ///
+    /// # Assumptions
+    ///
+    /// Some level distributes over `scope`.
+    ///
+    /// # Panics
+    ///
+    /// Where `scope` breaks that Assumption.
     pub fn box_of(&self, scope: ComputeScope) -> Space {
         let coverage = Coverage::Distribute(scope);
-        let mut space = self.space.clone();
-        let mut held = None;
-        for level in &self.levels {
-            space = level.child(&space);
-            if level.coverage() == coverage {
-                held = Some(space.clone());
-            }
-        }
-        held.unwrap_or_else(|| panic!("Partitioning::box_of: no level distributes over {scope:?}"))
+        let (level, space) = self
+            .cuts()
+            .filter(|(level, _)| level.coverage() == coverage)
+            .last()
+            .unwrap_or_else(|| {
+                panic!("Partitioning::box_of: some level should distribute over {scope:?}")
+            });
+        level.child(&space)
     }
 
     /// The cube grid these levels distribute to.
@@ -307,12 +308,10 @@ impl Partitioning {
             );
         }
         let mut overhanging = vec![false; dimensions.len()];
-        let mut space = self.space.clone();
-        for level in &self.levels {
+        for (level, space) in self.cuts() {
             for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
                 *hangs |= level.overhangs(&space, &space, dimension);
             }
-            space = level.child(&space);
         }
         dimensions
             .into_iter()
@@ -374,17 +373,36 @@ impl Partitioning {
         levels: impl Fn(&Level) -> bool,
         dimensions: impl Fn(&Level, Dimension) -> bool,
     ) -> u32 {
-        let mut total = 1u32;
-        let mut space = self.space.clone();
-        for level in &self.levels {
-            // A unit of a level spanning the launch takes one tile, and asks for no units of its
-            // own.
-            if levels(level) && level.unit_cube().is_none() {
-                total *= Partitioning::level_instances(level, &space, &dimensions);
-            }
-            space = level.child(&space);
-        }
-        total
+        // A unit of a level spanning the launch takes one tile, and asks for no units of its own.
+        self.cuts()
+            .filter(|(level, _)| levels(level) && level.unit_cube().is_none())
+            .map(|(level, space)| Partitioning::level_instances(level, &space, &dimensions))
+            .product()
+    }
+
+    /// Each level, outermost first, with the space it cuts.
+    pub(crate) fn cuts(&self) -> LevelCutter<'_> {
+        LevelCutter::new(&self.space, &self.levels)
+    }
+
+    /// The dimensions some tile reaches past the end of at some extent: `overhanging`, those it
+    /// reaches past at the launch's extents, then every dimension the space leaves dynamic that a
+    /// level cuts in tiles wider than one or launches in an order that can overrun it. A tile of
+    /// one divides every extent.
+    pub(crate) fn may_overhang(&self, overhanging: &[Dimension]) -> Vec<Dimension> {
+        let cut_short = |dimension: Dimension| {
+            self.levels.iter().any(|level| {
+                level
+                    .tile(dimension)
+                    .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
+            })
+        };
+        let dynamic = self
+            .space
+            .dimensions()
+            .filter(|&dimension| self.space.is_dynamic(dimension))
+            .filter(|&dimension| cut_short(dimension) && !overhanging.contains(&dimension));
+        overhanging.iter().copied().chain(dynamic).collect()
     }
 
     /// The cubes the launch's units are grouped in, where a unit level spans the launch.

@@ -25,9 +25,9 @@ const CUBES_PER_GRID_DIMENSION: usize = 65_535;
 /// planes of a cube all reach any barrier one of them meets.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PlaneOrder {
-    /// Tiles one block holds along each dimension it names; along a dimension it does not name,
-    /// one.
-    block: Vec<(Dimension, usize)>,
+    /// Tiles one block holds along each dimension it names, in the order named; along a dimension
+    /// it does not name, one.
+    block: Space,
     block_order: CubeOrder,
     /// The launch's `y`.
     planes_per_cube: usize,
@@ -46,8 +46,8 @@ impl PlaneOrder {
                 "PlaneOrder: a block holds no tile along {dimension:?}"
             );
         }
-        let block = block.to_vec();
-        let planes_per_cube = block.iter().map(|&(_, tiles)| tiles).product();
+        let block = Space::new(block);
+        let planes_per_cube = block.cells();
         Self {
             block,
             block_order: block_order.canonicalize(),
@@ -66,9 +66,9 @@ impl PlaneOrder {
             "PlaneOrder::capped: a launch holds at least one cube"
         );
         assert!(
-            self.block.len() == 1,
+            self.block.rank() == 1,
             "PlaneOrder::capped: the planes walk the tiles of one dimension grid-stride, not {}",
-            self.block.len()
+            self.block.rank()
         );
         Self {
             cubes: Some(cubes),
@@ -95,10 +95,7 @@ impl PlaneOrder {
 
     /// Tiles one block holds along `dimension`.
     pub fn block_along(&self, dimension: Dimension) -> usize {
-        self.block
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map_or(1, |&(_, tiles)| tiles)
+        self.block.along(dimension)
     }
 
     pub fn block_order(&self) -> CubeOrder {
@@ -113,12 +110,12 @@ impl PlaneOrder {
     }
 
     pub(crate) fn block_dimensions(&self) -> impl Iterator<Item = Dimension> + '_ {
-        self.block.iter().map(|&(dimension, _)| dimension)
+        self.block.dimensions()
     }
 
     /// Planes one block holds, a tile each.
     pub(crate) fn block_planes(&self) -> usize {
-        self.block.iter().map(|&(_, tiles)| tiles).product()
+        self.block.cells()
     }
 
     /// Whether each cube takes one block.

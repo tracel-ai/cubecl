@@ -653,7 +653,8 @@ fn cmma_matmul_two_levels_planes<E: Numeric>(
                 vec![outer.clone(), inner.clone()]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
@@ -702,7 +703,8 @@ fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
                 vec![stage.clone(), plane.clone(), fragment.clone()]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
@@ -755,7 +757,8 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
                 vec![stage.clone(), plane.clone(), fragment.clone()]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
@@ -812,7 +815,8 @@ fn cmma_matmul_five_levels<E: Numeric>(
                 ]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
@@ -1992,7 +1996,7 @@ impl StageLayout {
     fn storage(self, launcher: &Launcher) -> StageStorage {
         match self {
             StageLayout::Tiled => StageStorage::Tiled {
-                block: launcher.partitioning().leaf().extents(),
+                block: launcher.partitioning().leaf().extents().collect(),
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             },

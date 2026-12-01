@@ -6,7 +6,7 @@ use core::fmt::{self, Display, Formatter};
 use cubecl::zspace::{SmallVec, Tiling};
 
 use super::{Stagger, names_of_pieces};
-use crate::{Decline, Dimension, Geometry};
+use crate::{Decline, Dimension, Geometry, Space};
 
 /// The most pieces a statement keeps on the stack: a few stated tiles and the rest of each
 /// dimension.
@@ -269,7 +269,7 @@ impl StoragePartitioning {
             if count == 0 {
                 return Err(TileMisfit::Unwhole {
                     dimension,
-                    extent: dimension_extent(extents, dimension),
+                    extent: Space::new(extents).along(dimension),
                     tile: count,
                 });
             }
@@ -420,7 +420,7 @@ impl StoragePartitioning {
         dimension: Dimension,
         extents: &[(Dimension, usize)],
     ) -> Result<Piece, TileMisfit> {
-        let extent = dimension_extent(extents, dimension);
+        let extent = Space::new(extents).along(dimension);
         let tile: usize = self
             .tiles
             .iter()
@@ -452,13 +452,6 @@ fn kept_rest_counts(
     } else {
         SmallVec::new()
     }
-}
-
-fn dimension_extent(extents: &[(Dimension, usize)], dimension: Dimension) -> usize {
-    extents
-        .iter()
-        .find(|&&(label, _)| label == dimension)
-        .map_or(1, |&(_, extent)| extent)
 }
 
 impl StoragePartitioning {

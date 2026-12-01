@@ -815,7 +815,7 @@ mod tests {
             &space,
             1,
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             },
@@ -832,7 +832,7 @@ mod tests {
         let (space, _) = space();
         assert_eq!(StageStorage::STRIDED.bytes(&space, 4, 16), 512);
         let padded = StageStorage::Tiled {
-            block: space.extents(),
+            block: space.extents().collect(),
             chunks: RowChunks::Padded,
             order: StageOrder::AsSource,
         };
@@ -847,22 +847,22 @@ mod tests {
         let storages = [
             StageStorage::STRIDED,
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             },
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::Swizzled,
                 order: StageOrder::AsSource,
             },
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::Padded,
                 order: StageOrder::AsSource,
             },
             StageStorage::Tiled {
-                block: space.extents(),
+                block: space.extents().collect(),
                 chunks: RowChunks::Padded,
                 order: StageOrder::AsSource,
             },
@@ -889,7 +889,7 @@ mod tests {
                 &space,
                 1,
                 StageStorage::Tiled {
-                    block: space.leaf(&levels).extents(),
+                    block: space.leaf(&levels).extents().collect(),
                     chunks: RowChunks::Swizzled,
                     order: StageOrder::AsSource,
                 },
@@ -995,7 +995,7 @@ mod tests {
             &space,
             1,
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::Padded,
                 order: StageOrder::AsSource,
             },
@@ -1064,7 +1064,7 @@ mod tests {
     fn the_nesting_follows_the_layout() {
         let (space, levels) = space();
         let tiled = StageStorage::Tiled {
-            block: space.leaf(&levels).extents(),
+            block: space.leaf(&levels).extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         };
