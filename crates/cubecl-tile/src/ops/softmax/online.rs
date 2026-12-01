@@ -68,7 +68,7 @@ impl<E: Float> OnlineSoftmax<E> {
     pub fn along(score: &Tile, #[comptime] dimension: Dimension) -> OnlineSoftmax<E> {
         let slices = score.slices_per_unit(dimension);
         let slots = comptime!(
-            if slices == score.placement().space.slices_along(dimension) {
+            if slices == score.placement().space.shape().slices_along(dimension) {
                 SliceSlots::Every
             } else {
                 SliceSlots::Held

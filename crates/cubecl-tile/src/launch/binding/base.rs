@@ -377,7 +377,12 @@ impl<'a> Arg<'a, Labelled> {
         let (space, kernel) = (launch.space(), launch.partitioning().space());
         let mut window: LevelWindow = dimensions
             .iter()
-            .map(|&dimension| (space.extent_raw(dimension), kernel.is_dynamic(dimension)))
+            .map(|&dimension| {
+                (
+                    space.shape().extent_raw(dimension),
+                    kernel.is_dynamic(dimension),
+                )
+            })
             .collect();
         let windows: SmallVec<[LevelWindow; 8]> = launch
             .partitioning()

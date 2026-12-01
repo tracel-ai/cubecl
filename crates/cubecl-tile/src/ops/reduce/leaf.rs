@@ -201,6 +201,7 @@ fn element<Acc: Numeric, In: Numeric, V: Size>(
 ) -> Acc {
     let contracted_per_step = layout
         .in_space
+        .shape()
         .contracted_per_step(&layout.reduce_dimensions, vw);
     if contracted_per_step > 1 {
         element_lines::<Acc, In, V>(

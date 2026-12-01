@@ -453,7 +453,7 @@ fn calibrate_block<F: Float, LW: Size>(
     let dtype = comptime!(packing.scale_dtype(this.element()));
     let space = comptime!(this.placement().space.clone());
     let (along, _) = comptime!(load.as_stated().along_one_dimension("Tile::quantize_from"));
-    let block = from.subspace(&from.difference(&space).collect::<Vec<_>>());
+    let block = from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>());
     let lines = block.tiles(&line.space());
     let blocks = comptime!(ScaleBlocks {
         along,
@@ -704,7 +704,12 @@ fn one_block_a_load(
     scales: &Space,
     scale_load: &VectorTile,
 ) -> bool {
-    let block = values.subspace(&values.difference(scales).collect::<Vec<_>>());
+    let block = values.subspace(
+        &values
+            .shape()
+            .difference(scales.shape())
+            .collect::<Vec<_>>(),
+    );
     scale_load.values() == 1
         && load.values() == block.cells()
         && load.extents().iter().all(|&(dimension, extent)| {

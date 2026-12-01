@@ -230,7 +230,7 @@ impl Launcher {
     /// The kernel-form space as a kernel argument.
     fn space_arg(&self) -> SpaceLaunch {
         let kernel = self.partitioning.space();
-        let sizes = if kernel.is_static() {
+        let sizes = if kernel.shape().is_static() {
             SequenceArg::new()
         } else {
             self.dynamic_sizes()

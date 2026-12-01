@@ -797,7 +797,7 @@ impl StatedAxisMap<'_> {
             if next_scale != Some(scale) || !space.contains(dimension) {
                 return None;
             }
-            next_scale = match space.extent_raw(dimension) {
+            next_scale = match space.shape().extent_raw(dimension) {
                 Extent::Static(extent) => Some(scale * extent),
                 Extent::Dynamic => None,
             };

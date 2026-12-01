@@ -313,7 +313,7 @@ fn unpadded_vector_size(
 /// along its innermost dimension.
 fn decoded_vector_size(space: &Space, below: &[Level], source_width: usize) -> usize {
     let innermost = space.dimension_at(space.rank() - 1);
-    space.leaf(below).whole_run(innermost, source_width)
+    space.leaf(below).shape().whole_run(innermost, source_width)
 }
 
 #[cfg(test)]

@@ -202,7 +202,7 @@ impl DimensionDistribution {
     /// Whether every worker's run along a dimension is the full one.
     fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
         match level.cut(dimension).count {
-            Count::AllAcross(workers) => match space.extent_raw(dimension) {
+            Count::AllAcross(workers) => match space.shape().extent_raw(dimension) {
                 Extent::Static(extent) => extent
                     .div_ceil(level.cut(dimension).tile)
                     .is_multiple_of(workers),

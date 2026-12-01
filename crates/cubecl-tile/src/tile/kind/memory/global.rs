@@ -499,7 +499,7 @@ fn direct_axis(
     #[comptime] pa: usize,
 ) -> (i32, u32, u32) {
     let dimension = space.dimension_at(pa);
-    let size = match space.extent_raw(dimension) {
+    let size = match space.shape().extent_raw(dimension) {
         Extent::Static(e) => (comptime!(e / load.extent_along(dimension)) as u32).runtime(),
         Extent::Dynamic => bound.at(pa),
     };

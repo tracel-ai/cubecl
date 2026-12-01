@@ -621,7 +621,7 @@ pub fn check_scaled_copy(
          level cuts to (a stage, a leaf) rather than the whole dynamic tile"
     );
     assert!(
-        src.narrows_to(dst),
+        src.shape().narrows_to(dst.shape()),
         "{reader}: a copy through scales takes the box it gives, and {src:?} does not narrow to \
          {dst:?} by dropping one-wide dimensions"
     );

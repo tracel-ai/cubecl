@@ -82,7 +82,7 @@ fn window_slices(window: &Memory, #[comptime] holder: ComputeScope) -> Dimension
 #[cube]
 pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
     let define!(Served) = this.element();
-    let every = comptime!(this.placement().space.slices_along(dimension));
+    let every = comptime!(this.placement().space.shape().slices_along(dimension));
     match &this.kind() {
         TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
             PlaneTile::Mma(fragment) => fragments_slices_per_unit::<Served>(partition, &fragment),
@@ -366,10 +366,11 @@ impl DimensionSlices {
     pub(crate) fn store_held<E: Float>(&self, values: &Array<E>, window: &mut Tile) {
         comptime!(assert!(
             window.placement().holder() == ComputeScope::Plane
-                && window.placement().space.cells() == self.space.slices_along(self.dimension),
+                && window.placement().space.cells()
+                    == self.space.shape().slices_along(self.dimension),
             "DimensionSlices::store_held: a plane's window of one cell for each of the {} slices of \
              {:?}, not {:?} held by {:?}",
-            self.space.slices_along(self.dimension),
+            self.space.shape().slices_along(self.dimension),
             self.space,
             window.placement().space,
             window.placement().holder()

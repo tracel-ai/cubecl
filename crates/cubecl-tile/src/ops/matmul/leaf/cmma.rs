@@ -103,7 +103,7 @@ impl FragmentRead {
         let m = acc_dimensions.rows(out);
         let n = acc_dimensions.cols(out);
         // A split contraction is one `k` edge.
-        let k = own.contracted_extent(out);
+        let k = own.shape().contracted_extent(out.shape());
         // Whether the window's innermost dimension is one of the output's, its rows for the lhs and
         // its columns for the rhs, or the contracted one: a window is read as it is laid out.
         let (trailing_kept, _) = innermost_run(own, out, order);

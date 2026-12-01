@@ -364,7 +364,8 @@ fn assert_normalization(
     for &dimension in &block.reduce {
         assert!(
             normalization.over.contains(dimension)
-                && normalization.over.extent_raw(dimension) == lhs.extent_raw(dimension),
+                && normalization.over.shape().extent_raw(dimension)
+                    == lhs.shape().extent_raw(dimension),
             "contract gather: a normalized factor dimension cannot be partitioned between \
              .normalized() and the gather leaf; calling .normalized() below a split \
              normalizes each chunk independently"

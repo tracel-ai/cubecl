@@ -538,7 +538,7 @@ impl Level {
     pub(crate) fn extent_in(&self, space: &Space, dimension: Dimension) -> Extent {
         match self.tile(dimension) {
             Some(tile) => Extent::Static(tile),
-            None => space.extent_raw(dimension),
+            None => space.shape().extent_raw(dimension),
         }
     }
 
@@ -570,7 +570,10 @@ impl Level {
     pub(crate) fn tiles_const(&self, space: &Space, dimension: Dimension) -> Option<usize> {
         match self.count(dimension) {
             None => Some(1),
-            Some(count) => count.tiles_const(space.extent_raw(dimension), self.cut(dimension).tile),
+            Some(count) => count.tiles_const(
+                space.shape().extent_raw(dimension),
+                self.cut(dimension).tile,
+            ),
         }
     }
 

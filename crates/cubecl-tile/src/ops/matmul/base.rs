@@ -470,7 +470,9 @@ fn cmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
 #[cube]
 fn manual_mma_depth(d: &MmaData, lhs: &Tile, #[comptime] out: &Space) -> comptime_type!(usize) {
     match &lhs.kind() {
-        TileKind::PlanePartition(_) => comptime!(lhs.placement().space.contracted_extent(out)),
+        TileKind::PlanePartition(_) => {
+            comptime!(lhs.placement().space.shape().contracted_extent(out.shape()))
+        }
         TileKind::PlaneTile(_)
         | TileKind::Memory(_)
         | TileKind::TmaGmem(_)
@@ -585,8 +587,9 @@ fn strided_2d(
     let lhs_gathered = lhs.gathered();
     let rhs_gathered = rhs.gathered();
     let flat = comptime!({
-        let kc =
-            Space::merge(&[&lhs.placement().space, &rhs.placement().space]).contracted_extent(out);
+        let kc = Space::merge(&[&lhs.placement().space, &rhs.placement().space])
+            .shape()
+            .contracted_extent(out.shape());
         let dimensions = MatrixDimensions::accumulator(out, &lhs.placement().space);
         let cols = dimensions.cols(out);
         let rows = dimensions.rows(out);
@@ -643,10 +646,22 @@ fn read_col_major(factor: &Tile, #[comptime] window: MatrixLayout) -> comptime_t
 #[cube]
 fn flattened_k(lhs: &Tile, rhs: &Tile, #[comptime] out: &Space) {
     comptime!(assert!(
-        Space::contraction_agrees(&lhs.placement().space, &rhs.placement().space, out),
+        Shape::contraction_agrees(
+            lhs.placement().space.shape(),
+            rhs.placement().space.shape(),
+            out.shape()
+        ),
         "mma: the operands list their contracted dimensions in different orders ({:?} against {:?}), \
          so their `k` edges do not line up",
-        lhs.placement().space.difference(out).collect::<Vec<_>>(),
-        rhs.placement().space.difference(out).collect::<Vec<_>>()
+        lhs.placement()
+            .space
+            .shape()
+            .difference(out.shape())
+            .collect::<Vec<_>>(),
+        rhs.placement()
+            .space
+            .shape()
+            .difference(out.shape())
+            .collect::<Vec<_>>()
     ));
 }

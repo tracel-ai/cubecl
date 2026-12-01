@@ -129,15 +129,15 @@ fn step_along_contraction(
     aw: usize,
 ) -> usize {
     // A one-wide line has no direction: it is a step of one contracted value.
-    let contracted_per_step = rhs.contracted_per_step(contracted, rw);
+    let contracted_per_step = rhs.shape().contracted_per_step(contracted, rw);
     assert!(
         contracted_per_step > 1 || rw == 1,
         "contract: the rhs lines along the contracted dimension {k:?}, which is served in whole lines; \
          its width {rw} must divide the dimension's extent {:?}",
-        rhs.extent_raw(k)
+        rhs.shape().extent_raw(k)
     );
     assert_eq!(
-        lhs.contracted_per_step(contracted, lw),
+        lhs.shape().contracted_per_step(contracted, lw),
         contracted_per_step,
         "contract: the rhs serves {contracted_per_step} contracted values a step; line the lhs along {k:?} at \
          the same width (it is {lw} wide)"

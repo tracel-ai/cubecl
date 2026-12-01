@@ -264,7 +264,10 @@ fn plain_source<'a, I2: Numeric, W: Size>(
 /// The innermost extent of `space` in cells, checked against both widths; `None` when `Dynamic`.
 /// The extent must be a whole number of `sw`-wide source lines.
 pub fn fill_extent(space: &Space, sw: usize, w: usize, check: bool) -> Option<usize> {
-    match space.extent_raw(space.dimension_at(space.rank() - 1)) {
+    match space
+        .shape()
+        .extent_raw(space.dimension_at(space.rank() - 1))
+    {
         Extent::Static(e) => static_fill_extent(e, sw),
         Extent::Dynamic => dynamic_fill_extent(sw, w, check),
     }

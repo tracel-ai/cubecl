@@ -279,15 +279,6 @@ impl Space {
         &self.shape
     }
 
-    /// Whether `other` is this space with some one-wide dimensions dropped, order and extents kept.
-    pub(crate) fn narrows_to(&self, other: &Space) -> bool {
-        self.shape.narrows_to(&other.shape)
-    }
-
-    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
-        self.shape.extent_raw(dimension)
-    }
-
     /// This box listed in `held`'s order where `held` spans its dimensions longer than one, the
     /// one-wide ones it leaves out first, as it is otherwise: the box a plane-resident accumulator
     /// writes through, its fragments' rows along its own leading dimensions whatever order the
@@ -323,20 +314,9 @@ impl Space {
         }
     }
 
-    /// Every dimension is [`Static`](Extent::Static), so a walk over it is fully comptime.
-    pub(crate) fn is_static(&self) -> bool {
-        self.shape.is_static()
-    }
-
     /// The leaf `levels` reach below this space.
     pub(crate) fn leaf(&self, levels: &[Level]) -> Space {
         LevelCutter::new(self, levels).cut_to_leaf()
-    }
-
-    /// Whether this box divides `other`: along each of its dimensions, its extent divides
-    /// `other`'s, one where `other` does not name the dimension.
-    pub(crate) fn divides(&self, other: &Space) -> bool {
-        self.shape.divides(&other.shape)
     }
 
     /// How many of this box, along each dimension it or a divisor names, the smallest box made of
@@ -346,43 +326,6 @@ impl Space {
             self.shape
                 .counts_whole_for(divisors.iter().map(Space::shape)),
         )
-    }
-
-    /// The dimensions in this space but not in `output`: those contracted.
-    pub(crate) fn difference<'a>(
-        &'a self,
-        output: &'a Space,
-    ) -> impl Iterator<Item = Dimension> + 'a {
-        self.shape.difference(&output.shape)
-    }
-
-    /// How many contracted values one step consumes off a `width`-wide line of this operand.
-    pub(crate) fn contracted_per_step(&self, contracted: &[Dimension], width: usize) -> usize {
-        self.shape.contracted_per_step(contracted, width)
-    }
-
-    /// The `k` edge this operand contracts over against `output`.
-    pub(crate) fn contracted_extent(&self, output: &Space) -> usize {
-        self.shape.contracted_extent(&output.shape)
-    }
-
-    /// Whether `lhs` and `rhs` enumerate their jointly contracted dimensions in the same order.
-    pub(crate) fn contraction_agrees(lhs: &Space, rhs: &Space, output: &Space) -> bool {
-        Shape::contraction_agrees(&lhs.shape, &rhs.shape, &output.shape)
-    }
-
-    /// How many slices along `dimension` the space holds: one for every index of its other
-    /// dimensions. The extent of `dimension` itself may be one a walk has yet to cut, which only
-    /// the launch knows.
-    pub(crate) fn slices_along(&self, dimension: Dimension) -> usize {
-        self.shape.slices_along(dimension)
-    }
-
-    /// The widest run along `dimension` that divides both `widest` and this space's extent there:
-    /// the widest line a buffer read in boxes of this space can hold without a box starting
-    /// mid-line.
-    pub(crate) fn whole_run(&self, dimension: Dimension, widest: usize) -> usize {
-        self.shape.whole_run(dimension, widest)
     }
 }
 

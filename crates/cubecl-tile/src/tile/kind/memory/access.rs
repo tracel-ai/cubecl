@@ -921,7 +921,7 @@ fn cut_axis(
     let edge = comptime!(load.as_stated().loads_in(
         dimension,
         step.level.extent_in(space, dimension).get(),
-        space.extent_raw(dimension)
+        space.shape().extent_raw(dimension)
     ));
     let index = step.coord(dimension);
     let from = this.window().origin.at(p);
@@ -1509,7 +1509,7 @@ fn lined_step(
 ) -> usize {
     assert!(
         (edge * s).is_multiple_of(vector_size)
-            || matches!(space.extent_raw(term.dimension), Extent::Static(x) if x == edge),
+            || matches!(space.shape().extent_raw(term.dimension), Extent::Static(x) if x == edge),
         "Memory::at: the innermost edge {edge} of {:?} is neither a whole number \
          of {vector_size}-wide lines nor the dimension's whole extent, so a step would \
          start mid-line",
@@ -1558,10 +1558,11 @@ fn load_edge(
 ) -> Option<usize> {
     match level.extent_in(space, dimension) {
         Extent::Dynamic => None,
-        edge => Some(
-            load.as_stated()
-                .loads_in(dimension, edge.get(), space.extent_raw(dimension)),
-        ),
+        edge => Some(load.as_stated().loads_in(
+            dimension,
+            edge.get(),
+            space.shape().extent_raw(dimension),
+        )),
     }
 }
 
@@ -1589,7 +1590,7 @@ fn level_cut(
         && (0..rank).all(|p| {
             let dimension = operand.dimension_at(p);
             edges[p].is_none()
-                || (matches!(operand.extent_raw(dimension), Extent::Static(_))
+                || (matches!(operand.shape().extent_raw(dimension), Extent::Static(_))
                     && !level.overhangs(parent, operand, dimension))
         });
     WindowCut::Level { edges, nested }

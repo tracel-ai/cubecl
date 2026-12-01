@@ -57,7 +57,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &lhs.placement().space,
         &rhs.placement().space
     ]));
-    let kc = operands.contracted_extent(out);
+    let kc = operands.shape().contracted_extent(out.shape());
     let (mr, nr) = comptime!((this.mr(), this.nr()));
 
     // Read the column edge off the operands so a split column group stays one edge.
