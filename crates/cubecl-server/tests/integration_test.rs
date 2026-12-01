@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test_log::test]
+#[serial_test::parallel]
 fn created_resource_is_the_same_when_read() {
     let client = test_client(&DummyDevice);
     let resource = Vec::from([0, 1, 2]);
@@ -43,6 +44,7 @@ fn created_resource_is_the_same_when_read() {
 
 /// A copying backend releases the source at materialization without changing the snapshot.
 #[test_log::test]
+#[serial_test::parallel]
 fn lazy_read_releases_a_copied_source() {
     let client = test_client(&DummyDevice);
     let source = client.create_from_slice(&[1, 2, 3, 4]);
@@ -63,6 +65,7 @@ fn lazy_read_releases_a_copied_source() {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 fn empty_allocates_memory() {
     let client = test_client(&DummyDevice);
     let size = 4;
@@ -82,6 +85,7 @@ fn handle_of(service: ServiceId) -> Handle {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 fn a_handle_of_this_client_passes_the_check() {
     let client = test_client(&DummyDevice);
     let handle = client.empty(8);
@@ -93,6 +97,7 @@ fn a_handle_of_this_client_passes_the_check() {
 /// has to notice the missing allocation itself. Past the device's page size,
 /// so no pool accepts it and nothing is allocated on the host either.
 #[test_log::test]
+#[serial_test::parallel]
 fn a_handle_whose_reservation_failed_is_refused() {
     let client = test_client(&DummyDevice);
     let served = client.empty(8);
@@ -110,6 +115,7 @@ fn a_handle_whose_reservation_failed_is_refused() {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 fn a_handle_from_another_device_of_the_same_runtime_is_refused() {
     let client = test_client(&DummyDevice);
     let other_device = DeviceId::new(0, 1);
@@ -126,6 +132,7 @@ fn a_handle_from_another_device_of_the_same_runtime_is_refused() {
 /// Two runtimes can hand out the same [`DeviceId`]; the service type is what
 /// tells their devices apart.
 #[test_log::test]
+#[serial_test::parallel]
 fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
     let client = test_client(&DummyDevice);
     let same_device = client.service_id().device;
@@ -143,6 +150,7 @@ fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
 /// memory.
 #[test_log::test]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn writing_through_a_foreign_handle_panics() {
     let client = test_client(&DummyDevice);
     let handle = handle_of(ServiceId::of::<()>(DeviceId::new(0, 0)));
@@ -154,6 +162,7 @@ fn writing_through_a_foreign_handle_panics() {
 /// elsewhere is refused before the read, on either transfer path.
 #[test_log::test]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn transferring_a_foreign_handle_to_another_client_panics() {
     let mut client = test_client(&DummyDevice);
     let destination = client.clone();
@@ -163,6 +172,7 @@ fn transferring_a_foreign_handle_to_another_client_panics() {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 fn a_transfer_between_devices_of_the_same_runtime_round_trips() {
     let mut source = test_client(&DummyDevice);
     let destination = Client::load::<DummyServer>(DeviceId::new(0, 1));
@@ -176,6 +186,7 @@ fn a_transfer_between_devices_of_the_same_runtime_round_trips() {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 fn a_refused_send_fails_the_read_of_what_its_peer_received() {
     let mut source = Client::load::<DummyServer<Transported>>(DeviceId::new(0, 0));
     let destination = Client::load::<DummyServer<Transported>>(DeviceId::new(0, 1));
@@ -192,6 +203,7 @@ fn a_refused_send_fails_the_read_of_what_its_peer_received() {
 
 #[test_log::test]
 #[should_panic(expected = "no transport between its devices")]
+#[serial_test::parallel]
 fn a_transfer_without_a_device_transport_panics_on_the_caller() {
     let mut source = test_client(&DummyDevice);
     let destination = Client::load::<DummyServer>(DeviceId::new(0, 1));
@@ -240,6 +252,7 @@ fn a_client_group_refuses_devices_out_of_ascending_order() {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 fn handles_overlap_only_where_their_bytes_meet() {
     let client = test_client(&DummyDevice);
     let whole = client.empty(16);
@@ -563,6 +576,7 @@ fn assert_refused(reason: &str, collective: impl FnOnce()) {
 /// this check keeps a transfer from taking a collective path the destination
 /// does not have. The bytes go through the host instead.
 #[test_log::test]
+#[serial_test::parallel]
 fn a_transfer_across_runtimes_goes_through_the_host() {
     let mut source = test_client(&DummyDevice);
     let destination = Client::load::<DummyServer<Other>>(DeviceId::new(0, 0));
@@ -579,6 +593,7 @@ fn a_transfer_across_runtimes_goes_through_the_host() {
 /// calling thread, not a failed downcast on the device thread. The client
 /// keeps working afterwards.
 #[test_log::test]
+#[serial_test::parallel]
 fn asking_for_the_resource_of_another_server_type_is_refused() {
     let client = test_client(&DummyDevice);
     let handle = client.create_from_slice(&[1u8, 2, 3, 4]);
@@ -2768,6 +2783,7 @@ fn profile_returns_ok_on_success() {
 /// error string thanks to the `CallError` payload.
 #[test_log::test]
 #[cfg(feature = "std")]
+#[serial_test::parallel]
 fn exclusive_stays_recoverable_on_task_panic() {
     use cubecl_server::server::ServerError;
 
