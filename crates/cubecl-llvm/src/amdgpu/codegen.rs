@@ -163,6 +163,11 @@ fn finalize(
     if !features.is_empty() {
         attributes.push(("target-features", features));
     }
+    // R15 ablation: `R15_WAVES_PER_EU=n` asks LLVM for at least n waves a SIMD.
+    let waves = std::env::var("R15_WAVES_PER_EU").ok();
+    if let Some(waves) = waves.as_deref() {
+        attributes.push(("amdgpu-waves-per-eu", waves));
+    }
 
     module.set_triple(TRIPLE);
     let entry_fn = module.entry_point(entrypoint)?;

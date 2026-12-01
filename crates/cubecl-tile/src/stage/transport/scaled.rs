@@ -412,13 +412,17 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
     ));
     let lines = Walk::copy(&fill, comptime!(loads).runtime());
     let stored = src.nd_words_as::<I, WP>(comptime!(Guard::Checked));
-    // Each turn's load is held in a register of its own, so every turn is written out.
-    #[unroll]
-    for t in 0..turns {
-        if lines.takes_turn(t) {
-            fetch_decoded_turn::<I, WP>(
-                &stored, &inner, &lines, raw, scales, t, &load, &space, per_load,
-            );
+    // R15 ablation: `R15_NO_WEIGHT_LOADS` leaves the fetched words unloaded (answers wrong).
+    let ablate = comptime!(std::env::var("R15_NO_WEIGHT_LOADS").is_ok());
+    if !ablate {
+        // Each turn's load is held in a register of its own, so every turn is written out.
+        #[unroll]
+        for t in 0..turns {
+            if lines.takes_turn(t) {
+                fetch_decoded_turn::<I, WP>(
+                    &stored, &inner, &lines, raw, scales, t, &load, &space, per_load,
+                );
+            }
         }
     }
 }

@@ -1286,10 +1286,17 @@ impl PlanePartition {
             packing,
             shared
         ));
-        match fill {
-            FragmentFill::EachWindow => PlanePartition::fill_each_window::<T>(&frags, src, load),
-            FragmentFill::Landed => PlanePartition::fill_landed::<T>(&mut frags, src, acc),
-            FragmentFill::AsItLies => frags.copy_from(src),
+        // R15 ablation: `R15_NO_GLOBAL_FRAGMENTS` leaves fragments of an operand read where it
+        // lies in global memory unloaded (answers wrong).
+        let ablate = comptime!(!shared && std::env::var("R15_NO_GLOBAL_FRAGMENTS").is_ok());
+        if !ablate {
+            match fill {
+                FragmentFill::EachWindow => {
+                    PlanePartition::fill_each_window::<T>(&frags, src, load)
+                }
+                FragmentFill::Landed => PlanePartition::fill_landed::<T>(&mut frags, src, acc),
+                FragmentFill::AsItLies => frags.copy_from(src),
+            }
         }
         frags
     }
