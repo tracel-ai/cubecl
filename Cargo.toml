@@ -266,3 +266,20 @@ cfg_aliases = "0.2.2"
 
 [profile.dev.build-override]
 opt-level = 3
+
+# The kernel compilers run on every cold launch, tests included, and unoptimized they dominate a
+# test suite's time.
+[profile.dev.package.pliron]
+opt-level = 3
+
+[profile.dev.package.pliron-llvm]
+opt-level = 3
+
+[profile.dev.package.cubecl-opt]
+opt-level = 3
+
+[profile.dev.package.cubecl-llvm]
+opt-level = 3
+
+[profile.dev.package.naga]
+opt-level = 3
