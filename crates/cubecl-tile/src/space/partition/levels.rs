@@ -487,7 +487,7 @@ mod tests {
         let groups = Coverage::Distribute(ComputeScope::PlaneGroup { planes: 4 });
         assert!(levels.iter().any(|level| level.coverage() == groups));
         let partitioning = Partitioning::new(Space::new(&[(M, 1024), (N, 1024), (K, 512)]), levels);
-        assert_eq!(partitioning.instances(groups), 2);
+        assert_eq!(partitioning.as_stated().instances(groups), 2);
         assert_eq!(partitioning.planes_per_cube(), 9);
     }
 

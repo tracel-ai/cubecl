@@ -129,7 +129,13 @@ impl<'a> StatedPartitioning<'a> {
         }
     }
 
-    /// As [`Partitioning::overhanging`](crate::Partitioning::overhanging).
+    /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
+    /// order.
+    ///
+    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
+    /// asked dimension by dimension would cut the space down through every level once per
+    /// dimension. A launch asks this once, as it is built, and keeps the answer for every operand
+    /// it binds.
     pub fn overhanging(&self) -> Vec<Dimension> {
         let dimensions: Vec<Dimension> = self.space.dimensions().collect();
         for &dimension in &dimensions {
@@ -171,7 +177,7 @@ impl<'a> StatedPartitioning<'a> {
             + self.fillers()
     }
 
-    /// As [`Partitioning::instances`](crate::Partitioning::instances).
+    /// Instances `coverage` distributes the space to.
     pub fn instances(&self, coverage: Coverage) -> u32 {
         match coverage {
             Coverage::Distribute(ComputeScope::Cube) => [CubeAxis::X, CubeAxis::Y, CubeAxis::Z]
@@ -216,7 +222,10 @@ impl<'a> StatedPartitioning<'a> {
         LevelCutter::new(self.space, self.levels)
     }
 
-    /// As [`Partitioning::may_overhang`](crate::Partitioning::may_overhang).
+    /// The dimensions some tile reaches past the end of at some extent: `overhanging`, those it
+    /// reaches past at the launch's extents, then every dimension the space leaves dynamic that a
+    /// level cuts in tiles wider than one or launches in an order that can overrun it. A tile of
+    /// one divides every extent.
     pub fn may_overhang<'b>(
         &self,
         overhanging: &'b [Dimension],

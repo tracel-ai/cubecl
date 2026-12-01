@@ -282,7 +282,8 @@ fn counted_in(counter: usize, radix: usize, position: usize) -> usize {
 }
 
 pub fn relay_counters(this: &Partitioning) -> usize {
-    this.instances(Coverage::Distribute(ComputeScope::Cube)) as usize
+    this.as_stated()
+        .instances(Coverage::Distribute(ComputeScope::Cube)) as usize
 }
 
 #[cfg(test)]

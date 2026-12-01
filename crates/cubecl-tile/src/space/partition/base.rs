@@ -2,9 +2,7 @@
 
 use cubecl::{prelude::*, unexpanded};
 
-use crate::{
-    ComputeScope, Coverage, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk,
-};
+use crate::{ComputeScope, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk};
 
 use super::StatedPartitioning;
 use crate::launch::arg::last_arrival;
@@ -268,33 +266,6 @@ impl Iterable for &PartitioningExpand {
 }
 
 impl Partitioning {
-    /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
-    /// order.
-    ///
-    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
-    /// asked dimension by dimension would cut the space down through every level once per
-    /// dimension. A launch asks this once, as it is built, and keeps the answer for every operand
-    /// it binds.
-    pub(crate) fn overhanging(&self) -> Vec<Dimension> {
-        self.as_stated().overhanging()
-    }
-
-    /// Instances `coverage` distributes the space to.
-    pub(crate) fn instances(&self, coverage: Coverage) -> u32 {
-        self.as_stated().instances(coverage)
-    }
-
-    /// The dimensions some tile reaches past the end of at some extent: `overhanging`, those it
-    /// reaches past at the launch's extents, then every dimension the space leaves dynamic that a
-    /// level cuts in tiles wider than one or launches in an order that can overrun it. A tile of
-    /// one divides every extent.
-    pub(crate) fn may_overhang<'b>(
-        &self,
-        overhanging: &'b [Dimension],
-    ) -> impl Iterator<Item = Dimension> + use<'_, 'b> {
-        self.as_stated().may_overhang(overhanging)
-    }
-
     /// This partitioning's space and levels, as the data its queries read.
     pub(crate) fn as_stated(&self) -> StatedPartitioning<'_> {
         StatedPartitioning {
@@ -307,7 +278,7 @@ impl Partitioning {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CubeAxis, Levels};
+    use crate::{Coverage, CubeAxis, Levels};
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -357,8 +328,12 @@ mod tests {
         assert_eq!(filled.cube_dim(32), CubeDim::new_2d(32, 5));
 
         assert_eq!(
-            filled.instances(Coverage::Distribute(ComputeScope::Plane)),
-            plain.instances(Coverage::Distribute(ComputeScope::Plane))
+            filled
+                .as_stated()
+                .instances(Coverage::Distribute(ComputeScope::Plane)),
+            plain
+                .as_stated()
+                .instances(Coverage::Distribute(ComputeScope::Plane))
         );
         assert_eq!(filled.units(), plain.units());
         for cube_axis in [CubeAxis::X, CubeAxis::Y, CubeAxis::Z] {
@@ -415,9 +390,9 @@ mod tests {
             .into_iter()
             .filter(|&dimension| partitioning.overhangs(dimension))
             .collect();
-        assert_eq!(partitioning.overhanging(), asked);
+        assert_eq!(partitioning.as_stated().overhanging(), asked);
         assert_eq!(asked, vec![M, N]);
-        assert!(staged_with_fillers(0).overhanging().is_empty());
+        assert!(staged_with_fillers(0).as_stated().overhanging().is_empty());
     }
 
     /// A scope's box is the space cut down through its level, whatever walks inside it.

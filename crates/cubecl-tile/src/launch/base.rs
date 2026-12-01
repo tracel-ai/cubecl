@@ -131,7 +131,7 @@ impl Launcher {
             concrete: Arc::new(concrete.clone()),
             cube_count,
             cube_dim,
-            overhanging: over_concrete.overhanging().into(),
+            overhanging: over_concrete.as_stated().overhanging().into(),
             leaf: Arc::new(over_concrete.leaf()),
         })
     }
@@ -252,10 +252,14 @@ impl Launcher {
         &self.overhanging
     }
 
-    /// [`Partitioning::may_overhang`] of the kernel-form partitioning, over this launch's
+    /// [`StatedPartitioning::may_overhang`](crate::StatedPartitioning::may_overhang) of the
+    /// kernel-form partitioning, over this launch's
     /// [`overhangs`](Self::overhangs).
     pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
-        self.partitioning.may_overhang(&self.overhanging).collect()
+        self.partitioning
+            .as_stated()
+            .may_overhang(&self.overhanging)
+            .collect()
     }
 
     /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was. The
