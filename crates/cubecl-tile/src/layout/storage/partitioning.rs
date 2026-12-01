@@ -648,8 +648,9 @@ mod tests {
         let dense_geometry = dense.physical(&extents).unwrap();
         let geometry = staggered.physical(&extents).unwrap();
         let mut by_stride: Vec<(usize, usize)> = dense_geometry
+            .as_stated()
             .axes()
-            .zip(geometry.axes())
+            .zip(geometry.as_stated().axes())
             .map(|(d, s)| (d.1, s.1))
             .collect();
         by_stride.sort();
@@ -674,6 +675,7 @@ mod tests {
         // Each K tile is 512 values, two transactions: three hold it.
         let geometry = one_strip.physical(&[(K, 4096), (N, 32)]).unwrap();
         let k_rest = geometry
+            .as_stated()
             .axes()
             .find(|&(extent, _)| extent == 256)
             .expect("4096 / 16 should tile down K");
@@ -746,7 +748,7 @@ mod tests {
         let labels = geometry.labels(&[M, K]).unwrap();
         let read = StoragePartitioning::new(geometry.as_stated(), &labels).unwrap();
         assert_eq!(
-            read.holds(&[(K, 2), (M, 2)], &geometry.extents(&labels)),
+            read.holds(&[(K, 2), (M, 2)], &geometry.as_stated().extents(&labels)),
             Err(TileMisfit::Unnested { dimension: M })
         );
     }

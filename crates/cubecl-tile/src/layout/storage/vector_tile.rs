@@ -862,7 +862,7 @@ mod tests {
                             .rev()
                             .filter(|&(_, &a)| a == dimension)
                         {
-                            let (count, stride) = geometry.axes().nth(d).unwrap();
+                            let (count, stride) = geometry.as_stated().axes().nth(d).unwrap();
                             offset += (rest % count) * stride;
                             rest /= count;
                         }

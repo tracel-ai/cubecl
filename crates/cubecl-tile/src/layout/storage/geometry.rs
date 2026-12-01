@@ -146,41 +146,6 @@ impl Geometry {
         self.tiling = tiling;
         self
     }
-
-    /// Reorder an untiled buffer's trailing labelled axes by stride, keeping leading batch axes in place.
-    /// A folded dimension is ordered by its innermost non-singleton axis. Its singleton
-    /// pieces move outward, preserving the coordinate order of the remaining pieces.
-    ///
-    /// # Assumptions
-    ///
-    /// The buffer has at least as many axes as `labels` names.
-    ///
-    /// # Panics
-    ///
-    /// Where it has fewer.
-    pub(crate) fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
-        self.as_stated().in_stride_order(labels)
-    }
-
-    pub(crate) fn axes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.axes.pairs()
-    }
-
-    /// Whether no two positions land on one cell, each axis by stride stepping past every finer
-    /// one ([`Axes::nest`]).
-    pub(crate) fn nests(&self) -> bool {
-        self.axes.nest()
-    }
-
-    /// Each labelled dimension's extent: the product of the axes it labels.
-    pub(crate) fn extents(&self, labels: &[Dimension]) -> Vec<(Dimension, usize)> {
-        self.as_stated().extents(labels)
-    }
-
-    /// Elements that lie back to back from the first ([`Axes::dense_run`]).
-    pub(crate) fn dense_run(&self) -> usize {
-        self.axes.dense_run()
-    }
 }
 
 impl Geometry {
@@ -275,7 +240,7 @@ impl<'a> StatedGeometry<'a> {
         self.axes.pairs()
     }
 
-    /// As [`Geometry::extents`](crate::Geometry::extents).
+    /// Each labelled dimension's extent: the product of the axes it labels.
     pub fn extents(&self, labels: &[Dimension]) -> Vec<(Dimension, usize)> {
         let unlabelled = self.rank() - labels.len();
         let mut extents: Vec<(Dimension, usize)> = Vec::new();
@@ -289,7 +254,17 @@ impl<'a> StatedGeometry<'a> {
         extents
     }
 
-    /// As [`Geometry::in_stride_order`](crate::Geometry::in_stride_order).
+    /// Reorder an untiled buffer's trailing labelled axes by stride, keeping leading batch axes in place.
+    /// A folded dimension is ordered by its innermost non-singleton axis. Its singleton
+    /// pieces move outward, preserving the coordinate order of the remaining pieces.
+    ///
+    /// # Assumptions
+    ///
+    /// The buffer has at least as many axes as `labels` names.
+    ///
+    /// # Panics
+    ///
+    /// Where it has fewer.
     pub fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
         assert!(
             labels.len() <= self.rank(),
@@ -671,8 +646,9 @@ mod tests {
 
     #[test]
     fn a_multidimensional_tile_cannot_span_a_folded_broadcast_piece() {
-        let (geometry, labels) =
-            Geometry::new(&[(2, 0), (2, 1), (4, 2)]).in_stride_order(&[K, K, N]);
+        let (geometry, labels) = Geometry::new(&[(2, 0), (2, 1), (4, 2)])
+            .as_stated()
+            .in_stride_order(&[K, K, N]);
         assert_eq!(geometry.serves(&[(K, 2), (N, 2)], &labels), Ok(()));
         assert_eq!(
             geometry.serves(&[(K, 4), (N, 2)], &labels),
@@ -699,18 +675,23 @@ mod tests {
     #[test]
     fn stride_order_reorders_the_axes_and_their_labels() {
         // `[n, k]` behind a `[k, n]` view: `k` strides by one.
-        let (axes, labels) = Geometry::new(&[(4096, 1), (6144, 4096)]).in_stride_order(&[K, N]);
+        let (axes, labels) = Geometry::new(&[(4096, 1), (6144, 4096)])
+            .as_stated()
+            .in_stride_order(&[K, N]);
         assert_eq!(labels, vec![N, K]);
         assert_eq!(axes, Geometry::new(&[(6144, 4096), (4096, 1)]));
 
         // Already in order: nothing moves.
-        let (axes, labels) = Geometry::new(&[(4096, 6144), (6144, 1)]).in_stride_order(&[K, N]);
+        let (axes, labels) = Geometry::new(&[(4096, 6144), (6144, 1)])
+            .as_stated()
+            .in_stride_order(&[K, N]);
         assert_eq!(labels, vec![K, N]);
         assert_eq!(axes, Geometry::new(&[(4096, 6144), (6144, 1)]));
 
         // A broadcast batch axis strides by zero and stays first all the same.
-        let (axes, labels) =
-            Geometry::new(&[(8, 0), (4096, 1), (6144, 4096)]).in_stride_order(&[K, N]);
+        let (axes, labels) = Geometry::new(&[(8, 0), (4096, 1), (6144, 4096)])
+            .as_stated()
+            .in_stride_order(&[K, N]);
         assert_eq!(labels, vec![N, K]);
         assert_eq!(axes, Geometry::new(&[(8, 0), (6144, 4096), (4096, 1)]));
     }
@@ -849,12 +830,12 @@ mod tests {
     /// Axes each stepping past every cell of the next finer one nest.
     #[test]
     fn row_major_axes_nest() {
-        assert!(Geometry::row_major(&[4, 8]).nests());
+        assert!(Geometry::row_major(&[4, 8]).as_stated().axes.nest());
     }
 
     /// An axis stepping inside the next finer one lands two positions on one cell.
     #[test]
     fn overlapping_axes_do_not_nest() {
-        assert!(!Geometry::new(&[(4, 2), (8, 1)]).nests());
+        assert!(!Geometry::new(&[(4, 2), (8, 1)]).as_stated().axes.nest());
     }
 }

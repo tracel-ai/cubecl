@@ -210,7 +210,7 @@ impl Projection {
         if self.composition() == Composition::Overlapping {
             return true;
         }
-        geometry.nests()
+        geometry.as_stated().axes.nest()
     }
 }
 

@@ -285,7 +285,11 @@ impl<'a> Arg<'a, Labelled> {
                 block: data.dimensions.len(),
             });
         }
-        Ok(data.geometry.clone().in_stride_order(data.dimensions))
+        Ok(data
+            .geometry
+            .clone()
+            .as_stated()
+            .in_stride_order(data.dimensions))
     }
 
     /// The labelled reading of `geometry` over `dimensions`: the stated mapping where there is
@@ -358,9 +362,9 @@ impl<'a> Arg<'a, Labelled> {
             .as_ref()
             .map_or_else(Vec::new, |storage| storage.tiles().to_vec());
         // A staggered buffer reads back as its dense statement: its strides say where a run ends.
-        let dense_run = geometry.dense_run();
+        let dense_run = geometry.as_stated().axes.dense_run();
         let mut tiles = partitioning
-            .map(|storage| storage.contiguous_tiles(&geometry.extents(&labels)))
+            .map(|storage| storage.contiguous_tiles(&geometry.as_stated().extents(&labels)))
             .unwrap_or_default();
         tiles.retain(|tile| tile.iter().map(|&(_, extent)| extent).product::<usize>() <= dense_run);
         // Each level's window along the operand's dimensions, outermost first: the extent this

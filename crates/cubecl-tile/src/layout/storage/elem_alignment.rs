@@ -173,8 +173,9 @@ mod tests {
             ElemAlignment::in_stride_order(&[k, 1], &[1, 1]),
             ElemAlignment::dense_rows(k)
         );
-        let (_, dimensions) =
-            Geometry::new(&[(k, 1), (1, 1)]).in_stride_order(&[Dimension(2), Dimension(1)]);
+        let (_, dimensions) = Geometry::new(&[(k, 1), (1, 1)])
+            .as_stated()
+            .in_stride_order(&[Dimension(2), Dimension(1)]);
         assert_eq!(dimensions, [Dimension(1), Dimension(2)]);
     }
 
@@ -186,7 +187,7 @@ mod tests {
         assert!(ElemAlignment::in_stride_order(geometry.shape(), geometry.strides()).admits(2));
 
         for (labels, expected) in [([k, n], true), ([k, k], false)] {
-            let (ordered, labels) = geometry.in_stride_order(&labels);
+            let (ordered, labels) = geometry.as_stated().in_stride_order(&labels);
             assert_eq!(ordered.serves(&[(k, 2)], &labels).is_ok(), expected);
         }
     }
