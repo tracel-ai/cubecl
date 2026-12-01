@@ -196,12 +196,13 @@ struct Requirements<O>(
 impl<O: Copy + Eq> Requirements<O> {
     /// Each requirement restated on other operands through `operand`, the ones it maps none of
     /// left out.
-    fn restated<P>(
-        self,
-        operand: impl Fn(O) -> Option<P>,
-    ) -> impl Iterator<Item = VectorRequirement<P>> {
+    fn restated<'a, P: 'a>(
+        &'a self,
+        operand: impl Fn(O) -> Option<P> + 'a,
+    ) -> impl Iterator<Item = VectorRequirement<P>> + 'a {
         self.0
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(move |requirement| requirement.restated(&operand))
     }
 

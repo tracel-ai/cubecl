@@ -15,21 +15,43 @@ pub struct DimensionMap<T: Copy> {
 }
 
 impl<T: Copy> DimensionMap<T> {
-    /// Order is significant.
+    /// A map of `entries`, iterated in the order given.
+    ///
+    /// # Assumptions
+    ///
+    /// `entries` name each dimension once: a lookup reads the first entry of a dimension.
     pub fn new(entries: &[(Dimension, T)]) -> Self {
         DimensionMap {
             entries: SmallVec::from_slice(entries),
         }
     }
 
+    /// The value of `dimension`.
+    ///
+    /// # Assumptions
+    ///
+    /// The map holds `dimension`.
+    ///
+    /// # Panics
+    ///
+    /// Where it does not.
     pub fn get(&self, dimension: Dimension) -> T {
         self.entries
             .iter()
             .find(|(a, _)| *a == dimension)
-            .expect("DimensionMap::get: dimension not present")
+            .expect("DimensionMap::get: the map should hold the dimension")
             .1
     }
 
+    /// The `i`-th dimension in order.
+    ///
+    /// # Assumptions
+    ///
+    /// `i` is below [`len`](Self::len).
+    ///
+    /// # Panics
+    ///
+    /// Where it is not.
     pub fn dimension_at(&self, i: usize) -> Dimension {
         self.entries[i].0
     }
@@ -41,11 +63,20 @@ impl<T: Copy> DimensionMap<T> {
         self.entries.iter().map(|&(a, _)| a)
     }
 
+    /// Where `dimension` sits in the order.
+    ///
+    /// # Assumptions
+    ///
+    /// The map holds `dimension`.
+    ///
+    /// # Panics
+    ///
+    /// Where it does not.
     pub fn position(&self, dimension: Dimension) -> usize {
         self.entries
             .iter()
             .position(|(a, _)| *a == dimension)
-            .expect("DimensionMap::position: dimension not present")
+            .expect("DimensionMap::position: the map should hold the dimension")
     }
 
     pub fn contains(&self, dimension: Dimension) -> bool {

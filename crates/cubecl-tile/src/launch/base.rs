@@ -197,7 +197,8 @@ impl Launcher {
     ///
     /// # Assumptions
     ///
-    /// `dimension` labels each operand's innermost axis.
+    /// - `dimension` labels each operand's innermost axis.
+    /// - Each operand has no more labels than its buffer has axes.
     ///
     /// # Guarantees
     ///
@@ -206,8 +207,7 @@ impl Launcher {
     ///
     /// # Panics
     ///
-    /// Where an operand's labels end in another dimension than `dimension`, or, for a width past
-    /// one, outnumber its buffer's axes ([`Geometry::serves`]).
+    /// Where an operand breaks either Assumption, the second for a width past one.
     pub fn vector_size(
         &self,
         dimension: Dimension,

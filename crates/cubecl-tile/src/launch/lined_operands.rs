@@ -35,7 +35,7 @@ impl LinedOperands<'_> {
         }
         let leaf = leaf_edge();
         widths
-            .filter(|&width| leaf.is_multiple_of(width) && self.serve(width))
+            .filter(|&width| leaf.is_multiple_of(width) && self.serve_vector_value_count(width))
             .max()
             .unwrap_or(1)
     }
@@ -49,11 +49,13 @@ impl LinedOperands<'_> {
             .any(|(_, labels)| labels.iter().any(|label| dimensions.contains(label)))
     }
 
-    /// Whether every operand serves lines of `width` along the dimension.
-    fn serve(&self, width: usize) -> bool {
-        self.operands
-            .iter()
-            .all(|(geometry, labels)| geometry.serves(&[(self.dimension, width)], labels).is_ok())
+    /// Whether every operand serves lines of `vector_value_count` values along the dimension.
+    fn serve_vector_value_count(&self, vector_value_count: usize) -> bool {
+        self.operands.iter().all(|(geometry, labels)| {
+            geometry
+                .serves(&[(self.dimension, vector_value_count)], labels)
+                .is_ok()
+        })
     }
 }
 

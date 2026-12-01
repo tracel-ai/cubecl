@@ -223,8 +223,7 @@ impl Space {
     ///
     /// # Panics
     ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
     pub fn extents(&self) -> impl Iterator<Item = (Dimension, usize)> + '_ {
         self.shape.static_extents()
     }
@@ -233,8 +232,7 @@ impl Space {
     ///
     /// # Panics
     ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
     pub fn along(&self, dimension: Dimension) -> usize {
         self.shape.along(dimension)
     }
@@ -244,8 +242,7 @@ impl Space {
     ///
     /// # Panics
     ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
     pub fn count_along(&self, dimension: Dimension, tile: &Space) -> Option<usize> {
         self.shape.count_along(dimension, &tile.shape)
     }
@@ -272,8 +269,7 @@ impl Space {
     ///
     /// # Panics
     ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
     pub fn cells(&self) -> usize {
         self.shape.cells()
     }
