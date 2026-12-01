@@ -48,11 +48,6 @@ impl Extent {
 ///
 /// Every function that reads an extent's comptime size reads a [`Static`](Extent::Static) one,
 /// of a dimension the shape holds.
-///
-/// # Panics
-///
-/// Where a function reads the comptime size of a `Dynamic` extent, or of a dimension the shape
-/// does not hold.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Shape {
     /// Each dimension's extent: a Keyed Usage by dimension, a Position Usage by index, and an
@@ -82,10 +77,21 @@ impl Shape {
     }
 
     /// The dimension's comptime size.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.extent_raw(dimension).get()
     }
 
+    /// Dimension `i`'s comptime size.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extent_at(&self, i: usize) -> usize {
         self.extent(self.dimension_at(i))
     }
@@ -95,12 +101,22 @@ impl Shape {
     }
 
     /// Each dimension with its comptime size, in dimension order.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn static_extents(&self) -> impl Iterator<Item = (Dimension, usize)> + '_ {
         self.dimensions()
             .map(|dimension| (dimension, self.extent(dimension)))
     }
 
     /// How far this box reaches along `dimension`: one where it does not name it.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn along(&self, dimension: Dimension) -> usize {
         if self.contains(dimension) {
             return self.extent(dimension);
@@ -108,8 +124,13 @@ impl Shape {
         1
     }
 
-    /// How many of `tile` this box is long along `dimension`: `None` where it is no whole number
-    /// of them.
+    /// How many of `tile` this box is long along `dimension`: `None` where it is no positive whole
+    /// number of them, or `tile` is zero long there.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn count_along(&self, dimension: Dimension, tile: &Shape) -> Option<usize> {
         let (whole, part) = (self.along(dimension), tile.along(dimension));
         if whole == 0 || part == 0 {
@@ -143,6 +164,11 @@ impl Shape {
     }
 
     /// How many cells the box holds.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn cells(&self) -> usize {
         self.dimensions()
             .map(|dimension| self.extent(dimension))

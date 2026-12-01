@@ -13,10 +13,6 @@ use crate::{Dimension, DimensionTerm, Divisor, Offset, PhysicalAxisMap, Projecti
 ///
 /// The projection it compacts reads forward along every axis, is not flattened, and is valid at
 /// the width it is compacted for.
-///
-/// # Panics
-///
-/// Where [`new`](Self::new) is given a projection that breaks that Assumption.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Compaction {
     axes: StageAxes,
@@ -34,6 +30,10 @@ struct StageAxes {
 
 impl Compaction {
     /// Compact `projection`'s window over the sub-tile whose extents `extent_of` gives.
+    ///
+    /// # Panics
+    ///
+    /// Where `projection` breaks the type's Assumption.
     pub fn new(
         projection: &Projection,
         vector_size: usize,

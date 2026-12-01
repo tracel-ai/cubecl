@@ -406,8 +406,8 @@ impl Tile {
     ///
     /// # Assumptions
     ///
-    /// No other dimension of the operand reads a monoid's identity past its edge: a window reads
-    /// one fill.
+    /// No other dimension of the operand reads a monoid's identity past its edge but the sum's,
+    /// which is zero: a window reads one fill.
     ///
     /// # Panics
     ///

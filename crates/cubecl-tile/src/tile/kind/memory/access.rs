@@ -1157,7 +1157,7 @@ pub fn within(
     comptime!(assert!(
         Boundary::edge_identity(&boundaries).is_none(),
         "Memory::within: a window reads zero past `until` along {dimension:?}, so no other \
-         dimension of it should read a monoid's identity past its edge; it reads {:?}'s",
+         dimension of it should read a monoid's identity but the sum's past its edge; it reads {:?}'s",
         Boundary::edge_identity(&boundaries)
     ));
 

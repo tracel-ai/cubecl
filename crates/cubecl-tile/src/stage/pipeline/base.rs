@@ -54,6 +54,10 @@ impl<T: CubeType> Stages<T> {
     /// # Assumptions
     ///
     /// `index` is below the ring's depth.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `index` breaks that Assumption.
     pub fn slot_mut(&mut self, #[comptime] index: usize) -> &mut Slot<T> {
         self.slots.index_mut(index)
     }
@@ -80,6 +84,10 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// # Assumptions
     ///
     /// `slot` is below the ring's depth.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `slot` breaks that Assumption.
     pub fn fill(&mut self, #[comptime] slot: usize, region: &Region) {
         let sources = self.sources.clone();
         self.slot_mut(slot)

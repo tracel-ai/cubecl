@@ -20,10 +20,6 @@ use crate::launch::arg::relay;
 ///   one size.
 /// - A level spanning the launch is the outermost, beside no cube level, no filling plane and,
 ///   for one dealing the launch's units, no plane level.
-///
-/// # Panics
-///
-/// [`new`](Self::new) panics where its levels break an Assumption.
 #[derive(CubeType, CubeLaunch, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Partitioning {
     space: Space,
@@ -92,6 +88,10 @@ impl Partitioning {
 impl Partitioning {
     /// `space` cut by `levels`, outermost first: a scope's instances take one level's tiles, and a
     /// cube one tile of each cube level riding its own grid axes.
+    ///
+    /// # Panics
+    ///
+    /// Where `levels` break the type's Assumptions.
     pub fn new(space: Space, levels: Vec<Level>) -> Self {
         StatedPartitioning {
             space: &space,

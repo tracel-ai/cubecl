@@ -149,10 +149,13 @@ impl Projection {
 
     /// `dimensions` in the tile's logical order, `physical` one per physical axis in buffer order.
     ///
+    /// # Assumptions
+    ///
+    /// The axes a dimension is stored as state each of its pieces once.
+    ///
     /// # Panics
     ///
-    /// Where the axes a dimension is stored as do not state each
-    /// of its pieces once.
+    /// Where `physical` breaks that Assumption.
     pub fn new(dimensions: &[Dimension], physical: &[PhysicalAxisMap]) -> Self {
         Projection::of_maps(dimensions, physical.iter().cloned().collect())
     }

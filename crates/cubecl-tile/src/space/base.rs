@@ -23,10 +23,6 @@ pub const MAX_RANK: usize = 6;
 /// Two spaces are equal, and hash alike, where their dimensions and comptime extents are: the
 /// run-time sizes of their `Dynamic` dimensions are never compared, so a space keys a compiled
 /// kernel whatever sizes it is launched at.
-///
-/// # Panics
-///
-/// Where a host function breaks the Assumption.
 #[derive(CubeType, CubeLaunch, Clone, Debug)]
 pub struct Space {
     #[cube(comptime)]
@@ -77,10 +73,22 @@ impl SpaceExpand {
         self.shape.dimensions()
     }
 
+    /// The dimension's comptime size.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.shape.extent(dimension)
     }
 
+    /// Dimension `i`'s comptime size.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extent_at(&self, i: usize) -> usize {
         self.shape.extent_at(i)
     }
@@ -127,11 +135,22 @@ impl Space {
         self.shape.dimensions()
     }
 
-    /// The dimension's comptime size; panics on a `Dynamic` dimension.
+    /// The dimension's comptime size.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.shape.extent(dimension)
     }
 
+    /// Dimension `i`'s comptime size.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extent_at(&self, i: usize) -> usize {
         self.shape.extent_at(i)
     }
@@ -201,17 +220,32 @@ impl Space {
     }
 
     /// The static extents, in dimension order.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn extents(&self) -> impl Iterator<Item = (Dimension, usize)> + '_ {
         self.shape.static_extents()
     }
 
     /// How far this box reaches along `dimension`: one where it does not name it.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn along(&self, dimension: Dimension) -> usize {
         self.shape.along(dimension)
     }
 
-    /// How many of `tile` this box is long along `dimension`: `None` where it is no whole number
-    /// of them.
+    /// How many of `tile` this box is long along `dimension`: `None` where it is no positive whole
+    /// number of them, or `tile` is zero long there.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn count_along(&self, dimension: Dimension, tile: &Space) -> Option<usize> {
         self.shape.count_along(dimension, &tile.shape)
     }
@@ -235,6 +269,11 @@ impl Space {
     }
 
     /// How many cells the space holds.
+    ///
+    /// # Panics
+    ///
+    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
+    /// breaking the type's Assumption.
     pub fn cells(&self) -> usize {
         self.shape.cells()
     }

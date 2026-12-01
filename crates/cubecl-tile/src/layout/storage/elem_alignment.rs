@@ -87,6 +87,10 @@ impl ElemAlignment {
     /// # Assumptions
     ///
     /// `element_bytes` is at least one, as every element type's size is.
+    ///
+    /// # Panics
+    ///
+    /// Where `element_bytes` breaks that Assumption at a start of zero bytes.
     pub fn at_start(start_bytes: u64, element_bytes: usize) -> Self {
         let element_bytes = element_bytes as u64;
         let divides = if start_bytes.is_multiple_of(element_bytes) {
