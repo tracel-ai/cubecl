@@ -598,7 +598,7 @@ fn axis_in_loads(
     #[comptime] width: u32,
 ) -> AxisInLoads {
     AxisInLoads {
-        extent_part_count: extent / part,
+        extent_part_count: extent.divided_by(part.runtime()),
         stride_load_count: stride * part / width,
     }
 }
@@ -607,7 +607,23 @@ fn axis_in_loads(
 mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
+    use crate::test_scope::test_scope;
     use cubecl_runtime::TestRuntime;
+
+    /// A stated tile's extent, `64` cut in parts of `4`, as `global` hands it on.
+    #[cube]
+    fn stated_extent_in_parts() {
+        let axis = axis_in_loads(comptime!(64u32).runtime(), 1u32, 4u32, 4u32);
+        let constant = axis.extent_part_count.constant();
+        comptime!(assert_eq!(constant, Some(16)));
+    }
+
+    /// A stated tile's extent stays a constant where the kernel expands, which keeps the radices
+    /// of its pieces static and its reads dividing by a constant.
+    #[test]
+    fn a_stated_extent_stays_constant_in_parts() {
+        stated_extent_in_parts::expand(&test_scope());
+    }
 
     const M: Dimension = Dimension(0);
     const K: Dimension = Dimension(1);
