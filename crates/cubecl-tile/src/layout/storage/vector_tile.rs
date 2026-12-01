@@ -93,12 +93,13 @@ impl VectorTile {
         Space::new(&self.extents)
     }
 
-    /// As [`VectorTile::values`](crate::VectorTile::values).
+    /// How many values the load brings.
     pub fn values(&self) -> usize {
         self.as_stated().values()
     }
 
-    /// As [`VectorTile::extent_along`](crate::VectorTile::extent_along).
+    /// How far one load reaches along `dimension`: its extent there, `1` off the dimensions it
+    /// spans.
     pub fn extent_along(&self, dimension: Dimension) -> usize {
         self.as_stated().extent_along(dimension)
     }
@@ -240,17 +241,28 @@ impl VectorTile {
     }
 }
 impl VectorTile {
-    /// As [`VectorTile::order`](crate::VectorTile::order).
+    /// The loads of a window spanning `space` in the order its buffer lays them, as the digits of
+    /// a load's number, outermost first: each `(position, count, step)` moves the load `step`
+    /// loads along the dimension at `position`, `count` times. The stored tiles above one load come
+    /// first, finest first, each as far as the window holds it whole; then each dimension's rest, the
+    /// last dimension fastest. A buffer stored in no tiles is counted with the last dimension fastest.
     pub(crate) fn order(&self, space: &Space) -> Vec<(usize, usize, usize)> {
         self.as_stated().order(space)
     }
 
-    /// As [`VectorTile::run_length`](crate::VectorTile::run_length).
+    /// Values one load holds along its finest dimension: one line of it, the whole load where it
+    /// spans one dimension. A reader walking lines along that dimension takes `values() / run()` of
+    /// them a load.
     pub(crate) fn run_length(&self) -> usize {
         self.as_stated().run_length()
     }
 
-    /// As [`VectorTile::along_one_dimension`](crate::VectorTile::along_one_dimension).
+    /// The dimension a one-dimension load runs along and its width, for a `reader` that places a
+    /// load along one dimension.
+    ///
+    /// # Panics
+    ///
+    /// When the load spans several dimensions, naming `reader`.
     pub(crate) fn along_one_dimension(&self, reader: &str) -> (Dimension, usize) {
         self.as_stated().along_one_dimension(reader)
     }
@@ -272,32 +284,54 @@ impl VectorTile {
             .width_along_slices(innermost, length, reader)
     }
 
-    /// As [`VectorTile::step_along`](crate::VectorTile::step_along).
+    /// How many values of one load lie between two neighbours along `dimension`: the product of the
+    /// extents finer than `dimension`'s. `0` off the dimensions the load spans.
     pub(crate) fn step_along(&self, dimension: Dimension) -> usize {
         self.as_stated().step_along(dimension)
     }
 
-    /// As [`VectorTile::offset_in`](crate::VectorTile::offset_in).
+    /// How far along `dimension` the `line`-th of these loads of a window spanning `space` sits from
+    /// the window's first value, the loads counted in the order the buffer lays them
+    /// ([`order`](Self::order)): the place [`start`](Self::start) gives, known at
+    /// expansion.
     pub(crate) fn offset_in(&self, line: usize, space: &Space, dimension: Dimension) -> usize {
         self.as_stated().offset_in(line, space, dimension)
     }
 
-    /// As [`VectorTile::offset_along`](crate::VectorTile::offset_along).
+    /// How far along `dimension` the value at `position` of one load sits from the load's first:
+    /// the position unravelled over the load's extents, finest first. `20` of a 16 by 2 load along
+    /// `K` then `N` is 4 along `K` and 1 along `N`.
     pub(crate) fn offset_along(&self, position: usize, dimension: Dimension) -> usize {
         self.as_stated().offset_along(position, dimension)
     }
 
-    /// As [`VectorTile::loads_in`](crate::VectorTile::loads_in).
+    /// How many loads an edge of `edge` values along `dimension` holds, rounded up: an edge cuts
+    /// whole loads, or is the dimension's whole `extent`, since a padded stage's innermost extent
+    /// need not fill its last load.
+    ///
+    /// # Panics
+    ///
+    /// An edge that is neither, so the next region would start mid-load. A `Dynamic` dimension has
+    /// no extent to be cut whole, so it owes the divisibility.
     pub(crate) fn loads_in(&self, dimension: Dimension, edge: usize, extent: Extent) -> usize {
         self.as_stated().loads_in(dimension, edge, extent)
     }
 
-    /// As [`VectorTile::counts`](crate::VectorTile::counts).
+    /// How many loads fit along each dimension of `space`, rounded up: a padded stage's innermost
+    /// extent need not fill whole loads, and a checked read's box must include the partial last
+    /// one.
     pub(crate) fn counts(&self, space: &Space) -> Vec<usize> {
         self.as_stated().counts(space)
     }
 
-    /// As [`VectorTile::parts`](crate::VectorTile::parts).
+    /// How much of each of a buffer's axes one load covers, over a buffer addressed through
+    /// `projection` and stored in `stored` tiles, finest first: a stated tile the load takes whole
+    /// is covered entirely, and a plain buffer's innermost axis by the load's width. `1` elsewhere.
+    ///
+    /// A buffer read in loads is the same buffer with each axis's extent divided by what one load
+    /// covers of it and every stride counted in loads: `extent / part` and `stride * part /
+    /// values`, which for a plain buffer is its innermost axis in lines and the rest's strides
+    /// divided by the width.
     pub(crate) fn parts(
         &self,
         stored: &[(Dimension, usize)],
@@ -306,7 +340,10 @@ impl VectorTile {
         self.as_stated().parts(stored, projection)
     }
 
-    /// As [`VectorTile::stated_extents`](crate::VectorTile::stated_extents).
+    /// The extent of each of a buffer's axes that is a stated tile, over a buffer addressed through
+    /// `projection` and stored in `stored` tiles; `None` for an axis the buffer's own shape sets. A
+    /// stated tile's extent is fixed where the kernel is written, so a read over it divides by a
+    /// constant rather than by an axis read off the buffer.
     pub(crate) fn stated_extents(
         stored: &[(Dimension, usize)],
         projection: &Projection,
@@ -337,13 +374,12 @@ pub struct StatedVectorTile<'a> {
 }
 
 impl<'a> StatedVectorTile<'a> {
-    /// How many values the load brings.
+    /// As [`VectorTile::values`](crate::VectorTile::values).
     pub fn values(&self) -> usize {
         Space::new(self.extents).cells()
     }
 
-    /// How far one load reaches along `dimension`: its extent there, `1` off the dimensions it
-    /// spans.
+    /// As [`VectorTile::extent_along`](crate::VectorTile::extent_along).
     pub fn extent_along(&self, dimension: Dimension) -> usize {
         Space::new(self.extents).along(dimension)
     }
@@ -377,11 +413,7 @@ impl<'a> StatedVectorTile<'a> {
         Some(space.dimensions().zip(taken).collect())
     }
 
-    /// The loads of a window spanning `space` in the order its buffer lays them, as the digits of
-    /// a load's number, outermost first: each `(position, count, step)` moves the load `step`
-    /// loads along the dimension at `position`, `count` times. The stored tiles above one load come
-    /// first, finest first, each as far as the window holds it whole; then each dimension's rest, the
-    /// last dimension fastest. A buffer stored in no tiles is counted with the last dimension fastest.
+    /// As [`VectorTile::order`](crate::VectorTile::order).
     pub fn order(&self, space: &Space) -> Vec<(usize, usize, usize)> {
         let counts = self.counts(space);
         let mut taken = vec![1; space.rank()];
@@ -405,19 +437,12 @@ impl<'a> StatedVectorTile<'a> {
         finest_first
     }
 
-    /// Values one load holds along its finest dimension: one line of it, the whole load where it
-    /// spans one dimension. A reader walking lines along that dimension takes `values() / run()` of
-    /// them a load.
+    /// As [`VectorTile::run_length`](crate::VectorTile::run_length).
     pub fn run_length(&self) -> usize {
         self.extents.first().map_or(1, |&(_, run)| run)
     }
 
-    /// The dimension a one-dimension load runs along and its width, for a `reader` that places a
-    /// load along one dimension.
-    ///
-    /// # Panics
-    ///
-    /// When the load spans several dimensions, naming `reader`.
+    /// As [`VectorTile::along_one_dimension`](crate::VectorTile::along_one_dimension).
     pub fn along_one_dimension(&self, reader: &str) -> (Dimension, usize) {
         match self.extents {
             &[one] => one,
@@ -450,8 +475,7 @@ impl<'a> StatedVectorTile<'a> {
         width
     }
 
-    /// How many values of one load lie between two neighbours along `dimension`: the product of the
-    /// extents finer than `dimension`'s. `0` off the dimensions the load spans.
+    /// As [`VectorTile::step_along`](crate::VectorTile::step_along).
     pub fn step_along(&self, dimension: Dimension) -> usize {
         let mut step = 1;
         for &(a, extent) in self.extents {
@@ -463,10 +487,7 @@ impl<'a> StatedVectorTile<'a> {
         0
     }
 
-    /// How far along `dimension` the `line`-th of these loads of a window spanning `space` sits from
-    /// the window's first value, the loads counted in the order the buffer lays them
-    /// ([`order`](StatedVectorTile::order)): the place [`start`](StatedVectorTile::start) gives, known at
-    /// expansion.
+    /// As [`VectorTile::offset_in`](crate::VectorTile::offset_in).
     pub fn offset_in(&self, line: usize, space: &Space, dimension: Dimension) -> usize {
         let p = space.position(dimension);
         let mut rest = line;
@@ -480,9 +501,7 @@ impl<'a> StatedVectorTile<'a> {
         loads * self.extent_along(dimension)
     }
 
-    /// How far along `dimension` the value at `position` of one load sits from the load's first:
-    /// the position unravelled over the load's extents, finest first. `20` of a 16 by 2 load along
-    /// `K` then `N` is 4 along `K` and 1 along `N`.
+    /// As [`VectorTile::offset_along`](crate::VectorTile::offset_along).
     pub fn offset_along(&self, position: usize, dimension: Dimension) -> usize {
         let mut rest = position;
         for &(a, extent) in self.extents {
@@ -494,14 +513,7 @@ impl<'a> StatedVectorTile<'a> {
         0
     }
 
-    /// How many loads an edge of `edge` values along `dimension` holds, rounded up: an edge cuts
-    /// whole loads, or is the dimension's whole `extent`, since a padded stage's innermost extent
-    /// need not fill its last load.
-    ///
-    /// # Panics
-    ///
-    /// An edge that is neither, so the next region would start mid-load. A `Dynamic` dimension has
-    /// no extent to be cut whole, so it owes the divisibility.
+    /// As [`VectorTile::loads_in`](crate::VectorTile::loads_in).
     pub fn loads_in(&self, dimension: Dimension, edge: usize, extent: Extent) -> usize {
         let w = self.extent_along(dimension);
         assert!(
@@ -512,9 +524,7 @@ impl<'a> StatedVectorTile<'a> {
         edge.div_ceil(w)
     }
 
-    /// How many loads fit along each dimension of `space`, rounded up: a padded stage's innermost
-    /// extent need not fill whole loads, and a checked read's box must include the partial last
-    /// one.
+    /// As [`VectorTile::counts`](crate::VectorTile::counts).
     pub fn counts(&self, space: &Space) -> Vec<usize> {
         space
             .dimensions()
@@ -526,14 +536,7 @@ impl<'a> StatedVectorTile<'a> {
             .collect()
     }
 
-    /// How much of each of a buffer's axes one load covers, over a buffer addressed through
-    /// `projection` and stored in `stored` tiles, finest first: a stated tile the load takes whole
-    /// is covered entirely, and a plain buffer's innermost axis by the load's width. `1` elsewhere.
-    ///
-    /// A buffer read in loads is the same buffer with each axis's extent divided by what one load
-    /// covers of it and every stride counted in loads: `extent / part` and `stride * part /
-    /// values`, which for a plain buffer is its innermost axis in lines and the rest's strides
-    /// divided by the width.
+    /// As [`VectorTile::parts`](crate::VectorTile::parts).
     pub fn parts(&self, stored: &[(Dimension, usize)], projection: &Projection) -> Vec<usize> {
         if stored.is_empty() || self.values() == 1 {
             self.plain_parts_of_rank(projection.physical_rank())
@@ -542,10 +545,7 @@ impl<'a> StatedVectorTile<'a> {
         }
     }
 
-    /// The extent of each of a buffer's axes that is a stated tile, over a buffer addressed through
-    /// `projection` and stored in `stored` tiles; `None` for an axis the buffer's own shape sets. A
-    /// stated tile's extent is fixed where the kernel is written, so a read over it divides by a
-    /// constant rather than by an axis read off the buffer.
+    /// As [`VectorTile::stated_extents`](crate::VectorTile::stated_extents).
     pub fn stated_extents(
         stored: &[(Dimension, usize)],
         projection: &Projection,

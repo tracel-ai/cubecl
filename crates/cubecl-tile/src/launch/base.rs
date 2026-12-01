@@ -252,10 +252,8 @@ impl Launcher {
         &self.overhanging
     }
 
-    /// The dimensions some tile reaches past the end of at some extent: this launch's
-    /// [`overhangs`](Self::overhangs), and every dimension the kernel-form space leaves dynamic
-    /// that a level cuts in tiles wider than one or launches in an order that can overrun it. A
-    /// tile of one divides every extent.
+    /// [`Partitioning::may_overhang`] of the kernel-form partitioning, over this launch's
+    /// [`overhangs`](Self::overhangs).
     pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
         self.partitioning.may_overhang(&self.overhanging).collect()
     }

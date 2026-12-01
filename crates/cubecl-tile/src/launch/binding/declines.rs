@@ -16,6 +16,22 @@ use crate::{
     layout::{LineMisfit, PhysicalAxisMap, StorageLevels, TileMisfit},
 };
 
+/// A bound operand hands its own width to its edges: a check added on the innermost dimension of
+/// one served in lines could cut a line, which a launch cannot check, so it declines.
+#[test]
+fn an_edge_added_across_lines_declines() {
+    let client = test_cubecl::test_device().client();
+    let launch = launch(&client, 8, 8);
+    let bound = launch
+        .arg(binding(&client, &[8, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .with_vector_value_count(4)
+        .build()
+        .expect("an unchecked operand should bind");
+    let declined = bound.with_boundaries(&[None, Some(Boundary::Zero)]).err();
+    assert_eq!(declined, Some(Decline::UncheckableVectorEdge));
+}
+
 /// A launch over `m × k` cut by no level, one unit in one cube.
 fn launch(client: &Client, m: usize, k: usize) -> Launcher {
     let space = Space::new(&[(M, m), (K, k)]);

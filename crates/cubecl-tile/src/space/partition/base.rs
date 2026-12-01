@@ -273,7 +273,8 @@ impl Partitioning {
     ///
     /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
     /// asked dimension by dimension would cut the space down through every level once per
-    /// dimension, and a launch asks this of every operand it binds, on every call.
+    /// dimension. A launch asks this once, as it is built, and keeps the answer for every operand
+    /// it binds.
     pub(crate) fn overhanging(&self) -> Vec<Dimension> {
         self.as_stated().overhanging()
     }
