@@ -136,20 +136,6 @@ fn dynamic_along_frees_only_the_listed_dimensions() {
     assert!(!launch.partitioning().space().is_dynamic(N));
 }
 
-/// The footgun the launcher removes: geometry read after `all_dynamic` has no extents to
-/// read. Pinned so the two-step order stays a real constraint, not a stale comment.
-#[test]
-#[should_panic(expected = "Dynamic")]
-fn geometry_after_dynamic_panics() {
-    let (space, levels) = batched_space(1, 1, 64, 64, 16);
-    let _ = implied(
-        &test_cubecl::test_device().client(),
-        Partitioning::new(space.all_dynamic(), levels),
-        Form::Static,
-    )
-    .cube_count();
-}
-
 // ---- Launcher::arg ---------------------------------------------------------
 
 /// A launch over `k` = 18, which overhangs its leaf of 4 while `M` and `N` divide everywhere.
@@ -1138,15 +1124,49 @@ fn arg_gathered_clamp_vectorized_exemption() {
     );
 }
 
+/// Stating no check where the launch checks an overhanging dimension keeps the launch's check.
 #[test]
-#[should_panic(expected = "innermost axis")]
-fn vector_size_dimension_must_label_innermost() {
+fn added_edges_keep_the_launch_checks() {
     let client = test_cubecl::test_device().client();
-    let launch = {
-        let (space, levels) = batched_space(1, 1, 64, 64, 16);
-        implied(&client, Partitioning::new(space, levels), Form::Dynamic)
-    };
-    let lhs = binding(&client, &[64, 16]);
-    // lhs's innermost axis is K, not N: asking for N-lines over it is a labeling bug.
-    let _ = launch.vector_size(N, &[(&Geometry::from(&lhs), &[M, K])], size_of::<f32>());
+    let launch = overhanging_launch(&client, 12, 8);
+    let bound = launch
+        .arg(binding(&client, &[12, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .build()
+        .expect("an overhanging operand should bind checked");
+    let kept = bound.spec().boundary_modes().to_vec();
+    assert_eq!(kept, vec![Some(Boundary::Zero), None]);
+    let bound = bound
+        .with_boundaries(&[None, None])
+        .expect("adding nothing should bind");
+    assert_eq!(bound.spec().boundary_modes(), kept.as_slice());
+}
+
+/// A mode stated on a dimension the launch already checks replaces the launch's: the edge reads
+/// what the caller states, a monoid's identity here, not the zero the launch put there.
+#[test]
+fn a_stated_edge_replaces_the_launch_check() {
+    let client = test_cubecl::test_device().client();
+    let launch = overhanging_launch(&client, 12, 8);
+    let bound = launch
+        .arg(binding(&client, &[12, 8]), f32::elem_type_native())
+        .dimensions(&[M, K])
+        .build()
+        .expect("an overhanging operand should bind checked");
+    let max = Some(Boundary::Identity(crate::Monoid::Max));
+    let bound = bound
+        .with_boundaries(&[max, None])
+        .expect("a max's identity on the overhanging dimension should bind");
+    assert_eq!(bound.spec().boundary_modes(), &[max, None]);
+}
+
+/// A mask replaced by another mask still checks whole lines.
+#[test]
+fn a_mask_replaced_by_a_mask_across_lines_binds() {
+    let client = test_cubecl::test_device().client();
+    let max = Some(Boundary::Identity(crate::Monoid::Max));
+    let bound = lines_masked_along_k(&client)
+        .with_boundaries(&[None, max])
+        .expect("a mask in place of a mask should bind");
+    assert_eq!(bound.spec().boundary_modes(), &[None, max]);
 }

@@ -211,7 +211,7 @@ impl Shape {
             .all(|dimension| !self.is_dynamic(dimension))
     }
 
-    /// The listed dimensions with their extents, in the order listed.
+    /// The box [`Space::subspace`] keeps.
     pub(crate) fn subspace(&self, dimensions: &[Dimension]) -> Shape {
         let entries: Vec<_> = dimensions
             .iter()

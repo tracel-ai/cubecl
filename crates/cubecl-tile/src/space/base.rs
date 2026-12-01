@@ -89,7 +89,7 @@ impl SpaceExpand {
         self.shape.is_dynamic(dimension)
     }
 
-    /// The listed dimensions with their extents, in the order listed.
+    /// [`Space::subspace`] of the space a kernel is handed.
     pub fn subspace(&self, dimensions: &[Dimension]) -> Space {
         Space::from_shape(self.shape.subspace(dimensions))
     }
