@@ -54,7 +54,8 @@ impl Drop for ClearsRefusedProfiles {
 }
 
 /// Makes the server behave as a lost device while set: syncs report the poisoning and nothing
-/// can be profiled. Process-wide, so tests that flip it run `serial`.
+/// can be profiled. Process-wide, so tests that flip it run `serial`, and every other test on
+/// the dummy server is `serial` or `parallel`: an unmarked test runs beside a `serial` one.
 pub static POISONED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn poisoned() -> Option<ServerError> {
