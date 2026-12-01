@@ -14,23 +14,30 @@ use pliron::{
     r#type::Typed,
 };
 
-/// Marks the buffer parameters `noalias`, and the read-only ones `readonly`, from the recorded
-/// access modes, wherever no cube writes them within the launch; the metadata gets both.
-/// Distinct bindings never overlap, which is what lets the backend keep a value in a register
-/// across a store, and a read-only pointer is what lets NVPTX load through the non-coherent cache
-/// and AMDGPU prove a uniform load is not clobbered and make it a scalar load.
+/// Marks the read-only buffer parameters `noalias` and `readonly`, wherever no cube writes them
+/// within the launch; the metadata gets both. A read-only pointer that overlaps no other binding
+/// is what lets NVPTX load through the non-coherent cache and AMDGPU prove a uniform load is not
+/// clobbered and make it a scalar load.
+///
+/// A buffer the kernel writes is promised nothing. One unit may write it and others read it past
+/// a barrier that makes global writes visible ([`sync_storage`], [`sync_system`],
+/// [`sync_plane_storage`]); `noalias` would tell the backend no other unit wrote it, so it would
+/// hand each reader a value loaded before the barrier, the writer its own.
 ///
 /// A kernel whose atomics read global memory reads what another cube wrote within the launch, a
-/// turn handed on through a counter ([`AtomicReads`]). A buffer it writes may then be written by
-/// another cube between its own accesses, and one an atomic reads by someone, so neither is
-/// promised anything: with the attributes, AMDGPU makes a read after the acquire a scalar load,
-/// served from a cache the acquire does not invalidate. The buffers it only reads, which no cube
-/// writes, keep both.
+/// turn handed on through a counter ([`AtomicReads`]). A buffer an atomic reads may be written by
+/// someone between the kernel's own accesses, so it is promised nothing either: with the
+/// attributes, AMDGPU makes a read after the acquire a scalar load, served from a cache the
+/// acquire does not invalidate.
+///
+/// [`sync_storage`]: cubecl_core::frontend::synchronization::sync_storage
+/// [`sync_system`]: cubecl_core::frontend::synchronization::sync_system
+/// [`sync_plane_storage`]: cubecl_core::frontend::synchronization::sync_plane_storage
 ///
 /// A `Peer` buffer, in memory shared with the other devices, may be written by a kernel on
 /// another device while this one runs, so it is promised nothing: a read-only one loaded through
 /// the non-coherent cache, or hoisted above the acquire, would read what the buffer held before
-/// the peer's writes landed. The kernel's other buffers keep their promises.
+/// the peer's writes landed. The kernel's other read-only buffers keep their promises.
 ///
 /// A tensor map is a binding like any other, so it never overlaps another binding either. Its
 /// parameter is the map itself, passed by value, so it is no buffer and gets no attribute.
@@ -64,9 +71,6 @@ pub(crate) fn annotate_buffer_params(
         }
         match promise {
             Promise::Nothing => {}
-            Promise::Distinct => {
-                let _ = entry.add_param_attribute(param, "noalias", 0);
-            }
             Promise::DistinctReadOnly => {
                 let _ = entry.add_param_attribute(param, "noalias", 0);
                 let _ = entry.add_param_attribute(param, "readonly", 0);
@@ -148,10 +152,8 @@ impl AtomicReads {
 /// What one buffer parameter is promised.
 #[derive(Debug, PartialEq)]
 enum Promise {
-    /// Neither attribute: some cube may write it within the launch.
+    /// Neither attribute: some unit may write it within the launch.
     Nothing,
-    /// `noalias`.
-    Distinct,
     /// `noalias` and `readonly`.
     DistinctReadOnly,
 }
@@ -160,16 +162,14 @@ impl Promise {
     /// The promise for the buffer of access mode `io` at `binding`, in a kernel whose atomics
     /// read `atomic_reads`. A buffer with no recorded mode is taken as read and written.
     fn of_buffer(io: Option<BufferIOAttr>, binding: usize, atomic_reads: &AtomicReads) -> Self {
-        let io = io.unwrap_or(BufferIOAttr::ReadWrite);
-        let shared = match atomic_reads {
+        let read_by_an_atomic = match atomic_reads {
             AtomicReads::None => false,
-            AtomicReads::Bindings(read) => read.contains(&binding) || io.is_writable(),
+            AtomicReads::Bindings(read) => read.contains(&binding),
             AtomicReads::Unattributed => true,
         };
-        match io {
-            _ if shared => Self::Nothing,
-            BufferIOAttr::ReadOnly => Self::DistinctReadOnly,
-            _ => Self::Distinct,
+        match io.unwrap_or(BufferIOAttr::ReadWrite) {
+            BufferIOAttr::ReadOnly if !read_by_an_atomic => Self::DistinctReadOnly,
+            _ => Self::Nothing,
         }
     }
 }
