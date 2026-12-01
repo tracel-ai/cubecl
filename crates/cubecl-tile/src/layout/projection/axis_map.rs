@@ -473,7 +473,7 @@ impl PhysicalAxisMap {
     ///
     /// Where it is `Dynamic`.
     pub fn scale(&self, dimension: Dimension) -> isize {
-        Terms(&self.terms).scale_of(dimension)
+        self.stated().scale_of(dimension)
     }
 }
 
@@ -582,23 +582,26 @@ impl PhysicalAxisMap {
 
     /// What this physical axis is addressed by.
     pub(crate) fn addressed(&self) -> Addressed {
-        match (self.digit_dimension(), self.terms().first()) {
-            (Some(_), _) => Addressed::ByDigit,
-            (None, Some(term)) => Addressed::By(term.dimension),
-            (None, None) => Addressed::Broadcast,
-        }
+        self.stated().addressed()
     }
 
     pub(crate) fn terms(&self) -> &[DimensionTerm] {
         &self.terms
     }
 
+    /// This map's terms, offset, divisor and composition, as the data its queries read.
+    pub(crate) fn stated(&self) -> StatedAxisMap<'_> {
+        StatedAxisMap {
+            terms: &self.terms,
+            offset: self.offset,
+            divisor: self.divisor,
+            composition: self.composition,
+        }
+    }
+
     /// The dimension this axis reads a digit of, `None` when it reads none.
     pub(crate) fn digit_dimension(&self) -> Option<Dimension> {
-        self.terms
-            .iter()
-            .find(|term| term.digit.is_some())
-            .map(|term| term.dimension)
+        self.stated().digit_dimension()
     }
 
     /// How many of the pieces its dimension is stored as are coarser.
@@ -620,14 +623,7 @@ impl PhysicalAxisMap {
     /// The `(dimension, coefficient)` radices a disjoint map claims, coarsest first; empty
     /// otherwise.
     pub(crate) fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); MAX_RANK]> {
-        match self.composition {
-            Composition::Overlapping | Composition::Translated => SmallVec::new(),
-            Composition::Disjoint => self
-                .terms
-                .iter()
-                .map(|t| (t.dimension, t.scale.bound()))
-                .collect(),
-        }
+        self.stated().claimed_radices()
     }
 
     /// The divisor, [`Static(1)`](Divisor::Static) unless [`over`](Self::over) made it rational.
@@ -659,6 +655,184 @@ impl PhysicalAxisMap {
     ///   under `AddsCoefficient(u)`, and `0` under `Holds`; under a division, the axis's value
     ///   moves so whatever its other terms.
     pub(crate) fn term_step(&self, term: usize, coords_per_count: usize, lines: usize) -> TermStep {
+        self.stated().term_step(term, coords_per_count, lines)
+    }
+
+    /// Whether term `term` is summed inside this axis's floor rather than stepped past it: a term
+    /// of a rational axis whose coefficient the divisor does not divide.
+    pub(crate) fn kept_in_floor(&self, term: usize) -> bool {
+        self.stated().kept_in_floor(term)
+    }
+
+    /// Term `term`'s static step outside the rational floor, where `scale / divisor` is exact.
+    pub(crate) fn static_offset_step(&self, term: usize) -> Option<usize> {
+        self.stated().static_offset_step(term)
+    }
+
+    /// Whether this dimension divides by anything but `1`.
+    pub(crate) fn is_rational(&self) -> bool {
+        self.stated().is_rational()
+    }
+
+    /// The physical cell the logical origin lands on, `⌊offset / divisor⌋`; `None` if dynamic.
+    pub(crate) fn origin(&self) -> Option<isize> {
+        self.stated().origin()
+    }
+
+    /// The division's starting phase, `offset - divisor * origin`; `None` if dynamic.
+    pub(crate) fn residue(&self) -> Option<usize> {
+        self.stated().residue()
+    }
+
+    /// How many of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
+    pub(crate) fn dynamic_scale_count(&self) -> usize {
+        self.stated().dynamic_scale_count()
+    }
+
+    /// Whether any of this dimension's coefficients steps it backward.
+    pub(crate) fn has_negative_scale(&self) -> bool {
+        self.stated().has_negative_scale()
+    }
+
+    /// Whether any of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
+    pub(crate) fn has_dynamic_scale(&self) -> bool {
+        self.stated().has_dynamic_scale()
+    }
+
+    /// Whether `dimension` addresses this physical axis at all.
+    pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
+        self.stated().addresses(dimension)
+    }
+
+    /// The one [`Dimension`] this map is the identity of, `None` otherwise.
+    pub(crate) fn identity_dimension(&self) -> Option<Dimension> {
+        self.stated().identity_dimension()
+    }
+
+    /// The dimensions this buffer axis is made of, when it is one index over several dimensions
+    /// laid end to end, like `K = KB·16 + KI` over `KI` and `KB`. Listed finest first: the finest
+    /// at scale `1`, each next one at the product of the extents before it, no offset, no division.
+    /// Such a axis stays in the buffer whenever each of its dimensions stays in its extent. A
+    /// single dimension at scale `1` is the simplest case
+    /// ([`identity_dimension`](Self::identity_dimension)). `None` for any other map, or when a
+    /// dimension other than the last has no comptime extent in `space`.
+    pub(crate) fn flattened_dimensions(
+        &self,
+        space: &Space,
+    ) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
+        self.stated().flattened_dimensions(space)
+    }
+
+    /// Whether this physical axis is exactly `dimension` at coefficient `1`, offset `0`, no
+    /// division.
+    pub(crate) fn is_identity(&self, dimension: Dimension) -> bool {
+        self.stated().is_identity(dimension)
+    }
+}
+
+/// A physical axis map's terms, offset, divisor and composition as data: the queries a
+/// [`PhysicalAxisMap`] answers.
+#[derive(Clone, Copy, Debug)]
+pub struct StatedAxisMap<'a> {
+    /// The terms the axis sums, coarsest first: an Arrival Usage, and a Keyed Usage searched for a
+    /// dimension's term.
+    pub terms: &'a [DimensionTerm],
+    pub offset: Offset,
+    pub divisor: Divisor,
+    pub composition: Composition,
+}
+
+impl StatedAxisMap<'_> {
+    /// `dimension`'s coefficient, `0` where no term reads it.
+    ///
+    /// # Assumptions
+    ///
+    /// The coefficient is `Static`.
+    ///
+    /// # Panics
+    ///
+    /// Where it is `Dynamic`.
+    pub fn scale_of(&self, dimension: Dimension) -> isize {
+        self.terms
+            .iter()
+            .find(|t| t.dimension == dimension)
+            .map_or(0, |t| t.scale.get())
+    }
+
+    /// How many coefficients are [`Dynamic`](Scale::Dynamic).
+    pub fn dynamic_scale_count(&self) -> usize {
+        self.terms.iter().filter(|t| t.scale.is_dynamic()).count()
+    }
+
+    /// Whether a coefficient steps backward.
+    pub fn has_negative_scale(&self) -> bool {
+        self.terms.iter().any(|t| t.scale.is_negative())
+    }
+
+    /// Whether a coefficient is [`Dynamic`](Scale::Dynamic).
+    pub fn has_dynamic_scale(&self) -> bool {
+        self.terms.iter().any(|t| t.scale.is_dynamic())
+    }
+
+    /// Whether a term reads `dimension`.
+    pub fn addresses(&self, dimension: Dimension) -> bool {
+        self.terms.iter().any(|t| t.dimension == dimension)
+    }
+
+    /// What this physical axis is addressed by.
+    pub fn addressed(&self) -> Addressed {
+        match (self.digit_dimension(), self.terms.first()) {
+            (Some(_), _) => Addressed::ByDigit,
+            (None, Some(term)) => Addressed::By(term.dimension),
+            (None, None) => Addressed::Broadcast,
+        }
+    }
+
+    /// The dimension this axis reads a digit of, `None` when it reads none.
+    pub fn digit_dimension(&self) -> Option<Dimension> {
+        self.terms
+            .iter()
+            .find(|term| term.digit.is_some())
+            .map(|term| term.dimension)
+    }
+
+    /// The `(dimension, coefficient)` radices a disjoint map claims, coarsest first; empty
+    /// otherwise.
+    pub fn claimed_radices(&self) -> SmallVec<[(Dimension, usize); MAX_RANK]> {
+        match self.composition {
+            Composition::Overlapping | Composition::Translated => SmallVec::new(),
+            Composition::Disjoint => self
+                .terms
+                .iter()
+                .map(|t| (t.dimension, t.scale.bound()))
+                .collect(),
+        }
+    }
+
+    /// How term `term` moves when its dimension moves `coords_per_count` a count, in this axis's
+    /// units read `lines` values a line ([`TermStep`]):
+    /// - a digit as [`Digit::step_by_coords`] says, an `Adds` scaled by its coefficient;
+    /// - a plain term of static coefficient `s` under a static divisor `d` (`1` on an integer
+    ///   axis) adds `coords_per_count·s / (d·lines)` where that division is exact;
+    /// - a plain term of dynamic coefficient on an integer axis adds its coefficient times
+    ///   `coords_per_count`;
+    /// - every other term is evaluated again, a term under a dynamic divisor and a dynamic
+    ///   coefficient under a divisor among them, whatever its coefficient.
+    ///
+    /// # Assumptions
+    ///
+    /// - `term` is one of this axis's terms.
+    /// - `coords_per_count` counts the units the term's coordinate counts.
+    /// - `lines` is the values a line of this axis holds where the term's coefficient is read in
+    ///   lines, `1` where it is read in values.
+    ///
+    /// # Guarantees
+    ///
+    /// - For every coordinate `x` and count `n`, the term's value at `x + n·coords_per_count`
+    ///   less its value at `x` is `n·c` under `Adds(c)`, `n·u` times its runtime coefficient
+    ///   under `AddsCoefficient(u)`, and `0` under `Holds`; under a division, the axis's value
+    ///   moves so whatever its other terms.
+    pub fn term_step(&self, term: usize, coords_per_count: usize, lines: usize) -> TermStep {
         let at = self.terms[term];
         match at.digit.map(|digit| digit.step_by_coords(coords_per_count)) {
             Some(TermStep::Adds(digits)) => TermStep::Adds(digits * at.scale.get()),
@@ -669,13 +843,13 @@ impl PhysicalAxisMap {
 
     /// Whether term `term` is summed inside this axis's floor rather than stepped past it: a term
     /// of a rational axis whose coefficient the divisor does not divide.
-    pub(crate) fn kept_in_floor(&self, term: usize) -> bool {
+    pub fn kept_in_floor(&self, term: usize) -> bool {
         self.is_rational() && self.static_offset_step(term).is_none()
     }
 
     /// [`term_step`](Self::term_step) of a plain term of coefficient `scale`: the move over the
     /// divisor and the line together, so a step a line division makes fractional is no constant.
-    fn plain_step(&self, scale: Scale, coords_per_count: usize, lines: usize) -> TermStep {
+    pub fn plain_step(&self, scale: Scale, coords_per_count: usize, lines: usize) -> TermStep {
         let moved = coords_per_count as isize;
         let whole = |d: usize| (d * lines) as isize;
         match (self.divisor, scale) {
@@ -690,7 +864,7 @@ impl PhysicalAxisMap {
     }
 
     /// Term `term`'s static step outside the rational floor, where `scale / divisor` is exact.
-    pub(crate) fn static_offset_step(&self, term: usize) -> Option<usize> {
+    pub fn static_offset_step(&self, term: usize) -> Option<usize> {
         match (self.divisor, self.terms[term].scale) {
             (Divisor::Static(d), Scale::Static(s)) if d > 1 => usize::try_from(s)
                 .ok()
@@ -701,12 +875,12 @@ impl PhysicalAxisMap {
     }
 
     /// Whether this dimension divides by anything but `1`.
-    pub(crate) fn is_rational(&self) -> bool {
+    pub fn is_rational(&self) -> bool {
         !self.divisor.is_unit()
     }
 
     /// The physical cell the logical origin lands on, `⌊offset / divisor⌋`; `None` if dynamic.
-    pub(crate) fn origin(&self) -> Option<isize> {
+    pub fn origin(&self) -> Option<isize> {
         match (self.offset, self.divisor) {
             (Offset::Static(o), Divisor::Static(d)) => Some(o.div_euclid(d as isize)),
             _ => None,
@@ -714,36 +888,16 @@ impl PhysicalAxisMap {
     }
 
     /// The division's starting phase, `offset - divisor * origin`; `None` if dynamic.
-    pub(crate) fn residue(&self) -> Option<usize> {
+    pub fn residue(&self) -> Option<usize> {
         match (self.offset, self.divisor) {
             (Offset::Static(o), Divisor::Static(d)) => Some(o.rem_euclid(d as isize) as usize),
             _ => None,
         }
     }
 
-    /// How many of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
-    pub(crate) fn dynamic_scale_count(&self) -> usize {
-        Terms(&self.terms).dynamic_scale_count()
-    }
-
-    /// Whether any of this dimension's coefficients steps it backward.
-    pub(crate) fn has_negative_scale(&self) -> bool {
-        Terms(&self.terms).has_negative_scale()
-    }
-
-    /// Whether any of this dimension's coefficients are [`Dynamic`](Scale::Dynamic).
-    pub(crate) fn has_dynamic_scale(&self) -> bool {
-        Terms(&self.terms).has_dynamic_scale()
-    }
-
-    /// Whether `dimension` addresses this physical axis at all.
-    pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
-        Terms(&self.terms).addresses(dimension)
-    }
-
     /// The one [`Dimension`] this map is the identity of, `None` otherwise.
-    pub(crate) fn identity_dimension(&self) -> Option<Dimension> {
-        match self.terms.as_slice() {
+    pub fn identity_dimension(&self) -> Option<Dimension> {
+        match self.terms {
             [
                 DimensionTerm {
                     dimension,
@@ -762,10 +916,7 @@ impl PhysicalAxisMap {
     /// single dimension at scale `1` is the simplest case
     /// ([`identity_dimension`](Self::identity_dimension)). `None` for any other map, or when a
     /// dimension other than the last has no comptime extent in `space`.
-    pub(crate) fn flattened_dimensions(
-        &self,
-        space: &Space,
-    ) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
+    pub fn flattened_dimensions(&self, space: &Space) -> Option<SmallVec<[Dimension; MAX_RANK]>> {
         if self.terms.is_empty()
             || self.offset != Offset::Static(0)
             || !self.divisor.is_unit()
@@ -797,53 +948,8 @@ impl PhysicalAxisMap {
 
     /// Whether this physical axis is exactly `dimension` at coefficient `1`, offset `0`, no
     /// division.
-    pub(crate) fn is_identity(&self, dimension: Dimension) -> bool {
+    pub fn is_identity(&self, dimension: Dimension) -> bool {
         self.identity_dimension() == Some(dimension)
-    }
-}
-
-/// The terms a physical axis sums, coarsest first, as data: the queries that read them alone.
-#[derive(Clone, Copy, Debug)]
-pub struct Terms<'a>(
-    /// The terms: an Arrival Usage, and a Keyed Usage searched for a dimension's term.
-    pub &'a [DimensionTerm],
-);
-
-impl Terms<'_> {
-    /// `dimension`'s coefficient, `0` where no term reads it.
-    ///
-    /// # Assumptions
-    ///
-    /// The coefficient is `Static`.
-    ///
-    /// # Panics
-    ///
-    /// Where it is `Dynamic`.
-    pub fn scale_of(&self, dimension: Dimension) -> isize {
-        self.0
-            .iter()
-            .find(|t| t.dimension == dimension)
-            .map_or(0, |t| t.scale.get())
-    }
-
-    /// How many coefficients are [`Dynamic`](Scale::Dynamic).
-    pub fn dynamic_scale_count(&self) -> usize {
-        self.0.iter().filter(|t| t.scale.is_dynamic()).count()
-    }
-
-    /// Whether a coefficient steps backward.
-    pub fn has_negative_scale(&self) -> bool {
-        self.0.iter().any(|t| t.scale.is_negative())
-    }
-
-    /// Whether a coefficient is [`Dynamic`](Scale::Dynamic).
-    pub fn has_dynamic_scale(&self) -> bool {
-        self.0.iter().any(|t| t.scale.is_dynamic())
-    }
-
-    /// Whether a term reads `dimension`.
-    pub fn addresses(&self, dimension: Dimension) -> bool {
-        self.0.iter().any(|t| t.dimension == dimension)
     }
 }
 
