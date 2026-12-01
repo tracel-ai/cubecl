@@ -83,7 +83,7 @@ fn check_read(width: usize) {
         launch
             .arg(binding, dtype)
             .dimensions(&[M, K])
-            .with_vector_value_count(width)
+            .vectorize(width)
             .build()
             .expect("a pair of K should lie back to back")
             .arg()

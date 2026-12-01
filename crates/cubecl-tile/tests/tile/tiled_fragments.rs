@@ -151,7 +151,7 @@ fn check(tiles: Tiles) {
                     fp8,
                 )
                 .dimensions(&[M, K])
-                .with_vector_value_count(TILE_K)
+                .vectorize(TILE_K)
                 .build()
                 .expect("a load of a tile's row of `k` should lie in one piece")
                 .arg()

@@ -25,7 +25,7 @@ fn an_edge_added_across_lines_declines() {
     let bound = launch
         .arg(binding(&client, &[8, 8]), f32::elem_type_native())
         .dimensions(&[M, K])
-        .with_vector_value_count(4)
+        .vectorize(4)
         .build()
         .expect("an unchecked operand should bind");
     let declined = bound.with_boundaries(&[None, Some(Boundary::Zero)]).err();
@@ -92,7 +92,7 @@ fn restated_edges_name_every_coordinate_dimension() {
     let bound = launch
         .arg(binding(&client, &[8, 8]), f32::elem_type_native())
         .dimensions(&[M, K])
-        .with_vector_value_count(4)
+        .vectorize(4)
         .build()
         .expect("an unchecked operand should bind");
     let _ = bound.with_boundaries(&[Some(Boundary::Zero)]);
@@ -155,7 +155,7 @@ fn lines_over_overhanging_k(client: &Client, policy: BoundaryPolicy) -> Option<D
         .arg(binding(client, &[64, 18]), f32::elem_type_native())
         .dimensions(&[M, K])
         .boundary(policy)
-        .with_vector_value_count(2)
+        .vectorize(2)
         .build()
         .err()
 }
@@ -193,7 +193,7 @@ fn arg_refuses_a_load_that_cuts_a_stored_tile() {
     let refused = launch
         .arg(nvfp4_shaped(&client), f32::elem_type_native())
         .dimensions(&[M, K])
-        .with_vector_value_count(4)
+        .vectorize(4)
         .build()
         .err();
     assert!(
@@ -241,7 +241,7 @@ fn spec_refuses_an_axis_it_cannot_label() {
     let refused = launch
         .unbound(&Geometry::new(&[(1, 1024), (64, 16), (16, 1)]))
         .dimensions(&[M, K])
-        .with_vector_value_count(1)
+        .vectorize(1)
         .build_spec()
         .err();
     assert!(
@@ -270,7 +270,7 @@ fn spec_refuses_a_width_the_geometry_cannot_serve() {
     let refused = launch
         .unbound(&Geometry::new(&[(64, 17), (16, 1)]))
         .dimensions(&[M, K])
-        .with_vector_value_count(2)
+        .vectorize(2)
         .build_spec()
         .err();
     assert!(
@@ -328,7 +328,7 @@ fn arg_gathered_validates_the_innermost_axis() {
                 PhysicalAxisMap::affine(&[(N, 1), (K, 2)]),
             ],
         ))
-        .with_vector_value_count(4)
+        .vectorize(4)
         .boundary(BoundaryPolicy::Unchecked)
         .build()
         .err();
@@ -406,7 +406,7 @@ fn dimensions_out_of_axis_order_are_refused() {
     let refused = launcher
         .arg(binding(&client, &[3, 5, 8]), f32::elem_type_native())
         .gathered(Projection::tiled(&[B0, K], &[(B0, 0), (K, 0), (B0, 1)]))
-        .with_vector_value_count(4)
+        .vectorize(4)
         .build()
         .err();
     assert!(
@@ -430,7 +430,7 @@ fn a_vector_across_the_pieces_is_declined() {
     let declined = launch
         .arg(pieces, f32::elem_type_native())
         .dimensions(&[M, K])
-        .with_vector_value_count(4)
+        .vectorize(4)
         .build()
         .err();
     assert_eq!(
@@ -718,7 +718,7 @@ mod index_tables {
             let pool = launcher(&client)
                 .arg(binding(&client, shape), f32::elem_type_native())
                 .dimensions(dimensions)
-                .with_vector_value_count(width)
+                .vectorize(width)
                 .build();
             placed(&client, pool, keys)
         }

@@ -215,7 +215,7 @@ fn run_store(sink: bool) -> HostData {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .with_vector_value_count(WIDTH)
+        .vectorize(WIDTH)
         .build()
         .unwrap();
     let output = TestInput::builder(client.clone(), shape![ROWS, COLS])
@@ -228,7 +228,7 @@ fn run_store(sink: bool) -> HostData {
             let derived = launcher
                 .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
                 .dimensions(&[ROW, COL])
-                .with_vector_value_count(WIDTH)
+                .vectorize(WIDTH)
                 .build_spec()
                 .unwrap();
             let operand = DoubledOperand {
@@ -250,7 +250,7 @@ fn run_store(sink: bool) -> HostData {
             let bound = launcher
                 .arg(output.clone().binding(), dtype)
                 .dimensions(&[ROW, COL])
-                .with_vector_value_count(WIDTH)
+                .vectorize(WIDTH)
                 .build()
                 .unwrap();
             store::launch::<Buffered>(
@@ -549,7 +549,7 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .with_vector_value_count(WIDTH)
+        .vectorize(WIDTH)
         .build()
         .unwrap();
     let output = TestInput::builder(client.clone(), shape![ROWS, COLS])
@@ -559,7 +559,7 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
     let derived = launcher
         .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
         .dimensions(&[ROW, COL])
-        .with_vector_value_count(WIDTH)
+        .vectorize(WIDTH)
         .build_spec()
         .unwrap();
     let arrivals = client.create_from_slice(u32::as_bytes(&[0u32]));

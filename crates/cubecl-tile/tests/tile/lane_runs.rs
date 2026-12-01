@@ -495,7 +495,7 @@ impl Nvfp4 {
             // An axis a digit, as a product restates its activation: every dimension an identity,
             // so a fragment's rows past the product's are checked at the edge.
             .dimensions(&[M, KB, KI])
-            .with_vector_value_count(width_a)
+            .vectorize(width_a)
             .build()
             .unwrap();
         let b_op = launcher
@@ -509,7 +509,7 @@ impl Nvfp4 {
             )
             .gathered(along_k(N))
             .packed(Field::Quant(QuantValue::E2M1).read_on(&client))
-            .with_vector_value_count(words * 8)
+            .vectorize(words * 8)
             .build()
             .unwrap();
         // One scale per `(column, block of K)`: `KI` is carried and addressed by nothing. A staged
@@ -545,7 +545,7 @@ impl Nvfp4 {
                 )
                 .dimensions(&[N, KB])
                 .packed(Field::Fp8(Fp8Format::E4M3))
-                .with_vector_value_count(SCALES_PER_WORD)
+                .vectorize(SCALES_PER_WORD)
                 .build(),
         }
         .unwrap();
@@ -676,13 +676,13 @@ fn check_plain_split(k: usize, width: usize) {
     let a_op = launcher
         .arg(tensor(&a, rows), f16::elem_type_native())
         .gathered(along_k(M))
-        .with_vector_value_count(width)
+        .vectorize(width)
         .build()
         .unwrap();
     let b_op = launcher
         .arg(tensor(&b, cols), f16::elem_type_native())
         .gathered(along_k(N))
-        .with_vector_value_count(width)
+        .vectorize(width)
         .build()
         .unwrap();
     let c = TestInput::builder(client.clone(), Shape::from(vec![rows, cols]))

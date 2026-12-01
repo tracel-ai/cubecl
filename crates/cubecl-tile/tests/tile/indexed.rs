@@ -867,7 +867,7 @@ fn an_output_carrying_its_table_is_written_over_each_groups_run() {
     let bound = launcher
         .arg(out.clone().binding(), f32_ty)
         .dimensions(&[P, D])
-        .with_vector_value_count(1)
+        .vectorize(1)
         .build()
         .unwrap()
         .indexed(

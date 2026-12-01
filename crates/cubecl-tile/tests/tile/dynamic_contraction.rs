@@ -123,7 +123,7 @@ fn run(
     let a = launcher
         .arg(x.binding(), dtype)
         .dimensions(&[M, K])
-        .with_vector_value_count(VECTOR)
+        .vectorize(VECTOR)
         .build()
         .unwrap();
     let mut weight = w.binding();
@@ -133,13 +133,13 @@ fn run(
         .arg(weight, dtype)
         .dimensions(&[K, N])
         .in_stride_order()
-        .with_vector_value_count(VECTOR)
+        .vectorize(VECTOR)
         .build()
         .unwrap();
     let c = launcher
         .arg(out.clone().binding(), dtype)
         .dimensions(&[M, N])
-        .with_vector_value_count(1)
+        .vectorize(1)
         .build()
         .unwrap();
 

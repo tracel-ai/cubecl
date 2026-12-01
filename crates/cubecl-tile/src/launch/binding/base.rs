@@ -91,10 +91,10 @@ impl<'a> Arg<'a, Labelled> {
         self
     }
 
-    /// Serve the innermost dimension in lines of `vector_value_count` values: the build declines a
+    /// Serve the innermost dimension in lines of `width` values: the build declines a
     /// width the innermost dimension does not lie contiguous for.
-    pub fn with_vector_value_count(mut self, vector_value_count: usize) -> Self {
-        self.data.vector_value_count = vector_value_count;
+    pub fn vectorize(mut self, width: usize) -> Self {
+        self.data.vector_value_count = width;
         self
     }
 

@@ -3699,7 +3699,7 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
             launcher
                 .arg(handle.binding(), f16_ty)
                 .dimensions(dimensions)
-                .with_vector_value_count(1)
+                .vectorize(1)
                 .build()
                 .unwrap_or_else(|decline| panic!("the operand binds: {decline}"))
                 .arg()

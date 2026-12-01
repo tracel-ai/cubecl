@@ -229,7 +229,7 @@ fn a_launcher_derived_spec_addresses_the_sink() {
     let derived = launcher
         .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
         .dimensions(&[ROW, COL])
-        .with_vector_value_count(1)
+        .vectorize(1)
         .build_spec()
         .unwrap();
     assert_eq!(derived.geometry.shape(), [ROWS, COLS]);
@@ -624,13 +624,13 @@ fn run_masked(erased: Erased) -> HostData {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .with_vector_value_count(2)
+        .vectorize(2)
         .build()
         .unwrap();
     let out = launcher
         .arg(output.clone().binding(), dtype)
         .dimensions(&[ROW, COL])
-        .with_vector_value_count(2)
+        .vectorize(2)
         .build()
         .unwrap();
     let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
@@ -832,7 +832,7 @@ fn a_masked_source_reads_every_line_once() {
         launcher
             .arg(tensor.clone().binding(), dtype)
             .dimensions(&[ROW, COL])
-            .with_vector_value_count(2)
+            .vectorize(2)
             .build()
             .unwrap()
             .arg()

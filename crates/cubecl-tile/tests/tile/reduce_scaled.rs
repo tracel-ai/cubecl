@@ -132,7 +132,7 @@ fn check_reduce_under_scales(registers: bool, blocks: usize, leaf_blocks: usize)
             ],
         ))
         .packed(field)
-        .with_vector_value_count(factor)
+        .vectorize(factor)
         .build()
         .unwrap();
     let s_op = launch

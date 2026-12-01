@@ -2456,7 +2456,7 @@ impl TileOrdered {
                     ]))
                     .build(),
             )
-            .with_vector_value_count(32 / Self::FIELD.size_bits())
+            .vectorize(32 / Self::FIELD.size_bits())
             .build()
             .unwrap()
     }
@@ -2473,7 +2473,7 @@ impl TileOrdered {
         launcher
             .arg(a_t.binding(), elem)
             .dimensions(&[M, KB, KI])
-            .with_vector_value_count(32 / Self::FIELD.size_bits())
+            .vectorize(32 / Self::FIELD.size_bits())
             .build()
             .unwrap()
     }
@@ -2503,7 +2503,7 @@ impl TileOrdered {
             )
             .packed(Self::FIELD);
         match read {
-            Some(values) => b.with_vector_value_count(values),
+            Some(values) => b.vectorize(values),
             None => b,
         }
         .build()
@@ -2538,7 +2538,7 @@ impl TileOrdered {
                 launcher
                     .arg(s_t.binding(), f32::elem_type_native())
                     .gathered(dimensions)
-                    .with_vector_value_count(served)
+                    .vectorize(served)
                     .build()
                     .unwrap()
             }
@@ -2557,7 +2557,7 @@ impl TileOrdered {
                 launcher
                     .arg(s_t.binding(), ue8m0)
                     .gathered(dimensions)
-                    .with_vector_value_count(served)
+                    .vectorize(served)
                     .build()
                     .unwrap()
             }
@@ -2592,7 +2592,7 @@ impl TileOrdered {
                     .arg(binding, u32::elem_type_native())
                     .gathered(dimensions)
                     .packed(Field::of_scale(field))
-                    .with_vector_value_count(served)
+                    .vectorize(served)
                     .build()
                     .unwrap()
             }
@@ -3032,7 +3032,7 @@ fn check_decoded_tile_order_copy(through: CopiedThrough) {
         launcher
             .arg(out.clone().binding(), dtype)
             .dimensions(&[NB, KB, NI, KI])
-            .with_vector_value_count(w.tile)
+            .vectorize(w.tile)
             .build()
             .unwrap()
             .arg(),

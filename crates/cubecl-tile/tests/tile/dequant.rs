@@ -116,7 +116,7 @@ fn a_packed_tensor_decodes_against_its_scales() {
         .arg(w_tensor.clone().binding(), w_tensor.dtype)
         .gathered(split())
         .packed(field)
-        .with_vector_value_count(factor)
+        .vectorize(factor)
         .build()
         .unwrap();
     // Four scales per read: one read covers four blocks of columns, and each of its units is
@@ -124,13 +124,13 @@ fn a_packed_tensor_decodes_against_its_scales() {
     let s_op = launcher
         .arg(s_tensor.binding(), dtype)
         .dimensions(&[ROW, CB])
-        .with_vector_value_count(scale_units)
+        .vectorize(scale_units)
         .build()
         .unwrap();
     let out_op = launcher
         .arg(out.clone().binding(), dtype)
         .gathered(split())
-        .with_vector_value_count(factor)
+        .vectorize(factor)
         .build()
         .unwrap();
 
@@ -257,7 +257,7 @@ fn e2m1_codes_decode_into_e4m3_under_any_scale() {
         .arg(w_tensor.clone().binding(), w_tensor.dtype)
         .gathered(split())
         .packed(QuantValue::E2M1)
-        .with_vector_value_count(CODES_PER_WORD)
+        .vectorize(CODES_PER_WORD)
         .build()
         .unwrap();
     let s_op = launcher
@@ -268,7 +268,7 @@ fn e2m1_codes_decode_into_e4m3_under_any_scale() {
     let out_op = launcher
         .arg(out.clone().binding(), e4m3_type)
         .gathered(split())
-        .with_vector_value_count(CODES_PER_WORD)
+        .vectorize(CODES_PER_WORD)
         .build()
         .unwrap();
     dequantize_into::launch(

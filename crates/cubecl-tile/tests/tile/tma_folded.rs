@@ -72,7 +72,7 @@ fn a_block_split_box_lands_through_a_folded_descriptor() {
     let dst = launcher
         .arg(restated, dtype)
         .dimensions(&[M, KB, KI])
-        .with_vector_value_count(1)
+        .vectorize(1)
         .build()
         .unwrap();
     // The descriptor reads the matrix as one of a batch, `[1, rows, k]`, a box of the cube's rows
