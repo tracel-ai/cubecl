@@ -1964,49 +1964,29 @@ fn rows_of_nth(positions: &ElementPositions, lanes: usize, nth: usize) -> Vec<us
 mod tests {
     use super::*;
     use cubecl::ir::{CoordinatePart, ElementIndex};
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
 
-    /// Read as laid, a `B` reads each row where it lies.
-    #[test]
-    fn rows_read_as_laid_are_the_rows_themselves() {
-        for row in [0u32, 5, 37] {
-            assert_eq!(key_row::harness::<TestRuntime>(row, KeyOrder::AsLaid), row);
-        }
-    }
+    check!(name = rows_read_as_laid_are_the_rows_themselves, key_row,
+        comptime(keys in [KeyOrder::AsLaid]),
+        row in 0..64u32,
+        oracle = row);
 
-    /// Under a run of 8-bit accumulators, each `k` of a 16-wide half reads the accumulator column
-    /// the `A` holds there: `k = group · 4 + parity · 2 + cell` reads `parity · 8 + group · 2 +
-    /// cell`.
-    #[test]
-    fn a_run_of_accumulators_reads_the_column_its_a_holds() {
-        let want = [0u32, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15];
-        let got: Vec<u32> = (0..16u32)
-            .map(|row| key_row::harness::<TestRuntime>(row, KeyOrder::AccumulatorRun))
-            .collect();
-        assert_eq!(got, want);
-    }
+    // Under a run of 8-bit accumulators, each `k` of a 16-wide half reads the accumulator column
+    // the `A` holds there: `k = group · 4 + parity · 2 + cell` reads `parity · 8 + group · 2 +
+    // cell`, within the half's own base.
+    check!(name = a_run_of_accumulators_reads_the_column_its_a_holds, key_row,
+        comptime(keys in [KeyOrder::AccumulatorRun]),
+        row in 0..64u32,
+        oracle = row / 16 * 16 + (row % 16 / 2 % 2) * 8 + (row % 16 / 4) * 2 + row % 2);
 
-    /// Past the first half, a run's rows keep their half's base.
-    #[test]
-    fn a_run_of_accumulators_keeps_the_half_it_reads_in() {
-        assert_eq!(
-            key_row::harness::<TestRuntime>(18, KeyOrder::AccumulatorRun),
-            24
-        );
-    }
-
-    /// A cell lies its row's stride on from the window's first cell, then its column on.
-    #[test]
-    fn a_strided_cell_lies_rows_of_stride_then_its_column_on() {
-        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, false), 35);
-    }
-
-    /// In a window holding the fragment transposed, the cell's column counts the window's rows.
-    #[test]
-    fn a_transposed_strided_cell_steps_rows_by_its_column() {
-        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true), 50);
-    }
+    // The window's rows lie `stride` apart, the fragment's row and column swapped where the
+    // window holds it transposed.
+    check!(name = a_strided_cell_is_its_row_and_column_among_rows_of_a_stride, strided_cell,
+        comptime(transposed in [false, true]),
+        row in 0..16u32,
+        col in 0..16u32,
+        stride in [16u32, 20, 32],
+        holds = |cell| (cell / stride, cell % stride)
+            == if transposed { (col, row) } else { (row, col) });
 
     /// Two rows per lane group of 16, as RDNA3's accumulator: row `2 · nth + lane / 16`.
     fn two_lane_groups() -> ElementPositions {

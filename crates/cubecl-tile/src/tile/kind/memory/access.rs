@@ -1601,43 +1601,15 @@ fn zeroed_along(
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
 
-    /// A numerator past a multiple of the divisor moves by the quotient and leaves the remainder as
-    /// the phase, which the receptive field then reaches from.
-    #[test]
-    fn a_divided_axis_keeps_the_remainder_as_its_phase() {
-        let descent = divided_descent::harness::<TestRuntime>(7, 5, 3);
-        let want = AxisDescent {
-            moved: 2,
-            residue: 1,
-            span: 3,
-        };
-        assert_eq!(descent, want);
-    }
-
-    /// A numerator on a multiple of the divisor leaves no phase, and a field of nothing spans one.
-    #[test]
-    fn a_divided_axis_on_a_multiple_leaves_no_phase() {
-        let descent = divided_descent::harness::<TestRuntime>(6, 0, 3);
-        let want = AxisDescent {
-            moved: 2,
-            residue: 0,
-            span: 1,
-        };
-        assert_eq!(descent, want);
-    }
-
-    /// A divisor of one moves the whole numerator and reaches one past the field.
-    #[test]
-    fn a_divisor_of_one_moves_the_whole_numerator() {
-        let descent = divided_descent::harness::<TestRuntime>(5, 4, 1);
-        let want = AxisDescent {
-            moved: 5,
-            residue: 0,
-            span: 5,
-        };
-        assert_eq!(descent, want);
-    }
+    // The move and the phase split the numerator by the divisor; the span counts the multiples
+    // of the divisor the field reaches from the phase, the phase's own included.
+    check!(name = a_divided_axis_moves_by_the_quotient_and_keeps_the_remainder_as_its_phase,
+        divided_descent,
+        numerator in 0..24u32,
+        field in [0u32, 1, 4, 5, 9],
+        divisor in 1..7u32,
+        holds = |AxisDescent { moved, residue, span }| moved * divisor + residue == numerator
+            && residue < divisor
+            && span as usize == (0..=field + residue).filter(|at| at % divisor == 0).count());
 }

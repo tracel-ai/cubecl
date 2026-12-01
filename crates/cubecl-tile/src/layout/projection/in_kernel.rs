@@ -607,8 +607,6 @@ impl Layout for ProjectionInKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
 
     const A: Dimension = Dimension(0);
     const B: Dimension = Dimension(1);
@@ -642,18 +640,12 @@ mod tests {
         map.advance(&map.anchor(from, &walk), &counts, &walk)[1]
     }
 
-    /// A step taken past the floor lands where the map does, its coefficient read in lines:
-    /// `⌊(8a + 3b)/2⌋` with `a`'s eight values four lines, `⌊(4a + 3b)/2⌋`.
-    #[test]
-    fn anchor_and_advance_agree_on_an_innermost_divided_axis() {
-        for unit in [1, 2] {
-            for (a, b, count) in
-                (0..3).flat_map(|a| (0..4).flat_map(move |b| (0..3).map(move |n| (a, b, n))))
-            {
-                let walked = walked_on_a_divided_axis::harness::<TestRuntime>(a, b, count, unit);
-                let landed = (4 * (a + count * unit as u32) + 3 * b) / 2;
-                assert_eq!(walked, landed, "a {a}, b {b}, {count} counts of {unit}");
-            }
-        }
-    }
+    // A step taken past the floor lands where the map does, its coefficient read in lines:
+    // `⌊(8a + 3b)/2⌋` with `a`'s eight values four lines, `⌊(4a + 3b)/2⌋`.
+    check!(name = anchor_and_advance_agree_on_an_innermost_divided_axis, walked_on_a_divided_axis,
+        comptime(unit in [1usize, 2]),
+        a in 0..3u32,
+        b in 0..4u32,
+        count in 0..3u32,
+        oracle = (4 * (a + count * unit as u32) + 3 * b) / 2);
 }

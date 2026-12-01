@@ -513,29 +513,12 @@ fn scratch_line(line: usize, #[comptime] lines_per_row: usize) -> ScratchLine {
 #[cfg(test)]
 mod scratch_line_tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
 
-    /// The first line of a row starts it.
-    #[test]
-    fn a_rows_first_line_starts_it() {
-        let at = scratch_line::harness::<TestRuntime>(8, 4);
-        assert_eq!(at, ScratchLine { row: 2, in_row: 0 });
-    }
-
-    /// The last line of a row ends it, one before the next row's first.
-    #[test]
-    fn a_rows_last_line_ends_it() {
-        let at = scratch_line::harness::<TestRuntime>(7, 4);
-        assert_eq!(at, ScratchLine { row: 1, in_row: 3 });
-    }
-
-    /// Rows of one line each are the lines themselves.
-    #[test]
-    fn rows_of_one_line_are_the_lines() {
-        let at = scratch_line::harness::<TestRuntime>(5, 1);
-        assert_eq!(at, ScratchLine { row: 5, in_row: 0 });
-    }
+    check!(name = a_line_is_its_row_and_place_among_rows_of_lines, scratch_line,
+        comptime(lines_per_row in [1usize, 4, 8]),
+        line in 0..40usize,
+        holds = |ScratchLine { row, in_row }| in_row < lines_per_row as u32
+            && row as usize * lines_per_row + in_row as usize == line);
 }
 
 #[cfg(test)]

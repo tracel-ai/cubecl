@@ -279,30 +279,11 @@ fn insert_fields<W: Size, NF: Size>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
 
-    /// A line narrower than a word sits up the word by the bits of the fields before it.
-    #[test]
-    fn a_line_inside_a_word_sits_up_it() {
-        // Lines of two 4-bit fields, eight to a word: line 3 starts at field 6.
-        let start = line_start::harness::<TestRuntime>(3, 2, 8, 4);
-        let want = LineStart {
-            along: 6,
-            shift_bits: 24,
-        };
-        assert_eq!(start, want);
-    }
-
-    /// A line of whole words starts at the bottom of its first word.
-    #[test]
-    fn a_line_of_whole_words_starts_at_a_words_bottom() {
-        // Lines of sixteen 4-bit fields, two words each: line 2 starts at field 32.
-        let start = line_start::harness::<TestRuntime>(2, 16, 8, 4);
-        let want = LineStart {
-            along: 32,
-            shift_bits: 0,
-        };
-        assert_eq!(start, want);
-    }
+    // The start is the line's first field, `shift_bits` its bit position within its word.
+    check!(name = a_line_starts_at_its_first_field_and_its_bit_within_the_word, line_start,
+        comptime(width in [1usize, 2, 16], per_word in [4u32, 8], bits in [32 / per_word]),
+        line in 0..9usize,
+        holds = |LineStart { along, shift_bits }| along as usize == line * width
+            && shift_bits as usize == line * width * bits as usize % (per_word * bits) as usize);
 }

@@ -1286,9 +1286,7 @@ fn bounce_where_lands<A: Numeric, O: Numeric>(acc: &Tile, dest: &Tile, lands: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
-    use cubecl_runtime::TestRuntime;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -1333,13 +1331,8 @@ mod tests {
         assert_eq!(windows(levels), 2);
     }
 
-    #[test]
-    fn the_first_lane_of_the_first_line_lies_at_zero() {
-        assert_eq!(line_cell::harness::<TestRuntime>(0, 4, 0), 0);
-    }
-
-    #[test]
-    fn a_lane_lies_after_the_lines_before_it() {
-        assert_eq!(line_cell::harness::<TestRuntime>(3, 4, 1), 13);
-    }
+    check!(name = a_cell_is_its_line_and_lane_among_lines_of_a_width, line_cell,
+        comptime(width in [1usize, 4, 8], lane in 0..width),
+        line in 0..8usize,
+        holds = |cell| (cell / width, cell % width) == (line, lane));
 }

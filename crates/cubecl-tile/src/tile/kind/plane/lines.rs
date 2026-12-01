@@ -450,19 +450,10 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    /// The first values of a line fill the fields of its first word in turn.
-    #[test]
-    fn the_first_values_fill_the_first_word() {
-        let place = word_field::harness::<TestRuntime>(3, 4);
-        assert_eq!(place, WordField { word: 0, field: 3 });
-    }
-
-    /// A value past a whole word starts the next word's fields.
-    #[test]
-    fn a_value_past_a_word_starts_the_next() {
-        let place = word_field::harness::<TestRuntime>(9, 4);
-        assert_eq!(place, WordField { word: 2, field: 1 });
-    }
+    check!(name = a_value_is_its_word_and_field_among_words_of_fields, word_field,
+        comptime(per_word in [1u32, 4, 8]),
+        position in 0..40u32,
+        holds = |WordField { word, field }| field < per_word && word * per_word + field == position);
 
     /// The window's origin and the coordinates add up along each dimension but the line's.
     #[test]
@@ -483,12 +474,5 @@ mod tests {
             box_line::harness::<TestRuntime>(vec![3], vec![4], vec![0], 1),
             0
         );
-    }
-
-    /// A word of one field holds one value, which fills it whole.
-    #[test]
-    fn a_word_of_one_field_holds_one_value() {
-        let place = word_field::harness::<TestRuntime>(6, 1);
-        assert_eq!(place, WordField { word: 6, field: 0 });
     }
 }

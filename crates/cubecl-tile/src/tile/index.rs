@@ -629,22 +629,10 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    #[test]
-    fn a_position_among_the_positions_is_kept() {
-        assert_eq!(clamped_position::harness::<TestRuntime>(0, 5), 0);
-        assert_eq!(clamped_position::harness::<TestRuntime>(4, 5), 4);
-    }
-
-    #[test]
-    fn a_position_past_the_positions_lands_on_the_last() {
-        assert_eq!(clamped_position::harness::<TestRuntime>(5, 5), 4);
-        assert_eq!(clamped_position::harness::<TestRuntime>(9, 5), 4);
-    }
-
-    #[test]
-    fn no_positions_land_on_the_first() {
-        assert_eq!(clamped_position::harness::<TestRuntime>(3, 0), 0);
-    }
+    check!(name = a_position_lands_among_the_positions_or_on_the_last, clamped_position,
+        at in (0..12).chain([u32::MAX]),
+        len in 0..12u32,
+        oracle = if at < len { at } else { len.saturating_sub(1) });
 
     #[test]
     fn a_run_starts_at_the_entry_one_stride_before_its_end() {

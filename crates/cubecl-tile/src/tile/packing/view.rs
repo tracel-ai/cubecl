@@ -712,7 +712,7 @@ mod tests {
     ];
 
     check!(name = f16_bits_decode_to_f32, f16_bits_to_f32,
-        bits in 0..=0xFFFFu32,
+        bits in (0..=0xFFFFu32).chain([0xFFFF_3C00, 0x1_0000, u32::MAX]),
         oracle = half::f16::from_bits(bits as u16).to_f32());
 
     check!(name = f32_bits_encode_to_f16, f32_bits_to_f16,
@@ -820,11 +820,6 @@ mod tests {
             .iter()
             .map(|&code| filled ^ (filler ^ code) << (slot * bits))
             .collect()
-    }
-
-    #[test]
-    fn bits_above_an_f16_are_ignored() {
-        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xFFFF_3C00), 1.0);
     }
 
     #[test]
