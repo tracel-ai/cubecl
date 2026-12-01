@@ -203,6 +203,19 @@ impl Driver for Hip {
         Ok(checked("hipMemcpyDtoDAsync", status)?)
     }
 
+    unsafe fn fill_on_device(
+        target: &GpuResource,
+        byte: u8,
+        queue: <Stream as DeviceStream>::Signal,
+    ) -> Result<(), IoError> {
+        // SAFETY: the caller guarantees a live device allocation left alone
+        // until the work enqueued after the fill.
+        let status = unsafe {
+            cubecl_hip_sys::hipMemsetD8Async(target.ptr, byte, target.size as usize, queue)
+        };
+        Ok(checked("hipMemsetD8Async", status)?)
+    }
+
     fn launch(
         ctx: &mut HipContext,
         stream: &mut Stream,

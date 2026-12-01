@@ -52,6 +52,8 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
     config.environment.records.level = env_parsed("CUBECL_ENVIRONMENT_RECORDS", record_level)
         .unwrap_or(config.environment.records.level);
 
+    config.memory.fill_byte = env_parsed("CUBECL_MEMORY_FILL", fill_byte).or(config.memory.fill_byte);
+
     config.transport.device =
         env_variant("CUBECL_DEVICE_TRANSPORT").unwrap_or(config.transport.device);
 
@@ -110,6 +112,14 @@ fn autotune_level(value: &str) -> Option<AutotuneLevel> {
         "extensive" | "2" => Some(AutotuneLevel::Extensive),
         "full" | "3" => Some(AutotuneLevel::Full),
         _ => None,
+    }
+}
+
+/// The byte `CUBECL_MEMORY_FILL` names, in decimal or as `0x` hexadecimal.
+fn fill_byte(value: &str) -> Option<u8> {
+    match value.strip_prefix("0x") {
+        Some(hex) => u8::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
     }
 }
 
@@ -289,6 +299,16 @@ mod tests {
     #[test]
     fn an_unknown_autotune_level_is_none() {
         assert!(autotune_level("fast").is_none());
+    }
+
+    #[test]
+    fn a_fill_byte_is_named_in_hexadecimal() {
+        assert_eq!(fill_byte("0xff"), Some(0xFF));
+    }
+
+    #[test]
+    fn a_fill_byte_is_named_in_decimal() {
+        assert_eq!(fill_byte("127"), Some(0x7F));
     }
 
     #[test]

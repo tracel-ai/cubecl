@@ -14,6 +14,15 @@ pub struct MemoryConfig {
     /// How the persistent pool chooses what it serves, `enabled` unless configured.
     #[serde(default)]
     pub persistent_memory: PersistentMemory,
+    /// A diagnostic: the byte every device allocation is filled with when a
+    /// buffer is handed out, new or reused, before any work writes it. A
+    /// kernel whose output depends on memory it never wrote then reads this
+    /// byte, which makes the bug deterministic (`0xFF` is a NaN in every float
+    /// format). `None`, the default, leaves allocations as the pool hands
+    /// them out. Allocations made while a graph capture is active are not
+    /// filled.
+    #[serde(default)]
+    pub fill_byte: Option<u8>,
 }
 
 /// Which allocations the persistent pool serves.

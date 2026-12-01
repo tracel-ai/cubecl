@@ -336,12 +336,34 @@ impl<'a, D: Driver> Command<'a, D> {
         // command: the graph it seals into writes the buffer on every replay, in stream order.
         let binding = memory.to_binding();
         self.bind(reserved, memory);
+        self.fill_when_configured(&binding)?;
         let current = self.streams.current;
         self.streams
             .current()
             .capturing()
             .allocated(current, size, binding, placement);
         Ok(())
+    }
+
+    /// Fill the allocation `binding` names with the configured
+    /// [`fill_byte`](crate::memory_management::MemoryManagement::fill_byte), on the current stream,
+    /// unless a graph capture is active: a planning run leaves its memory
+    /// unmapped, and a recording would replay the fill.
+    fn fill_when_configured(&mut self, binding: &ManagedMemoryBinding) -> Result<(), IoError> {
+        let stream = self.streams.current();
+        let Some(byte) = stream.device_memory().fill_byte() else {
+            return Ok(());
+        };
+        if stream.capturing().is_active() {
+            return Ok(());
+        }
+        let resource = stream
+            .device_memory()
+            .get_resource(binding.clone(), None, None)?;
+        let queue = stream.signal();
+        // SAFETY: the allocation was just bound, so nothing reads or writes it
+        // before the work enqueued after this fill on the same stream.
+        unsafe { D::fill_on_device(&resource, byte, queue) }
     }
 
     /// Release what the current stream's storage deferred.

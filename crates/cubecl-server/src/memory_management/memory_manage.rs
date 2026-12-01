@@ -87,6 +87,8 @@ pub enum Cleanup {
 /// [`PageUpdate::AddOnly`].
 pub struct MemoryManagement<Storage> {
     reserver: MemoryReserver<Storage>,
+    /// The configured [`fill_byte`](crate::config::memory::MemoryConfig::fill_byte).
+    fill_byte: Option<u8>,
 }
 
 impl<Storage: StorageAllocator> MemoryManagement<Storage> {
@@ -101,7 +103,14 @@ impl<Storage: StorageAllocator> MemoryManagement<Storage> {
     ) -> Self {
         Self {
             reserver: MemoryReserver::new(storage, properties, config, logger, options),
+            fill_byte: CubeClRuntimeConfig::get().memory.fill_byte,
         }
+    }
+
+    /// The byte every allocation handed out is filled with before its first
+    /// use, when the diagnostic is configured.
+    pub fn fill_byte(&self) -> Option<u8> {
+        self.fill_byte
     }
 
     /// Open or close an allocation window.

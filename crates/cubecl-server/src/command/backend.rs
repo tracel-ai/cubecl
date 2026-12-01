@@ -205,6 +205,28 @@ pub trait Driver: Sized {
         queue: <Self::Stream as DeviceStream>::Signal,
     ) -> Result<(), IoError>;
 
+    /// Enqueue a fill of every byte of `target` with `byte` on `queue`: the
+    /// diagnostic that hands out allocations holding a known pattern.
+    ///
+    /// Nothing by default: a backend that does not implement it hands out
+    /// allocations as its pools hold them.
+    ///
+    /// # Safety
+    ///
+    /// `target` is a live device allocation nothing else reads or writes
+    /// until the work enqueued on `queue` after this fill.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to fill.
+    unsafe fn fill_on_device(
+        _target: &DeviceResource<Self>,
+        _byte: u8,
+        _queue: <Self::Stream as DeviceStream>::Signal,
+    ) -> Result<(), IoError> {
+        Ok(())
+    }
+
     /// Wait for device work enqueued outside the command's streams, such as
     /// CUDA's collectives and transfers on streams of their own, before a
     /// relocation moves the allocations that work may still read or write.
