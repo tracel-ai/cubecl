@@ -530,7 +530,7 @@ impl<E: Float> OnlineSoftmaxState<E> {
         let room = E::new(comptime!(headroom as f64 * LN_2));
         #[unroll]
         for i in 0..slices {
-            followed[i] = match comptime!(headroom) {
+            followed[i] = match headroom {
                 0 => max[i],
                 _ => max_past_headroom::<E>(max[i], self.max[i], room),
             };
