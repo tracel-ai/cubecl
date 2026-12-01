@@ -65,7 +65,7 @@ mod atomic_sink {
         values: &<Tensor<Atomic<E>> as CubeType>::ExpandType,
         width: usize,
     ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(AtomicAccumulator::<E> {
+        ErasedTensorExpand::new(AtomicErasedTensorOperationsExpand::<E> {
             values: ExpandTypeClone::clone_unchecked(values),
             width,
         })
@@ -73,7 +73,7 @@ mod atomic_sink {
 }
 
 /// A write-only backing that accumulates into an `Atomic<E>` buffer in lines of `width`.
-struct AtomicAccumulator<E: Numeric> {
+struct AtomicErasedTensorOperationsExpand<E: Numeric> {
     values: <Tensor<Atomic<E>> as CubeType>::ExpandType,
     width: usize,
 }
@@ -82,7 +82,7 @@ struct AtomicAccumulator<E: Numeric> {
 // expands and read nowhere after.
 define_size!(Line);
 
-impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulator<E> {
+impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicErasedTensorOperationsExpand<E> {
     fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
         self.width
     }
@@ -106,7 +106,7 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulator<E> {
     }
 }
 
-impl<E: Numeric> WritesLines<E> for AtomicAccumulator<E> {}
+impl<E: Numeric> WritesLines<E> for AtomicErasedTensorOperationsExpand<E> {}
 
 /// Accumulate one line into the buffer, at the line's own offset: one add of the whole line where
 /// the device adds a vector of `E` atomically at that width, `N` scalar adds otherwise.

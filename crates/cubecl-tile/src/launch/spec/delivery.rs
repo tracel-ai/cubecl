@@ -172,10 +172,9 @@ impl Delivery {
     }
 
     /// Whether this delivery fills a stage from an operand whose edge reads as `boundary` says: an
-    /// engine moving memory to memory fills past the edge with zero, never a monoid's identity
-    /// but the sum's, which is zero.
+    /// engine moving memory to memory fills past the edge with zero, never a monoid's identity.
     pub(crate) fn reads_edge(self, boundary: Boundary) -> Result<(), Decline> {
-        match (self.route(), boundary.normalized()) {
+        match (self.route(), boundary) {
             (Route::MemoryToMemory, Boundary::Identity(_)) => {
                 Err(Decline::IdentityEdgePastDelivery(self))
             }

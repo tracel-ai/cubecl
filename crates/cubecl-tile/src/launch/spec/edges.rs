@@ -18,11 +18,25 @@ impl Edges<'_> {
     /// Whether a launch can serve these edges, as
     /// [`TileSpec::servable`](crate::TileSpec) states it.
     pub fn servability(&self) -> Result<(), Decline> {
+        // A plain value's sum identity is zero; a packed word's past-edge fill decodes as code
+        // 0, which need not be the value 0, so it keeps the identity it states.
+        let plain = matches!(self.packing, Packing::Plain);
+        let read = |boundary: Boundary| {
+            if plain {
+                boundary.normalized()
+            } else {
+                boundary
+            }
+        };
         for &boundary in self.modes.iter().flatten() {
-            self.delivery.reads_edge(boundary)?;
+            self.delivery.reads_edge(read(boundary))?;
         }
-        if !matches!(self.packing, Packing::Plain) && Boundary::edge_identity(self.modes).is_some()
-        {
+        let identity = self
+            .modes
+            .iter()
+            .flatten()
+            .any(|boundary| matches!(boundary, Boundary::Identity(_)));
+        if !plain && identity {
             return Err(Decline::IdentityEdgeOfPackedValues);
         }
         // A masked read fills every position past an edge with one value: zero is the sum's
@@ -131,9 +145,10 @@ mod tests {
         );
     }
 
-    /// The sum's identity reads zero, so packed values read it as they read a zero edge.
+    /// A packed word's past-edge fill decodes as code 0, which an index field reads as a table's
+    /// first entry, not zero: packed values read no identity, the sum's included.
     #[test]
-    fn packed_values_read_a_sum_identity_edge() {
+    fn packed_values_read_no_sum_identity_edge() {
         let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
         let packed = Edges {
             packing: Packing::Packed {
@@ -141,7 +156,10 @@ mod tests {
             },
             ..edges(&modes)
         };
-        assert_eq!(packed.servability(), Ok(()));
+        assert_eq!(
+            packed.servability(),
+            Err(Decline::IdentityEdgeOfPackedValues)
+        );
     }
 
     /// The sum's identity reads zero, so a delivery moving memory to memory fills it.

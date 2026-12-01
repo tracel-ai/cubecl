@@ -1403,8 +1403,8 @@ impl Boundary {
     }
 
     /// The one spelling of the fill this boundary reads past the edge: the sum's identity is zero,
-    /// so [`Identity`](Boundary::Identity) of the sum reads as [`Zero`](Boundary::Zero), and is
-    /// served wherever `Zero` is; every other boundary as itself.
+    /// so [`Identity`](Boundary::Identity) of the sum reads as [`Zero`](Boundary::Zero) over plain
+    /// values; every other boundary as itself.
     pub(crate) fn normalized(self) -> Boundary {
         match self {
             Boundary::Identity(Monoid::Sum) => Boundary::Zero,
