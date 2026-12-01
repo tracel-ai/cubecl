@@ -14,6 +14,26 @@ use crate::*;
 /// Bytes one row of an `ldmatrix` 8×8 matrix holds, which one unit addresses.
 pub const LDMATRIX_ROW_BYTES: usize = 16;
 
+/// The row of an 8×8 matrix one unit of an `ldmatrix` addresses.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LdmatrixLane {
+    /// Which of the instruction's matrices the row is of.
+    pub matrix: u32,
+    /// The row within that matrix.
+    pub row: u32,
+}
+
+/// The row unit `unit` addresses of an `ldmatrix` reading `matrices` matrices: row `unit % 8` of
+/// matrix `unit / 8`, wrapping onto the matrices where the plane has more units than they rows.
+#[cube(harness)]
+pub fn ldmatrix_lane(unit: u32, #[comptime] matrices: u32) -> LdmatrixLane {
+    let row = unit % 8;
+    LdmatrixLane {
+        matrix: unit / 8 % matrices,
+        row,
+    }
+}
+
 /// `ldmatrix` load: each unit hands the instruction the address of one 16-byte row of one of the
 /// fragment's 8×8 matrices, and the instruction hands every unit its cells. Unit `l` addresses
 /// row `l % 8` of matrix `l / 8`, and the matrices lie where the fragment's registers do
@@ -34,11 +54,14 @@ pub fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: N
     src: &Tile,
     fragment: &mut Array<Vector<T, N>>,
     def: &MmaDefinition<A, B, CD>,
-    #[comptime] ident: MatrixIdent,
-    #[comptime] layout: MatrixLayout,
-    #[comptime] edges: (usize, usize),
-    #[comptime] k_offset: usize,
+    #[comptime] window: FragmentWindow,
 ) {
+    let FragmentWindow {
+        ident,
+        layout,
+        edges,
+        k_offset,
+    } = window;
     let width = src.vector_size();
     let elem_size = T::size().comptime();
     let row_cells = comptime!(LDMATRIX_ROW_BYTES / elem_size);
@@ -52,14 +75,12 @@ pub fn load_ldmatrix<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: N
     // Whether the instruction transposes each 8×8 matrix on its way to the registers.
     let instruction_transposes = comptime!(vector_layout != layout);
     // Units address a matrix eight at a time, wrapping where the fragment holds fewer than four.
-    let unit = UNIT_POS_PLANE;
-    let row_in_matrix = unit % 8;
-    let nth_matrix = unit / 8 % comptime!(num_regs as u32);
-    let (row, col) = def.position_of_nth(0, nth_matrix * comptime!(vector_size as u32), ident);
+    let lane = ldmatrix_lane(UNIT_POS_PLANE, comptime!(num_regs as u32));
+    let (row, col) = def.position_of_nth(0, lane.matrix * comptime!(vector_size as u32), ident);
     // The step this fragment loads, where the window is several instructions deep.
     let (row, col) = along_k(row, col, ident, k_offset);
     let (line_row, cell) = window_cell(row, col, col_major_window);
-    let line_row = line_row + row_in_matrix;
+    let line_row = line_row + lane.row;
     let row_slice = view.line_slice(
         (line_row, cell / comptime!(width as u32)),
         (
@@ -169,15 +190,13 @@ pub fn load_ldmatrix_pair<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, 
     let vector_size = def.vector_size(ident);
     let vector_layout = def.vector_layout(ident);
     let instruction_transposes = comptime!(vector_layout != layout);
-    let unit = UNIT_POS_PLANE;
-    let row_in_matrix = unit % 8;
-    let matrix = unit / 8 % comptime!(2 * num_regs as u32);
+    let lane = ldmatrix_lane(UNIT_POS_PLANE, comptime!(2 * num_regs as u32));
     // The fragment the unit's matrix is of, and which of that fragment's matrices it is.
-    let fragment = matrix / comptime!(num_regs as u32);
-    let nth_matrix = matrix % comptime!(num_regs as u32);
+    let fragment = lane.matrix / comptime!(num_regs as u32);
+    let nth_matrix = lane.matrix % comptime!(num_regs as u32);
     let (row, col) = def.position_of_nth(0, nth_matrix * comptime!(vector_size as u32), ident);
     let (line_row, cell) = window_cell(row, col, col_major_window);
-    let line_row = line_row + row_in_matrix;
+    let line_row = line_row + lane.row;
     // The second fragment lies one fragment on along the pair's edge.
     let (line_row, cell) = match along {
         PairAxis::Rows => (line_row + fragment * comptime!(frag_rows as u32), cell),
@@ -256,5 +275,35 @@ pub fn along_k(
         MatrixIdent::A => (row, col + comptime!(k_offset as u32)),
         MatrixIdent::B => (row + comptime!(k_offset as u32), col),
         MatrixIdent::Accumulator => (row, col),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Unit `l` addresses row `l % 8` of matrix `l / 8`.
+    #[test]
+    fn a_unit_addresses_its_row_of_its_matrix() {
+        let lane = ldmatrix_lane::harness::<TestRuntime>(13, 4);
+        assert_eq!(lane, LdmatrixLane { matrix: 1, row: 5 });
+    }
+
+    /// The plane's last unit addresses the last row of the fourth matrix.
+    #[test]
+    fn the_last_unit_addresses_the_last_row_of_four_matrices() {
+        let lane = ldmatrix_lane::harness::<TestRuntime>(31, 4);
+        assert_eq!(lane, LdmatrixLane { matrix: 3, row: 7 });
+    }
+
+    /// Past the instruction's matrices, units wrap onto them.
+    #[test]
+    fn units_past_the_matrices_wrap_onto_them() {
+        let two = ldmatrix_lane::harness::<TestRuntime>(17, 2);
+        assert_eq!(two, LdmatrixLane { matrix: 0, row: 1 });
+        let one = ldmatrix_lane::harness::<TestRuntime>(31, 1);
+        assert_eq!(one, LdmatrixLane { matrix: 0, row: 7 });
     }
 }

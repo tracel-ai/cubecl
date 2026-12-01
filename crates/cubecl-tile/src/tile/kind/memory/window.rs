@@ -10,14 +10,18 @@ use crate::*;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Window {
+    /// Where the window starts, one coordinate per axis, read by the axis's position.
     pub origin: Coords<i32>,
+    /// The window's extent, one per axis, read by the axis's position.
     pub extent: Coords<u32>,
     /// Absolute logical extent; `is_in_bounds` clips against it, while `shape()` stays `extent`.
+    /// Read by the axis's position.
     pub bound: Coords<u32>,
     /// Whether the origin can be negative.
     #[cube(comptime)]
     pub signed: bool,
     /// Per-axis boundary handling; `None` (or an empty list) means in bounds by construction.
+    /// Read by the axis's position.
     #[cube(comptime)]
     pub boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
@@ -64,7 +68,7 @@ impl Window {
                     .flatten()
                     .is_some_and(Boundary::masks)
             ) {
-                valid = valid & self.axis_in_bounds(pos[i], i);
+                valid &= self.axis_in_bounds(pos[i], i);
             }
         }
         valid
@@ -83,7 +87,7 @@ impl Window {
             if comptime!(self.boundaries.get(i).copied().flatten() != Some(Boundary::Clamp)) {
                 // Branchless, as each axis's comparison is cheaper than a branch: this runs per
                 // cell of every checked read and write.
-                valid = valid & self.lands(pos[i], i);
+                valid &= self.lands(pos[i], i);
             }
         }
         valid
@@ -163,17 +167,18 @@ impl Window {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct SourceWindow {
-    /// The source window's origin.
+    /// The source window's origin, read by the axis's position.
     pub origin: Coords<i32>,
-    /// The source buffer's logical extent.
+    /// The source buffer's logical extent, read by the axis's position.
     pub bound: Coords<u32>,
-    /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
+    /// Per physical axis, what a stage coordinate is multiplied by to land on the source, read
+    /// by the axis's position.
     #[cube(comptime)]
     pub steps: SmallVec<[usize; MAX_RANK]>,
     /// Whether the source origin can be negative.
     #[cube(comptime)]
     pub signed: bool,
-    /// The source's per-axis boundary handling.
+    /// The source's per-axis boundary handling, read by the axis's position.
     #[cube(comptime)]
     pub boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }

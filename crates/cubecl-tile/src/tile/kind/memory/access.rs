@@ -763,7 +763,7 @@ pub fn at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
 #[cube]
 fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
     let rank = comptime!(this.projection().physical_rank());
-    let (origin, extent, advances, map) = direct_descent(this, step, space);
+    let descent = direct_descent(this, step, space);
     // The window's extent along each axis in loads where the level fixes it: the edges
     // `direct_descent` cut.
     let edges = comptime!(level_edges(
@@ -774,47 +774,53 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
         rank,
     ));
     let paged = comptime!(this.layout().paging.is_some());
-    let cut = comptime!(level_cut(edges, paged, &step.level, space, rank));
-    descended_to(this, step, space, origin, extent, advances, map, cut)
+    let cut = comptime!(level_cut(
+        edges,
+        paged,
+        &step.level,
+        &step.space,
+        space,
+        rank
+    ));
+    descended_to(this, step, space, descent, cut)
 }
 
 /// [`at`](Memory::at) under a gathering mapping.
 #[cube]
 fn gathered_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
-    let (origin, extent, advances, map) = gathered_descent(this, step);
+    let descent = gathered_descent(this, step);
     let cut = comptime!(shifted_cut_unless_paged(this.layout().paging.is_some()));
-    descended_to(this, step, space, origin, extent, advances, map, cut)
+    descended_to(this, step, space, descent, cut)
 }
 
-/// This store one level down, at the tile `step` names: its window at `origin`, `extent` wide,
-/// its start moved by `advances` along each axis, cut from this one as `cut` says.
+/// This store one level down, at the tile `step` names, moved by `descent`, cut from this one as
+/// `cut` says.
 #[cube]
 fn descended_to(
     this: &Memory,
     step: &Step,
     #[comptime] space: &Space,
-    origin: Coords<i32>,
-    extent: Coords<u32>,
-    advances: Coords<u32>,
-    map: RuntimeMap,
+    descent: WindowDescent,
     #[comptime] cut: WindowCut,
 ) -> Memory {
     let rank = comptime!(this.projection().physical_rank());
-    let start = this
-        .window_start()
-        .plus(advances.sum(comptime!((0..rank).collect::<Vec<_>>())));
+    let start = this.window_start().plus(
+        descent
+            .advances
+            .sum(comptime!((0..rank).collect::<Vec<_>>())),
+    );
     moved_to(
         this,
         Window::new(
-            origin,
-            extent,
+            descent.origin,
+            descent.extent,
             this.window().bound.clone(),
             comptime!(this.window().signed),
             comptime!(this.window().boundaries.clone()),
         ),
         comptime!(cut),
         start,
-        map,
+        descent.map,
         // No longer covers the buffer, so no straight-through fill.
         comptime!(Access {
             whole: false,
@@ -830,14 +836,35 @@ fn descended_to(
     )
 }
 
+/// A window one level down: where it lies, how far its start moves, and the map it reads through.
+#[derive(CubeType, Clone)]
+pub struct WindowDescent {
+    /// The window's origin along each physical axis, read by the axis's position.
+    pub origin: Coords<i32>,
+    /// The window's extent along each physical axis, read by the axis's position.
+    pub extent: Coords<u32>,
+    /// The lines the window's start moves along each physical axis, read by the axis's position
+    /// and summed into its new start.
+    pub advances: Coords<u32>,
+    /// The runtime map the window reads through.
+    pub map: RuntimeMap,
+}
+
+/// One physical axis of a window one level down under the direct mapping.
+#[derive(CubeType, Clone)]
+pub struct AxisCut {
+    /// The window's origin along the axis.
+    pub origin: i32,
+    /// The window's extent along the axis, in loads where the level cuts it.
+    pub extent_loads: u32,
+    /// The lines the window's start moves along the axis.
+    pub advance_lines: u32,
+}
+
 /// One level down under the direct mapping: per-dimension origin, extent, advance, and integral
 /// map.
 #[cube]
-fn direct_descent(
-    this: &Memory,
-    step: &Step,
-    #[comptime] space: &Space,
-) -> (Coords<i32>, Coords<u32>, Coords<u32>, RuntimeMap) {
+fn direct_descent(this: &Memory, step: &Step, #[comptime] space: &Space) -> WindowDescent {
     let mut origin = Coords::<i32>::new();
     let mut extent = Coords::<u32>::new();
     let mut advances = Coords::<u32>::new();
@@ -848,7 +875,7 @@ fn direct_descent(
     for p in 0..rank {
         let dimension = space.dimension_at(p);
         // A whole dimension over a dynamic extent carries through unmoved.
-        let (start, size, advance) = if comptime!(matches!(
+        let cut = if comptime!(matches!(
             step.level.extent_in(space, dimension),
             Extent::Dynamic
         )) {
@@ -856,18 +883,27 @@ fn direct_descent(
         } else {
             cut_axis(this, step, space, load.clone(), p)
         };
-        origin.push(start);
-        extent.push(size);
-        advances.push(advance);
+        origin.push(cut.origin);
+        extent.push(cut.extent_loads);
+        advances.push(cut.advance_lines);
     }
-    (origin, extent, advances, RuntimeMap::integral(rank))
+    WindowDescent {
+        origin,
+        extent,
+        advances,
+        map: RuntimeMap::integral(rank),
+    }
 }
 
 /// Axis `p` of a window carried through a descent unmoved: its origin, its extent and no
 /// advance.
 #[cube]
-fn carried_axis(this: &Memory, #[comptime] p: usize) -> (i32, u32, u32) {
-    (this.window().origin.at(p), this.window().extent.at(p), 0u32)
+fn carried_axis(this: &Memory, #[comptime] p: usize) -> AxisCut {
+    AxisCut {
+        origin: this.window().origin.at(p),
+        extent_loads: this.window().extent.at(p),
+        advance_lines: 0u32,
+    }
 }
 
 /// Axis `p` of a window cut down to the tile `step` names, `load` a load of this memory over
@@ -879,7 +915,7 @@ fn cut_axis(
     #[comptime] space: &Space,
     #[comptime] load: VectorTile,
     #[comptime] p: usize,
-) -> (i32, u32, u32) {
+) -> AxisCut {
     let dimension = space.dimension_at(p);
     // The edge counts loads: along a dimension a load spans, over its extent there.
     let edge = comptime!(load.loads_in(
@@ -893,11 +929,11 @@ fn cut_axis(
 
     let start = from.plus(moved.cast::<i32>());
     let size = comptime!(edge as u32).runtime();
-    (
-        start,
-        size,
-        advance_along(this, index, from, moved, edge, p),
-    )
+    AxisCut {
+        origin: start,
+        extent_loads: size,
+        advance_lines: advance_along(this, index, from, moved, edge, p),
+    }
 }
 
 /// The line advance of a window's start moved `moved` lines from `from` along axis `p`, by
@@ -944,10 +980,7 @@ fn tiled_advance(this: &Memory, from: i32, moved: u32, #[comptime] coordinate: D
 
 /// [`direct_descent`](Memory::direct_descent) under a gathering mapping.
 #[cube]
-fn gathered_descent(
-    this: &Memory,
-    step: &Step,
-) -> (Coords<i32>, Coords<u32>, Coords<u32>, RuntimeMap) {
+fn gathered_descent(this: &Memory, step: &Step) -> WindowDescent {
     let mut origin = Coords::<i32>::new();
     let mut extent = Coords::<u32>::new();
     let mut advances = Coords::<u32>::new();
@@ -958,14 +991,18 @@ fn gathered_descent(
 
     #[unroll]
     for pa in 0..rank {
-        let (moved, residue, span) =
-            gathered_dimension_descent(&projection, step, this.map(), w, pa);
-        origin.push(this.window().origin.at(pa).plus(moved.cast::<i32>()));
-        residues.push(residue);
-        extent.push(span);
+        let descent = gathered_dimension_descent(&projection, step, this.map(), w, pa);
+        origin.push(
+            this.window()
+                .origin
+                .at(pa)
+                .plus(descent.moved.cast::<i32>()),
+        );
+        residues.push(descent.residue);
+        extent.push(descent.span);
         // `Projection::validate` keeps a gathered operand untiled: one dimension step is one
         // stride.
-        advances.push(moved.times(this.layout().physical_strides.at(pa)));
+        advances.push(descent.moved.times(this.layout().physical_strides.at(pa)));
     }
     let map = RuntimeMap {
         coefficients: this.map().coefficients.clone(),
@@ -973,7 +1010,12 @@ fn gathered_descent(
         digit_starts: digit_starts_descent(&projection, step, this.map()),
         digit_radices: this.map().digit_radices.clone(),
     };
-    (origin, extent, advances, map)
+    WindowDescent {
+        origin,
+        extent,
+        advances,
+        map,
+    }
 }
 
 /// This store looking at `window` from line `window_start` on; buffer unchanged, and the layout
@@ -1235,7 +1277,7 @@ fn gathered_dimension_descent(
     map: &RuntimeMap,
     #[comptime] vector_size: usize,
     #[comptime] pa: usize,
-) -> (u32, u32, u32) {
+) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
     let n = axis_map.terms().len();
     let picks = comptime!((0..n).collect::<Vec<_>>());
@@ -1294,7 +1336,7 @@ fn rational_descent(
     spans: &Coords<u32>,
     advance: u32,
     #[comptime] pa: usize,
-) -> (u32, u32, u32) {
+) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
     let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
     // No `/ vector_size`: `Projection::validate` forces width `1` on a rational innermost
@@ -1383,7 +1425,7 @@ fn whole_descent(
     #[comptime] lined: bool,
     #[comptime] vector_size: usize,
     #[comptime] pa: usize,
-) -> (u32, u32, u32) {
+) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
     let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
     let span = if !axis_map.has_dynamic_scale() {
@@ -1399,19 +1441,36 @@ fn whole_descent(
     } else {
         spans.sum(picks).plus(1)
     };
-    (advance, 0u32, span)
+    AxisDescent {
+        moved: advance,
+        residue: 0u32,
+        span,
+    }
+}
+
+/// One gathered physical axis of a window one level down.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxisDescent {
+    /// How far the window's origin moves along the axis, in positions of the axis.
+    pub moved: u32,
+    /// The phase the move leaves within the axis's divisor, in positions of the axis, `0` where
+    /// none divides it.
+    pub residue: u32,
+    /// The receptive field the window reaches along the axis from that phase, in positions of the
+    /// axis.
+    pub span: u32,
 }
 
 /// The descent of an axis `divisor` divides: the window move and leftover phase of `numerator`,
 /// and the receptive field `field` reaches from that phase.
-#[cube]
-fn divided_descent(numerator: u32, field: u32, divisor: u32) -> (u32, u32, u32) {
+#[cube(harness)]
+fn divided_descent(numerator: u32, field: u32, divisor: u32) -> AxisDescent {
     let residue = numerator.remainder(divisor);
-    (
-        numerator.divided_by(divisor),
+    AxisDescent {
+        moved: numerator.divided_by(divisor),
         residue,
-        field.plus(residue).divided_by(divisor).plus(1),
-    )
+        span: field.plus(residue).divided_by(divisor).plus(1),
+    }
 }
 
 /// How far a term of static scale magnitude `s` moves the window per step of a cut `edge` wide:
@@ -1503,22 +1562,23 @@ fn shifted_cut_unless_paged(paged: bool) -> WindowCut {
     WindowCut::Shifted
 }
 
-/// The cut of a direct window to the tile `level` makes of `space`, `edges` along each of its
-/// `rank` axes: nested where it is `paged` and every tile lies inside the window it is cut from.
+/// The cut of a direct window of the operand's box `operand` to the tile `level` makes of `parent`,
+/// `edges` along each of its `rank` axes: nested where it is `paged` and every tile lies inside the
+/// window it is cut from.
 fn level_cut(
     edges: Vec<Option<usize>>,
     paged: bool,
     level: &Level,
-    space: &Space,
+    parent: &Space,
+    operand: &Space,
     rank: usize,
 ) -> WindowCut {
-    // `space` is the box being cut: a level that does not overhang it keeps its tiles inside it.
     let nested = paged
         && (0..rank).all(|p| {
-            let dimension = space.dimension_at(p);
+            let dimension = operand.dimension_at(p);
             edges[p].is_none()
-                || (matches!(space.extent_raw(dimension), Extent::Static(_))
-                    && !level.overhangs(space, dimension))
+                || (matches!(operand.extent_raw(dimension), Extent::Static(_))
+                    && !level.overhangs(parent, operand, dimension))
         });
     WindowCut::Level { edges, nested }
 }
@@ -1536,4 +1596,48 @@ fn zeroed_along(
     }
     boundaries[at] = Some(Boundary::Zero);
     boundaries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// A numerator past a multiple of the divisor moves by the quotient and leaves the remainder as
+    /// the phase, which the receptive field then reaches from.
+    #[test]
+    fn a_divided_axis_keeps_the_remainder_as_its_phase() {
+        let descent = divided_descent::harness::<TestRuntime>(7, 5, 3);
+        let want = AxisDescent {
+            moved: 2,
+            residue: 1,
+            span: 3,
+        };
+        assert_eq!(descent, want);
+    }
+
+    /// A numerator on a multiple of the divisor leaves no phase, and a field of nothing spans one.
+    #[test]
+    fn a_divided_axis_on_a_multiple_leaves_no_phase() {
+        let descent = divided_descent::harness::<TestRuntime>(6, 0, 3);
+        let want = AxisDescent {
+            moved: 2,
+            residue: 0,
+            span: 1,
+        };
+        assert_eq!(descent, want);
+    }
+
+    /// A divisor of one moves the whole numerator and reaches one past the field.
+    #[test]
+    fn a_divisor_of_one_moves_the_whole_numerator() {
+        let descent = divided_descent::harness::<TestRuntime>(5, 4, 1);
+        let want = AxisDescent {
+            moved: 5,
+            residue: 0,
+            span: 5,
+        };
+        assert_eq!(descent, want);
+    }
 }

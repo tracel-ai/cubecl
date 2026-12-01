@@ -10,10 +10,9 @@
 use core::{
     cell::{Cell, Ref},
     fmt,
-    ops::Deref,
 };
 
-use alloc::{boxed::Box, format, rc::Rc};
+use alloc::{format, rc::Rc};
 use cubecl_ir::{
     dialect::{BlockPtrExt, RegionPtrExt},
     interfaces::{
@@ -45,7 +44,7 @@ use smallvec::SmallVec;
 use crate::{
     BitSetExt, BitsetLatticeExt, SparseBitSet,
     analyses::{
-        MaybeUninitBitset,
+        LazyBitSet, MaybeUninitBitset,
         dataflow_solver::{
             DataflowAnalysis, ProgramPoint, SmallPtrVec, SolverConfig,
             dead_code::{Executable, PredecessorState, is_block_live},
@@ -204,7 +203,7 @@ pub fn compute_pruned_insertion_points(
     let inserted = solver.states_of_type::<Inserted>();
     for inserted in inserted {
         let point = inserted.deref().anchor();
-        let mut inserted = inserted.deref().value().added_to(SparseBitSet::new());
+        let mut inserted = inserted.deref().value().0.to_set();
         // Clean up inserts that were later made redundant
         if let Some(op) = point.prev_op(ctx)
             && let Some(avail) = solver.lookup_state::<Available>(ProgramPoint::before_op(ctx, op))
@@ -322,6 +321,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
         let union = inserted
             .deref()
             .value()
+            .0
             .added_to(before.union(&computes).into());
         solver.update_state(ctx, after, |it| {
             it.join(&AvailableSet(MaybeUninitBitset::Initialized(union)))
@@ -351,7 +351,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
             if let Some(callable) = parent_op.cast::<dyn CallableOpInterface>(ctx)
                 && callable.callable_region(ctx) == Some(parent_region)
             {
-                let callsites = solver.get_or_create_for::<Self, PredecessorState>(
+                let callsites = solver.get_or_create_for::<AvailableAnalysis, PredecessorState>(
                     point,
                     ProgramPoint::after_op(ctx, parent_op),
                 );
@@ -363,7 +363,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
 
             // No op computes anything before a block's first op.
             let inserted = solver.get_or_create_for::<AvailableAnalysis, Inserted>(point, point);
-            let mut init = inserted.deref().value().added_to(SparseBitSet::new());
+            let mut init = inserted.deref().value().0.to_set();
             Self::extend_from_values(solver, point, &mut init, block.deref(ctx).arguments());
             let available = this.get_lattice_mut(solver, point);
             solver.update_state(ctx, &available, |it| {
@@ -446,6 +446,7 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
             let union = inserted
                 .deref()
                 .value()
+                .0
                 .added_to(pred.union(&computes).union(&extra).into());
             solver.update_state(ctx, after, |it| {
                 it.join(&AvailableSet(MaybeUninitBitset::Initialized(union)))
@@ -788,13 +789,11 @@ fn seed_speculative(
         ) -> ChangeResult {
             let not_speculatable = solver.lookup_state::<NotSpeculatable>(succ_point).unwrap();
             let arg_kills = successor_args_kill(ctx, solver, succ_point);
-            let not_speculatable = not_speculatable.deref();
+            let excluded = not_speculatable.deref().value().0.added_to(arg_kills);
             let antic = solver.lookup_state::<Anticipated>(succ_point).unwrap();
             let antic = antic.deref();
             let antic = antic.value().0.unwrap();
-            let spec_antic_succ = antic
-                .difference(&not_speculatable.value().0)
-                .difference(&arg_kills);
+            let spec_antic_succ = antic.difference(&excluded);
 
             let def = match succ_point.is_block_start(ctx) {
                 true => self
@@ -952,45 +951,20 @@ fn is_region_terminator_divergent(
     term.successor_region_uniformity(ctx, &operands) <= Uniformity::None
 }
 
-/// The expressions inserted at a point. Most points insert none, so an empty set allocates nothing.
+/// The expressions inserted at a point. Most points insert none.
 #[derive(PartialEq, Eq, Default)]
-pub struct InsertedSet(Option<Box<SparseBitSet>>);
-
-impl InsertedSet {
-    pub fn new(inserted: SparseBitSet) -> Self {
-        match inserted.is_empty() {
-            true => Self(None),
-            false => Self(Some(Box::new(inserted))),
-        }
-    }
-
-    /// `set` with the inserted expressions added.
-    pub fn added_to(&self, mut set: SparseBitSet) -> SparseBitSet {
-        if let Some(inserted) = self.0.as_deref() {
-            set.unite(inserted);
-        }
-        set
-    }
-}
+pub struct InsertedSet(pub LazyBitSet);
 
 impl Printable for InsertedSet {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let set = self
-            .0
-            .iter()
-            .flat_map(|set| set.iter())
-            .map(|i| format!("e{i}"))
-            .join(", ");
+        let set = self.0.iter().map(|i| format!("e{i}")).join(", ");
         write!(f, "Inserted({{{}}})", set)
     }
 }
 
 impl LatticeValue for InsertedSet {
     fn join(&mut self, rhs: &Self) -> ChangeResult {
-        let Some(rhs) = &rhs.0 else {
-            return ChangeResult::Unchanged;
-        };
-        self.0.get_or_insert_default().unite_changed(&**rhs)
+        self.0.unite_changed(&rhs.0)
     }
 }
 
@@ -1014,7 +988,7 @@ impl InsertedLazy {
         new_insert: SparseBitSet,
     ) {
         solver.update_state(ctx, state, |it| {
-            let changed = it.join(&InsertedSet::new(new_insert));
+            let changed = it.join(&InsertedSet(LazyBitSet::new(new_insert)));
             self.changed.update(|it| it | changed);
             changed
         });
@@ -1143,8 +1117,8 @@ impl DenseForwardDataflowAnalysis for InsertedLazy {
 /// `Computed` propagated backwards through single-successor single-predecessor points.
 /// Used to hoist computations that are computed on any direct successor edges, i.e. in the `then`
 /// or `else` branches, but not computations that are after the `if` entirely.
-#[derive(Deref, DerefMut, PartialEq, Eq, Default)]
-pub struct ComputedOnImmediateEdge(pub SparseBitSet);
+#[derive(PartialEq, Eq, Default)]
+pub struct ComputedOnImmediateEdge(pub LazyBitSet);
 
 impl Printable for ComputedOnImmediateEdge {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1155,7 +1129,7 @@ impl Printable for ComputedOnImmediateEdge {
 
 impl LatticeValue for ComputedOnImmediateEdge {
     fn meet(&mut self, rhs: &Self) -> ChangeResult {
-        self.unite_changed(rhs)
+        self.0.unite_changed(&rhs.0)
     }
 }
 
@@ -1179,7 +1153,7 @@ impl InsertedSparse {
         new_insert: &SparseBitSet,
     ) {
         solver.update_state(ctx, state, |it| {
-            let changed = it.join(&InsertedSet::new(new_insert.clone()));
+            let changed = it.join(&InsertedSet(LazyBitSet::new(new_insert.clone())));
             self.changed.update(|it| it | changed);
             changed
         });
@@ -1196,12 +1170,9 @@ impl InsertedSparse {
         // Hoist all expressions that are computed on any successors, are anticipated, and not available
         let avail = solver.get_or_create_for::<SparseInsertedAnalysis, Available>(point, point);
         let antic = solver.get_or_create_for::<SparseInsertedAnalysis, Anticipated>(point, point);
-        let successors = successors
-            .iter()
-            .map(|it| Ref::map(it.deref(), |it| &it.value().0))
-            .collect::<SmallVec<[_; 4]>>();
-        let computed_any_succs =
-            reduce_bitset(ops::Or, successors.iter().map(Deref::deref)).unwrap();
+        let computed_any_succs = successors.iter().fold(SparseBitSet::new(), |any, succ| {
+            succ.deref().value().0.added_to(any)
+        });
         let new_insert: SparseBitSet = computed_any_succs
             .intersection(antic.deref().value().0.unwrap())
             .difference(avail.deref().value().0.unwrap())
@@ -1211,7 +1182,7 @@ impl InsertedSparse {
 
         self.update_inserted(ctx, solver, &insert, &new_insert);
         solver.update_state(ctx, before, |it| {
-            it.meet(&ComputedOnImmediateEdge(new_insert))
+            it.meet(&ComputedOnImmediateEdge(LazyBitSet::new(new_insert)))
         });
     }
 }
@@ -1235,9 +1206,10 @@ impl DenseBackwardDataflowAnalysis for InsertedSparse {
         let before_val = inserted
             .deref()
             .value()
-            .added_to(after.deref().value().0.union(&computes).into());
+            .0
+            .added_to(after.deref().value().0.added_to(computes));
         solver.update_state(ctx, before, |it| {
-            it.meet(&ComputedOnImmediateEdge(before_val))
+            it.meet(&ComputedOnImmediateEdge(LazyBitSet::new(before_val)))
         });
         Ok(())
     }

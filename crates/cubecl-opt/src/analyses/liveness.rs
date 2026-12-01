@@ -1,5 +1,3 @@
-use core::any::TypeId;
-
 use cubecl_ir::{
     interfaces::aliasing::PointerExt,
     prelude::{AnalysisManager, Context, Operation, Ptr, Result, pass_name},
@@ -360,16 +358,14 @@ impl PointerLiveness {
         ctx: &Context,
         changed_ops: impl IntoIterator<Item = Ptr<Operation>>,
     ) {
+        let analysis = self.solver.analysis_id::<PointerLivenessAnalysis>();
         self.solver
             .recompute_from_program_points(
                 ctx,
                 self.root,
-                changed_ops.into_iter().map(|op| {
-                    (
-                        ProgramPoint::after_op(ctx, op),
-                        TypeId::of::<PointerLivenessAnalysis>(),
-                    )
-                }),
+                changed_ops
+                    .into_iter()
+                    .map(|op| (ProgramPoint::after_op(ctx, op), analysis)),
             )
             .expect("Failed to recompute");
     }

@@ -288,20 +288,17 @@ pub fn calibrate<F: Float>(
     let unit = DimensionDistribution::unit_within(within, fillers) as u32;
     let width = DimensionDistribution::units_within(within, units, fillers) as u32;
     for turn in 0..shares.div_ceil(width) {
-        let at = turn * width + unit;
-        let held = at < shares;
-        // A unit past the scales calibrates the first blocks again, and writes nothing.
-        let at = select(held, at, 0u32);
-        let block = at * per;
-        let start = load.start(block / comptime!(n as u32), &space);
-        let c = block % comptime!(n as u32);
+        let calibrated = calibrated_block(turn, width, unit, shares, per, comptime!(n as u32));
+        let start = load.start(calibrated.load, &space);
+        let in_load = calibrated.in_load;
+        let held = calibrated.held;
         let mut scales = Vector::<f32, N>::empty();
         calibrate_word::<F, N, LW>(
             &mut scales,
             &*this,
             &read,
             &start,
-            c,
+            in_load,
             per,
             coarse,
             &from,
@@ -309,10 +306,44 @@ pub fn calibrate<F: Float>(
             value,
             two_levels,
         );
-        share_across_lanes::<N>(&mut scales, c, lanes);
-        if held && c == 0 {
+        share_across_lanes::<N>(&mut scales, in_load, lanes);
+        if held && in_load == 0 {
             this.write_scales::<N>(&start, scales);
         }
+    }
+}
+
+/// The block of scales a unit calibrates at one turn of a fill, and where its scale lies.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibratedBlock {
+    /// The load of scales the block's scale lies in.
+    pub load: u32,
+    /// The scale's place in its load, in scales.
+    pub in_load: u32,
+    /// Whether the unit holds a block at this turn: a unit past the scales calibrates the first
+    /// blocks again, and writes nothing.
+    pub held: bool,
+}
+
+/// The block unit `unit` of `width` calibrates at turn `turn`, of `shares` shares of `per` blocks
+/// each, the scales `n` a load.
+#[cube(harness)]
+fn calibrated_block(
+    turn: u32,
+    width: u32,
+    unit: u32,
+    shares: u32,
+    per: u32,
+    #[comptime] n: u32,
+) -> CalibratedBlock {
+    let at = turn * width + unit;
+    let held = at < shares;
+    let at = select(held, at, 0u32);
+    let block = at * per;
+    CalibratedBlock {
+        load: block / n,
+        in_load: block % n,
+        held,
     }
 }
 
@@ -385,6 +416,21 @@ fn gather_lane_scales<N: Size>(scales: &mut Vector<f32, N>, c: u32) {
     }
 }
 
+/// The blocks one scale each covers of a source.
+#[derive(Clone, Debug)]
+struct ScaleBlocks {
+    /// The dimension the blocks step along.
+    pub along: Dimension,
+    /// The space the scales span.
+    pub space: Space,
+    /// The space the source spans.
+    pub from: Space,
+    /// The space of one block.
+    pub block: Space,
+    /// The lines the source is read in.
+    pub line: VectorTile,
+}
+
 /// The scale of the `c`-th block of this tile's load of scales starting at `start`,
 /// calibrated: the block read out of `read`, a source spanning `from` in `line`s, every value
 /// at its scale's coordinates along the dimensions the scales span and every position along the
@@ -408,10 +454,17 @@ fn calibrate_block<F: Float, LW: Size>(
     let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
     let block = from.subspace(&from.difference(&space));
     let lines = block.tiles(&line.space());
+    let blocks = comptime!(ScaleBlocks {
+        along,
+        space: space.clone(),
+        from: from.clone(),
+        block: block.clone(),
+        line: line.clone(),
+    });
     let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
-        block_largest_unrolled::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+        block_largest_unrolled::<F, LW>(read, start, c, &blocks, lines)
     } else {
-        block_largest_looped::<F, LW>(read, start, c, along, &space, from, &block, line, lines)
+        block_largest_looped::<F, LW>(read, start, c, &blocks, lines)
     };
     f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
 }
@@ -423,28 +476,17 @@ fn block_largest_unrolled<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,
     c: u32,
-    #[comptime] along: Dimension,
-    #[comptime] space: &Space,
-    #[comptime] from: &Space,
-    #[comptime] block: &Space,
-    #[comptime] line: VectorTile,
+    #[comptime] blocks: &ScaleBlocks,
     #[comptime] lines: usize,
 ) -> F {
     let mut most = F::new(0.0);
     #[unroll]
     for l in 0..lines {
-        let at = block_line_at(
-            start,
-            c,
-            along,
-            comptime!(Some(l)),
-            0u32,
-            space,
-            from,
-            block,
-            line.clone(),
+        let at = block_line_at(start, c, comptime!(Some(l)), 0u32, blocks);
+        most = max(
+            most,
+            line_largest::<F, LW>(read, &at, &blocks.from, blocks.line.clone()),
         );
-        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
     }
     most
 }
@@ -455,27 +497,16 @@ fn block_largest_looped<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,
     c: u32,
-    #[comptime] along: Dimension,
-    #[comptime] space: &Space,
-    #[comptime] from: &Space,
-    #[comptime] block: &Space,
-    #[comptime] line: VectorTile,
+    #[comptime] blocks: &ScaleBlocks,
     #[comptime] lines: usize,
 ) -> F {
     let mut most = F::new(0.0);
     for l in 0..comptime!(lines as u32) {
-        let at = block_line_at(
-            start,
-            c,
-            along,
-            comptime!(None),
-            l,
-            space,
-            from,
-            block,
-            line.clone(),
+        let at = block_line_at(start, c, comptime!(None), l, blocks);
+        most = max(
+            most,
+            line_largest::<F, LW>(read, &at, &blocks.from, blocks.line.clone()),
         );
-        most = max(most, line_largest::<F, LW>(read, &at, from, line.clone()));
     }
     most
 }
@@ -515,31 +546,34 @@ fn push_scale_coord(
 /// compiler does not take unrolled.
 const UNROLLED_BLOCK_LINES: usize = 64;
 
-/// Where the `l`-th line of the `c`-th block of a load starting at `start` lies in a source spanning
-/// `from` in `line`s: at the scale's coordinates along the dimensions the scales span, `space`,
-/// the block's `c` along `along`, and at the line's own place along the ones they omit, which the
-/// block spans. `fixed` is the line's number where it is known at expansion; otherwise it is `l`,
-/// unravelled at run time over the order the block's lines are walked in.
+/// Where the `l`-th line of the `c`-th of `blocks` of a load starting at `start` lies in their
+/// source: at the scale's coordinates along the dimensions the scales span, the block's `c` along
+/// the dimension the blocks step along, and at the line's own place along the ones they omit,
+/// which the block spans. `fixed` is the line's number where it is known at expansion; otherwise
+/// it is `l`, unravelled at run time over the order the block's lines are walked in.
 #[cube]
 fn block_line_at(
     start: &Coords<u32>,
     c: u32,
-    #[comptime] along: Dimension,
     #[comptime] fixed: Option<usize>,
     l: u32,
-    #[comptime] space: &Space,
-    #[comptime] from: &Space,
-    #[comptime] block: &Space,
-    #[comptime] line: VectorTile,
+    #[comptime] blocks: &ScaleBlocks,
 ) -> Coords<u32> {
     let mut at = Coords::<u32>::new();
     #[unroll]
-    for p in 0..from.rank() {
-        let dimension = from.dimension_at(p);
-        if space.contains(dimension) {
-            push_scale_coord(&mut at, start, c, space, dimension, along);
+    for p in 0..blocks.from.rank() {
+        let dimension = blocks.from.dimension_at(p);
+        if blocks.space.contains(dimension) {
+            push_scale_coord(&mut at, start, c, &blocks.space, dimension, blocks.along);
         } else {
-            push_line_coord(&mut at, fixed, l, line.clone(), block, dimension);
+            push_line_coord(
+                &mut at,
+                fixed,
+                l,
+                blocks.line.clone(),
+                &blocks.block,
+                dimension,
+            );
         }
     }
     at
@@ -587,7 +621,7 @@ fn line_offset_in(
 }
 
 /// The largest magnitude of `line`.
-#[cube]
+#[cube(harness)]
 fn largest<F: Float, N: Size>(line: Vector<F, N>) -> F {
     let mut most = F::new(0.0);
     #[unroll]
@@ -602,7 +636,7 @@ fn largest<F: Float, N: Size>(line: Vector<F, N>) -> F {
 /// rounded up to `dtype`, which never clips the block's largest. Spelled as burn's ops: a
 /// device's fast division rounds `2a / (b - a)` and `a / ((b - a) / 2)` apart. Under a coarser
 /// scale, `coarse`, where `two_levels`, the block's is taken relative to it, in `f32`.
-#[cube]
+#[cube(harness)]
 fn block_scale<F: Float>(
     most: F,
     coarse: f32,
@@ -623,7 +657,7 @@ fn block_scale<F: Float>(
 /// range, an integer one rounded to the nearest integer and clamped. Divided in the source's
 /// element, as burn divides, or in `f32` under a coarser scale (`two_levels`). An all-zero
 /// block's scale is zero, which no value is over: its values are zero.
-#[cube]
+#[cube(harness)]
 fn encoded<F: Float, N: Size>(
     line: Vector<F, N>,
     scale: f32,
@@ -673,4 +707,133 @@ fn one_block_a_load(
         && load.extents().iter().all(|&(dimension, extent)| {
             block.contains(dimension) && block.extent(dimension) == extent
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_unit_calibrates_the_block_its_turn_reaches() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(1, 4, 2, 10, 3, 4),
+            CalibratedBlock {
+                load: 4,
+                in_load: 2,
+                held: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_first_unit_at_the_first_turn_calibrates_the_first_block() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(0, 4, 0, 10, 1, 4),
+            CalibratedBlock {
+                load: 0,
+                in_load: 0,
+                held: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_share_is_held() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(2, 4, 1, 10, 1, 4),
+            CalibratedBlock {
+                load: 2,
+                in_load: 1,
+                held: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_unit_past_the_shares_calibrates_the_first_block_unheld() {
+        assert_eq!(
+            calibrated_block::harness::<TestRuntime>(2, 4, 3, 10, 3, 4),
+            CalibratedBlock {
+                load: 0,
+                in_load: 0,
+                held: false,
+            }
+        );
+    }
+
+    #[test]
+    fn the_largest_magnitude_of_a_line_may_be_negative() {
+        let most = largest::harness::<TestRuntime, f32, Const<4>>(&[1.0, -3.0, 2.0, 0.5]);
+        assert_eq!(most, 3.0);
+    }
+
+    #[test]
+    fn a_block_scale_maps_its_largest_onto_the_formats_range() {
+        let scale = block_scale::harness::<TestRuntime, f32>(
+            127.0,
+            1.0,
+            QuantValue::Q8S,
+            ScaleDtype::F32,
+            false,
+        );
+        assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn a_block_scale_under_a_coarse_one_is_relative_to_it() {
+        let scale = block_scale::harness::<TestRuntime, f32>(
+            127.0,
+            2.0,
+            QuantValue::Q8S,
+            ScaleDtype::F32,
+            true,
+        );
+        assert_eq!(scale, 0.5);
+    }
+
+    #[test]
+    fn an_integer_encoding_rounds_and_clamps() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<4>>(
+            &[2.0, -5.2, 600.0, 0.8],
+            2.0,
+            QuantValue::Q8S,
+            false,
+        );
+        assert_eq!(codes, vec![1.0, -3.0, 127.0, 0.0]);
+    }
+
+    #[test]
+    fn a_float_encoding_clamps_without_rounding() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<2>>(
+            &[3.0, 1000.0],
+            2.0,
+            QuantValue::E4M3,
+            false,
+        );
+        assert_eq!(codes, vec![1.5, 448.0]);
+    }
+
+    #[test]
+    fn an_encoding_under_a_coarse_scale_divides_in_f32() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<2>>(
+            &[4.0, -4.0],
+            4.0,
+            QuantValue::Q8S,
+            true,
+        );
+        assert_eq!(codes, vec![1.0, -1.0]);
+    }
+
+    #[test]
+    fn a_zero_scale_encodes_zeros() {
+        let codes = encoded::harness::<TestRuntime, f32, Const<2>>(
+            &[0.0, 0.0],
+            0.0,
+            QuantValue::Q8S,
+            false,
+        );
+        assert_eq!(codes, vec![0.0, 0.0]);
+    }
 }

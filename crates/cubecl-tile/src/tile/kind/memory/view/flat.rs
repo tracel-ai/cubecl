@@ -15,6 +15,7 @@ pub type FlatViewMut<'a, T> = MaskedMut<'a, T, Coords1d>;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct FlatLayout {
+    /// The extent the index unravels over, one per dimension, read by position.
     shape: Coords<u32>,
 }
 

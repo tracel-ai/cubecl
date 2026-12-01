@@ -2,11 +2,13 @@
 //! bounds-check lands.
 
 pub(crate) mod base;
+mod bound;
 pub(crate) mod boundaries;
 pub(crate) mod derivation;
 pub(crate) mod labels;
 
-pub use base::{Arg, Bound, Labelled, Unbound, Unlabelled};
+pub use base::{Arg, Labelled, Unbound, Unlabelled};
+pub use bound::Bound;
 
 #[cfg(test)]
 mod declines;

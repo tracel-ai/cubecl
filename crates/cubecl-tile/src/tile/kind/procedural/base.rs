@@ -19,7 +19,9 @@ pub trait FactorReads {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct RecipeCoords {
+    /// Where the evaluated tile starts, one coordinate per dimension, read by position.
     origin: Coords<u32>,
+    /// The read's offset from `origin`, one coordinate per dimension, read by position.
     offset: Coords<u32>,
     #[cube(comptime)]
     space: Space,

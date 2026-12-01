@@ -5,6 +5,26 @@ use cubecl_std::tensor::layout::Coords2d;
 
 use crate::*;
 
+/// The `mr × nr` register block a unit contracts into.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegisterBlock {
+    /// The block's rows (`mr`), in rows.
+    pub mr: usize,
+    /// The block's columns (`nr`), in cells.
+    pub nr: usize,
+    /// The contracted values of a cell one step of the rhs brings, in values.
+    pub contracted_per_step: usize,
+    /// Whether the block's loops unroll.
+    pub unroll: bool,
+}
+
+/// The index of the cell at `row`, `col` of a block `col_count` cells wide, its rows laid one
+/// after the other.
+#[cube(harness)]
+pub fn block_cell(row: usize, col: usize, #[comptime] col_count: usize) -> usize {
+    row * col_count + col
+}
+
 /// `c += lhs · rhs` over the block, one line of the contraction at a time, each factor times its
 /// scales.
 #[cube]
@@ -15,16 +35,19 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
     #[comptime] lw: usize,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] kc: usize,
-    #[comptime] unroll: bool,
     #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let RegisterBlock {
+        nr,
+        contracted_per_step,
+        unroll,
+        ..
+    } = block;
     comptime!(assert!(
         columns == 1 || along_k,
         "mm: a rhs load holds the runs of {columns} columns along the contraction, and this rhs \
@@ -32,29 +55,17 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     ));
     let mut b = Array::<Vector<E, V>>::new(nr);
     let width = comptime!(if along_k { contracted_per_step } else { lw });
-    let lines = kc / width;
-    let tail = kc % width;
+    let LinePosition {
+        line: lines,
+        component: tail,
+    } = comptime!(LinePosition::of(kc, width));
     // Constant units let the backend merge an `mr`-row fan-out's repeated line reads into one.
     let fixed = along_k || (component_fanout && lw > 1) || lw == 1;
 
     #[unroll(unroll)]
     for line in 0..lines {
         line_update::<E, EL, L, ER, V, RL>(
-            lhs,
-            lhs_scales,
-            rhs,
-            rhs_scales,
-            c,
-            &mut b,
-            line,
-            lw,
-            fixed,
-            contracted_per_step,
-            along_k,
-            columns,
-            mr,
-            nr,
-            unroll,
+            lhs, lhs_scales, rhs, rhs_scales, c, &mut b, line, lw, fixed, along_k, columns, block,
             semiring,
         );
     }
@@ -73,12 +84,9 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
             comptime!(lines) as u32,
             0usize,
             comptime!(Some(unit)),
-            contracted_per_step,
             along_k,
             columns,
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     }
@@ -97,12 +105,9 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
     line: usize,
     #[comptime] lw: usize,
     #[comptime] fixed: bool,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if along_k {
@@ -117,17 +122,14 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
             line as u32,
             0usize,
             comptime!(Some(0usize)),
-            contracted_per_step,
             along_k,
             columns,
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     } else {
         units_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, fixed, mr, nr, unroll, semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, fixed, block, semiring,
         );
     }
 }
@@ -154,33 +156,18 @@ fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     k_line: u32,
     unit: usize,
     #[comptime] fixed: Option<usize>,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if along_k {
         rank1_update_along_k::<E, EL, L, ER, V, RL>(
-            lhs,
-            lhs_scales,
-            rhs,
-            rhs_scales,
-            c,
-            k_line,
-            contracted_per_step,
-            columns,
-            mr,
-            nr,
-            unroll,
-            semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, k_line, columns, block, semiring,
         );
     } else {
         rank1_update_across_k::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, k, k_line, unit, fixed, mr, nr, unroll,
-            semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, k, k_line, unit, fixed, block, semiring,
         );
     }
 }
@@ -198,18 +185,16 @@ fn units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     line: usize,
     #[comptime] lw: usize,
     #[comptime] fixed: bool,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if fixed {
         fixed_units_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, mr, nr, unroll, semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, block, semiring,
         );
     } else {
         dynamic_units_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, mr, nr, unroll, semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, block, semiring,
         );
     }
 }
@@ -225,9 +210,7 @@ fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL
     b: &mut Array<Vector<E, V>>,
     line: usize,
     #[comptime] lw: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     #[unroll]
@@ -243,9 +226,7 @@ fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL
             line as u32,
             0usize,
             comptime!(Some(unit)),
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     }
@@ -262,9 +243,7 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     b: &mut Array<Vector<E, V>>,
     line: usize,
     #[comptime] lw: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     for unit in 0..lw {
@@ -279,9 +258,7 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
             line as u32,
             unit,
             comptime!(None),
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     }
@@ -296,13 +273,16 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
     k_line: u32,
-    #[comptime] contracted_per_step: usize,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     let cell = V::value();
     comptime!(assert!(
         cell == contracted_per_step || cell == 1,
@@ -329,7 +309,7 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
             let values = scaled_where::<E, L>(values, rhs_scales, pos, !scale_sum);
             #[unroll(unroll)]
             for i in 0..mr {
-                let at = i * nr + n;
+                let at = block_cell(i, n, nr);
                 c[at] = run_step::<E, L, V>(
                     c[at],
                     a[i],
@@ -434,11 +414,10 @@ fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size,
     k_line: u32,
     unit: usize,
     #[comptime] fixed: Option<usize>,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let RegisterBlock { mr, nr, unroll, .. } = block;
     #[unroll(unroll)]
     for n in 0..nr {
         let pos = (k as u32, n as u32);
@@ -455,7 +434,8 @@ fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size,
         #[unroll(unroll)]
         for n in 0..nr {
             // A single fma; `+= a * b` would lower to a mul and a dependent add.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(a, b[n], c[i * nr + n]);
+            c[block_cell(i, n, nr)] =
+                semiring.step::<Vector<E, V>>(a, b[n], c[block_cell(i, n, nr)]);
         }
     }
 }
@@ -484,14 +464,17 @@ pub fn spread_guard(spread: usize, cols: usize) -> bool {
 #[cube]
 pub fn seed<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] spread: usize,
     #[comptime] accumulator_width: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] cols: usize,
-    #[comptime] unroll: bool,
 ) -> Array<Vector<E, V>> {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     comptime!(assert_spread(
         contracted_per_step,
         spread,
@@ -510,7 +493,7 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
             } else {
                 cell_seed::<E, V, A>(acc, i, n, contracted_per_step, monoid)
             };
-            c[i * nr + n] = units;
+            c[block_cell(i, n, nr)] = units;
         }
     }
     c
@@ -518,7 +501,7 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
 
 /// Whether the sink column `col` is one to read or write: every column unless `guard`, then those
 /// inside the sink's `cols`.
-#[cube]
+#[cube(harness)]
 fn live_column(col: u32, #[comptime] guard: bool, #[comptime] cols: usize) -> bool {
     if guard {
         col < comptime!(cols as u32)
@@ -586,14 +569,17 @@ fn partials_seed<E: Numeric, V: Size, A: Size>(
 pub fn commit<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
     c: Array<Vector<E, V>>,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] spread: usize,
     #[comptime] accumulator_width: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] cols: usize,
-    #[comptime] unroll: bool,
 ) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     comptime!(assert_spread(
         contracted_per_step,
         spread,
@@ -613,7 +599,7 @@ pub fn commit<E: Numeric, V: Size, A: Size>(
     for i in 0..mr {
         #[unroll(unroll)]
         for n in 0..nr {
-            let cell = c[i * nr + n];
+            let cell = c[block_cell(i, n, nr)];
             if spread > 1 {
                 spread_commit::<E, V, A>(acc, cell, i, n, spread, guard, cols);
             } else {
@@ -662,4 +648,36 @@ fn cell_commit<E: Numeric, V: Size, A: Size>(
         Vector::<E, A>::cast_from(cell)
     };
     acc.commit((i as u32, n as u32), value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn the_first_cell_lies_at_zero() {
+        assert_eq!(block_cell::harness::<TestRuntime>(0, 0, 4), 0);
+    }
+
+    #[test]
+    fn a_cell_lies_after_the_rows_before_it() {
+        assert_eq!(block_cell::harness::<TestRuntime>(2, 3, 4), 11);
+    }
+
+    #[test]
+    fn an_unguarded_column_is_live_past_the_sink() {
+        assert!(live_column::harness::<TestRuntime>(9, false, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_inside_the_sink_is_live() {
+        assert!(live_column::harness::<TestRuntime>(7, true, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_at_the_sink_edge_is_not_live() {
+        assert!(!live_column::harness::<TestRuntime>(8, true, 8));
+    }
 }

@@ -6,6 +6,8 @@ use core::f64::consts::{LN_2, LOG2_E};
 use cubecl::prelude::*;
 
 use crate::dialect::LogsumexpOp;
+use crate::ops::softmax::Rescale;
+use crate::space::path::Path;
 use crate::*;
 
 /// The running max `m` and sum `l` of every slice along `dimension` of a score, in the registers of
@@ -28,39 +30,6 @@ pub struct OnlineSoftmax<E: Float> {
     /// ([`with_headroom`](Self::with_headroom)).
     #[cube(comptime)]
     headroom: u32,
-}
-
-/// What everything summed against a softmax's earlier blocks is multiplied by once a block is taken
-/// in ([`OnlineSoftmax::step`]), each slice by its own factor ([`DimensionSlices::rescale`]).
-#[derive(CubeType)]
-pub struct Rescale<E: Float> {
-    factors: Array<E>,
-    /// Whether any slice's factor is not 1.
-    moved: bool,
-    /// Whether `moved` is worth a branch: the softmax rescales only past a headroom.
-    #[cube(comptime)]
-    lazy: bool,
-}
-
-#[cube]
-impl<E: Float> Rescale<E> {
-    pub(crate) fn factors(&self) -> &Array<E> {
-        &self.factors
-    }
-
-    pub(crate) fn moved(&self) -> bool {
-        self.moved
-    }
-
-    pub(crate) fn lazy(&self) -> comptime_type!(bool) {
-        comptime!(self.lazy)
-    }
-}
-
-impl<E: Float> RescaleExpand<E> {
-    pub(crate) fn lazy(&self) -> bool {
-        self.lazy
-    }
 }
 
 /// Which slice slot `i` of an [`OnlineSoftmax`]'s state keeps.
@@ -168,14 +137,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// the merged sum is the same bits from run to run. A slice every plane masked stays at zero.
     pub fn normalizer(&mut self, plane: &Region) -> Array<E> {
         let dimension = self.dimension;
-        let planes = comptime!(
-            plane
-                .path()
-                .planes_along(|along| along == dimension)
-                .iter()
-                .map(|&(_, count)| count)
-                .product::<usize>()
-        );
+        let planes = comptime!(planes_sharing_slices(&plane.path(), dimension));
         if planes == 1 {
             self.recip_l()
         } else {
@@ -235,8 +197,7 @@ impl<E: Float> OnlineSoftmax<E> {
         let mut recip = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            let live = self.l[i] > E::from_int(0);
-            recip[i] = select(live, self.l[i].recip(), E::from_int(0));
+            recip[i] = live_recip::<E>(self.l[i]);
         }
         recip
     }
@@ -299,8 +260,7 @@ impl<E: Float> OnlineSoftmax<E> {
         let mut values = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            let live = self.l[i] > E::from_int(0);
-            values[i] = select(live, self.m[i] + self.l[i].ln(), E::min_value());
+            values[i] = live_logsumexp::<E>(self.m[i], self.l[i]);
         }
         if comptime!(self.slots == SliceSlots::Every) {
             logsumexp.set_cells(&values, self.slices);
@@ -320,8 +280,7 @@ impl<E: Float> OnlineSoftmax<E> {
         let mut offsets = Array::<E>::new(self.slices);
         #[unroll]
         for i in 0..self.slices {
-            let live = max[i] > E::min_value();
-            offsets[i] = select(live, max[i] * log2_e, E::new(f64::INFINITY));
+            offsets[i] = exp2_offset::<E>(max[i], log2_e);
         }
         slices.exp2_scaled_minus::<E>(scale * log2_e, &offsets);
     }
@@ -335,7 +294,7 @@ impl<E: Float> OnlineSoftmax<E> {
         for i in 0..self.slices {
             followed[i] = match comptime!(self.headroom) {
                 0 => max[i],
-                _ => select(max[i] - self.m[i] > headroom, max[i], self.m[i]),
+                _ => max_past_headroom::<E>(max[i], self.m[i], headroom),
             };
         }
         followed
@@ -348,7 +307,7 @@ impl<E: Float> OnlineSoftmax<E> {
         let lazy = comptime!(self.headroom > 0);
         let mut factors = Array::<E>::new(self.slices);
         let moved = self.moved_where_lazy(&mut factors, max, lazy);
-        if comptime!(!lazy) || moved {
+        if !lazy || moved {
             self.move_on(&mut factors, max);
         }
         #[unroll]
@@ -536,5 +495,104 @@ impl<E: Float> OnlineSoftmax<E> {
             self.l[i] *= factors[i];
             self.m[i] = max[i];
         }
+    }
+}
+
+/// The planes of the cube that split `dimension`, each holding part of the same slices, read off
+/// the `path` of levels the plane was cut by.
+fn planes_sharing_slices(path: &Path, dimension: Dimension) -> usize {
+    path.planes_along(|along| along == dimension)
+        .iter()
+        .map(|&(_, count)| count)
+        .product::<usize>()
+}
+
+/// `1 / sum`, or zero for a slice whose every cell was masked, its sum zero.
+#[cube(harness)]
+fn live_recip<E: Float>(sum: E) -> E {
+    let live = sum > E::from_int(0);
+    select(live, sum.recip(), E::from_int(0))
+}
+
+/// A slice's logsumexp, `max + ln(sum)`, or the minimum value for a slice whose every cell was
+/// masked, its sum zero.
+#[cube(harness)]
+fn live_logsumexp<E: Float>(max: E, sum: E) -> E {
+    let live = sum > E::from_int(0);
+    select(live, max + sum.ln(), E::min_value())
+}
+
+/// A slice's offset in base 2, `max · log2_e`, or infinity for a slice whose max is still the
+/// minimum value, nothing live in it yet.
+#[cube(harness)]
+fn exp2_offset<E: Float>(max: E, log2_e: E) -> E {
+    let live = max > E::min_value();
+    select(live, max * log2_e, E::new(f64::INFINITY))
+}
+
+/// The max a slice moves on to: its scores' `max` where it rises more than `headroom` above the
+/// running `m`, `m` otherwise.
+#[cube(harness)]
+fn max_past_headroom<E: Float>(max: E, m: E, headroom: E) -> E {
+    select(max - m > headroom, max, m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_live_sum_reads_its_reciprocal() {
+        assert_eq!(live_recip::harness::<TestRuntime, f32>(4.0), 0.25);
+    }
+
+    #[test]
+    fn a_masked_sum_reads_zero() {
+        assert_eq!(live_recip::harness::<TestRuntime, f32>(0.0), 0.0);
+    }
+
+    #[test]
+    fn a_live_slice_logsumexp_is_its_max_plus_the_log_of_its_sum() {
+        let got = live_logsumexp::harness::<TestRuntime, f32>(2.0, 1.0f32.exp());
+        assert!((got - 3.0).abs() < 1e-6, "{got}");
+    }
+
+    #[test]
+    fn a_masked_slice_logsumexp_is_the_minimum_value() {
+        assert_eq!(
+            live_logsumexp::harness::<TestRuntime, f32>(2.0, 0.0),
+            f32::MIN
+        );
+    }
+
+    #[test]
+    fn a_live_slice_offset_is_its_max_in_base_2() {
+        assert_eq!(exp2_offset::harness::<TestRuntime, f32>(3.0, 2.0), 6.0);
+    }
+
+    #[test]
+    fn a_slice_with_nothing_live_offsets_by_infinity() {
+        assert_eq!(
+            exp2_offset::harness::<TestRuntime, f32>(f32::MIN, 2.0),
+            f32::INFINITY
+        );
+    }
+
+    #[test]
+    fn a_max_past_the_headroom_is_followed() {
+        assert_eq!(
+            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0),
+            5.0
+        );
+    }
+
+    #[test]
+    fn a_max_within_the_headroom_keeps_the_running_max() {
+        assert_eq!(
+            max_past_headroom::harness::<TestRuntime, f32>(3.0, 1.0, 2.0),
+            1.0
+        );
     }
 }

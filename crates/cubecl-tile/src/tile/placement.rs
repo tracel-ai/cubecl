@@ -8,6 +8,8 @@ use crate::{ComputeScope, Level, Space};
 pub struct Placement {
     pub space: Space,
     pub depth: usize,
+    /// The nest's levels, outermost first: read in order up to and past a depth, and
+    /// searched for a level.
     pub levels: Vec<Level>,
 }
 

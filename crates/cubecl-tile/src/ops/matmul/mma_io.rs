@@ -52,9 +52,13 @@ impl KeyOrder {
     }
 }
 
+/// How a fragment's units move it between memory and their registers.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum LoadMethod {
+    /// Each unit reads or writes the values it holds itself.
     Manual,
+    /// The plane moves the fragment together with `ldmatrix`, each unit naming the rows it
+    /// fetches for the others.
     LoadMatrix,
 }
 

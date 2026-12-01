@@ -11,6 +11,17 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::*;
 
+/// Where the lines of a decoded load land: the `load` it reads over `space`, its values stored
+/// as `stored_as`, and the window over `dst` they are written into, in `lands`.
+#[derive(Clone, Debug)]
+struct DecodedLanding {
+    pub load: VectorTile,
+    pub space: Space,
+    pub dst: Space,
+    pub lands: VectorTile,
+    pub stored_as: Packing,
+}
+
 #[cube]
 pub fn copy_scaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
     // It decodes in the unit that loads each line; an engine moving memory to memory lands the
@@ -124,6 +135,13 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     );
     let scales = scales_per_load(this, lands.clone());
     let lines_under = comptime!(sw / vw / scales);
+    let landed = comptime!(DecodedLanding {
+        load: load.clone(),
+        space: space.clone(),
+        dst: dst.clone(),
+        lands: lands.clone(),
+        stored_as,
+    });
     #[unroll]
     for s in 0..scales {
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
@@ -138,12 +156,8 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &start,
             s * lines_under,
             lines_under,
-            &load,
-            &space,
-            dst,
-            &lands,
+            &landed,
             mem,
-            stored_as,
         );
     }
 }
@@ -234,8 +248,7 @@ impl ScaledDecode {
     }
 
     /// Decode the `count` destination lines of `held` from its `first`-th on into `out`, `held`
-    /// being the load of `load` starting at `start` over `space`, and `out` a window spanning
-    /// `dst` written in `lands`.
+    /// being the load `landed` reads starting at `start`, and `out` the window it lands in.
     #[allow(clippy::too_many_arguments)]
     fn write_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         &self,
@@ -244,21 +257,21 @@ impl ScaledDecode {
         start: &Coords<u32>,
         #[comptime] first: usize,
         #[comptime] count: usize,
-        #[comptime] load: &VectorTile,
-        #[comptime] space: &Space,
-        #[comptime] dst: &Space,
-        #[comptime] lands: &VectorTile,
+        #[comptime] landed: &DecodedLanding,
         mem: &Memory,
-        #[comptime] stored_as: Packing,
     ) {
         let vw = VW::value();
         #[unroll]
         for c in 0..count {
             let offset = comptime!((first + c) * vw);
-            let to = landing(&line_coords(start, load, offset, space), space, dst);
+            let to = landing(
+                &line_coords(start, &landed.load, offset, &landed.space),
+                &landed.space,
+                &landed.dst,
+            );
             out.write(
-                lands.index(&to, dst),
-                self.line::<S, O, I, WP, VW>(held, offset, mem, stored_as),
+                landed.lands.index(&to, &landed.dst),
+                self.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as),
             );
         }
     }
@@ -491,6 +504,13 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         mem,
     );
     let mut out = this.nd_mut::<O, VW>();
+    let landed = comptime!(DecodedLanding {
+        load: load.clone(),
+        space: space.clone(),
+        dst: dst.clone(),
+        lands: lands.clone(),
+        stored_as,
+    });
     #[unroll]
     for t in 0..turns {
         if lines.takes_turn(t) {
@@ -504,19 +524,16 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
                 through_products,
                 mem,
                 t,
-                &load,
-                &space,
-                &dst,
-                &lands,
+                &landed,
                 per_load,
-                stored_as,
             );
         }
     }
 }
 
 /// [`store_decoded_lines`]'s turn `t` over `lines`: decode the load `raw` holds under the scales
-/// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`.
+/// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`,
+/// where `landed` lands it.
 #[cube]
 fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     raw: &Array<Vector<I, WP>>,
@@ -528,23 +545,19 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] through_products: bool,
     mem: &Memory,
     #[comptime] t: usize,
-    #[comptime] load: &VectorTile,
-    #[comptime] space: &Space,
-    #[comptime] dst: &Space,
-    #[comptime] lands: &VectorTile,
+    #[comptime] landed: &DecodedLanding,
     #[comptime] per_load: usize,
-    #[comptime] stored_as: Packing,
 ) {
-    let (sw, vw) = comptime!((load.values(), lands.values()));
+    let (sw, vw) = comptime!((landed.load.values(), landed.lands.values()));
     let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
-    let start = load.start(line, space);
+    let start = landed.load.start(line, &landed.space);
     let held = raw[t];
     #[unroll]
     for s in 0..per_load {
         let lines_under = sw / vw / per_load;
         let own = inner.scale_coords(
-            &line_coords(&start, load, s * lines_under * vw, space),
-            space,
+            &line_coords(&start, &landed.load, s * lines_under * vw, &landed.space),
+            &landed.space,
         );
         let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
         let decode = ScaledDecode::under::<O>(block * coarse, through_products);
@@ -554,12 +567,8 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &start,
             s * lines_under,
             lines_under,
-            load,
-            space,
-            dst,
-            lands,
+            landed,
             mem,
-            stored_as,
         );
     }
 }

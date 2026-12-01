@@ -187,8 +187,6 @@ pub fn same_value<E: Numeric, N: Size>(lhs: Vector<E, N>, rhs: Vector<E, N>) -> 
     }
 }
 
-/// Where `value` is NaN. `cubecl`'s `is_nan` asks the type for a float element; this one takes any
-/// element and is called only once the element is known to be a float.
 /// Moves `cursor` one on along a list of `len` entries: whether it still points at one.
 #[cube]
 pub fn step_cursor(cursor: &mut usize, #[comptime] len: usize) -> bool {
@@ -196,6 +194,8 @@ pub fn step_cursor(cursor: &mut usize, #[comptime] len: usize) -> bool {
     *cursor < len
 }
 
+/// Where `value` is NaN. `cubecl`'s `is_nan` asks the type for a float element; this one takes any
+/// element and is called only once the element is known to be a float.
 #[cube]
 pub fn nan_lanes<E: Numeric, N: Size>(value: Vector<E, N>) -> Vector<bool, N> {
     intrinsic!(|scope| {

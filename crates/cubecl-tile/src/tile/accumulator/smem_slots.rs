@@ -12,7 +12,6 @@ use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, ReadsLines, WriteOnly,
     WritesLines,
@@ -30,6 +29,7 @@ use crate::*;
 /// [`source`]: SmemSlotsAccumulation::source
 #[derive(CubeType)]
 pub struct SmemSlotsAccumulation<A: Numeric> {
+    /// Every writer's slot, one after the other, each cell read and written by its index.
     values: Shared<[A]>,
     /// The box the accumulator was opened over, which every writer's sink is shaped like.
     like: Tile,
@@ -65,7 +65,7 @@ pub fn smem_slots_accumulation<A: Numeric>(
         width,
         comptime!(Level::copied_by_cube(units)),
         Backing::new_ReadCall(RawCall::of::<Served>(
-            ErasedTensor::<Served, ReadOnly>::of_smem_slots_sum::<A, W>(&values, writers),
+            smem_slots_sum_source::<A, Served, W>(&values, writers),
         )),
         comptime!(Packing::Plain),
         form.clone(),
@@ -119,9 +119,11 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             &space,
             width,
             comptime!(Level::copied_by_cube(units)),
-            Backing::new_WriteCall(RawCall::of::<A>(
-                ErasedTensor::<A, WriteOnly>::of_smem_slot::<W>(&self.values, writer * slot, slot),
-            )),
+            Backing::new_WriteCall(RawCall::of::<A>(smem_slot_sink::<A, W>(
+                &self.values,
+                writer * slot,
+                slot,
+            ))),
             comptime!(Packing::Plain),
             form.clone(),
             RuntimeMap::integral(form.physical_rank()),
@@ -157,7 +159,7 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
         let mut line = Vector::<T, W>::empty();
         #[unroll]
         for j in 0..W::value() {
-            let cell = index * W::value() + j;
+            let cell = line_cell(index, W::value(), j);
             let mut sum = values[cell];
             #[unroll]
             for writer in 1..writers {
@@ -169,60 +171,37 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     }
 }
 
-/// The erased tensors over a shared buffer of slots.
-pub trait SmemSlotsSink<E: Numeric> {
-    /// The sink that replaces cells of the slot `len` scalars long starting at `start` in
-    /// `values`, in lines `W` scalars wide.
-    fn of_smem_slot<W: Size>(
-        _values: &Shared<[E]>,
-        _start: usize,
-        _len: usize,
-    ) -> ErasedTensor<E, WriteOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_slot<W: Size>(
-        _scope: &Scope,
-        values: &<Shared<[E]> as CubeType>::ExpandType,
-        start: NativeExpand<usize>,
-        len: usize,
-    ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(SmemSlot::<E, W> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            start,
-            len,
-            _e: PhantomData,
-        })
-    }
+/// The sink that replaces cells of the slot `len` scalars long starting at `start` in `values`, in
+/// lines `W` scalars wide.
+#[cube]
+#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
+fn smem_slot_sink<E: Numeric, W: Size>(
+    values: &Shared<[E]>,
+    start: usize,
+    #[comptime] len: usize,
+) -> ErasedTensor<E, WriteOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemSlot::<E, W> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        start,
+        len,
+        _e: PhantomData,
+    }))
 }
 
-impl<E: Numeric> SmemSlotsSink<E> for ErasedTensor<E, WriteOnly> {}
-
-/// The source that sums the slots of a shared buffer of plain `A`, served as `T`.
-pub trait SmemSlotsSumSource<T: Numeric> {
-    /// The source that sums the `writers` slots of `values`, cast to `T`, in lines `W` scalars
-    /// wide.
-    fn of_smem_slots_sum<A: Numeric, W: Size>(
-        _values: &Shared<[A]>,
-        _writers: usize,
-    ) -> ErasedTensor<T, ReadOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_slots_sum<A: Numeric, W: Size>(
-        _scope: &Scope,
-        values: &<Shared<[A]> as CubeType>::ExpandType,
-        writers: usize,
-    ) -> ErasedTensorExpand<T, ReadOnly> {
-        ErasedTensorExpand::new(SmemSlotsSum::<A, T, W> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            writers,
-            _t: PhantomData,
-        })
-    }
+/// The source that sums the `writers` slots of `values`, a shared buffer of plain `A`, cast to
+/// `T`, in lines `W` scalars wide.
+#[cube]
+#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
+fn smem_slots_sum_source<A: Numeric, T: Numeric, W: Size>(
+    values: &Shared<[A]>,
+    #[comptime] writers: usize,
+) -> ErasedTensor<T, ReadOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemSlotsSum::<A, T, W> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        writers,
+        _t: PhantomData,
+    }))
 }
-
-impl<T: Numeric> SmemSlotsSumSource<T> for ErasedTensor<T, ReadOnly> {}
 
 /// A backing that replaces cells of one slot of a shared buffer, in lines `W` scalars wide.
 struct SmemSlot<E: Numeric, W: Size> {

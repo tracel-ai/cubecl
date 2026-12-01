@@ -37,8 +37,11 @@ pub enum Run {
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct VectorTile {
+    /// The load's extent along each dimension it spans, finest first, one per dimension: read in
+    /// that order and looked up by dimension.
     extents: Vec<(Dimension, usize)>,
-    /// The stored tiles above one load, finest first: the pieces a buffer lays its loads in.
+    /// The stored tiles above one load, finest first: the pieces a buffer lays its loads in, read
+    /// in that order.
     above: Vec<(Dimension, usize)>,
 }
 

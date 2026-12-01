@@ -16,11 +16,11 @@ pub type MatrixViewMut<'a, T> = MaskedMut<'a, T, Coords2d>;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct TileMatrix {
-    /// Leading coordinates, already resolved to this matrix.
+    /// Leading coordinates, already resolved to this matrix, read by position.
     batches: Coords<u32>,
-    /// The group `row` unravels over, in the space's dimension order.
+    /// The group `row` unravels over, in the space's dimension order, read by position.
     row_extents: Coords<u32>,
-    /// The group `col` unravels over, the innermost a line count.
+    /// The group `col` unravels over, the innermost a line count, read by position.
     col_extents: Coords<u32>,
     tile_shape: Coords2d,
 }

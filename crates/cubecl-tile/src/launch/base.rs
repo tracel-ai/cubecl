@@ -79,8 +79,20 @@ fn grid_of_levels(
     ))
 }
 
-/// One launch: a kernel-form partitioning, the concrete space with real extents, and the grid.
-/// What it settled is shared, so a launch kept and run again clones it for the price of a count.
+/// One kernel launch on one device: the partitioning its kernel compiles with, the real extents it
+/// runs at, and the grid it runs on, which binds the operands of the launch ([`arg`](Self::arg)).
+/// A launch kept and run again clones for the price of a count.
+///
+/// # Assumptions
+///
+/// The real extents a launch is built over ([`new`](Self::new)) hold every dimension of its
+/// partitioning's space, at each extent that space states.
+///
+/// # Guarantees
+///
+/// The grid it runs on is one its device spawns ([`spawnable`](Self::spawnable)), and an operand
+/// bound through it ([`arg`](Self::arg)) is checked along the dimensions some tile of the launch
+/// reaches past the end of, unless the operand states otherwise.
 #[derive(Clone)]
 pub struct Launcher {
     client: Client,
@@ -146,17 +158,7 @@ impl Launcher {
             Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
         };
         spawnable(&client.properties().hardware, cube_dim, &cube_count)?;
-        let fillers = partitioning.fillers();
-        // Checked on the host: a panic at expansion is unseen and the launch returns zeros.
-        let barriers = client
-            .properties()
-            .features
-            .types
-            .opaque
-            .contains(&OpaqueType::Barrier);
-        if fillers > 0 && !barriers {
-            return Err(Decline::FillersWithoutBarriers { fillers });
-        }
+        fillers_served(client, partitioning.fillers())?;
         Ok(Launcher {
             client: client.clone(),
             partitioning: Arc::new(partitioning),
@@ -176,25 +178,21 @@ impl Launcher {
     ///
     /// [`Decline::SharedMemoryPastDevice`] past what the device gives.
     pub fn holding(self, bytes: usize) -> Result<Self, Decline> {
-        let hardware = &self.client.properties().hardware;
-        let most = hardware
-            .max_shared_memory_size
-            .saturating_sub(hardware.cube_mma_reserved_shared_memory);
-        if bytes > most {
-            Err(Decline::SharedMemoryPastDevice { bytes, most })
-        } else {
-            Ok(self)
-        }
+        shared_memory_held(&self.client.properties().hardware, bytes)?;
+        Ok(self)
     }
 
+    /// The client of the device the launch runs on.
     pub fn client(&self) -> &Client {
         &self.client
     }
 
+    /// How many cubes the launch runs.
     pub fn cube_count(&self) -> CubeCount {
         self.cube_count.clone()
     }
 
+    /// How many units each cube of the launch runs.
     pub fn cube_dim(&self) -> CubeDim {
         self.cube_dim
     }
@@ -234,32 +232,14 @@ impl Launcher {
         operands: &[(&Geometry, &[Dimension])],
         type_size: usize,
     ) -> usize {
-        for (_, dimensions) in operands {
-            assert_eq!(
-                dimensions.last(),
-                Some(&dimension),
-                "Launcher::vector_size: dimension {dimension:?} must label each operand's innermost axis"
-            );
-        }
-        // A masked access counts in lines and would clip wrongly, so overhangs serve scalar.
-        let overhangs = self.overhangs();
-        let masked = operands
-            .iter()
-            .any(|(_, dimensions)| dimensions.iter().any(|a| overhangs.contains(a)));
-        if masked {
-            return 1;
-        }
-        let leaf = self.leaf_edge(dimension);
-        self.client
-            .io_optimized_vector_sizes(type_size)
-            .filter(|&v| {
-                leaf.is_multiple_of(v)
-                    && operands
-                        .iter()
-                        .all(|(g, dimensions)| g.serves(&[(dimension, v)], dimensions).is_ok())
-            })
-            .max()
-            .unwrap_or(1)
+        widest_vector_size(
+            &self.client,
+            self.overhangs(),
+            || self.leaf_edge(dimension),
+            dimension,
+            operands,
+            type_size,
+        )
     }
 }
 
@@ -322,6 +302,72 @@ impl Launcher {
             .map(|&(_, edge)| edge)
             .unwrap_or_else(|| self.concrete.extent(dimension))
     }
+}
+
+/// Whether the device has the barriers `fillers` filler planes wait on: none is needed where
+/// there are none. Checked on the host: a panic at expansion is unseen and the launch returns
+/// zeros.
+fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
+    let barriers = client
+        .properties()
+        .features
+        .types
+        .opaque
+        .contains(&OpaqueType::Barrier);
+    if fillers > 0 && !barriers {
+        return Err(Decline::FillersWithoutBarriers { fillers });
+    }
+    Ok(())
+}
+
+/// Whether a cube of a device of `hardware` holds `bytes` of shared memory: what the device gives
+/// a cube, less what it reserves for cube-scoped matrices.
+fn shared_memory_held(hardware: &HardwareProperties, bytes: usize) -> Result<(), Decline> {
+    let most = hardware
+        .max_shared_memory_size
+        .saturating_sub(hardware.cube_mma_reserved_shared_memory);
+    if bytes > most {
+        return Err(Decline::SharedMemoryPastDevice { bytes, most });
+    }
+    Ok(())
+}
+
+/// The widest line `client`'s device moves `type_size`-byte values in that every operand serves
+/// along `dimension` and that divides the leaf edge along it; one where an operand spans a
+/// dimension of `overhangs`, since a masked access counts in lines and would clip wrongly.
+/// `leaf_edge` is called only once every operand is checked and none is masked.
+fn widest_vector_size(
+    client: &Client,
+    overhangs: &[Dimension],
+    leaf_edge: impl FnOnce() -> usize,
+    dimension: Dimension,
+    operands: &[(&Geometry, &[Dimension])],
+    type_size: usize,
+) -> usize {
+    for (_, dimensions) in operands {
+        assert_eq!(
+            dimensions.last(),
+            Some(&dimension),
+            "Launcher::vector_size: dimension {dimension:?} must label each operand's innermost axis"
+        );
+    }
+    let masked = operands
+        .iter()
+        .any(|(_, dimensions)| dimensions.iter().any(|a| overhangs.contains(a)));
+    if masked {
+        return 1;
+    }
+    let leaf = leaf_edge();
+    client
+        .io_optimized_vector_sizes(type_size)
+        .filter(|&v| {
+            leaf.is_multiple_of(v)
+                && operands
+                    .iter()
+                    .all(|(g, dimensions)| g.serves(&[(dimension, v)], dimensions).is_ok())
+        })
+        .max()
+        .unwrap_or(1)
 }
 
 #[cfg(test)]

@@ -574,14 +574,15 @@ pub fn nested_like(this: Tile, like: &Tile) -> Tile {
     )
 }
 
-pub fn expand_factor_dependencies(
-    this: &TileExpand,
-    scope: &Scope,
-    factors: Option<usize>,
-    row: Dimension,
-    col: Dimension,
-) -> Option<Vec<(bool, bool)>> {
-    factors.map(|factors| match &this.kind() {
+/// [`Tile::factor_dependencies`].
+#[cube]
+pub fn factor_dependencies(
+    this: &Tile,
+    #[comptime] factors: Option<usize>,
+    #[comptime] row: Dimension,
+    #[comptime] col: Dimension,
+) -> comptime_type!(Option<Vec<(bool, bool)>>) {
+    intrinsic!(|scope| factors.map(|factors| match &this.kind() {
         TileKindExpand::Procedural(data) => (0..factors)
             .map(|f| {
                 (
@@ -595,5 +596,5 @@ pub fn expand_factor_dependencies(
         | TileKindExpand::PlanePartition(_)
         | TileKindExpand::TmaGmem(_)
         | TileKindExpand::Lines(_) => (0..factors).map(|_| (true, true)).collect(),
-    })
+    }))
 }

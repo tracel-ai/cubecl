@@ -72,8 +72,9 @@ fn highest<E: Numeric>() -> E {
     }
 }
 
-/// `monoid.combine(a, b)`, the carrier's [`Carrier::combine`]; hand-written since a comptime-only type has no `{Name}Expand`.
+// Written by hand: a comptime-only type has no `{Name}Expand` for `#[cube]` to target.
 impl Monoid {
+    /// `lhs` and `rhs` combined under this monoid, as the carrier's [`Carrier::combine`] does.
     pub fn combine<T: Carrier>(self, lhs: T, rhs: T) -> T {
         T::combine(lhs, rhs, self)
     }

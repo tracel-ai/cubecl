@@ -17,7 +17,8 @@ pub struct Level {
     coverage: Coverage,
     cuts: DimensionMap<Cut>,
     /// Dimensions a cube level hands one tile of, riding the grid's `Z`
-    /// ([`batching`](Level::batching)).
+    /// ([`batching`](Level::batching)): asked whether it holds a dimension, and
+    /// read in the order the dimensions were added.
     batches: Vec<Dimension>,
     shared_by: Option<usize>,
     fillers: usize,
@@ -25,7 +26,8 @@ pub struct Level {
     /// Who across the whole launch takes this level's tiles, where it spans the launch rather than
     /// one cube.
     launch_span: Option<LaunchSpan>,
-    /// Dimensions whose tiles go out last first ([`Levels::reversed`](crate::Levels::reversed)).
+    /// Dimensions whose tiles go out last first ([`Levels::reversed`](crate::Levels::reversed)):
+    /// asked whether it holds a dimension.
     reversed: Vec<Dimension>,
 }
 
@@ -539,17 +541,18 @@ impl Level {
         }
     }
 
-    /// Whether some tile of this level reaches past the extent `space` hands it along `dimension`:
-    /// one the tile does not divide, or one the planes or units of the launch run past
-    /// ([`PlaneOrder::overruns`]). Static extents only.
-    pub(crate) fn overhangs(&self, space: &Space, dimension: Dimension) -> bool {
+    /// Whether some tile of this level reaches past the extent of `operand` along `dimension`:
+    /// one the tile does not divide, or one the planes or units run past ([`PlaneOrder::overruns`]).
+    /// `parent` is the space the level cuts and `operand` is `parent` or a box projected from it,
+    /// which may lack dimensions the level cuts. Static extents only.
+    pub(crate) fn overhangs(&self, parent: &Space, operand: &Space, dimension: Dimension) -> bool {
         let Some(tile) = self.tile(dimension) else {
             return false;
         };
-        let cut = !space.extent(dimension).is_multiple_of(tile);
+        let misaligned = !operand.extent(dimension).is_multiple_of(tile);
         match self.launch_order() {
-            None => cut,
-            Some(order) => cut || order.overruns(self, space, dimension),
+            None => misaligned,
+            Some(order) => misaligned || order.overruns(self, parent, dimension),
         }
     }
 
@@ -589,5 +592,55 @@ impl Level {
                 None => self.tiles_const(space, dimension),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Levels;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+    const K: Dimension = Dimension(2);
+
+    #[test]
+    fn a_level_cuts_each_dimension_to_its_tile() {
+        let level = Level::every(&[(M, 4), (N, 3), (K, 2)]);
+        let tile = level.child(&Space::new(&[(M, 16), (N, 12), (K, 8)]));
+        assert_eq!(tile.extent(M), 4);
+        assert_eq!(tile.extent(N), 3);
+        assert_eq!(tile.extent(K), 2);
+        assert_eq!(tile.rank(), 3);
+    }
+
+    /// The plane's units combine in registers, which needs them in lockstep. Units holding
+    /// different shares are on different regions, so they never reach a reduction together.
+    #[test]
+    #[should_panic = "combine in registers"]
+    fn sharing_tiles_across_units_is_refused() {
+        let _ = Levels::leaf(&[(M, 16), (N, 32), (K, 16)])
+            .units(&[(M, 4), (N, 4), (K, 4)])
+            .shared_by(4)
+            .build();
+    }
+
+    /// A share is a run of one index, so its entries say nothing of their own: a count or a spread
+    /// on one of them would size a box a share has no use for.
+    #[test]
+    #[should_panic = "states a count or a spread of its own"]
+    fn sharing_tiles_with_a_knob_on_an_entry_is_refused() {
+        let _ = Levels::leaf(&[(M, 16), (N, 32), (K, 16)])
+            .cubes(&[M, N, K])
+            .interleaved(M)
+            .shared_by(5)
+            .build();
+    }
+
+    /// A level states each of its dimensions once, whichever way it states them.
+    #[test]
+    #[should_panic = "a level states each of its dimensions once"]
+    fn a_dimension_named_twice_is_refused() {
+        let _ = Levels::leaf(&[(M, 16)]).cubes(&[M, M]).build();
     }
 }

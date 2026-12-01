@@ -16,17 +16,26 @@ pub struct StageOperand {
     pub keys: Vec<Dimension>,
 }
 
-/// What shapes a slot's buffers: level, depth, storage, optional line width, and who holds them.
-#[derive(Clone, PartialEq, Debug)]
-pub struct StageSpec {
-    pub level: Level,
-    pub depth: usize,
+/// What a caller asks of an operand's stage, whatever level it stages.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct StageRequest {
+    /// The storage the stage is laid out as.
     pub storage: StageStorage,
+    /// The line width the stage is served at, in cells; `None` for the stage's own.
     pub width: Option<usize>,
     /// The Dimension a contraction sums the staged operands along, where the caller states one.
     pub contracted: Option<Dimension>,
     /// The element a stage that decodes its operand holds; `f32` where `None`.
     pub decoded: Option<ElemType>,
+}
+
+/// What shapes a slot's buffers: the level and depth it stages at, what its caller asks of it,
+/// and who holds them.
+#[derive(Clone, PartialEq, Debug)]
+pub struct StageSpec {
+    pub level: Level,
+    pub depth: usize,
+    pub request: StageRequest,
     pub owner: StageOwner,
 }
 
@@ -78,16 +87,8 @@ pub fn stage_one(operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
     // An operand whose table this level reads stages one region of it: one slab, not the stack.
     let shaped = operand.shaped_for(spec.level.clone());
     let operand = &shaped;
-    let define!(Staged) = operand.staged_element(spec.decoded);
-    let stage = Memory::stage::<Staged>(
-        operand,
-        &spec.level,
-        spec.storage.clone(),
-        spec.width,
-        spec.owner,
-        spec.decoded,
-        spec.contracted,
-    );
+    let define!(Staged) = operand.staged_element(spec.request.decoded);
+    let stage = Memory::stage::<Staged>(operand, &spec.level, spec.request.clone(), spec.owner);
     let stage = Tile::new::<Staged>(
         stage.kind().clone(),
         comptime!(Placement::new(

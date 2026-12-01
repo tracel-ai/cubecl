@@ -438,10 +438,11 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
 ) {
     let (m, n) = comptime!((d.m(), d.n()));
     let k = manual_mma_depth(&*d, lhs, out);
+    let shape = comptime!(MmaShape::new(m, n, k));
     let form = comptime!(d.operands().block_scaled());
-    assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, m, n, k);
-    assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, m, n, k);
-    let steps = lane_run_steps::<EL>(m, n, k);
+    assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, shape);
+    assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, shape);
+    let steps = lane_run_steps::<EL>(shape);
     let refuses = comptime!(form.is_none() && steps == 1);
     refuse_factors_for_mma_where(lhs, rhs, refuses);
     flattened_k(lhs, rhs, out);
@@ -458,13 +459,11 @@ fn assert_block_scaled_in_memory<F: Numeric>(
     factor: &Tile,
     #[comptime] form: Option<BlockScaledOperands>,
     #[comptime] ident: MatrixIdent,
-    #[comptime] m: usize,
-    #[comptime] n: usize,
-    #[comptime] k: usize,
+    #[comptime] shape: MmaShape,
 ) {
     let in_memory = factor.is_memory();
     if comptime!(form.is_some() && in_memory) {
-        assert_block_scaled::<F>(factor, form.unwrap(), ident, m, n, k);
+        assert_block_scaled::<F>(factor, form.unwrap(), ident, shape);
     }
 }
 

@@ -39,13 +39,6 @@ impl PartitioningExpand {
     }
 }
 
-impl PartitioningExpand {
-    /// The space these levels cut, as a kernel reads it.
-    pub(crate) fn __expand_space_method(&self, _scope: &Scope) -> &crate::space::base::SpaceExpand {
-        &self.space
-    }
-}
-
 impl Partitioning {
     /// The levels, outermost first.
     pub fn levels(&self) -> &[Level] {
@@ -60,6 +53,11 @@ impl Partitioning {
 
 #[cube]
 impl Partitioning {
+    /// The space these levels cut.
+    pub fn space(&self) -> &Space {
+        &self.space
+    }
+
     /// The regions of the first level: what `for cube in space` iterates.
     pub fn walk(&self) -> Walk {
         Region::root(self).walk()
@@ -100,11 +98,6 @@ impl Partitioning {
         Self { space, levels }
     }
 
-    /// The space these levels cut.
-    pub fn space(&self) -> &Space {
-        &self.space
-    }
-
     /// This partitioning with every extent `Dynamic`.
     pub fn all_dynamic(self) -> Self {
         Partitioning {
@@ -133,7 +126,7 @@ impl Partitioning {
         );
         let mut space = self.space.clone();
         for level in &self.levels {
-            if level.overhangs(&space, dimension) {
+            if level.overhangs(&space, &space, dimension) {
                 return true;
             }
             space = level.child(&space);
@@ -317,7 +310,7 @@ impl Partitioning {
         let mut space = self.space.clone();
         for level in &self.levels {
             for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
-                *hangs |= level.overhangs(&space, dimension);
+                *hangs |= level.overhangs(&space, &space, dimension);
             }
             space = level.child(&space);
         }
@@ -612,5 +605,62 @@ mod tests {
         assert_eq!(partitioning.box_of(ComputeScope::Cube), cube);
         let plane = Space::new(&[(M, 64), (N, 64), (K, 64)]);
         assert_eq!(partitioning.box_of(ComputeScope::Plane), plane);
+    }
+
+    /// A CPU-matmul-shaped scheme: cube tiles of `planes x leaf` leaves over `(m, n, k)`, `K`
+    /// handed down whole to the cube and stepped by `leaf_k` under the plane grid.
+    fn cpu_matmul_nest(m: usize, n: usize, k: usize) -> Partitioning {
+        let (leaf_m, leaf_n, leaf_k) = (8, 8, 4);
+        let (planes_m, planes_n) = (2, 4);
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(M, leaf_m), (N, leaf_n), (K, leaf_k)])
+                .walk_every(&[K])
+                .walk(&[(M, planes_m), (N, planes_n)])
+                .walk_every(&[M, N])
+                .build(),
+        )
+    }
+
+    /// Every level divides: cube tiles 16×32, leaves 8×8×4.
+    #[test]
+    fn overhangs_nothing_where_every_level_divides() {
+        let partitioning = cpu_matmul_nest(64, 64, 16);
+        assert!(!partitioning.overhangs(M));
+        assert!(!partitioning.overhangs(N));
+        assert!(!partitioning.overhangs(K));
+    }
+
+    /// m = 40 is not a multiple of the cube tile (16): M overhangs (the CPU matmul's `check_m`).
+    /// Within a cube the plane split is exact by construction, so the leaf level adds nothing.
+    #[test]
+    fn overhangs_where_the_cube_tile_misdivides() {
+        assert!(cpu_matmul_nest(40, 64, 16).overhangs(M));
+    }
+
+    /// K is handed to the cube whole (nothing to overhang); k = 18 fails only at the leaf
+    /// (`leaf_k` = 4): the deeper every-level alone drives the overhang (the CPU matmul's
+    /// `check_k`).
+    #[test]
+    fn overhangs_where_only_the_leaf_misdivides() {
+        let partitioning = cpu_matmul_nest(64, 64, 18);
+        assert!(partitioning.overhangs(K));
+        assert!(!partitioning.overhangs(M));
+    }
+
+    #[test]
+    fn overhangs_with_no_level_never() {
+        // No level: nothing to misdivide.
+        assert!(!Partitioning::new(Space::new(&[(M, 7)]), vec![]).overhangs(M));
+    }
+
+    #[test]
+    #[should_panic(expected = "concrete space")]
+    fn overhangs_dynamic_dimension_panics() {
+        let partitioning = Partitioning::new(
+            Space::new(&[(M, 64)]).all_dynamic(),
+            Levels::leaf(&[(M, 16)]).walk_every(&[M]).build(),
+        );
+        let _ = partitioning.overhangs(M);
     }
 }

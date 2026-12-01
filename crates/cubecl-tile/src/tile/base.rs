@@ -44,7 +44,7 @@ use crate::tile::queries;
 use crate::tile::scales;
 use crate::tile::slices;
 use crate::*;
-use cubecl::cmma::{Matrix, MatrixIdent, MatrixLayout};
+use cubecl::cmma::{Matrix, MatrixIdent};
 use cubecl::quant::scheme::QuantValue;
 use cubecl_std::tensor::{View, ViewMut};
 
@@ -490,8 +490,15 @@ impl Tile {
             walk.depth(),
             walk.parent().path().root_levels(),
         ));
-        let tile =
-            Memory::smem_owned::<T>(&place.space, vector_size, storage, 0usize, 0usize, owner);
+        let stage = comptime!(SmemStage {
+            space: place.space.clone(),
+            vector_size,
+            storage,
+            units: None,
+            alignment: None,
+            owner,
+        });
+        let tile = Memory::smem_owned::<T>(&stage);
         Tile::new::<T>(tile.kind, place.clone())
     }
 
@@ -679,6 +686,7 @@ impl Tile {
     }
 }
 
+#[cube]
 impl Tile {
     /// The pair of these values and `scale`: their product, taken where it is read. It reads as
     /// the values do with each multiplied by the one `scale` Broadcasts to it, so every dimension
@@ -689,15 +697,15 @@ impl Tile {
     /// # Panics
     ///
     /// Expansion panics when `scale` varies along a dimension the values do not span.
-    pub fn mul(&self, _scale: &Tile) -> Tile {
-        unexpanded!()
+    pub fn mul(&self, scale: &Tile) -> Tile {
+        scales::mul(self, scale)
     }
 
     /// The two tiles this one is the product of ([`mul`](Tile::mul)), the inverse of it: stored
     /// values are the product of themselves and one ([`Procedural::one`]). Values that index a
     /// table are read with their scales, so they too are the product of themselves and one.
     pub fn factor(&self) -> (Tile, Tile) {
-        unexpanded!()
+        scales::factor(self)
     }
 
     /// The value of a tile that varies along no dimension, as `f32`.
@@ -706,7 +714,7 @@ impl Tile {
     ///
     /// Expansion panics on a tile that varies along a dimension.
     pub fn whole(&self) -> f32 {
-        unexpanded!()
+        scales::whole(self)
     }
 
     /// These values with their scales kept beside them by a stage, which then holds the values as
@@ -715,7 +723,7 @@ impl Tile {
     /// the coarser scales out for the sum first ([`factor`](Tile::factor)). Values that carry no
     /// scale are staged as before.
     pub fn scales_kept_beside(&self) -> Tile {
-        unexpanded!()
+        scales::scales_kept_beside(self)
     }
 }
 
@@ -723,26 +731,6 @@ impl TileExpand {
     /// This tile's own box, readable inside `comptime!`.
     pub fn space(&self) -> Space {
         self.place.space.clone()
-    }
-
-    pub fn __expand_mul_method(&self, scope: &Scope, scale: &TileExpand) -> TileExpand {
-        scales::expand_mul(self, scope, scale)
-    }
-
-    pub fn __expand_factor_method(&self, scope: &Scope) -> (TileExpand, TileExpand) {
-        scales::expand_factor(self, scope)
-    }
-
-    pub fn __expand_whole_method(&self, scope: &Scope) -> NativeExpand<f32> {
-        FactorExpand::of(self).__expand_whole_method(scope)
-    }
-
-    pub fn __expand_scales_kept_beside_method(&self, _scope: &Scope) -> TileExpand {
-        scales::expand_scales_kept_beside(self, _scope)
-    }
-
-    pub fn __expand_lookup_method(&self, _scope: &Scope, table: &TileExpand) -> TileExpand {
-        scales::expand_lookup(self, _scope, table)
     }
 }
 
@@ -832,20 +820,14 @@ impl Tile {
 
     /// This factor as the `ident` operand of a manual-mma contraction: the fragment it holds, the
     /// accumulators it holds along `k` reread as the `A` they contract as, or its window loaded in
-    /// `layout`, a fragment deeper than its instruction as `load` says.
-    #[allow(clippy::too_many_arguments)]
+    /// `spec.layout`, a fragment deeper than its instruction as `load` says.
     pub(crate) fn mma_operand<T: Numeric>(
         &self,
         #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
+        #[comptime] spec: MmaFragmentSpec,
         #[comptime] load: DeepLoad,
     ) -> MmaData {
-        mma::mma_operand::<T>(self, ident, m, n, k, layout, io, operands, load)
+        mma::mma_operand::<T>(self, ident, spec, load)
     }
 
     /// How a register fetch holds this stage's fill from `src`, unless it cannot.
@@ -1432,26 +1414,29 @@ impl Tile {
     }
 }
 
+#[cube]
 impl Tile {
+    /// Whether each of the `factors` factors of a separable recipe reads the `row` and the `col`
+    /// coordinates; every factor reads both on any other tile. `None` where there are no factors.
     pub(crate) fn factor_dependencies(
         &self,
-        _factors: Option<usize>,
-        _row: Dimension,
-        _col: Dimension,
+        #[comptime] factors: Option<usize>,
+        #[comptime] row: Dimension,
+        #[comptime] col: Dimension,
     ) -> comptime_type!(Option<Vec<(bool, bool)>>) {
-        unexpanded!()
+        queries::factor_dependencies(self, factors, row, col)
     }
 
     /// The factor a leaf reads these values under.
     pub(crate) fn reader(
         &self,
-        _dimensions: MatrixDimensions,
-        _matrix: usize,
-        _side: Side,
-        _out: Space,
-        _acc_dimensions: MatrixDimensions,
+        #[comptime] dimensions: MatrixDimensions,
+        matrix: usize,
+        #[comptime] side: Side,
+        #[comptime] out: Space,
+        #[comptime] acc_dimensions: MatrixDimensions,
     ) -> FactorReader {
-        unexpanded!()
+        scales::reader(self, dimensions, matrix, side, out, acc_dimensions)
     }
 
     /// These values read placed: an `e2m1` field the device emulates decoded without its lift,
@@ -1459,48 +1444,50 @@ impl Tile {
     /// multiply a reader rather than one a value. What a leaf that applies the factor to every
     /// value it reads takes; any other tile as it is.
     pub(crate) fn placed(&self) -> Tile {
-        unexpanded!()
+        scales::placed(self)
     }
 
     /// This tile's values read as `packing` says, the same memory: what a stage of
     /// [words](Packing::Words) holds, which its shared memory, filled with the words as they
     /// lie, would otherwise call plain.
-    pub(crate) fn served_as(&self, _packing: Packing) -> Tile {
-        unexpanded!()
+    pub(crate) fn served_as(&self, #[comptime] packing: Packing) -> Tile {
+        scales::served_as(self, packing)
     }
 
     /// These values as indices into `table`, decoded only by
     /// [`dequantize_from`](Tile::dequantize_from) and [`decoded`](Tile::decoded): what an operand bound under a codebook
     /// ([`TileTensorLaunch::codebook`]) is served as.
     #[allow(dead_code)] // Reached through its expand, from `TileTensor::tile`.
-    pub(crate) fn lookup(&self, _table: &Tile) -> Tile {
-        unexpanded!()
+    pub(crate) fn lookup(&self, table: &Tile) -> Tile {
+        scales::lookup(self, table)
     }
 
-    pub(crate) fn refuse_factor(&self, _site: &str) {
-        unexpanded!()
+    /// Refuses, at `site`, values that index a table, and values in memory that carry scales: a
+    /// leaf that takes its operands from registers has nowhere to land them.
+    pub(crate) fn refuse_factor(&self, #[comptime] site: &str) {
+        scales::refuse_factor(self, site)
     }
 
     /// Whether these values carry scales ([`mul`](Tile::mul)) or index a table
     /// ([`lookup`](Tile::lookup)).
     pub(crate) fn quantized(&self) -> comptime_type!(bool) {
-        unexpanded!()
+        scales::quantized(self)
     }
 
     /// How many scales these values carry ([`mul`](Tile::mul)), down the chain.
     pub(crate) fn factor_levels(&self) -> comptime_type!(usize) {
-        unexpanded!()
+        self.carried_scales().depth()
     }
 
     /// This tile without the scales it carries.
     pub(crate) fn unscaled(&self) -> Tile {
-        unexpanded!()
+        scales::unscaled(self)
     }
 
     /// The innermost level of the scales these values carry, alone: what a block-scaled
     /// instruction reads a scale of per block.
     pub(crate) fn innermost_factor(&self) -> Factor {
-        unexpanded!()
+        intrinsic!(|_| self.carried_scales().innermost())
     }
 
     /// Whether filling a stage from these values decodes them: they carry scales or a table, and
@@ -1510,12 +1497,12 @@ impl Tile {
     /// block-scaled instruction reads those, so the values are staged as they are stored and the
     /// scales staged with them.
     pub(crate) fn decodes(&self) -> comptime_type!(bool) {
-        unexpanded!()
+        scales::decodes(self)
     }
 
     /// Whether these values carry scales a stage keeps beside them ([`decodes`](Tile::decodes)).
     pub(crate) fn scales_beside(&self) -> comptime_type!(bool) {
-        unexpanded!()
+        scales::scales_beside(self)
     }
 
     /// What a plane's fragments of this operand load from: values, codes staged as stored and
@@ -1523,50 +1510,50 @@ impl Tile {
     /// packed values a stage fill decodes on the way
     /// ([`Instruction::for_accumulator`](crate::Instruction::for_accumulator)).
     pub(crate) fn fragment_source(&self) -> comptime_type!(FragmentSource) {
-        unexpanded!()
+        scales::fragment_source(self)
     }
 
     /// This stage of `operand` with `operand`'s scales staged beside it as `spec` shapes it,
     /// where a stage keeps them beside it ([`decodes`](Tile::decodes)); itself otherwise.
-    pub(crate) fn with_scales_staged(&self, _operand: &Tile, _spec: StageSpec) -> Tile {
-        unexpanded!()
+    pub(crate) fn with_scales_staged(&self, operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
+        scales::with_scales_staged(self, operand, spec)
     }
 
     /// Fill the scales this stage keeps beside its values from `src`'s, under `meeting`; nothing
     /// where it keeps none.
-    pub(crate) fn fill_scales_from(&self, _src: &Tile, _meeting: &Meeting) {
-        unexpanded!()
+    pub(crate) fn fill_scales_from(&self, src: &Tile, meeting: &Meeting) {
+        scales::fill_scales_from(self, src, meeting)
     }
 
     /// Free the shared memory of the scales this stage keeps beside its values.
     pub(crate) fn free_scales(&self) {
-        unexpanded!()
+        scales::free_scales(self)
     }
 
     /// The scales a stage of these values keeps beside them, as a slot plans them; none where
     /// it keeps none.
     pub(crate) fn scale_operands(&self) -> comptime_type!(Vec<StageOperand>) {
-        unexpanded!()
+        scales::scale_operands(self)
     }
 
     /// This tile with its table read where `step` cuts the table's keys: its window, and the
     /// windows of the scales it carries that span the dimension the entry places, placed by the
     /// entry. Any other tile, or step, as it is.
-    pub(crate) fn indexed_at(self, _step: &Step) -> Tile {
-        cubecl::unexpanded!()
+    pub(crate) fn indexed_at(self, step: &Step) -> Tile {
+        index::indexed_at(self, step)
     }
 
     /// This tile with `table` to read where a step cuts its keys.
     #[allow(dead_code)] // Reached through its expand, from `TileTensor::tile`.
-    pub(crate) fn with_index(self, _table: IndexTable) -> Tile {
-        cubecl::unexpanded!()
+    pub(crate) fn with_index(self, table: IndexTable) -> Tile {
+        index::with_index(self, table)
     }
 
     /// This tile with its table read at its first entry: what a table whose keys no level cuts
     /// holds, the keys being one tile.
     #[allow(dead_code)] // Reached through its expand, from `TileTensor::tile`.
     pub(crate) fn indexed_whole(self) -> Tile {
-        cubecl::unexpanded!()
+        index::indexed_whole(self)
     }
 
     /// This tile read where a walk proved it inside its run: a window masked only past the run's
@@ -1574,20 +1561,20 @@ impl Tile {
     /// they are.
     #[allow(dead_code)] // Reached through its expand, from `Payload::inside_runs`.
     pub(crate) fn inside_run(&self) -> Tile {
-        cubecl::unexpanded!()
+        index::inside_run(self)
     }
 
     /// This operand as a slot plans its stage: who moves it, the dimensions it spans, and the keys
     /// of a table it has yet to read.
     pub(crate) fn stage_operand(&self) -> comptime_type!(StageOperand) {
-        cubecl::unexpanded!()
+        index::stage_operand(self)
     }
 
     /// This tile shaped as one region of `level` holds it, for a stage: one wide along the
     /// dimension its table places where `level` cuts the table's keys, and so are the scales it
     /// carries that span it. Its window is not moved; the fill of each region places it.
-    pub(crate) fn shaped_for(&self, _level: Level) -> Tile {
-        cubecl::unexpanded!()
+    pub(crate) fn shaped_for(&self, #[comptime] level: Level) -> Tile {
+        index::shaped_for(self, level)
     }
 }
 
@@ -1624,16 +1611,6 @@ impl TileExpand {
         self.element
     }
 
-    pub(crate) fn __expand_factor_dependencies_method(
-        &self,
-        scope: &Scope,
-        factors: Option<usize>,
-        row: Dimension,
-        col: Dimension,
-    ) -> Option<Vec<(bool, bool)>> {
-        queries::expand_factor_dependencies(self, scope, factors, row, col)
-    }
-
     /// These values under `factor` in place of their own.
     pub(crate) fn with_factor(&self, factor: FactorExpand) -> TileExpand {
         scales::with_factor(self, factor)
@@ -1650,120 +1627,14 @@ impl TileExpand {
         scales::is_one(self)
     }
 
-    pub(crate) fn __expand_reader_method(
-        &self,
-        scope: &Scope,
-        dimensions: MatrixDimensions,
-        matrix: NativeExpand<usize>,
-        side: Side,
-        out: Space,
-        acc_dimensions: MatrixDimensions,
-    ) -> FactorReaderExpand {
-        scales::expand_reader(self, scope, dimensions, matrix, side, out, acc_dimensions)
-    }
-
-    pub(crate) fn __expand_served_as_method(&self, _scope: &Scope, packing: Packing) -> TileExpand {
-        scales::expand_served_as(self, _scope, packing)
-    }
-
-    pub(crate) fn __expand_placed_method(&self, _scope: &Scope) -> TileExpand {
-        scales::expand_placed(self, _scope)
-    }
-
-    pub(crate) fn __expand_quantized_method(&self, _scope: &Scope) -> bool {
-        scales::expand_quantized(self, _scope)
-    }
-
-    pub(crate) fn __expand_factor_levels_method(&self, _scope: &Scope) -> usize {
-        self.factor.depth()
-    }
-
-    pub(crate) fn __expand_unscaled_method(&self, _scope: &Scope) -> TileExpand {
-        scales::expand_unscaled(self, _scope)
-    }
-
-    pub(crate) fn __expand_innermost_factor_method(&self, _scope: &Scope) -> FactorExpand {
-        self.factor.innermost()
-    }
-
-    pub(crate) fn __expand_decodes_method(&self, scope: &Scope) -> bool {
-        scales::expand_decodes(self, scope)
-    }
-
-    pub(crate) fn __expand_scales_beside_method(&self, scope: &Scope) -> bool {
-        scales::expand_scales_beside(self, scope)
-    }
-
-    pub(crate) fn __expand_fragment_source_method(&self, scope: &Scope) -> FragmentSource {
-        scales::expand_fragment_source(self, scope)
-    }
-
-    pub(crate) fn __expand_with_scales_staged_method(
-        &self,
-        scope: &Scope,
-        operand: &TileExpand,
-        spec: StageSpec,
-    ) -> TileExpand {
-        scales::expand_with_scales_staged(self, scope, operand, spec)
-    }
-
-    pub(crate) fn __expand_fill_scales_from_method(
-        &self,
-        scope: &Scope,
-        src: &TileExpand,
-        meeting: &MeetingExpand,
-    ) {
-        scales::expand_fill_scales_from(self, scope, src, meeting)
-    }
-
-    pub(crate) fn __expand_scale_operands_method(&self, scope: &Scope) -> Vec<StageOperand> {
-        scales::expand_scale_operands(self, scope)
-    }
-
-    pub(crate) fn __expand_free_scales_method(&self, scope: &Scope) {
-        scales::expand_free_scales(self, scope)
-    }
-
-    pub(crate) fn __expand_refuse_factor_method(&self, _scope: &Scope, site: &str) {
-        scales::expand_refuse_factor(self, _scope, site)
-    }
-
-    pub(crate) fn __expand_indexed_at_method(self, scope: &Scope, step: &StepExpand) -> TileExpand {
-        index::expand_indexed_at(self, scope, step)
-    }
-
-    pub(crate) fn __expand_indexed_whole_method(self, scope: &Scope) -> TileExpand {
-        index::expand_indexed_whole(self, scope)
-    }
-
-    pub(crate) fn __expand_with_index_method(
-        self,
-        _scope: &Scope,
-        table: IndexTableExpand,
-    ) -> TileExpand {
-        index::expand_with_index(self, _scope, table)
-    }
-
     /// The dimension an index placed a run of this tile along, where it holds one.
     pub(crate) fn run_dimension(&self) -> Option<Dimension> {
         index::run_dimension(self)
     }
 
-    pub(crate) fn __expand_inside_run_method(&self, _scope: &Scope) -> TileExpand {
-        index::expand_inside_run(self, _scope)
-    }
-
-    pub(crate) fn __expand_stage_operand_method(&self, scope: &Scope) -> StageOperand {
-        index::expand_stage_operand(self, scope)
-    }
-
     /// The keys of a table this tile has yet to read; none where it has none, or has read it.
     pub(crate) fn pending_keys(&self) -> Vec<Dimension> {
         index::pending_keys(self)
-    }
-
-    pub(crate) fn __expand_shaped_for_method(&self, _scope: &Scope, level: Level) -> TileExpand {
-        index::expand_shaped_for(self, _scope, level)
     }
 }
 

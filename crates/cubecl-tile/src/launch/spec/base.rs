@@ -31,7 +31,8 @@ pub struct TileSpec {
     /// How the buffer is stored: its stated storage tiles, finest first, as its
     /// [`StoragePartitioning`](crate::StoragePartitioning) reads back. Empty for a plain buffer.
     /// What a load of it covers is the kernel's to pick
-    /// ([`VectorTile::new`](crate::VectorTile::new)).
+    /// ([`VectorTile::new`](crate::VectorTile::new)). Read in order from the finest tile, and
+    /// stated whole.
     stored_tiles: Vec<(Dimension, usize)>,
     /// Who moves this operand into a stage ([`delivery`](Self::delivery)).
     delivery: Delivery,

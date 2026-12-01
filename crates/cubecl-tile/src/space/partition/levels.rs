@@ -10,44 +10,12 @@
 //!     .build()
 //! ```
 //!
-//! An `every` level ([`Count::All`]) closes its dimension; only a level dealing it in runs may name
+//! An `every` level ([`Count::All`](crate::Count::All)) closes its dimension; only a level dealing it in runs may name
 //! it again: a cube level [`across`](Levels::across) it, or
 //! [`planes_across`](Levels::planes_across) it.
 
-use super::{CubeOrder, LaunchSpan, PlaneOrder, UnitCube};
-use crate::{ComputeScope, Count, Coverage, Dimension, Level, Spread};
-
-/// One level as the builder holds it before it is a [`Level`].
-#[derive(Clone, Debug)]
-struct StatedLevel {
-    coverage: Coverage,
-    /// `(dimension, tile size, count)`; an every-level's count is unused.
-    tiles: Vec<(Dimension, usize, usize)>,
-    takes: Takes,
-    /// A cube or plane level distributing one of its dimensions across several cubes or planes, in
-    /// runs.
-    across: Option<(Dimension, usize)>,
-    shared_by: Option<usize>,
-    fillers: usize,
-    /// Batch dimensions this cube level hands out one tile of, each with the size the levels
-    /// below give it.
-    batches: Vec<(Dimension, usize)>,
-    interleaved: Vec<Dimension>,
-    reversed: Vec<Dimension>,
-    /// Closed dimensions this cube or plane level names again, to distribute in runs.
-    reopened: Vec<Dimension>,
-    order: CubeOrder,
-    /// Who across the whole launch takes this level's tiles, where it spans the launch.
-    launch_span: Option<LaunchSpan>,
-}
-
-/// Which [`Count`] a stated level's entries carry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Takes {
-    Stated,
-    Every,
-    DistributedToUnits,
-}
+use super::{CubeOrder, LaunchSpan, PlaneOrder, StatedLevel, StatedLevels, UnitCube};
+use crate::{ComputeScope, Coverage, Dimension, Level};
 
 /// A partitioning stated from the leaf up.
 ///
@@ -75,21 +43,17 @@ enum Takes {
 /// what was stated below it.
 #[derive(Clone, Debug)]
 pub struct Levels {
-    /// What one tile of each dimension covers so far, leaf up.
-    sizes: Vec<(Dimension, usize)>,
-    /// Dimensions an `every` level closed.
-    closed: Vec<Dimension>,
-    /// Innermost first; [`build`](Self::build) reverses.
-    stated: Vec<StatedLevel>,
+    stated: StatedLevels,
 }
 
 impl Levels {
     /// The tile one worker holds at the bottom, e.g. an instruction's shape.
     pub fn leaf(tile: &[(Dimension, usize)]) -> Self {
         Levels {
-            sizes: tile.to_vec(),
-            closed: Vec::new(),
-            stated: Vec::new(),
+            stated: StatedLevels {
+                leaf: tile.to_vec(),
+                levels: Vec::new(),
+            },
         }
     }
 
@@ -99,7 +63,7 @@ impl Levels {
     ///
     /// Where a count is zero, or names a dimension a level below took whole.
     pub fn walk(self, counts: &[(Dimension, usize)]) -> Self {
-        self.state(Coverage::Walk, counts)
+        self.stating(|stated| stated.counting(Coverage::Walk, counts))
     }
 
     /// Every worker steps through every tile of the level below along `dimensions`.
@@ -108,7 +72,7 @@ impl Levels {
     ///
     /// Where a level below took one of `dimensions` whole.
     pub fn walk_every(self, dimensions: &[Dimension]) -> Self {
-        self.every(Coverage::Walk, dimensions)
+        self.stating(|stated| stated.every(Coverage::Walk, dimensions))
     }
 
     /// This many of the thing below, one per unit of the plane.
@@ -117,7 +81,8 @@ impl Levels {
     ///
     /// Where a count is zero, or names a dimension a level below took whole.
     pub fn units(self, counts: &[(Dimension, usize)]) -> Self {
-        self.state(Coverage::Distribute(ComputeScope::Unit), counts)
+        let units = Coverage::Distribute(ComputeScope::Unit);
+        self.stating(|stated| stated.counting(units, counts))
     }
 
     /// This many of the level below, taken in turns by however many units the launch runs.
@@ -125,17 +90,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where a count is zero, or names a dimension a level below took whole.
-    pub fn units_distributed(mut self, dimension: Dimension, count: usize) -> Self {
-        let tiles = vec![(dimension, self.size(dimension), count)];
-        let mut stated = StatedLevel::new(
-            Coverage::Distribute(ComputeScope::Unit),
-            tiles,
-            Takes::DistributedToUnits,
-        );
-        stated.interleaved.push(dimension);
-        self.stated.push(stated);
-        self.grow(dimension, count);
-        self
+    pub fn units_distributed(self, dimension: Dimension, count: usize) -> Self {
+        self.stating(|stated| stated.distributed_to_units(dimension, count))
     }
 
     /// This many of the level below, one per plane of the cube.
@@ -144,7 +100,8 @@ impl Levels {
     ///
     /// Where a count is zero, or names a dimension a level below took whole.
     pub fn planes(self, counts: &[(Dimension, usize)]) -> Self {
-        self.state(Coverage::Distribute(ComputeScope::Plane), counts)
+        let planes = Coverage::Distribute(ComputeScope::Plane);
+        self.stating(|stated| stated.counting(planes, counts))
     }
 
     /// This many of the level below, one per group of `planes` consecutive planes of the cube: an
@@ -159,10 +116,8 @@ impl Levels {
             planes > 1,
             "Levels::plane_groups: a group of {planes} plane is a plane; state `planes`"
         );
-        self.state(
-            Coverage::Distribute(ComputeScope::PlaneGroup { planes }),
-            counts,
-        )
+        let groups = Coverage::Distribute(ComputeScope::PlaneGroup { planes });
+        self.stating(|stated| stated.counting(groups, counts))
     }
 
     /// Every tile of the level below along `dimension`, dealt to `planes` planes of the cube in
@@ -177,9 +132,7 @@ impl Levels {
             planes > 0,
             "Levels::planes_across: the tiles should go to at least one plane"
         );
-        let mut levels = self.every(Coverage::Distribute(ComputeScope::Plane), &[dimension]);
-        levels.last("planes_across").across = Some((dimension, planes));
-        levels
+        self.stating(|stated| stated.planes_across(dimension, planes))
     }
 
     /// One cube for every box these dimensions hold; the entries ride the grid's `X`, `Y`, `Z` in
@@ -195,26 +148,13 @@ impl Levels {
     ///
     /// Where `dimensions` names more than three, or, stated above another cube level, that
     /// level names more than two or batches.
-    pub fn cubes(mut self, dimensions: &[Dimension]) -> Self {
+    pub fn cubes(self, dimensions: &[Dimension]) -> Self {
         assert!(
             dimensions.len() <= 3,
             "Levels::cubes: {} dimensions, but a launch grid has three dimensions",
             dimensions.len()
         );
-        let below = Coverage::Distribute(ComputeScope::Cube);
-        let Some(inner) = self.stated.iter().find(|stated| stated.coverage == below) else {
-            return self.every(below, dimensions);
-        };
-        assert!(
-            inner.tiles.len() <= 2 && inner.batches.is_empty(),
-            "Levels::cubes: a cube level above another rides the grid's Z, which the one below \
-             holds"
-        );
-        let mut stated = StatedLevel::new(below, Vec::new(), Takes::Every);
-        stated.batches = self.sized(dimensions);
-        self.stated.push(stated);
-        self.closed.extend_from_slice(dimensions);
-        self
+        self.stating(|stated| stated.cubes(dimensions))
     }
 
     /// One plane of the launch for every tile these dimensions hold, the planes taking them in
@@ -225,16 +165,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where a level below took one of `dimensions` whole.
-    pub fn launch_planes(mut self, dimensions: &[Dimension], order: PlaneOrder) -> Self {
-        self = self.every(Coverage::Distribute(ComputeScope::Plane), dimensions);
-        let stated = self.last("launch_planes");
-        assert!(
-            stated.reopened.is_empty(),
-            "Levels::launch_planes: {:?} was taken whole by a level below",
-            stated.reopened
-        );
-        stated.launch_span = Some(LaunchSpan::Planes(order));
-        self
+    pub fn launch_planes(self, dimensions: &[Dimension], order: PlaneOrder) -> Self {
+        self.stating(|stated| stated.spanning_launch(dimensions, LaunchSpan::Planes(order)))
     }
 
     /// One unit of the launch for every tile these dimensions hold, in row order, the units grouped
@@ -245,16 +177,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where a level below took one of `dimensions` whole.
-    pub fn launch_units(mut self, dimensions: &[Dimension], cube: UnitCube) -> Self {
-        self = self.every(Coverage::Distribute(ComputeScope::Unit), dimensions);
-        let stated = self.last("launch_units");
-        assert!(
-            stated.reopened.is_empty(),
-            "Levels::launch_units: {:?} was taken whole by a level below",
-            stated.reopened
-        );
-        stated.launch_span = Some(LaunchSpan::Units(cube));
-        self
+    pub fn launch_units(self, dimensions: &[Dimension], cube: UnitCube) -> Self {
+        self.stating(|stated| stated.spanning_launch(dimensions, LaunchSpan::Units(cube)))
     }
 
     /// Distribute `dimension` of the cube level just stated across `cubes` cubes, each a run
@@ -264,23 +188,23 @@ impl Levels {
     ///
     /// Where `cubes` is zero, no level is stated yet, or the level just stated is no cube level
     /// naming `dimension`.
-    pub fn across(mut self, dimension: Dimension, cubes: usize) -> Self {
+    pub fn across(self, dimension: Dimension, cubes: usize) -> Self {
         assert!(
             cubes > 0,
             "Levels::across: the runs should go to at least one cube"
         );
-        let stated = self.last("across");
-        assert!(
-            stated.coverage == Coverage::Distribute(ComputeScope::Cube),
-            "Levels::across: only cubes take a dimension in runs here; the level just stated is {:?}",
-            stated.coverage
-        );
-        assert!(
-            stated.tiles.iter().any(|&(a, _, _)| a == dimension),
-            "Levels::across: {dimension:?} is not a dimension of the cube level just stated; name it there"
-        );
-        stated.across = Some((dimension, cubes));
-        self
+        self.modifying("across", |stated| {
+            assert!(
+                stated.coverage == Coverage::Distribute(ComputeScope::Cube),
+                "Levels::across: only cubes take a dimension in runs here; the level just stated is {:?}",
+                stated.coverage
+            );
+            assert!(
+                stated.names(dimension),
+                "Levels::across: {dimension:?} is not a dimension of the cube level just stated; name it there"
+            );
+            stated.across = Some((dimension, cubes));
+        })
     }
 
     /// Distribute this level's tiles to `cubes` cubes as one flat index (stream-K).
@@ -288,13 +212,12 @@ impl Levels {
     /// # Panics
     ///
     /// Where `cubes` is zero, or no level is stated yet.
-    pub fn shared_by(mut self, cubes: usize) -> Self {
+    pub fn shared_by(self, cubes: usize) -> Self {
         assert!(
             cubes > 0,
             "Levels::shared_by: the tiles should go to at least one cube"
         );
-        self.last("shared_by").shared_by = Some(cubes);
-        self
+        self.modifying("shared_by", |stated| stated.shared_by = Some(cubes))
     }
 
     /// The order the cube level just stated distributes its boxes to the grid.
@@ -302,15 +225,15 @@ impl Levels {
     /// # Panics
     ///
     /// Where the level just stated is no cube level, or none is stated.
-    pub fn ordered(mut self, order: CubeOrder) -> Self {
-        let stated = self.last("ordered");
-        assert!(
-            stated.coverage == Coverage::Distribute(ComputeScope::Cube),
-            "Levels::ordered: only cubes are distributed to a grid; the level just stated is {:?}",
-            stated.coverage
-        );
-        stated.order = order.canonicalize();
-        self
+    pub fn ordered(self, order: CubeOrder) -> Self {
+        self.modifying("ordered", |stated| {
+            assert!(
+                stated.coverage == Coverage::Distribute(ComputeScope::Cube),
+                "Levels::ordered: only cubes are distributed to a grid; the level just stated is {:?}",
+                stated.coverage
+            );
+            stated.order = order.canonicalize();
+        })
     }
 
     /// This walk's stages are filled by `n` extra planes that take no tile.
@@ -318,9 +241,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where no level is stated yet.
-    pub fn filled_by(mut self, n: usize) -> Self {
-        self.last("filled_by").fillers = n;
-        self
+    pub fn filled_by(self, n: usize) -> Self {
+        self.modifying("filled_by", |stated| stated.fillers = n)
     }
 
     /// Batch dimensions this cube level hands out one of.
@@ -328,10 +250,9 @@ impl Levels {
     /// # Panics
     ///
     /// Where no level is stated yet.
-    pub fn batches(mut self, dimensions: &[Dimension]) -> Self {
-        let sized = self.sized(dimensions);
-        self.last("batches").batches.extend(sized);
-        self
+    pub fn batches(self, dimensions: &[Dimension]) -> Self {
+        let sized = self.stated.sized(dimensions);
+        self.modifying("batches", |stated| stated.batches.extend(sized))
     }
 
     /// The workers of the level just stated take `dimension`'s tiles in turns rather than in runs.
@@ -339,9 +260,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where no level is stated yet.
-    pub fn interleaved(mut self, dimension: Dimension) -> Self {
-        self.last("interleaved").interleaved.push(dimension);
-        self
+    pub fn interleaved(self, dimension: Dimension) -> Self {
+        self.modifying("interleaved", |stated| stated.interleaved.push(dimension))
     }
 
     /// The level just stated, a cube level or one spanning the launch, hands out
@@ -352,9 +272,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where no level is stated yet.
-    pub fn reversed(mut self, dimension: Dimension) -> Self {
-        self.last("reversed").reversed.push(dimension);
-        self
+    pub fn reversed(self, dimension: Dimension) -> Self {
+        self.modifying("reversed", |stated| stated.reversed.push(dimension))
     }
 
     /// The levels, outermost first.
@@ -365,36 +284,7 @@ impl Levels {
     /// level spanning the launch is interleaved, shared, filled or batched, or plane groups are
     /// dealt by more than one level or beside a level of single planes.
     pub fn build(self) -> Vec<Level> {
-        for stated in &self.stated {
-            for &dimension in &stated.reopened {
-                assert!(
-                    matches!(stated.across, Some((a, _)) if a == dimension),
-                    "Levels::cubes: {dimension:?} was taken whole by a level below; a cube level names \
-                     it again only to distribute it across cubes (`.across({dimension:?}, n)`)"
-                );
-            }
-        }
-        let groups = self
-            .stated
-            .iter()
-            .filter(|stated| {
-                matches!(
-                    stated.coverage,
-                    Coverage::Distribute(ComputeScope::PlaneGroup { .. })
-                )
-            })
-            .count();
-        let planes = self
-            .stated
-            .iter()
-            .any(|stated| stated.coverage == Coverage::Distribute(ComputeScope::Plane));
-        assert!(
-            groups == 0 || (groups == 1 && !planes),
-            "Levels: a cube's planes are dealt to plane groups by one level, beside no level of \
-             single planes; these levels state {groups} plane group level(s){}",
-            if planes { " and a plane level" } else { "" }
-        );
-        self.stated.iter().rev().map(StatedLevel::level).collect()
+        self.stated.built()
     }
 
     /// The single level this tiling states.
@@ -404,240 +294,42 @@ impl Levels {
     /// Where other than exactly one level is stated.
     pub fn level(self) -> Level {
         assert!(
-            self.stated.len() == 1,
+            self.stated.levels.len() == 1,
             "Levels::level: {} levels are stated; a walk over a region takes exactly one",
-            self.stated.len()
+            self.stated.levels.len()
         );
         self.build().remove(0)
     }
 }
 
 impl Levels {
-    /// State a level of `counts` of the level below, then grow each dimension by its count.
-    fn state(mut self, coverage: Coverage, counts: &[(Dimension, usize)]) -> Self {
-        let tiles = counts
-            .iter()
-            .map(|&(dimension, count)| (dimension, self.size(dimension), count));
-        self.stated
-            .push(StatedLevel::new(coverage, tiles.collect(), Takes::Stated));
-        for &(dimension, count) in counts {
-            self.grow(dimension, count);
-        }
+    /// These levels with the one `level` states over them on top.
+    fn stating(mut self, level: impl FnOnce(&StatedLevels) -> StatedLevel) -> Self {
+        let level = level(&self.stated);
+        self.stated.levels.push(level);
         self
     }
 
-    /// State a level covering every tile these dimensions hold, and close them.
-    fn every(mut self, coverage: Coverage, dimensions: &[Dimension]) -> Self {
-        let reopened: Vec<Dimension> = dimensions
-            .iter()
-            .copied()
-            .filter(|dimension| self.closed.contains(dimension))
-            .collect();
-        if let (Coverage::Walk, Some(dimension)) = (coverage, reopened.first()) {
-            panic!(
-                "Levels::walk_every: {dimension:?} was taken whole by a level below, so a walk above \
-                 it has nothing to step through"
-            );
-        }
-        let tiles = dimensions
-            .iter()
-            .map(|&dimension| (dimension, self.size(dimension), 1));
-        let mut stated = StatedLevel::new(coverage, tiles.collect(), Takes::Every);
-        stated.reopened = reopened;
-        self.stated.push(stated);
-        self.closed.extend_from_slice(dimensions);
+    /// These levels with the last one stated changed by `modify`, for the modifier `verb`.
+    fn modifying(mut self, verb: &str, modify: impl FnOnce(&mut StatedLevel)) -> Self {
+        let Some(last) = self.stated.levels.last_mut() else {
+            panic!("Levels::{verb}: no level has been stated for it to modify");
+        };
+        modify(last);
         self
-    }
-
-    /// Each of `dimensions` with what one tile of it covers so far.
-    fn sized(&self, dimensions: &[Dimension]) -> Vec<(Dimension, usize)> {
-        dimensions
-            .iter()
-            .map(|&dimension| (dimension, self.size(dimension)))
-            .collect()
-    }
-
-    /// What one tile of `dimension` covers so far; `1` if unbuilt.
-    fn size(&self, dimension: Dimension) -> usize {
-        self.sizes
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map_or(1, |&(_, size)| size)
-    }
-
-    fn grow(&mut self, dimension: Dimension, count: usize) {
-        assert!(
-            count > 0,
-            "Levels: {dimension:?} should be stated a count of at least one tile"
-        );
-        assert!(
-            !self.closed.contains(&dimension),
-            "Levels: {dimension:?} was taken whole by a level below, so nothing above it may state a \
-             count of its tiles"
-        );
-        match self.sizes.iter_mut().find(|(a, _)| *a == dimension) {
-            Some((_, size)) => *size *= count,
-            None => self.sizes.push((dimension, count)),
-        }
-    }
-
-    fn last(&mut self, verb: &str) -> &mut StatedLevel {
-        self.stated
-            .last_mut()
-            .unwrap_or_else(|| panic!("Levels::{verb}: no level has been stated for it to modify"))
-    }
-}
-
-impl StatedLevel {
-    fn new(coverage: Coverage, tiles: Vec<(Dimension, usize, usize)>, takes: Takes) -> Self {
-        StatedLevel {
-            coverage,
-            tiles,
-            takes,
-            across: None,
-            shared_by: None,
-            fillers: 0,
-            batches: Vec::new(),
-            interleaved: Vec::new(),
-            reversed: Vec::new(),
-            reopened: Vec::new(),
-            order: CubeOrder::RowMajor,
-            launch_span: None,
-        }
-    }
-
-    /// How the level's workers take `dimension`'s tiles.
-    fn spread(&self, dimension: Dimension) -> Spread {
-        if self.interleaved.contains(&dimension) {
-            Spread::Interleaved
-        } else {
-            Spread::Contiguous
-        }
-    }
-
-    /// The [`Level`] this states.
-    fn level(&self) -> Level {
-        match &self.launch_span {
-            Some(span) => self.spanning_launch(span),
-            None => self.dealt(),
-        }
-    }
-
-    /// The [`Level`] this states, spanning the launch as `span` says.
-    fn spanning_launch(&self, span: &LaunchSpan) -> Level {
-        assert!(
-            self.interleaved.is_empty()
-                && self.shared_by.is_none()
-                && self.fillers == 0
-                && self.batches.is_empty(),
-            "Levels: a level spanning the launch deals its tiles in its own order, so it is not \
-             interleaved, shared, filled or batched"
-        );
-        let tile = self.tile();
-        let level = match span {
-            LaunchSpan::Planes(order) => Level::spanning_launch(&tile, order.clone()),
-            LaunchSpan::Units(cube) => Level::units_spanning_launch(&tile, *cube),
-        };
-        level.reversed(&self.reversed)
-    }
-
-    /// The [`Level`] this states, dealt to its workers or walked.
-    fn dealt(&self) -> Level {
-        let cuts: Vec<(Dimension, usize, Count, Spread)> = self
-            .tiles
-            .iter()
-            .map(|&(dimension, tile, count)| {
-                (
-                    dimension,
-                    tile,
-                    self.count(dimension, count),
-                    self.spread(dimension),
-                )
-            })
-            .collect();
-        let level = Level::new(self.coverage, &cuts);
-        let level = self.batching(level);
-        let level = match self.fillers {
-            0 => level,
-            n => level.filling(n),
-        };
-        let level = self.ordering(level);
-        let level = match self.shared_by {
-            None => level,
-            Some(cubes) => level.sharing(cubes),
-        };
-        self.reversing(level)
-    }
-
-    /// The tile of the level: each dimension with what one tile of it covers.
-    fn tile(&self) -> Vec<(Dimension, usize)> {
-        self.tiles
-            .iter()
-            .map(|&(dimension, tile, _)| (dimension, tile))
-            .collect()
-    }
-
-    /// How the level takes `dimension`'s tiles, `stated` of them where it states its counts.
-    fn count(&self, dimension: Dimension, stated: usize) -> Count {
-        match (self.takes, self.across) {
-            (Takes::Every, Some((across, cubes))) if across == dimension => Count::AllAcross(cubes),
-            (Takes::Every, _) => Count::All,
-            (Takes::Stated, _) => Count::Stated(stated),
-            (Takes::DistributedToUnits, _) => Count::InTurns {
-                tiles: Some(stated),
-                within: ComputeScope::Plane,
-                units: None,
-            },
-        }
-    }
-
-    /// `level` batching this level's batched dimensions, where it has any.
-    fn batching(&self, level: Level) -> Level {
-        if self.batches.is_empty() {
-            level
-        } else {
-            level.batching(&self.batches)
-        }
-    }
-
-    /// `level` distributed in this level's cube order, where that order swizzles.
-    fn ordering(&self, level: Level) -> Level {
-        if self.order.swizzles() {
-            level.distributed_in(self.order)
-        } else {
-            level
-        }
-    }
-
-    /// `level` reversing this level's reversed dimensions, where it has any.
-    fn reversing(&self, level: Level) -> Level {
-        if self.reversed.is_empty() {
-            level
-        } else {
-            level.reversed(&self.reversed)
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Partitioning, Space};
+    use crate::{Count, Partitioning, Space, Spread};
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
     const K: Dimension = Dimension(2);
     const B: Dimension = Dimension(3);
-
-    /// A level spanning the launch takes no filling plane.
-    #[test]
-    #[should_panic(expected = "a level spanning the launch deals its tiles in its own order")]
-    fn a_level_spanning_the_launch_is_not_filled() {
-        Levels::leaf(&[(M, 64)])
-            .launch_planes(&[M], PlaneOrder::new(&[(M, 1)], CubeOrder::RowMajor))
-            .filled_by(1)
-            .build();
-    }
+    const B1: Dimension = Dimension(4);
 
     /// A level's tiles stay inside the box it is handed exactly where its tile divides that box,
     /// which is what lets a window cut by it keep the page of the window it was cut from: pages of
@@ -649,10 +341,10 @@ mod tests {
             .walk_every(&[K])
             .build();
         let keys = Space::new(&[(K, 20)]);
-        assert!(levels[0].overhangs(&keys, K));
+        assert!(levels[0].overhangs(&keys, &keys, K));
         let page = levels[0].child(&keys);
         assert_eq!(page.extent(K), 16);
-        assert!(!levels[1].overhangs(&page, K));
+        assert!(!levels[1].overhangs(&page, &page, K));
     }
 
     /// Every level's tile is the product of what was stated below it.
@@ -715,18 +407,6 @@ mod tests {
         );
         assert_eq!(levels[1].count(K), Some(Count::AllAcross(4)));
         assert_eq!(levels[1].tile(K), Some(16));
-    }
-
-    /// Plane groups are dealt by one level, beside no level of single planes, which the cube's
-    /// count of planes would otherwise take twice.
-    #[test]
-    #[should_panic(expected = "a cube's planes are dealt to plane groups by one level")]
-    fn plane_groups_take_no_plane_level_beside_them() {
-        Levels::leaf(&[(M, 64), (N, 128), (K, 64)])
-            .planes(&[(N, 2)])
-            .plane_groups(4, &[(M, 2)])
-            .walk_every(&[K])
-            .build();
     }
 
     /// A cube level stated above another is a level of its own, its dimension on the grid's `Z` and
@@ -833,10 +513,11 @@ mod tests {
         assert_eq!(levels[2].count(M), Some(Count::Stated(3)));
         // Only the top every-level can overhang.
         let space = Space::new(&[(M, 100)]);
-        assert!(levels[0].overhangs(&space, M));
+        assert!(levels[0].overhangs(&space, &space, M));
         let cube = levels[0].child(&space);
-        assert!(!levels[1].overhangs(&cube, M));
-        assert!(!levels[2].overhangs(&levels[1].child(&cube), M));
+        assert!(!levels[1].overhangs(&cube, &cube, M));
+        let unit = levels[1].child(&cube);
+        assert!(!levels[2].overhangs(&unit, &unit, M));
     }
 
     /// Walking every tile is not walking one.
@@ -907,29 +588,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "taken whole by a level below, so nothing above it may state a count"
-    )]
-    fn nothing_above_all_of_it_may_count_it() {
-        let _ = Levels::leaf(&[(K, 16)]).walk_every(&[K]).walk(&[(K, 2)]);
-    }
-
-    #[test]
-    #[should_panic(expected = "a walk above it has nothing to step through")]
-    fn all_of_it_is_walked_once() {
-        let _ = Levels::leaf(&[(K, 16)]).walk_every(&[K]).walk_every(&[K]);
-    }
-
-    #[test]
-    #[should_panic(expected = "names it again only to distribute it across cubes")]
-    fn a_closed_dimension_on_the_cube_level_must_be_distributed_across() {
-        let _ = Levels::leaf(&[(M, 16), (K, 16)])
-            .walk_every(&[K])
-            .cubes(&[M, K])
-            .build();
-    }
-
-    #[test]
     #[should_panic(expected = "only cubes take a dimension in runs")]
     fn only_cubes_take_a_dimension_in_runs() {
         let _ = Levels::leaf(&[(K, 16)]).planes(&[(K, 4)]).across(K, 2);
@@ -966,5 +624,120 @@ mod tests {
             .walk(&[(K, 2)])
             .walk_every(&[K])
             .level();
+    }
+
+    #[test]
+    fn levels_chain_into_a_multi_level_scheme() {
+        let space = Space::new(&[(M, 64), (N, 64)]);
+        let levels = Levels::leaf(&[(M, 4), (N, 4)])
+            .walk(&[(M, 4), (N, 4)])
+            .walk_every(&[M, N])
+            .build();
+        let level1 = levels[0].child(&space);
+        let level2 = levels[1].child(&level1);
+
+        assert_eq!(level1.extent(M), 16);
+        assert_eq!(level2.extent(M), 4);
+        assert_eq!(level2.extent(N), 4);
+        assert_eq!(Partitioning::new(space.clone(), levels).leaf(), level2);
+    }
+
+    /// `shared_by` marks the cube level as dealing its tiles of several dimensions as one index,
+    /// adding no level of its own.
+    #[test]
+    fn shared_by_shares_the_cube_level() {
+        let levels = Levels::leaf(&[(M, 16), (N, 32), (K, 4)])
+            .walk(&[(K, 4)])
+            .cubes(&[M, N, K])
+            .shared_by(5)
+            .build();
+        assert!(levels[0].shared_by().is_some());
+        assert_eq!(levels.len(), 2);
+    }
+
+    /// Batch dimensions ride `Z` one tile each, however many there are and however they are
+    /// listed: a box of the grid, not a share.
+    #[test]
+    fn batches_are_a_dial_each() {
+        let one_line = Levels::leaf(&[(M, 16), (N, 32)])
+            .cubes(&[M, N])
+            .batches(&[B, B1])
+            .build();
+        let a_dial_each = Levels::leaf(&[(M, 16), (N, 32)])
+            .cubes(&[M, N])
+            .batches(&[B])
+            .batches(&[B1])
+            .build();
+
+        assert_eq!(one_line, a_dial_each);
+        // No work: the lowering that reads this is the one that picks the per-region accumulator
+        // nest.
+        assert!(one_line[0].shared_by().is_none());
+    }
+
+    /// One dimension is a box whatever the count, so `across` on it distributes the dimension's
+    /// own tiles over the scope, which is what a cut has always meant: no work is stated.
+    #[test]
+    fn one_dimension_across_a_count_is_a_dial() {
+        let levels = Levels::leaf(&[(M, 16), (N, 32)])
+            .walk_every(&[N])
+            .cubes(&[M])
+            .across(M, 4)
+            .build();
+        assert!(levels[0].shared_by().is_none());
+    }
+
+    /// Nothing named is nothing said: a level that names no dimension cuts every cube the whole
+    /// space.
+    #[test]
+    fn a_level_naming_no_dimension_distributes_everything_to_one_cube() {
+        let space = Space::new(&[(M, 64), (N, 64), (K, 16)]);
+        let levels = Levels::leaf(&[(M, 16), (N, 32), (K, 16)])
+            .walk_every(&[M, N, K])
+            .cubes(&[])
+            .build();
+        assert!(levels[0].shared_by().is_none());
+        assert_eq!(levels[0].child(&space), space);
+    }
+
+    /// A level that takes one of the thing below has one region on every dimension, so it
+    /// partitions nothing. It stays all the same: the kernel walks the levels it stated, one loop
+    /// per level, so the list must hold every one. A one-region walk evaluates away in the kernel,
+    /// so it costs nothing.
+    #[test]
+    fn a_level_that_cuts_nothing_is_kept() {
+        let space = Space::new(&[(M, 64), (N, 64)]);
+        let plain = Levels::leaf(&[(M, 16), (N, 32)])
+            .walk_every(&[M, N])
+            .build();
+        let levels = Levels::leaf(&[(M, 16), (N, 32)])
+            // One of the tile below: nothing left to cut, still a level.
+            .walk(&[(M, 1), (N, 1)])
+            .walk_every(&[M, N])
+            .build();
+
+        assert_ne!(levels, plain);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0].child(&space).extent(M), 16);
+        assert_eq!(Partitioning::new(space, levels).leaf().extent(M), 16);
+    }
+
+    /// A plane level beneath the launch's units would take a tile the units already split.
+    #[test]
+    #[should_panic(expected = "no plane level holds them")]
+    fn no_plane_level_sits_beneath_the_launch_units() {
+        Partitioning::new(
+            Space::new(&[(M, 8), (N, 8)]),
+            Levels::leaf(&[(M, 2), (N, 2)])
+                .planes(&[(M, 2)])
+                .launch_units(
+                    &[M, N],
+                    UnitCube {
+                        plane_width: 2,
+                        planes: 1,
+                    },
+                )
+                .build(),
+        );
     }
 }

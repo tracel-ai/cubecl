@@ -4,6 +4,7 @@ use cubecl::prelude::*;
 
 use crate::launch::arg::adding::adding_tile;
 use crate::space::partition::GridCount;
+use crate::space::walk::distribution::quotient_rounded_up;
 use crate::*;
 
 /// One output box, relayed by the cubes a [`Levels::across`] split hands it: each contracts its
@@ -204,10 +205,7 @@ impl<'a> Relay<'a> {
     /// The runs of `grid` tiles cut contiguously among `workers` that hold a tile, a run being
     /// `ceil(grid / workers)` tiles.
     fn contiguous_holders(grid: usize, #[comptime] workers: usize) -> usize {
-        let run = grid
-            .plus((workers - 1).runtime())
-            .divided_by(workers.runtime())
-            .max_with(1usize.runtime());
+        let run = quotient_rounded_up(grid, workers).max_with(1usize.runtime());
         grid.plus(run.minus(1usize.runtime())).divided_by(run)
     }
 
