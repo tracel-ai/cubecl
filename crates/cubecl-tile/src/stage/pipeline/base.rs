@@ -238,10 +238,20 @@ impl<T: CubeType> Stages<T> {
 }
 
 impl Stages<OperandPair> {
+    /// Walk `walk`'s stages with the schedule `prefetch` selects, `compute` contracting each
+    /// stage whole. [`Prefetch::StepAhead`] takes [`InSlots`](Prefetch::InSlots) here: only a
+    /// walk contracting step by step ([`walk_steps`](Stages::walk_steps)) leads the steps.
+    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
+    where
+        F: FnMut(&mut Slot<OperandPair>, &Region),
+    {
+        unexpanded!()
+    }
+
     /// Walk `walk`'s stages with the schedule `prefetch` selects, `contractor` contracting each
-    /// stage: whole ([`WholeStage`]), or step by step where the schedule leads the steps
-    /// ([`Prefetch::StepAhead`]).
-    pub fn walk<C>(&mut self, _walk: Walk, _prefetch: Prefetch, _contractor: C) {
+    /// stage step by step where the schedule leads the steps ([`Prefetch::StepAhead`]), and whole
+    /// elsewhere.
+    pub fn walk_steps<C>(&mut self, _walk: Walk, _prefetch: Prefetch, _contractor: C) {
         unexpanded!()
     }
 }
@@ -827,14 +837,26 @@ impl StagesExpand<OperandPair> {
 }
 
 impl StagesExpand<OperandPair> {
-    pub fn __expand_walk_method(
+    pub fn __expand_walk_method<F>(
         &mut self,
         scope: &Scope,
         walk: WalkExpand,
         prefetch: Prefetch,
-        contractor: StageContractor<'_>,
+        compute: F,
+    ) where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        schedule::expand_walk(self, scope, walk, prefetch, compute)
+    }
+
+    pub fn __expand_walk_steps_method(
+        &mut self,
+        scope: &Scope,
+        walk: WalkExpand,
+        prefetch: Prefetch,
+        contractor: BoxedStepContractor<'_>,
     ) {
-        schedule::expand_walk(self, scope, walk, prefetch, contractor)
+        schedule::expand_walk_steps(self, scope, walk, prefetch, contractor)
     }
 }
 

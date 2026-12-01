@@ -16,7 +16,7 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{ir::ElemType, prelude::*, zspace::shape};
 use cubecl_tile::launch::Delivery;
-use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands, WholeStage};
+use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use super::{Form, implied};
@@ -138,19 +138,15 @@ fn walk_stages(
 ) {
     let staged = comptime!(StagedOperands::Both);
     let mut stages = Stages::smem_factors(&walk, a, b, staged, K, storage, depth, None);
-    stages.walk(
-        walk,
-        schedule,
-        WholeStage::new(|slot, region| {
-            let acc_o = acc.at(region);
-            slot.consume(|a_s, b_s| {
-                for fragment in region.over(&inner).unrolled() {
-                    let mut acc_f = acc_o.at(&fragment);
-                    acc_f.mma(&a_s.at(&fragment), &b_s.at(&fragment));
-                }
-            });
-        }),
-    );
+    stages.walk(walk, schedule, |slot, region| {
+        let acc_o = acc.at(region);
+        slot.consume(|a_s, b_s| {
+            for fragment in region.over(&inner).unrolled() {
+                let mut acc_f = acc_o.at(&fragment);
+                acc_f.mma(&a_s.at(&fragment), &b_s.at(&fragment));
+            }
+        });
+    });
 }
 
 /// The `m × n × k` shape this device offers `leaf` at in `input` summed in `f32`: `16×16×16` where

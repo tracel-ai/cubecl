@@ -75,8 +75,8 @@ pub enum Prefetch {
     /// each step then contracts while the next step's operand loads. Takes
     /// [`InSlots`](Prefetch::InSlots) where it cannot lead: both operands staged, a depth past 1,
     /// filler planes, fixed operands, a staged operand whose registers cannot hold its fill (the
-    /// cases [`InRegisters`](Prefetch::InRegisters) lists), and a contractor that contracts a
-    /// stage whole ([`WholeStage`]).
+    /// cases [`InRegisters`](Prefetch::InRegisters) lists), and a walk that contracts its stages
+    /// whole ([`Stages::walk`]).
     StepAhead,
 }
 
@@ -128,39 +128,37 @@ impl Prefetch {
     }
 }
 
-pub fn expand_walk(
+pub fn expand_walk<F>(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: WalkExpand,
     prefetch: Prefetch,
-    contractor: StageContractor<'_>,
-) {
+    compute: F,
+) where
+    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+{
     match prefetch {
-        Prefetch::InSlots => pipelined_through_registers(this, scope, walk, whole(contractor)),
-        Prefetch::InRegisters => this.__expand_prefetched_method(scope, walk, whole(contractor)),
-        Prefetch::StepAhead => stepped_ahead(this, scope, walk, contractor),
+        Prefetch::InSlots | Prefetch::StepAhead => {
+            pipelined_through_registers(this, scope, walk, compute)
+        }
+        Prefetch::InRegisters => this.__expand_prefetched_method(scope, walk, compute),
     }
 }
 
-/// `contractor` contracting each stage whole, as a schedule's compute.
-fn whole(
-    mut contractor: StageContractor<'_>,
-) -> impl FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand) {
-    move |scope, slot, region| contractor.contract_stage(scope, slot, region)
-}
-
-/// [`Prefetch::StepAhead`]: [`steps_ahead`] where the stages and the contractor can lead the
-/// steps, [`pipelined_through_registers`] elsewhere.
-fn stepped_ahead(
+pub fn expand_walk_steps(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: WalkExpand,
-    contractor: StageContractor<'_>,
+    prefetch: Prefetch,
+    mut contractor: BoxedStepContractor<'_>,
 ) {
-    let leads = this.__expand_leads_steps_method(scope) && contractor.leads_steps();
-    match leads {
-        true => steps_ahead(this, scope, walk, contractor),
-        false => pipelined_through_registers(this, scope, walk, whole(contractor)),
+    match prefetch {
+        Prefetch::StepAhead if this.__expand_leads_steps_method(scope) => {
+            steps_ahead(this, scope, walk, contractor)
+        }
+        _ => expand_walk(this, scope, walk, prefetch, move |scope, slot, region| {
+            contractor.contract_stage(scope, slot, region)
+        }),
     }
 }
 
@@ -171,7 +169,7 @@ fn steps_ahead(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: WalkExpand,
-    mut contractor: StageContractor<'_>,
+    mut contractor: BoxedStepContractor<'_>,
 ) {
     define_scalar!(Lhs);
     define_scalar!(Rhs);

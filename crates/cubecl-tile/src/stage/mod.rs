@@ -19,6 +19,4 @@ pub use pipeline::base::Role;
 pub use pipeline::payload::pair::{OperandPair, StagedOperands};
 pub use pipeline::schedule::Prefetch;
 pub use pipeline::slot::{Slot, SlotExpand};
-pub use pipeline::step_contractor::{
-    StageContractor, StepContractor, WholeStage, WholeStageExpand,
-};
+pub use pipeline::step_contractor::{BoxedStepContractor, StepContractor};
