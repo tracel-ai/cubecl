@@ -11,7 +11,11 @@ use cubecl_std::tensor::{
 use crate::*;
 
 /// An output several instances accumulate into, as a single launch argument, in lines of
-/// `width`. The buffer must arrive holding zero: the atomic only ever adds.
+/// `width`.
+///
+/// # Assumptions
+///
+/// The buffer arrives holding zero: the atomic only ever adds.
 #[derive(CubeType, CubeLaunch)]
 pub struct AccumulateArg<'a, E: Numeric> {
     pub tensor: &'a Tensor<Atomic<E>>,
@@ -61,7 +65,7 @@ mod atomic_sink {
         values: &<Tensor<Atomic<E>> as CubeType>::ExpandType,
         width: usize,
     ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(AtomicAccumulate::<E> {
+        ErasedTensorExpand::new(AtomicAccumulator::<E> {
             values: ExpandTypeClone::clone_unchecked(values),
             width,
         })
@@ -69,7 +73,7 @@ mod atomic_sink {
 }
 
 /// A write-only backing that accumulates into an `Atomic<E>` buffer in lines of `width`.
-struct AtomicAccumulate<E: Numeric> {
+struct AtomicAccumulator<E: Numeric> {
     values: <Tensor<Atomic<E>> as CubeType>::ExpandType,
     width: usize,
 }
@@ -78,7 +82,7 @@ struct AtomicAccumulate<E: Numeric> {
 // expands and read nowhere after.
 define_size!(Line);
 
-impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulate<E> {
+impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulator<E> {
     fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
         self.width
     }
@@ -102,7 +106,7 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulate<E> {
     }
 }
 
-impl<E: Numeric> WritesLines<E> for AtomicAccumulate<E> {}
+impl<E: Numeric> WritesLines<E> for AtomicAccumulator<E> {}
 
 /// Accumulate one line into the buffer, at the line's own offset: one add of the whole line where
 /// the device adds a vector of `E` atomically at that width, `N` scalar adds otherwise.

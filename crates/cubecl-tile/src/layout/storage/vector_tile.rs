@@ -127,7 +127,7 @@ impl VectorTile {
         }
         match run {
             Run::StoredTile if taken.iter().all(|&loads| loads == 1) => return None,
-            Run::Transaction => transaction.fill_innermost(&counts, &mut taken),
+            Run::Transaction => taken = transaction.filled_innermost(&counts, &taken),
             Run::Load | Run::StoredTile => {}
         }
         Some(space.dimensions().zip(taken).collect())
@@ -147,13 +147,17 @@ impl Transaction {
         self.load_bytes * taken.iter().product::<usize>() >= self.bytes
     }
 
-    /// Doubles the loads `taken` along the innermost dimension until they fill this transaction
-    /// or no longer divide that dimension's `counts`.
-    fn fill_innermost(self, counts: &[usize], taken: &mut [usize]) {
-        let innermost = taken.len() - 1;
-        while !self.is_filled_by(taken) && counts[innermost].is_multiple_of(taken[innermost] * 2) {
-            taken[innermost] *= 2;
+    /// The loads `taken` along each dimension, doubled along the innermost until they fill this
+    /// transaction or no longer divide that dimension's `counts`.
+    fn filled_innermost(self, counts: &[usize], taken: &[usize]) -> Vec<usize> {
+        let mut filled = taken.to_vec();
+        let innermost = filled.len() - 1;
+        while !self.is_filled_by(&filled)
+            && counts[innermost].is_multiple_of(filled[innermost] * 2)
+        {
+            filled[innermost] *= 2;
         }
+        filled
     }
 }
 

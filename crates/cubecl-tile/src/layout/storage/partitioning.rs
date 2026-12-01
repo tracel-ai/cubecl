@@ -530,10 +530,10 @@ impl Display for TileMisfit {
 /// One piece of a partitioning over a tensor: `count` of the piece below it along `dimension`.
 #[derive(Clone, Copy, Debug)]
 struct Piece {
-    dimension: Dimension,
-    count: usize,
+    pub dimension: Dimension,
+    pub count: usize,
     /// Whether the count was stated, so a reader must take the piece whole.
-    stated: bool,
+    pub stated: bool,
 }
 
 #[cfg(test)]
