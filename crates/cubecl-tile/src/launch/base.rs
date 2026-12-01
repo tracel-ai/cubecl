@@ -142,7 +142,7 @@ impl Launcher {
     /// # Errors
     ///
     /// [`Decline::SharedMemoryPastDevice`] past what the device gives.
-    pub fn holding(self, bytes: usize) -> Result<Self, Decline> {
+    pub fn holding_shared_bytes(self, bytes: usize) -> Result<Self, Decline> {
         DeviceLimits {
             hardware: &self.client.properties().hardware,
         }

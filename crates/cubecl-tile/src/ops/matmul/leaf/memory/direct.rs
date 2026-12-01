@@ -142,7 +142,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
         let lhs_check = comptime!(lhs_mat.check());
         let rhs_check = comptime!(rhs_mat.check());
         let acc_check = acc_view.check();
-        let eligible = shape.scalars() <= config.budget;
+        let eligible = shape.scalars() <= config.budget_register_count;
         let split_edge =
             comptime!(eligible && config.split_edge && (lhs_check || rhs_check || acc_check));
         let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);

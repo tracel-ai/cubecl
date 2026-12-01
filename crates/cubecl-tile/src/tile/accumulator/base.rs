@@ -119,7 +119,7 @@ fn level_planes(level: &Level, handed: &Space) -> usize {
     level
         .plane_order()
         .map(|order| order.planes_per_cube())
-        .or_else(|| level.unit_cube().map(|cube| cube.planes))
+        .or_else(|| level.unit_cube().map(|cube| cube.plane_count))
         .unwrap_or_else(|| distributing_planes(level, handed))
 }
 

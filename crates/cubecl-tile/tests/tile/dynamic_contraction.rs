@@ -43,7 +43,7 @@ fn contract<E: Numeric>(
     let acc = c.register_accumulator::<E>(
         &a,
         &b,
-        comptime!(SoftwareMatmul::new(budget)),
+        comptime!(SoftwareMatmul::with_register_budget(budget)),
         Semiring::SumProd,
     );
     for cube in space {
@@ -123,7 +123,7 @@ fn run(
     let a = launcher
         .arg(x.binding(), dtype)
         .dimensions(&[M, K])
-        .vectorize(VECTOR)
+        .vectorized_at_width(VECTOR)
         .build()
         .unwrap();
     let mut weight = w.binding();
@@ -133,13 +133,13 @@ fn run(
         .arg(weight, dtype)
         .dimensions(&[K, N])
         .in_stride_order()
-        .vectorize(VECTOR)
+        .vectorized_at_width(VECTOR)
         .build()
         .unwrap();
     let c = launcher
         .arg(out.clone().binding(), dtype)
         .dimensions(&[M, N])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build()
         .unwrap();
 

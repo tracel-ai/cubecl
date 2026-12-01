@@ -47,7 +47,7 @@ const KB: Dimension = Dimension(2);
 const KI: Dimension = Dimension(3);
 
 /// The register block the contractions here run under, but for the wide-lhs one.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c = (a ⊗ s) · b`, with `s` at whatever granularity its own projection states.
 #[cube(launch)]
@@ -1805,14 +1805,14 @@ fn wide_lhs_scaled_matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_r = c.at(&region).accumulating(
-            comptime!(SoftwareMatmul::new(64).component_fanout()),
+            comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
             Semiring::SumProd,
         );
         match side {
             Scaled::Lhs => c_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
             Scaled::Rhs => c_r
                 .accumulating(
-                    comptime!(SoftwareMatmul::new(64).component_fanout()),
+                    comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
                     Semiring::SumProd,
                 )
                 .mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
@@ -2456,7 +2456,7 @@ impl TileOrdered {
                     ]))
                     .build(),
             )
-            .vectorize(32 / Self::FIELD.size_bits())
+            .vectorized_at_width(32 / Self::FIELD.size_bits())
             .build()
             .unwrap()
     }
@@ -2473,7 +2473,7 @@ impl TileOrdered {
         launcher
             .arg(a_t.binding(), elem)
             .dimensions(&[M, KB, KI])
-            .vectorize(32 / Self::FIELD.size_bits())
+            .vectorized_at_width(32 / Self::FIELD.size_bits())
             .build()
             .unwrap()
     }
@@ -2503,7 +2503,7 @@ impl TileOrdered {
             )
             .packed(Self::FIELD);
         match read {
-            Some(values) => b.vectorize(values),
+            Some(values) => b.vectorized_at_width(values),
             None => b,
         }
         .build()
@@ -2538,7 +2538,7 @@ impl TileOrdered {
                 launcher
                     .arg(s_t.binding(), f32::elem_type_native())
                     .gathered(dimensions)
-                    .vectorize(served)
+                    .vectorized_at_width(served)
                     .build()
                     .unwrap()
             }
@@ -2557,7 +2557,7 @@ impl TileOrdered {
                 launcher
                     .arg(s_t.binding(), ue8m0)
                     .gathered(dimensions)
-                    .vectorize(served)
+                    .vectorized_at_width(served)
                     .build()
                     .unwrap()
             }
@@ -2592,7 +2592,7 @@ impl TileOrdered {
                     .arg(binding, u32::elem_type_native())
                     .gathered(dimensions)
                     .packed(Field::of_scale(field))
-                    .vectorize(served)
+                    .vectorized_at_width(served)
                     .build()
                     .unwrap()
             }
@@ -3032,7 +3032,7 @@ fn check_decoded_tile_order_copy(through: CopiedThrough) {
         launcher
             .arg(out.clone().binding(), dtype)
             .dimensions(&[NB, KB, NI, KI])
-            .vectorize(w.tile)
+            .vectorized_at_width(w.tile)
             .build()
             .unwrap()
             .arg(),

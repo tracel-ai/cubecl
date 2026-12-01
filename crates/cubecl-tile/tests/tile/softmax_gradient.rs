@@ -79,7 +79,7 @@ fn by_queries(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let mut delta_u = delta.at(&unit);
@@ -140,7 +140,7 @@ fn by_keys(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, value_u) = (query.at(&unit), key.at(&unit), value.at(&unit));
@@ -308,7 +308,7 @@ fn logsumexp_of(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, bias_u) = (query.at(&unit), key.at(&unit), bias.at(&unit));

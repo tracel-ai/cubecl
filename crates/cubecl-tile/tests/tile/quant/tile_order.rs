@@ -51,7 +51,7 @@ fn tile_order_one_row_product<E: Numeric>(
         let acc = c.register_accumulator::<E>(
             &x,
             &values,
-            comptime!(SoftwareMatmul::new(256)),
+            comptime!(SoftwareMatmul::with_register_budget(256)),
             Semiring::SumProd,
         );
         for step in cube {

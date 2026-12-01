@@ -54,9 +54,12 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
         );
         // Taps unroll on their own budget: each unrolled tap costs a body per cell.
         let acc_check = acc.check();
-        let unroll =
-            comptime!(problem.block.scalars() * kc <= config.budget && !rhs_check && !acc_check);
-        let unroll_taps = kc <= config.budget;
+        let unroll = comptime!(
+            problem.block.scalars() * kc <= config.budget_register_count
+                && !rhs_check
+                && !acc_check
+        );
+        let unroll_taps = kc <= config.budget_register_count;
         let block = comptime!(RegisterBlock {
             mr,
             nr,

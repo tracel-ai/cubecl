@@ -313,8 +313,8 @@ mod tests {
             .launch_units(
                 &[M, K],
                 UnitCube {
-                    plane_width: 32,
-                    planes: 1,
+                    plane_unit_count: 32,
+                    plane_count: 1,
                 },
             )
             .level();

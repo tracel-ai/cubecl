@@ -191,7 +191,7 @@ impl Bound {
     pub(crate) fn into_unbound(self, geometry: Geometry) -> Unbound {
         Unbound {
             spec: self.spec,
-            vector_size: self.vector_size,
+            vector_value_count: self.vector_size,
             geometry,
         }
     }

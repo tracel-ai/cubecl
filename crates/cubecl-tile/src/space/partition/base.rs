@@ -215,7 +215,7 @@ impl Partitioning {
             self.unit_cube(),
         ) {
             (Some(order), _) => order.planes_per_cube() as u32,
-            (None, Some(cube)) => cube.planes as u32,
+            (None, Some(cube)) => cube.plane_count as u32,
             (None, None) => self.dealt_planes_per_cube(),
         }
     }
@@ -235,7 +235,7 @@ impl Partitioning {
     /// cube they are grouped in, whatever `plane_size`.
     pub fn cube_dim(&self, plane_size: u32) -> CubeDim {
         match self.unit_cube() {
-            Some(cube) => CubeDim::new_2d(cube.plane_width as u32, cube.planes as u32),
+            Some(cube) => CubeDim::new_2d(cube.plane_unit_count as u32, cube.plane_count as u32),
             None => CubeDim::new_2d(plane_size, self.planes_per_cube()),
         }
     }

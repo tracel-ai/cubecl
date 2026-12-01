@@ -993,7 +993,7 @@ fn run_packed_paged(pools: PagedPools) -> Option<HostData> {
             launcher
                 .arg(pool.binding(), u32_ty)
                 .dimensions(&[B, S, F])
-                .vectorize(features)
+                .vectorized_at_width(features)
                 .packed(field)
         }
         false => {
@@ -1012,7 +1012,7 @@ fn run_packed_paged(pools: PagedPools) -> Option<HostData> {
             launcher
                 .arg(pool.binding(), f32_ty)
                 .dimensions(&[B, S, F])
-                .vectorize(features)
+                .vectorized_at_width(features)
         }
     }
     .build()
@@ -1042,7 +1042,7 @@ fn run_packed_paged(pools: PagedPools) -> Option<HostData> {
     let out_arg = launcher
         .arg(out.clone().binding(), f32_ty)
         .dimensions(&[B, S, F])
-        .vectorize(features)
+        .vectorized_at_width(features)
         .build()
         .unwrap();
 

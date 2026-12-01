@@ -73,7 +73,7 @@ fn a_box_stored_by_tma_lands_whole_and_clipped() {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build()
         .unwrap();
     // The descriptor reads a matrix as one of a batch: `[1, rows, cols]`.
@@ -95,8 +95,8 @@ fn a_box_stored_by_tma_lands_whole_and_clipped() {
         map,
         &[ROW, COL],
         TmaBox {
-            rows: ROWS as u32,
-            cols: COLS as u32,
+            row_count: ROWS as u32,
+            col_count: COLS as u32,
             batch: None,
             transposed: false,
         },

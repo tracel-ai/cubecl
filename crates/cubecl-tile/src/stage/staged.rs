@@ -129,7 +129,7 @@ fn factor_stage<S: Numeric>(
         space: space.clone(),
         contracted,
         elem_bits: elem.size_bits(),
-        vector_size: source_width,
+        vector_value_count: source_width,
         delivery,
         source: StageSource {
             served: element == StageElement::Served,

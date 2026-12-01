@@ -19,7 +19,7 @@ const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
 /// The leaf's register block in the relay's contraction.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// Rows and columns every case holds, cut by tiles of [`TILE`] that overhang both.
 const ROWS: usize = 5;

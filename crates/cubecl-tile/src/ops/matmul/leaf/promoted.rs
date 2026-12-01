@@ -76,7 +76,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     let config = comptime!(this.config());
     // The scalars the block holds: a line a cell, one value where a cell sums a run, a run's
     // partials where it keeps them.
-    let unroll = comptime!(mr * nr * this.vector_size() <= config.budget);
+    let unroll = comptime!(mr * nr * this.vector_size() <= config.budget_register_count);
     let component_fanout = config.component_fanout;
 
     // Every value this block reads is read under its factor, so an `e2m1` operand is read
@@ -165,7 +165,7 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
     let kc = comptime!(lhs.nr() * lw);
     // A block over budget walks its columns at runtime: unrolled, every cell's read and step
     // is spelled out once per step of the contraction.
-    let unroll = comptime!(mr * nr * this.vector_size() <= this.config().budget);
+    let unroll = comptime!(mr * nr * this.vector_size() <= this.config().budget_register_count);
     let data = this.lines_mut::<T>();
     let rhs_dimensions = comptime!(
         MatrixDimensions::new(&rhs.placement().space, kc, nr * vw)

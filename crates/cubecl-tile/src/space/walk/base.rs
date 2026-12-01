@@ -639,14 +639,14 @@ impl Walk {
     /// The most turns a copy's walk writes out one after another ([`copy`](Walk::copy)): past
     /// it, a loop strides by the units. A runtime stride stalls each store on Metal's in-order
     /// pipe; a long run written out bloats the kernel.
-    const MOST_WRITTEN_TURNS: usize = 8;
+    const MOST_WRITTEN_TURN_COUNT: usize = 8;
 
     /// Whether a copy of `lines` lines that `level` deals writes its turns out: where each unit
     /// takes a known few of them, a known count of lines dealt to a known count of units.
     pub(crate) fn copy_turns_written(level: &Level, lines: Option<usize>) -> bool {
         lines
             .and_then(|lines| level.copy_turns(lines))
-            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURNS)
+            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURN_COUNT)
     }
 
     /// The position of the one dimension `level`'s units take in turns ([`Count::InTurns`]): such a
@@ -976,7 +976,7 @@ mod tests {
         assert!(Walk::copy_turns_written(&level, Some(256)));
         assert!(Walk::copy_turns_written(
             &level,
-            Some(64 * Walk::MOST_WRITTEN_TURNS)
+            Some(64 * Walk::MOST_WRITTEN_TURN_COUNT)
         ));
     }
 
@@ -986,7 +986,7 @@ mod tests {
     fn a_copy_of_many_or_unknown_turns_strides() {
         let known = Level::copied_by(ComputeScope::Cube, Some(64));
         let unknown = Level::copied_by(ComputeScope::Cube, None);
-        let many = 64 * (Walk::MOST_WRITTEN_TURNS + 1);
+        let many = 64 * (Walk::MOST_WRITTEN_TURN_COUNT + 1);
         assert!(!Walk::copy_turns_written(&known, Some(many)));
         assert!(!Walk::copy_turns_written(&known, None));
         assert!(!Walk::copy_turns_written(&unknown, Some(256)));

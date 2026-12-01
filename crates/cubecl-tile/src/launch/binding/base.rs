@@ -32,7 +32,7 @@ pub struct ArgData<'a> {
     pub batches: &'a [Dimension],
     /// The operand's own affine mapping; `None` derives it from the labelled axes.
     pub projection: Option<Projection>,
-    pub width: usize,
+    pub vector_value_count: usize,
     /// The stated policy; `None` derives one from the overhangs.
     pub boundary: Option<BoundaryPolicy>,
     pub packing: Packing,
@@ -93,8 +93,8 @@ impl<'a> Arg<'a, Labelled> {
 
     /// Serve the innermost dimension in `width`-wide lines: the build declines a width the
     /// innermost dimension does not lie contiguous for.
-    pub fn vectorize(mut self, width: usize) -> Self {
-        self.data.width = width;
+    pub fn vectorized_at_width(mut self, width: usize) -> Self {
+        self.data.vector_value_count = width;
         self
     }
 
@@ -180,7 +180,7 @@ impl<'a> Arg<'a, Unlabelled> {
                 dimensions: &[],
                 batches: &[],
                 projection: None,
-                width: 1,
+                vector_value_count: 1,
                 boundary: None,
                 packing: Packing::Plain,
                 delivery: Delivery::SyncPerUnit,
@@ -218,7 +218,7 @@ impl<'a> Arg<'a, Labelled> {
             binding.tiling = derived.geometry.tiling();
             (binding.into_tensor_arg(), element)
         });
-        let bound = Bound::new(tensor, self.data.width, derived.spec);
+        let bound = Bound::new(tensor, self.data.vector_value_count, derived.spec);
         Ok((bound, derived.geometry))
     }
 
@@ -227,7 +227,7 @@ impl<'a> Arg<'a, Labelled> {
     fn derive(&self, packing: Packing, stored: Tiling) -> Result<Derived, Decline> {
         let data = &self.data;
         let launch = data.launch;
-        let width = data.width;
+        let width = data.vector_value_count;
         let (geometry, dimensions) = self.ordered(stored)?;
         let (storage, stored_tiles) = self.storage(&geometry, &dimensions)?;
         let Labels {
@@ -313,7 +313,7 @@ impl<'a> Arg<'a, Labelled> {
     /// Whether `projection` reads lines of the builder's width: a stated mapping of a plain
     /// buffer names its dimensions in axis order, and every mapping is one a line can follow.
     fn check_projection(&self, projection: &Projection, stored: Tiling) -> Result<(), Decline> {
-        let width = self.data.width;
+        let width = self.data.vector_value_count;
         if self.data.projection.is_some() && !stored.is_tiled() {
             projection.dimensions_in_axis_order(width)?;
         }
@@ -434,7 +434,7 @@ pub struct Derived {
 pub struct Unbound {
     pub spec: TileSpec,
     /// Served width (values per line).
-    pub vector_size: usize,
+    pub vector_value_count: usize,
     pub geometry: Geometry,
 }
 

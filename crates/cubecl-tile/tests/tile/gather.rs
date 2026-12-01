@@ -20,8 +20,8 @@ const OH: Dimension = Dimension(4);
 const OW: Dimension = Dimension(5);
 const RW: Dimension = Dimension(6);
 
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(64);
-const ROLLED: SoftwareMatmul = SoftwareMatmul::new(1);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
+const ROLLED: SoftwareMatmul = SoftwareMatmul::with_register_budget(1);
 const SPLIT: SoftwareMatmul = BLOCK.split_edge();
 
 /// One operand: its buffer's shape, its spec, and the vector width it is served at.

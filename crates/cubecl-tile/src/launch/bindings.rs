@@ -438,7 +438,7 @@ fn arg_binds_a_load_across_the_tiles_a_buffer_stores() {
     let arg = launch
         .arg(nvfp4_shaped(&client), f32::elem_type_native())
         .dimensions(&[M, K])
-        .vectorize(32)
+        .vectorized_at_width(32)
         .build()
         .unwrap();
     assert_eq!(
@@ -545,13 +545,13 @@ fn spec_derives_what_a_bound_operand_derives() {
     let bound = launch
         .arg(binding(&client, geometry.shape()), f32::elem_type_native())
         .dimensions(&[M, K])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build()
         .unwrap();
     let derived = launch
         .unbound(&geometry)
         .dimensions(&[M, K])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build_spec()
         .unwrap();
 
@@ -576,7 +576,7 @@ fn spec_tunes_what_a_bound_operand_tunes() {
     let derived = launch
         .unbound(&geometry)
         .dimensions(&[M, K])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build_spec()
         .unwrap();
     assert!(derived.spec.is_checked());
@@ -584,7 +584,7 @@ fn spec_tunes_what_a_bound_operand_tunes() {
     let tuned = launch
         .unbound(&geometry)
         .dimensions(&[M, K])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .boundary(BoundaryPolicy::Unchecked)
         .build_spec()
         .unwrap();
@@ -608,7 +608,7 @@ fn spec_returns_the_geometry_it_settled_on() {
     let derived = launch
         .unbound(&Geometry::new(&[(64, 16), (16, 1)]))
         .dimensions(&[M, K])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build_spec()
         .unwrap();
 
@@ -640,7 +640,7 @@ fn spec_settles_a_broadcast_batch_axis_away() {
         .unbound(&Geometry::new(&[(1, 1024), (64, 16), (16, 1)]))
         .dimensions(&[M, K])
         .batches(&[B0, B1])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build_spec()
         .unwrap();
 
@@ -662,7 +662,7 @@ fn stride_order_vectorizes_the_varying_dimension_of_a_broadcast_view() {
         .unbound(&Geometry::new(&[(2, 1), (3, 0)]))
         .dimensions(&[K, N])
         .in_stride_order()
-        .vectorize(2)
+        .vectorized_at_width(2)
         .build_spec()
         .expect("the binding should serve a pair along K");
 }
@@ -1026,7 +1026,7 @@ fn arg_checked_and_vectorized_at_a_width_dividing_the_extent_is_admitted() {
     let admitted = launch
         .arg(binding(&client, &[64, 18]), f32::elem_type_native())
         .dimensions(&[M, K])
-        .vectorize(2)
+        .vectorized_at_width(2)
         .build()
         .err();
     assert!(admitted.is_none(), "{admitted:?}");
@@ -1062,7 +1062,7 @@ fn arg_vectorized_along_a_blocked_axis_with_overhanging_rows_succeeds() {
     let arg = launch
         .arg(binding(&client, &[3, 64]), f32::elem_type_native())
         .gathered(blocked)
-        .vectorize(4)
+        .vectorized_at_width(4)
         .build()
         .unwrap();
     assert_eq!(arg.spec().boundary_modes(), &[Some(Boundary::Zero), None]);
@@ -1079,7 +1079,7 @@ fn arg_vectorized_with_outer_dimension_overhang_succeeds() {
     let arg = launch
         .arg(binding(&client, &[63, 64]), f32::elem_type_native())
         .dimensions(&[M, N])
-        .vectorize(4)
+        .vectorized_at_width(4)
         .build()
         .unwrap();
     assert!(arg.spec().is_checked());
@@ -1127,7 +1127,7 @@ fn arg_gathered_clamp_vectorized_exemption() {
     let input = launch
         .arg(binding(&client, &[79, 64]), f32::elem_type_native())
         .gathered(window(1, 1, 0))
-        .vectorize(4)
+        .vectorized_at_width(4)
         .boundary(BoundaryPolicy::Every(Boundary::Clamp))
         .build()
         .unwrap();

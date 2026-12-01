@@ -9,12 +9,12 @@ use cubecl_std::tensor::{
 
 use crate::*;
 
-/// The box a TMA descriptor moves: logical `(rows, cols)`, optional batch, and whether the
+/// The box a TMA descriptor moves: its logical row and column counts, optional batch, and whether the
 /// descriptor is transposed (column-major).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TmaBox {
-    pub rows: u32,
-    pub cols: u32,
+    pub row_count: u32,
+    pub col_count: u32,
     pub batch: Option<u32>,
     pub transposed: bool,
 }
@@ -42,7 +42,7 @@ fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> TmaDynLayoutLaunch {
              batch {batch:?} is not a matrix nor a batched one"
         ),
     };
-    let axes = (shape.batch.unwrap_or(1), shape.rows, shape.cols);
+    let axes = (shape.batch.unwrap_or(1), shape.row_count, shape.col_count);
     TmaDynLayoutLaunch::new(axes, batched, shape.transposed)
 }
 
@@ -355,8 +355,8 @@ mod tests {
         let _ = dyn_layout(
             &[M, N],
             TmaBox {
-                rows: 8,
-                cols: 8,
+                row_count: 8,
+                col_count: 8,
                 batch: Some(2),
                 transposed: false,
             },

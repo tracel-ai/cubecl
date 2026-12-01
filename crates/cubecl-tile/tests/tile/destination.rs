@@ -215,7 +215,7 @@ fn run_store(sink: bool) -> HostData {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .vectorize(WIDTH)
+        .vectorized_at_width(WIDTH)
         .build()
         .unwrap();
     let output = TestInput::builder(client.clone(), shape![ROWS, COLS])
@@ -228,7 +228,7 @@ fn run_store(sink: bool) -> HostData {
             let derived = launcher
                 .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
                 .dimensions(&[ROW, COL])
-                .vectorize(WIDTH)
+                .vectorized_at_width(WIDTH)
                 .build_spec()
                 .unwrap();
             let operand = DoubledOperand {
@@ -250,7 +250,7 @@ fn run_store(sink: bool) -> HostData {
             let bound = launcher
                 .arg(output.clone().binding(), dtype)
                 .dimensions(&[ROW, COL])
-                .vectorize(WIDTH)
+                .vectorized_at_width(WIDTH)
                 .build()
                 .unwrap();
             store::launch::<Buffered>(
@@ -298,7 +298,7 @@ fn one_kernel_stores_into_a_buffer_or_a_caller_sink() {
 const M: Dimension = Dimension(2);
 const N: Dimension = Dimension(3);
 const K: Dimension = Dimension(4);
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(16);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The promoted matmul over any destination: `K` sums in registers and the drain is the only
 /// touch of the output, which is the shape of a kernel a fused epilogue is handed to.
@@ -549,7 +549,7 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .vectorize(WIDTH)
+        .vectorized_at_width(WIDTH)
         .build()
         .unwrap();
     let output = TestInput::builder(client.clone(), shape![ROWS, COLS])
@@ -559,7 +559,7 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
     let derived = launcher
         .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
         .dimensions(&[ROW, COL])
-        .vectorize(WIDTH)
+        .vectorized_at_width(WIDTH)
         .build_spec()
         .unwrap();
     let arrivals = client.create_from_slice(u32::as_bytes(&[0u32]));

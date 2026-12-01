@@ -6,7 +6,7 @@ use super::{CubeOrder, Level};
 use crate::{Dimension, Space};
 
 /// The most cubes one grid axis takes on every device a launch may run on.
-const CUBES_PER_GRID_DIMENSION: usize = 65_535;
+const GRID_DIMENSION_CUBE_COUNT: usize = 65_535;
 
 /// The order the planes of a launch take a level's tiles in, where a plane level spans the launch
 /// rather than one cube ([`Levels::launch_planes`](crate::Levels::launch_planes)): in blocks, each
@@ -137,13 +137,13 @@ impl PlaneOrder {
         let planes = self.blocks(level, space) * self.block_planes();
         let cubes = planes.div_ceil(self.planes_per_cube).max(1);
         let cubes = self.cubes.map_or(cubes, |cap| cubes.min(cap));
-        if cubes <= CUBES_PER_GRID_DIMENSION {
+        if cubes <= GRID_DIMENSION_CUBE_COUNT {
             return (cubes, 1);
         }
-        let rows = cubes.div_ceil(CUBES_PER_GRID_DIMENSION);
-        let x = (rows..=CUBES_PER_GRID_DIMENSION)
-            .find(|&rows| cubes.is_multiple_of(rows) && cubes / rows <= CUBES_PER_GRID_DIMENSION)
-            .map_or(CUBES_PER_GRID_DIMENSION, |rows| cubes / rows);
+        let rows = cubes.div_ceil(GRID_DIMENSION_CUBE_COUNT);
+        let x = (rows..=GRID_DIMENSION_CUBE_COUNT)
+            .find(|&rows| cubes.is_multiple_of(rows) && cubes / rows <= GRID_DIMENSION_CUBE_COUNT)
+            .map_or(GRID_DIMENSION_CUBE_COUNT, |rows| cubes / rows);
         (x, cubes.div_ceil(x))
     }
 
@@ -234,18 +234,18 @@ impl PlaneOrder {
 }
 
 /// The cubes a unit level spanning the launch groups its units in
-/// ([`Levels::launch_units`](crate::Levels::launch_units)): `planes` planes of `plane_width` units
+/// ([`Levels::launch_units`](crate::Levels::launch_units)): `plane_count` planes of `plane_unit_count` units
 /// each. The units share nothing, so the cube is only how the launch groups them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct UnitCube {
-    pub plane_width: usize,
-    pub planes: usize,
+    pub plane_unit_count: usize,
+    pub plane_count: usize,
 }
 
 impl UnitCube {
     /// Units one cube holds.
     pub fn units(&self) -> usize {
-        self.plane_width * self.planes
+        self.plane_unit_count * self.plane_count
     }
 }
 
@@ -324,7 +324,7 @@ mod tests {
         assert!(!vocabulary.overhangs(N));
 
         let prime = one_plane_a_cube_over_columns(2 * 65_537);
-        assert_eq!(counts(&prime), (CUBES_PER_GRID_DIMENSION as u32, 2, 1));
+        assert_eq!(counts(&prime), (GRID_DIMENSION_CUBE_COUNT as u32, 2, 1));
         assert!(prime.overhangs(N));
     }
 

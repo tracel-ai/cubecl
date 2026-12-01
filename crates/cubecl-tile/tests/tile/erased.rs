@@ -229,7 +229,7 @@ fn a_launcher_derived_spec_addresses_the_sink() {
     let derived = launcher
         .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
         .dimensions(&[ROW, COL])
-        .vectorize(1)
+        .vectorized_at_width(1)
         .build_spec()
         .unwrap();
     assert_eq!(derived.geometry.shape(), [ROWS, COLS]);
@@ -269,7 +269,7 @@ const M: Dimension = Dimension(2);
 const N: Dimension = Dimension(3);
 const K: Dimension = Dimension(4);
 /// The register block the promoted accumulator contracts through.
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(16);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The promoted matmul, storing to a buffer: `launch_promoted_matmul`'s twin, kept here so the
 /// comparison is between two kernels in one file rather than across suites.
@@ -624,13 +624,13 @@ fn run_masked(erased: Erased) -> HostData {
     let src = launcher
         .arg(input.binding(), dtype)
         .dimensions(&[ROW, COL])
-        .vectorize(2)
+        .vectorized_at_width(2)
         .build()
         .unwrap();
     let out = launcher
         .arg(output.clone().binding(), dtype)
         .dimensions(&[ROW, COL])
-        .vectorize(2)
+        .vectorized_at_width(2)
         .build()
         .unwrap();
     let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
@@ -832,7 +832,7 @@ fn a_masked_source_reads_every_line_once() {
         launcher
             .arg(tensor.clone().binding(), dtype)
             .dimensions(&[ROW, COL])
-            .vectorize(2)
+            .vectorized_at_width(2)
             .build()
             .unwrap()
             .arg()

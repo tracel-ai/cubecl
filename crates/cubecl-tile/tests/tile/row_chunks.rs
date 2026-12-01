@@ -372,7 +372,7 @@ fn check(case: Case) {
         launcher
             .arg(binding, element)
             .dimensions(dimensions)
-            .vectorize(width)
+            .vectorized_at_width(width)
             .build()
             .unwrap()
     };

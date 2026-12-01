@@ -11,7 +11,7 @@ use cubecl_std::tensor::{
 use crate::*;
 
 /// An output several instances accumulate into, as a single launch argument, in lines of
-/// `width`.
+/// `vector_value_count` values.
 ///
 /// # Assumptions
 ///
@@ -21,7 +21,7 @@ pub struct AccumulateArg<'a, E: Numeric> {
     pub tensor: &'a Tensor<Atomic<E>>,
     /// The width a line is added in: the buffer's own elements are scalar.
     #[cube(comptime)]
-    pub width: usize,
+    pub vector_value_count: usize,
     #[cube(comptime)]
     pub spec: TileSpec,
 }
@@ -36,11 +36,11 @@ impl<'a, E: Numeric> AccumulateArg<'a, E> {
             self.tensor,
             comptime!(self.spec.projection().physical_rank()),
         );
-        let sink = atomic_sink::<E>(self.tensor, comptime!(self.width));
+        let sink = atomic_sink::<E>(self.tensor, comptime!(self.vector_value_count));
         GlobalOperand::sink(
             sink,
             geometry,
-            comptime!(self.width),
+            comptime!(self.vector_value_count),
             space.space().clone(),
             comptime!(self.spec.clone()),
             Write::Accumulate,

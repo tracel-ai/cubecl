@@ -65,7 +65,7 @@ const K2: Dimension = Dimension(6);
 
 /// The software instruction most tests contract through: a 16-cell budget, no edge split, no
 /// unit fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The kernel-side level of one cube naming nothing: the whole space is its box.
 fn one_cube() -> Level {
@@ -2952,7 +2952,7 @@ fn check_summing_step(launcher: Launcher, (m, n, k): (usize, usize, usize), budg
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        SoftwareMatmul::new(budget),
+        SoftwareMatmul::with_register_budget(budget),
         Semiring::SumProd,
         f32::elem_type_native(),
     );
@@ -2982,14 +2982,14 @@ fn register_matmul_summing_step_rolled() {
 /// the output between regions, hence [`a_promoted_folded_step_sums_wider_than_its_output`].
 #[test]
 fn register_matmul_promoted_summing_step() {
-    check_promoted_summing_step(SoftwareMatmul::new(64));
+    check_promoted_summing_step(SoftwareMatmul::with_register_budget(64));
 }
 
 /// [`register_matmul_promoted_summing_step`] with the block opened for partials: each cell a line
 /// of the run's products, a lane each, summed once at the drain rather than every step.
 #[test]
 fn register_matmul_promoted_partials_step() {
-    check_promoted_summing_step(SoftwareMatmul::new(64).partials());
+    check_promoted_summing_step(SoftwareMatmul::with_register_budget(64).partials());
 }
 
 /// A promoted block under `config` contracting two operands lined along `K` into a scalar output.
@@ -3038,14 +3038,16 @@ fn check_promoted_summing_step(config: SoftwareMatmul) {
 /// the only way such a weight contracts.
 #[test]
 fn a_promoted_summing_step_sums_wider_than_its_output() {
-    check_a_promoted_step_sums_wider_than_its_output(SoftwareMatmul::new(64));
+    check_a_promoted_step_sums_wider_than_its_output(SoftwareMatmul::with_register_budget(64));
 }
 
 /// [`a_promoted_summing_step_sums_wider_than_its_output`] with the block opened for partials: the
 /// lanes are summed at the drain in `f32`, before the cast down to the output's `f16`.
 #[test]
 fn a_promoted_partials_step_sums_wider_than_its_output() {
-    check_a_promoted_step_sums_wider_than_its_output(SoftwareMatmul::new(64).partials());
+    check_a_promoted_step_sums_wider_than_its_output(
+        SoftwareMatmul::with_register_budget(64).partials(),
+    );
 }
 
 /// A `1x1` cell of an `f16` output summing `4096` products of one in `f32` under `config`.
@@ -3146,7 +3148,7 @@ fn register_matmul_summing_step_two_contracted_dimensions() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        SoftwareMatmul::new(64),
+        SoftwareMatmul::with_register_budget(64),
         Semiring::SumProd,
         f32::elem_type_native(),
     );
@@ -3224,7 +3226,7 @@ fn register_matmul_unit_group_reduce() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        SoftwareMatmul::new(edge * n),
+        SoftwareMatmul::with_register_budget(edge * n),
         Semiring::SumProd,
         f32::elem_type_native(),
     );
@@ -3271,7 +3273,7 @@ fn register_matmul_promoted_unit_group_reduce() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        SoftwareMatmul::new(edge * n),
+        SoftwareMatmul::with_register_budget(edge * n),
         Semiring::SumProd,
         dtype,
     );
@@ -3318,7 +3320,7 @@ fn register_matmul_promoted_summing_step_unit_group_reduce() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        SoftwareMatmul::new(edge * n),
+        SoftwareMatmul::with_register_budget(edge * n),
         Semiring::SumProd,
         dtype,
     );
@@ -3697,7 +3699,7 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
             launcher
                 .arg(handle.binding(), f16_ty)
                 .dimensions(dimensions)
-                .vectorize(1)
+                .vectorized_at_width(1)
                 .build()
                 .unwrap_or_else(|decline| panic!("the operand binds: {decline}"))
                 .arg()

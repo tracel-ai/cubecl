@@ -10,10 +10,10 @@ use crate::{Decline, Dimension, Geometry, Space};
 
 /// The most pieces a statement keeps on the stack: a few stated tiles and the rest of each
 /// dimension.
-const PIECES: usize = 12;
+const MAX_PIECE_COUNT: usize = 12;
 
 /// A list of pieces, or of what each piece gives, without a heap allocation.
-pub type PieceList<T> = SmallVec<[T; PIECES]>;
+pub type PieceList<T> = SmallVec<[T; MAX_PIECE_COUNT]>;
 
 /// How a tensor's values are laid down: stated tiles, finest first, then the rest's order.
 ///

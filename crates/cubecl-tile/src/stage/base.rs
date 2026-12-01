@@ -136,7 +136,7 @@ pub struct FactorStage {
     /// The bits of one of the stage's values.
     pub elem_bits: usize,
     /// The values one line of the operand's source holds.
-    pub vector_size: usize,
+    pub vector_value_count: usize,
     /// Who moves the operand's bytes into the stage.
     pub delivery: Delivery,
     /// What the stage's fill does with the operand's values.
@@ -384,7 +384,7 @@ impl StageStorage {
     /// - As [`bytes`](Self::bytes).
     pub fn bytes_read_by_fragments(&self, stage: &FactorStage, mma: &MmaProperties) -> usize {
         let laid = self.ordered_for_fragments(stage, mma);
-        let width = laid.order().line_width(stage.vector_size);
+        let width = laid.order().line_width(stage.vector_value_count);
         laid.bytes(&stage.space, width, stage.elem_bits)
     }
 }
@@ -481,7 +481,7 @@ mod tests {
             space: Space::new(&[(K, 16), (N, 32)]),
             contracted,
             elem_bits: 16,
-            vector_size: 8,
+            vector_value_count: 8,
             delivery,
             source: AS_IT_LIES,
         }
@@ -523,7 +523,7 @@ mod tests {
         for delivery in DELIVERIES {
             let stage = rhs(contracted, delivery);
             for storage in storages() {
-                let bytes = storage.bytes(&stage.space, stage.vector_size, stage.elem_bits);
+                let bytes = storage.bytes(&stage.space, stage.vector_value_count, stage.elem_bits);
                 let sized = storage.bytes_read_by_fragments(&stage, &mma);
                 assert_eq!(sized, bytes, "{storage:?} {delivery:?}");
             }

@@ -76,7 +76,7 @@ impl Derivation {
             dimensions: data.dimensions,
             batches: data.batches,
             projection: &data.projection,
-            width: data.width,
+            width: data.vector_value_count,
             boundary: data.boundary,
             packing,
             delivery: data.delivery,

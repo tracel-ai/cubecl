@@ -536,7 +536,7 @@ fn unit_attention(
             let mut acc = out_u.register_accumulator::<f32>(
                 &bias_u,
                 &v_u,
-                comptime!(SoftwareMatmul::new(rows * value)),
+                comptime!(SoftwareMatmul::with_register_budget(rows * value)),
                 Semiring::SumProd,
             );
             let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S);
@@ -550,7 +550,7 @@ fn unit_attention(
                 let mut score = bias_s.register_accumulator::<f32>(
                     &q_s,
                     &k_s,
-                    comptime!(SoftwareMatmul::new(rows * block_keys)),
+                    comptime!(SoftwareMatmul::with_register_budget(rows * block_keys)),
                     Semiring::SumProd,
                 );
                 score.mma(&q_s, &k_s);
@@ -620,7 +620,7 @@ fn unit_attention_over_scaled_keys(
             let mut acc = out_u.register_accumulator::<f32>(
                 &bias_u,
                 &v_u,
-                comptime!(SoftwareMatmul::new(rows * value)),
+                comptime!(SoftwareMatmul::with_register_budget(rows * value)),
                 Semiring::SumProd,
             );
             let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S);
@@ -634,7 +634,7 @@ fn unit_attention_over_scaled_keys(
                 let mut score = bias_s.register_accumulator::<f32>(
                     &q_s,
                     &k_s,
-                    comptime!(SoftwareMatmul::new(rows * block_keys)),
+                    comptime!(SoftwareMatmul::with_register_budget(rows * block_keys)),
                     Semiring::SumProd,
                 );
                 let (k_s, k_scale) = k_s.factor();

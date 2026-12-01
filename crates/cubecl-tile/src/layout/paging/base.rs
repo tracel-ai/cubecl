@@ -10,7 +10,7 @@ pub struct Paging {
     pub sequence: Dimension,
     pub position: Dimension,
     /// Positions one page holds: the pool's extent along `position`.
-    pub page_size: usize,
+    pub page_position_count: usize,
 }
 
 impl Paging {
@@ -39,14 +39,14 @@ impl Paging {
         let unsized_paging = Paging {
             sequence,
             position,
-            page_size: 0,
+            page_position_count: 0,
         };
         // Where the dimensions name no axes, `validate` refuses before it reads the page.
         let page_size = unsized_paging
             .axes(projection)
             .map_or(0, |(_, position)| shape[position]);
         let paging = Paging {
-            page_size,
+            page_position_count: page_size,
             ..unsized_paging
         };
         paging.validate(projection, stored_tiles, delivery)?;
@@ -101,7 +101,7 @@ impl Paging {
         if sequence == projection.physical_rank() - 1 {
             return Err(Decline::PagesAlongALine(self.sequence));
         }
-        match self.page_size {
+        match self.page_position_count {
             0 => Err(Decline::PagingOfAnEmptyPool),
             _ => Ok(()),
         }

@@ -27,7 +27,7 @@ const M: Dimension = Dimension(0);
 const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// One box per cube, its `K` distributed to the cube's planes, each plane's slice added into shared
 /// memory and the sum stored once.
@@ -223,7 +223,7 @@ fn run(
                 launcher
                     .arg(handle.clone().binding(), handle.dtype)
                     .dimensions(dimensions)
-                    .vectorize(out_width)
+                    .vectorized_at_width(out_width)
                     .build()
                     .unwrap()
             };
@@ -567,7 +567,7 @@ fn short_window_matmul(copies: bool, out_width: usize) {
         launcher
             .arg(binding, element)
             .dimensions(dimensions)
-            .vectorize(width)
+            .vectorized_at_width(width)
             .build()
             .unwrap()
     };

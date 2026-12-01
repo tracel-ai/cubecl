@@ -99,7 +99,7 @@ impl TileInput {
     /// Where the launch refuses the binding.
     pub fn arg(&self, launcher: &Launcher, width: usize) -> TileTensorLaunch {
         self.bind(launcher)
-            .vectorize(width)
+            .vectorized_at_width(width)
             .build()
             .unwrap_or_else(|decline| panic!("TileInput::arg: {decline}"))
             .arg()

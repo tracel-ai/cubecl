@@ -20,7 +20,7 @@ const CI: Dimension = Dimension(2);
 const C: Dimension = Dimension(3);
 
 /// The register block the reduction in registers accumulates in.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `out[row]` the reduction over `col` of `weights[row, col] · scales[row, col / inside]` under
 /// `monoid`, into memory.
@@ -132,7 +132,7 @@ fn check_reduce_under_scales(registers: bool, blocks: usize, leaf_blocks: usize)
             ],
         ))
         .packed(field)
-        .vectorize(factor)
+        .vectorized_at_width(factor)
         .build()
         .unwrap();
     let s_op = launch

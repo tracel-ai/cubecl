@@ -740,7 +740,7 @@ mod tests {
         *spec.paging_mut() = Some(Paging {
             sequence: EXPERT,
             position: K,
-            page_size: 4,
+            page_position_count: 4,
         });
         let refused = Indexing::Coordinate(EXPERT).validate(&spec, 1, &[M]);
         assert_eq!(refused, Err(Decline::IndexOfAStatedLayout));
