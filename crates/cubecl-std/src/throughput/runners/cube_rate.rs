@@ -13,19 +13,19 @@ const GRID_SIDE: u32 = 4096;
 const COLD_BYTES: usize = 256 << 20;
 
 /// The probe of [`ThroughputMode::CubeRoundTrips`](cubecl_runtime::throughput::ThroughputMode::CubeRoundTrips):
-/// launches of a grid of cubes of `units` units, each unit reading one value from global memory
-/// and writing it back, counted in cubes.
+/// launches of a grid of cubes of one plane, each unit reading one value from global memory and
+/// writing it back, counted in cubes.
 ///
 /// A round trip and not an empty cube, because a cube that touches no memory retires at once:
 /// what bounds a grid of small cubes is how many of them the device keeps waiting on memory at
 /// a time, which only a cube that waits shows.
-pub fn build_kernel(
-    client: &cubecl_runtime::client::Client,
-    units: u32,
-) -> crate::throughput::KernelSampler {
+pub fn build_kernel(client: &cubecl_runtime::client::Client) -> crate::throughput::KernelSampler {
     let client = client.clone();
     let hardware = &client.properties().hardware;
-    let units = units.clamp(1, hardware.max_units_per_cube);
+    // One plane: the smallest cube a kernel launches in practice.
+    let units = hardware
+        .plane_size_max
+        .clamp(1, hardware.max_units_per_cube);
     // Every round trip goes past the last-level cache: a cube waiting on a hit retires long
     // before one waiting on memory, and a grid of small cubes is bound by the memory's wait.
     let cold = hardware

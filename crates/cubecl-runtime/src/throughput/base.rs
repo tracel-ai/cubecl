@@ -6,7 +6,7 @@ use thiserror::Error;
 
 /// What the probes measure, as opposed to which release ran them. Bump it when
 /// a probe changes what it reports.
-pub const PROBE_VERSION: u32 = 4;
+pub const PROBE_VERSION: u32 = 5;
 
 /// Bytes one buffer of a [`ThroughputMode::Memory`] probe moves per pass at its
 /// default working set. The probe's buffer is a multiple of this, and both are
@@ -79,14 +79,11 @@ pub enum ThroughputMode {
     Memory(MemorySpec),
     /// Launch overhead measurement.
     Launch,
-    /// How fast the device runs cubes of `units` units that each make one round trip to global
+    /// How fast the device runs cubes of one plane that each make one round trip to global
     /// memory, a value a unit: the ceiling of a grid of many small cubes, however little each
     /// of them moves or computes, set by how many of them the device keeps waiting on memory at
     /// once. Counted in cubes.
-    CubeRoundTrips {
-        /// The units of every cube the probe launches.
-        units: u32,
-    },
+    CubeRoundTrips,
     /// Reads of a window of `bytes`, by every unit of a grid that fills the device, again and
     /// again: the bandwidth a kernel reads at what it or another cube read before, from
     /// whichever level of the cache holds a working set that size. Counted in `f32`s read.
@@ -125,7 +122,7 @@ impl ThroughputMode {
             Self::ComputeDirect { .. }
             | Self::ComputeCmma { .. }
             | Self::Launch
-            | Self::CubeRoundTrips { .. }
+            | Self::CubeRoundTrips
             | Self::CacheRead { .. }
             | Self::SharedRead => None,
         }
@@ -174,7 +171,7 @@ impl ThroughputKey {
             // For memory, launch and cube throughput, we use a default element type (F32).
             ThroughputMode::Memory(_)
             | ThroughputMode::Launch
-            | ThroughputMode::CubeRoundTrips { .. }
+            | ThroughputMode::CubeRoundTrips
             | ThroughputMode::CacheRead { .. }
             | ThroughputMode::SharedRead => ElemType::Float(FloatKind::F32),
         }
@@ -370,7 +367,7 @@ impl ThroughputValue {
             }
             ThroughputMode::Memory(_) => format_rate(self.bytes_per_s(key), "bytes"),
             ThroughputMode::Launch => format_per_launch(self.duration_per_op()),
-            ThroughputMode::CubeRoundTrips { .. } => format_rate(self.ops_per_s(), "cubes"),
+            ThroughputMode::CubeRoundTrips => format_rate(self.ops_per_s(), "cubes"),
             ThroughputMode::CacheRead { .. } | ThroughputMode::SharedRead => {
                 format_rate(self.bytes_per_s(key), "bytes")
             }

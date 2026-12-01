@@ -3,8 +3,8 @@ use cubecl_runtime::{
     client::Client,
     runtime::Runtime,
     throughput::{
-        MemoryAccess, MemoryCurve, MemoryPoint, MemorySpec, ThroughputError, ThroughputKey,
-        ThroughputMode, ThroughputValue,
+        CmmaDims, ComputeCmmaConfig, MemoryAccess, MemoryCurve, MemoryPoint, MemorySpec,
+        ThroughputError, ThroughputKey, ThroughputMode, ThroughputValue,
     },
     tune::{AutotuneBound, Bounds, ResourceBound, Thresholds, Work},
 };
@@ -23,6 +23,88 @@ pub fn device_throughput<R: Runtime>(
     let client = R::client(device);
     keys.iter()
         .map(|key| measure_peak_throughput(&client, *key))
+        .collect()
+}
+
+/// Measure every peak an estimate of a kernel on `client`'s device reads, so none is probed
+/// while kernels are being gathered or tuned: each key [`device_peak_keys`] lists, with what it
+/// measured. Each value is kept in the throughput cache as [`measure_peak_throughput`] keeps it,
+/// and a key the cache already holds is answered from it without a probe.
+///
+/// The probes share the device's pools until the last one is measured, as a memory sweep does.
+pub fn measure_device_peaks(
+    client: &Client,
+) -> alloc::vec::Vec<(ThroughputKey, Result<ThroughputValue, ThroughputError>)> {
+    let pooled = PooledProbes::enter(client);
+    let mut probed = false;
+    let measured = device_peak_keys(client)
+        .into_iter()
+        .map(|key| {
+            let (value, ran) = measure(client, key);
+            probed |= ran;
+            (key, value)
+        })
+        .collect();
+    core::mem::drop(pooled);
+
+    if probed {
+        PooledProbes::cleanup_unless_held(client);
+    }
+
+    measured
+}
+
+/// Every key an estimate on `client`'s device reads: memory traffic in each direction at each
+/// working set of the sweep, re-reads at each cache window, shared-memory reads, the cube rate,
+/// a launch, plain arithmetic on each float type the device computes in, and each matrix
+/// instruction it has whose operands share a type.
+pub fn device_peak_keys(client: &Client) -> alloc::vec::Vec<ThroughputKey> {
+    let features = &client.properties().features;
+    let memory = [MemoryAccess::Copy, MemoryAccess::Read, MemoryAccess::Write]
+        .into_iter()
+        .flat_map(|access| {
+            MemoryCurve::sweep_up_to_bytes(working_set_cap(client, access))
+                .into_iter()
+                .map(move |bytes| ThroughputMode::Memory(MemorySpec::new(access, bytes)))
+        });
+    let cache = MemoryCurve::sweep_up_to_bytes(cache_read::MAX_WINDOW_BYTES)
+        .into_iter()
+        .filter(|bytes| *bytes >= cache_read::MIN_WINDOW_BYTES)
+        .map(|bytes| ThroughputMode::CacheRead { bytes });
+    let arithmetic = features
+        .types
+        .elem
+        .keys()
+        .filter(|dtype| matches!(dtype, ElemType::Float(_)))
+        .map(|dtype| ThroughputMode::ComputeDirect { dtype: *dtype });
+    let matrix = features
+        .matmul
+        .cmma
+        .iter()
+        .filter(|config| config.a_type == config.b_type)
+        .map(|config| ThroughputMode::ComputeCmma {
+            dtype: config.a_type,
+            config: ComputeCmmaConfig {
+                accumulator_type: config.cd_type,
+                cmma_dims: CmmaDims {
+                    m: config.m as usize,
+                    n: config.n as usize,
+                    k: config.k as usize,
+                },
+            },
+        });
+    let fixed = [
+        ThroughputMode::SharedRead,
+        ThroughputMode::CubeRoundTrips,
+        ThroughputMode::Launch,
+    ];
+
+    memory
+        .chain(cache)
+        .chain(arithmetic)
+        .chain(matrix)
+        .chain(fixed)
+        .map(|mode| ThroughputKey { mode })
         .collect()
 }
 
@@ -190,8 +272,8 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
         ThroughputMode::Launch => ShapeSweep::new(alloc::vec![launch_config])
             .fastest(|config| Ok(launch_overhead::build_kernel(client, key, config)))
             .map(|(value, _)| value),
-        ThroughputMode::CubeRoundTrips { units } => ShapeSweep::new(alloc::vec![launch_config])
-            .fastest(|_| Ok(cube_rate::build_kernel(client, units)))
+        ThroughputMode::CubeRoundTrips => ShapeSweep::new(alloc::vec![launch_config])
+            .fastest(|_| Ok(cube_rate::build_kernel(client)))
             .map(|(value, _)| value),
         ThroughputMode::CacheRead { bytes } => ShapeSweep::new(alloc::vec![launch_config])
             .fastest(|_| Ok(cache_read::build_kernel(client, bytes)))
@@ -212,7 +294,7 @@ fn declined(features: &Features, key: ThroughputKey) -> bool {
         }
         ThroughputMode::Memory(_)
         | ThroughputMode::Launch
-        | ThroughputMode::CubeRoundTrips { .. }
+        | ThroughputMode::CubeRoundTrips
         | ThroughputMode::CacheRead { .. }
         | ThroughputMode::SharedRead => false,
     }
@@ -313,12 +395,12 @@ pub fn memory_bound(
     }
 }
 
-/// Cubes of `units` units a second the device runs, each making one round trip to global
-/// memory: the ceiling of a grid of many cubes that each move or compute little. `NaN` where the device
+/// Cubes of one plane a second the device runs, each making one round trip to global memory: the
+/// ceiling of a grid of many cubes that each move or compute little. `NaN` where the device
 /// measured nothing, and on WASM.
-pub fn measure_cube_rate(client: &Client, units: u32) -> f64 {
+pub fn measure_cube_rate(client: &Client) -> f64 {
     let key = ThroughputKey {
-        mode: ThroughputMode::CubeRoundTrips { units },
+        mode: ThroughputMode::CubeRoundTrips,
     };
     measure_peak_throughput(client, key)
         .map(|value| value.ops_per_s())
