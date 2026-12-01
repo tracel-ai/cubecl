@@ -3,16 +3,16 @@ use cubecl_runtime::{
     client::Client,
     runtime::Runtime,
     throughput::{
-        CmmaDims, ComputeCmmaConfig, MemoryAccess, MemoryCurve, MemoryPoint, MemorySpec,
-        ThroughputError, ThroughputKey, ThroughputMode, ThroughputValue,
+        MemoryAccess, MemoryCurve, MemoryPoint, MemorySpec, ThroughputError, ThroughputKey,
+        ThroughputMode, ThroughputValue,
     },
     tune::{AutotuneBound, Bounds, ResourceBound, Thresholds, Work},
 };
 
 use crate::throughput::{
-    Arithmetic, CooperativeMatrix, LaunchConfig, PooledProbes, ShapeSweep, WorkerSweep, cache_read,
-    compute_cmma, compute_direct, cube_rate, fastest_of, launch_overhead, memory_direct,
-    memory_probe, memory_read, memory_write, shared_read,
+    Arithmetic, CooperativeMatrix, DevicePeakSet, LaunchConfig, PooledProbes, ShapeSweep,
+    WorkerSweep, cache_read, compute_cmma, compute_direct, fastest_of, launch_overhead,
+    memory_direct, memory_probe, memory_read, memory_write, shared_read,
 };
 
 /// Measure peak throughput on `device` for each of the given `keys`.
@@ -54,58 +54,12 @@ pub fn measure_device_peaks(
     measured
 }
 
-/// Every key an estimate on `client`'s device reads: memory traffic in each direction at each
-/// working set of the sweep, re-reads at each cache window, shared-memory reads, the cube rate,
-/// a launch, plain arithmetic on each float type the device computes in, and each matrix
-/// instruction it has whose operands share a type.
+/// Every key an estimate on `client`'s device reads: memory traffic in each direction at its
+/// plateau, re-reads at each level of cache, shared-memory reads, a launch, plain arithmetic in
+/// `f32`, and one matrix instruction for each input type the device has one on. An estimate
+/// asking for any other key reads one of these instead.
 pub fn device_peak_keys(client: &Client) -> alloc::vec::Vec<ThroughputKey> {
-    let features = &client.properties().features;
-    let memory = [MemoryAccess::Copy, MemoryAccess::Read, MemoryAccess::Write]
-        .into_iter()
-        .flat_map(|access| {
-            MemoryCurve::sweep_up_to_bytes(working_set_cap(client, access))
-                .into_iter()
-                .map(move |bytes| ThroughputMode::Memory(MemorySpec::new(access, bytes)))
-        });
-    let cache = MemoryCurve::sweep_up_to_bytes(cache_read::MAX_WINDOW_BYTES)
-        .into_iter()
-        .filter(|bytes| *bytes >= cache_read::MIN_WINDOW_BYTES)
-        .map(|bytes| ThroughputMode::CacheRead { bytes });
-    let arithmetic = features
-        .types
-        .elem
-        .keys()
-        .filter(|dtype| matches!(dtype, ElemType::Float(_)))
-        .map(|dtype| ThroughputMode::ComputeDirect { dtype: *dtype });
-    let matrix = features
-        .matmul
-        .cmma
-        .iter()
-        .filter(|config| config.a_type == config.b_type)
-        .map(|config| ThroughputMode::ComputeCmma {
-            dtype: config.a_type,
-            config: ComputeCmmaConfig {
-                accumulator_type: config.cd_type,
-                cmma_dims: CmmaDims {
-                    m: config.m as usize,
-                    n: config.n as usize,
-                    k: config.k as usize,
-                },
-            },
-        });
-    let fixed = [
-        ThroughputMode::SharedRead,
-        ThroughputMode::CubeRoundTrips,
-        ThroughputMode::Launch,
-    ];
-
-    memory
-        .chain(cache)
-        .chain(arithmetic)
-        .chain(matrix)
-        .chain(fixed)
-        .map(|mode| ThroughputKey { mode })
-        .collect()
+    DevicePeakSet::of(client).keys().collect()
 }
 
 /// Measure the memory ceiling across a range of working sets, from a few
@@ -272,9 +226,6 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
         ThroughputMode::Launch => ShapeSweep::new(alloc::vec![launch_config])
             .fastest(|config| Ok(launch_overhead::build_kernel(client, key, config)))
             .map(|(value, _)| value),
-        ThroughputMode::CubeRoundTrips => ShapeSweep::new(alloc::vec![launch_config])
-            .fastest(|_| Ok(cube_rate::build_kernel(client)))
-            .map(|(value, _)| value),
         ThroughputMode::CacheRead { bytes } => ShapeSweep::new(alloc::vec![launch_config])
             .fastest(|_| Ok(cache_read::build_kernel(client, bytes)))
             .map(|(value, _)| value),
@@ -286,7 +237,7 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
 
 /// Whether the device properties alone refuse `key`. A type the backend
 /// cannot lower panics rather than answering, so this runs before any probe.
-fn declined(features: &Features, key: ThroughputKey) -> bool {
+pub(super) fn declined(features: &Features, key: ThroughputKey) -> bool {
     match key.mode {
         ThroughputMode::ComputeDirect { dtype } => !features.supports_type(dtype),
         ThroughputMode::ComputeCmma { dtype, config } => {
@@ -294,7 +245,6 @@ fn declined(features: &Features, key: ThroughputKey) -> bool {
         }
         ThroughputMode::Memory(_)
         | ThroughputMode::Launch
-        | ThroughputMode::CubeRoundTrips
         | ThroughputMode::CacheRead { .. }
         | ThroughputMode::SharedRead => false,
     }
@@ -346,13 +296,16 @@ pub fn roofline_bounds(
 }
 
 /// The compute half of a roofline: `work`'s operations against the peak of `compute_key`,
-/// close enough to it past `threshold_fraction` of it.
+/// close enough to it past `threshold_fraction` of it. The peak is the one the device's peak set
+/// measures for that key: plain arithmetic in `f32`, a matrix instruction at the one its input
+/// type is measured at.
 pub fn compute_bound(
     client: &Client,
     compute_key: ThroughputKey,
     work: Work,
     threshold_fraction: f32,
 ) -> AutotuneBound {
+    let compute_key = DevicePeakSet::of(client).measured_key(compute_key);
     // An unmeasurable ceiling is zero, which `time_at_peak` declines.
     let peak = measure_peak_throughput(client, compute_key).unwrap_or(ThroughputValue::ZERO);
     AutotuneBound {
@@ -364,8 +317,9 @@ pub fn compute_bound(
     }
 }
 
-/// The memory half of a roofline: `work`'s bytes against the ceiling in the direction
-/// `access` names, at the work's own footprint.
+/// The memory half of a roofline: `work`'s bytes against the plateau of traffic in the
+/// direction `access` names. A working set too small to reach the plateau is the latency's
+/// concern, which an estimate charges on its own.
 ///
 /// The direction is the caller's because a read-dominated kernel exceeds a copy's
 /// bandwidth, half of which is a direction it never uses. Bounding one by
@@ -376,15 +330,9 @@ pub fn memory_bound(
     work: Work,
     threshold_fraction: f32,
 ) -> AutotuneBound {
-    // Past what the device will allocate the probe measures the cap regardless,
-    // so capping the ask keeps one cache entry rather than one per kernel.
-    let footprint = (work.bytes as u64).min(working_set_cap(client, access));
-    let memory_key = ThroughputKey {
-        mode: ThroughputMode::Memory(MemorySpec::new(
-            access,
-            MemoryCurve::sweep_point_for_bytes(footprint),
-        )),
-    };
+    let memory_key = DevicePeakSet::of(client).measured_key(ThroughputKey {
+        mode: ThroughputMode::Memory(MemorySpec::new(access, work.bytes as u64)),
+    });
     let peak = measure_peak_throughput(client, memory_key).unwrap_or(ThroughputValue::ZERO);
     AutotuneBound {
         resource: ResourceBound {
@@ -395,32 +343,14 @@ pub fn memory_bound(
     }
 }
 
-/// Cubes of one plane a second the device runs, each making one round trip to global memory: the
-/// ceiling of a grid of many cubes that each move or compute little. `NaN` where the device
-/// measured nothing, and on WASM.
-pub fn measure_cube_rate(client: &Client) -> f64 {
-    let key = ThroughputKey {
-        mode: ThroughputMode::CubeRoundTrips,
-    };
-    measure_peak_throughput(client, key)
-        .map(|value| value.ops_per_s())
-        .unwrap_or(f64::NAN)
-}
-
 /// Bytes a second the device reads a working set of `bytes` again at, every unit of a grid that
-/// fills it reading what others read: the rate of a kernel's re-reads, from whichever level of
-/// the cache holds that much. Probed an octave at a time, between
-/// [`MIN_WINDOW_BYTES`](cache_read::MIN_WINDOW_BYTES) and
-/// [`MAX_WINDOW_BYTES`](cache_read::MAX_WINDOW_BYTES): `bytes` is clamped to them, then rounded
-/// down to the octave at or below it, so a working set between two octaves reads at the rate of
-/// the smaller one. `NaN` where the device measured nothing, and on WASM.
+/// fills it reading what others read: the rate of a kernel's re-reads, at the level of cache that
+/// serves that much, or at the read plateau past the last one. `NaN` where the device measured
+/// nothing, and on WASM.
 pub fn measure_cache_read(client: &Client, bytes: u64) -> f64 {
-    let window = bytes.clamp(cache_read::MIN_WINDOW_BYTES, cache_read::MAX_WINDOW_BYTES);
-    let key = ThroughputKey {
-        mode: ThroughputMode::CacheRead {
-            bytes: MemoryCurve::sweep_point_for_bytes(window),
-        },
-    };
+    let key = DevicePeakSet::of(client).measured_key(ThroughputKey {
+        mode: ThroughputMode::CacheRead { bytes },
+    });
     measure_peak_throughput(client, key)
         .map(|value| value.bytes_per_s(&key))
         .unwrap_or(f64::NAN)
