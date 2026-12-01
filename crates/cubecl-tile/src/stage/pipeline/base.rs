@@ -600,6 +600,38 @@ fn register_fetch_from<T: Numeric, W: Size>(
     }
 }
 
+/// [`register_fetch_from`] of `source` at `region` into `stage`, where the slot stages the
+/// operand.
+#[cube]
+fn register_fetch_staged<T: Numeric, W: Size>(
+    #[comptime] staged: bool,
+    stage: &Tile,
+    source: &Tile,
+    region: &Region,
+    lines: &mut Array<Vector<T, W>>,
+    scales: &mut Array<u32>,
+) {
+    if staged {
+        register_fetch_from(stage, &source.at(region), lines, scales);
+    }
+}
+
+/// [`register_store`] of what [`register_fetch_staged`] read of `source` at `region` into
+/// `stage`, where the slot stages the operand.
+#[cube]
+fn register_store_staged<T: Numeric, W: Size>(
+    #[comptime] staged: bool,
+    stage: &mut Tile,
+    source: &Tile,
+    region: &Region,
+    lines: &Array<Vector<T, W>>,
+    scales: &Array<u32>,
+) {
+    if staged {
+        register_store(stage, &source.at(region), lines, scales);
+    }
+}
+
 /// [`register_fetch_from`] by blocks of `src`'s lines as they lie, for a stage laid along a run.
 #[cube]
 fn register_fetch_blocks_from<T: Numeric, W: Size>(
@@ -735,12 +767,23 @@ impl Stages<OperandPair> {
     ) {
         let staged = self.slots.index(slot);
         let operands = comptime!(staged.data().staged);
-        if operands.lhs() {
-            register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
-        }
-        if operands.rhs() {
-            register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
-        }
+        let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
+        register_fetch_staged(
+            lhs_staged,
+            &staged.data().lhs,
+            &sources.lhs,
+            region,
+            lhs,
+            lhs_scales,
+        );
+        register_fetch_staged(
+            rhs_staged,
+            &staged.data().rhs,
+            &sources.rhs,
+            region,
+            rhs,
+            rhs_scales,
+        );
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -759,22 +802,23 @@ impl Stages<OperandPair> {
     ) {
         let slot = self.slot_mut(slot);
         let operands = comptime!(slot.data().staged);
-        if operands.lhs() {
-            register_store(
-                &mut slot.data_mut().lhs,
-                &sources.lhs.at(region),
-                lhs,
-                lhs_scales,
-            );
-        }
-        if operands.rhs() {
-            register_store(
-                &mut slot.data_mut().rhs,
-                &sources.rhs.at(region),
-                rhs,
-                rhs_scales,
-            );
-        }
+        let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
+        register_store_staged(
+            lhs_staged,
+            &mut slot.data_mut().lhs,
+            &sources.lhs,
+            region,
+            lhs,
+            lhs_scales,
+        );
+        register_store_staged(
+            rhs_staged,
+            &mut slot.data_mut().rhs,
+            &sources.rhs,
+            region,
+            rhs,
+            rhs_scales,
+        );
     }
 
     /// Fill slot `slot` from `sources` at `region` through registers: every unit issues its
