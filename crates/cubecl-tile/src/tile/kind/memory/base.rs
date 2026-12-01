@@ -66,6 +66,10 @@ pub struct Memory {
     source_window: ComptimeOption<SourceWindow>,
     /// The table these values index ([`Tile::lookup`](crate::Tile::lookup)); empty when none.
     codebook: Codebook,
+    /// The products a decode of these `e2m1` codes into `e4m3` reads its values out of, built
+    /// where its stages are ([`Stages::smem_factors`](crate::Stages::smem_factors)); `None`
+    /// where each block's are built as it is decoded.
+    products: ComptimeOption<ProductTable>,
     /// The table that places this window ([`Indexing`]); `None` for an operand read where its
     /// windows are cut.
     index: ComptimeOption<IndexTable>,
@@ -167,6 +171,7 @@ impl Memory {
             contraction: comptime!(None),
             source_window,
             codebook: Codebook::none(),
+            products: ComptimeOption::new_None(),
             index: ComptimeOption::new_None(),
         }
     }
@@ -199,6 +204,7 @@ impl Memory {
             init_from: comptime!(self.init_from),
             contraction: comptime!(self.contraction),
             codebook: self.codebook.clone(),
+            products: self.products.clone(),
             index: self.index.clone(),
         }
     }
@@ -292,6 +298,11 @@ impl Memory {
     /// The table these values index; empty when none.
     pub fn codebook(&self) -> &Codebook {
         &self.codebook
+    }
+
+    /// The products a decode of these codes reads its values out of; `None` where it builds them.
+    pub fn products(&self) -> &ComptimeOption<ProductTable> {
+        &self.products
     }
 
     /// The table that places this window; `None` for an operand read where its windows are cut.
@@ -1108,6 +1119,11 @@ impl MemoryExpand {
     /// Gives these values `codebook` to index.
     pub fn set_codebook(&mut self, codebook: CodebookExpand) {
         self.codebook = codebook;
+    }
+
+    /// Gives a decode of these codes `products` to read its values out of.
+    pub fn set_products(&mut self, products: ProductTableExpand) {
+        self.products = ComptimeOptionExpand::Some(products);
     }
 
     /// Places this window through `index`.
