@@ -752,7 +752,12 @@ pub(crate) mod through_product_table {
     use super::*;
 
     pub(crate) fn expand(scope: &Scope, src: &TileExpand, decoded: Option<ElemType>) -> TileExpand {
-        if !reads_product_table(scope, src, decoded) {
+        let reads = reads_product_table(scope, src, decoded);
+        eprintln!(
+            "TABLE-PROBE decoded={decoded:?} packing={:?} reads={reads}",
+            src.__expand_packing_method(scope)
+        );
+        if !reads {
             return src.clone();
         }
         let table = e2m1_product_table::expand(scope);
@@ -770,8 +775,17 @@ pub(crate) mod through_product_table {
         out
     }
 
+    /// Whether `scales` are `ue8m0`, stored plain or packed as fields of words.
+    fn stored_as_ue8m0(scope: &Scope, scales: &TileExpand) -> bool {
+        let packed = Packing::Packed {
+            field: Field::of_scale(cubecl::quant::scheme::ScaleDtype::UE8M0),
+        };
+        scales.element() == ElemType::Float(FloatKind::UE8M0)
+            || scales.__expand_packing_method(scope) == packed
+    }
+
     /// Whether a decode of `src` into `decoded` reads a [`ProductTable`]: `e2m1` codes in memory
-    /// under `ue8m0` block scales, decoded into `e4m3`.
+    /// under `ue8m0` block scales, plain or in words, decoded into `e4m3`.
     fn reads_product_table(scope: &Scope, src: &TileExpand, decoded: Option<ElemType>) -> bool {
         let into_e4m3 = decoded == Some(ElemType::Float(FloatKind::E4M3));
         let in_memory = matches!(src.kind(), TileKindExpand::Memory(_));
@@ -787,8 +801,7 @@ pub(crate) mod through_product_table {
         );
         let scales = src.carried_scales();
         let ue8m0 = scales.__expand_scaled_method(scope)
-            && scales.__expand_innermost_scale_method(scope).element()
-                == ElemType::Float(FloatKind::UE8M0);
+            && stored_as_ue8m0(scope, &scales.__expand_innermost_scale_method(scope));
         into_e4m3 && in_memory && e2m1 && ue8m0
     }
 }
