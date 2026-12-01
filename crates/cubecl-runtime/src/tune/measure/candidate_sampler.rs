@@ -1,7 +1,5 @@
 use alloc::string::ToString;
 use cubecl_common::profile::ProfileDuration;
-#[cfg(feature = "std")]
-use cubecl_environment::backtrace::BackTrace;
 
 use cubecl_environment::sync::{AtomicBool, Ordering};
 
@@ -10,6 +8,7 @@ use crate::execution::{StreamMode, StreamModeOverride};
 use crate::server::{ProfileError, ServerError};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
 use crate::tune::measure::tune_fn::TuneFn;
+use crate::tune::panic_containment::caught;
 use crate::tune::{AutotuneError, TuneDeviceAccess, TuneInputs, TuneStage};
 use alloc::boxed::Box;
 use core::any::Any;
@@ -285,23 +284,6 @@ fn logged(error: AutotuneError) -> AutotuneError {
     error
 }
 
-/// What `task` returns, or the panic it stopped on. Without `std` a panic is never caught.
-fn caught<R>(task: impl FnOnce() -> R) -> Result<R, ServerError> {
-    #[cfg(feature = "std")]
-    {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).map_err(|payload| {
-            ServerError::Generic {
-                reason: crate::panic_message::panic_message(&*payload),
-                backtrace: BackTrace::capture(),
-            }
-        })
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        Ok(task())
-    }
-}
-
 /// `func` timed between a window opened and closed on `client`'s calling stream, the window
 /// abandoned where `func` unwinds.
 fn profile_on_stream<O>(
@@ -343,16 +325,6 @@ impl Drop for OpenWindow<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn a_caught_panic_answers_with_its_message() {
-        let caught = caught(|| panic!("the block divides the vector"));
-
-        assert!(
-            matches!(caught, Err(ServerError::Generic { reason, .. }) if reason == "the block divides the vector")
-        );
-    }
 
     #[test]
     fn a_sample_the_candidate_rejected_keeps_its_rejection() {

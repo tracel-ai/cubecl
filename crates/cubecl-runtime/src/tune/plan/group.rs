@@ -156,7 +156,6 @@ impl<K> TuneGroup<K> {
         self.id
     }
 
-    #[cfg(persistence)]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
