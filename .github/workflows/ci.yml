@@ -128,7 +128,9 @@ jobs:
         part: [tile, rest]
         include:
           - part: tile
-            test-args: --target crates --only cubecl-tile
+            # The CPU runtime compiles the kernels of every test thread together, where lavapipe
+            # compiles them one at a time on its device thread.
+            test-args: --target crates --only cubecl-tile --features cubecl/cpu
           - part: rest
             test-args: --exclude cubecl-tile
           - rust: stable
