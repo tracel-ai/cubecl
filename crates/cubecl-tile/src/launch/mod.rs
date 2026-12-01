@@ -7,6 +7,7 @@ pub(crate) mod base;
 pub(crate) mod binding;
 pub(crate) mod decline;
 pub(crate) mod device_limits;
+pub(crate) mod lined_operands;
 pub(crate) mod spec;
 #[cfg(test)]
 mod test_launches;

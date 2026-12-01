@@ -6,6 +6,7 @@ use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
 use cubecl::prelude::*;
 
 use crate::launch::device_limits::DeviceLimits;
+use crate::launch::lined_operands::LinedOperands;
 use crate::{
     Arg, Decline, Dimension, Geometry, Partitioning, PartitioningLaunch, Space, SpaceLaunch,
     Unlabelled,
@@ -205,20 +206,22 @@ impl Launcher {
     ///
     /// # Panics
     ///
-    /// Where an operand breaks that Assumption.
+    /// Where an operand's labels end in another dimension than `dimension`, or, for a width past
+    /// one, outnumber its buffer's axes ([`Geometry::serves`]).
     pub fn vector_size(
         &self,
         dimension: Dimension,
         operands: &[(&Geometry, &[Dimension])],
         type_size: usize,
     ) -> usize {
-        widest_vector_size(
-            &self.client,
-            self.overhangs(),
-            || self.leaf_edge(dimension),
+        LinedOperands {
             dimension,
             operands,
-            type_size,
+        }
+        .widest_vector_size(
+            self.client.io_optimized_vector_sizes(type_size),
+            self.overhangs(),
+            || self.leaf_edge(dimension),
         )
     }
 }
@@ -278,42 +281,4 @@ fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
         return Err(Decline::FillersWithoutBarriers { fillers });
     }
     Ok(())
-}
-
-/// The widest line `client`'s device moves `type_size`-byte values in that every operand serves
-/// along `dimension` and that divides the leaf edge along it; one where an operand spans a
-/// dimension of `overhangs`, since a masked access counts in lines and would clip wrongly.
-/// `leaf_edge` is called only once every operand is checked and none is masked.
-fn widest_vector_size(
-    client: &Client,
-    overhangs: &[Dimension],
-    leaf_edge: impl FnOnce() -> usize,
-    dimension: Dimension,
-    operands: &[(&Geometry, &[Dimension])],
-    type_size: usize,
-) -> usize {
-    for (_, dimensions) in operands {
-        assert_eq!(
-            dimensions.last(),
-            Some(&dimension),
-            "Launcher::vector_size: dimension {dimension:?} should label each operand's innermost axis"
-        );
-    }
-    let masked = operands
-        .iter()
-        .any(|(_, dimensions)| dimensions.iter().any(|a| overhangs.contains(a)));
-    if masked {
-        return 1;
-    }
-    let leaf = leaf_edge();
-    client
-        .io_optimized_vector_sizes(type_size)
-        .filter(|&v| {
-            leaf.is_multiple_of(v)
-                && operands
-                    .iter()
-                    .all(|(g, dimensions)| g.serves(&[(dimension, v)], dimensions).is_ok())
-        })
-        .max()
-        .unwrap_or(1)
 }
