@@ -353,7 +353,7 @@ impl<'a> Arg<'a, Labelled> {
     ) -> Result<(Storage, Vec<(Dimension, usize)>), Decline> {
         let launch = self.data.launch;
         let labels = geometry.labels(dimensions)?;
-        let partitioning = StoragePartitioning::new(geometry, &labels);
+        let partitioning = StoragePartitioning::new(geometry.as_stated(), &labels);
         let stored_tiles = partitioning
             .as_ref()
             .map_or_else(Vec::new, |storage| storage.tiles().to_vec());

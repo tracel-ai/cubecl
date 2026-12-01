@@ -722,12 +722,22 @@ impl TileTensorLaunch {
         let ValuesLaunch::Tensor { tensor, width } = &self.values else {
             return None;
         };
-        let plain = *width == 1
-            && self.spec.packing().as_stored()
-            && self.spec.projection().is_direct()
-            && self.scales.is_empty()
-            && self.index.is_none();
-        plain.then_some(tensor)
+        if *width != 1 {
+            return None;
+        }
+        if !self.spec.packing().as_stored() {
+            return None;
+        }
+        if !self.spec.projection().is_direct() {
+            return None;
+        }
+        if !self.scales.is_empty() {
+            return None;
+        }
+        if self.index.is_some() {
+            return None;
+        }
+        Some(tensor)
     }
 
     /// A tensor map landing through `layout`, holding the element its descriptor moves, as `spec`

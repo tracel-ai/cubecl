@@ -143,7 +143,7 @@ fn storage_tiled_alignment(binding: &TensorBinding) -> ElemAlignment {
     const COLS: Dimension = Dimension(1);
     let geometry = Geometry::from(binding);
     let labels = geometry.labels(&[ROWS, COLS]).ok();
-    let storage = labels.and_then(|labels| StoragePartitioning::new(&geometry, &labels));
+    let storage = labels.and_then(|labels| StoragePartitioning::new(geometry.as_stated(), &labels));
     match storage.as_ref().and_then(|storage| storage.tiles().first()) {
         Some(&(COLS, read)) => ElemAlignment::stored_piece(read),
         _ => ElemAlignment::stored_piece(1),

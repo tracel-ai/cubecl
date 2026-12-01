@@ -6,6 +6,7 @@ use core::fmt::{self, Display, Formatter};
 use cubecl::zspace::{SmallVec, Tiling};
 
 use super::{Stagger, names_of_pieces};
+use crate::layout::storage::geometry::StatedGeometry;
 use crate::{Decline, Dimension, Geometry, Space};
 
 /// The most pieces a statement keeps on the stack: a few stated tiles and the rest of each
@@ -86,10 +87,10 @@ impl StoragePartitioning {
     /// [`stagger`](Self::stagger) is not read back: a padded coarsest stride orders the pieces as a
     /// dense one does, so the tiles and their order read the same, but a reader asking where runs
     /// are contiguous asks the geometry's strides (`Geometry::dense_run`).
-    pub(crate) fn new(geometry: &Geometry, labels: &[Dimension]) -> Option<Self> {
+    pub(crate) fn new(geometry: StatedGeometry<'_>, labels: &[Dimension]) -> Option<Self> {
         let rank = geometry.rank();
         let unlabelled = rank - labels.len();
-        let tiling = geometry.tiling();
+        let tiling = geometry.tiling;
         let pieces = geometry.pieces_of_axes(labels);
         let label = |axis: usize| labels[axis - unlabelled];
         // Every piece a tiling stores a dimension as but the coarsest is a stated tile.
@@ -625,7 +626,8 @@ mod tests {
         for storage in statements {
             let geometry = storage.physical(&[(K, 64), (N, 64)]).unwrap();
             let read =
-                StoragePartitioning::new(&geometry, &geometry.labels(&[K, N]).unwrap()).unwrap();
+                StoragePartitioning::new(geometry.as_stated(), &geometry.labels(&[K, N]).unwrap())
+                    .unwrap();
             assert_eq!(read, storage);
         }
     }
@@ -655,7 +657,9 @@ mod tests {
         assert!(finer.iter().all(|&(dense, staggered)| dense == staggered));
         assert_eq!(coarsest.1, stagger.pitch(coarsest.0));
         assert!(coarsest.1 > coarsest.0);
-        let read = StoragePartitioning::new(&geometry, &geometry.labels(&[K, N]).unwrap()).unwrap();
+        let read =
+            StoragePartitioning::new(geometry.as_stated(), &geometry.labels(&[K, N]).unwrap())
+                .unwrap();
         assert_eq!(read, dense);
     }
 
@@ -680,22 +684,22 @@ mod tests {
     #[test]
     fn an_untiled_buffer_is_its_order_alone() {
         let rows = Geometry::new(&[(64, 4096), (4096, 1)]);
-        let read = StoragePartitioning::new(&rows, &[K, N]).unwrap();
+        let read = StoragePartitioning::new(rows.as_stated(), &[K, N]).unwrap();
         assert!(read.tiles().is_empty());
         assert_eq!(read.order(), &[N, K]);
 
         let transposed = Geometry::new(&[(64, 1), (4096, 64)]);
-        let read = StoragePartitioning::new(&transposed, &[K, N]).unwrap();
+        let read = StoragePartitioning::new(transposed.as_stated(), &[K, N]).unwrap();
         assert_eq!(read.order(), &[K, N]);
 
         let broadcast = Geometry::new(&[(3, 0), (1, 5), (4096, 1)]);
-        let read = StoragePartitioning::new(&broadcast, &[M, K, N]).unwrap();
+        let read = StoragePartitioning::new(broadcast.as_stated(), &[M, K, N]).unwrap();
         assert_eq!(read.order(), &[N]);
     }
 
     fn folded_broadcast() -> StoragePartitioning {
         let source = Geometry::new(&[(3, 0), (2, 1)]);
-        StoragePartitioning::new(&source, &[K, K]).unwrap()
+        StoragePartitioning::new(source.as_stated(), &[K, K]).unwrap()
     }
 
     #[test]
@@ -731,7 +735,7 @@ mod tests {
     fn a_tensor_core_layout_is_tiles_as_far_as_its_pieces_nest() {
         let geometry = tensor_core();
         let labels = geometry.labels(&[M, K]).unwrap();
-        let read = StoragePartitioning::new(&geometry, &labels).unwrap();
+        let read = StoragePartitioning::new(geometry.as_stated(), &labels).unwrap();
         assert_eq!(read.tiles(), &[(K, 2)]);
         assert!(read.order().is_empty());
     }
@@ -740,7 +744,7 @@ mod tests {
     fn no_tile_holds_pieces_that_do_not_nest() {
         let geometry = tensor_core();
         let labels = geometry.labels(&[M, K]).unwrap();
-        let read = StoragePartitioning::new(&geometry, &labels).unwrap();
+        let read = StoragePartitioning::new(geometry.as_stated(), &labels).unwrap();
         assert_eq!(
             read.holds(&[(K, 2), (M, 2)], &geometry.extents(&labels)),
             Err(TileMisfit::Unnested { dimension: M })
