@@ -579,7 +579,7 @@ fn divided_origin(
     (start, residue.cast::<u32>())
 }
 
-/// One physical axis of a buffer read in loads, as [`axis_in_loads`] counts it.
+/// One physical axis of a buffer read in loads, as [`axis_in_loads()`] counts it.
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
 #[expand(derive(Clone))]
 pub struct AxisInLoads {

@@ -332,7 +332,7 @@ impl Memory {
     }
 
     /// The width of a load of this window over `space`, for `reader` stepping its slices
-    /// ([`VectorTile::width_along_slices`]).
+    /// ([`StatedVectorTile::width_along_slices`](crate::layout::storage::vector_tile::StatedVectorTile::width_along_slices)).
     pub fn load_width(
         &self,
         #[comptime] space: &Space,
@@ -1441,6 +1441,10 @@ impl BoundaryModes<'_> {
     /// The monoid whose identity a read past the edge returns: the one an
     /// [`Identity`](Boundary::Identity) names, or `None` where every edge reads zero, the sum's
     /// identity included, or clamps.
+    ///
+    /// # Assumptions
+    ///
+    /// The modes name at most one monoid, as a servable spec's do: no edge mixes two fills.
     pub fn identity(&self) -> Option<Monoid> {
         self.filled_sum_as_zero(true)
             .find_map(|boundary| match boundary {

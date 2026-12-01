@@ -152,7 +152,7 @@ mod radix_expand {
 }
 
 /// How one term of a physical axis moves when its dimension is walked one count of a compile-time
-/// unit ([`PhysicalAxisMap::term_step`]).
+/// unit ([`StatedAxisMap::term_step`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TermStep {
     /// By this constant, in the physical axis's units.

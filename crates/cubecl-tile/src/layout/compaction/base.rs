@@ -101,11 +101,13 @@ impl Compaction {
     ///
     /// # Assumptions
     ///
-    /// The innermost physical axis is ungathered, stepping by one: it is read in lines.
+    /// The window has at least one physical axis, and its innermost is ungathered, stepping by
+    /// one: it is read in lines.
     ///
     /// # Panics
     ///
-    /// Where the innermost axis breaks that Assumption.
+    /// Where the window has no physical axis, or its innermost axis is gathered, breaking that
+    /// Assumption.
     pub fn cells_in_lines_of(&self, vector_size: usize) -> usize {
         self.axes.cells_in_lines_of(vector_size)
     }

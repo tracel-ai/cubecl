@@ -14,8 +14,9 @@ pub const MAX_RANK: usize = 6;
 ///
 /// # Assumptions
 ///
-/// Every host function that reads an extent's comptime size reads a `Static` one, of a dimension
-/// the space holds.
+/// Every function that names a dimension names one the space holds, and every function that takes
+/// a dimension's index takes one below the rank. Every host function that reads an extent's
+/// comptime size reads a `Static` one.
 ///
 /// # Guarantees
 ///
@@ -52,10 +53,18 @@ impl SpaceExpand {
         self.shape.rank()
     }
 
+    /// # Panics
+    ///
+    /// Where `i` is not below the rank, breaking [`Space`]'s Assumption.
     pub fn dimension_at(&self, i: usize) -> Dimension {
         self.shape.dimension_at(i)
     }
 
+    /// As [`Space::position`].
+    ///
+    /// # Panics
+    ///
+    /// Where the space does not hold `dimension`, breaking [`Space`]'s Assumption.
     pub fn position(&self, dimension: Dimension) -> usize {
         self.shape.position(dimension)
     }
@@ -78,11 +87,18 @@ impl SpaceExpand {
         self.shape.extent_at(i)
     }
 
+    /// # Panics
+    ///
+    /// Where the space does not hold `dimension`, breaking [`Space`]'s Assumption.
     pub fn is_dynamic(&self, dimension: Dimension) -> bool {
         self.shape.is_dynamic(dimension)
     }
 
     /// [`Space::subspace`] of the space a kernel is handed.
+    ///
+    /// # Panics
+    ///
+    /// Where the space does not hold a listed dimension, breaking [`Space`]'s Assumption.
     pub fn subspace(&self, dimensions: &[Dimension]) -> Space {
         Space::from_shape(self.shape.subspace(dimensions))
     }
@@ -100,10 +116,19 @@ impl Space {
         self.shape.rank()
     }
 
+    /// # Panics
+    ///
+    /// Where `i` is not below the rank, breaking the type's Assumption.
     pub fn dimension_at(&self, i: usize) -> Dimension {
         self.shape.dimension_at(i)
     }
 
+    /// Where `dimension` sits in the space's order: the index [`dimension_at`](Self::dimension_at)
+    /// takes back to it.
+    ///
+    /// # Panics
+    ///
+    /// Where the space does not hold `dimension`, breaking the type's Assumption.
     pub fn position(&self, dimension: Dimension) -> usize {
         self.shape.position(dimension)
     }
@@ -136,11 +161,18 @@ impl Space {
         self.shape.extent_at(i)
     }
 
+    /// # Panics
+    ///
+    /// Where the space does not hold `dimension`, breaking the type's Assumption.
     pub fn is_dynamic(&self, dimension: Dimension) -> bool {
         self.shape.is_dynamic(dimension)
     }
 
     /// The listed dimensions with their extents, in the order listed.
+    ///
+    /// # Panics
+    ///
+    /// Where the space does not hold a listed dimension, breaking the type's Assumption.
     pub fn subspace(&self, dimensions: &[Dimension]) -> Space {
         Space::from_shape(self.shape.subspace(dimensions))
     }

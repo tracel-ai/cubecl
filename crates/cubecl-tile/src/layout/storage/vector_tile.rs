@@ -386,7 +386,7 @@ impl<'a> StatedVectorTile<'a> {
 
     /// How far along `dimension` the `line`-th of these loads of a window spanning `space` sits from
     /// the window's first value, the loads counted in the order the buffer lays them
-    /// ([`order`](Self::order)): the place [`start`](Self::start) gives, known at
+    /// ([`order`](Self::order)): the place [`start`](VectorTile::start) gives, known at
     /// expansion.
     pub fn offset_in(&self, line: usize, space: &Space, dimension: Dimension) -> usize {
         let p = space.position(dimension);

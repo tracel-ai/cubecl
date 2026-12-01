@@ -632,7 +632,7 @@ fn register_fetch_staged<T: Numeric, W: Size>(
     }
 }
 
-/// [`register_store`] of what [`register_fetch_staged`] read of `source` at `region` into
+/// [`register_store()`] of what [`register_fetch_staged()`] read of `source` at `region` into
 /// `stage`, where the slot stages the operand.
 #[cube]
 fn register_store_staged<T: Numeric, W: Size>(

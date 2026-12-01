@@ -100,7 +100,7 @@ impl StoragePartitioning {
     /// is no partitioning. Its
     /// [`stagger`](Self::stagger) is not read back: a padded coarsest stride orders the pieces as a
     /// dense one does, so the tiles and their order read the same, but a reader asking where runs
-    /// are contiguous asks the geometry's strides (`Geometry::dense_run`).
+    /// are contiguous asks the geometry's strides (`Axes::dense_run`).
     pub(crate) fn new(geometry: StatedGeometry<'_>, labels: &[Dimension]) -> Option<Self> {
         let rank = geometry.rank();
         let unlabelled = rank - labels.len();
@@ -368,7 +368,7 @@ impl<'a> StatedStoragePartitioning<'a> {
 
     /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
     /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
-    /// the bound geometry's [`dense_run`](Geometry::dense_run) says how far a run really goes.
+    /// the bound geometry's [`dense_run`](crate::layout::storage::geometry::Axes::dense_run) says how far a run really goes.
     pub fn contiguous_tiles(
         &self,
         extents: &[(Dimension, usize)],
