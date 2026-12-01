@@ -196,7 +196,7 @@ impl PlaneOrder {
     /// narrower last one, down which the index runs on; of more, the outermost, which is never
     /// wrapped.
     fn spare_blocks_land_past(&self, level: &Level, space: &Space, dimension: Dimension) -> bool {
-        let dimensions = level.dimensions();
+        let dimensions: Vec<Dimension> = level.dimensions().collect();
         match dimensions.len() {
             1 => dimension == dimensions[0],
             2 => match self.block_order.canonicalize() {

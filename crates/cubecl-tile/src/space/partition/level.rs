@@ -79,10 +79,8 @@ impl Level {
     }
 
     /// The dimensions this level names, in the order it named them.
-    pub fn dimensions(&self) -> Vec<Dimension> {
-        (0..self.cuts.len())
-            .map(|i| self.cuts.dimension_at(i))
-            .collect()
+    pub fn dimensions(&self) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
+        self.cuts.dimensions()
     }
 
     /// The tile this level steps `dimension` in, where it names it.

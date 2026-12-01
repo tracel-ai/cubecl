@@ -723,7 +723,7 @@ impl WalkExpand {
     /// This walk, stepping the run along `dimension`.
     fn with_run(mut self, dimension: Dimension) -> Self {
         assert!(
-            self.level.dimensions() == [dimension] && !self.level.is_reversed(dimension),
+            self.level.dimensions().eq([dimension]) && !self.level.is_reversed(dimension),
             "Walk::over_run: a walk over a run along {dimension:?} steps that dimension alone, in order"
         );
         self.run = Some(dimension);

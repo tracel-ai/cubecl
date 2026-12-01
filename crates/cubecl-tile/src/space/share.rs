@@ -81,7 +81,7 @@ impl UnitShare {
     fn unit_bits(level: &Level, spanned: &Space) -> Option<(usize, usize)> {
         // Innermost first, so `weight` is the dimension's stride in the unit index.
         let (mut weight, mut unit_bits) = (1usize, 0usize);
-        for dimension in level.dimensions().into_iter().rev() {
+        for dimension in level.dimensions().rev() {
             let plane_units = UnitShare::plane_units(level, spanned, dimension)?;
             if !spanned.contains(dimension) {
                 unit_bits |= (plane_units - 1) * weight;
@@ -199,8 +199,7 @@ impl SplitShare {
         match level.shared_by() {
             Some(_) => level
                 .dimensions()
-                .iter()
-                .any(|dimension| !spanned.contains(*dimension)),
+                .any(|dimension| !spanned.contains(dimension)),
             None => level.dimensions().into_iter().any(|dimension: Dimension| {
                 !spanned.contains(dimension) && level.instances_along(space, dimension) != Some(1)
             }),

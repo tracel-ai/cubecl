@@ -489,7 +489,7 @@ pub fn walk_within(this: &Region, tile: &Tile) -> Walk {
         let level = this.path().next();
         let mut walk = Walk::__expand_of(scope, &sized, level.clone(), this.clone());
         *walk.run_mut() = run.filter(|&dimension| {
-            level.dimensions() == [dimension] && !level.is_reversed(dimension)
+            level.dimensions().eq([dimension]) && !level.is_reversed(dimension)
         });
         // A walk stepping the run itself is as long as the run, empty for an empty one.
         match (read_entry_in_range(tile), walk.run()) {
