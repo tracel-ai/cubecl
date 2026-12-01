@@ -1,7 +1,7 @@
-//! A `table` function beside the harness of every checked function, which its
-//! checks run. The runtime parameters cross as one `TableInput`, their tuple
-//! when there are several, and the return comes back as a `HarnessOutput` of
-//! one row per input.
+//! A `table` function beside the harness of every function whose runtime
+//! parameters and return are table rows, which `check!` runs. The runtime
+//! parameters cross as one `TableInput`, always their tuple, and the return
+//! comes back as a `HarnessOutput` of one row per input.
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
@@ -186,11 +186,8 @@ impl<'a> TableGenerator<'a> {
     }
 }
 
-/// One runtime parameter's part as it is, several parts as a tuple: the
-/// table's input type, or the pattern taking it apart.
+/// The runtime parameters' parts as a tuple, even of one: the table's input
+/// type, or the pattern taking it apart.
 pub fn tupled(parts: Vec<TokenStream>) -> TokenStream {
-    match &parts[..] {
-        [part] => part.clone(),
-        parts => quote![(#(#parts,)*)],
-    }
+    quote![(#(#parts,)*)]
 }

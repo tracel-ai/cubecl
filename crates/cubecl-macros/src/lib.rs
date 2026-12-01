@@ -57,13 +57,18 @@ mod statement;
 ///   * `harness(cfg(<predicate>))` - compiled under `#[cfg(<predicate>)]`. The predicate is
 ///     evaluated in the crate using the macro, so `feature = "..."` names one of its features.
 ///   * `harness(always)` - ungated
+///
+///   A function without generics whose runtime parameters and return are scalars (`bool` and
+///   `usize` included, not `isize`), or tuples of them also gets
+///   `f::table::<R>(comptime.., &inputs)`, which runs the function once per input in one launch,
+///   assumes every `usize` input fits the device's address width, and guarantees result `i` is
+///   the function's on input `i`. The runtime parameters cross as a tuple, even of one. The
+///   `check!` macro runs it over whole domains.
+/// * `table` - implies `harness`, and generates the `table` for a function with a struct input
+///   deriving `CubeHarness`, which only a table asked for gets.
 /// * `check(<param> in <values>, .., requires = <condition>, oracle = <expected>)` - implies
 ///   `harness`, and generates `f::check::<R>()` with a `#[test]` running it on the test runtime,
-///   and `f::table::<R>(comptime.., &inputs)`, which runs the function once per input in one
-///   launch. Its runtime parameters and return must be scalars (`bool` and `usize` included, not
-///   `isize`), structs deriving `CubeHarness`, or tuples of them. The table assumes every `usize`
-///   input fits the device's address width, and guarantees result `i` is the function's on input
-///   `i`.
+///   over the function's `table`.
 ///   Every parameter takes the values of a host expression: a comptime parameter's may read the
 ///   comptime parameters named before it, a runtime parameter's every comptime parameter and the
 ///   runtime parameters named before it. The check launches the table once per combination of

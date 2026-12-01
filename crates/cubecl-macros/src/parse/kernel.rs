@@ -34,6 +34,8 @@ pub(crate) struct KernelArgs {
     pub expand_only: Flag,
     /// Generate a harness, gated by `cfg(test)` unless another gate is given.
     pub harness: Option<HarnessGate>,
+    /// Generate a `table` for a harness with a cube type input, implying a harness.
+    pub table: Flag,
     /// Check the function over the values of its parameters, implying a harness.
     #[darling(multiple)]
     pub check: Vec<Check>,
@@ -73,11 +75,11 @@ impl KernelArgs {
     }
 
     /// The gate of the function's harness: the one `harness` names, or the
-    /// default one a `check` implies.
+    /// default one a `check` or `table` implies.
     pub fn harness_gate(&self) -> Option<HarnessGate> {
-        self.harness
-            .clone()
-            .or_else(|| (!self.check.is_empty()).then(HarnessGate::default))
+        self.harness.clone().or_else(|| {
+            (!self.check.is_empty() || self.table.is_present()).then(HarnessGate::default)
+        })
     }
 
     /// The arguments of a kernel generated beside this one, to launch it: the

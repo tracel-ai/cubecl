@@ -14,11 +14,7 @@ pub fn gcd(a: usize, b: usize) -> usize {
 /// # Assumptions
 ///
 /// `d > 0`.
-#[cube(check(
-    n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
-    d in (1..16).chain([i32::MAX]),
-    oracle = n.div_euclid(d),
-))]
+#[cube(harness)]
 fn floor_div(n: i32, d: i32) -> i32 {
     let q = n / d;
     select(n % d < 0, q - 1, q)
@@ -29,12 +25,23 @@ fn floor_div(n: i32, d: i32) -> i32 {
 /// # Assumptions
 ///
 /// `d > 0`.
-#[cube(check(
-    n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
-    d in (1..16).chain([i32::MAX]),
-    oracle = (n.div_euclid(d), n.rem_euclid(d)),
-))]
+#[cube(harness)]
 pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
     let q = floor_div(n, d);
     (q, n.minus(q.times(d)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    check!(floor_div,
+        n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
+        d in (1..16).chain([i32::MAX]),
+        oracle = n.div_euclid(d));
+
+    check!(floor_div_rem,
+        n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
+        d in (1..16).chain([i32::MAX]),
+        oracle = (n.div_euclid(d), n.rem_euclid(d)));
 }

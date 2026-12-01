@@ -1,5 +1,5 @@
 pub use crate::{
-    CubeLaunch, CubeType, RuntimeArg,
+    CubeLaunch, CubeType, RuntimeArg, check, check_on,
     codegen::{KernelExpansion, KernelIntegrator},
     comment, comptime, comptime_type,
     compute::{KernelBuilder, KernelLauncher},

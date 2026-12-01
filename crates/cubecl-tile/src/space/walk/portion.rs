@@ -120,7 +120,7 @@ impl Portion {
 /// # Assumptions
 ///
 /// `i` is below `bounds.touched`, so the run holds steps and `bounds.stride` is positive.
-#[cube(check(
+#[cube(table, check(
     bounds in tests::every_run(),
     i in 0..bounds.touched,
     oracle = tests::shared(bounds, i),

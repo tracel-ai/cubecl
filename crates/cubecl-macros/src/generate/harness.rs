@@ -44,9 +44,10 @@
 //! A `#[comptime]` parameter is compiled into the kernel, so it may be of any
 //! type a kernel takes as comptime: a scalar, or a configuration like an enum.
 //!
-//! A `check(..)` runs the function over the values it gives each parameter
-//! through a `table`, which runs it on many inputs in one launch: see
-//! `check.rs` and `table.rs`.
+//! A function with no generics whose runtime parameters and return are table
+//! rows also gets a `table`, which runs it on many inputs in one launch: see
+//! `table.rs`. A `check(..)` runs the function over the values it gives each
+//! parameter through it: see `check.rs`.
 //!
 //! The harness is only compiled in tests unless another gate is given, with
 //! `harness(cfg(<predicate>))` or `harness(always)`. A function that isn't
@@ -124,12 +125,34 @@ pub struct HarnessPlan {
     /// A value or a tuple of them, possibly nested, read back through its
     /// `HarnessOutput` impl.
     pub returns: Type,
-    /// Whether a check can run the function as a `table`: its runtime values
-    /// and its return are table rows.
+    /// Whether the function can run as a `table`: its runtime values and its
+    /// return are table rows.
     pub tabulates: bool,
 }
 
+impl HarnessPlan {
+    /// Whether the function gets a `table`: it tabulates, has no generics, and takes only plain
+    /// inputs or `asked` for one.
+    fn has_table(&self, asked: bool) -> bool {
+        let plain = self
+            .params
+            .iter()
+            .all(|(_, value)| matches!(value, HarnessValue::Comptime(_)) || value.is_plain());
+        self.tabulates && self.generics.is_empty() && (asked || plain)
+    }
+}
+
 impl HarnessValue {
+    /// Whether the value is a scalar but an `isize`, or a tuple of them, which a table takes
+    /// without being asked.
+    fn is_plain(&self) -> bool {
+        match self {
+            HarnessValue::Scalar(_) => self.is_row(),
+            HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_plain),
+            _ => false,
+        }
+    }
+
     /// Whether the value crosses a table as a row: a scalar but an `isize`, a
     /// generic scalar, a cube type, or a tuple of them.
     fn is_row(&self) -> bool {
@@ -868,7 +891,8 @@ impl Launch {
              If the kernel fails to compile or run."
         );
 
-        let table = match plan.tabulates && !self.args.check.is_empty() {
+        let asked = self.args.table.is_present() || !self.args.check.is_empty();
+        let table = match plan.has_table(asked) {
             true => TableGenerator::new(self, plan).generate(gate)?,
             false => TokenStream::new(),
         };

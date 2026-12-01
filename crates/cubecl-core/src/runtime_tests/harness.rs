@@ -374,6 +374,30 @@ pub fn test_check_passes<R: Runtime>() {
     nested::check::<R>();
 }
 
+/// `check!` runs a function's table over the product of its domains: comptime values once per
+/// combination, the runtime ones filtered by `requires`, against an oracle or a property.
+pub fn test_check_macro_passes<R: Runtime>() {
+    check_on!(R, multiply_add,
+        a in -3..4, b in [0, 5], c in 0..2,
+        requires = a != 1,
+        oracle = a * b + c);
+    check_on!(R, shift,
+        comptime(by in [0u32, 3, 7]),
+        x in 0..64u32,
+        holds = |out| out >> by == x);
+}
+
+/// A failing `check!` names how many rows failed, the first failing input and a harness call
+/// reproducing it.
+pub fn test_check_macro_failure<R: Runtime>() {
+    check_on!(R, multiply_add, a in 0..3, b in [2], c in [1], oracle = a * b);
+}
+
+/// A `check!` that keeps no input fails.
+pub fn test_check_macro_without_inputs<R: Runtime>() {
+    check_on!(R, multiply_add, a in 0..3, b in [2], c in [1], requires = a > 5, oracle = a);
+}
+
 /// A failing check names the first failing row's inputs and the harness call reproducing it.
 pub fn test_check_failure_reports_the_inputs<R: Runtime>() {
     successor::check::<R>();
