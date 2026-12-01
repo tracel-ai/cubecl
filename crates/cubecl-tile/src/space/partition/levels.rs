@@ -431,7 +431,10 @@ mod tests {
         };
         assert_eq!((x, y, z), (4, 2, 3));
         assert_eq!(
-            partitioning.box_of(ComputeScope::Cube).extents().collect::<Vec<_>>(),
+            partitioning
+                .box_of(ComputeScope::Cube)
+                .extents()
+                .collect::<Vec<_>>(),
             vec![(B, 1), (M, 16), (N, 16), (K, 8)]
         );
     }
@@ -454,7 +457,10 @@ mod tests {
         };
         assert_eq!((x, y, z), (2, 1, 2));
         assert_eq!(
-            stacked.box_of(ComputeScope::Cube).extents().collect::<Vec<_>>(),
+            stacked
+                .box_of(ComputeScope::Cube)
+                .extents()
+                .collect::<Vec<_>>(),
             vec![(M, 16), (E, 4)]
         );
     }

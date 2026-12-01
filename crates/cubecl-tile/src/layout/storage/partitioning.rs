@@ -157,7 +157,7 @@ impl StoragePartitioning {
     /// are contiguous asks the geometry's strides (`Geometry::dense_run`).
     pub(crate) fn new(geometry: &Geometry, labels: &[Dimension]) -> Option<Self> {
         let rank = geometry.rank();
-        let unlabelled = rank.saturating_sub(labels.len());
+        let unlabelled = rank - labels.len();
         let tiling = geometry.tiling();
         let pieces = geometry.pieces_of_axes(labels);
         let label = |axis: usize| labels[axis - unlabelled];

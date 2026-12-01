@@ -3,11 +3,11 @@
 use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
+use super::edges::Edges;
+use crate::Delivery;
 use crate::{
     Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
 };
-use super::edges::Edges;
-use crate::Delivery;
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
 /// how its values sit in words, how its buffer is stored and who moves it into a stage.

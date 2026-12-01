@@ -121,7 +121,10 @@ mod tests {
             hardware: &hardware,
         };
         let cube_dim = CubeDim::new_2d(32, 1);
-        assert_eq!(limits.spawns(cube_dim, &CubeCount::Static(64, 8, 1)), Ok(()));
+        assert_eq!(
+            limits.spawns(cube_dim, &CubeCount::Static(64, 8, 1)),
+            Ok(())
+        );
     }
 
     /// A cube of more units than the device runs is refused.

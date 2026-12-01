@@ -173,11 +173,7 @@ impl Projection {
         if self.composition() == Composition::Overlapping {
             return true;
         }
-        geometry.addressing_axes_by_stride().windows(2).all(|pair| {
-            let (_, (_, stride)) = pair[0];
-            let (_, (finer_extent, finer_stride)) = pair[1];
-            stride >= finer_extent * finer_stride
-        })
+        geometry.nests()
     }
 }
 

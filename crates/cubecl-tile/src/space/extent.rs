@@ -390,7 +390,10 @@ mod tests {
     #[test]
     fn a_box_counts_no_zero_long_tile() {
         let window = Space::new(&[(K, 16)]);
-        assert_eq!(window.shape().count_along(K, Space::new(&[(K, 0)]).shape()), None);
+        assert_eq!(
+            window.shape().count_along(K, Space::new(&[(K, 0)]).shape()),
+            None
+        );
     }
 
     /// A box that drops a dimension longer than one does not narrow to the rest.
@@ -412,7 +415,10 @@ mod tests {
     fn a_box_keeps_its_order_where_the_held_box_leaves_a_long_dimension_out() {
         let shape = Space::new(&[(M, 2), (K, 16)]);
         let held = Space::new(&[(K, 16)]);
-        assert_eq!(shape.shape().in_order_of(held.shape()), shape.shape().clone());
+        assert_eq!(
+            shape.shape().in_order_of(held.shape()),
+            shape.shape().clone()
+        );
     }
 
     /// A box lists its dimensions in `held`'s order, the one-wide ones left out first.

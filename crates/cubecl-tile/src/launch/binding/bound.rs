@@ -234,4 +234,3 @@ impl BoundValues {
         matches!(self, BoundValues::Indexed(_))
     }
 }
-

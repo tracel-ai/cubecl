@@ -305,4 +305,3 @@ fn widest_vector_size(
         .max()
         .unwrap_or(1)
 }
-

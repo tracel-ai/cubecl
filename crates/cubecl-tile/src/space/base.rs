@@ -301,7 +301,10 @@ impl Space {
     /// How many of this box, along each dimension it or a divisor names, the smallest box made of
     /// it that every one of `divisors` divides holds.
     pub(crate) fn counts_whole_for(&self, divisors: &[Space]) -> Space {
-        Space::from_shape(self.shape.counts_whole_for(divisors.iter().map(Space::shape)))
+        Space::from_shape(
+            self.shape
+                .counts_whole_for(divisors.iter().map(Space::shape)),
+        )
     }
 
     /// The dimensions in this space but not in `output`: those contracted.

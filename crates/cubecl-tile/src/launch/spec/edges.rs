@@ -27,15 +27,15 @@ impl Edges<'_> {
         }
         // A masked read fills every position past an edge with one value: zero is the sum's
         // identity.
-        let mut fills = self
-            .modes
-            .iter()
-            .flatten()
-            .filter_map(|boundary| match boundary.normalized() {
-                Boundary::Zero => Some(Monoid::Sum),
-                Boundary::Identity(monoid) => Some(monoid),
-                Boundary::Clamp => None,
-            });
+        let mut fills =
+            self.modes
+                .iter()
+                .flatten()
+                .filter_map(|boundary| match boundary.normalized() {
+                    Boundary::Zero => Some(Monoid::Sum),
+                    Boundary::Identity(monoid) => Some(monoid),
+                    Boundary::Clamp => None,
+                });
         if let Some(first) = fills.next()
             && fills.any(|other| other != first)
         {
