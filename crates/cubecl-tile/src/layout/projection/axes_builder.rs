@@ -3,34 +3,29 @@
 //! ```text
 //! Projection::axes()
 //!     .axis(B)                                        // axis 0 = b
-//!     .axis(stencil(&[(OH, stride), (RH, dilation)]).pad(pad)) // axis 1 = oh*stride+rh*dilation-pad
+//!     .axis(PhysicalAxisMap::affine(&[(OH, stride), (RH, dilation)]).shifted(-pad))
+//!                                                     // axis 1 = oh*stride+rh*dilation-pad
 //!     .axis(C)                                        // axis 2 = c
 //!     .build()
 //! ```
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 #[cfg(test)]
 use crate::Composition;
-use crate::{Dimension, PhysicalAxisMap, Projection, Space};
+use crate::{Dimension, PhysicalAxisMap, Projection};
 
 /// A [`Projection`] under construction.
 #[derive(Clone, Debug)]
 pub struct AxesBuilder {
-    physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
-    spanning: SmallVec<[Dimension; Space::MAX_RANK]>,
+    physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
+    spanning: SmallVec<[Dimension; MAX_RANK]>,
 }
 
 impl AxesBuilder {
-    /// No axis stated yet.
-    pub(crate) fn new() -> Self {
-        AxesBuilder {
-            physical: SmallVec::new(),
-            spanning: SmallVec::new(),
-        }
-    }
-
-    /// The next buffer axis, coarsest first: a [`Dimension`] or a [`split`].
+    /// The next buffer axis, coarsest first: a [`Dimension`], one of the pieces it is stored as, or
+    /// a [`split`](PhysicalAxisMap::split).
     pub fn axis(mut self, axis: impl Into<PhysicalAxisMap>) -> Self {
         self.physical.push(axis.into());
         self
@@ -43,20 +38,26 @@ impl AxesBuilder {
     }
 
     /// The projection, its dimensions derived from the axes, the innermost axis's last.
-    /// Panics on no axes, or on a dimension both [`spanning`](Self::spanning) and addressed.
+    ///
+    /// # Panics
+    ///
+    /// On no axes, on a dimension both [`spanning`](Self::spanning) and addressed, or as
+    /// [`Projection::new`] does.
     pub fn build(self) -> Projection {
         assert!(
             !self.physical.is_empty(),
             "Projection::axes: an operand has at least one axis"
         );
-        let (innermost, outer) = self.physical.split_last().expect("checked non-empty");
-        let mut dimensions: SmallVec<[Dimension; Space::MAX_RANK]> = SmallVec::new();
-        let mention =
-            |dimension: Dimension, dimensions: &mut SmallVec<[Dimension; Space::MAX_RANK]>| {
-                if !dimensions.contains(&dimension) {
-                    dimensions.push(dimension);
-                }
-            };
+        let (innermost, outer) = self
+            .physical
+            .split_last()
+            .expect("the axes should be non-empty, as checked");
+        let mut dimensions: SmallVec<[Dimension; MAX_RANK]> = SmallVec::new();
+        let mention = |dimension: Dimension, dimensions: &mut SmallVec<[Dimension; MAX_RANK]>| {
+            if !dimensions.contains(&dimension) {
+                dimensions.push(dimension);
+            }
+        };
         for map in outer {
             for term in map.terms() {
                 mention(term.dimension, &mut dimensions);
@@ -78,6 +79,16 @@ impl AxesBuilder {
     }
 }
 
+impl AxesBuilder {
+    /// No axis stated yet.
+    pub(crate) fn new() -> Self {
+        AxesBuilder {
+            physical: SmallVec::new(),
+            spanning: SmallVec::new(),
+        }
+    }
+}
+
 /// An axis that *is* one coordinate: `.axis(K)`.
 impl From<Dimension> for PhysicalAxisMap {
     fn from(dimension: Dimension) -> Self {
@@ -85,14 +96,13 @@ impl From<Dimension> for PhysicalAxisMap {
     }
 }
 
-/// One axis cut into blocks, stated in extents, coarsest first:
-/// `split(&[(KB, blocks), (KI, block)])` is `kb·block + ki`. Panics on no terms or extent 0.
+/// One axis cut into blocks ([`PhysicalAxisMap::split`]).
 pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
     assert!(
         !extents.is_empty(),
         "split: an axis is cut by at least one dimension"
     );
-    let mut terms: SmallVec<[(Dimension, usize); Space::MAX_RANK]> = SmallVec::new();
+    let mut terms: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
     let mut coefficient = 1;
     for &(dimension, extent) in extents.iter().rev() {
         assert!(extent > 0, "split: {dimension:?} has extent 0");
@@ -105,7 +115,7 @@ pub fn split(extents: &[(Dimension, usize)]) -> PhysicalAxisMap {
 
 /// One axis several dimensions slide over, in coefficients: `oh·stride + rh·dilation`.
 #[cfg(test)]
-pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
+pub fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
     StencilAxis {
         coefficients: SmallVec::from_slice(coefficients),
         pad: 0,
@@ -115,15 +125,15 @@ pub(crate) fn stencil(coefficients: &[(Dimension, usize)]) -> StencilAxis {
 /// A [`stencil`] before its padding is stated.
 #[cfg(test)]
 #[derive(Clone, Debug)]
-pub(crate) struct StencilAxis {
-    coefficients: SmallVec<[(Dimension, usize); Space::MAX_RANK]>,
+pub struct StencilAxis {
+    coefficients: SmallVec<[(Dimension, usize); MAX_RANK]>,
     pad: usize,
 }
 
 #[cfg(test)]
 impl StencilAxis {
     /// How many cells before the buffer's first the window's origin sits.
-    pub(crate) fn pad(mut self, pad: usize) -> Self {
+    pub fn pad(mut self, pad: usize) -> Self {
         self.pad = pad;
         self
     }
@@ -259,13 +269,13 @@ mod tests {
             .axis(B)
             .axis(M)
             .axis(K)
-            .axis(M)
-            .axis(K)
+            .axis(PhysicalAxisMap::piece_of(M, 1))
+            .axis(PhysicalAxisMap::piece_of(K, 1))
             .axis(C)
             .build();
 
         assert_eq!(p.dimensions(), &[B, M, K, C]);
-        assert_eq!(p.tiling().fragments(4).as_slice(), &[1, 2, 2, 1]);
+        assert_eq!(p.carriers(K).as_slice(), &[2, 4]);
     }
 
     #[test]

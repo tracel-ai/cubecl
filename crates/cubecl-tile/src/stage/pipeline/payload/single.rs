@@ -4,14 +4,14 @@ use cubecl::prelude::*;
 
 use crate::*;
 
-use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, stage_one};
+use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, bring_if_refilled, stage_one};
 
 #[cube]
 impl Payload<Tile> for Tile {
-    fn operands(&self) -> comptime_type!(Vec<StageOperand>) {
+    fn operands(&self) -> comptime_type!(Vec<Option<StageOperand>>) {
         let operand = self.stage_operand();
         let scales = self.scale_operands();
-        comptime!([operand].into_iter().chain(scales).collect())
+        comptime!([operand].into_iter().chain(scales).map(Some).collect())
     }
 
     fn staged(
@@ -31,6 +31,10 @@ impl Payload<Tile> for Tile {
         self.free_stage();
     }
 
+    fn placed_at(&self, _src: &Tile, _region: &Region, #[comptime] _refills: Vec<Refill>) -> Tile {
+        self.clone()
+    }
+
     fn inside_runs(&self) -> Tile {
         self.inside_run()
     }
@@ -43,8 +47,6 @@ impl Payload<Tile> for Tile {
         #[comptime] refills: Vec<Refill>,
         #[comptime] only: Refill,
     ) {
-        if comptime!(refills[0] == only) {
-            meeting.fill(self, &src.at(region));
-        }
+        bring_if_refilled(self, src, meeting, region, comptime!(refills[0] == only));
     }
 }

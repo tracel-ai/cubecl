@@ -1,4 +1,4 @@
-use core::{any::TypeId, cell::RefCell};
+use core::cell::RefCell;
 
 use cubecl_ir::{
     dialect::{BlockPtrExt, RegionPtrExt},
@@ -11,14 +11,14 @@ use cubecl_ir::{
     },
     prelude::*,
 };
-use derive_more::Deref;
+use derive_more::{Deref, DerefMut};
 use pliron::{
     basic_block::BasicBlock,
     graph::{ControlFlowGraph, walkers::uninterruptible::immutable::walk_op},
     linked_list::ContainsLinkedList,
     printable::Printable,
     symbol_table::SymbolTableCollection,
-    utils::table::ISet,
+    utils::table::SmallSet,
 };
 use smallvec::SmallVec;
 
@@ -43,7 +43,7 @@ pub trait LatticeValue: Default + PartialEq + Printable + Sized + 'static {
 pub struct DenseLattice<T: LatticeValue> {
     anchor: ProgramPoint,
     pub value: T,
-    dependents: RefCell<ISet<SolverWorkItem>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
 }
 
 impl<T: LatticeValue> Printable for DenseLattice<T> {
@@ -94,10 +94,8 @@ impl<T: LatticeValue> AnalysisState for DenseLattice<T> {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, _ctx: &Context, solver: &DataflowSolver) {
@@ -620,6 +618,15 @@ pub trait DenseBackwardDataflowAnalysis: Sized + 'static {
         Ok(())
     }
 
+    fn initialize(
+        this: &mut DenseBackward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        root: Ptr<Operation>,
+    ) {
+        let _ = (this, solver, ctx, root);
+    }
+
     fn build_operation_equivalent_lattice_anchor(
         this: &DenseBackward<Self>,
         solver: &DataflowSolver,
@@ -754,9 +761,10 @@ pub trait DenseBackwardDataflowAnalysis: Sized + 'static {
     }
 }
 
-#[derive(Default, Deref)]
+#[derive(Default, Deref, DerefMut)]
 pub struct DenseBackward<T: DenseBackwardDataflowAnalysis> {
     #[deref]
+    #[deref_mut]
     inner: T,
     symbol_table: RefCell<SymbolTableCollection>,
 }
@@ -767,6 +775,25 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
             inner,
             symbol_table: Default::default(),
         }
+    }
+
+    fn initialize_inner(
+        &mut self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        root: Ptr<Operation>,
+    ) -> Result<()> {
+        self.process_operation(solver, ctx, root)?;
+
+        for region in root.deref(ctx).regions() {
+            for block in region.deref(ctx).iter(ctx) {
+                self.visit_block(solver, ctx, block)?;
+                for op in block.deref(ctx).iter(ctx).rev() {
+                    self.initialize_inner(solver, ctx, op)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -786,17 +813,8 @@ impl<T: DenseBackwardDataflowAnalysis> DataflowAnalysis for DenseBackward<T> {
         ctx: &Context,
         root: Ptr<Operation>,
     ) -> Result<()> {
-        self.process_operation(solver, ctx, root)?;
-
-        for region in root.deref(ctx).regions() {
-            for block in region.deref(ctx).iter(ctx) {
-                self.visit_block(solver, ctx, block)?;
-                for op in block.deref(ctx).iter(ctx).rev() {
-                    self.initialize(solver, ctx, op)?;
-                }
-            }
-        }
-        Ok(())
+        T::initialize(self, solver, ctx, root);
+        self.initialize_inner(solver, ctx, root)
     }
 
     fn visit(&self, solver: &DataflowSolver, ctx: &Context, point: ProgramPoint) -> Result<()> {
@@ -1052,7 +1070,9 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
                 RegionSuccessor::Region(successor_region) => {
                     let successor_block = successor_region.deref(ctx).get_entry_block().unwrap();
                     let successor_point = ProgramPoint::at_block_start(ctx, successor_block);
-                    if !is_block_live::<Self>(solver, successor_point) {
+                    let executable =
+                        solver.get_or_create_for::<Self, Executable>(point, successor_block.into());
+                    if !executable.deref().is_live() {
                         continue;
                     }
                     self.get_lattice_for(solver, point, successor_point)

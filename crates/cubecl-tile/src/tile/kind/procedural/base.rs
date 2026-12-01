@@ -19,10 +19,25 @@ pub trait FactorReads {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct RecipeCoords {
+    /// Where the evaluated tile starts, one coordinate per dimension, read by position.
     origin: Coords<u32>,
+    /// The read's offset from `origin`, one coordinate per dimension, read by position.
     offset: Coords<u32>,
     #[cube(comptime)]
-    pub space: Space,
+    space: Space,
+}
+
+#[cube]
+impl RecipeCoords {
+    /// The absolute coordinate along the dimension at comptime position `p`.
+    pub fn at(&self, #[comptime] p: usize) -> u32 {
+        self.origin.at(p) + self.offset.at(p)
+    }
+
+    /// The absolute coordinate along the specified `dimension`.
+    pub fn along(&self, #[comptime] dimension: Dimension) -> u32 {
+        self.at(comptime!(self.space.position(dimension)))
+    }
 }
 
 #[cube]
@@ -38,15 +53,18 @@ impl RecipeCoords {
             space,
         }
     }
+}
 
-    /// The absolute coordinate along the dimension at comptime position `p`.
-    pub fn at(&self, #[comptime] p: usize) -> u32 {
-        self.origin.at(p) + self.offset.at(p)
+#[cube]
+impl RecipeCoords {
+    pub(crate) fn space(&self) -> comptime_type!(Space) {
+        comptime!(self.space.clone())
     }
+}
 
-    /// The absolute coordinate along the specified `dimension`.
-    pub fn along(&self, #[comptime] dimension: Dimension) -> u32 {
-        self.at(comptime!(self.space.position(dimension)))
+impl RecipeCoordsExpand {
+    pub(crate) fn space(&self) -> &Space {
+        &self.space
     }
 }
 

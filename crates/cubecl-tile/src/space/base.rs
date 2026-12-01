@@ -6,16 +6,24 @@ use cubecl::zspace::SmallVec;
 use crate::algebra::gcd;
 use crate::{Dimension, Extent, Level, Shape};
 
-/// Every dimension with its extent, in canonical order, plus the runtime sizes of dynamic
-/// dimensions.
+/// The most dimensions a space holds inline.
+pub const MAX_RANK: usize = 6;
+
+/// The dimensions a kernel's work spans, each with its extent, in canonical order: a `Static`
+/// extent known as the kernel compiles, a `Dynamic` one read at run time.
+///
+/// # Guarantees
+///
+/// Two spaces are equal, and hash alike, where their dimensions and comptime extents are: the
+/// run-time sizes of their `Dynamic` dimensions are never compared, so a space keys a compiled
+/// kernel whatever sizes it is launched at.
 #[derive(CubeType, CubeLaunch, Clone, Debug)]
 pub struct Space {
     #[cube(comptime)]
-    pub(crate) shape: Shape,
-    pub(crate) sizes: Sequence<usize>,
+    shape: Shape,
+    sizes: Sequence<usize>,
 }
 
-// Identity is the comptime shape only; the sizes are runtime, never a key.
 impl PartialEq for Space {
     fn eq(&self, other: &Self) -> bool {
         self.shape == other.shape
@@ -30,11 +38,6 @@ impl std::hash::Hash for Space {
 
 /// The comptime reads of a runtime space.
 impl SpaceExpand {
-    /// The comptime shape of a runtime `Space`.
-    pub(crate) fn comptime(&self) -> Space {
-        Space::from_shape(self.shape.clone())
-    }
-
     #[allow(clippy::should_implement_trait)]
     pub fn clone(&self) -> Space {
         self.comptime()
@@ -82,26 +85,16 @@ impl SpaceExpand {
     }
 }
 
+impl SpaceExpand {
+    /// The comptime shape of a runtime `Space`.
+    pub(crate) fn comptime(&self) -> Space {
+        Space::from_shape(self.shape.clone())
+    }
+}
+
 impl Space {
     pub fn shape(&self) -> &Shape {
         &self.shape
-    }
-
-    /// Whether `other` is this space with some one-wide dimensions dropped, order and extents kept.
-    pub(crate) fn narrows_to(&self, other: &Space) -> bool {
-        self.dimensions()
-            .filter(|&dimension| other.contains(dimension))
-            .eq(other.dimensions())
-            && self
-                .dimensions()
-                .last()
-                .is_some_and(|dimension| other.contains(dimension))
-            && self
-                .dimensions()
-                .all(|dimension| match other.contains(dimension) {
-                    true => self.extent(dimension) == other.extent(dimension),
-                    false => self.extent(dimension) == 1,
-                })
     }
 
     pub fn rank(&self) -> usize {
@@ -124,10 +117,6 @@ impl Space {
         self.shape.dimensions()
     }
 
-    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
-        self.shape.extent_raw(dimension)
-    }
-
     /// The dimension's comptime size; panics on a `Dynamic` dimension.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.shape.extent(dimension)
@@ -145,31 +134,10 @@ impl Space {
     pub fn subspace(&self, dimensions: &[Dimension]) -> Space {
         Space::from_shape(self.shape.subspace(dimensions))
     }
-
-    /// This box listed in `held`'s order where `held` spans the same dimensions, as it is
-    /// otherwise: the box a plane-resident accumulator writes through, its fragments' rows along
-    /// its own leading dimensions whatever order the memory it drains into lists them in.
-    pub(crate) fn in_order_of(&self, held: &Space) -> Space {
-        let same_dimensions = held.rank() == self.rank()
-            && held.dimensions().all(|dimension| self.contains(dimension));
-        match same_dimensions {
-            true => self.subspace(&held.dimensions().collect::<Vec<_>>()),
-            false => self.clone(),
-        }
-    }
 }
 
 #[cube]
 impl Space {
-    /// The runtime operation space: the comptime space plus the runtime `sizes` of its
-    /// `Dynamic` dimensions (aligned to dimension order; empty when fully `Static`).
-    pub(crate) fn with_sizes(#[comptime] space: &Space, sizes: Sequence<usize>) -> Space {
-        Space {
-            shape: space.shape.clone(),
-            sizes,
-        }
-    }
-
     /// Dimension `p`'s tile count for a sub-tile `edge`; comptime for a `Static` dimension.
     pub fn count(&self, #[comptime] p: usize, #[comptime] edge: usize) -> usize {
         match comptime!(self.shape.extent_raw(self.shape.dimension_at(p))) {
@@ -180,28 +148,12 @@ impl Space {
 }
 
 impl Space {
-    /// The most dimensions a space holds inline.
-    pub const MAX_RANK: usize = 6;
-
     pub fn new(extents: &[(Dimension, usize)]) -> Self {
         let extents: Vec<_> = extents
             .iter()
             .map(|&(a, n)| (a, Extent::Static(n)))
             .collect();
         Space::from_extents(&extents)
-    }
-
-    /// Construct directly from [`Extent`]s.
-    pub(crate) fn from_extents(extents: &[(Dimension, Extent)]) -> Self {
-        Space::from_shape(Shape::new(extents))
-    }
-
-    /// A host space of `shape`, with no runtime sizes.
-    pub(crate) fn from_shape(shape: Shape) -> Self {
-        Space {
-            shape,
-            sizes: Sequence::new(),
-        }
     }
 
     /// Flip the listed dimensions to `Dynamic`.
@@ -233,11 +185,6 @@ impl Space {
         self.with_dynamic(&dimensions)
     }
 
-    /// Every dimension is [`Static`](Extent::Static), so the walk is fully comptime.
-    pub(crate) fn is_static(&self) -> bool {
-        self.shape.is_static()
-    }
-
     /// The static extents, in dimension order.
     pub fn extents(&self) -> Vec<(Dimension, usize)> {
         self.dimensions()
@@ -245,17 +192,10 @@ impl Space {
             .collect()
     }
 
-    /// The leaf `levels` reach below this space.
-    pub(crate) fn leaf(&self, levels: &[Level]) -> Space {
-        levels
-            .iter()
-            .fold(self.clone(), |space, level| level.child(&space))
-    }
-
     /// The smallest space containing every `part`, dimensions in first-appearance order, shared
     /// dimensions broadcast-merged. E.g. `{M,K} ∪ {K,N} ∪ {M,N} = {M,N,K}`.
     pub fn merge(parts: &[&Space]) -> Space {
-        let mut entries: SmallVec<[(Dimension, Extent); Space::MAX_RANK]> = SmallVec::new();
+        let mut entries: SmallVec<[(Dimension, Extent); MAX_RANK]> = SmallVec::new();
 
         for part in parts {
             for dimension in part.dimensions() {
@@ -269,25 +209,28 @@ impl Space {
         Space::from_shape(Shape::new(&entries))
     }
 
-    /// The smallest space every one of `parts` tiles evenly: on each dimension the least common
-    /// multiple of the parts' extents, dimensions in first-appearance order. The box a step covers
-    /// so that each operand's load fills it whole: NVFP4 values loaded `{k 16, n 2}`, their scales
-    /// `{k 16, n 16}` and an `f16` activation `{k 8}` cover `{k 16, n 16}`.
+    /// How far this box reaches along `dimension`: one where it does not name it.
     ///
     /// # Panics
     ///
-    /// On a dynamic extent, which has no multiple.
-    pub fn covering(parts: &[&Space]) -> Space {
-        let mut extents: Vec<(Dimension, usize)> = Vec::new();
-        for part in parts {
-            for (dimension, extent) in part.extents() {
-                match extents.iter_mut().find(|(a, _)| *a == dimension) {
-                    Some((_, held)) => *held = *held / gcd(*held, extent) * extent,
-                    None => extents.push((dimension, extent)),
-                }
-            }
+    /// On a dynamic extent.
+    pub fn along(&self, dimension: Dimension) -> usize {
+        if self.contains(dimension) {
+            self.extent(dimension)
+        } else {
+            1
         }
-        Space::new(&extents)
+    }
+
+    /// How many of `tile` this box is long along `dimension`: `None` where it is no whole number
+    /// of them.
+    ///
+    /// # Panics
+    ///
+    /// On a dynamic extent.
+    pub fn count_along(&self, dimension: Dimension, tile: &Space) -> Option<usize> {
+        let (whole, part) = (self.along(dimension), tile.along(dimension));
+        (1..=whole).find(|count| part * count == whole)
     }
 
     /// How many `tile`s this space holds, laid side by side along every dimension `tile` names; a
@@ -310,8 +253,157 @@ impl Space {
             .product()
     }
 
+    /// The dimensions `operands` jointly contract against `output`.
+    pub fn contracted(operands: &[&Space], output: &Space) -> SmallVec<[Dimension; MAX_RANK]> {
+        let merged = Space::merge(operands);
+        // Read raw: asking a `Dynamic` extent's comptime size panics.
+        let varies = |dimension: Dimension| merged.extent_raw(dimension) != Extent::Static(1);
+        let shared =
+            |dimension: Dimension| operands.iter().all(|operand| operand.contains(dimension));
+        merged
+            .difference(output)
+            .into_iter()
+            .filter(|&dimension| varies(dimension) || shared(dimension))
+            .collect()
+    }
+
+    /// How many cells the space holds.
+    pub fn cells(&self) -> usize {
+        self.dimensions()
+            .map(|dimension| self.extent(dimension))
+            .product()
+    }
+}
+
+impl Space {
+    /// Whether `other` is this space with some one-wide dimensions dropped, order and extents kept.
+    pub(crate) fn narrows_to(&self, other: &Space) -> bool {
+        self.dimensions()
+            .filter(|&dimension| other.contains(dimension))
+            .eq(other.dimensions())
+            && self
+                .dimensions()
+                .last()
+                .is_some_and(|dimension| other.contains(dimension))
+            && self
+                .dimensions()
+                .all(|dimension| self.keeps_extent_in(other, dimension))
+    }
+
+    /// Whether `dimension` keeps its extent in `other`, or is one wide where `other` drops it.
+    fn keeps_extent_in(&self, other: &Space, dimension: Dimension) -> bool {
+        if other.contains(dimension) {
+            self.extent(dimension) == other.extent(dimension)
+        } else {
+            self.extent(dimension) == 1
+        }
+    }
+
+    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
+        self.shape.extent_raw(dimension)
+    }
+
+    /// This box listed in `held`'s order where `held` spans its dimensions longer than one, the
+    /// one-wide ones it leaves out first, as it is otherwise: the box a plane-resident accumulator
+    /// writes through, its fragments' rows along its own leading dimensions whatever order the
+    /// memory it drains into lists them in.
+    pub(crate) fn in_order_of(&self, held: &Space) -> Space {
+        let one_wide =
+            |dimension: &Dimension| matches!(self.extent_raw(*dimension), Extent::Static(1));
+        let (shared, left_out): (Vec<_>, Vec<_>) = self
+            .dimensions()
+            .partition(|&dimension| held.contains(dimension));
+        let spanned = shared.len() == held.rank() && left_out.iter().all(one_wide);
+        if spanned {
+            self.subspace(
+                &left_out
+                    .into_iter()
+                    .chain(held.dimensions())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            self.clone()
+        }
+    }
+}
+
+#[cube]
+impl Space {
+    /// The runtime operation space: the comptime space plus the runtime `sizes` of its
+    /// `Dynamic` dimensions (aligned to dimension order; empty when fully `Static`).
+    pub(crate) fn with_sizes(#[comptime] space: &Space, sizes: Sequence<usize>) -> Space {
+        Space {
+            shape: space.shape.clone(),
+            sizes,
+        }
+    }
+}
+
+impl Space {
+    /// Construct directly from [`Extent`]s.
+    pub(crate) fn from_extents(extents: &[(Dimension, Extent)]) -> Self {
+        Space::from_shape(Shape::new(extents))
+    }
+
+    /// A host space of `shape`, with no runtime sizes.
+    fn from_shape(shape: Shape) -> Self {
+        Space {
+            shape,
+            sizes: Sequence::new(),
+        }
+    }
+
+    /// Every dimension is [`Static`](Extent::Static), so the walk is fully comptime.
+    pub(crate) fn is_static(&self) -> bool {
+        self.shape.is_static()
+    }
+
+    /// The leaf `levels` reach below this space.
+    pub(crate) fn leaf(&self, levels: &[Level]) -> Space {
+        levels
+            .iter()
+            .fold(self.clone(), |space, level| level.child(&space))
+    }
+
+    /// Whether this box divides `other`: along each of its dimensions, its extent divides
+    /// `other`'s, one where `other` does not name the dimension.
+    ///
+    /// # Panics
+    ///
+    /// On a dynamic extent.
+    pub(crate) fn divides(&self, other: &Space) -> bool {
+        self.dimensions()
+            .all(|dimension| other.along(dimension).is_multiple_of(self.along(dimension)))
+    }
+
+    /// How many of this box, along each dimension it or a divisor names, the smallest box made of
+    /// it that every one of `divisors` divides holds.
+    pub(crate) fn counts_whole_for(&self, divisors: &[Space]) -> Space {
+        let mut counts: Vec<(Dimension, usize)> = Vec::new();
+        for dimension in core::iter::once(self)
+            .chain(divisors)
+            .flat_map(Space::dimensions)
+        {
+            if counts.iter().all(|&(counted, _)| counted != dimension) {
+                counts.push((dimension, self.count_whole_for(divisors, dimension)));
+            }
+        }
+        Space::new(&counts)
+    }
+
+    /// The fewest of this box along `dimension` that every one of `divisors` divides.
+    fn count_whole_for(&self, divisors: &[Space], dimension: Dimension) -> usize {
+        (1..)
+            .find(|count| {
+                divisors.iter().all(|divisor| {
+                    (self.along(dimension) * count).is_multiple_of(divisor.along(dimension))
+                })
+            })
+            .expect("some count of a box should be a multiple of every divisor")
+    }
+
     /// The dimensions in this space but not in `output`: those contracted.
-    pub(crate) fn difference(&self, output: &Space) -> SmallVec<[Dimension; Space::MAX_RANK]> {
+    pub(crate) fn difference(&self, output: &Space) -> SmallVec<[Dimension; MAX_RANK]> {
         self.dimensions()
             .filter(|&dimension| !output.contains(dimension))
             .collect()
@@ -328,23 +420,6 @@ impl Space {
         if sums_lines { width } else { 1 }
     }
 
-    /// The dimensions `operands` jointly contract against `output`.
-    pub fn contracted(
-        operands: &[&Space],
-        output: &Space,
-    ) -> SmallVec<[Dimension; Space::MAX_RANK]> {
-        let merged = Space::merge(operands);
-        // Read raw: asking a `Dynamic` extent's comptime size panics.
-        let varies = |dimension: Dimension| merged.extent_raw(dimension) != Extent::Static(1);
-        let shared =
-            |dimension: Dimension| operands.iter().all(|operand| operand.contains(dimension));
-        merged
-            .difference(output)
-            .into_iter()
-            .filter(|&dimension| varies(dimension) || shared(dimension))
-            .collect()
-    }
-
     /// The `k` edge this operand contracts over against `output`.
     pub(crate) fn contracted_extent(&self, output: &Space) -> usize {
         self.difference(output)
@@ -356,7 +431,7 @@ impl Space {
     /// Whether `lhs` and `rhs` enumerate their jointly contracted dimensions in the same order.
     pub(crate) fn contraction_agrees(lhs: &Space, rhs: &Space, output: &Space) -> bool {
         let joint = Space::contracted(&[lhs, rhs], output);
-        let listed = |operand: &Space| -> SmallVec<[Dimension; Space::MAX_RANK]> {
+        let listed = |operand: &Space| -> SmallVec<[Dimension; MAX_RANK]> {
             operand
                 .difference(output)
                 .into_iter()
@@ -364,13 +439,6 @@ impl Space {
                 .collect()
         };
         listed(lhs) == listed(rhs)
-    }
-
-    /// How many cells the space holds.
-    pub fn cells(&self) -> usize {
-        self.dimensions()
-            .map(|dimension| self.extent(dimension))
-            .product()
     }
 
     /// How many slices along `dimension` the space holds: one for every index of its other
@@ -402,44 +470,75 @@ impl Space {
     }
 }
 
+#[cube]
+impl Space {
+    pub(crate) fn sizes(&self) -> &Sequence<usize> {
+        &self.sizes
+    }
+}
+
 #[cfg(test)]
-mod contraction_tests {
+mod tests {
     use crate::*;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
     const K: Dimension = Dimension(2);
     const R: Dimension = Dimension(3);
+    // Two independent batch dimensions, a second contracted dimension and one a walk routes.
+    const B0: Dimension = Dimension(4);
+    const B1: Dimension = Dimension(5);
+    const K2: Dimension = Dimension(6);
+    const EXPERT: Dimension = Dimension(7);
 
-    /// NVFP4's step: values loaded two words down `k` by two columns, a load of sixteen scales
-    /// each covering sixteen of `k`, and an `f16` activation eight at a time cover sixteen by
-    /// sixteen, which takes eight loads of values, one of scales and two of activation.
+    /// A dimension the space does not have would be dropped silently, leaving the kernel
+    /// specialized along the dimension the caller meant to free.
     #[test]
-    fn a_step_covers_every_load_and_counts_each() {
-        let values = Space::new(&[(K, 16), (N, 2)]);
-        let scales = Space::new(&[(K, 16), (N, 16)]);
-        let activation = Space::new(&[(K, 8)]);
-        let step = Space::covering(&[&activation, &scales, &values]);
-        assert_eq!(step, Space::new(&[(K, 16), (N, 16)]));
-        assert_eq!(
-            [&activation, &scales, &values].map(|load| step.tiles(load)),
-            [2, 1, 8]
-        );
+    #[should_panic(expected = "is not a dimension of this space")]
+    fn dynamic_along_an_unknown_dimension_panics() {
+        let _ = Space::new(&[(M, 4), (N, 4)]).with_dynamic(&[R]);
     }
 
-    /// MXFP4's scales cover thirty-two of `k`, so its step is twice as deep and takes twice the
-    /// activation and value loads.
+    /// A box holds its tiles side by side, one serving every position along a dimension it does
+    /// not name.
     #[test]
-    fn a_wider_scale_deepens_the_step() {
-        let values = Space::new(&[(K, 16), (N, 2)]);
-        let scales = Space::new(&[(K, 32), (N, 16)]);
-        let activation = Space::new(&[(K, 8)]);
-        let step = Space::covering(&[&activation, &scales, &values]);
-        assert_eq!(step, Space::new(&[(K, 32), (N, 16)]));
-        assert_eq!(
-            [&activation, &scales, &values].map(|load| step.tiles(load)),
-            [4, 1, 16]
-        );
+    fn a_box_counts_the_tiles_it_holds() {
+        let region = Space::new(&[(K, 16), (N, 16)]);
+        let tiles = [
+            Space::new(&[(K, 8)]),
+            Space::new(&[(K, 16), (N, 16)]),
+            Space::new(&[(K, 16), (N, 2)]),
+        ];
+        assert_eq!(tiles.map(|tile| region.tiles(&tile)), [2, 1, 8]);
+    }
+
+    /// A box divides another whose extent it divides along each of its own dimensions, whatever
+    /// the other's along the rest.
+    #[test]
+    fn a_box_divides_along_its_own_dimensions() {
+        let tile = Space::new(&[(K, 8)]);
+        assert!(tile.divides(&Space::new(&[(N, 3), (K, 16)])));
+    }
+
+    /// A box a whole number of tiles long counts them.
+    #[test]
+    fn a_box_whole_tiles_long_counts_them() {
+        let window = Space::new(&[(K, 64)]);
+        assert_eq!(window.count_along(K, &Space::new(&[(K, 16)])), Some(4));
+    }
+
+    /// A box that cuts a tile short counts none.
+    #[test]
+    fn a_box_that_cuts_a_tile_short_counts_none() {
+        let step = Space::new(&[(K, 16)]);
+        assert_eq!(step.count_along(K, &Space::new(&[(K, 32)])), None);
+    }
+
+    /// A dimension the other box does not name is one wide, which only a box one wide divides.
+    #[test]
+    fn a_box_divides_no_box_lacking_a_dimension_it_reaches() {
+        let tile = Space::new(&[(N, 2), (K, 8)]);
+        assert!(!tile.divides(&Space::new(&[(K, 16)])));
     }
 
     /// A matmul's `k` is its one contracted dimension.
@@ -482,5 +581,114 @@ mod contraction_tests {
         let rhs = Space::new(&[(K, 4), (R, 3), (N, 8)]);
         let out = Space::new(&[(M, 8), (N, 8)]);
         assert!(!Space::contraction_agrees(&lhs, &rhs, &out));
+    }
+
+    #[test]
+    fn new_builds_plain_dimensions() {
+        let space = Space::new(&[(M, 4), (N, 8), (K, 2)]);
+        assert_eq!(space.rank(), 3);
+        assert_eq!(space.extent(M), 4);
+        assert_eq!(space.extent(N), 8);
+        assert_eq!(space.extent(K), 2);
+    }
+
+    #[test]
+    fn project_keeps_listed_dimensions_in_order() {
+        let space = Space::new(&[(B0, 12), (M, 16), (K, 8)]);
+        let lhs = space.subspace(&[B0, M, K]);
+        assert_eq!(lhs.rank(), 3);
+        assert_eq!(lhs.extent(B0), 12);
+        assert_eq!(lhs.extent(M), 16);
+
+        // An operand broadcasts a batch dimension by simply leaving it out of the projection.
+        let dropped = space.subspace(&[M, K]);
+        assert_eq!(dropped.rank(), 2);
+        assert!(!dropped.contains(B0));
+    }
+
+    #[test]
+    fn merge_assembles_two_batch_broadcast() {
+        // lhs carries B0, rhs carries B1; each omits (broadcasts) the other's batch dimension.
+        // The merge rebuilds the full {B0, B1, M, N, K} operation space.
+        let lhs = Space::new(&[(B0, 4), (M, 16), (K, 8)]);
+        let rhs = Space::new(&[(B1, 3), (K, 8), (N, 4)]);
+        let out = Space::new(&[(B0, 4), (B1, 3), (M, 16), (N, 4)]);
+
+        let merged = Space::merge(&[&out, &lhs, &rhs]);
+        assert_eq!(merged.rank(), 5);
+        assert_eq!(merged.extent(B0), 4);
+        assert_eq!(merged.extent(B1), 3);
+        assert_eq!(merged.extent(K), 8);
+        // First-appearance order: out's dimensions lead, K (only on the operands) comes last.
+        assert_eq!(merged.dimension_at(0), B0);
+        assert_eq!(merged.dimension_at(1), B1);
+        assert_eq!(merged.dimension_at(4), K);
+    }
+
+    #[test]
+    fn merge_shared_size_one_dimension_broadcasts() {
+        // A shared dimension where one side is size 1 broadcasts to the other (numpy rule).
+        let lhs = Space::new(&[(B0, 1), (M, 16)]);
+        let rhs = Space::new(&[(B0, 4), (M, 16)]);
+        assert_eq!(Space::merge(&[&lhs, &rhs]).extent(B0), 4);
+    }
+
+    #[test]
+    fn merge_omitted_dimension_broadcasts_wholesale() {
+        let lhs = Space::new(&[(B0, 12), (M, 16), (K, 8)]);
+        let rhs = Space::new(&[(K, 8), (N, 4)]);
+
+        let merged = Space::merge(&[&lhs, &rhs]);
+        assert!(merged.contains(B0));
+        assert_eq!(merged.extent(B0), 12);
+    }
+
+    #[test]
+    fn merge_plain_shared_dimension_agrees() {
+        let lhs = Space::new(&[(M, 16), (K, 8)]);
+        let rhs = Space::new(&[(K, 8), (N, 4)]);
+        let merged = Space::merge(&[&lhs, &rhs]);
+        assert_eq!(merged.extent(K), 8);
+        assert_eq!(merged.rank(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting extents")]
+    fn merge_conflicting_extent_panics() {
+        let lhs = Space::new(&[(M, 16), (K, 8)]);
+        let rhs = Space::new(&[(K, 4), (N, 4)]); // K disagrees: 8 vs 4
+        let _ = Space::merge(&[&lhs, &rhs]);
+    }
+
+    /// A routed dimension, as the leaf sees it: it holds one value, only the rhs spans it, and the
+    /// output does not carry it. It pairs with nothing and contracts nothing, so it is not one of
+    /// the contracted dimensions, and the fastest one is the one both operands line along.
+    #[test]
+    fn a_routed_dimension_is_not_contracted() {
+        let lhs = Space::new(&[(M, 1), (K, 8)]);
+        let rhs = Space::new(&[(EXPERT, 1), (N, 4), (K, 8)]);
+        let out = Space::new(&[(M, 1), (N, 4)]);
+        assert_eq!(&Space::contracted(&[&lhs, &rhs], &out)[..], &[K]);
+    }
+
+    /// An rhs-only dimension holding more than one value is a contraction the walk has to step,
+    /// and stays.
+    #[test]
+    fn a_dimension_one_operand_spans_is_contracted_while_it_varies() {
+        let lhs = Space::new(&[(M, 1), (K, 8)]);
+        let rhs = Space::new(&[(EXPERT, 3), (N, 4), (K, 8)]);
+        let out = Space::new(&[(M, 1), (N, 4)]);
+        assert_eq!(&Space::contracted(&[&lhs, &rhs], &out)[..], &[K, EXPERT]);
+    }
+
+    /// A one-tap window on both dimensions of a separable filter, as nearest interpolation
+    /// contracts: every operand spans both dimensions, so both stay, and each factor keeps the
+    /// dimension it names by position.
+    #[test]
+    fn a_one_value_dimension_every_operand_spans_is_contracted() {
+        let weights = Space::new(&[(M, 4), (K, 1), (K2, 1)]);
+        let input = Space::new(&[(M, 4), (K, 1), (K2, 1), (N, 4)]);
+        let out = Space::new(&[(M, 4), (N, 4)]);
+        assert_eq!(&Space::contracted(&[&weights, &input], &out)[..], &[K, K2]);
     }
 }

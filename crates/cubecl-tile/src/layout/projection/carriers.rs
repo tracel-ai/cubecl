@@ -7,7 +7,7 @@ use crate::{Coords, Dimension, Integer, IntegerExpand, IntegerSeq, IntegerSeqExp
 
 /// The logical extent per dimension: the product of `projection`'s physical extents carrying it.
 #[cube]
-pub(crate) fn logical_extent(
+pub fn logical_extent(
     #[comptime] projection: &Projection,
     physical_shape: &Coords<u32>,
 ) -> Coords<u32> {
@@ -26,7 +26,7 @@ pub(crate) fn logical_extent(
 /// jumps to that tile's stride, so a move from one coordinate to another is the difference of their
 /// offsets.
 #[cube]
-pub(crate) fn dimension_offset(
+pub fn dimension_offset(
     #[comptime] projection: &Projection,
     #[comptime] dimension: Dimension,
     at: u32,

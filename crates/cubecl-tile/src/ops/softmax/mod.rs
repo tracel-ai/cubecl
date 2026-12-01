@@ -2,7 +2,9 @@
 //! holder keeps it, the ownership read off the score.
 
 pub(crate) mod online;
+pub(crate) mod rescale;
 
 pub use online::{
     OnlineSoftmax, OnlineSoftmaxExpand, OnlineSoftmaxState, OnlineSoftmaxStateExpand,
 };
+pub use rescale::{Rescale, RescaleExpand};

@@ -13,8 +13,6 @@ use cubecl_tile::procedural::Recipe;
 use cubecl_tile::procedural::RecipeCoords;
 use cubecl_tile::procedural::RecipeExpand;
 use cubecl_tile::procedural::Sum;
-use cubecl_tile::procedural::affine_along;
-use cubecl_tile::procedural::sum_of;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -69,7 +67,7 @@ fn runtime_scalar<E: Numeric>(value: E) -> E {
 /// the staging walk rather than evaluating at comptime.
 #[cube]
 fn along_col<E: Float>(#[comptime] offset: ComptimeFloat<f32>) -> AffineCoordinate<E> {
-    affine_along(
+    AffineCoordinate::along(
         COL,
         runtime_scalar::<E>(E::new(comptime!(f64::from(offset.get())))),
         runtime_scalar::<E>(E::new(1.0)),
@@ -87,9 +85,9 @@ fn sum_kernel_in_place<E: Float>(
 ) {
     let source = Procedural::new::<E, Sum<AffineCoordinate<E>, AffineCoordinate<E>>>(
         comptime!(space.space().clone()),
-        sum_of(
-            affine_along(ROW, E::from_int(0), E::from_int(1)),
-            affine_along(COL, E::from_int(0), E::from_int(1)),
+        Sum::of(
+            AffineCoordinate::along(ROW, E::from_int(0), E::from_int(1)),
+            AffineCoordinate::along(COL, E::from_int(0), E::from_int(1)),
         ),
     )
     .tile::<E>();
@@ -107,15 +105,15 @@ fn sum_kernel_staged<E: Float>(
 ) {
     let source = Procedural::new::<E, Sum<AffineCoordinate<E>, AffineCoordinate<E>>>(
         comptime!(space.space().clone()),
-        sum_of(
-            affine_along(ROW, E::from_int(0), E::from_int(1)),
-            affine_along(COL, E::from_int(0), E::from_int(1)),
+        Sum::of(
+            AffineCoordinate::along(ROW, E::from_int(0), E::from_int(1)),
+            AffineCoordinate::along(COL, E::from_int(0), E::from_int(1)),
         ),
     )
     .tile::<E>();
     let output = output.tile_mut(&space);
     let walk = source.over(&level);
-    let mut stages = Stages::smem_single(&walk, &source, StageStorage::Strided, 1usize, None);
+    let mut stages = Stages::smem_single(&walk, &source, StageStorage::STRIDED, 1usize, None);
     stages.pipelined(walk, |slot, region| {
         let mut output_region = output.at(region);
         slot.consume(|staged| {
@@ -135,8 +133,8 @@ fn affine_plus_phase<E: Float>(
 ) -> Tile {
     Procedural::new::<E, Sum<AffineCoordinate<E>, Phase<E>>>(
         space,
-        sum_of(
-            affine_along(ROW, E::from_int(0), runtime_scalar::<E>(E::new(1.0))),
+        Sum::of(
+            AffineCoordinate::along(ROW, E::from_int(0), runtime_scalar::<E>(E::new(1.0))),
             Phase::<E> {
                 coefficient: runtime_scalar::<E>(E::new(-1.0)),
                 dimension: COL,
@@ -304,7 +302,7 @@ fn memory_values_kernel<E: Float>(
     for region in output.over(&level) {
         let source = Procedural::new::<E, Sum<DimensionValue, MemoryValues>>(
             comptime!(space.space().clone()),
-            sum_of(
+            Sum::of(
                 DimensionValue {
                     dimension: ROW,
                     scale: 1.0,

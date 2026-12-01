@@ -49,7 +49,7 @@ impl Operand {
 
     /// The flat index `coord`, indexed by dimension, reads; `None` past the buffer.
     fn index(&self, coord: &[usize]) -> Option<usize> {
-        let p = &self.spec.projection;
+        let p = &self.spec.projection();
         (0..p.physical_rank()).try_fold(0, |flat, pa| {
             let terms = self.spec.dimensions().iter();
             let at = p.offset(pa).get()

@@ -9,7 +9,7 @@ use crate::*;
 
 /// Run the register instruction over each batch matrix. A scaled factor requires the 2-D nest.
 #[cube]
-pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
+pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,
@@ -29,17 +29,19 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     // One column's run of a rhs load: the whole load unless it is stored across columns.
     let rhs_load = rhs.vector_tile();
     let rw = comptime!(rhs_load.run_length());
-    let aw = comptime!(acc.store.vector_size);
+    let aw = comptime!(acc.store().vector_size());
     // One value at a time along the contraction, the rhs reads as no matrix: the N-D nest
     // addresses it at the cell.
     let rhs_along_k = comptime!(
-        lhs.place
-            .space
-            .contains(rhs.place.space.dimension_at(rhs.place.space.rank() - 1))
+        lhs.placement().space.contains(
+            rhs.placement()
+                .space
+                .dimension_at(rhs.placement().space.rank() - 1)
+        )
     );
     let contracted_per_step = comptime!(contracted_per_step(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         space,
         lw,
         rw,
@@ -48,8 +50,8 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     // Several contracted dimensions still form one `k` edge when an operand carries them as one
     // run.
     let shape = comptime!(ContractShape::new(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         space.clone(),
         contracted_per_step,
         lw,
@@ -58,7 +60,7 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     ));
     let flat = comptime!(
         shape
-            .matrix_dimensions(&lhs.place.space, &rhs.place.space)
+            .matrix_dimensions(&lhs.placement().space, &rhs.placement().space)
             .is_some()
     );
     let nd = comptime!(
@@ -85,7 +87,7 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 
 /// How many contracted values one step consumes, reconciled across both operands and the
 /// accumulator.
-pub(crate) fn contracted_per_step(
+pub fn contracted_per_step(
     lhs: &Space,
     rhs: &Space,
     acc: &Space,
@@ -97,16 +99,37 @@ pub(crate) fn contracted_per_step(
     let k = contracted[contracted.len() - 1];
     let lined = rhs.dimension_at(rhs.rank() - 1);
     if lined != k {
-        assert!(
-            rw == aw || aw == 1,
-            "contract: the rhs lines along {lined:?} together with the accumulator, so both must \
-             be served at one width unless the accumulator is scalar and the rhs is a padded \
-             stage (rhs {rw}, accumulator {aw})"
-        );
-        return 1;
+        step_along_accumulator(lined, rw, aw)
+    } else {
+        step_along_contraction(lhs, rhs, &contracted, k, lw, rw, aw)
     }
+}
+
+/// [`contracted_per_step`] where the rhs lines along `lined`, a dimension of the accumulator: one
+/// contracted value a step.
+fn step_along_accumulator(lined: Dimension, rw: usize, aw: usize) -> usize {
+    assert!(
+        rw == aw || aw == 1,
+        "contract: the rhs lines along {lined:?} together with the accumulator, so both must \
+         be served at one width unless the accumulator is scalar and the rhs is a padded \
+         stage (rhs {rw}, accumulator {aw})"
+    );
+    1
+}
+
+/// [`contracted_per_step`] where the rhs lines along `k`, the last of the `contracted`
+/// dimensions: a whole line a step.
+fn step_along_contraction(
+    lhs: &Space,
+    rhs: &Space,
+    contracted: &[Dimension],
+    k: Dimension,
+    lw: usize,
+    rw: usize,
+    aw: usize,
+) -> usize {
     // A one-wide line has no direction: it is a step of one contracted value.
-    let contracted_per_step = rhs.contracted_per_step(&contracted, rw);
+    let contracted_per_step = rhs.contracted_per_step(contracted, rw);
     assert!(
         contracted_per_step > 1 || rw == 1,
         "contract: the rhs lines along the contracted dimension {k:?}, which is served in whole lines; \
@@ -114,7 +137,7 @@ pub(crate) fn contracted_per_step(
         rhs.extent_raw(k)
     );
     assert_eq!(
-        lhs.contracted_per_step(&contracted, lw),
+        lhs.contracted_per_step(contracted, lw),
         contracted_per_step,
         "contract: the rhs serves {contracted_per_step} contracted values a step; line the lhs along {k:?} at \
          the same width (it is {lw} wide)"

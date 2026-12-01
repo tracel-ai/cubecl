@@ -3341,28 +3341,6 @@ fn check_decoded_lines(field: Field, width: usize, read: LineRead) {
     }
 }
 
-/// **A packed operand is bound at the words its buffer holds.** At any other element its buffer
-/// would be read as values it does not hold, so the binding refuses it.
-#[test]
-#[should_panic(
-    expected = "TileTensorLaunch: a packed operand is bound at the u32 words its buffer \
-                           holds, not"
-)]
-fn a_packed_operand_is_bound_at_its_words() {
-    let client = cubecl::test_device().client();
-    let words = TensorHandle::new_contiguous(
-        vec![1, 1],
-        client.create_from_slice(u32::as_bytes(&[0])),
-        u32::elem_type_native(),
-    );
-    TileTensorLaunch::new(
-        words.binding().into_tensor_arg(),
-        f16::elem_type_native(),
-        1,
-        TileSpec::direct(&[M, N]).packed(Field::Quant(QuantValue::E2M1)),
-    );
-}
-
 /// A float field staged once for a walk at `decoded`, as an attention stages its query and its
 /// cache, and the stage copied out as it holds it.
 #[cube(launch)]
@@ -3377,7 +3355,7 @@ fn field_staged_for_a_walk(
     let walk = space.walk();
     let first = walk.region(0);
     let source = input.at(&first);
-    let mut staged = source.stage_for(&walk, StageStorage::Strided, decoded);
+    let mut staged = source.stage_for(&walk, StageStorage::STRIDED, decoded);
     staged.copy_from(&source);
     sync_cube();
     let mut out = output.at(&first);

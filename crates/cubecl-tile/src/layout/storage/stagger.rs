@@ -24,11 +24,14 @@ impl Stagger {
     /// The stagger by transactions of `transaction_bits` over elements of `element_bits`; `None`
     /// where an element does not divide a transaction, which no whole number of elements pads.
     pub fn new(transaction_bits: usize, element_bits: usize) -> Option<Self> {
-        let divides = element_bits > 0 && transaction_bits.is_multiple_of(element_bits);
-        divides.then_some(Self {
-            transaction_bits,
-            element_bits,
-        })
+        if element_bits > 0 && transaction_bits.is_multiple_of(element_bits) {
+            Some(Self {
+                transaction_bits,
+                element_bits,
+            })
+        } else {
+            None
+        }
     }
 
     /// Bits one memory transaction moves.

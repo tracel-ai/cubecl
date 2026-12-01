@@ -12,7 +12,6 @@ use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, ReadsLines, WriteOnly,
     WritesLines,
@@ -30,72 +29,88 @@ use crate::*;
 /// [`source`]: SmemSlotsAccumulation::source
 #[derive(CubeType)]
 pub struct SmemSlotsAccumulation<A: Numeric> {
+    /// Every writer's slot, one after the other, each cell read and written by its index.
     values: Shared<[A]>,
     /// The box the accumulator was opened over, which every writer's sink is shaped like.
     like: Tile,
     /// Reads the sum of the slots back at the opened tile's element; valid only once every
     /// writer has drained.
-    pub source: Tile,
+    source: Tile,
 }
 
 #[cube]
-impl Tile {
-    /// A shared-memory accumulator over this tile's box, summing in `A`, with a slot for each of
-    /// `writers` writers. Nothing is zeroed: every writer replaces its whole slot. It is served in
-    /// lines as wide as this tile's, so a partial drains into it and its sum lands in this tile
-    /// line for line.
-    pub fn smem_slots_accumulation<A: Numeric>(
-        &self,
-        #[comptime] writers: usize,
-    ) -> SmemSlotsAccumulation<A> {
-        let define!(Served) = self.element;
-        let space = comptime!(self.place.space.clone());
-        let width = self.vector_size();
-        let size!(W) = width;
-        let form = comptime!(StageForm::dense(
-            &space,
-            width,
-            StageStorage::Strided,
-            LineBytes(A::size().comptime() * width)
-        ));
-        let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width * writers));
-        // The previous open from this call site may still be read; let it finish first.
-        sync_cube();
+pub fn smem_slots_accumulation<A: Numeric>(
+    this: &Tile,
+    #[comptime] writers: usize,
+) -> SmemSlotsAccumulation<A> {
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
+    let width = this.vector_size();
+    let size!(W) = width;
+    let form = comptime!(StageForm::dense(
+        &space,
+        width,
+        StageStorage::STRIDED,
+        LineBytes(A::size().comptime() * width)
+    ));
+    // The previous open from this call site may still be read; let it finish first. Met
+    // before the declaration, the barrier lets the accumulator take the bytes of shared memory
+    // freed before it, which the compiler reuses only past a barrier ahead of the first use.
+    sync_cube();
+    let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width * writers));
 
-        let units = self.units();
-        let source = Memory::smem_backed::<Served>(
-            &space,
-            width,
-            comptime!(Level::copied_by_cube(units)),
-            Backing::new_ReadCall(RawCall::of::<Served>(
-                ErasedTensor::<Served, ReadOnly>::of_smem_slots_sum::<A, W>(&values, writers),
-            )),
-            comptime!(Packing::Plain),
-            form.clone(),
-            RuntimeMap::integral(form.physical_rank()),
-            ComptimeOption::new_None(),
-            comptime!(Write::Replace),
-            comptime!(Overhang::Never),
-        );
-        SmemSlotsAccumulation::<A> {
-            values,
-            like: self.clone(),
-            source: source.nested_like(self),
-        }
+    let units = this.units();
+    let source = Memory::smem_backed::<Served>(
+        &space,
+        width,
+        comptime!(Level::copied_by_cube(units)),
+        Backing::new_ReadCall(RawCall::of::<Served>(
+            smem_slots_sum_source::<A, Served, W>(&values, writers),
+        )),
+        comptime!(Packing::Plain),
+        form.clone(),
+        RuntimeMap::integral(form.physical_rank()),
+        ComptimeOption::new_None(),
+        comptime!(Write::Replace),
+        comptime!(Overhang::Never),
+    );
+    SmemSlotsAccumulation::<A> {
+        values,
+        like: this.clone(),
+        source: source.nested_like(this),
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemSlotsAccumulation<A> {
+    /// Drain `partial`, an accumulator over the whole box, into `writer`'s slot, the cube
+    /// synchronized after. Once every writer of the cube has, the sum is in
+    /// [`source`](SmemSlotsAccumulation::source).
+    pub fn drain(&self, partial: &Tile, writer: usize) {
+        partial.drained_into(&self.sink_of_writer(writer));
+        sync_cube();
+    }
+}
+
+#[cube]
+impl<A: Numeric> SmemSlotsAccumulation<A> {
+    /// The tile the slots' sum is read from once every writer has written.
+    pub fn source(&self) -> &Tile {
+        &self.source
     }
 }
 
 #[cube]
 impl<A: Numeric> SmemSlotsAccumulation<A> {
     /// The sink `writer` drains into: its own slot, each cell it is handed replaced.
-    fn sink(&self, writer: usize) -> Tile {
-        let space = comptime!(self.like.place.space.clone());
+    fn sink_of_writer(&self, writer: usize) -> Tile {
+        let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
         let size!(W) = width;
         let form = comptime!(StageForm::dense(
             &space,
             width,
-            StageStorage::Strided,
+            StageStorage::STRIDED,
             LineBytes(A::size().comptime() * width)
         ));
         let slot = comptime!(form.cells() * width);
@@ -104,9 +119,11 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             &space,
             width,
             comptime!(Level::copied_by_cube(units)),
-            Backing::new_WriteCall(RawCall::of::<A>(
-                ErasedTensor::<A, WriteOnly>::of_smem_slot::<W>(&self.values, writer * slot, slot),
-            )),
+            Backing::new_WriteCall(RawCall::of::<A>(smem_slot_sink::<A, W>(
+                &self.values,
+                writer * slot,
+                slot,
+            ))),
             comptime!(Packing::Plain),
             form.clone(),
             RuntimeMap::integral(form.physical_rank()),
@@ -115,14 +132,6 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             comptime!(Overhang::Masked),
         );
         sink.nested_like(&self.like)
-    }
-
-    /// Drain `partial`, an accumulator over the whole box, into `writer`'s slot, the cube
-    /// synchronized after. Once every writer of the cube has, the sum is in
-    /// [`source`](SmemSlotsAccumulation::source).
-    pub fn drain(&self, partial: &Tile, writer: usize) {
-        partial.drained_into(&self.sink(writer));
-        sync_cube();
     }
 
     /// Replace line `index` of the slot starting at `start` with `value`.
@@ -150,7 +159,7 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
         let mut line = Vector::<T, W>::empty();
         #[unroll]
         for j in 0..W::value() {
-            let cell = index * W::value() + j;
+            let cell = line_cell(index, W::value(), j);
             let mut sum = values[cell];
             #[unroll]
             for writer in 1..writers {
@@ -162,60 +171,37 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     }
 }
 
-/// The erased tensors over a shared buffer of slots.
-pub(crate) trait SmemSlotsSink<E: Numeric> {
-    /// The sink that replaces cells of the slot `len` scalars long starting at `start` in
-    /// `values`, in lines `W` scalars wide.
-    fn of_smem_slot<W: Size>(
-        _values: &Shared<[E]>,
-        _start: usize,
-        _len: usize,
-    ) -> ErasedTensor<E, WriteOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_slot<W: Size>(
-        _scope: &Scope,
-        values: &<Shared<[E]> as CubeType>::ExpandType,
-        start: NativeExpand<usize>,
-        len: usize,
-    ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(SmemSlot::<E, W> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            start,
-            len,
-            _e: PhantomData,
-        })
-    }
+/// The sink that replaces cells of the slot `len` scalars long starting at `start` in `values`, in
+/// lines `W` scalars wide.
+#[cube]
+#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
+fn smem_slot_sink<E: Numeric, W: Size>(
+    values: &Shared<[E]>,
+    start: usize,
+    #[comptime] len: usize,
+) -> ErasedTensor<E, WriteOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemSlot::<E, W> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        start,
+        len,
+        _e: PhantomData,
+    }))
 }
 
-impl<E: Numeric> SmemSlotsSink<E> for ErasedTensor<E, WriteOnly> {}
-
-/// The source that sums the slots of a shared buffer of plain `A`, served as `T`.
-pub(crate) trait SmemSlotsSumSource<T: Numeric> {
-    /// The source that sums the `writers` slots of `values`, cast to `T`, in lines `W` scalars
-    /// wide.
-    fn of_smem_slots_sum<A: Numeric, W: Size>(
-        _values: &Shared<[A]>,
-        _writers: usize,
-    ) -> ErasedTensor<T, ReadOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_slots_sum<A: Numeric, W: Size>(
-        _scope: &Scope,
-        values: &<Shared<[A]> as CubeType>::ExpandType,
-        writers: usize,
-    ) -> ErasedTensorExpand<T, ReadOnly> {
-        ErasedTensorExpand::new(SmemSlotsSum::<A, T, W> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            writers,
-            _t: PhantomData,
-        })
-    }
+/// The source that sums the `writers` slots of `values`, a shared buffer of plain `A`, cast to
+/// `T`, in lines `W` scalars wide.
+#[cube]
+#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
+fn smem_slots_sum_source<A: Numeric, T: Numeric, W: Size>(
+    values: &Shared<[A]>,
+    #[comptime] writers: usize,
+) -> ErasedTensor<T, ReadOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemSlotsSum::<A, T, W> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        writers,
+        _t: PhantomData,
+    }))
 }
-
-impl<T: Numeric> SmemSlotsSumSource<T> for ErasedTensor<T, ReadOnly> {}
 
 /// A backing that replaces cells of one slot of a shared buffer, in lines `W` scalars wide.
 struct SmemSlot<E: Numeric, W: Size> {

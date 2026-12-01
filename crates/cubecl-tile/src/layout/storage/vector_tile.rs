@@ -11,7 +11,7 @@ use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::{
-    Coords, Dimension, Extent, Space, TileMisfit,
+    Coords, Dimension, Extent, Projection, Space, TileMisfit,
     algebra::{Integer, IntegerExpand},
     comptime_only,
 };
@@ -37,20 +37,23 @@ pub enum Run {
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct VectorTile {
+    /// The load's extent along each dimension it spans, finest first, one per dimension: read in
+    /// that order and looked up by dimension.
     extents: Vec<(Dimension, usize)>,
-    /// The stored tiles above one load, finest first: the pieces a buffer lays its loads in.
+    /// The stored tiles above one load, finest first: the pieces a buffer lays its loads in, read
+    /// in that order.
     above: Vec<(Dimension, usize)>,
 }
 
 impl VectorTile {
     /// The tile a load of `values` values covers over a buffer stored in `stored` tiles, finest
-    /// first ([`TileSpec::stored_tiles`](crate::TileSpec::stored_tiles)): its finest tiles, fused
+    /// first, as a spec states them ([`TileSpec::stored`](crate::TileSpec::stored)): its finest tiles, fused
     /// where one dimension continues, until they hold `values`. Nothing stated, a run of `values`
     /// along `innermost`.
     ///
     /// # Errors
     ///
-    /// A load that would cut a stored tile, one wider than every stored tile together, or one
+    /// A load of several values that would cut a stored tile, one wider than every stored tile together, or one
     /// whose dimension comes back after another, which is no longer one extent per dimension.
     pub fn new(
         stored: &[(Dimension, usize)],
@@ -63,11 +66,148 @@ impl VectorTile {
             .filter(|&(_, count)| count > 1)
             .collect();
         if stored.is_empty() || values == 1 {
-            return Ok(Self {
+            Ok(Self {
                 extents: vec![(innermost, values)],
                 above: stored,
-            });
+            })
+        } else {
+            Self::fused(stored, innermost, values)
         }
+    }
+
+    /// A run of `values` along `dimension`: how a plain buffer is loaded.
+    pub fn run(dimension: Dimension, values: usize) -> Self {
+        Self {
+            extents: vec![(dimension, values)],
+            above: Vec::new(),
+        }
+    }
+
+    /// The extents, finest first.
+    pub fn extents(&self) -> &[(Dimension, usize)] {
+        &self.extents
+    }
+
+    /// The box one load covers, a dimension to each extent.
+    pub fn space(&self) -> Space {
+        Space::new(&self.extents)
+    }
+
+    /// How many values the load brings.
+    pub fn values(&self) -> usize {
+        self.extents.iter().map(|&(_, extent)| extent).product()
+    }
+
+    /// How far one load reaches along `dimension`: its extent there, `1` off the dimensions it
+    /// spans.
+    pub fn extent_along(&self, dimension: Dimension) -> usize {
+        self.extents
+            .iter()
+            .find(|&&(a, _)| a == dimension)
+            .map_or(1, |&(_, extent)| extent)
+    }
+
+    /// The loads along each dimension of `space` a `run` holds, multiplied up from one load: the stored
+    /// tiles above it, finest first, each as far as the window holds it whole, until the run is
+    /// complete; past them, loads along the innermost dimension, until a transaction of
+    /// `transaction_bytes` over `bits`-bit values is full. `None` for a stored tile where the
+    /// buffer stores none above one load.
+    pub fn run_loads(
+        &self,
+        run: Run,
+        space: &Space,
+        bits: usize,
+        transaction_bytes: usize,
+    ) -> Option<Vec<(Dimension, usize)>> {
+        let counts = self.counts(space);
+        let mut taken = vec![1; space.rank()];
+        let transaction = Transaction {
+            load_bytes: self.values() * bits / 8,
+            bytes: transaction_bytes,
+        };
+        if run != Run::Load {
+            self.take_stored_tiles(run, space, &counts, transaction, &mut taken);
+        }
+        match run {
+            Run::StoredTile if taken.iter().all(|&loads| loads == 1) => return None,
+            Run::Transaction => transaction.fill_innermost(&counts, &mut taken),
+            Run::Load | Run::StoredTile => {}
+        }
+        Some(space.dimensions().zip(taken).collect())
+    }
+}
+
+/// A transaction loads are gathered into: `bytes` long, each load `load_bytes`.
+#[derive(Clone, Copy, Debug)]
+struct Transaction {
+    pub load_bytes: usize,
+    pub bytes: usize,
+}
+
+impl Transaction {
+    /// Whether `taken` loads along each dimension fill this transaction.
+    fn is_filled_by(self, taken: &[usize]) -> bool {
+        self.load_bytes * taken.iter().product::<usize>() >= self.bytes
+    }
+
+    /// Doubles the loads `taken` along the innermost dimension until they fill this transaction
+    /// or no longer divide that dimension's `counts`.
+    fn fill_innermost(self, counts: &[usize], taken: &mut [usize]) {
+        let innermost = taken.len() - 1;
+        while !self.is_filled_by(taken) && counts[innermost].is_multiple_of(taken[innermost] * 2) {
+            taken[innermost] *= 2;
+        }
+    }
+}
+
+/// `load.count(space)`, `load.start(line, space)`, `load.index(&coords, space)`: written out by
+/// hand, since a compile-time value has no kernel-side twin for `#[cube]` to hang a method on.
+impl VectorTile {
+    /// The first value of the `line`-th load of a window spanning `space`, one coordinate per
+    /// dimension, the loads counted in the order the buffer lays them (`order`):
+    /// neighbouring lines are neighbouring loads of one stored tile, then of the next.
+    pub fn start(&self, line: u32, space: &Space) -> Coords<u32> {
+        VectorTile::start_of(line, space, self)
+    }
+
+    /// Where the load starting at `coords` sits in a view of a window spanning `space` read in
+    /// these loads: each coordinate divided by the load's extent along its dimension.
+    pub fn index(&self, coords: &Coords<u32>, space: &Space) -> CoordsDyn {
+        VectorTile::index_of(coords, space, self)
+    }
+
+    pub fn __expand_count_method(&self, scope: &Scope, space: &Space) -> NativeExpand<u32> {
+        VectorTile::__expand_count_of(scope, space, self)
+    }
+
+    pub fn __expand_start_method(
+        &self,
+        scope: &Scope,
+        line: NativeExpand<u32>,
+        space: &Space,
+    ) -> <Coords<u32> as CubeType>::ExpandType {
+        VectorTile::__expand_start_of(scope, line, space, self)
+    }
+
+    pub fn __expand_index_method(
+        &self,
+        scope: &Scope,
+        coords: &<Coords<u32> as CubeType>::ExpandType,
+        space: &Space,
+    ) -> <CoordsDyn as CubeType>::ExpandType {
+        VectorTile::__expand_index_of(scope, coords, space, self)
+    }
+}
+
+impl VectorTile {
+    /// [`new`](Self::new) of a load of more than one value over a buffer stored in the `stored`
+    /// tiles of more than one value: the finest stored tiles fused into the load, finest first,
+    /// until it holds `values`.
+    fn fused(
+        stored: Vec<(Dimension, usize)>,
+        innermost: Dimension,
+        values: usize,
+    ) -> Result<Self, TileMisfit> {
         let mut extents: Vec<(Dimension, usize)> = Vec::new();
         let mut held = 1;
         let mut fused = 0;
@@ -86,7 +226,10 @@ impl VectorTile {
             held *= count;
             match extents.last().copied() {
                 Some((last, extent)) if last == dimension => {
-                    *extents.last_mut().expect("just read") = (dimension, extent * count);
+                    *extents
+                        .last_mut()
+                        .expect("the extent just read should be there") =
+                        (dimension, extent * count);
                 }
                 Some((last, _)) if extents.iter().any(|&(a, _)| a == dimension) => {
                     return Err(TileMisfit::Interleaved {
@@ -110,14 +253,43 @@ impl VectorTile {
         })
     }
 
-    /// A run of `values` along `dimension`: how a plain buffer is loaded.
-    pub fn run(dimension: Dimension, values: usize) -> Self {
-        Self {
-            extents: vec![(dimension, values)],
-            above: Vec::new(),
+    /// Multiplies `taken`, the loads along each dimension of `space`, by the stored tiles above
+    /// one load, finest first, each as far as the window's `counts` of loads hold it whole, until
+    /// a `run` of [`Run::Transaction`] fills `transaction`.
+    fn take_stored_tiles(
+        &self,
+        run: Run,
+        space: &Space,
+        counts: &[usize],
+        transaction: Transaction,
+        taken: &mut [usize],
+    ) {
+        let mut whole = vec![true; space.rank()];
+        for &(dimension, count) in self
+            .above
+            .iter()
+            .filter(|&&(dimension, _)| space.contains(dimension))
+        {
+            if run == Run::Transaction && transaction.is_filled_by(taken) {
+                break;
+            }
+            let p = space.position(dimension);
+            // A transaction takes a piece only as far as it fills: the fewest of its parts
+            // that do, a factor of its count. A stored tile takes it whole.
+            let held = transaction.load_bytes * taken.iter().product::<usize>();
+            let part = match run {
+                Run::Transaction => (1..=count)
+                    .filter(|&part| count.is_multiple_of(part))
+                    .find(|&part| held * part >= transaction.bytes)
+                    .unwrap_or(count),
+                Run::Load | Run::StoredTile => count,
+            };
+            whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * part);
+            taken[p] *= if whole[p] { part } else { 1 };
         }
     }
-
+}
+impl VectorTile {
     /// The loads of a window spanning `space` in the order its buffer lays them, as the digits of
     /// a load's number, outermost first: each `(position, count, step)` moves the load `step`
     /// loads along the dimension at `position`, `count` times. The stored tiles above one load come
@@ -136,8 +308,7 @@ impl VectorTile {
             let p = space.position(dimension);
             whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * count);
             if whole[p] {
-                finest_first.push((p, count, taken[p]));
-                taken[p] *= count;
+                take_whole_piece(&mut finest_first, &mut taken[p], p, count);
             }
         }
         for p in (0..space.rank()).rev() {
@@ -147,26 +318,11 @@ impl VectorTile {
         finest_first
     }
 
-    /// The extents, finest first.
-    pub fn extents(&self) -> &[(Dimension, usize)] {
-        &self.extents
-    }
-
     /// Values one load holds along its finest dimension: one line of it, the whole load where it
     /// spans one dimension. A reader walking lines along that dimension takes `values() / run()` of
     /// them a load.
     pub(crate) fn run_length(&self) -> usize {
         self.extents.first().map_or(1, |&(_, run)| run)
-    }
-
-    /// The box one load covers, a dimension to each extent.
-    pub fn space(&self) -> Space {
-        Space::new(&self.extents)
-    }
-
-    /// How many values the load brings.
-    pub fn values(&self) -> usize {
-        self.extents.iter().map(|&(_, extent)| extent).product()
     }
 
     /// The dimension a one-dimension load runs along and its width, for a `reader` that places a
@@ -185,13 +341,31 @@ impl VectorTile {
         }
     }
 
-    /// How far one load reaches along `dimension`: its extent there, `1` off the dimensions it
-    /// spans.
-    pub fn extent_along(&self, dimension: Dimension) -> usize {
-        self.extents
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map_or(1, |&(_, extent)| extent)
+    /// The width of this load for a `reader` stepping slices along `innermost`, each `length`
+    /// values long, a whole load at a time.
+    ///
+    /// # Panics
+    ///
+    /// When the load spans several dimensions or runs across the slices, or a slice is no whole
+    /// number of loads long, naming `reader`.
+    pub(crate) fn width_along_slices(
+        &self,
+        innermost: Dimension,
+        length: usize,
+        reader: &str,
+    ) -> usize {
+        let (along, width) = self.along_one_dimension(reader);
+        assert!(
+            along == innermost,
+            "{reader} steps slices along {innermost:?}, and this operand loads along {along:?}: \
+             read it with a narrower vector"
+        );
+        assert!(
+            length.is_multiple_of(width),
+            "{reader} steps slices of {length} values, no whole number of {width}-wide loads: \
+             read it with a narrower vector"
+        );
+        width
     }
 
     /// How many values of one load lie between two neighbours along `dimension`: the product of the
@@ -205,63 +379,6 @@ impl VectorTile {
             step *= extent;
         }
         0
-    }
-
-    /// The loads along each dimension of `space` a `run` holds, multiplied up from one load: the stored
-    /// tiles above it, finest first, each as far as the window holds it whole, until the run is
-    /// complete; past them, loads along the innermost dimension, until a transaction of
-    /// `transaction_bytes` over `bits`-bit values is full. `None` for a stored tile where the
-    /// buffer stores none above one load.
-    pub fn run_loads(
-        &self,
-        run: Run,
-        space: &Space,
-        bits: usize,
-        transaction_bytes: usize,
-    ) -> Option<Vec<(Dimension, usize)>> {
-        let counts = self.counts(space);
-        let mut taken = vec![1; space.rank()];
-        let load_bytes = self.values() * bits / 8;
-        let full =
-            |taken: &[usize]| load_bytes * taken.iter().product::<usize>() >= transaction_bytes;
-        if run != Run::Load {
-            let mut whole = vec![true; space.rank()];
-            for &(dimension, count) in self
-                .above
-                .iter()
-                .filter(|&&(dimension, _)| space.contains(dimension))
-            {
-                if run == Run::Transaction && full(&taken) {
-                    break;
-                }
-                let p = space.position(dimension);
-                // A transaction takes a piece only as far as it fills: the fewest of its parts
-                // that do, a factor of its count. A stored tile takes it whole.
-                let held = load_bytes * taken.iter().product::<usize>();
-                let part = match run {
-                    Run::Transaction => (1..=count)
-                        .filter(|&part| count.is_multiple_of(part))
-                        .find(|&part| held * part >= transaction_bytes)
-                        .unwrap_or(count),
-                    Run::Load | Run::StoredTile => count,
-                };
-                whole[p] = whole[p] && counts[p].is_multiple_of(taken[p] * part);
-                if whole[p] {
-                    taken[p] *= part;
-                }
-            }
-        }
-        match run {
-            Run::StoredTile if taken.iter().all(|&loads| loads == 1) => return None,
-            Run::Transaction => {
-                let innermost = space.rank() - 1;
-                while !full(&taken) && counts[innermost].is_multiple_of(taken[innermost] * 2) {
-                    taken[innermost] *= 2;
-                }
-            }
-            Run::Load | Run::StoredTile => {}
-        }
-        Some(space.dimensions().zip(taken).collect())
     }
 
     /// How far along `dimension` the `line`-th of these loads of a window spanning `space` sits from
@@ -327,10 +444,9 @@ impl VectorTile {
             .collect()
     }
 
-    /// How much of each of a buffer's `rank` axes one load covers, over a buffer stored in
-    /// `stored` tiles, finest first, whose trailing axes `labels` name: a stated tile the load
-    /// takes whole is covered entirely, and a plain buffer's innermost axis by the load's width.
-    /// `1` elsewhere.
+    /// How much of each of a buffer's axes one load covers, over a buffer addressed through
+    /// `projection` and stored in `stored` tiles, finest first: a stated tile the load takes whole
+    /// is covered entirely, and a plain buffer's innermost axis by the load's width. `1` elsewhere.
     ///
     /// A buffer read in loads is the same buffer with each axis's extent divided by what one load
     /// covers of it and every stride counted in loads: `extent / part` and `stride * part /
@@ -339,21 +455,25 @@ impl VectorTile {
     pub(crate) fn parts(
         &self,
         stored: &[(Dimension, usize)],
-        labels: &[Dimension],
-        rank: usize,
+        projection: &Projection,
     ) -> Vec<usize> {
-        let mut parts = vec![1; rank];
         if stored.is_empty() || self.values() == 1 {
-            if let Some(last) = parts.last_mut() {
-                *last = self.values();
-            }
-            return parts;
+            self.plain_parts_of_rank(projection.physical_rank())
+        } else {
+            self.stored_parts(stored, projection)
         }
+    }
+
+    /// [`parts`](Self::parts) of a buffer stored in `stored` tiles, a load of more than one
+    /// value: the stated tiles it takes whole, finest first.
+    fn stored_parts(&self, stored: &[(Dimension, usize)], projection: &Projection) -> Vec<usize> {
+        let mut parts = vec![1; projection.physical_rank()];
         let mut taken = 1;
-        for (&(_, count), axis) in stored.iter().zip(Self::stated_axes(stored, labels, rank)) {
-            if count == 1 {
-                continue;
-            }
+        for (&(_, count), axis) in stored
+            .iter()
+            .zip(Self::stated_axes(stored, projection))
+            .filter(|&(&(_, count), _)| count != 1)
+        {
             if taken == self.values() {
                 break;
             }
@@ -363,46 +483,44 @@ impl VectorTile {
         parts
     }
 
-    /// The extent of each of a buffer's `rank` axes that is a stated tile, over a buffer stored
-    /// in `stored` tiles whose trailing axes `labels` name; `None` for an axis the buffer's own
-    /// shape sets. A stated tile's extent is fixed where the kernel is written, so a read over it
-    /// divides by a constant rather than by an axis read off the buffer.
+    /// The extent of each of a buffer's axes that is a stated tile, over a buffer addressed through
+    /// `projection` and stored in `stored` tiles; `None` for an axis the buffer's own shape sets. A
+    /// stated tile's extent is fixed where the kernel is written, so a read over it divides by a
+    /// constant rather than by an axis read off the buffer.
     pub(crate) fn stated_extents(
         stored: &[(Dimension, usize)],
-        labels: &[Dimension],
-        rank: usize,
+        projection: &Projection,
     ) -> Vec<Option<usize>> {
-        let mut extents = vec![None; rank];
-        for (&(_, count), axis) in stored.iter().zip(Self::stated_axes(stored, labels, rank)) {
+        let mut extents = vec![None; projection.physical_rank()];
+        for (&(_, count), axis) in stored.iter().zip(Self::stated_axes(stored, projection)) {
             extents[axis] = Some(count);
         }
         extents
     }
 
-    /// The axis of a buffer of `rank` axes, whose trailing axes `labels` name, each of `stored`'s
-    /// tiles is: the `j`-th finest stated tile of a dimension is its `j`-th axis from the end.
-    fn stated_axes(stored: &[(Dimension, usize)], labels: &[Dimension], rank: usize) -> Vec<usize> {
-        let unlabelled = rank - labels.len();
-        let mut from_end: Vec<(Dimension, usize)> = Vec::new();
+    /// [`parts`](Self::parts) of a plain buffer of `rank` axes: its innermost axis covered by the
+    /// load's width.
+    fn plain_parts_of_rank(&self, rank: usize) -> Vec<usize> {
+        let mut parts = vec![1; rank];
+        if let Some(last) = parts.last_mut() {
+            *last = self.values();
+        }
+        parts
+    }
+
+    /// The axis of a buffer addressed through `projection` each of `stored`'s tiles is: the `j`-th
+    /// finest stated tile of a dimension is its `j`-th finest piece.
+    fn stated_axes(stored: &[(Dimension, usize)], projection: &Projection) -> Vec<usize> {
         stored
             .iter()
-            .map(|&(dimension, _)| {
-                let nth = match from_end.iter_mut().find(|(a, _)| *a == dimension) {
-                    Some((_, seen)) => {
-                        *seen += 1;
-                        *seen
-                    }
-                    None => {
-                        from_end.push((dimension, 1));
-                        1
-                    }
-                };
-                let axis = (0..labels.len())
-                    .rev()
-                    .filter(|&d| labels[d] == dimension)
-                    .nth(nth - 1)
-                    .expect("a stated tile is an axis of the buffer");
-                unlabelled + axis
+            .enumerate()
+            .map(|(tile, &(dimension, _))| {
+                let finer = stored[..tile].iter().filter(|&&(a, _)| a == dimension);
+                *projection
+                    .carriers(dimension)
+                    .iter()
+                    .nth_back(finer.count())
+                    .expect("a stated tile should be an axis of the buffer")
             })
             .collect()
     }
@@ -466,51 +584,26 @@ impl VectorTile {
     }
 }
 
-/// `load.count(space)`, `load.start(line, space)`, `load.index(&coords, space)`: written out by
-/// hand, since a compile-time value has no kernel-side twin for `#[cube]` to hang a method on.
 impl VectorTile {
     /// How many loads a window spanning `space` holds.
-    pub fn count(&self, space: &Space) -> u32 {
+    pub(crate) fn count(&self, space: &Space) -> u32 {
         VectorTile::count_of(space, self)
-    }
-
-    /// The first value of the `line`-th load of a window spanning `space`, one coordinate per
-    /// dimension, the loads counted in the order the buffer lays them (`order`):
-    /// neighbouring lines are neighbouring loads of one stored tile, then of the next.
-    pub fn start(&self, line: u32, space: &Space) -> Coords<u32> {
-        VectorTile::start_of(line, space, self)
-    }
-
-    /// Where the load starting at `coords` sits in a view of a window spanning `space` read in
-    /// these loads: each coordinate divided by the load's extent along its dimension.
-    pub fn index(&self, coords: &Coords<u32>, space: &Space) -> CoordsDyn {
-        VectorTile::index_of(coords, space, self)
-    }
-
-    pub fn __expand_count_method(&self, scope: &Scope, space: &Space) -> NativeExpand<u32> {
-        VectorTile::__expand_count_of(scope, space, self)
-    }
-
-    pub fn __expand_start_method(
-        &self,
-        scope: &Scope,
-        line: NativeExpand<u32>,
-        space: &Space,
-    ) -> <Coords<u32> as CubeType>::ExpandType {
-        VectorTile::__expand_start_of(scope, line, space, self)
-    }
-
-    pub fn __expand_index_method(
-        &self,
-        scope: &Scope,
-        coords: &<Coords<u32> as CubeType>::ExpandType,
-        space: &Space,
-    ) -> <CoordsDyn as CubeType>::ExpandType {
-        VectorTile::__expand_index_of(scope, coords, space, self)
     }
 }
 
 comptime_only!(VectorTile);
+
+/// Lists a piece `count` loads long that a window holds whole, at `position`, `taken` loads
+/// finer, and counts it as taken.
+fn take_whole_piece(
+    finest_first: &mut Vec<(usize, usize, usize)>,
+    taken: &mut usize,
+    position: usize,
+    count: usize,
+) {
+    finest_first.push((position, count, *taken));
+    *taken *= count;
+}
 
 #[cfg(test)]
 mod tests {
@@ -535,6 +628,34 @@ mod tests {
         let load = VectorTile::new(&[(K, 8), (K, 2), (N, 2)], N, 32).unwrap();
         assert_eq!(load.extent_along(K), 16);
         assert_eq!(load.extent_along(N), 2);
+    }
+
+    /// A run along the slices' dimension steps them a whole load at a time.
+    #[test]
+    fn a_run_along_the_slices_steps_them_at_its_width() {
+        assert_eq!(VectorTile::run(N, 4).width_along_slices(N, 16, "a test"), 4);
+    }
+
+    /// A load spanning two dimensions would read across slices.
+    #[test]
+    #[should_panic(expected = "places a load along one dimension")]
+    fn a_load_over_two_dimensions_steps_no_slices() {
+        let load = VectorTile::new(&[(N, 2), (K, 2)], N, 4).unwrap();
+        load.width_along_slices(N, 16, "a test");
+    }
+
+    /// A run along another dimension than the slices' would read across them.
+    #[test]
+    #[should_panic(expected = "loads along")]
+    fn a_run_across_the_slices_steps_none_of_them() {
+        VectorTile::run(K, 4).width_along_slices(N, 16, "a test");
+    }
+
+    /// A slice that ends inside a load would share it with the next slice.
+    #[test]
+    #[should_panic(expected = "no whole number")]
+    fn a_slice_ending_inside_a_load_is_not_stepped() {
+        VectorTile::run(N, 4).width_along_slices(N, 6, "a test");
     }
 
     /// A buffer stored in no tiles counts its loads with the last dimension fastest, as it always has:
@@ -796,24 +917,51 @@ mod tests {
         tile.along_one_dimension("the fragment load");
     }
 
-    /// Read in loads, a plain buffer's innermost axis counts lines and nothing else moves; an
-    /// NVFP4 buffer's word, its second word along `K` and its second column are each one load's
-    /// whole, wherever the level-major order puts them, and a batch axis ahead is untouched.
+    /// Read in loads, a plain buffer's innermost axis counts lines and nothing else moves.
     #[test]
-    fn a_load_covers_the_innermost_axis_or_the_stored_tiles_it_takes() {
+    fn a_load_covers_the_innermost_axis_of_a_plain_buffer() {
         let run = VectorTile::run(N, 4);
-        assert_eq!(run.parts(&[], &[K, N], 2), vec![1, 4]);
+        assert_eq!(run.parts(&[], &Projection::direct(&[K, N])), vec![1, 4]);
+    }
 
-        // `[m, k]` stored as a word of 8 along `K`, 2 words along `K` by 2 rows, then 4 by 4:
-        // `[M, K, M, K, M, K, K]` level-major, the word the last axis.
-        const M: Dimension = Dimension(2);
+    const NVFP4_M: Dimension = Dimension(2);
+
+    /// `[m, k]` stored as a word of 8 along `K`, 2 words along `K` by 2 rows, then 4 by 4:
+    /// `[M, K, M, K, M, K, K]` level-major, the word the last axis. The stored tiles, their pieces
+    /// and a load of 32 values along `K`.
+    #[allow(clippy::type_complexity)]
+    fn nvfp4_load() -> ([(Dimension, usize); 5], [(Dimension, usize); 7], VectorTile) {
+        const M: Dimension = NVFP4_M;
         let stored = [(K, 8), (K, 2), (M, 2), (K, 4), (M, 4)];
-        let labels = [M, K, M, K, M, K, K];
+        let pieces = [(M, 0), (K, 0), (M, 1), (K, 1), (M, 2), (K, 2), (K, 3)];
         let load = VectorTile::new(&stored, K, 32).unwrap();
-        assert_eq!(load.extents(), &[(K, 16), (M, 2)]);
-        assert_eq!(load.parts(&stored, &labels, 7), vec![1, 1, 1, 1, 2, 2, 8]);
+        (stored, pieces, load)
+    }
+
+    #[test]
+    fn a_load_of_stored_tiles_takes_whole_tiles() {
+        let (_, _, load) = nvfp4_load();
+        assert_eq!(load.extents(), &[(K, 16), (NVFP4_M, 2)]);
+    }
+
+    /// An NVFP4 buffer's word, its second word along `K` and its second column are each one
+    /// load's whole, wherever the level-major order puts them.
+    #[test]
+    fn a_load_covers_the_stored_tiles_it_takes() {
+        let (stored, pieces, load) = nvfp4_load();
         assert_eq!(
-            load.parts(&stored, &labels, 8),
+            load.parts(&stored, &Projection::tiled(&[NVFP4_M, K], &pieces)),
+            vec![1, 1, 1, 1, 2, 2, 8]
+        );
+    }
+
+    #[test]
+    fn a_load_leaves_a_batch_axis_ahead_of_stored_tiles_untouched() {
+        const B: Dimension = Dimension(3);
+        let (stored, pieces, load) = nvfp4_load();
+        let batched = [&[(B, 0)][..], &pieces].concat();
+        assert_eq!(
+            load.parts(&stored, &Projection::tiled(&[B, NVFP4_M, K], &batched)),
             vec![1, 1, 1, 1, 1, 2, 2, 8]
         );
     }
@@ -824,12 +972,20 @@ mod tests {
     #[test]
     fn the_stated_tiles_have_their_stated_extents() {
         const M: Dimension = Dimension(2);
+        const B: Dimension = Dimension(3);
         let stored = [(K, 8), (K, 2), (M, 2), (K, 4), (M, 4)];
-        let labels = [M, K, M, K, M, K, K];
+        let pieces = [(M, 0), (K, 0), (M, 1), (K, 1), (M, 2), (K, 2), (K, 3)];
         let tiled = [Some(4), Some(4), Some(2), Some(2), Some(8)];
         let expected: Vec<_> = [None, None].into_iter().chain(tiled).collect();
-        assert_eq!(VectorTile::stated_extents(&stored, &labels, 7), expected);
-        let batched: Vec<_> = [None].into_iter().chain(expected).collect();
-        assert_eq!(VectorTile::stated_extents(&stored, &labels, 8), batched);
+        assert_eq!(
+            VectorTile::stated_extents(&stored, &Projection::tiled(&[M, K], &pieces)),
+            expected
+        );
+        let pieces = [&[(B, 0)][..], &pieces].concat();
+        let expected: Vec<_> = [None].into_iter().chain(expected).collect();
+        assert_eq!(
+            VectorTile::stated_extents(&stored, &Projection::tiled(&[B, M, K], &pieces)),
+            expected
+        );
     }
 }

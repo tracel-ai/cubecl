@@ -5,14 +5,14 @@ use crate::{Dimension, DimensionMap};
 /// One dimension's size: `Static` is comptime, `Dynamic` is resolved in-kernel from the tensor
 /// shape.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Extent {
+pub enum Extent {
     Static(usize),
     Dynamic,
 }
 
 impl Extent {
     /// The comptime size; panics on `Dynamic`.
-    pub(crate) fn get(self) -> usize {
+    pub fn get(self) -> usize {
         match self {
             Extent::Static(n) => n,
             Extent::Dynamic => {
@@ -21,13 +21,13 @@ impl Extent {
         }
     }
 
-    pub(crate) fn is_dynamic(self) -> bool {
+    pub fn is_dynamic(self) -> bool {
         matches!(self, Extent::Dynamic)
     }
 
     /// The extent two spaces sharing a dimension broadcast to when they are
     /// [`merge`](crate::Space::merge)d.
-    pub(crate) fn broadcast(self, other: Extent) -> Extent {
+    pub fn broadcast(self, other: Extent) -> Extent {
         match (self, other) {
             (Extent::Static(1), b) => b,
             (a, Extent::Static(1)) => a,
@@ -45,12 +45,6 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub(crate) fn new(extents: &[(Dimension, Extent)]) -> Self {
-        Shape {
-            extents: DimensionMap::new(extents),
-        }
-    }
-
     pub fn rank(&self) -> usize {
         self.extents.len()
     }
@@ -71,10 +65,6 @@ impl Shape {
         self.extents.dimensions()
     }
 
-    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
-        self.extents.get(dimension)
-    }
-
     /// The dimension's comptime size; panics on a dynamic dimension.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.extent_raw(dimension).get()
@@ -86,6 +76,18 @@ impl Shape {
 
     pub fn is_dynamic(&self, dimension: Dimension) -> bool {
         self.extent_raw(dimension).is_dynamic()
+    }
+}
+
+impl Shape {
+    pub(crate) fn new(extents: &[(Dimension, Extent)]) -> Self {
+        Shape {
+            extents: DimensionMap::new(extents),
+        }
+    }
+
+    pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
+        self.extents.get(dimension)
     }
 
     /// Every dimension is [`Static`](Extent::Static), so a walk over it is fully comptime.

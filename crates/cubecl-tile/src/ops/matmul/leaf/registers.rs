@@ -1,112 +1,73 @@
 //! The `mr × nr` register block: seed it from the accumulator, contract into it, commit it back.
 
 use cubecl::prelude::*;
+use cubecl_std::tensor::layout::Coords2d;
 
 use crate::*;
+
+/// The `mr × nr` register block a unit contracts into.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegisterBlock {
+    /// The block's rows (`mr`), in rows.
+    pub mr: usize,
+    /// The block's columns (`nr`), in cells.
+    pub nr: usize,
+    /// The contracted values of a cell one step of the rhs brings, in values.
+    pub contracted_per_step: usize,
+    /// Whether the block's loops unroll.
+    pub unroll: bool,
+}
+
+/// The index of the cell at `row`, `col` of a block `col_count` cells wide, its rows laid one
+/// after the other.
+#[cube(harness)]
+pub fn block_cell(row: usize, col: usize, #[comptime] col_count: usize) -> usize {
+    row * col_count + col
+}
 
 /// `c += lhs · rhs` over the block, one line of the contraction at a time, each factor times its
 /// scales.
 #[cube]
-pub(crate) fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
     rhs: &MatrixView<'_, Vector<ER, RL>>,
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
     #[comptime] lw: usize,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] kc: usize,
-    #[comptime] unroll: bool,
     #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let RegisterBlock {
+        nr,
+        contracted_per_step,
+        unroll,
+        ..
+    } = block;
     comptime!(assert!(
         columns == 1 || along_k,
         "mm: a rhs load holds the runs of {columns} columns along the contraction, and this rhs \
          lines along the accumulator"
     ));
     let mut b = Array::<Vector<E, V>>::new(nr);
-    let width = comptime!(match along_k {
-        true => contracted_per_step,
-        false => lw,
-    });
-    let lines = kc / width;
-    let tail = kc % width;
+    let width = comptime!(if along_k { contracted_per_step } else { lw });
+    let LinePosition {
+        line: lines,
+        component: tail,
+    } = comptime!(LinePosition::of(kc, width));
     // Constant units let the backend merge an `mr`-row fan-out's repeated line reads into one.
     let fixed = along_k || (component_fanout && lw > 1) || lw == 1;
 
     #[unroll(unroll)]
     for line in 0..lines {
-        if along_k {
-            rank1_update::<E, EL, L, ER, V, RL>(
-                lhs,
-                lhs_scales,
-                rhs,
-                rhs_scales,
-                c,
-                &mut b,
-                0usize,
-                line as u32,
-                0usize,
-                comptime!(Some(0usize)),
-                contracted_per_step,
-                along_k,
-                columns,
-                mr,
-                nr,
-                unroll,
-                semiring,
-            );
-        } else if fixed {
-            #[unroll]
-            for unit in 0..lw {
-                rank1_update::<E, EL, L, ER, V, RL>(
-                    lhs,
-                    lhs_scales,
-                    rhs,
-                    rhs_scales,
-                    c,
-                    &mut b,
-                    line * lw + unit,
-                    line as u32,
-                    0usize,
-                    comptime!(Some(unit)),
-                    contracted_per_step,
-                    along_k,
-                    columns,
-                    mr,
-                    nr,
-                    unroll,
-                    semiring,
-                );
-            }
-        } else {
-            for unit in 0..lw {
-                rank1_update::<E, EL, L, ER, V, RL>(
-                    lhs,
-                    lhs_scales,
-                    rhs,
-                    rhs_scales,
-                    c,
-                    &mut b,
-                    line * lw + unit,
-                    line as u32,
-                    unit,
-                    comptime!(None),
-                    contracted_per_step,
-                    along_k,
-                    columns,
-                    mr,
-                    nr,
-                    unroll,
-                    semiring,
-                );
-            }
-        }
+        line_update::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, &mut b, line, lw, fixed, along_k, columns, block,
+            semiring,
+        );
     }
 
     // A partial last line, unrolled at comptime.
@@ -123,13 +84,52 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, R
             comptime!(lines) as u32,
             0usize,
             comptime!(Some(unit)),
-            contracted_per_step,
             along_k,
             columns,
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
+        );
+    }
+}
+
+/// The update of the block off whole line `line`: one step off it where the rhs lines along the
+/// contraction (`along_k`), one step for each of its units along the lhs's width otherwise.
+#[cube]
+fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    line: usize,
+    #[comptime] lw: usize,
+    #[comptime] fixed: bool,
+    #[comptime] along_k: bool,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    if along_k {
+        rank1_update::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            b,
+            0usize,
+            line as u32,
+            0usize,
+            comptime!(Some(0usize)),
+            along_k,
+            columns,
+            block,
+            semiring,
+        );
+    } else {
+        units_update::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, fixed, block, semiring,
         );
     }
 }
@@ -156,93 +156,286 @@ fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     k_line: u32,
     unit: usize,
     #[comptime] fixed: Option<usize>,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if along_k {
-        let cell = V::value();
-        comptime!(assert!(
-            cell == contracted_per_step || cell == 1,
-            "mm: a cell holds a run's {contracted_per_step} partials or their sum, not {cell} values"
-        ));
-        let summed = comptime!(cell == 1);
-        let scale_sum = comptime!(summed && semiring == Semiring::SumProd);
-        let mut a = Array::<Vector<E, L>>::new(mr);
-        #[unroll(unroll)]
-        for i in 0..mr {
-            let pos = (i as u32, k_line);
-            a[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
-        }
-        #[unroll(unroll)]
-        for g in 0..(nr / columns) {
-            let held = rhs.read((g as u32, k_line));
-            #[unroll]
-            for j in 0..columns {
-                let n = g * columns + j;
-                let pos = (n as u32, k_line);
-                // In `E`, so an integer operand doesn't round the scale or wrap.
-                let values = values_at::<E, ER, RL, L>(
-                    held,
-                    j * contracted_per_step,
-                    comptime!(Packing::Plain),
+        rank1_update_along_k::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, k_line, columns, block, semiring,
+        );
+    } else {
+        rank1_update_across_k::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, b, k, k_line, unit, fixed, block, semiring,
+        );
+    }
+}
+
+/// [`rank1_update`] of one line of each operand for the units of `line` along the lhs's
+/// width: each unit picked at comptime where `fixed`, at runtime otherwise.
+#[cube]
+fn units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    line: usize,
+    #[comptime] lw: usize,
+    #[comptime] fixed: bool,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    if fixed {
+        fixed_units_update::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, block, semiring,
+        );
+    } else {
+        dynamic_units_update::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, block, semiring,
+        );
+    }
+}
+
+/// [`units_update`] with each unit picked at comptime.
+#[cube]
+fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    line: usize,
+    #[comptime] lw: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    #[unroll]
+    for unit in 0..lw {
+        rank1_update_across_k::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            b,
+            line * lw + unit,
+            line as u32,
+            0usize,
+            comptime!(Some(unit)),
+            block,
+            semiring,
+        );
+    }
+}
+
+/// [`units_update`] with each unit picked at runtime.
+#[cube]
+fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    line: usize,
+    #[comptime] lw: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    for unit in 0..lw {
+        rank1_update_across_k::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            b,
+            line * lw + unit,
+            line as u32,
+            unit,
+            comptime!(None),
+            block,
+            semiring,
+        );
+    }
+}
+
+/// [`rank1_update`] of an rhs lined along the contraction.
+#[cube]
+fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    k_line: u32,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
+    let cell = V::value();
+    comptime!(assert!(
+        cell == contracted_per_step || cell == 1,
+        "mm: a cell holds a run's {contracted_per_step} partials or their sum, not {cell} values"
+    ));
+    let summed = comptime!(cell == 1);
+    let scale_sum = comptime!(summed && semiring == Semiring::SumProd);
+    let mut a = Array::<Vector<E, L>>::new(mr);
+    #[unroll(unroll)]
+    for i in 0..mr {
+        let pos = (i as u32, k_line);
+        a[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+    }
+    #[unroll(unroll)]
+    for g in 0..(nr / columns) {
+        let held = rhs.read((g as u32, k_line));
+        #[unroll]
+        for j in 0..columns {
+            let n = g * columns + j;
+            let pos = (n as u32, k_line);
+            // In `E`, so an integer operand doesn't round the scale or wrap.
+            let values =
+                values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
+            let values = scaled_where::<E, L>(values, rhs_scales, pos, !scale_sum);
+            #[unroll(unroll)]
+            for i in 0..mr {
+                let at = block_cell(i, n, nr);
+                c[at] = run_step::<E, L, V>(
+                    c[at],
+                    a[i],
+                    values,
+                    rhs_scales,
+                    pos,
+                    contracted_per_step,
+                    summed,
+                    scale_sum,
+                    semiring,
                 );
-                let values = if scale_sum {
-                    values
-                } else {
-                    rhs_scales.apply::<E, L>(values, pos)
-                };
-                #[unroll(unroll)]
-                for i in 0..mr {
-                    let at = i * nr + n;
-                    if summed {
-                        let mut sum =
-                            Vector::<E, V>::cast_from(Monoid::identity::<E>(semiring.add()));
-                        #[unroll]
-                        for v in 0..contracted_per_step {
-                            sum = semiring.step::<Vector<E, V>>(
-                                Vector::<E, V>::cast_from(a[i].extract(v)),
-                                Vector::<E, V>::cast_from(values.extract(v)),
-                                sum,
-                            );
-                        }
-                        if scale_sum {
-                            sum = rhs_scales.apply::<E, V>(sum, pos);
-                        }
-                        c[at] = semiring.add().combine::<Vector<E, V>>(c[at], sum);
-                    } else {
-                        c[at] = semiring.step::<Vector<E, V>>(
-                            Vector::<E, V>::cast_from(a[i]),
-                            Vector::<E, V>::cast_from(values),
-                            c[at],
-                        );
-                    }
-                }
             }
         }
+    }
+}
+
+/// `values` under `scales` at `pos` where `scaled`, as they are otherwise.
+#[cube]
+fn scaled_where<E: Numeric, W: Size>(
+    values: Vector<E, W>,
+    scales: &FactorReader,
+    pos: Coords2d,
+    #[comptime] scaled: bool,
+) -> Vector<E, W> {
+    if scaled {
+        scales.apply::<E, W>(values, pos)
     } else {
+        values
+    }
+}
+
+/// `cell` after one step of the run `a · values`: their sum combined in, under the rhs's scale
+/// where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
+#[cube]
+fn run_step<E: Numeric, L: Size, V: Size>(
+    cell: Vector<E, V>,
+    a: Vector<E, L>,
+    values: Vector<E, L>,
+    rhs_scales: &FactorReader,
+    pos: Coords2d,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] summed: bool,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+) -> Vector<E, V> {
+    if summed {
+        summed_run_step::<E, L, V>(
+            cell,
+            a,
+            values,
+            rhs_scales,
+            pos,
+            contracted_per_step,
+            scale_sum,
+            semiring,
+        )
+    } else {
+        semiring.step::<Vector<E, V>>(
+            Vector::<E, V>::cast_from(a),
+            Vector::<E, V>::cast_from(values),
+            cell,
+        )
+    }
+}
+
+/// [`run_step`] into a cell that takes the run's sum.
+#[cube]
+fn summed_run_step<E: Numeric, L: Size, V: Size>(
+    cell: Vector<E, V>,
+    a: Vector<E, L>,
+    values: Vector<E, L>,
+    rhs_scales: &FactorReader,
+    pos: Coords2d,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+) -> Vector<E, V> {
+    let mut sum = Vector::<E, V>::cast_from(Monoid::identity::<E>(semiring.add()));
+    #[unroll]
+    for v in 0..contracted_per_step {
+        sum = semiring.step::<Vector<E, V>>(
+            Vector::<E, V>::cast_from(a.extract(v)),
+            Vector::<E, V>::cast_from(values.extract(v)),
+            sum,
+        );
+    }
+    let sum = scaled_where::<E, V>(sum, rhs_scales, pos, scale_sum);
+    semiring.add().combine::<Vector<E, V>>(cell, sum)
+}
+
+/// [`rank1_update`] of an rhs lined along the accumulator: the `k`-th value of each lhs line,
+/// `fixed` at comptime or `unit` at runtime, times the rhs's `k`-th row.
+#[cube]
+fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    k: usize,
+    k_line: u32,
+    unit: usize,
+    #[comptime] fixed: Option<usize>,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    let RegisterBlock { mr, nr, unroll, .. } = block;
+    #[unroll(unroll)]
+    for n in 0..nr {
+        let pos = (k as u32, n as u32);
+        b[n] = rhs_scales.apply::<E, V>(Vector::<E, V>::cast_from(rhs.read(pos)), pos);
+    }
+    #[unroll(unroll)]
+    for i in 0..mr {
+        let pos = (i as u32, k_line);
+        let line = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+        let a = match fixed {
+            Some(fixed) => Vector::<E, V>::cast_from(line.extract(fixed)),
+            None => Vector::<E, V>::cast_from(line.extract_dynamic(unit)),
+        };
         #[unroll(unroll)]
         for n in 0..nr {
-            let pos = (k as u32, n as u32);
-            b[n] = rhs_scales.apply::<E, V>(Vector::<E, V>::cast_from(rhs.read(pos)), pos);
-        }
-        #[unroll(unroll)]
-        for i in 0..mr {
-            let pos = (i as u32, k_line);
-            let line = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
-            let a = match fixed {
-                Some(fixed) => Vector::<E, V>::cast_from(line.extract(fixed)),
-                None => Vector::<E, V>::cast_from(line.extract_dynamic(unit)),
-            };
-            #[unroll(unroll)]
-            for n in 0..nr {
-                // A single fma; `+= a * b` would lower to a mul and a dependent add.
-                c[i * nr + n] = semiring.step::<Vector<E, V>>(a, b[n], c[i * nr + n]);
-            }
+            // A single fma; `+= a * b` would lower to a mul and a dependent add.
+            c[block_cell(i, n, nr)] =
+                semiring.step::<Vector<E, V>>(a, b[n], c[block_cell(i, n, nr)]);
         }
     }
 }
@@ -257,28 +450,31 @@ fn assert_spread(contracted_per_step: usize, spread: usize, accumulator_width: u
     assert!(
         spread == 1 || accumulator_width == 1,
         "{who}: a spread block scatters one unit per sink cell, so the accumulator must be \
-         contracted_per_step scalar (it is {accumulator_width} wide)"
+         scalar (it is {accumulator_width} wide)"
     );
 }
 
 /// Whether a spread block's units must be bounds-checked against the sink's `cols`.
-pub(crate) fn spread_guard(spread: usize, cols: usize) -> bool {
+pub fn spread_guard(spread: usize, cols: usize) -> bool {
     spread > 1 && !cols.is_multiple_of(spread)
 }
 
 /// Seed the `mr × nr` register block from the accumulator. Summed partials seed unit 0 and start
 /// the rest at the identity; at `spread > 1` each block column gathers `spread` sink cells.
 #[cube]
-pub(crate) fn seed<E: Numeric, V: Size, A: Size>(
+pub fn seed<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] spread: usize,
     #[comptime] accumulator_width: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] cols: usize,
-    #[comptime] unroll: bool,
 ) -> Array<Vector<E, V>> {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     comptime!(assert_spread(
         contracted_per_step,
         spread,
@@ -292,51 +488,98 @@ pub(crate) fn seed<E: Numeric, V: Size, A: Size>(
     for i in 0..mr {
         #[unroll(unroll)]
         for n in 0..nr {
-            if spread > 1 {
-                let base = (n as u32).times(comptime!(spread as u32));
-                let mut units = Vector::<E, V>::cast_from(Monoid::identity::<E>(monoid));
-                #[unroll]
-                for l in 0..spread {
-                    let col = base.plus(comptime!(l as u32));
-                    let live = if guard {
-                        col < comptime!(cols as u32)
-                    } else {
-                        true.runtime()
-                    };
-                    if live {
-                        units.insert(l, acc.seed((i as u32, col)).extract(0usize));
-                    }
-                }
-                c[i * nr + n] = units;
+            let units = if spread > 1 {
+                spread_seed::<E, V, A>(acc, i, n, spread, guard, cols, monoid)
             } else {
-                let cell = acc.seed((i as u32, n as u32));
-                if contracted_per_step > 1 {
-                    let mut units = Vector::<E, V>::cast_from(Monoid::identity::<E>(monoid));
-                    units.insert(0usize, cell.extract(0usize));
-                    c[i * nr + n] = units;
-                } else {
-                    c[i * nr + n] = Vector::<E, V>::cast_from(cell);
-                }
-            }
+                cell_seed::<E, V, A>(acc, i, n, contracted_per_step, monoid)
+            };
+            c[block_cell(i, n, nr)] = units;
         }
     }
     c
 }
 
+/// Whether the sink column `col` is one to read or write: every column unless `guard`, then those
+/// inside the sink's `cols`.
+#[cube(harness)]
+fn live_column(col: u32, #[comptime] guard: bool, #[comptime] cols: usize) -> bool {
+    if guard {
+        col < comptime!(cols as u32)
+    } else {
+        true.runtime()
+    }
+}
+
+/// The block cell at row `i`, column `n` seeded from the `spread` sink cells it gathers.
+#[cube]
+fn spread_seed<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    i: usize,
+    n: usize,
+    #[comptime] spread: usize,
+    #[comptime] guard: bool,
+    #[comptime] cols: usize,
+    #[comptime] monoid: Monoid,
+) -> Vector<E, V> {
+    let base = (n as u32).times(comptime!(spread as u32));
+    let mut units = Vector::<E, V>::cast_from(Monoid::identity::<E>(monoid));
+    #[unroll]
+    for l in 0..spread {
+        let col = base.plus(comptime!(l as u32));
+        let live = live_column(col, guard, cols);
+        if live {
+            units.insert(l, acc.seed((i as u32, col)).extract(0usize));
+        }
+    }
+    units
+}
+
+/// The block cell at row `i`, column `n` seeded from its one sink cell: into its first unit, the
+/// rest at the identity, where it holds summed partials.
+#[cube]
+fn cell_seed<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    i: usize,
+    n: usize,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] monoid: Monoid,
+) -> Vector<E, V> {
+    let cell = acc.seed((i as u32, n as u32));
+    if contracted_per_step > 1 {
+        partials_seed::<E, V, A>(cell, monoid)
+    } else {
+        Vector::<E, V>::cast_from(cell)
+    }
+}
+
+/// Summed partials seeded from `cell`: its value in the first unit, the identity in the rest.
+#[cube]
+fn partials_seed<E: Numeric, V: Size, A: Size>(
+    cell: Vector<E, A>,
+    #[comptime] monoid: Monoid,
+) -> Vector<E, V> {
+    let mut units = Vector::<E, V>::cast_from(Monoid::identity::<E>(monoid));
+    units.insert(0usize, cell.extract(0usize));
+    units
+}
+
 /// Commit the block back through the accumulator, collapsing summed partials or scattering
 /// spread units.
 #[cube]
-pub(crate) fn commit<E: Numeric, V: Size, A: Size>(
+pub fn commit<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
     c: Array<Vector<E, V>>,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] spread: usize,
     #[comptime] accumulator_width: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] cols: usize,
-    #[comptime] unroll: bool,
 ) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     comptime!(assert_spread(
         contracted_per_step,
         spread,
@@ -356,27 +599,85 @@ pub(crate) fn commit<E: Numeric, V: Size, A: Size>(
     for i in 0..mr {
         #[unroll(unroll)]
         for n in 0..nr {
-            let cell = c[i * nr + n];
+            let cell = c[block_cell(i, n, nr)];
             if spread > 1 {
-                let base = (n as u32).times(comptime!(spread as u32));
-                #[unroll]
-                for l in 0..spread {
-                    let col = base.plus(comptime!(l as u32));
-                    let live = if guard {
-                        col < comptime!(cols as u32)
-                    } else {
-                        true.runtime()
-                    };
-                    if live {
-                        acc.commit((i as u32, col), Vector::<E, A>::cast_from(cell.extract(l)));
-                    }
-                }
-            } else if contracted_per_step > 1 {
-                let total = Monoid::reduce::<E, V>(cell, contracted_per_step, monoid);
-                acc.commit((i as u32, n as u32), Vector::<E, A>::cast_from(total));
+                spread_commit::<E, V, A>(acc, cell, i, n, spread, guard, cols);
             } else {
-                acc.commit((i as u32, n as u32), Vector::<E, A>::cast_from(cell));
+                cell_commit::<E, V, A>(acc, cell, i, n, contracted_per_step, monoid);
             }
         }
+    }
+}
+
+/// The block cell at row `i`, column `n` scattered across the `spread` sink cells it gathered.
+#[cube]
+fn spread_commit<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    cell: Vector<E, V>,
+    i: usize,
+    n: usize,
+    #[comptime] spread: usize,
+    #[comptime] guard: bool,
+    #[comptime] cols: usize,
+) {
+    let base = (n as u32).times(comptime!(spread as u32));
+    #[unroll]
+    for l in 0..spread {
+        let col = base.plus(comptime!(l as u32));
+        let live = live_column(col, guard, cols);
+        if live {
+            acc.commit((i as u32, col), Vector::<E, A>::cast_from(cell.extract(l)));
+        }
+    }
+}
+
+/// The block cell at row `i`, column `n` committed to its one sink cell, its summed partials
+/// collapsed first.
+#[cube]
+fn cell_commit<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    cell: Vector<E, V>,
+    i: usize,
+    n: usize,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] monoid: Monoid,
+) {
+    let value = if contracted_per_step > 1 {
+        Vector::<E, A>::cast_from(Monoid::reduce::<E, V>(cell, contracted_per_step, monoid))
+    } else {
+        Vector::<E, A>::cast_from(cell)
+    };
+    acc.commit((i as u32, n as u32), value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn the_first_cell_lies_at_zero() {
+        assert_eq!(block_cell::harness::<TestRuntime>(0, 0, 4), 0);
+    }
+
+    #[test]
+    fn a_cell_lies_after_the_rows_before_it() {
+        assert_eq!(block_cell::harness::<TestRuntime>(2, 3, 4), 11);
+    }
+
+    #[test]
+    fn an_unguarded_column_is_live_past_the_sink() {
+        assert!(live_column::harness::<TestRuntime>(9, false, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_inside_the_sink_is_live() {
+        assert!(live_column::harness::<TestRuntime>(7, true, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_at_the_sink_edge_is_not_live() {
+        assert!(!live_column::harness::<TestRuntime>(8, true, 8));
     }
 }
