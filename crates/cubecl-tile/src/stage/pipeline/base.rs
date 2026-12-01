@@ -50,6 +50,10 @@ impl<T: CubeType> Stages<T> {
     }
 
     /// Slot `index`, known at comptime.
+    ///
+    /// # Assumptions
+    ///
+    /// `index` is below the ring's depth.
     pub fn slot_mut(&mut self, #[comptime] index: usize) -> &mut Slot<T> {
         self.slots.index_mut(index)
     }
@@ -72,6 +76,10 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     }
 
     /// Fill slot `slot` from `region`'s window: one step of a [`Fill`](Role::Fill) plane's walk.
+    ///
+    /// # Assumptions
+    ///
+    /// `slot` is below the ring's depth.
     pub fn fill(&mut self, #[comptime] slot: usize, region: &Region) {
         let sources = self.sources.clone();
         self.slot_mut(slot)
@@ -548,13 +556,13 @@ fn register_fetched_shape(this: &Tile, src: &Tile) -> comptime_type!((usize, usi
 
 /// [`register_fetched_shape`] of a straight fetch of `scalars` values in `width`-wide lines.
 fn straight_fetched_shape(scalars: Option<usize>, width: usize) -> (usize, usize, usize) {
-    let scalars = scalars.expect("Stages: a register-staged fill has a known share");
+    let scalars = scalars.expect("Stages: a register-staged fill should have a known share");
     (width, scalars / width, 1)
 }
 
 /// [`register_fetched_shape`] of a fetch by blocks of `lines` lines `width` wide.
 fn transposed_fetched_shape(lines: Option<(usize, usize)>) -> (usize, usize, usize) {
-    let (lines, width) = lines.expect("Stages: a register-staged fill has a known share");
+    let (lines, width) = lines.expect("Stages: a register-staged fill should have a known share");
     (width, lines, 1)
 }
 
@@ -565,7 +573,7 @@ fn decoded_fetched_shape(
     width: usize,
     per_load: usize,
 ) -> (usize, usize, usize) {
-    let turns = turns.expect("Stages: a register-staged fill has a known share");
+    let turns = turns.expect("Stages: a register-staged fill should have a known share");
     (width, turns, turns * per_load)
 }
 

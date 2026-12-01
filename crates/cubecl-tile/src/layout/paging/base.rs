@@ -17,9 +17,17 @@ impl Paging {
     /// The paging of a pool of `shape`, its pages along the axis `sequence` labels and their
     /// positions along the one `position` labels, a page its extent there.
     ///
+    /// # Assumptions
+    ///
+    /// `shape` holds an extent for every physical axis of `projection`.
+    ///
     /// # Errors
     ///
     /// What [`validate`](Self::validate) refuses, and a pool of no pages.
+    ///
+    /// # Panics
+    ///
+    /// Where `shape` breaks that Assumption.
     pub fn of_pool(
         sequence: Dimension,
         position: Dimension,

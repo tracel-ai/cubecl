@@ -43,10 +43,19 @@ impl Projection {
     /// Merges the dimensions in `merged`, outermost first, each with its extent, into one dimension
     /// `into`: `flattened(P, &[(OH, oh), (OW, ow)])` gives `P = oh_index * ow + ow_index`. On an
     /// operand whose axes are each one dimension, each flattened axis becomes a stored piece of
-    /// `into`, sized by the buffer, whose shape must match `merged`. On a gathered operand each term
-    /// on a flattened dimension reads that
-    /// dimension's digit of `into`. Call it with the same `merged` on every operand that has the
-    /// flattened dimensions.
+    /// `into`, sized by the buffer. On a gathered operand each term on a flattened dimension reads
+    /// that dimension's digit of `into`. Call it with the same `merged` on every operand that has
+    /// the flattened dimensions.
+    ///
+    /// # Assumptions
+    ///
+    /// - `merged` names two or more of this operand's dimensions, adjacent, each once, outermost
+    ///   first, and `into` names none of them.
+    /// - The operand is not storage-tiled, and its buffer's shape matches `merged`.
+    ///
+    /// # Panics
+    ///
+    /// Where `merged`, `into` or the operand breaks the first two Assumptions.
     pub fn flattened(&self, into: Dimension, merged: &[(Dimension, usize)]) -> Projection {
         assert!(
             merged.iter().all(|&(d, _)| self.dimensions.contains(&d)),
@@ -86,7 +95,15 @@ impl Projection {
     }
 
     /// This operand's scales' projection, one scale per `block`.
-    /// `block` must partition its axis ([`disjoint`](PhysicalAxisMap::disjoint)); panics otherwise.
+    ///
+    /// # Assumptions
+    ///
+    /// `block` addresses an axis of the operand, which it partitions
+    /// ([`disjoint`](PhysicalAxisMap::disjoint)) with a dimension inside it.
+    ///
+    /// # Panics
+    ///
+    /// Where `block` breaks that Assumption.
     pub fn scales_per(&self, block: Dimension) -> Projection {
         let pa = self
             .physical
@@ -100,7 +117,7 @@ impl Projection {
         let at = terms
             .iter()
             .position(|term| term.dimension == block)
-            .unwrap();
+            .expect("the axis found above should hold a term of the block");
         assert!(
             map.composition() == Composition::Disjoint && at + 1 < terms.len(),
             "Projection::scales_per: {block:?} must partition its axis with a dimension inside it \
@@ -138,16 +155,25 @@ impl Projection {
         Projection::of_maps(dimensions, physical.iter().cloned().collect())
     }
 
+    /// How many physical axes the buffer has.
     pub fn physical_rank(&self) -> usize {
         self.physical.len()
     }
 
     /// `dimension`'s index in the logical order, which is the order a coordinate comes in.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand spans `dimension`.
+    ///
+    /// # Panics
+    ///
+    /// Where it does not.
     pub fn position(&self, dimension: Dimension) -> usize {
         self.dimensions
             .iter()
             .position(|&a| a == dimension)
-            .expect("Projection::position: dimension not spanned by this operand")
+            .expect("Projection::position: the operand should span the dimension")
     }
 
     /// `dimension`'s coefficient along physical axis `pa`, `0` when it does not address it.
@@ -245,7 +271,7 @@ impl Projection {
                         .iter()
                         .position(|&q| self.physical[q].addressed() == addressed),
                 }
-                .expect("collected above");
+                .expect("the dimension should have been collected above");
                 PhysicalAxisMap::piece_of(dimensions[at], map.piece())
             })
             .collect();
@@ -318,7 +344,9 @@ impl Projection {
         self.digit_dimensions()
             .iter()
             .position(|&d| d == dimension)
-            .expect("Projection::digit_start_index: no axis reads a digit of this dimension")
+            .expect(
+                "Projection::digit_start_index: some axis should read a digit of this dimension",
+            )
     }
 
     /// How physical axis `pa` carries `dimension`: the positions of its finer carriers, whose

@@ -16,6 +16,11 @@ use crate::*;
 /// The score is cut where its holder keeps it ([`DimensionSlices`]): a unit's register block holds
 /// whole slices of its own, and a plane's window of shared memory is the plane's, every unit of
 /// it keeping the state of every slice.
+///
+/// # Assumptions
+///
+/// Every unit of the holder calls each of its functions, in uniform control flow, and the caller
+/// meets the holder before what a function writes into shared memory is read.
 #[derive(CubeType)]
 pub struct OnlineSoftmax<E: Float> {
     m: Array<E>,
@@ -111,9 +116,8 @@ impl<E: Float> OnlineSoftmax<E> {
     /// `E::min_value()`; a slice whose every cell so far is masked holds zeros and a zero sum. A
     /// bias zero everywhere ([`Procedural::zero`]) is no bias: the max is then taken over the raw
     /// scores and scaled once a slice, and each cell's `exp(score · scale − max)` is one
-    /// multiply-add and one exponential, `score · scale` never stored. On a plane's window every
-    /// unit of the plane calls it, and the caller meets the plane before it and before the
-    /// probabilities are read.
+    /// multiply-add and one exponential, `score · scale` never stored. On a plane's window the
+    /// caller also meets the plane before it.
     pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
         let scale = scale * E::cast_from(score.carried_scales().whole());
         let unbiased = bias.is_zero();
@@ -131,10 +135,18 @@ impl<E: Float> OnlineSoftmax<E> {
     /// `plane` is this plane's region of the cube; the partitioning it was cut by says how many
     /// planes share its slices.
     ///
+    /// A slice every plane masked stays at zero.
+    ///
+    /// # Assumptions
+    ///
     /// Where planes split the dimension it is a meeting of the cube: every unit of every plane
     /// calls it, each holding its plane's state as a plane's window or fragments keep it, and it
-    /// meets the cube twice through shared memory. The planes' values are read in plane order, so
-    /// the merged sum is the same bits from run to run. A slice every plane masked stays at zero.
+    /// meets the cube twice through shared memory.
+    ///
+    /// # Guarantees
+    ///
+    /// The planes' values are read in plane order, so the merged sum is the same bits from run to
+    /// run.
     pub fn normalizer(&mut self, plane: &Region) -> Array<E> {
         let dimension = self.dimension;
         let planes = comptime!(planes_sharing_slices(&plane.path(), dimension));
@@ -166,8 +178,7 @@ impl<E: Float> OnlineSoftmax<E> {
     ///
     /// `score` is the tile the state was taken in from ([`along`](OnlineSoftmax::along)), which
     /// says which unit holds which row: each writes its own, one cell a row. A state every unit
-    /// holds whole is written by the plane's first unit. Every unit of the plane calls it, and the
-    /// caller meets the plane before the windows are read.
+    /// holds whole is written by the plane's first unit.
     pub fn store_rows(&self, score: &Tile, max: &mut Tile, sum: &mut Tile) {
         if comptime!(self.slots == SliceSlots::Every) {
             self.store_every_row(max, sum);
@@ -182,7 +193,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// cell was masked keeps the minimum value, which reads back as probabilities of zero.
     ///
     /// `score` is the tile the state was taken in from, which says which unit holds which slice,
-    /// as [`store_rows`](OnlineSoftmax::store_rows) reads it. Every unit of the holder calls it.
+    /// as [`store_rows`](OnlineSoftmax::store_rows) reads it.
     ///
     /// It reaches the IR as one `tile.logsumexp` op.
     pub fn store_logsumexp(&self, score: &Tile, logsumexp: &mut Tile) {

@@ -114,7 +114,7 @@ impl UnitShare {
     fn units_stated(count: Count, dimension: Dimension) -> usize {
         let plane_units = count
             .stated()
-            .expect("Level::new: a units level carries stated counts");
+            .expect("Level::new: a units level should carry stated counts");
         assert!(
             plane_units.is_power_of_two(),
             "UnitShare: {dimension:?} rides {plane_units} units, which is not a power of two, so its \
@@ -139,7 +139,12 @@ pub enum SplitShare {
 
 impl SplitShare {
     /// What one instance of an operand spanning `spanned` holds after `level` is distributed over
-    /// `space`. `space` must be the level's whole space, not the operand's projection.
+    /// `space`.
+    ///
+    /// # Assumptions
+    ///
+    /// `space` is the level's whole space, not the operand's projection, and `spanned` is a
+    /// subspace of it.
     pub fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
         match level.coverage() {
             Coverage::Walk => SplitShare::Whole,

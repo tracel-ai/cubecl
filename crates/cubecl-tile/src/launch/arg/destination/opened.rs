@@ -14,10 +14,14 @@ use crate::{Region, Tile, TileExpand};
 /// [`finish`](super::ServedDestination::finish), in the control flow of the level it was opened
 /// at. A total (see [`consume`](Self::consume)) is consumed by every unit of the owner in uniform
 /// control flow, and is valid only during the call, its memory being reused.
+///
+/// # Guarantees
+///
+/// Every implementation's [`consume`](Self::consume) uses no plane operation and no
+/// synchronization unless the routine says otherwise.
 #[cube]
 pub trait OpenedDestination: CubeType {
-    /// Consume the output tile at `at`. An implementation uses no plane operation and no
-    /// synchronization unless the routine says otherwise.
+    /// Consume the output tile at `at`.
     ///
     /// `sum` is a register sum, which may carry scales ([`Tile::scaled`]) that a draining reader
     /// applies and any other reader must, or a memory tile holding a finished total that

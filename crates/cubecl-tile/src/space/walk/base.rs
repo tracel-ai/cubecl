@@ -163,7 +163,10 @@ impl Walk {
     }
 
     /// This walk over the `steps` regions starting at flat step `base`.
-    /// The caller must keep `base + steps` within [`total`](Walk::total); nothing checks it.
+    ///
+    /// # Assumptions
+    ///
+    /// `base + steps` is within [`total`](Walk::total); nothing checks it.
     pub fn range(self, base: usize, steps: usize) -> Walk {
         intrinsic!(|_| self.with_range(base, steps))
     }

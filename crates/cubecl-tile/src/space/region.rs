@@ -73,6 +73,10 @@ impl Region {
     }
 
     /// The regions of `level` over this region's own box.
+    ///
+    /// # Assumptions
+    ///
+    /// `level` is finer than this region's own level.
     pub fn over(&self, #[comptime] level: &Level) -> Walk {
         Walk::of(&self.child(), level.clone(), self.clone())
     }

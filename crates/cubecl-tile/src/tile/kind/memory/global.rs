@@ -56,8 +56,17 @@ impl GlobalOperand {
     }
 
     /// An operand whose values are handed to `sink` instead of stored, under the stated geometry.
-    /// Under [`Accumulate`](Write::Accumulate) the buffer must hold zero; under
-    /// [`Exclusive`](Write::Exclusive), anything: the first turn replaces it.
+    /// Under [`Exclusive`](Write::Exclusive) the buffer may hold anything: the first turn
+    /// replaces it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `spec` states no packing: a sink is written at the width it states.
+    /// - Under [`Accumulate`](Write::Accumulate), the buffer holds zero.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `spec` states a packing.
     pub fn sink<T: Numeric>(
         sink: ErasedTensor<T, WriteOnly>,
         geometry: RuntimeGeometry,
@@ -86,6 +95,14 @@ impl GlobalOperand {
     }
 
     /// An operand whose values come from `source` instead of memory, under the stated geometry.
+    ///
+    /// # Assumptions
+    ///
+    /// `spec` states no packing: a source is read at the width it states.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `spec` states a packing.
     pub fn source<T: Numeric>(
         source: ErasedTensor<T, ReadOnly>,
         geometry: RuntimeGeometry,

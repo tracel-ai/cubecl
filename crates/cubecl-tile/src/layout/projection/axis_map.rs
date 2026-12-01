@@ -16,7 +16,15 @@ pub enum Scale {
 }
 
 impl Scale {
-    /// The comptime coefficient; panics on `Dynamic`.
+    /// The comptime coefficient.
+    ///
+    /// # Assumptions
+    ///
+    /// The coefficient is `Static`.
+    ///
+    /// # Panics
+    ///
+    /// Where it is `Dynamic`.
     pub fn get(self) -> isize {
         match self {
             Scale::Static(n) => n,
@@ -55,7 +63,15 @@ pub enum Offset {
 }
 
 impl Offset {
-    /// The comptime offset; panics on `Dynamic`.
+    /// The comptime offset.
+    ///
+    /// # Assumptions
+    ///
+    /// The offset is `Static`.
+    ///
+    /// # Panics
+    ///
+    /// Where it is `Dynamic`.
     pub fn get(self) -> isize {
         match self {
             Offset::Static(n) => n,
@@ -210,6 +226,14 @@ impl DimensionTerm {
     /// The largest coordinate the term takes over a region `extent` long. For a digit this is
     /// its own `extent - 1`, an upper bound whatever extent and start the region has, since a
     /// window is never moved along a digit.
+    ///
+    /// # Assumptions
+    ///
+    /// A digit's extent is static.
+    ///
+    /// # Panics
+    ///
+    /// Where the term reads a digit whose extent is read off the buffer.
     pub fn largest_coordinate(&self, extent: usize) -> usize {
         match self.digit.map(|digit| digit.extent) {
             Some(Radix::Static(digits)) => digits - 1,
@@ -297,6 +321,17 @@ impl PhysicalAxisMap {
 
     /// This physical axis partitioned by several logical ones, coarsest first:
     /// `disjoint(&[(KB, 32), (KI, 1)])` is `k = kb * 32 + ki`.
+    ///
+    /// # Assumptions
+    ///
+    /// The terms partition the axis: each coefficient is at least the span of every finer term,
+    /// so no two positions land on one cell. Nothing checks it, and an operand addressed through a
+    /// false claim skips the check that it is addressable
+    /// ([`Projection::is_addressable`](crate::Projection::is_addressable)).
+    ///
+    /// # Panics
+    ///
+    /// As [`affine`](Self::affine).
     pub fn disjoint(terms: &[(Dimension, usize)]) -> Self {
         let mut map = Self::affine(terms);
         map.composition = Composition::Disjoint;
@@ -304,13 +339,19 @@ impl PhysicalAxisMap {
     }
 
     /// An affine combination, e.g. `affine(&[(Oh, stride), (Rh, dilation)])`.
+    ///
+    /// # Panics
+    ///
+    /// As [`scaled`](Self::scaled).
     pub fn affine(terms: &[(Dimension, usize)]) -> Self {
         let terms: SmallVec<[(Dimension, Scale); MAX_RANK]> = terms
             .iter()
             .map(|&(dimension, scale)| {
                 (
                     dimension,
-                    Scale::Static(isize::try_from(scale).expect("a coefficient fits an isize")),
+                    Scale::Static(
+                        isize::try_from(scale).expect("a coefficient should fit an isize"),
+                    ),
                 )
             })
             .collect();
@@ -318,6 +359,14 @@ impl PhysicalAxisMap {
     }
 
     /// [`affine`](Self::affine) over explicit [`Scale`]s, for runtime coefficients.
+    ///
+    /// # Assumptions
+    ///
+    /// Every coefficient is bounded above zero.
+    ///
+    /// # Panics
+    ///
+    /// Where a coefficient breaks that Assumption.
     pub fn scaled(terms: &[(Dimension, Scale)]) -> Self {
         for &(dimension, scale) in terms {
             assert!(
@@ -350,6 +399,14 @@ impl PhysicalAxisMap {
     /// The same combination plus a signed constant or dynamic `offset`, added before any
     /// [`over`](Self::over). A partition shifted stays one cell a position, moved:
     /// `Composition::Translated`.
+    ///
+    /// # Assumptions
+    ///
+    /// The map is shifted once, before any [`over`](Self::over).
+    ///
+    /// # Panics
+    ///
+    /// Where it is shifted again or after a division.
     pub fn shifted(mut self, offset: impl Into<Offset>) -> Self {
         let offset = offset.into();
         assert!(
@@ -365,6 +422,15 @@ impl PhysicalAxisMap {
 
     /// The same combination divided by `divisor`, floored; a divisor every coefficient cancels
     /// is reduced away.
+    ///
+    /// # Assumptions
+    ///
+    /// The divisor is bounded above zero and stated once; a division other than by one reads no
+    /// negative coefficient and no digit.
+    ///
+    /// # Panics
+    ///
+    /// Where the divisor or the map breaks that Assumption.
     pub fn over(mut self, divisor: impl Into<Divisor>) -> Self {
         let divisor = divisor.into();
         assert!(
@@ -395,8 +461,15 @@ impl PhysicalAxisMap {
         self.offset
     }
 
-    /// `dimension`'s coefficient, `0` when it does not address this dimension. Panics if it is
-    /// dynamic.
+    /// `dimension`'s coefficient, `0` when it does not address this dimension.
+    ///
+    /// # Assumptions
+    ///
+    /// The coefficient is `Static`.
+    ///
+    /// # Panics
+    ///
+    /// Where it is `Dynamic`.
     pub fn scale(&self, dimension: Dimension) -> isize {
         self.terms
             .iter()

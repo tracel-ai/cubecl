@@ -27,8 +27,13 @@ pub enum DimensionSlicesKind {
 /// and written whole where the tile's holder keeps it: the verbs an op reducing or broadcasting
 /// along one dimension runs. The slices write through to the tile.
 ///
-/// `dimension` is the tile's innermost, the one its cells are contiguous along; any other is
-/// refused by name.
+/// # Assumptions
+///
+/// `dimension` is the tile's innermost, the one its cells are contiguous along.
+///
+/// # Panics
+///
+/// As the kernel expands, naming the dimension, where `dimension` breaks that Assumption.
 #[derive(CubeType)]
 pub struct DimensionSlices {
     kind: DimensionSlicesKind,
@@ -426,12 +431,16 @@ pub struct Broadcast {
 }
 
 impl Broadcast {
-    /// How a tile over `space` reads one over `broadcast`, whose every dimension is one of
-    /// `space`'s at its extent, or one wide where `space` omits it.
+    /// How a tile over `space` reads one over `broadcast`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every dimension of `broadcast` is one of `space`'s at its extent, or one wide where `space`
+    /// omits it.
     ///
     /// # Panics
     ///
-    /// Where a dimension of `broadcast` is neither.
+    /// Where a dimension of `broadcast` breaks that Assumption.
     pub fn new(space: &Space, broadcast: &Space) -> Self {
         assert!(
             broadcast

@@ -534,8 +534,12 @@ impl TileTensorLaunch {
 
     /// These values read through their projection's runtime half: a value for each of its dynamic
     /// coefficients and divisors (`Scale::Dynamic`, `Divisor::Dynamic`), physical axis major, each
-    /// dimension's divisor last, and for each of its dynamic offsets (`Offset::Dynamic`). Only how
-    /// many there are is checked, as the kernel expands.
+    /// dimension's divisor last, and for each of its dynamic offsets (`Offset::Dynamic`).
+    ///
+    /// # Assumptions
+    ///
+    /// The lengths match the projection's dynamic terms; only that is checked, as the kernel
+    /// expands.
     pub fn runtime_map(mut self, coefficients: Vec<u32>, offsets: Vec<i32>) -> Self {
         self.runtime_map = (coefficients, offsets);
         self

@@ -192,8 +192,20 @@ impl Launcher {
         Arg::unbound(self, geometry)
     }
 
-    /// The widest line every operand can be served in along `dimension`, which must label each
-    /// operand's innermost axis.
+    /// The widest line every operand can be served in along `dimension`.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` labels each operand's innermost axis.
+    ///
+    /// # Guarantees
+    ///
+    /// One wherever an operand spans a dimension some tile of the launch reaches past the end of:
+    /// a masked access counts in lines and would clip a wider one wrongly.
+    ///
+    /// # Panics
+    ///
+    /// Where an operand breaks that Assumption.
     pub fn vector_size(
         &self,
         dimension: Dimension,
@@ -284,7 +296,7 @@ fn widest_vector_size(
         assert_eq!(
             dimensions.last(),
             Some(&dimension),
-            "Launcher::vector_size: dimension {dimension:?} must label each operand's innermost axis"
+            "Launcher::vector_size: dimension {dimension:?} should label each operand's innermost axis"
         );
     }
     let masked = operands

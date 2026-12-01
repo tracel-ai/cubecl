@@ -36,13 +36,15 @@ impl ElemAlignment {
     pub const ONE: Self = Self(Widths::Dividing(1));
 
     /// The alignment of a buffer of `shape` at `strides`, its axes taken in the order the buffer
-    /// steps them, whatever order the view names them in.
+    /// steps them, whatever order the view names them in. A width it admits is checked with
+    /// [`Geometry::serves`]: on the reordered geometry and labels for an untiled buffer, on the
+    /// original geometry and its physical-axis labels for a storage-tiled one.
     ///
-    /// Using this alignment to choose a binding's width assumes every axis can be reordered
-    /// independently. For an untiled binding with folded dimensions or fixed leading batch axes,
-    /// pass only the trailing axis labels to the binding's stride ordering. Check the width with
-    /// [`Geometry::serves`] on the returned geometry using the returned labels.
-    /// For storage-tiled buffers, check the original geometry with its physical-axis labels.
+    /// # Assumptions
+    ///
+    /// Every axis the alignment is read over can be reordered independently: an untiled binding
+    /// with folded dimensions or fixed leading batch axes reorders only its trailing labelled
+    /// axes.
     pub fn in_stride_order(shape: &[usize], strides: &[usize]) -> Self {
         let mut axes: Vec<(usize, usize)> =
             shape.iter().copied().zip(strides.iter().copied()).collect();
@@ -81,8 +83,12 @@ impl ElemAlignment {
     /// elements: the start's offset in elements, which every line's first element sits a whole
     /// number of lines past, so a width dividing it keeps each line on its own boundary. A start
     /// at no whole element is aligned to one; a view at its buffer's start, to any width.
+    ///
+    /// # Assumptions
+    ///
+    /// `element_bytes` is at least one, as every element type's size is.
     pub fn at_start(start_bytes: u64, element_bytes: usize) -> Self {
-        let element_bytes = element_bytes.max(1) as u64;
+        let element_bytes = element_bytes as u64;
         let divides = if start_bytes.is_multiple_of(element_bytes) {
             (start_bytes / element_bytes) as usize
         } else {

@@ -7,6 +7,11 @@ use crate::launch::arg::destination::DestinationLaunch;
 /// afterwards, at [`width`](Self::width): the caller binds the output only once it knows the
 /// kernel's spec.
 ///
+/// # Assumptions
+///
+/// The `sink` given to [`launch`](Self::launch) builds the operand from the
+/// [`Unbound`](crate::Unbound) it is handed, not from another spec.
+///
 /// # Guarantees
 ///
 /// [`launch`](Self::launch) hands the destination its lines [`width`](Self::width) wide, and

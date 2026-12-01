@@ -12,6 +12,19 @@ use crate::launch::arg::last_arrival;
 use crate::launch::arg::relay;
 
 /// A space with the levels that partition it, outermost first: what a kernel's loops iterate.
+///
+/// # Assumptions
+///
+/// - Each level is finer than the one before it.
+/// - At most one level distributes over a scope, but for cube levels riding different grid axes
+///   ([`Levels::cubes`](crate::Levels::cubes)); a cube's planes are dealt singly or in groups of
+///   one size.
+/// - A level spanning the launch is the outermost, beside no cube level, no filling plane and,
+///   for one dealing the launch's units, no plane level.
+///
+/// # Panics
+///
+/// [`new`](Self::new) panics where its levels break an Assumption.
 #[derive(CubeType, CubeLaunch, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Partitioning {
     space: Space,
@@ -46,6 +59,14 @@ impl Partitioning {
     }
 
     /// Level `i`, outermost first.
+    ///
+    /// # Assumptions
+    ///
+    /// The partitioning has more than `i` levels.
+    ///
+    /// # Panics
+    ///
+    /// Where `i` breaks that Assumption.
     pub fn level(&self, i: usize) -> Level {
         self.levels[i].clone()
     }
@@ -70,10 +91,8 @@ impl Partitioning {
 }
 
 impl Partitioning {
-    /// `space` cut by `levels`, outermost first. Panics where two levels distribute over one
-    /// scope: a scope's instances take one level's tiles. Cube levels are the exception where
-    /// they ride different dimensions of the grid ([`Levels::cubes`](crate::Levels::cubes)): a
-    /// cube takes one tile of each.
+    /// `space` cut by `levels`, outermost first: a scope's instances take one level's tiles, and a
+    /// cube one tile of each cube level riding its own grid axes.
     pub fn new(space: Space, levels: Vec<Level>) -> Self {
         let plane_levels: Vec<Coverage> = levels
             .iter()
@@ -119,10 +138,18 @@ impl Partitioning {
 
     /// Whether some level's tile reaches past the extent of `dimension` handed to it
     /// ([`Level::overhangs`]).
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is static in the space: only the concrete space knows a dynamic one's extent.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimension` breaks that Assumption.
     pub fn overhangs(&self, dimension: Dimension) -> bool {
         assert!(
             !self.space.is_dynamic(dimension),
-            "Partitioning::overhangs: dimension {dimension:?} is Dynamic; ask the concrete space"
+            "Partitioning::overhangs: dimension {dimension:?} should be static; ask the concrete space"
         );
         self.cuts()
             .any(|(level, space)| level.overhangs(&space, &space, dimension))

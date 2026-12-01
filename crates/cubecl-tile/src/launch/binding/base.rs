@@ -46,9 +46,12 @@ pub struct ArgData<'a> {
 ///
 /// # Assumptions
 ///
-/// The dimensions and batches it states ([`dimensions`](Arg::dimensions),
-/// [`batches`](Arg::batches)) or the projection it states ([`gathered`](Arg::gathered)) are
-/// dimensions of its launch's space.
+/// - The dimensions and batches it states ([`dimensions`](Arg::dimensions),
+///   [`batches`](Arg::batches)) or the projection it states ([`gathered`](Arg::gathered)) are
+///   dimensions of its launch's space.
+/// - A gathered operand states no batches.
+/// - A gathered operand whose reads overrun its buffer's tail states
+///   [`BoundaryPolicy::Every`]: nothing detects such an overrun.
 ///
 /// # Guarantees
 ///
@@ -67,8 +70,7 @@ impl<'a> Arg<'a, Unlabelled> {
         self.labelled()
     }
 
-    /// An explicit affine [`Projection`] for a gathered operand. Overruns past the buffer's tail
-    /// are not detected; a gather that overruns must state [`BoundaryPolicy::Every`].
+    /// An explicit affine [`Projection`] for a gathered operand.
     pub fn gathered(mut self, projection: Projection) -> Arg<'a, Labelled> {
         self.data.projection = Some(projection);
         self.labelled()
@@ -89,7 +91,8 @@ impl<'a> Arg<'a, Labelled> {
         self
     }
 
-    /// Serve the innermost dimension in `width`-wide lines; that dimension must be contiguous.
+    /// Serve the innermost dimension in `width`-wide lines: the build declines a width the
+    /// innermost dimension does not lie contiguous for.
     pub fn vectorize(mut self, width: usize) -> Self {
         self.data.width = width;
         self

@@ -111,6 +111,10 @@ impl Level {
     }
 
     /// The space one region of this level covers.
+    ///
+    /// # Assumptions
+    ///
+    /// `space` holds every dimension this level names.
     pub fn child(&self, space: &Space) -> Space {
         Space::from_extents(
             &space
@@ -529,7 +533,7 @@ impl Level {
             .into_iter()
             .filter(|a| !self.batches.contains(a))
             .position(|a| a == dimension)
-            .expect("the dimension is named and not a batch");
+            .expect("the dimension should be named and not a batch");
         Some(cube_axes[position])
     }
 
