@@ -139,7 +139,6 @@ fn distributing_planes(level: &Level, handed: &Space) -> usize {
 fn distributed_instances(level: &Level, handed: &Space) -> usize {
     level
         .dimensions()
-        .into_iter()
         .filter(|&dimension| level.distributes(dimension))
         .map(|dimension| {
             level.instances_along(handed, dimension).unwrap_or_else(|| {
@@ -579,7 +578,6 @@ fn walk_contraction(place: &Placement, lhs: &Space, depth: usize) -> Placement {
     // contracted in one step: only the dimension the walk steps through is named.
     let contracted: Vec<Dimension> = lhs_leaf
         .difference(&place.space)
-        .into_iter()
         .filter(|&dimension| lhs_leaf.extent(dimension) > 1)
         .collect();
     let [dimension] = contracted.as_slice() else {

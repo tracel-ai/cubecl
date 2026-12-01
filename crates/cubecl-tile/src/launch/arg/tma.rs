@@ -312,11 +312,7 @@ fn folded_term(
     #[comptime] divisor: u32,
 ) -> u32 {
     let value = position * scale;
-    let wrapped = if comptime!(modulus != 0) {
-        value % modulus
-    } else {
-        value
-    };
+    let wrapped = if modulus != 0 { value % modulus } else { value };
     wrapped / divisor
 }
 

@@ -481,11 +481,7 @@ impl Level {
             !self.cuts.contains(dimension),
             "Level: {dimension:?} is named twice; a level states each of its dimensions once"
         );
-        let mut cuts: Vec<_> = self
-            .dimensions()
-            .into_iter()
-            .map(|a| (a, self.cuts.get(a)))
-            .collect();
+        let mut cuts: Vec<_> = self.dimensions().map(|a| (a, self.cuts.get(a))).collect();
         cuts.push((dimension, cut));
         self.cuts = DimensionMap::new(&cuts);
     }
@@ -532,7 +528,6 @@ impl Level {
         let cube_axes = [CubeAxis::X, CubeAxis::Y, CubeAxis::Z];
         let position = self
             .dimensions()
-            .into_iter()
             .filter(|a| !self.batches.contains(a))
             .position(|a| a == dimension)
             .expect("the dimension should be named and not a batch");

@@ -3,7 +3,7 @@
 //! ([`UnitCube`]).
 
 use super::{CubeOrder, Level};
-use crate::{Dimension, Space};
+use crate::{Dimension, Shape, Space};
 
 /// The most cubes one grid axis takes on every device a launch may run on.
 const GRID_DIMENSION_CUBE_COUNT: usize = 65_535;
@@ -29,7 +29,7 @@ const GRID_DIMENSION_CUBE_COUNT: usize = 65_535;
 pub struct PlaneOrder {
     /// Tiles one block holds along each dimension it names, in the order named; along a dimension
     /// it does not name, one. A Keyed Usage by dimension, and an Arrival Usage in the order named.
-    block: Space,
+    block: Shape,
     block_order: CubeOrder,
     /// The launch's `y`.
     planes_per_cube: usize,
@@ -48,7 +48,7 @@ impl PlaneOrder {
                 "PlaneOrder: a block holds no tile along {dimension:?}"
             );
         }
-        let block = Space::new(block);
+        let block = Space::new(block).shape().clone();
         let planes_per_cube = block.cells();
         Self {
             block,
@@ -183,7 +183,6 @@ impl PlaneOrder {
     fn blocks(&self, level: &Level, space: &Space) -> usize {
         level
             .dimensions()
-            .into_iter()
             .map(|dimension| {
                 level
                     .tiles(space, dimension)

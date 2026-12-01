@@ -468,7 +468,6 @@ impl Partitioning {
     fn cube_axes(level: &Level) -> Vec<CubeAxis> {
         level
             .dimensions()
-            .into_iter()
             .filter_map(|dimension| level.cube_axis(dimension))
             .collect()
     }

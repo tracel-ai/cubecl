@@ -1187,7 +1187,7 @@ pub fn within(
             this.window().extent.clone(),
             bound,
             comptime!(this.window().signed),
-            comptime!(boundaries.clone()),
+            boundaries.clone(),
         ),
         comptime!(cut_where_moved(moved)),
         start,
