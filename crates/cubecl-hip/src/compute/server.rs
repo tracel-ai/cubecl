@@ -955,7 +955,7 @@ fn scan_launch(stream: cubecl_hip_sys::hipStream_t, kernel_id: &KernelId, resour
             let path = std::path::Path::new(&dir).join(format!("{launch}_{index}.bin"));
             let _ = std::fs::write(path, &bytes);
         }
-        line += &format!(" {index}:{}:{hash:016x}:{nan16}:{status}", bytes.len());
+        line += &format!(" {index}:{}:{hash:016x}:{nan16}:{status}@{:?}", bytes.len(), resource.ptr);
     }
     std::eprintln!("{line}");
 }
