@@ -40,7 +40,7 @@ const NB: Dimension = Dimension(4);
 const NI: Dimension = Dimension(5);
 
 /// The register block every contraction here runs under.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// A packed operand copied into a plain one: the words unpack at the read, and nothing in the
 /// kernel, the spec or the launch mentions a scale.

@@ -34,7 +34,6 @@ pub fn launch_tiles(
     let named = comptime!(
         level
             .dimensions()
-            .into_iter()
             .map(|dimension| space.position(dimension))
             .collect::<Vec<_>>()
     );

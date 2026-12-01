@@ -25,7 +25,7 @@ const TAP: [Dimension; 3] = [Dimension(2), Dimension(3), Dimension(4)];
 
 /// The software instruction every leaf here runs under: a 16-cell budget, no edge split, no unit
 /// fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 const ROWS: usize = 2;
 const COLS: usize = 3;

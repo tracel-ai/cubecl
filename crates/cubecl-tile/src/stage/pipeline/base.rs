@@ -50,6 +50,14 @@ impl<T: CubeType> Stages<T> {
     }
 
     /// Slot `index`, known at comptime.
+    ///
+    /// # Assumptions
+    ///
+    /// `index` is below the ring's depth.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `index` breaks that Assumption.
     pub fn slot_mut(&mut self, #[comptime] index: usize) -> &mut Slot<T> {
         self.slots.index_mut(index)
     }
@@ -72,6 +80,14 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     }
 
     /// Fill slot `slot` from `region`'s window: one step of a [`Fill`](Role::Fill) plane's walk.
+    ///
+    /// # Assumptions
+    ///
+    /// `slot` is below the ring's depth.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `slot` breaks that Assumption.
     pub fn fill(&mut self, #[comptime] slot: usize, region: &Region) {
         let sources = self.sources.clone();
         self.slot_mut(slot)
@@ -548,13 +564,13 @@ fn register_fetched_shape(this: &Tile, src: &Tile) -> comptime_type!((usize, usi
 
 /// [`register_fetched_shape`] of a straight fetch of `scalars` values in `width`-wide lines.
 fn straight_fetched_shape(scalars: Option<usize>, width: usize) -> (usize, usize, usize) {
-    let scalars = scalars.expect("Stages: a register-staged fill has a known share");
+    let scalars = scalars.expect("Stages: a register-staged fill should have a known share");
     (width, scalars / width, 1)
 }
 
 /// [`register_fetched_shape`] of a fetch by blocks of `lines` lines `width` wide.
 fn transposed_fetched_shape(lines: Option<(usize, usize)>) -> (usize, usize, usize) {
-    let (lines, width) = lines.expect("Stages: a register-staged fill has a known share");
+    let (lines, width) = lines.expect("Stages: a register-staged fill should have a known share");
     (width, lines, 1)
 }
 
@@ -565,7 +581,7 @@ fn decoded_fetched_shape(
     width: usize,
     per_load: usize,
 ) -> (usize, usize, usize) {
-    let turns = turns.expect("Stages: a register-staged fill has a known share");
+    let turns = turns.expect("Stages: a register-staged fill should have a known share");
     (width, turns, turns * per_load)
 }
 
@@ -597,6 +613,38 @@ fn register_fetch_from<T: Numeric, W: Size>(
         Some(FetchedFill::Decoded) => this.fetch_decoded_from(src, lines, scales),
         Some(FetchedFill::Transposed) => register_fetch_blocks_from(this, src, lines),
         Some(FetchedFill::Straight) | None => this.fetch_from(src, lines),
+    }
+}
+
+/// [`register_fetch_from`] of `source` at `region` into `stage`, where the slot stages the
+/// operand.
+#[cube]
+fn register_fetch_staged<T: Numeric, W: Size>(
+    #[comptime] staged: bool,
+    stage: &Tile,
+    source: &Tile,
+    region: &Region,
+    lines: &mut Array<Vector<T, W>>,
+    scales: &mut Array<u32>,
+) {
+    if staged {
+        register_fetch_from(stage, &source.at(region), lines, scales);
+    }
+}
+
+/// [`register_store()`] of what [`register_fetch_staged()`] read of `source` at `region` into
+/// `stage`, where the slot stages the operand.
+#[cube]
+fn register_store_staged<T: Numeric, W: Size>(
+    #[comptime] staged: bool,
+    stage: &mut Tile,
+    source: &Tile,
+    region: &Region,
+    lines: &Array<Vector<T, W>>,
+    scales: &Array<u32>,
+) {
+    if staged {
+        register_store(stage, &source.at(region), lines, scales);
     }
 }
 
@@ -735,12 +783,23 @@ impl Stages<OperandPair> {
     ) {
         let staged = self.slots.index(slot);
         let operands = comptime!(staged.data().staged);
-        if operands.lhs() {
-            register_fetch_from(&staged.data().lhs, &sources.lhs.at(region), lhs, lhs_scales);
-        }
-        if operands.rhs() {
-            register_fetch_from(&staged.data().rhs, &sources.rhs.at(region), rhs, rhs_scales);
-        }
+        let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
+        register_fetch_staged(
+            lhs_staged,
+            &staged.data().lhs,
+            &sources.lhs,
+            region,
+            lhs,
+            lhs_scales,
+        );
+        register_fetch_staged(
+            rhs_staged,
+            &staged.data().rhs,
+            &sources.rhs,
+            region,
+            rhs,
+            rhs_scales,
+        );
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -759,22 +818,23 @@ impl Stages<OperandPair> {
     ) {
         let slot = self.slot_mut(slot);
         let operands = comptime!(slot.data().staged);
-        if operands.lhs() {
-            register_store(
-                &mut slot.data_mut().lhs,
-                &sources.lhs.at(region),
-                lhs,
-                lhs_scales,
-            );
-        }
-        if operands.rhs() {
-            register_store(
-                &mut slot.data_mut().rhs,
-                &sources.rhs.at(region),
-                rhs,
-                rhs_scales,
-            );
-        }
+        let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
+        register_store_staged(
+            lhs_staged,
+            &mut slot.data_mut().lhs,
+            &sources.lhs,
+            region,
+            lhs,
+            lhs_scales,
+        );
+        register_store_staged(
+            rhs_staged,
+            &mut slot.data_mut().rhs,
+            &sources.rhs,
+            region,
+            rhs,
+            rhs_scales,
+        );
     }
 
     /// Fill slot `slot` from `sources` at `region` through registers: every unit issues its

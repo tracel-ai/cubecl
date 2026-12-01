@@ -440,8 +440,8 @@ mod tests {
     #[should_panic(expected = "Levels::launch_units: [Dimension(2)] was taken whole")]
     fn a_level_spanning_the_launch_reopens_nothing() {
         let cube = UnitCube {
-            plane_width: 2,
-            planes: 1,
+            plane_unit_count: 2,
+            plane_count: 1,
         };
         stated(&[(K, 16)], &[&|s| s.every(PLANES, &[K])])
             .spanning_launch(&[K], LaunchSpan::Units(cube));

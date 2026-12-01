@@ -39,8 +39,11 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
         }
     }
 
-    /// The value at `pos`, untested: the reader proved it in bounds, so reading past them is out
-    /// of bounds, not masked.
+    /// The value at `pos`, untested.
+    ///
+    /// # Assumptions
+    ///
+    /// `pos` is in bounds, as the reader proved: reading past them is out of bounds, not masked.
     pub fn read_unchecked(&self, pos: C) -> T {
         self.view.read_unchecked(pos)
     }

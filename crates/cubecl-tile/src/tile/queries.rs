@@ -210,7 +210,8 @@ pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
 fn window_vector_size(d: &Memory, #[comptime] space: &Space) -> comptime_type!(usize) {
     let load = d.vector_tile(space);
     comptime!(
-        load.along_one_dimension("a reader asking Tile::vector_size")
+        load.as_stated()
+            .along_one_dimension("a reader asking Tile::vector_size")
             .1
     )
 }

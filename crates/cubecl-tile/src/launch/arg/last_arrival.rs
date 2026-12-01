@@ -191,7 +191,7 @@ fn arrival_slots_space(this: &Partitioning, dimensions: &[Dimension]) -> Partiti
          which the slots are counted along; put a dimension it cuts first"
     );
     let cube_box = level.child(this.space());
-    let Extent::Static(edge) = cube_box.extent_raw(stacked) else {
+    let Extent::Static(edge) = cube_box.shape().extent_raw(stacked) else {
         panic!(
             "LastArrival: the cube box's {stacked:?} extent is known only at launch; the slots \
              stack cube boxes along it, so the cube level cuts it by a stated tile"
@@ -203,7 +203,7 @@ fn arrival_slots_space(this: &Partitioning, dimensions: &[Dimension]) -> Partiti
             if dimension == stacked {
                 (dimension, Extent::Static(2 * runs * edge))
             } else {
-                (dimension, cube_box.extent_raw(dimension))
+                (dimension, cube_box.shape().extent_raw(dimension))
             }
         })
         .collect();

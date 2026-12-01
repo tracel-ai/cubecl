@@ -12,9 +12,12 @@ use crate::{Dimension, Space};
 /// bound at it, a stage the ring fills keeps it, a fragment loads the stage at it — so every
 /// requirement on an operand, from every component, narrows the same width.
 ///
-/// A requirement's elements lie along the operand's contiguous dimension, and a stretch starts at a
-/// multiple of its own length, since every tile is a regular cut of its parent: a width dividing
-/// the length never has a line cross the end of a stretch.
+/// # Assumptions
+///
+/// A requirement's elements lie along the operand's contiguous dimension, and an
+/// [`Access`](Self::Access) stretch starts at a multiple of its own length, as every tile is a
+/// regular cut of its parent: a width dividing the length then never has a line cross the end of
+/// a stretch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorRequirement<O> {
     /// A component reads or writes `operand`'s tiles in stretches of `elements` consecutive
@@ -135,20 +138,31 @@ impl<O: Copy + Eq> VectorRequirement<O> {
 ///
 /// A routine starts the pass with its own accesses and hands it to its microkernel, which adds
 /// its own and hands it to the ones it is built from: the pass walks down as the kernel does.
+///
+/// # Assumptions
+///
+/// Every `widest(member)` a [`width`](Self::width) is asked with is at least one.
+///
+/// # Guarantees
+///
+/// [`width`](Self::width) answers a power of two, at most `widest(member)` for every operand lined
+/// together with the one asked, that every requirement on each of them admits; one where nothing
+/// wider is admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vectorization<O> {
-    requirements: Vec<VectorRequirement<O>>,
+    requirements: Requirements<O>,
 }
 
 impl<O: Copy + Eq> Vectorization<O> {
     pub fn new() -> Self {
         Self {
-            requirements: Vec::new(),
+            requirements: Requirements(Vec::new()),
         }
     }
 
+    /// Adds `requirement` to the ones the width of its operand settles under.
     pub fn require(&mut self, requirement: VectorRequirement<O>) {
-        self.requirements.push(requirement);
+        self.requirements.0.push(requirement);
     }
 
     /// Every requirement `shared` holds, restated on this pass's operands through `operand`
@@ -159,24 +173,58 @@ impl<O: Copy + Eq> Vectorization<O> {
         shared: Vectorization<S>,
         operand: impl Fn(S) -> Option<O>,
     ) {
-        let restated = shared
-            .requirements
-            .into_iter()
-            .filter_map(|requirement| requirement.restated(&operand));
-        self.requirements.extend(restated);
+        self.requirements
+            .0
+            .extend(shared.requirements.restated(operand));
     }
 
     /// The width `operand` binds at: the narrowest, over `operand` and every operand lined together
     /// with it through [`Together`](VectorRequirement::Together) pairs, of the widest power of two
     /// at most `widest(member)` every requirement on that member admits.
     pub fn width(&self, operand: O, widest: impl Fn(O) -> usize) -> usize {
+        self.requirements.width(operand, widest)
+    }
+}
+
+/// The requirements a pass holds, in the order they were enqueued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Requirements<O>(
+    /// Every requirement: an Arrival Usage, scanned whole for an operand's.
+    pub Vec<VectorRequirement<O>>,
+);
+
+impl<O: Copy + Eq> Requirements<O> {
+    /// Each requirement restated on other operands through `operand`, the ones it maps none of
+    /// left out.
+    fn restated<'a, P: 'a>(
+        &'a self,
+        operand: impl Fn(O) -> Option<P> + 'a,
+    ) -> impl Iterator<Item = VectorRequirement<P>> + 'a {
+        self.0
+            .iter()
+            .copied()
+            .filter_map(move |requirement| requirement.restated(&operand))
+    }
+
+    fn width(&self, operand: O, widest: impl Fn(O) -> usize) -> usize {
+        self.lined(operand)
+            .into_iter()
+            .map(|member| self.widest_admitted(member, widest(member)))
+            .min()
+            .expect("the operands lined together should include the one asked")
+    }
+
+    /// `operand` and every operand lined together with it through a chain of
+    /// [`Together`](VectorRequirement::Together) pairs, `operand` first.
+    fn lined(&self, operand: O) -> Vec<O> {
         let mut lined = vec![operand];
         let mut next = 0;
         while let Some(&at) = lined.get(next) {
-            for requirement in &self.requirements {
-                let Some(other) = lined_partner(requirement, at) else {
-                    continue;
-                };
+            for other in self
+                .0
+                .iter()
+                .filter_map(|requirement| requirement.partner_of(at))
+            {
                 if !lined.contains(&other) {
                     lined.push(other);
                 }
@@ -184,23 +232,17 @@ impl<O: Copy + Eq> Vectorization<O> {
             next += 1;
         }
         lined
-            .into_iter()
-            .map(|member| self.alone(member, widest(member)))
-            .min()
-            .unwrap_or(1)
     }
-}
 
-impl<O: Copy + Eq> Vectorization<O> {
     /// The widest power of two, at most `widest`, every requirement on `operand` admits.
-    fn alone(&self, operand: O, widest: usize) -> usize {
+    fn widest_admitted(&self, operand: O, widest: usize) -> usize {
         let admitted = |width: usize| {
-            self.requirements
+            self.0
                 .iter()
                 .filter(|requirement| requirement.operand() == operand)
                 .all(|requirement| requirement.admits(width))
         };
-        let mut width = widest.max(1).next_power_of_two();
+        let mut width = widest.next_power_of_two();
         while width > 1 && (width > widest || !admitted(width)) {
             width /= 2;
         }
@@ -208,16 +250,18 @@ impl<O: Copy + Eq> Vectorization<O> {
     }
 }
 
-/// The operand `requirement` lines `at` together with, when it is a
-/// [`Together`](VectorRequirement::Together) pair holding `at`.
-fn lined_partner<O: Copy + Eq>(requirement: &VectorRequirement<O>, at: O) -> Option<O> {
-    let VectorRequirement::Together { operand, with } = *requirement else {
-        return None;
-    };
-    [(operand, with), (with, operand)]
-        .into_iter()
-        .find(|(member, _)| *member == at)
-        .map(|(_, partner)| partner)
+impl<O: Copy + Eq> VectorRequirement<O> {
+    /// The operand this requirement lines `at` together with, where it is a
+    /// [`Together`](VectorRequirement::Together) pair holding `at`.
+    fn partner_of(&self, at: O) -> Option<O> {
+        let VectorRequirement::Together { operand, with } = *self else {
+            return None;
+        };
+        [(operand, with), (with, operand)]
+            .into_iter()
+            .find(|(member, _)| *member == at)
+            .map(|(_, partner)| partner)
+    }
 }
 
 impl<O: Copy + Eq> Default for Vectorization<O> {

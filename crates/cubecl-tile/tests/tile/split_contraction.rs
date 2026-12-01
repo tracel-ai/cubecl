@@ -39,7 +39,7 @@ const KB: Dimension = Dimension(2);
 const KI: Dimension = Dimension(3);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The split contraction: a batched matmul whose batch is the split index, writing one partial
 /// per split. One region per cube, contracted whole at the leaf, so `mm` owns the init and

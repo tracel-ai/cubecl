@@ -92,7 +92,7 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let loads = comptime!(load.counts(&space).iter().product::<usize>());
+    let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     let mut out = this.nd_mut::<O, VW>();
     // The loads dealt to the units that fill, as a straight fill's lines are.
     for load in Walk::copy(&fill, comptime!(loads).runtime()) {
@@ -404,7 +404,7 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let loads = comptime!(load.counts(&space).iter().product::<usize>());
+    let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     comptime!(assert_eq!(
         loads * sw,
         dst.cells(),
@@ -492,7 +492,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let loads = comptime!(load.counts(&space).iter().product::<usize>());
+    let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     let lines = Walk::copy(&fill, comptime!(loads).runtime());
     let mem = src.mem("Tile::store_decoded");
     let through_products = reads_products::<O>(
@@ -597,7 +597,7 @@ fn line_coords(
     let mut at = Coords::<u32>::new();
     #[unroll]
     for p in 0..space.rank() {
-        let inner = comptime!(load.offset_along(offset, space.dimension_at(p)) as u32);
+        let inner = comptime!(load.as_stated().offset_along(offset, space.dimension_at(p)) as u32);
         at.push(start.at(p) + inner);
     }
     at
@@ -621,7 +621,7 @@ pub fn check_scaled_copy(
          level cuts to (a stage, a leaf) rather than the whole dynamic tile"
     );
     assert!(
-        src.narrows_to(dst),
+        src.shape().narrows_to(dst.shape()),
         "{reader}: a copy through scales takes the box it gives, and {src:?} does not narrow to \
          {dst:?} by dropping one-wide dimensions"
     );
@@ -631,7 +631,7 @@ pub fn check_scaled_copy(
     let &(finest, run) = load
         .extents()
         .first()
-        .expect("a load holds at least one value");
+        .expect("a load should hold at least one value");
     assert!(
         vw == 1 || (finest == along && run.is_multiple_of(vw)),
         "{reader}: a copy through scales takes each float line out of one load, and a {vw}-wide \
