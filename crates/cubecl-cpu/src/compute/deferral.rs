@@ -18,16 +18,21 @@ use crate::compute::{kernel_compiler::BufferAlignment, shared_kernel::SharedKern
 /// How many launches wait before they resolve without a call asking for their work.
 pub const MAX_PENDING_LAUNCHES: usize = 16;
 
-/// How many waiters, one per stream blocked on a read or a sync, park before the launches
-/// resolve. Never more than [`MAX_PENDING_LAUNCHES`].
-pub const PARKED_STREAMS_TRIGGER: usize = 16;
-
-/// How long a waiter stays parked before the launches resolve without more waiters joining.
+/// How long a waiter stays parked before the launches resolve without the streams still
+/// expected.
 pub const PARK_DELAY: Duration = Duration::from_millis(5);
 
-/// Whether the parked waiters resolve now: enough of them, or the first has waited long enough.
-pub fn parked_due(parked_count: usize, waited: Duration) -> bool {
-    parked_count >= PARKED_STREAMS_TRIGGER.min(MAX_PENDING_LAUNCHES) || waited >= PARK_DELAY
+/// Why waiting launches resolve, which decides the streams the next batch expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// Every expected stream parked: the next batch expects every stream this one answered.
+    Expected,
+    /// The first waiter waited [`PARK_DELAY`]: the next batch expects only the streams that
+    /// parked, so a stream that went quiet is not waited for again.
+    Delayed,
+    /// A call that observes work, or the bound on held launches: the next batch expects every
+    /// stream this one answered.
+    Forced,
 }
 
 /// A read or a sync waiting for launches to resolve, and where its answer goes.
@@ -103,6 +108,8 @@ pub enum Backlog {
 ///   before it, and leaves the deferrer [`Backlog::Empty`] with no waiter parked.
 /// - [`binds`](Self::binds) is true for every binding whose allocation a waiting launch or a
 ///   parked waiter binds, whatever range of it either names.
+/// - [`due`](Self::due) answers [`Resolution::Expected`] once every stream the last resolution
+///   answered, and every stream that launched since, has a parked waiter.
 #[derive(Debug, Default)]
 pub struct LaunchDeferrer {
     /// The waiting launches. Arrival Usage: drained in the order they arrived.
@@ -115,6 +122,13 @@ pub struct LaunchDeferrer {
     bound: HashSet<ManagedMemoryId>,
     /// When the first waiter parked, while one is parked.
     first_parked: Option<Instant>,
+    /// The streams the last resolution answered, which this batch waits for. Membership Usage.
+    expected: HashSet<StreamId>,
+    /// The streams that launched since the last resolution, which this batch also waits for.
+    /// Membership Usage.
+    launched: HashSet<StreamId>,
+    /// The streams with a parked waiter. Membership Usage.
+    parked_streams: HashSet<StreamId>,
 }
 
 impl LaunchDeferrer {
@@ -123,8 +137,15 @@ impl LaunchDeferrer {
         Self::default()
     }
 
+    /// Records that `stream` launched, whether its launch waits or runs, so the batch waits for
+    /// it to park too.
+    pub fn note_launch(&mut self, stream: StreamId) {
+        self.launched.insert(stream);
+    }
+
     /// Keeps `launch` waiting, behind every launch already waiting.
     pub fn defer(&mut self, launch: PendingLaunch) {
+        self.launched.insert(launch.stream);
         self.bound.extend(
             launch
                 .bindings
@@ -141,12 +162,24 @@ impl LaunchDeferrer {
         self.bound
             .extend(waiter.bindings().map(|binding| binding.memory.id()));
         self.first_parked.get_or_insert(now);
+        self.parked_streams.insert(waiter.stream);
         self.waiters.push((self.launches.len(), waiter));
     }
 
-    /// How many waiters are parked.
-    pub fn parked_count(&self) -> usize {
-        self.waiters.len()
+    /// Whether the parked waiters resolve at `now`, and why: every expected or launched stream
+    /// parked, or the first waiter waited [`PARK_DELAY`]. `None` while no waiter is parked.
+    pub fn due(&self, now: Instant) -> Option<Resolution> {
+        if self.parked_streams.is_empty() {
+            return None;
+        }
+        if self
+            .expected
+            .union(&self.launched)
+            .all(|stream| self.parked_streams.contains(stream))
+        {
+            return Some(Resolution::Expected);
+        }
+        (self.parked_for(now) >= PARK_DELAY).then_some(Resolution::Delayed)
     }
 
     /// How long the first waiter parked has waited at `now`, zero when none is parked.
@@ -159,7 +192,7 @@ impl LaunchDeferrer {
     pub fn backlog(&self) -> Backlog {
         match self.launches.len() {
             0 => Backlog::Empty,
-            len if len < MAX_PENDING_LAUNCHES => Backlog::Waiting,
+            len if len < self.launch_bound() => Backlog::Waiting,
             _ => Backlog::Full,
         }
     }
@@ -169,6 +202,12 @@ impl LaunchDeferrer {
         self.bound.contains(&binding.memory.id())
     }
 
+    /// How many launches may wait: [`MAX_PENDING_LAUNCHES`], or two for each expected stream when
+    /// more streams are expected.
+    pub fn launch_bound(&self) -> usize {
+        MAX_PENDING_LAUNCHES.max(2 * self.expected.len())
+    }
+
     /// The artifacts the waiting launches run, in the order they arrived.
     pub fn ids(&self) -> impl Iterator<Item = &ArtifactId<BufferAlignment>> {
         self.launches.iter().map(|launch| &launch.id)
@@ -176,15 +215,25 @@ impl LaunchDeferrer {
 
     /// Moves every waiting launch to the end of `resolving` and every waiter to the end of
     /// `answering`, in the order they arrived, each waiter with the number of launches that
-    /// arrived before it.
+    /// arrived before it, and sets the streams the next batch expects from `resolution`.
     pub fn drain_into(
         &mut self,
         resolving: &mut Vec<PendingLaunch>,
         answering: &mut Vec<(usize, ParkedWaiter)>,
+        resolution: Resolution,
     ) {
+        self.expected.clear();
+        self.expected.extend(self.parked_streams.drain());
+        self.expected.extend(
+            self.launches
+                .iter()
+                .map(|launch| launch.stream)
+                .filter(|_| resolution != Resolution::Delayed),
+        );
         resolving.append(&mut self.launches);
         answering.append(&mut self.waiters);
         self.bound.clear();
+        self.launched.clear();
         self.first_parked = None;
     }
 }
@@ -263,7 +312,7 @@ mod tests {
         }
 
         let mut resolving = Vec::new();
-        deferrer.drain_into(&mut resolving, &mut Vec::new());
+        deferrer.drain_into(&mut resolving, &mut Vec::new(), Resolution::Forced);
 
         assert_eq!(resolving.iter().map(tag).collect::<Vec<_>>(), [0, 1, 2]);
     }
@@ -274,7 +323,7 @@ mod tests {
         let mut deferrer = LaunchDeferrer::new();
         deferrer.defer(launch(0, &[&buffer]));
 
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new(), Resolution::Forced);
 
         assert_eq!(deferrer.backlog(), Backlog::Empty);
         assert!(!deferrer.binds(&buffer.to_binding()));
@@ -330,19 +379,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parked_due_when_the_count_is_reached() {
-        assert!(parked_due(PARKED_STREAMS_TRIGGER, Duration::ZERO));
+    /// A read parked on `stream`, of a buffer of its own.
+    fn parked_on(stream: StreamId) -> ParkedWaiter {
+        let mut waiter = parked_read(&handle());
+        waiter.stream = stream;
+        waiter
+    }
+
+    /// A deferrer whose last resolution answered `streams`.
+    fn expecting(streams: &[StreamId]) -> LaunchDeferrer {
+        let mut deferrer = LaunchDeferrer::new();
+        let now = Instant::now();
+        for stream in streams {
+            deferrer.park(parked_on(*stream), now);
+        }
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new(), Resolution::Expected);
+        deferrer
+    }
+
+    fn stream(value: u64) -> StreamId {
+        StreamId { value }
     }
 
     #[test]
-    fn parked_due_when_the_delay_passed() {
-        assert!(parked_due(1, PARK_DELAY));
+    fn due_once_every_expected_stream_parked() {
+        let mut deferrer = expecting(&[stream(1), stream(2)]);
+        let now = Instant::now();
+        deferrer.park(parked_on(stream(1)), now);
+        deferrer.park(parked_on(stream(2)), now);
+
+        assert_eq!(deferrer.due(now), Some(Resolution::Expected));
     }
 
     #[test]
-    fn not_parked_due_otherwise() {
-        assert!(!parked_due(1, PARK_DELAY / 2));
+    fn waits_for_an_expected_stream_missing() {
+        let mut deferrer = expecting(&[stream(1), stream(2)]);
+        let now = Instant::now();
+        deferrer.park(parked_on(stream(1)), now);
+
+        assert_eq!(deferrer.due(now), None);
+    }
+
+    #[test]
+    fn the_delay_drops_a_quiet_stream() {
+        let mut deferrer = expecting(&[stream(1), stream(2)]);
+        let now = Instant::now();
+        deferrer.park(parked_on(stream(1)), now);
+        assert_eq!(deferrer.due(now + PARK_DELAY), Some(Resolution::Delayed));
+
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new(), Resolution::Delayed);
+        deferrer.park(parked_on(stream(1)), now);
+
+        assert_eq!(deferrer.due(now), Some(Resolution::Expected));
+    }
+
+    #[test]
+    fn a_new_stream_joins_the_batch() {
+        let mut deferrer = expecting(&[stream(1)]);
+        let now = Instant::now();
+        deferrer.note_launch(stream(3));
+        deferrer.park(parked_on(stream(1)), now);
+        assert_eq!(deferrer.due(now), None);
+
+        deferrer.park(parked_on(stream(3)), now);
+
+        assert_eq!(deferrer.due(now), Some(Resolution::Expected));
     }
 
     #[test]
@@ -356,7 +457,7 @@ mod tests {
         deferrer.park(parked_read(&buffer), now);
 
         let mut answering = Vec::new();
-        deferrer.drain_into(&mut Vec::new(), &mut answering);
+        deferrer.drain_into(&mut Vec::new(), &mut answering, Resolution::Forced);
 
         assert_eq!(
             answering
@@ -365,7 +466,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 2]
         );
-        assert_eq!(deferrer.parked_count(), 0);
+        assert_eq!(deferrer.due(now), None);
         assert_eq!(deferrer.parked_for(now + PARK_DELAY), Duration::ZERO);
     }
 

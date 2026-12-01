@@ -5,7 +5,7 @@ use cubecl_server::memory_management::relocation::DeviceRelocator;
 use crate::compute::{
     cpu_kernel::CpuCompiledKernel,
     deferral::{
-        Backlog, LaunchDeferrer, PARK_DELAY, ParkedWait, ParkedWaiter, PendingLaunch, parked_due,
+        Backlog, LaunchDeferrer, PARK_DELAY, ParkedWait, ParkedWaiter, PendingLaunch, Resolution,
     },
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
     schedule::{BindingsResource, ScheduleTask, ScheduledCpuBackend},
@@ -196,6 +196,7 @@ impl CpuServer {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
+        self.deferrer.note_launch(stream_id);
         if deferrable(
             LaunchPurpose::running(),
             StatisticsRecorder::current().is_some(),
@@ -284,6 +285,12 @@ impl CpuServer {
     /// The launches leave the deferrer only once the batch is compiled, so a panic while it
     /// compiles leaves them waiting for the next resolution.
     fn resolve_pending(&mut self) {
+        self.resolve(Resolution::Forced)
+    }
+
+    /// [`resolve_pending`](Self::resolve_pending), for `resolution`, which decides the streams
+    /// the next batch expects.
+    fn resolve(&mut self, resolution: Resolution) {
         if self.deferrer.backlog() == Backlog::Empty {
             return;
         }
@@ -291,7 +298,8 @@ impl CpuServer {
         self.kernels.compile_queued(&self.scheduler.logger);
         let mut resolving = core::mem::take(&mut self.resolving);
         let mut answering = core::mem::take(&mut self.answering);
-        self.deferrer.drain_into(&mut resolving, &mut answering);
+        self.deferrer
+            .drain_into(&mut resolving, &mut answering, resolution);
         // Only launches issued for the work wait, so they run as the work's, whatever launch
         // or call resolves them: a race's launch resolving them must not count their failures.
         let work = IssuedLaunch::new(LaunchPurpose::Work);
@@ -595,13 +603,11 @@ impl CpuServer {
         self.resolve_when_parked_due();
     }
 
-    /// Resolves once enough waiters parked, or the first of them waited long enough.
+    /// Resolves once every stream the batch expects parked, or the first waiter waited
+    /// [`PARK_DELAY`].
     fn resolve_when_parked_due(&mut self) {
-        if parked_due(
-            self.deferrer.parked_count(),
-            self.deferrer.parked_for(Instant::now()),
-        ) {
-            self.resolve_pending()
+        if let Some(resolution) = self.deferrer.due(Instant::now()) {
+            self.resolve(resolution)
         }
     }
 
@@ -862,9 +868,12 @@ fn deferrable(purpose: LaunchPurpose, override_open: bool) -> bool {
 }
 
 /// The answer of a parked call: whatever the server sends, asking the device to resolve each
-/// time [`PARK_DELAY`] passes without one, so a lone waiter is never left parked.
+/// time [`PARK_DELAY`] passes without one, so a waiter is never left parked. The device resolves
+/// only when its current batch is due, so a timer of a batch already answered cuts no later
+/// batch short, and a device closed meanwhile is not asked.
 ///
-/// Polled on the caller's thread, which it blocks while it waits, as `read_sync` does.
+/// Polled on the caller's thread, which it blocks while it waits, as `read_sync` does: an async
+/// executor polling it would have a thread blocked for up to [`PARK_DELAY`] at a time.
 async fn parked_answer<T: Send + 'static>(
     waiting: Receiver<DynFut<Result<T, ServerError>>>,
     device_id: DeviceId,
@@ -872,8 +881,10 @@ async fn parked_answer<T: Send + 'static>(
     loop {
         match waiting.recv_timeout(PARK_DELAY) {
             Ok(answer) => return answer.await,
-            Err(RecvTimeoutError::Timeout) => DeviceHandle::<CpuServer>::new(device_id)
-                .submit(|server: &mut CpuServer| server.resolve_pending()),
+            Err(RecvTimeoutError::Timeout) => drop(
+                DeviceHandle::<CpuServer>::new(device_id)
+                    .spawn(|server: &mut CpuServer| server.resolve_when_parked_due()),
+            ),
             Err(RecvTimeoutError::Disconnected) => return Err(server_dropped()),
         }
     }
