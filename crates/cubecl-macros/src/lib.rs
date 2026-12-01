@@ -58,9 +58,9 @@ mod statement;
 ///     evaluated in the crate using the macro, so `feature = "..."` names one of its features.
 ///   * `harness(always)` - ungated
 ///
-///   A function without generics whose runtime parameters and return are scalars (`bool` and
+///   A function without width generics whose runtime parameters and return are scalars (`bool` and
 ///   `usize` included, not `isize`), or tuples of them also gets
-///   `f::table::<R>(comptime.., &inputs)`, which runs the function once per input in one launch,
+///   `f::table::<R, Scalars..>(comptime.., &inputs)`, which runs the function once per input in one launch,
 ///   assumes every `usize` input fits the device's address width and the function reads no unit
 ///   or cube position and calls no plane operation, and guarantees result `i` is the function's
 ///   on input `i`. The runtime parameters cross as a tuple, even of one. The

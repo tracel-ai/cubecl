@@ -31,6 +31,8 @@ impl<'a> TableGenerator<'a> {
         let table_input = prelude_type("TableInput");
         let harness_output = prelude_type("HarnessOutput");
         let cube_dim = prelude_type("CubeDim");
+        let generics = self.generics();
+        let turbofish = self.turbofish();
         let absolute_pos = prelude_type("ABSOLUTE_POS");
         let core = core_path();
 
@@ -81,7 +83,7 @@ impl<'a> TableGenerator<'a> {
             #gate
             #[allow(dead_code, clippy::too_many_arguments)]
             #[doc = #doc]
-            pub fn table<__R: #core::__private::Runtime>(
+            pub fn table<__R: #core::__private::Runtime, #(#generics),*>(
                 #(#comptime_names: #comptime_types,)*
                 __inputs: &[<#input as #table_input>::Host],
             ) -> #core::__private::vec::Vec<<#ret as #harness_output>::Host> {
@@ -103,7 +105,7 @@ impl<'a> TableGenerator<'a> {
                 );
                 let __cube_dim = #cube_dim::new(&__client, __rows);
                 let __cube_count = #core::calculate_cube_count_elemwise(&__client, __rows, __cube_dim);
-                #kernel_name::launch(
+                #kernel_name::launch #turbofish(
                     &__client,
                     __cube_count,
                     __cube_dim,
@@ -123,6 +125,23 @@ impl<'a> TableGenerator<'a> {
 }
 
 impl<'a> TableGenerator<'a> {
+    /// The function's generics as the table and its kernel bound them: elements the host reads back.
+    fn generics(&self) -> Vec<TokenStream> {
+        let (cube_element, launch_arg) = (prelude_type("CubeElement"), prelude_type("LaunchArg"));
+        let bounded =
+            |(ident, bound): &(Ident, Ident)| quote![#ident: #bound + #cube_element + #launch_arg];
+        self.plan.generics.iter().map(bounded).collect()
+    }
+
+    /// The function's generics as the arguments of a call.
+    fn turbofish(&self) -> TokenStream {
+        let idents = self.plan.generics.iter().map(|(ident, _)| ident);
+        match self.plan.generics.is_empty() {
+            true => quote![],
+            false => quote![::<#(#idents),*>],
+        }
+    }
+
     /// The type the runtime parameters cross as.
     fn input(&self) -> TokenStream {
         let (_, runtime) = self.params();
@@ -154,6 +173,8 @@ impl<'a> TableGenerator<'a> {
             let (name, ty) = (&param.name, &param.ty);
             quote![#[comptime] #name: #ty]
         });
+        let generics = self.generics();
+        let turbofish = self.turbofish();
         let call_args = self
             .launch
             .func
@@ -163,7 +184,7 @@ impl<'a> TableGenerator<'a> {
             .map(|param| &param.name);
 
         parse_quote! {
-            fn #kernel_name(
+            fn #kernel_name<#(#generics),*>(
                 __table_in: <#input as #table_input>::Columns,
                 __table_rows: usize,
                 #(#comptime_params,)*
@@ -177,7 +198,7 @@ impl<'a> TableGenerator<'a> {
                             &__table_in,
                             ::core::clone::Clone::clone(&__row),
                         );
-                        let __table_ret = __harness_call::expand(scope, #(#call_args),*);
+                        let __table_ret = __harness_call::expand #turbofish(scope, #(#call_args),*);
                         <#ret as #harness_output>::__expand_store(
                             scope,
                             &mut __table_out,

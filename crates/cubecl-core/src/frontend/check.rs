@@ -133,6 +133,7 @@ fn describe(
 /// `table`. Each domain is a host expression yielding values for one parameter, bound by its
 /// name:
 ///
+/// - `types(f32, i32)` names the scalar generics of the function, in order.
 /// - `comptime(a in .., b in ..)` groups the comptime parameters, in parameter order, each
 ///   reading the earlier ones. The table is launched once per combination.
 /// - the runtime parameters follow, each reading every comptime one and the earlier domains,
@@ -175,6 +176,12 @@ macro_rules! __check_parse {
         comptime($($cp:ident in $cd:expr),* $(,)?), $($rest:tt)*) => {
         $crate::__check_parse!(
             [$($head)*] [$($c)* $(($cp, $cd))*] [$($p)*] [$($q)*] [$($a)*] $($rest)*
+        )
+    };
+    ([$r:ty, $f:ident] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
+        types($($t:ty),* $(,)?), $($rest:tt)*) => {
+        $crate::__check_parse!(
+            [$r, $f $(, $t)*] [$($c)*] [$($p)*] [$($q)*] [$($a)*] $($rest)*
         )
     };
     ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
@@ -233,7 +240,7 @@ macro_rules! __check_order {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __check_body {
-    ([$($ord:ident)*] [$r:ty, $f:ident] [$(($c:ident, $cd:expr))*] [$(($p:ident, $pd:expr))*]
+    ([$($ord:ident)*] [$r:ty, $f:ident $(, $t:ty)*] [$(($c:ident, $cd:expr))*] [$(($p:ident, $pd:expr))*]
         [$(($q:expr))*] [$($verdict:tt)*]) => {
         #[allow(unused_variables, clippy::clone_on_copy)]
         let () = {
@@ -261,7 +268,7 @@ macro_rules! __check_body {
                     $(if !$q { continue; })*
                     __inputs.push(($(::core::clone::Clone::clone(&$ord),)*));
                 });
-                let __outputs = $f::table::<$r>(
+                let __outputs = $f::table::<$r $(, $t)*>(
                     $(::core::clone::Clone::clone(&$c),)*
                     &__inputs,
                 );

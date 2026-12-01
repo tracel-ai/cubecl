@@ -44,9 +44,9 @@
 //! A `#[comptime]` parameter is compiled into the kernel, so it may be of any
 //! type a kernel takes as comptime: a scalar, or a configuration like an enum.
 //!
-//! A function with no generics whose runtime parameters and return are table
-//! rows also gets a `table`, which runs it on many inputs in one launch, as
-//! `check!` does over a whole domain: see `table.rs`.
+//! A function with no width generic whose runtime parameters and return are table
+//! rows also gets a `table`, generic over its scalars like the harness, which runs it
+//! on many inputs in one launch, as `check!` does over a whole domain: see `table.rs`.
 //!
 //! The harness is only compiled in tests unless another gate is given, with
 //! `harness(cfg(<predicate>))` or `harness(always)`. A function that isn't
@@ -130,14 +130,15 @@ pub struct HarnessPlan {
 }
 
 impl HarnessPlan {
-    /// Whether the function gets a `table`: it tabulates, has no generics, and takes only plain
-    /// inputs or has the `table` flag.
+    /// Whether the function gets a `table`: it tabulates, has no width generic, and takes only
+    /// plain inputs or has the `table` flag.
     fn has_table(&self, table: &Flag) -> bool {
         let plain = self
             .params
             .iter()
             .all(|(_, value)| matches!(value, HarnessValue::Comptime(_)) || value.is_plain());
-        self.tabulates && self.generics.is_empty() && (table.is_present() || plain)
+        let sized = self.generics.iter().any(|(_, bound)| bound == SIZE_BOUND);
+        self.tabulates && !sized && (table.is_present() || plain)
     }
 }
 
@@ -146,7 +147,7 @@ impl HarnessValue {
     /// without being asked.
     fn is_plain(&self) -> bool {
         match self {
-            HarnessValue::Scalar(_) => self.is_row(),
+            HarnessValue::Scalar(_) | HarnessValue::Generic(_) => self.is_row(),
             HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_plain),
             _ => false,
         }
@@ -159,7 +160,7 @@ impl HarnessValue {
             HarnessValue::Scalar(ty) => {
                 !matches!(ty, Type::Path(path) if path.path.is_ident("isize"))
             }
-            HarnessValue::Cube(_) => true,
+            HarnessValue::Cube(_) | HarnessValue::Generic(_) => true,
             HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_row),
             _ => false,
         }

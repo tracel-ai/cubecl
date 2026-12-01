@@ -543,15 +543,14 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    #[test]
-    fn a_live_sum_reads_its_reciprocal() {
-        assert_eq!(live_recip::harness::<TestRuntime, f32>(4.0), 0.25);
-    }
-
-    #[test]
-    fn a_masked_sum_reads_zero() {
-        assert_eq!(live_recip::harness::<TestRuntime, f32>(0.0), 0.0);
-    }
+    // Reciprocals of powers of two are exact on every device.
+    check!(name = a_live_sum_reads_its_reciprocal_and_a_masked_one_zero, live_recip,
+    types(f32),
+    sum in [0.0, 0.25, 0.5, 1.0, 4.0, 1024.0],
+    holds = |out| match sum > 0.0 {
+        true => out * sum == 1.0,
+        false => out == 0.0,
+    });
 
     #[test]
     fn a_live_slice_logsumexp_is_its_max_plus_the_log_of_its_sum() {
