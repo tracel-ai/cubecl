@@ -650,7 +650,15 @@ impl TileTensorLaunch {
 }
 
 impl TileTensorLaunch {
-    /// A TMA tensor map as a tile tensor over `dimensions`: two, or three with `shape.batch` set.
+    /// A TMA tensor map as a tile tensor over `dimensions`.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimensions` are two, or three with `shape.batch` set.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimensions` and `shape.batch` break that Assumption.
     pub fn tensor_map(
         tensor_map: TensorMapArg<Tiled>,
         dimensions: &[Dimension],

@@ -79,7 +79,9 @@ impl Level {
     }
 
     /// The dimensions this level names, in the order it named them.
-    pub fn dimensions(&self) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
+    pub fn dimensions(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
         self.cuts.dimensions()
     }
 

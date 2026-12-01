@@ -245,9 +245,8 @@ impl<E: Float> OnlineSoftmax<E> {
         let mut maxima = Shared::<[E]>::new_slice(comptime!(planes * slices));
         let mut sums = Shared::<[E]>::new_slice(comptime!(planes * slices));
         let writes = UNIT_POS_PLANE == 0;
-        let own = plane * slices;
-        let max = self.merged_max(&mut maxima, writes, own, planes);
-        self.merge_sums(&mut sums, &max, writes, own, planes)
+        let max = self.merged_max(&mut maxima, writes, plane, planes);
+        self.merge_sums(&mut sums, &max, writes, plane, planes)
     }
 
     /// [`store_logsumexp`](OnlineSoftmax::store_logsumexp)'s write, as tracing writes it inside
@@ -372,17 +371,17 @@ impl<E: Float> OnlineSoftmax<E> {
     }
 
     /// The max of every plane's maxima, each plane's first unit (`writes`) writing its own into
-    /// `maxima` at `own`.
+    /// `maxima` at its `plane`'s slots ([`plane_slot`]).
     fn merged_max(
         &self,
         maxima: &mut Shared<[E]>,
         writes: bool,
-        own: usize,
+        plane: usize,
         #[comptime] planes: usize,
     ) -> Array<E> {
         let slices = self.slices;
         if writes {
-            self.write_maxima(maxima, own);
+            self.write_maxima(maxima, plane);
         }
         sync_cube();
         let mut max = Array::<E>::new(slices);
@@ -391,29 +390,29 @@ impl<E: Float> OnlineSoftmax<E> {
             max[i] = E::min_value();
             #[unroll]
             for p in 0..planes {
-                max[i] = max[i].max(maxima[p * slices + i]);
+                max[i] = max[i].max(maxima[plane_slot(p, slices, i)]);
             }
         }
         max
     }
 
-    /// This plane's maxima written into `maxima` at `own`.
-    fn write_maxima(&self, maxima: &mut Shared<[E]>, own: usize) {
+    /// This plane's maxima written into `maxima` at its slots.
+    fn write_maxima(&self, maxima: &mut Shared<[E]>, plane: usize) {
         #[unroll]
         for i in 0..self.slices {
-            maxima[own + i] = self.m[i];
+            maxima[plane_slot(plane, self.slices, i)] = self.m[i];
         }
     }
 
     /// Every plane's sums, corrected to the merged `max`, summed into this state, each plane's
-    /// first unit (`writes`) writing its own into `sums` at `own`. Returns each slice's
+    /// first unit (`writes`) writing its own into `sums` at its slots. Returns each slice's
     /// correction.
     fn merge_sums(
         &mut self,
         sums: &mut Shared<[E]>,
         max: &Array<E>,
         writes: bool,
-        own: usize,
+        plane: usize,
         #[comptime] planes: usize,
     ) -> Array<E> {
         let slices = self.slices;
@@ -423,7 +422,7 @@ impl<E: Float> OnlineSoftmax<E> {
             correction[i] = (self.m[i] - max[i]).exp();
         }
         if writes {
-            self.write_corrected_sums(sums, own, &correction);
+            self.write_corrected_sums(sums, plane, &correction);
         }
         sync_cube();
         #[unroll]
@@ -431,7 +430,7 @@ impl<E: Float> OnlineSoftmax<E> {
             let mut sum = E::from_int(0);
             #[unroll]
             for p in 0..planes {
-                sum += sums[p * slices + i];
+                sum += sums[plane_slot(p, slices, i)];
             }
             self.l[i] = sum;
             self.m[i] = max[i];
@@ -439,11 +438,11 @@ impl<E: Float> OnlineSoftmax<E> {
         correction
     }
 
-    /// This plane's sums under `correction` written into `sums` at `own`.
-    fn write_corrected_sums(&self, sums: &mut Shared<[E]>, own: usize, correction: &Array<E>) {
+    /// This plane's sums under `correction` written into `sums` at its slots.
+    fn write_corrected_sums(&self, sums: &mut Shared<[E]>, plane: usize, correction: &Array<E>) {
         #[unroll]
         for i in 0..self.slices {
-            sums[own + i] = correction[i] * self.l[i];
+            sums[plane_slot(plane, self.slices, i)] = correction[i] * self.l[i];
         }
     }
 
@@ -537,11 +536,24 @@ fn max_past_headroom<E: Float>(max: E, m: E, headroom: E) -> E {
     select(max - m > headroom, max, m)
 }
 
+/// The slot of slice `slice` of plane `plane` in a cube's shared list of `slices` slots a plane,
+/// plane major: where the planes merging one state meet.
+#[cube(harness)]
+fn plane_slot(plane: usize, #[comptime] slices: usize, slice: usize) -> usize {
+    plane.times(slices.runtime()).plus(slice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    /// A plane's slots follow every slot of the planes before it.
+    #[test]
+    fn a_plane_slot_follows_the_earlier_planes_slots() {
+        assert_eq!(plane_slot::harness::<TestRuntime>(2, 4, 1), 9);
+    }
 
     #[test]
     fn a_live_sum_reads_its_reciprocal() {

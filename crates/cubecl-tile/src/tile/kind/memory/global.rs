@@ -313,12 +313,19 @@ pub fn global(operand: GlobalOperand) -> Memory {
     #[unroll]
     for i in 0..rank {
         let part = comptime!(parts[i] as u32);
-        if comptime!(stated[i].is_some()) {
-            physical_shape.push(comptime!(stated[i].unwrap() as u32 / part));
+        let extent = if comptime!(stated[i].is_some()) {
+            comptime!(stated[i].unwrap() as u32).runtime()
         } else {
-            physical_shape.push(geometry.shape().at(i) / part);
-        }
-        physical_strides.push(geometry.strides().at(i) * part / comptime!(vector_size as u32));
+            geometry.shape().at(i)
+        };
+        let axis = axis_in_loads(
+            extent,
+            geometry.strides().at(i),
+            part,
+            comptime!(vector_size as u32),
+        );
+        physical_shape.push(axis.extent);
+        physical_strides.push(axis.stride);
     }
     let gmem_projection = projection.positional();
     // The product of the physical shape, so tiled (padded) operands get the logical extent.
@@ -537,4 +544,66 @@ fn divided_origin(
     };
     let (start, residue) = floor_div_rem(offset, divisor);
     (start, residue.cast::<u32>())
+}
+
+/// One physical axis of a buffer read in loads, as [`axis_in_loads`] counts it.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+#[expand(derive(Clone))]
+pub(crate) struct AxisInLoads {
+    /// The axis's extent, in the parts of it one load covers.
+    pub extent: u32,
+    /// The stride that steps the axis, in loads of `width` values.
+    pub stride: u32,
+}
+
+/// An axis of `extent` values stepped by `stride` values, read in loads of `width` values that
+/// each cover `part` of it: its extent and stride counted in loads.
+///
+/// # Assumptions
+///
+/// `part` and `width` are at least one.
+#[cube(harness)]
+fn axis_in_loads(
+    extent: u32,
+    stride: u32,
+    #[comptime] part: u32,
+    #[comptime] width: u32,
+) -> AxisInLoads {
+    AxisInLoads {
+        extent: extent / part,
+        stride: stride * part / width,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// A plain innermost axis a load takes a line of counts lines one line apart.
+    #[test]
+    fn a_plain_innermost_axis_counts_lines() {
+        let axis = axis_in_loads::harness::<TestRuntime>(64, 1, 4, 4);
+        assert_eq!(
+            axis,
+            AxisInLoads {
+                extent: 16,
+                stride: 1
+            }
+        );
+    }
+
+    /// A coarser axis keeps its extent, its stride divided by the width.
+    #[test]
+    fn a_coarser_axis_strides_in_loads() {
+        let axis = axis_in_loads::harness::<TestRuntime>(8, 64, 1, 4);
+        assert_eq!(
+            axis,
+            AxisInLoads {
+                extent: 8,
+                stride: 16
+            }
+        );
+    }
 }

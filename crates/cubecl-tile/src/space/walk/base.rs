@@ -405,11 +405,11 @@ impl Walk {
                     within, fillers, ..
                 },
             ) => DimensionDistribution::unit_within(within, fillers),
-            (None, _) => {
-                DimensionDistribution::hardware(distribution.scope, distribution.cube_axis)
-                    .divided_by(inner_weight)
-                    .remainder(instances.at(p))
-            }
+            (None, _) => mixed_radix_digit_of(
+                DimensionDistribution::hardware(distribution.scope, distribution.cube_axis),
+                inner_weight,
+                instances.at(p),
+            ),
         }
     }
 
@@ -522,10 +522,9 @@ impl Walk {
     /// The coordinate of step `idx` along dimension `p` (last dimension fastest).
     fn step_coord(&self, idx: usize, #[comptime] p: usize) -> usize {
         let rank = comptime!(self.space.rank());
-        let quot = idx.divided_by(
-            self.counts
-                .product(comptime!(((p + 1)..rank).collect::<Vec<_>>())),
-        );
+        let inner = self
+            .counts
+            .product(comptime!(((p + 1)..rank).collect::<Vec<_>>()));
         // `% count` is skipped when `idx` has no more significant coordinate, which constant
         // evaluation cannot know; except for a count of one, where `% 1` is `0`.
         let count = self.counts.at(p);
@@ -534,11 +533,8 @@ impl Walk {
             .counts
             .product(comptime!((0..p).collect::<Vec<_>>()))
             .constant();
-        if comptime!(one != Some(1) && earlier == Some(1)) {
-            quot
-        } else {
-            quot.remainder(count)
-        }
+        let outermost = comptime!(one != Some(1) && earlier == Some(1));
+        step_coordinate(idx, inner, count, outermost)
     }
 
     /// The tile dimension `p`'s step coordinate `coord` reaches, with the instance's position added
@@ -883,6 +879,25 @@ impl WalkExpand {
     }
 }
 
+/// The coordinate of step `idx` along a dimension `count` steps long, below which `inner` steps
+/// of the finer dimensions pass for each of its own: no remainder taken where it is the
+/// `outermost` one, whose quotient no coarser dimension wraps.
+#[cube(harness)]
+fn step_coordinate(idx: usize, inner: usize, count: usize, #[comptime] outermost: bool) -> usize {
+    let quotient = idx.divided_by(inner);
+    if outermost {
+        quotient
+    } else {
+        quotient.remainder(count)
+    }
+}
+
+/// The digit of `index` of radix `count` whose finer digits weigh `weight` together.
+#[cube(harness)]
+fn mixed_radix_digit_of(index: usize, weight: usize, count: usize) -> usize {
+    index.divided_by(weight).remainder(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,6 +982,24 @@ mod tests {
         assert!(!Walk::copy_turns_written(&known, Some(many)));
         assert!(!Walk::copy_turns_written(&known, None));
         assert!(!Walk::copy_turns_written(&unknown, Some(256)));
+    }
+
+    /// A step's coordinate is its quotient by the finer steps, wrapped by its own count.
+    #[test]
+    fn a_step_coordinate_wraps_within_its_count() {
+        assert_eq!(step_coordinate::harness::<TestRuntime>(23, 4, 3, false), 2);
+    }
+
+    /// The outermost dimension's coordinate is its quotient whole.
+    #[test]
+    fn an_outermost_step_coordinate_is_not_wrapped() {
+        assert_eq!(step_coordinate::harness::<TestRuntime>(23, 4, 3, true), 5);
+    }
+
+    /// A digit is the index past its finer digits, within its radix.
+    #[test]
+    fn a_digit_is_read_past_its_finer_digits() {
+        assert_eq!(mixed_radix_digit_of::harness::<TestRuntime>(23, 4, 3), 2);
     }
 
     /// An even deal takes a constant count, and an unknown count of units bounds nothing.

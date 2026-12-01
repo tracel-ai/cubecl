@@ -152,8 +152,7 @@ impl Transaction {
     fn filled_innermost(self, counts: &[usize], taken: &[usize]) -> Vec<usize> {
         let mut filled = taken.to_vec();
         let innermost = filled.len() - 1;
-        while !self.is_filled_by(&filled)
-            && counts[innermost].is_multiple_of(filled[innermost] * 2)
+        while !self.is_filled_by(&filled) && counts[innermost].is_multiple_of(filled[innermost] * 2)
         {
             filled[innermost] *= 2;
         }

@@ -14,13 +14,22 @@ use crate::*;
 /// passed on through `turns`, one counter a cube ([`Partitioning::relay_counters`]).
 ///
 /// A cube opens its accumulator on the relayed [`tile`](Relay::tile), takes its turn with
-/// [`take`](Relay::take), drains into the tile, and passes it on with [`pass`](Relay::pass), every
-/// unit of the cube reaching both. The relay publishes a turn's lines at device scope before
-/// passing the box on and acquires them after taking it, so it runs only where the runtime hands
-/// one cube's writes to another within a dispatch (`device_memory_scope`), and reads its turn with
-/// a `u32` atomic add, which every GPU runtime offers. A waiting cube holds its place on the
-/// device: the relay rests on a box's earlier runs having started by the time a later one waits,
-/// which a grid whose runs are neighbours gives.
+/// [`take`](Relay::take), drains into the tile, and passes it on with [`pass`](Relay::pass). It
+/// reads its turn with a `u32` atomic add, which every GPU runtime offers.
+///
+/// # Assumptions
+///
+/// - Every unit of the cube reaches both [`take`](Relay::take) and [`pass`](Relay::pass).
+/// - The runtime hands one cube's writes to another within a dispatch (`device_memory_scope`).
+/// - A box's earlier runs have started by the time a later one waits, as a grid whose runs are
+///   neighbours gives: a waiting cube holds its place on the device, and would wait forever on a
+///   run that cannot start.
+/// - The turn counters arrive holding zero ([`Partitioning::relay_counters`]).
+///
+/// # Guarantees
+///
+/// A turn's lines are published at device scope before the box is passed on, and acquired after
+/// it is taken; the last turn leaves its counter at zero, ready for the next launch.
 #[derive(CubeType)]
 pub struct Relay<'a> {
     /// The carry, read by the last turn.
@@ -182,7 +191,7 @@ impl<'a> Relay<'a> {
         } else {
             walk.position_at(p)
         };
-        counter.times(radix).plus(position)
+        mixed_radix_digit(counter, radix, position)
     }
 
     /// The turns along `split` whose run holds a tile: the leading ones, a run being
@@ -197,16 +206,9 @@ impl<'a> Relay<'a> {
         });
         let grid = Self::grid(partitioning, &level, split);
         match level.cut(dimension).spread {
-            Spread::Contiguous => Self::contiguous_holders(grid, workers),
+            Spread::Contiguous => contiguous_holders(grid, workers),
             Spread::Interleaved => grid.min_with(workers.runtime()),
         }
-    }
-
-    /// The runs of `grid` tiles cut contiguously among `workers` that hold a tile, a run being
-    /// `ceil(grid / workers)` tiles.
-    fn contiguous_holders(grid: usize, #[comptime] workers: usize) -> usize {
-        let run = quotient_rounded_up(grid, workers).max_with(1usize.runtime());
-        grid.plus(run.minus(1usize.runtime())).divided_by(run)
     }
 
     /// The instances the cube level distributes dimension `p` to: its workers where spread across
@@ -261,6 +263,55 @@ impl Relay<'_> {
     }
 }
 
+/// The runs of `grid` tiles cut contiguously among `workers` that hold a tile, a run being
+/// `ceil(grid / workers)` tiles.
+///
+/// # Assumptions
+///
+/// `workers` is at least one.
+#[cube(harness)]
+fn contiguous_holders(grid: usize, #[comptime] workers: usize) -> usize {
+    let run = quotient_rounded_up(grid, workers).max_with(1usize.runtime());
+    grid.plus(run.minus(1usize.runtime())).divided_by(run)
+}
+
+/// `counter` with one more mixed-radix digit, `position` of `radix`, counted in below it.
+#[cube(harness)]
+fn mixed_radix_digit(counter: usize, radix: usize, position: usize) -> usize {
+    counter.times(radix).plus(position)
+}
+
 pub fn relay_counters(this: &Partitioning) -> usize {
     this.instances(Coverage::Distribute(ComputeScope::Cube)) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Ten tiles over four workers run three a worker, so four runs hold a tile.
+    #[test]
+    fn every_run_holds_a_tile_where_the_grid_fills_them() {
+        assert_eq!(contiguous_holders::harness::<TestRuntime>(10, 4), 4);
+    }
+
+    /// Five tiles over four workers run two a worker, so only three runs hold a tile.
+    #[test]
+    fn the_runs_past_the_grid_hold_no_tile() {
+        assert_eq!(contiguous_holders::harness::<TestRuntime>(5, 4), 3);
+    }
+
+    /// No tile is held by no run.
+    #[test]
+    fn an_empty_grid_has_no_holder() {
+        assert_eq!(contiguous_holders::harness::<TestRuntime>(0, 4), 0);
+    }
+
+    /// A digit is counted in below the ones before it.
+    #[test]
+    fn a_digit_counts_in_below_the_counter() {
+        assert_eq!(mixed_radix_digit::harness::<TestRuntime>(2, 3, 1), 7);
+    }
 }

@@ -66,7 +66,7 @@ impl Region {
         #[unroll]
         for i in 0..comptime!(self.path.len()) {
             if let Some(tile) = comptime!(self.path.level(i).tile(dimension)) {
-                origin += self.step_at(i).coord(dimension) * tile;
+                origin = origin_past(origin, self.step_at(i).coord(dimension), tile);
             }
         }
         origin
@@ -216,6 +216,12 @@ fn col_coordinate(c1: usize, #[comptime] leads: bool) -> u32 {
     }
 }
 
+/// `origin` moved on past `coord` tiles of `tile` cells: one level's share of a region's origin.
+#[cube(harness)]
+fn origin_past(origin: usize, coord: usize, #[comptime] tile: usize) -> usize {
+    origin.plus(coord.times(tile.runtime()))
+}
+
 /// Host-side stand-in for `for plane in cube`; never runs.
 impl IntoIterator for Region {
     type Item = Region;
@@ -298,6 +304,12 @@ mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    /// An origin moves on by the tiles its level's coordinate counts.
+    #[test]
+    fn an_origin_moves_past_its_coordinate_in_tiles() {
+        assert_eq!(origin_past::harness::<TestRuntime>(16, 3, 8), 40);
+    }
 
     #[test]
     fn a_position_leading_the_column_group_takes_the_coordinate() {

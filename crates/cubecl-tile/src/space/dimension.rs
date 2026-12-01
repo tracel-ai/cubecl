@@ -35,7 +35,9 @@ impl<T: Copy> DimensionMap<T> {
     }
 
     /// The dimensions in declared order.
-    pub fn dimensions(&self) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
+    pub fn dimensions(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
         self.entries.iter().map(|&(a, _)| a)
     }
 
