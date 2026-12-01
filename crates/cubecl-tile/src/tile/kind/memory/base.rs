@@ -1329,22 +1329,33 @@ pub enum Schedule {
     Cyclic,
 }
 
-impl Write {
-    /// Refuse an accumulation `split` leaves in pieces unless this write adds them, a relay whose
+/// An accumulation drained into a write: the write, how the accumulation's cells are split, and
+/// the monoid that combines them.
+#[derive(Clone, Copy, Debug)]
+pub struct AccumulationDrain {
+    pub write: Write,
+    pub split: SplitShare,
+    pub monoid: Monoid,
+}
+
+impl AccumulationDrain {
+    /// Panics, naming `site`, on an accumulation `split` leaves in pieces unless `write` adds
+    /// them, a relay whose
     /// partials the planes of one cube write at once, which no turn across cubes serializes, and
     /// a `monoid` other than a sum into a destination that adds.
-    pub(crate) fn admits(self, split: SplitShare, monoid: Monoid, site: &str) {
-        match (self, monoid) {
+    pub fn assert_admitted(&self, site: &str) {
+        let (write, split, monoid) = (self.write, self.split, self.monoid);
+        match (write, monoid) {
             (Write::Accumulate | Write::Exclusive(_), Monoid::Prod | Monoid::Max | Monoid::Min) => {
                 panic!(
-                    "{site}: this destination adds ({self:?}), atomically or relayed, so a \
+                    "{site}: this destination adds ({write:?}), atomically or relayed, so a \
                  {monoid:?} accumulation into it would come out summed. Drain it into a \
                  replacing destination, combining the partials first where they are split."
                 )
             }
             (Write::Accumulate | Write::Exclusive(_), Monoid::Sum) | (Write::Replace, _) => {}
         }
-        match (split, self) {
+        match (split, write) {
             (SplitShare::Whole, _)
             | (
                 SplitShare::PartialAcrossCubes | SplitShare::PartialAcrossPlanes,
@@ -1417,27 +1428,38 @@ impl Boundary {
     }
 }
 
-impl Boundary {
-    /// The monoid whose identity a read past the edge returns, over an operand's per-axis
-    /// `boundaries`: the one an [`Identity`](Boundary::Identity) names, or `None` where every
-    /// edge reads zero, the sum's identity included, or clamps.
-    pub(crate) fn edge_identity(boundaries: &[Option<Boundary>]) -> Option<Monoid> {
-        boundaries
-            .iter()
-            .flatten()
-            .find_map(|boundary| match boundary.normalized() {
+/// An operand's boundary mode along each of its coordinate dimensions, as data: what its edges
+/// fill past the edge.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundaryModes<'a> {
+    /// The mode of each coordinate dimension, `None` where unchecked: an Arrival Usage, read in
+    /// order.
+    pub modes: &'a [Option<Boundary>],
+}
+
+impl BoundaryModes<'_> {
+    /// The monoid whose identity a read past the edge returns: the one an
+    /// [`Identity`](Boundary::Identity) names, or `None` where every edge reads zero, the sum's
+    /// identity included, or clamps.
+    pub fn identity(&self) -> Option<Monoid> {
+        self.filled_sum_as_zero(true)
+            .find_map(|boundary| match boundary {
                 Boundary::Identity(monoid) => Some(monoid),
                 Boundary::Zero | Boundary::Clamp => None,
             })
     }
 
-    /// This boundary with the sum's identity spelled as [`Zero`](Boundary::Zero), the value it
-    /// fills past the edge over plain values; every other boundary as itself.
-    pub(crate) fn normalized(self) -> Boundary {
-        match self {
-            Boundary::Identity(Monoid::Sum) => Boundary::Zero,
-            other => other,
-        }
+    /// Each stated boundary, the sum's identity spelled as [`Zero`](Boundary::Zero) where
+    /// `sum_as_zero`: the value a plain operand fills past the edge, which a packed word's raw
+    /// fill is not.
+    pub fn filled_sum_as_zero(&self, sum_as_zero: bool) -> impl Iterator<Item = Boundary> + '_ {
+        self.modes
+            .iter()
+            .flatten()
+            .map(move |&boundary| match boundary {
+                Boundary::Identity(Monoid::Sum) if sum_as_zero => Boundary::Zero,
+                other => other,
+            })
     }
 }
 
@@ -1530,24 +1552,45 @@ impl WindowStorage {
 mod tests {
     use super::*;
 
+    fn admit(write: Write, split: SplitShare, monoid: Monoid, site: &str) {
+        AccumulationDrain {
+            write,
+            split,
+            monoid,
+        }
+        .assert_admitted(site);
+    }
+
     /// A relay takes one cube at a time: the cubes of a split meet it in turns, and an atomic
     /// destination takes a split at either scope.
     #[test]
     fn a_relay_takes_a_split_across_cubes() {
-        Write::Exclusive(Schedule::Sequential).admits(
+        admit(
+            Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossCubes,
             Monoid::Sum,
             "test",
         );
-        Write::Accumulate.admits(SplitShare::PartialAcrossCubes, Monoid::Sum, "test");
-        Write::Accumulate.admits(SplitShare::PartialAcrossPlanes, Monoid::Sum, "test");
+        admit(
+            Write::Accumulate,
+            SplitShare::PartialAcrossCubes,
+            Monoid::Sum,
+            "test",
+        );
+        admit(
+            Write::Accumulate,
+            SplitShare::PartialAcrossPlanes,
+            Monoid::Sum,
+            "test",
+        );
     }
 
     /// The planes of one cube write a cell at once, which no turn across cubes serializes.
     #[test]
     #[should_panic(expected = "split across the planes of one cube")]
     fn a_relay_refuses_a_split_across_planes() {
-        Write::Exclusive(Schedule::Sequential).admits(
+        admit(
+            Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossPlanes,
             Monoid::Sum,
             "test",
@@ -1558,13 +1601,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "would come out summed")]
     fn an_atomic_destination_refuses_a_max() {
-        Write::Accumulate.admits(SplitShare::Whole, Monoid::Max, "test");
+        admit(Write::Accumulate, SplitShare::Whole, Monoid::Max, "test");
     }
 
     #[test]
     #[should_panic(expected = "would come out summed")]
     fn a_relay_refuses_a_max() {
-        Write::Exclusive(Schedule::Sequential).admits(
+        admit(
+            Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossCubes,
             Monoid::Max,
             "test",
@@ -1575,7 +1619,7 @@ mod tests {
     #[test]
     fn a_replacing_destination_takes_any_monoid() {
         for monoid in [Monoid::Sum, Monoid::Prod, Monoid::Max, Monoid::Min] {
-            Write::Replace.admits(SplitShare::Whole, monoid, "test");
+            admit(Write::Replace, SplitShare::Whole, monoid, "test");
         }
     }
 }

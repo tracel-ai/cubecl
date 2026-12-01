@@ -450,7 +450,12 @@ pub fn edged<'b, T: Numeric, W: Size, C: Coordinates + 'b>(
     view: View<'b, Vector<T, W>, C>,
     #[comptime] check: bool,
 ) -> Masked<'b, Vector<T, W>, C> {
-    let identity = comptime!(Boundary::edge_identity(&this.window().boundaries));
+    let identity = comptime!(
+        BoundaryModes {
+            modes: &this.window().boundaries
+        }
+        .identity()
+    );
     match identity {
         Some(monoid) => Masked::filled(
             view,
@@ -1155,10 +1160,10 @@ pub fn within(
     // Past `until` the window reads zero, and a masked read fills every axis with one value.
     let boundaries = comptime!(zeroed_along(&this.window().boundaries, rank, at));
     comptime!(assert!(
-        Boundary::edge_identity(&boundaries).is_none(),
+        BoundaryModes { modes: &boundaries }.identity().is_none(),
         "Memory::within: a window reads zero past `until` along {dimension:?}, so no other \
          dimension of it should read a monoid's identity but the sum's past its edge; it reads {:?}'s",
-        Boundary::edge_identity(&boundaries)
+        BoundaryModes { modes: &boundaries }.identity()
     ));
 
     let mut origin = Coords::<i32>::new();

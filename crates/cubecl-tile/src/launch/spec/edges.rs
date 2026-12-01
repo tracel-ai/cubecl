@@ -1,5 +1,6 @@
 //! What decides how a launch reads an operand's edges ([`Edges`]).
 
+use crate::tile::kind::memory::base::BoundaryModes;
 use crate::{Boundary, Decline, Delivery, Issuer, Monoid, Packing, Storage};
 
 /// The facts of an operand's spec that decide how a launch reads its edges: the mode of each
@@ -21,15 +22,9 @@ impl Edges<'_> {
         // A plain value's sum identity is zero; a packed word's past-edge fill decodes as code
         // 0, which need not be the value 0, so it keeps the identity it states.
         let plain = matches!(self.packing, Packing::Plain);
-        let read = |boundary: Boundary| {
-            if plain {
-                boundary.normalized()
-            } else {
-                boundary
-            }
-        };
-        for &boundary in self.modes.iter().flatten() {
-            self.delivery.reads_edge(read(boundary))?;
+        let modes = BoundaryModes { modes: self.modes };
+        for boundary in modes.filled_sum_as_zero(plain) {
+            self.delivery.reads_edge(boundary)?;
         }
         let identity = self
             .modes
@@ -41,15 +36,13 @@ impl Edges<'_> {
         }
         // A masked read fills every position past an edge with one value: zero is the sum's
         // identity.
-        let mut fills =
-            self.modes
-                .iter()
-                .flatten()
-                .filter_map(|boundary| match boundary.normalized() {
-                    Boundary::Zero => Some(Monoid::Sum),
-                    Boundary::Identity(monoid) => Some(monoid),
-                    Boundary::Clamp => None,
-                });
+        let mut fills = modes
+            .filled_sum_as_zero(true)
+            .filter_map(|boundary| match boundary {
+                Boundary::Zero => Some(Monoid::Sum),
+                Boundary::Identity(monoid) => Some(monoid),
+                Boundary::Clamp => None,
+            });
         if let Some(first) = fills.next()
             && fills.any(|other| other != first)
         {
