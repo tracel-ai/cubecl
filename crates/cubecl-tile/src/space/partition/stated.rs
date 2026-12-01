@@ -337,21 +337,70 @@ impl<'a> StatedPartitioning<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CubeOrder, Spread};
+    use crate::{CubeOrder, Levels, Spread};
 
     const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
 
     fn plane_launch() -> Level {
         Level::spanning_launch(&[(M, 2)], PlaneOrder::new(&[], CubeOrder::RowMajor))
     }
 
     fn assert_valid(levels: &[Level]) {
-        let space = Space::new(&[(M, 64)]);
+        let space = Space::new(&[(M, 64), (N, 64)]);
         StatedPartitioning {
             space: &space,
             levels,
         }
         .assert_valid();
+    }
+
+    /// A cube's planes are dealt singly or in groups, not both.
+    #[test]
+    #[should_panic(expected = "dealt singly or in groups of one size")]
+    fn planes_beside_plane_groups_panic() {
+        assert_valid(&[
+            Levels::leaf(&[(N, 8)]).plane_groups(4, &[(N, 2)]).level(),
+            Levels::leaf(&[(M, 8)]).planes(&[(M, 2)]).level(),
+        ]);
+    }
+
+    /// A scope's instances take one level's tiles, so a second level over the same scope panics.
+    #[test]
+    #[should_panic(expected = "two levels distribute over Plane")]
+    fn two_levels_over_one_scope_panic() {
+        assert_valid(
+            &Levels::leaf(&[(M, 8), (N, 8)])
+                .planes(&[(M, 2)])
+                .planes(&[(N, 2)])
+                .build(),
+        );
+    }
+
+    /// A dynamic extent's overhang is the concrete space's to answer.
+    #[test]
+    #[should_panic(expected = "concrete space")]
+    fn overhangs_of_a_dynamic_dimension_panics() {
+        let space = Space::new(&[(M, 64)]).all_dynamic();
+        let levels = Levels::leaf(&[(M, 16)]).walk_every(&[M]).build();
+        let stated = StatedPartitioning {
+            space: &space,
+            levels: &levels,
+        };
+        let _ = stated.overhangs(M);
+    }
+
+    /// A scope no level distributes over has no box.
+    #[test]
+    #[should_panic(expected = "some level should distribute over Plane")]
+    fn the_box_of_an_undistributed_scope_panics() {
+        let space = Space::new(&[(M, 64)]);
+        let levels = Levels::leaf(&[(M, 16)]).walk_every(&[M]).build();
+        let stated = StatedPartitioning {
+            space: &space,
+            levels: &levels,
+        };
+        let _ = stated.box_of(ComputeScope::Plane);
     }
 
     /// The launch's planes take the outermost level, never one below another.

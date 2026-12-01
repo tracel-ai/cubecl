@@ -9,7 +9,7 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::zspace::Tiling;
 
 use crate::launch::test_launches::*;
-use crate::launch::{BoundaryPolicy, Decline, Delivery, Grid};
+use crate::launch::{BoundaryPolicy, Decline, Grid};
 use crate::{
     Boundary, Dimension, Geometry, Launcher, Levels, Monoid, Partitioning, Projection, Space,
     kind::Field,
@@ -65,23 +65,6 @@ fn stride_order_over_fewer_axes_than_labels_declines() {
     );
 }
 
-/// A tensor is moved by its units; a delivery that moves a tensor map's box declines.
-#[test]
-fn a_tensor_moved_as_a_tensor_map_declines() {
-    let client = test_cubecl::test_device().client();
-    let launch = launch(&client, 8, 8);
-    let declined = launch
-        .arg(binding(&client, &[8, 8]), f32::elem_type_native())
-        .dimensions(&[M, K])
-        .delivery(Delivery::Tma)
-        .build()
-        .err();
-    assert_eq!(
-        declined,
-        Some(Decline::TensorMovedAsTensorMap(Delivery::Tma))
-    );
-}
-
 /// A statement of a mode for each of fewer dimensions than the operand has is no statement of its
 /// edges.
 #[test]
@@ -112,24 +95,6 @@ fn a_restated_edge_that_fills_otherwise_declines() {
     let max = Some(Boundary::Identity(crate::Monoid::Max));
     let declined = bound.with_boundaries(&[None, max]).err();
     assert_eq!(declined, Some(Decline::MixedEdgeFills));
-}
-
-/// An edge that reads a monoid's identity declines through an engine that copies memory to
-/// memory, which writes zero past the edge.
-#[test]
-fn an_identity_edge_through_a_copy_engine_declines() {
-    let client = test_cubecl::test_device().client();
-    let launch = overhanging_m(&client);
-    for delivery in [Delivery::AsyncPerUnit, Delivery::Tma] {
-        let refused = launch
-            .arg(binding(&client, &[18, 64]), f32::elem_type_native())
-            .dimensions(&[M, K])
-            .boundary(BoundaryPolicy::Every(Boundary::Identity(Monoid::Max)))
-            .delivery(delivery)
-            .build()
-            .err();
-        assert_eq!(refused, Some(Decline::IdentityEdgePastDelivery(delivery)));
-    }
 }
 
 /// An edge that reads a monoid's identity declines over packed words, which no one value's

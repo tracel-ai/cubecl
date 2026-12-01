@@ -327,7 +327,7 @@ impl<E: Float> OnlineSoftmax<E> {
     }
 
     /// The max of every plane's maxima, each plane's first unit (`writes`) writing its own into
-    /// `maxima` at its `plane`'s slots ([`plane_slot()`]).
+    /// `maxima` at its `plane`'s slots ([`plane_slot()`](super::accumulator::plane_slot)).
     fn merged_max(
         &self,
         maxima: &mut Shared<[E]>,
@@ -398,107 +398,4 @@ fn planes_sharing_slices(path: &Path, dimension: Dimension) -> usize {
         .iter()
         .map(|&(_, count)| count)
         .product::<usize>()
-}
-
-/// `1 / sum`, or zero for a slice whose every cell was masked, its sum zero.
-#[cube(harness)]
-pub fn live_recip<E: Float>(sum: E) -> E {
-    let live = sum > E::from_int(0);
-    select(live, sum.recip(), E::from_int(0))
-}
-
-/// A slice's logsumexp, `max + ln(sum)`, or the minimum value for a slice whose every cell was
-/// masked, its sum zero.
-#[cube(harness)]
-pub fn live_logsumexp<E: Float>(max: E, sum: E) -> E {
-    let live = sum > E::from_int(0);
-    select(live, max + sum.ln(), E::min_value())
-}
-
-/// A slice's offset in base 2, `max · log2_e`, or infinity for a slice whose max is still the
-/// minimum value, nothing live in it yet.
-#[cube(harness)]
-pub fn exp2_offset<E: Float>(max: E, log2_e: E) -> E {
-    let live = max > E::min_value();
-    select(live, max * log2_e, E::new(f64::INFINITY))
-}
-
-/// The max a slice moves on to: its scores' `max` where it rises more than `headroom` above the
-/// running `m`, `m` otherwise.
-#[cube(harness)]
-pub fn max_past_headroom<E: Float>(max: E, m: E, headroom: E) -> E {
-    select(max - m > headroom, max, m)
-}
-
-/// The slot of slice `slice` of plane `plane` in a cube's shared list of `slices` slots a plane,
-/// plane major: where the planes merging one state meet.
-#[cube(harness)]
-pub fn plane_slot(plane: usize, #[comptime] slices: usize, slice: usize) -> usize {
-    plane.times(slices.runtime()).plus(slice)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
-
-    /// A plane's slots follow every slot of the planes before it.
-    #[test]
-    fn a_plane_slot_follows_the_earlier_planes_slots() {
-        assert_eq!(plane_slot::harness::<TestRuntime>(2, 4, 1), 9);
-    }
-
-    #[test]
-    fn a_live_sum_reads_its_reciprocal() {
-        assert_eq!(live_recip::harness::<TestRuntime, f32>(4.0), 0.25);
-    }
-
-    #[test]
-    fn a_masked_sum_reads_zero() {
-        assert_eq!(live_recip::harness::<TestRuntime, f32>(0.0), 0.0);
-    }
-
-    #[test]
-    fn a_live_slice_logsumexp_is_its_max_plus_the_log_of_its_sum() {
-        let got = live_logsumexp::harness::<TestRuntime, f32>(2.0, 1.0f32.exp());
-        assert!((got - 3.0).abs() < 1e-6, "{got}");
-    }
-
-    #[test]
-    fn a_masked_slice_logsumexp_is_the_minimum_value() {
-        assert_eq!(
-            live_logsumexp::harness::<TestRuntime, f32>(2.0, 0.0),
-            f32::MIN
-        );
-    }
-
-    #[test]
-    fn a_live_slice_offset_is_its_max_in_base_2() {
-        assert_eq!(exp2_offset::harness::<TestRuntime, f32>(3.0, 2.0), 6.0);
-    }
-
-    #[test]
-    fn a_slice_with_nothing_live_offsets_by_infinity() {
-        assert_eq!(
-            exp2_offset::harness::<TestRuntime, f32>(f32::MIN, 2.0),
-            f32::INFINITY
-        );
-    }
-
-    #[test]
-    fn a_max_past_the_headroom_is_followed() {
-        assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0),
-            5.0
-        );
-    }
-
-    #[test]
-    fn a_max_within_the_headroom_keeps_the_running_max() {
-        assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(3.0, 1.0, 2.0),
-            1.0
-        );
-    }
 }

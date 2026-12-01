@@ -153,22 +153,6 @@ mod tests {
         );
     }
 
-    /// A packed word is not one value, so no value's identity fills it.
-    #[test]
-    fn an_identity_edge_of_packed_values_is_not_servable() {
-        let modes = [None, MAX];
-        let packed = Edges {
-            packing: Packing::Packed {
-                field: crate::Field::Index { bits: 4 },
-            },
-            ..edges(&modes)
-        };
-        assert_eq!(
-            packed.servability(),
-            Err(Decline::IdentityEdgeOfPackedValues)
-        );
-    }
-
     /// A masked read fills every position past an edge with one value, so two masking modes that
     /// fill differently are refused.
     #[test]
@@ -202,6 +186,21 @@ mod tests {
         assert_eq!(
             tiled.servability(),
             Err(Decline::CheckedInsideStorageTile { level: 1 })
+        );
+    }
+
+    /// A tensor map's copy engine also writes zero past the edge: an identity edge declines for
+    /// what it reads before the delivery is asked whether it moves a tensor.
+    #[test]
+    fn an_identity_edge_through_a_tensor_map_declines_for_its_fill() {
+        let modes = [None, MAX];
+        let mapped = Edges {
+            delivery: Delivery::Tma,
+            ..edges(&modes)
+        };
+        assert_eq!(
+            mapped.servability(),
+            Err(Decline::IdentityEdgePastDelivery(Delivery::Tma))
         );
     }
 

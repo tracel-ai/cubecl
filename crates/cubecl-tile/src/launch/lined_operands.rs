@@ -66,9 +66,9 @@ mod tests {
     const M: Dimension = Dimension(0);
     const K: Dimension = Dimension(1);
 
-    /// The widest width every operand serves and the leaf edge divides wins.
+    /// An operand serving every width leaves the widest the leaf edge divides.
     #[test]
-    fn the_widest_width_every_operand_serves_wins() {
+    fn the_widest_width_the_leaf_edge_divides_wins() {
         let geometry = Geometry::row_major(&[8, 16]);
         let lined = LinedOperands {
             dimension: K,
@@ -77,6 +77,22 @@ mod tests {
         assert_eq!(
             lined.widest_vector_size([1, 2, 4, 8].into_iter(), &[], || 4),
             4
+        );
+    }
+
+    /// A width the leaf edge divides is still refused where an operand does not serve it: two
+    /// values wide along `K`, its rows hold no line of four.
+    #[test]
+    fn the_widest_width_every_operand_serves_wins() {
+        let wide = Geometry::row_major(&[8, 16]);
+        let narrow = Geometry::row_major(&[8, 2]);
+        let lined = LinedOperands {
+            dimension: K,
+            operands: &[(&wide, &[M, K]), (&narrow, &[M, K])],
+        };
+        assert_eq!(
+            lined.widest_vector_size([1, 2, 4].into_iter(), &[], || 16),
+            2
         );
     }
 
@@ -89,7 +105,9 @@ mod tests {
             operands: &[(&geometry, &[M, K])],
         };
         assert_eq!(
-            lined.widest_vector_size([1, 2, 4].into_iter(), &[M], || 16),
+            lined.widest_vector_size([1, 2, 4].into_iter(), &[M], || {
+                unreachable!("a masked operand should not ask for the leaf edge")
+            }),
             1
         );
     }

@@ -57,12 +57,15 @@ mod tests {
     fn the_leaf_is_the_space_past_the_last_level() {
         let space = Space::new(&[(M, 64)]);
         let levels = [Level::every(&[(M, 16)]), Level::every(&[(M, 4)])];
-        assert_eq!(space.leaf(&levels).extent(M), 4);
+        let leaf = super::LevelCutter::new(&space, &levels).cut_to_leaf();
+        assert_eq!(leaf.extent(M), 4);
     }
 
     /// With no level, the leaf is the space itself.
     #[test]
     fn the_leaf_of_no_level_is_the_space() {
-        assert_eq!(Space::new(&[(M, 64)]).leaf(&[]).extent(M), 64);
+        let space = Space::new(&[(M, 64)]);
+        let leaf = super::LevelCutter::new(&space, &[]).cut_to_leaf();
+        assert_eq!(leaf.extent(M), 64);
     }
 }

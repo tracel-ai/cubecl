@@ -305,19 +305,6 @@ mod tests {
         assert_eq!(plain.cube_dim(32), CubeDim::new_2d(32, 4));
     }
 
-    /// A cube's planes are dealt singly or in groups, not both.
-    #[test]
-    #[should_panic(expected = "dealt singly or in groups of one size")]
-    fn planes_beside_plane_groups_are_refused() {
-        Partitioning::new(
-            Space::new(&[(M, 16), (N, 16)]),
-            vec![
-                Levels::leaf(&[(N, 8)]).plane_groups(4, &[(N, 2)]).level(),
-                Levels::leaf(&[(M, 8)]).planes(&[(M, 2)]).level(),
-            ],
-        );
-    }
-
     /// Filling planes widen the cube and change nothing else.
     #[test]
     fn a_filling_plane_widens_the_cube_and_nothing_else() {
@@ -357,20 +344,6 @@ mod tests {
             .planes(&[(M, 2)])
             .filled_by(1)
             .build();
-    }
-
-    /// A scope's instances take one level's tiles, so a second level over the same scope is
-    /// refused.
-    #[test]
-    #[should_panic(expected = "two levels distribute over Plane")]
-    fn two_levels_over_one_scope_are_refused() {
-        Partitioning::new(
-            Space::new(&[(M, 64), (N, 64)]),
-            Levels::leaf(&[(M, 8), (N, 8)])
-                .planes(&[(M, 2)])
-                .planes(&[(N, 2)])
-                .build(),
-        );
     }
 
     /// The overhanging dimensions are the ones some level's tile fails to divide, asked dimension
@@ -450,15 +423,5 @@ mod tests {
     fn overhangs_with_no_level_never() {
         // No level: nothing to misdivide.
         assert!(!Partitioning::new(Space::new(&[(M, 7)]), vec![]).overhangs(M));
-    }
-
-    #[test]
-    #[should_panic(expected = "concrete space")]
-    fn overhangs_dynamic_dimension_panics() {
-        let partitioning = Partitioning::new(
-            Space::new(&[(M, 64)]).all_dynamic(),
-            Levels::leaf(&[(M, 16)]).walk_every(&[M]).build(),
-        );
-        let _ = partitioning.overhangs(M);
     }
 }

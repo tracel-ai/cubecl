@@ -1556,36 +1556,55 @@ impl WindowStorage {
 mod tests {
     use super::*;
 
-    fn admit(write: Write, split: SplitShare, monoid: Monoid, site: &str) {
+    fn admit(write: Write, split: SplitShare, monoid: Monoid) {
         AccumulationDrain {
             write,
             split,
             monoid,
         }
-        .assert_admitted(site);
+        .assert_admitted("test");
     }
 
-    /// A relay takes one cube at a time: the cubes of a split meet it in turns, and an atomic
-    /// destination takes a split at either scope.
+    /// The message `admit` panics with, `None` where it admits the drain.
+    fn refusal(write: Write, split: SplitShare, monoid: Monoid) -> Option<String> {
+        std::panic::catch_unwind(|| admit(write, split, monoid))
+            .err()
+            .map(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("assert_admitted should panic with a formatted message")
+            })
+    }
+
+    /// A relay takes one cube at a time, so the cubes of a split meet it in turns.
     #[test]
     fn a_relay_takes_a_split_across_cubes() {
         admit(
             Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossCubes,
             Monoid::Sum,
-            "test",
         );
-        admit(
-            Write::Accumulate,
+    }
+
+    /// An atomic destination combines every write, so it takes a split at either scope.
+    #[test]
+    fn an_atomic_destination_takes_a_split_at_either_scope() {
+        for split in [
             SplitShare::PartialAcrossCubes,
-            Monoid::Sum,
-            "test",
-        );
+            SplitShare::PartialAcrossPlanes,
+        ] {
+            admit(Write::Accumulate, split, Monoid::Sum);
+        }
+    }
+
+    /// A cube barrier orders the planes of one cube, so cyclic rounds take a split across them.
+    #[test]
+    fn cyclic_rounds_take_a_split_across_planes() {
         admit(
-            Write::Accumulate,
+            Write::Exclusive(Schedule::Cyclic),
             SplitShare::PartialAcrossPlanes,
             Monoid::Sum,
-            "test",
         );
     }
 
@@ -1597,33 +1616,72 @@ mod tests {
             Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossPlanes,
             Monoid::Sum,
-            "test",
         );
     }
 
-    /// A destination that adds sums whatever it is handed, so it takes only a sum.
+    /// A cube barrier orders no cubes, so cyclic rounds refuse a split across them.
     #[test]
-    #[should_panic(expected = "would come out summed")]
-    fn an_atomic_destination_refuses_a_max() {
-        admit(Write::Accumulate, SplitShare::Whole, Monoid::Max, "test");
-    }
-
-    #[test]
-    #[should_panic(expected = "would come out summed")]
-    fn a_relay_refuses_a_max() {
+    #[should_panic(expected = "split across cubes and its destination takes its writers in cyclic")]
+    fn cyclic_rounds_refuse_a_split_across_cubes() {
         admit(
-            Write::Exclusive(Schedule::Sequential),
+            Write::Exclusive(Schedule::Cyclic),
             SplitShare::PartialAcrossCubes,
-            Monoid::Max,
-            "test",
+            Monoid::Sum,
         );
+    }
+
+    /// A replacing destination keeps one partial of a split and loses the rest.
+    #[test]
+    #[should_panic(expected = "replaces rather than accumulates")]
+    fn a_replacing_destination_refuses_a_split() {
+        admit(Write::Replace, SplitShare::PartialAcrossPlanes, Monoid::Sum);
+    }
+
+    /// A destination that adds, atomically or relayed, sums whatever it is handed, so it takes
+    /// only a sum.
+    #[test]
+    fn an_adding_destination_refuses_a_max() {
+        for write in [Write::Accumulate, Write::Exclusive(Schedule::Sequential)] {
+            let refused = refusal(write, SplitShare::Whole, Monoid::Max);
+            assert!(
+                refused.is_some_and(|message| message.contains("would come out summed")),
+                "{write:?}"
+            );
+        }
     }
 
     /// A replacing destination takes any monoid: each cell is its writer's own.
     #[test]
     fn a_replacing_destination_takes_any_monoid() {
         for monoid in [Monoid::Sum, Monoid::Prod, Monoid::Max, Monoid::Min] {
-            admit(Write::Replace, SplitShare::Whole, monoid, "test");
+            admit(Write::Replace, SplitShare::Whole, monoid);
         }
+    }
+
+    /// The sum's identity reads zero, so edges filled with it read no monoid's identity.
+    #[test]
+    fn the_sums_identity_edge_reads_no_identity() {
+        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
+        assert_eq!(BoundaryModes { modes: &modes }.identity(), None);
+    }
+
+    /// An edge filled with a max's identity reads it.
+    #[test]
+    fn a_max_identity_edge_reads_the_max() {
+        let modes = [Some(Boundary::Zero), Some(Boundary::Identity(Monoid::Max))];
+        assert_eq!(
+            BoundaryModes { modes: &modes }.identity(),
+            Some(Monoid::Max)
+        );
+    }
+
+    /// A packed word's fill is not the value zero, so the sum's identity is kept as stated.
+    #[test]
+    fn the_sums_identity_is_kept_where_not_read_as_zero() {
+        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
+        let filled: Vec<Boundary> = BoundaryModes { modes: &modes }
+            .filled_sum_as_zero(false)
+            .collect();
+        assert_eq!(filled, vec![Boundary::Identity(Monoid::Sum)]);
     }
 }
