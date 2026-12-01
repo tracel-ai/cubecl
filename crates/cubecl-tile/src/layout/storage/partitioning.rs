@@ -67,26 +67,12 @@ impl StoragePartitioning {
         }
     }
 
-    /// The buffer's axes, coarsest first, each named by the dimension it is a piece of.
+    /// As [`StoragePartitioning::labels`](crate::StoragePartitioning::labels).
     pub fn labels(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
         self.as_stated().labels(dimensions)
     }
 
-    /// The buffer storing a tensor of `extents`: its axes in [`labels`](Self::labels)' order and
-    /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
-    /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
-    ///
-    /// # Guarantees
-    ///
-    /// The geometry spans the full requested extents.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::StorageOrderUnmatched`] for a folded broadcast whose retained
-    /// [`order`](Self::order) does not hold the requested dimensions exactly, each once,
-    /// [`Decline::StoredTileUnwhole`] where a
-    /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
-    /// the pieces cannot be recorded as a tiling.
+    /// As [`StoragePartitioning::physical`](crate::StoragePartitioning::physical).
     pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
         self.as_stated().physical(extents)
     }
@@ -173,9 +159,7 @@ impl StoragePartitioning {
         })
     }
 
-    /// The axes of a buffer storing `dimensions` as `fragments` pieces each, level-major, each the
-    /// dimension it is a piece of and how many of that dimension's pieces are coarser: `[k, n]`
-    /// stored `[k/32, n/32, 32, 32]` is `[(K, 0), (N, 0), (K, 1), (N, 1)]`.
+    /// As [`StoragePartitioning::level_major`](crate::StoragePartitioning::level_major).
     pub(crate) fn level_major(
         dimensions: &[Dimension],
         fragments: &[usize],
@@ -183,10 +167,7 @@ impl StoragePartitioning {
         StatedStoragePartitioning::level_major(dimensions, fragments)
     }
 
-    /// Whether `tile`, finest first, is held by this partitioning over a tensor of `extents`.
-    /// For a partitioning read from a buffer, supply that buffer's logical extents.
-    /// Stated tiles are taken whole; the rest of a dimension may be divided.
-    /// Reaching a zero count while consuming the tile returns [`TileMisfit::Unwhole`].
+    /// As [`StoragePartitioning::holds`](crate::StoragePartitioning::holds).
     pub(crate) fn holds(
         &self,
         tile: &[(Dimension, usize)],
@@ -195,9 +176,7 @@ impl StoragePartitioning {
         self.as_stated().holds(tile, extents)
     }
 
-    /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
-    /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
-    /// the bound geometry's [`dense_run`](Geometry::dense_run) says how far a run really goes.
+    /// As [`StoragePartitioning::contiguous_tiles`](crate::StoragePartitioning::contiguous_tiles).
     pub(crate) fn contiguous_tiles(
         &self,
         extents: &[(Dimension, usize)],

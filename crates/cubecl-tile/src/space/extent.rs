@@ -24,6 +24,7 @@ impl Extent {
         }
     }
 
+    /// As [`Space::is_dynamic`](crate::Space::is_dynamic).
     pub fn is_dynamic(self) -> bool {
         matches!(self, Extent::Dynamic)
     }
@@ -56,42 +57,37 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// As [`Space::rank`](crate::Space::rank).
     pub fn rank(&self) -> usize {
         self.extents.len()
     }
 
+    /// As [`Space::dimension_at`](crate::Space::dimension_at).
     pub fn dimension_at(&self, i: usize) -> Dimension {
         self.extents.dimension_at(i)
     }
 
+    /// As [`Space::position`](crate::Space::position).
     pub fn position(&self, dimension: Dimension) -> usize {
         self.extents.position(dimension)
     }
 
+    /// As [`Space::contains`](crate::Space::contains).
     pub fn contains(&self, dimension: Dimension) -> bool {
         self.extents.contains(dimension)
     }
 
+    /// As [`Space::dimensions`](crate::Space::dimensions).
     pub fn dimensions(&self) -> impl Iterator<Item = Dimension> + '_ {
         self.extents.dimensions()
     }
 
-    /// The dimension's comptime size.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// As [`Space::extent`](crate::Space::extent).
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.extent_raw(dimension).get()
     }
 
-    /// Dimension `i`'s comptime size.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// As [`Space::extent_at`](crate::Space::extent_at).
     pub fn extent_at(&self, i: usize) -> usize {
         self.extent(self.dimension_at(i))
     }
@@ -100,21 +96,13 @@ impl Shape {
         self.extent_raw(dimension).is_dynamic()
     }
 
-    /// Each dimension with its comptime size, in dimension order.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
+    /// As [`Space::extents`](crate::Space::extents).
     pub fn static_extents(&self) -> impl Iterator<Item = (Dimension, usize)> + '_ {
         self.dimensions()
             .map(|dimension| (dimension, self.extent(dimension)))
     }
 
-    /// How far this box reaches along `dimension`: one where it does not name it.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
+    /// As [`Space::along`](crate::Space::along).
     pub fn along(&self, dimension: Dimension) -> usize {
         if self.contains(dimension) {
             return self.extent(dimension);
@@ -122,12 +110,7 @@ impl Shape {
         1
     }
 
-    /// How many of `tile` this box is long along `dimension`: `None` where it is no positive whole
-    /// number of them, or `tile` is zero long there.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
+    /// As [`Space::count_along`](crate::Space::count_along).
     pub fn count_along(&self, dimension: Dimension, tile: &Shape) -> Option<usize> {
         let (whole, part) = (self.along(dimension), tile.along(dimension));
         if whole == 0 || part == 0 {
@@ -136,17 +119,7 @@ impl Shape {
         whole.is_multiple_of(part).then(|| whole / part)
     }
 
-    /// How many `tile`s this box holds, laid side by side along every dimension `tile` names; a
-    /// dimension it does not name it spans whole, one tile serving every position along it. An
-    /// `f16` activation loaded `{k 8}` fills a step `{k 16, n 16}` in two loads.
-    ///
-    /// # Assumptions
-    ///
-    /// This box holds every dimension `tile` names, at an extent `tile`'s divides.
-    ///
-    /// # Panics
-    ///
-    /// Where `tile` breaks that Assumption.
+    /// As [`Space::tiles`](crate::Space::tiles).
     pub fn tiles(&self, tile: &Shape) -> usize {
         tile.dimensions()
             .map(|dimension| {
@@ -160,27 +133,14 @@ impl Shape {
             .product()
     }
 
-    /// How many cells the box holds.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, breaking the type's Assumption.
+    /// As [`Space::cells`](crate::Space::cells).
     pub fn cells(&self) -> usize {
         self.dimensions()
             .map(|dimension| self.extent(dimension))
             .product()
     }
 
-    /// The smallest box containing every `part`, dimensions in first-appearance order, shared
-    /// dimensions broadcast-merged. E.g. `{M,K} ∪ {K,N} ∪ {M,N} = {M,N,K}`.
-    ///
-    /// # Assumptions
-    ///
-    /// The parts that share a dimension agree on its extent there, or one of them is one wide.
-    ///
-    /// # Panics
-    ///
-    /// Where two parts break that Assumption.
+    /// As [`Space::merge`](crate::Space::merge).
     pub fn merge<'a>(parts: impl IntoIterator<Item = &'a Shape>) -> Shape {
         let mut entries: SmallVec<[(Dimension, Extent); MAX_RANK]> = SmallVec::new();
         for part in parts {
@@ -195,7 +155,7 @@ impl Shape {
         Shape::new(&entries)
     }
 
-    /// The dimensions `operands` jointly contract against `output`.
+    /// As [`Space::contracted`](crate::Space::contracted).
     pub fn contracted<'a>(
         operands: impl IntoIterator<Item = &'a Shape> + Clone,
         output: &Shape,
@@ -217,23 +177,25 @@ impl Shape {
 }
 
 impl Shape {
+    /// As [`Space::from_extents`](crate::Space::from_extents).
     pub(crate) fn new(extents: &[(Dimension, Extent)]) -> Self {
         Shape {
             extents: DimensionMap::new(extents),
         }
     }
 
+    /// As [`Space::runtime_extent_at`](crate::Space::runtime_extent_at).
     pub(crate) fn extent_raw(&self, dimension: Dimension) -> Extent {
         self.extents.get(dimension)
     }
 
-    /// Every dimension is [`Static`](Extent::Static), so a walk over it is fully comptime.
+    /// As [`Space::is_static`](crate::Space::is_static).
     pub(crate) fn is_static(&self) -> bool {
         self.dimensions()
             .all(|dimension| !self.is_dynamic(dimension))
     }
 
-    /// The box [`Space::subspace`] keeps.
+    /// As [`Space::subspace`](crate::Space::subspace).
     pub(crate) fn subspace(&self, dimensions: &[Dimension]) -> Shape {
         let entries: Vec<_> = dimensions
             .iter()
@@ -242,7 +204,7 @@ impl Shape {
         Shape::new(&entries)
     }
 
-    /// This box with the listed dimensions flipped to `Dynamic`.
+    /// As [`Space::with_dynamic`](crate::Space::with_dynamic).
     pub(crate) fn with_dynamic(&self, dimensions: &[Dimension]) -> Shape {
         for dimension in dimensions {
             assert!(
@@ -264,7 +226,7 @@ impl Shape {
         Shape::new(&entries)
     }
 
-    /// Whether `other` is this box with some one-wide dimensions dropped, order and extents kept.
+    /// As [`Space::narrows_to`](crate::Space::narrows_to).
     pub(crate) fn narrows_to(&self, other: &Shape) -> bool {
         self.dimensions()
             .filter(|&dimension| other.contains(dimension))
@@ -278,10 +240,7 @@ impl Shape {
                 .all(|dimension| self.extent(dimension) == other.along(dimension))
     }
 
-    /// This box listed in `held`'s order where `held` spans its dimensions longer than one, the
-    /// one-wide ones it leaves out first, as it is otherwise: the box a plane-resident accumulator
-    /// writes through, its fragments' rows along its own leading dimensions whatever order the
-    /// memory it drains into lists them in.
+    /// As [`Space::in_order_of`](crate::Space::in_order_of).
     pub(crate) fn in_order_of(&self, held: &Shape) -> Shape {
         let one_wide =
             |dimension: &Dimension| matches!(self.extent_raw(*dimension), Extent::Static(1));
@@ -300,8 +259,7 @@ impl Shape {
         )
     }
 
-    /// Whether this box divides `other`: along each of its dimensions, its extent divides
-    /// `other`'s, one where `other` does not name the dimension.
+    /// As [`Space::divides`](crate::Space::divides).
     pub(crate) fn divides(&self, other: &Shape) -> bool {
         self.dimensions()
             .all(|dimension| other.along(dimension).is_multiple_of(self.along(dimension)))
@@ -341,7 +299,7 @@ impl Shape {
             .expect("some count of a box should be a multiple of every divisor")
     }
 
-    /// The dimensions in this box but not in `output`: those contracted.
+    /// As [`Space::difference`](crate::Space::difference).
     pub(crate) fn difference<'a>(
         &'a self,
         output: &'a Shape,
@@ -350,7 +308,7 @@ impl Shape {
             .filter(move |&dimension| !output.contains(dimension))
     }
 
-    /// How many contracted values one step consumes off a `width`-wide line of this operand.
+    /// As [`Space::contracted_per_step`](crate::Space::contracted_per_step).
     pub(crate) fn contracted_per_step(&self, contracted: &[Dimension], width: usize) -> usize {
         let lined = self.dimension_at(self.rank() - 1);
         let whole_lines = match self.extent_raw(lined) {
@@ -361,14 +319,14 @@ impl Shape {
         if sums_lines { width } else { 1 }
     }
 
-    /// The `k` edge this operand contracts over against `output`.
+    /// As [`Space::contracted_extent`](crate::Space::contracted_extent).
     pub(crate) fn contracted_extent(&self, output: &Shape) -> usize {
         self.difference(output)
             .map(|dimension| self.extent(dimension))
             .product()
     }
 
-    /// Whether `lhs` and `rhs` enumerate their jointly contracted dimensions in the same order.
+    /// As [`Space::contraction_agrees`](crate::Space::contraction_agrees).
     pub(crate) fn contraction_agrees(lhs: &Shape, rhs: &Shape, output: &Shape) -> bool {
         let joint = Shape::contracted([lhs, rhs], output);
         let listed = |operand: &Shape| -> SmallVec<[Dimension; MAX_RANK]> {
@@ -380,8 +338,7 @@ impl Shape {
         listed(lhs) == listed(rhs)
     }
 
-    /// How many slices along `dimension` the box holds: one for every index of its other
-    /// dimensions.
+    /// As [`Space::slices_along`](crate::Space::slices_along).
     pub(crate) fn slices_along(&self, dimension: Dimension) -> usize {
         self.dimensions()
             .filter(|&other| other != dimension)
@@ -389,7 +346,7 @@ impl Shape {
             .product()
     }
 
-    /// The widest run along `dimension` that divides both `widest` and this box's extent there.
+    /// As [`Space::whole_run`](crate::Space::whole_run).
     pub(crate) fn whole_run(&self, dimension: Dimension, widest: usize) -> usize {
         gcd(widest, self.extent(dimension))
     }

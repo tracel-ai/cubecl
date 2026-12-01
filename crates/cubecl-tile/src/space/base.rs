@@ -10,8 +10,7 @@ use crate::{Dimension, Extent, Level, Shape};
 pub const MAX_RANK: usize = 6;
 
 /// The dimensions a kernel's work spans, each with its extent, in canonical order: a `Static`
-/// extent known as the kernel compiles, a `Dynamic` one read at run time. Its box algebra is its
-/// [`Shape`]'s.
+/// extent known as the kernel compiles, a `Dynamic` one read at run time.
 ///
 /// # Assumptions
 ///
@@ -69,22 +68,12 @@ impl SpaceExpand {
         self.shape.dimensions()
     }
 
-    /// The dimension's comptime size.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// As [`Space::extent`].
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.shape.extent(dimension)
     }
 
-    /// Dimension `i`'s comptime size.
-    ///
-    /// # Panics
-    ///
-    /// Where it reads the comptime size of a `Dynamic` extent, or of a dimension it does not hold,
-    /// breaking the type's Assumption.
+    /// As [`Space::extent_at`].
     pub fn extent_at(&self, i: usize) -> usize {
         self.shape.extent_at(i)
     }
@@ -198,7 +187,8 @@ impl Space {
         self.with_dynamic(&dimensions)
     }
 
-    /// The smallest space containing every `part` ([`Shape::merge`]).
+    /// The smallest box containing every `part`, dimensions in first-appearance order, shared
+    /// dimensions broadcast-merged. E.g. `{M,K} ∪ {K,N} ∪ {M,N} = {M,N,K}`.
     ///
     /// # Assumptions
     ///
@@ -211,7 +201,7 @@ impl Space {
         Space::from_shape(Shape::merge(parts.iter().map(|part| &part.shape)))
     }
 
-    /// The static extents, in dimension order.
+    /// Each dimension with its comptime size, in dimension order.
     ///
     /// # Panics
     ///
@@ -239,11 +229,13 @@ impl Space {
         self.shape.count_along(dimension, &tile.shape)
     }
 
-    /// How many `tile`s this space holds ([`Shape::tiles`]).
+    /// How many `tile`s this box holds, laid side by side along every dimension `tile` names; a
+    /// dimension it does not name it spans whole, one tile serving every position along it. An
+    /// `f16` activation loaded `{k 8}` fills a step `{k 16, n 16}` in two loads.
     ///
     /// # Assumptions
     ///
-    /// This space holds every dimension `tile` names, at an extent `tile`'s divides.
+    /// This box holds every dimension `tile` names, at an extent `tile`'s divides.
     ///
     /// # Panics
     ///
@@ -282,7 +274,10 @@ impl Space {
         self.shape.extent_raw(dimension)
     }
 
-    /// This box listed in `held`'s order ([`Shape::in_order_of`]).
+    /// This box listed in `held`'s order where `held` spans its dimensions longer than one, the
+    /// one-wide ones it leaves out first, as it is otherwise: the box a plane-resident accumulator
+    /// writes through, its fragments' rows along its own leading dimensions whatever order the
+    /// memory it drains into lists them in.
     pub(crate) fn in_order_of(&self, held: &Space) -> Space {
         Space::from_shape(self.shape.in_order_of(&held.shape))
     }
@@ -314,7 +309,7 @@ impl Space {
         }
     }
 
-    /// Every dimension is [`Static`](Extent::Static), so the walk is fully comptime.
+    /// Every dimension is [`Static`](Extent::Static), so a walk over it is fully comptime.
     pub(crate) fn is_static(&self) -> bool {
         self.shape.is_static()
     }

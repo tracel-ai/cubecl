@@ -267,7 +267,11 @@ impl Iterable for &PartitioningExpand {
 
 impl Partitioning {
     /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
-    /// order, in one walk down the levels.
+    /// order.
+    ///
+    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
+    /// asked dimension by dimension would cut the space down through every level once per
+    /// dimension, and a launch asks this of every operand it binds, on every call.
     pub(crate) fn overhanging(&self) -> Vec<Dimension> {
         self.as_stated().overhanging()
     }
@@ -278,7 +282,9 @@ impl Partitioning {
     }
 
     /// The dimensions some tile reaches past the end of at some extent: `overhanging`, those it
-    /// reaches past at the launch's extents, then every dynamic one a level may cut short.
+    /// reaches past at the launch's extents, then every dimension the space leaves dynamic that a
+    /// level cuts in tiles wider than one or launches in an order that can overrun it. A tile of
+    /// one divides every extent.
     pub(crate) fn may_overhang(&self, overhanging: &[Dimension]) -> Vec<Dimension> {
         self.as_stated().may_overhang(overhanging)
     }
