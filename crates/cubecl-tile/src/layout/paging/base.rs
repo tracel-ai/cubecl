@@ -66,7 +66,12 @@ impl Paging {
     pub fn axes(&self, projection: &Projection) -> Result<(usize, usize), Decline> {
         let axis = |dimension: Dimension| {
             (0..projection.physical_rank())
-                .find(|&pa| projection.physical_axis(pa).is_identity(dimension))
+                .find(|&pa| {
+                    projection
+                        .physical_axis(pa)
+                        .as_stated()
+                        .is_identity(dimension)
+                })
                 .ok_or(Decline::PagingOfAnUnlabelledDimension(dimension))
         };
         let (sequence, position) = (axis(self.sequence)?, axis(self.position)?);

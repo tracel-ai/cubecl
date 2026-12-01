@@ -438,7 +438,8 @@ fn assert_factorized_mask(rhs: &Projection, reduce: &[Dimension]) {
             for &other in &reduce[(f + 1)..] {
                 assert!(
                     !rhs.physical_axis(pa)
-                        .terms()
+                        .as_stated()
+                        .terms
                         .iter()
                         .any(|term| term.dimension == other),
                     "contract gather: TapSupport::InBounds needs each contracted dimension to move distinct \
@@ -465,7 +466,8 @@ fn masked_bound_depends_on(
                 .is_some_and(Boundary::masks)
                 && rhs
                     .physical_axis(pa)
-                    .terms()
+                    .as_stated()
+                    .terms
                     .iter()
                     .any(|term| term.dimension == dimension)
         })
@@ -609,7 +611,7 @@ fn assert_separable_shapes(rhs: &Projection, acc: &Space, rhs_spans_col: bool) {
     );
     let innermost = rhs.physical_axis(rhs.physical_rank() - 1);
     assert!(
-        innermost.is_identity(col),
+        innermost.as_stated().is_identity(col),
         "contract gather: the separable schedule steps the rhs's innermost physical axis once per \
          accumulator column, so that dimension must be {col:?} at coefficient 1"
     );

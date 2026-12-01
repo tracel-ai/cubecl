@@ -524,10 +524,10 @@ fn gathered_origin(
     #[comptime] pa: usize,
 ) -> (i32, u32) {
     let axis_map = projection.physical_axis(pa);
-    if axis_map.origin().is_some() {
+    if axis_map.as_stated().origin().is_some() {
         (
-            comptime!(axis_map.origin().unwrap() as i32).runtime(),
-            comptime!(axis_map.residue().unwrap() as u32).runtime(),
+            comptime!(axis_map.as_stated().origin().unwrap() as i32).runtime(),
+            comptime!(axis_map.as_stated().residue().unwrap() as u32).runtime(),
         )
     } else {
         offset_origin(projection, offsets, coefficients, pa)
@@ -548,7 +548,7 @@ fn offset_origin(
         Offset::Static(o) => comptime!(o as i32).runtime(),
         Offset::Dynamic => offsets.at(projection.dynamic_offset_index(pa).unwrap()),
     };
-    if !axis_map.is_rational() {
+    if !axis_map.as_stated().is_rational() {
         (offset, 0u32)
     } else {
         divided_origin(projection, offset, coefficients, pa)
@@ -564,7 +564,7 @@ fn divided_origin(
     coefficients: &Coords<u32>,
     #[comptime] pa: usize,
 ) -> (i32, u32) {
-    let divisor = match projection.physical_axis(pa).divisor() {
+    let divisor = match projection.physical_axis(pa).as_stated().divisor {
         Divisor::Static(d) => comptime!(d as i32).runtime(),
         Divisor::Dynamic { .. } => coefficients
             .at(projection.dynamic_divisor_index(pa).unwrap())

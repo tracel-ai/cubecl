@@ -1288,7 +1288,7 @@ fn gathered_dimension_descent(
     #[comptime] pa: usize,
 ) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
-    let n = axis_map.terms().len();
+    let n = axis_map.as_stated().terms.len();
     let picks = comptime!((0..n).collect::<Vec<_>>());
     let lined = pa == projection.physical_rank() - 1;
 
@@ -1297,7 +1297,7 @@ fn gathered_dimension_descent(
     let mut spans = Coords::<u32>::new();
     #[unroll]
     for t in 0..n {
-        let term = comptime!(axis_map.terms()[t]);
+        let term = comptime!(axis_map.as_stated().terms[t]);
         let edge = comptime!(cut.level.extent_in(&cut.space, term.dimension).get());
         let (moved, span) =
             term_descent(cut, map, projection, term, edge, lined, vector_size, pa, t);
@@ -1306,7 +1306,7 @@ fn gathered_dimension_descent(
     }
     let advance = terms.sum(picks.clone());
 
-    if !axis_map.is_rational() {
+    if !axis_map.as_stated().is_rational() {
         whole_descent(projection, cut, &spans, advance, lined, vector_size, pa)
     } else {
         rational_descent(projection, map, &spans, advance, pa)
@@ -1347,12 +1347,12 @@ fn rational_descent(
     #[comptime] pa: usize,
 ) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
-    let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
+    let picks = comptime!((0..axis_map.as_stated().terms.len()).collect::<Vec<_>>());
     // No `/ vector_size`: `Projection::validate` forces width `1` on a rational innermost
     // dimension.
     let numerator = advance.plus(map.residues.at(pa));
     let field = spans.sum(picks);
-    match axis_map.divisor() {
+    match axis_map.as_stated().divisor {
         Divisor::Static(d) => divided_descent(numerator, field, comptime!(d as u32)),
         Divisor::Dynamic { .. } => divided_descent(
             numerator,
@@ -1436,8 +1436,8 @@ fn whole_descent(
     #[comptime] pa: usize,
 ) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
-    let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
-    let span = if !axis_map.has_dynamic_scale() {
+    let picks = comptime!((0..axis_map.as_stated().terms.len()).collect::<Vec<_>>());
+    let span = if !axis_map.as_stated().has_dynamic_scale() {
         comptime!(static_span(
             projection,
             &cut.level,

@@ -54,12 +54,13 @@ impl Compaction {
             let axis_map = projection.physical_axis(pa);
             // At offset 0 on the stage, a static divisor may reduce even under a Dynamic offset.
             let scaled: Vec<(Dimension, Scale)> = axis_map
-                .terms()
+                .as_stated()
+                .terms
                 .iter()
                 .map(|t| (t.dimension, t.scale))
                 .collect();
-            let stage_map = PhysicalAxisMap::scaled(&scaled).over(axis_map.divisor());
-            let (extent, step, map) = if stage_map.is_rational() {
+            let stage_map = PhysicalAxisMap::scaled(&scaled).over(axis_map.as_stated().divisor);
+            let (extent, step, map) = if stage_map.as_stated().is_rational() {
                 rational_axis(axis_map, stage_map, &extent_of)
             } else {
                 integral_axis(&stage_map, &extent_of)
@@ -153,8 +154,8 @@ fn rational_axis(
     stage_map: PhysicalAxisMap,
     extent_of: &impl Fn(Dimension) -> usize,
 ) -> (usize, usize, PhysicalAxisMap) {
-    let terms = stage_map.terms();
-    let d = stage_map.divisor().bound();
+    let terms = stage_map.as_stated().terms;
+    let d = stage_map.as_stated().divisor.bound();
     let moving: Vec<_> = terms
         .iter()
         .filter(|t| extent_of(t.dimension) > 1)
@@ -184,12 +185,12 @@ fn starts_on_cells(
     moving: &[&DimensionTerm],
     extent_of: &impl Fn(Dimension) -> usize,
 ) -> bool {
-    let d = stage_map.divisor().bound();
+    let d = stage_map.as_stated().divisor.bound();
     match moving {
         [term] => {
             term.scale.bound() == 1
                 && shifted_by_cells(stage_map, extent_of)
-                && matches!(stage_map.divisor(), Divisor::Static(_))
+                && matches!(stage_map.as_stated().divisor, Divisor::Static(_))
                 && extent_of(term.dimension).is_multiple_of(d)
                 && axis_map.offset() == Offset::Static(0)
         }
@@ -200,9 +201,10 @@ fn starts_on_cells(
 /// Whether `stage_map` shifts by whole cells alone: every term along a dimension of one value has
 /// a static coefficient its divisor's bound divides.
 fn shifted_by_cells(stage_map: &PhysicalAxisMap, extent_of: &impl Fn(Dimension) -> usize) -> bool {
-    let d = stage_map.divisor().bound();
+    let d = stage_map.as_stated().divisor.bound();
     stage_map
-        .terms()
+        .as_stated()
+        .terms
         .iter()
         .filter(|t| extent_of(t.dimension) == 1)
         .all(|t| match t.scale {
@@ -217,7 +219,7 @@ fn integral_axis(
     stage_map: &PhysicalAxisMap,
     extent_of: &impl Fn(Dimension) -> usize,
 ) -> (usize, usize, PhysicalAxisMap) {
-    let terms = stage_map.terms();
+    let terms = stage_map.as_stated().terms;
     // Only moving terms constrain the step; a moving Dynamic coefficient forces step 1.
     let step = terms
         .iter()
@@ -427,7 +429,12 @@ mod tests {
             Compaction::new(&conv(2, 1), 4, extents(8, 3, 16)).extents(),
             c.extents()
         );
-        assert!(c.projection().physical_axis(0).has_dynamic_scale());
+        assert!(
+            c.projection()
+                .physical_axis(0)
+                .as_stated()
+                .has_dynamic_scale()
+        );
         assert_eq!(c.projection().dynamic_scale_index(0, 0), Some(0));
     }
 
@@ -477,7 +484,7 @@ mod tests {
         assert!(c.is_dense());
         assert_eq!(c.steps(), &[1, 1]);
         assert_eq!(c.extents(), &[8, 16]);
-        assert!(c.projection().physical_axis(0).is_rational());
+        assert!(c.projection().physical_axis(0).as_stated().is_rational());
         assert_eq!(c.projection().divisor(0), Divisor::Static(3));
     }
 
@@ -549,7 +556,7 @@ mod tests {
                     PhysicalAxisMap::of(CI),
                 ],
             );
-            if exact.physical_axis(0).is_rational() {
+            if exact.physical_axis(0).as_stated().is_rational() {
                 assert!(Compaction::new(&exact, 4, extents(8, 3, 16)).extents()[0] <= box_extent);
             }
         }
