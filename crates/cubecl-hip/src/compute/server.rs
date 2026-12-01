@@ -909,9 +909,47 @@ impl HipServer {
 
         command.kernel(&kernel_id, kernel, count, &mut resources)?;
         command.hold_peers(peers);
+        if scan_enabled() {
+            scan_launch(command.stream().sys, &kernel_id, &resources);
+        }
 
         Ok(())
     }
+}
+
+/// DIAGNOSTIC: whether `CUBECL_SCAN` asks for every launch's arguments to be hashed.
+fn scan_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CUBECL_SCAN").is_some())
+}
+
+/// DIAGNOSTIC: wait for the launch, then print a hash of every argument's bytes, the
+/// metadata buffer last, as `SCAN <launch> <kernel> <arg>:<bytes>:<hash>...` on stderr.
+fn scan_launch(stream: cubecl_hip_sys::hipStream_t, kernel_id: &KernelId, resources: &[GpuResource]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAUNCH: AtomicU64 = AtomicU64::new(0);
+    let launch = LAUNCH.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a diagnostic; the stream is live.
+    unsafe { cubecl_hip_sys::hipStreamSynchronize(stream) };
+    let mut line = format!("SCAN {launch} {} {:?}", kernel_id.type_name(), kernel_id.stable_hash());
+    for (index, resource) in resources.iter().enumerate() {
+        let mut bytes = vec![0u8; resource.size as usize];
+        // SAFETY: a diagnostic; the resource is a live device allocation of `size` bytes.
+        let status = unsafe {
+            cubecl_hip_sys::hipMemcpyDtoH(
+                bytes.as_mut_ptr() as *mut core::ffi::c_void,
+                resource.ptr,
+                bytes.len(),
+            )
+        };
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in &bytes {
+            hash = (hash ^ *byte as u64).wrapping_mul(0x100000001b3);
+        }
+        let nan16 = bytes.chunks_exact(2).filter(|w| w == &[0xFF, 0xFF]).count();
+        line += &format!(" {index}:{}:{hash:016x}:{nan16}:{status}", bytes.len());
+    }
+    std::eprintln!("{line}");
 }
 
 /// Build — or reuse from the cache — the device buffer holding a launch's info
