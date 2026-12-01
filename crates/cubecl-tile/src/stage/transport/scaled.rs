@@ -631,7 +631,7 @@ pub fn check_scaled_copy(
     let &(finest, run) = load
         .extents()
         .first()
-        .expect("a load holds at least one value");
+        .expect("a load should hold at least one value");
     assert!(
         vw == 1 || (finest == along && run.is_multiple_of(vw)),
         "{reader}: a copy through scales takes each float line out of one load, and a {vw}-wide \

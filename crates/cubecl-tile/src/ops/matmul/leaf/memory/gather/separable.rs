@@ -32,7 +32,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
     let rhs_check = comptime!(rhs_reader.view.check());
     let factors = problem
         .factors
-        .expect("contract gather: the separable schedule needs a factorized lhs");
+        .expect("contract gather: the separable schedule should have a factorized lhs");
     let kc = problem.block.kc;
     let caches_block = comptime!(problem.factor_reuse.contains(&FactorReuse::Block));
     let caches_column = comptime!(problem.factor_reuse.contains(&FactorReuse::Column));
