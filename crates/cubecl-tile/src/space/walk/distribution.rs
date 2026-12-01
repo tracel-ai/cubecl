@@ -223,8 +223,12 @@ impl DimensionDistribution {
 ///
 /// # Assumptions
 ///
-/// `divisor` is at least one.
-#[cube(harness)]
+/// `divisor` is at least one, and `dividend + divisor - 1` fits a `u32`, the narrowest address.
+#[cube(check(
+    divisor in [1usize, 2, 3, 4, 8, 16, 32],
+    dividend in (0..64).chain((0..3).map(|k| u32::MAX as usize - (divisor - 1) - k)),
+    oracle = dividend.div_ceil(divisor),
+))]
 pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
     dividend
         .plus((divisor - 1).runtime())
@@ -256,32 +260,5 @@ impl DimensionDistribution {
     fn contiguous_tiles(grid: usize, pos: usize, run: usize) -> usize {
         let start = pos.times(run);
         run.min_with(grid.max_with(start).minus(start))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
-
-    #[test]
-    fn a_whole_quotient_is_kept() {
-        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(8, 4), 2);
-    }
-
-    #[test]
-    fn a_ragged_quotient_rounds_up() {
-        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(9, 4), 3);
-    }
-
-    #[test]
-    fn nothing_divided_is_nothing() {
-        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(0, 4), 0);
-    }
-
-    #[test]
-    fn a_divisor_of_one_keeps_the_dividend() {
-        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(5, 1), 5);
     }
 }

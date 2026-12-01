@@ -463,9 +463,9 @@ impl CubeTypeStruct {
         generics
     }
 
-    /// The `HarnessOutput` impl, built from each field's own, and the
-    /// conversion from the struct to its launch argument that a harness
-    /// takes it as an input with.
+    /// The `HarnessOutput` and `TableInput` impls, built from each
+    /// field's own, and the conversion from the struct to its launch argument
+    /// that a harness takes it as an input with.
     pub fn generate_harness(&self) -> syn::Result<TokenStream> {
         if let Some(field) = self.fields.iter().find(|field| field.comptime.is_present()) {
             return Err(syn::Error::new_spanned(
@@ -480,6 +480,7 @@ impl CubeTypeStruct {
         let cube_type = prelude_type("CubeType");
         let client = prelude_type("Client");
         let scope = prelude_type("Scope");
+        let native_expand = prelude_type("NativeExpand");
         let core = core_path();
         let gate = self.harness.clone().unwrap_or_default().attr();
 
@@ -500,11 +501,10 @@ impl CubeTypeStruct {
             .collect::<Vec<_>>();
 
         let (generics, generic_names, _) = self.generics.split_for_impl();
-        let output_where = bounded_where_clause(
-            &self.generics,
-            self.fields.iter().cloned(),
-            |ty| quote![#ty: #harness_output<Host = #ty>],
-        );
+        let fields_bounded = |bound: &dyn Fn(&Type) -> TokenStream| {
+            bounded_where_clause(&self.generics, self.fields.iter().cloned(), bound)
+        };
+        let output_where = fields_bounded(&|ty| quote![#ty: #harness_output<Host = #ty>]);
         let launch_generics = Generics {
             where_clause: self.launch_arg_where(),
             ..self.generics.clone()
@@ -515,6 +515,43 @@ impl CubeTypeStruct {
             |ty| quote![<#ty as #launch_arg>::RuntimeArg: ::core::convert::From<#ty>],
         );
 
+        let table_input = prelude_type("TableInput");
+        let name_expand = &self.name_expand;
+        let tuple = quote![(#(#tys,)*)];
+        let input_where =
+            fields_bounded(&|ty| quote![#ty: #table_input<Host = #ty> + ::core::clone::Clone]);
+        // A struct goes up a table as the tuple of its fields, which holds 1 to 12.
+        let table = (1..=12).contains(&names.len()).then(|| {
+            quote! {
+                #gate
+                impl #generics #table_input for #name #generic_names #input_where {
+                    type Columns = <#tuple as #table_input>::Columns;
+                    type Host = Self;
+
+                    fn upload(
+                        client: &#client,
+                        rows: &[Self],
+                    ) -> <Self::Columns as #launch_arg>::RuntimeArg {
+                        let rows = rows
+                            .iter()
+                            .map(|row| (#(::core::clone::Clone::clone(&row.#names),)*))
+                            .collect::<#core::__private::vec::Vec<_>>();
+                        <#tuple as #table_input>::upload(client, &rows)
+                    }
+
+                    fn __expand_load_row(
+                        scope: &#scope,
+                        columns: &<Self::Columns as #cube_type>::ExpandType,
+                        row: #native_expand<usize>,
+                    ) -> <Self as #cube_type>::ExpandType {
+                        let (#(#outs,)*) =
+                            <#tuple as #table_input>::__expand_load_row(scope, columns, row);
+                        #name_expand { #(#names: #outs,)* }
+                    }
+                }
+            }
+        });
+
         Ok(quote! {
             #gate
             impl #generics #harness_output for #name #generic_names #output_where {
@@ -523,30 +560,45 @@ impl CubeTypeStruct {
 
                 fn alloc(
                     client: &#client,
+                    rows: usize,
                     lens: &mut impl ::core::iter::Iterator<Item = usize>,
                     handles: &mut #core::__private::vec::Vec<#core::server::Handle>,
                 ) -> <Self::Out as #launch_arg>::RuntimeArg {
-                    (#(<#tys as #harness_output>::alloc(client, lens, handles),)*)
+                    (#(<#tys as #harness_output>::alloc(client, rows, lens, handles),)*)
                 }
 
                 fn __expand_store(
                     scope: &#scope,
                     out: &mut <Self::Out as #cube_type>::ExpandType,
+                    row: #native_expand<usize>,
                     value: <Self as #cube_type>::ExpandType,
                 ) {
                     let (#(#outs,)*) = out;
-                    #(<#tys as #harness_output>::__expand_store(scope, #outs, value.#names);)*
+                    #(<#tys as #harness_output>::__expand_store(
+                        scope,
+                        #outs,
+                        ::core::clone::Clone::clone(&row),
+                        value.#names,
+                    );)*
                 }
 
                 fn read(
                     bytes: &mut impl ::core::iter::Iterator<Item = #core::bytes::Bytes>,
+                    rows: usize,
                     lens: &mut impl ::core::iter::Iterator<Item = usize>,
-                ) -> Self {
-                    Self {
-                        #(#names: <#tys as #harness_output>::read(bytes, lens),)*
-                    }
+                ) -> #core::__private::vec::Vec<Self> {
+                    #(let mut #outs = <#tys as #harness_output>::read(bytes, rows, lens).into_iter();)*
+                    (0..rows)
+                        .map(|_| Self {
+                            #(#names: #outs
+                                .next()
+                                .expect("every field should hold a value for every row"),)*
+                        })
+                        .collect()
                 }
             }
+
+            #table
 
             #gate
             impl #generics ::core::convert::From<#name #generic_names> for #name_launch #generic_names #from_where {

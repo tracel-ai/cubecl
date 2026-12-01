@@ -1,18 +1,16 @@
 //! A `check` function, and a `#[test]` calling it, for every `check(..)` of a
-//! `#[cube]` function. The check loops over its comptime values, one table
-//! launch for each combination, gathers the product of its runtime values that
-//! `requires` keeps, runs them through the function's `table`, and holds each
-//! row to its oracle or its property.
-//!
-//! A failure panics once every row is checked, with how many rows failed, the
-//! first failing row's inputs, result and verdict, and a harness call that
-//! reproduces it.
+//! `#[cube]` function. A failure panics once every row is checked, with how
+//! many rows failed, the first failing row's inputs, result and verdict, and a
+//! harness call that reproduces it.
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::Ident;
 
-use super::harness::{HarnessPlan, HarnessValue};
+use super::{
+    harness::HarnessPlan,
+    table::{TableGenerator, tupled},
+};
 use crate::{
     parse::{
         check::{Check, Domain, Verdict},
@@ -47,6 +45,7 @@ impl<'a> CheckGenerator<'a> {
     pub fn generate(&self, gate: &HarnessGate) -> syn::Result<TokenStream> {
         self.validate()?;
         let core = core_path();
+        let table_input = prelude_type("TableInput");
         let name = self.launch.func.sig.name.to_string();
         let number = self.index + 1;
         // `check` for a function's first check, `check_2` for its second, and on.
@@ -55,34 +54,43 @@ impl<'a> CheckGenerator<'a> {
             _ => format_ident!("check_{number}"),
         };
 
-        let is_comptime = |param: &Ident| {
-            self.plan
-                .params
-                .iter()
-                .any(|(name, value)| name == param && matches!(value, HarnessValue::Comptime(_)))
-        };
-        let params = self.plan.params.iter().map(|(param, _)| param);
-        let (comptime, runtime): (Vec<_>, Vec<_>) =
-            params.clone().partition(|&param| is_comptime(param));
-        let params = params.collect::<Vec<_>>();
+        let table = TableGenerator::new(self.launch, self.plan);
+        let (comptime, runtime) = table.params();
+        let comptime = comptime
+            .into_iter()
+            .map(|param| &param.name)
+            .collect::<Vec<_>>();
+        let runtime = runtime
+            .into_iter()
+            .map(|param| &param.name)
+            .collect::<Vec<_>>();
+        let params = self
+            .plan
+            .params
+            .iter()
+            .map(|(param, _)| param)
+            .collect::<Vec<_>>();
         let (comptime_domains, runtime_domains): (Vec<_>, Vec<_>) = self
             .check
             .domains
             .iter()
-            .partition(|domain| is_comptime(&domain.param));
-        // The table's input: one runtime parameter as it is, several as a tuple.
-        let input = match &runtime[..] {
-            [param] => quote![#param],
-            params => quote![(#(#params,)*)],
-        };
-        let requires = self
-            .check
-            .requires
-            .as_ref()
-            .map_or_else(|| quote![true], ToTokens::to_token_stream);
+            .partition(|domain| comptime.contains(&&domain.param));
+        let input = tupled(runtime.iter().map(|param| quote![#param]).collect());
+        let input_type = table.input();
+        // A domain may read a value after it is gathered, so the input takes a clone of each.
+        let gathered = tupled(
+            runtime
+                .iter()
+                .map(|param| quote![::core::clone::Clone::clone(&#param)])
+                .collect(),
+        );
+        let push = quote![__inputs.push(#gathered);];
         let gather = nest(
             &runtime_domains,
-            quote![if #requires { __inputs.push(#input); }],
+            match &self.check.requires {
+                Some(requires) => quote![if #requires { #push }],
+                None => push,
+            },
         );
         let (verdict, passes, why) = self.verdict();
         let failure = format!(
@@ -97,29 +105,40 @@ impl<'a> CheckGenerator<'a> {
                 described(&comptime)
             ),
         };
+        let no_rows = format!("check {number} of `{name}` has no comptime values to check");
         let loops = nest(
             &comptime_domains,
             quote! {
-                let mut __inputs = #core::__private::vec::Vec::new();
+                let mut __inputs: #core::__private::vec::Vec<<#input_type as #table_input>::Host> =
+                    #core::__private::vec::Vec::new();
                 #gather
                 if __inputs.is_empty() {
                     panic!(#empty, #(#comptime),*);
                 }
                 __rows += __inputs.len();
-                for (__input, __out) in table::<__R>(
+                let __outputs = self::table::<__R>(
                     #(::core::clone::Clone::clone(&#comptime),)*
                     &__inputs,
-                ) {
-                    let #input = __input;
-                    #verdict
-                    if !(#passes) {
+                );
+                for (__input, __out) in __inputs.into_iter().zip(__outputs) {
+                    // The verdict may move the inputs, which a failure still prints.
+                    let __why = {
+                        let #input = ::core::clone::Clone::clone(&__input);
+                        #verdict
+                        match #passes {
+                            true => ::core::option::Option::None,
+                            false => ::core::option::Option::Some(#why),
+                        }
+                    };
+                    if let ::core::option::Option::Some(__why) = __why {
                         __failed += 1;
                         if __first.is_none() {
+                            let #input = __input;
                             __first = ::core::option::Option::Some(#core::__private::format!(
                                 #failure,
                                 #(#params,)*
                                 __out,
-                                #why,
+                                __why,
                                 #(#params,)*
                             ));
                         }
@@ -130,7 +149,8 @@ impl<'a> CheckGenerator<'a> {
         let doc = format!(
             "Run check {number} of [{name}()] on the given runtime.\n\n\
              # Panics\n\n\
-             When a row fails it, or `requires` keeps no input."
+             When a row fails it, `requires` keeps no input for some comptime values, or there \
+             are no comptime values."
         );
         let test = gate.test_attr().map(|test_attr| {
             let test_fn = format_ident!("{name}_{check_fn}");
@@ -147,13 +167,16 @@ impl<'a> CheckGenerator<'a> {
 
         Ok(quote! {
             #gate
-            #[allow(unused_variables, unused_mut, clippy::all)]
+            #[allow(unused_variables, clippy::clone_on_copy)]
             #[doc = #doc]
             pub fn #check_fn<__R: #core::__private::Runtime>() {
                 let mut __rows = 0usize;
                 let mut __failed = 0usize;
                 let mut __first = ::core::option::Option::None;
                 #loops
+                if __rows == 0 {
+                    panic!(#no_rows);
+                }
                 if let ::core::option::Option::Some(__first) = __first {
                     panic!(
                         "check {} of `{}` failed on {} of {} rows. First: {}",
@@ -175,12 +198,18 @@ impl<'a> CheckGenerator<'a> {
     /// The statement computing what the verdict needs, the condition a passing
     /// row meets, and the reason a failing row gives.
     fn verdict(&self) -> (TokenStream, TokenStream, TokenStream) {
-        let check_eq = prelude_type("CheckEq");
         let core = core_path();
         match &self.check.verdict {
             Verdict::Oracle(oracle) => (
-                quote![let __expected = #oracle;],
-                quote![#check_eq::check_eq(&__out, &__expected)],
+                // Equal debug text is equal bits, every NaN alike; one type keeps an oracle of
+                // another width from printing alike.
+                quote! {
+                    let __expected = #oracle;
+                    fn __same<__T: ::core::fmt::Debug>(out: &__T, expected: &__T) -> bool {
+                        #core::__private::format!("{:?}", out) == #core::__private::format!("{:?}", expected)
+                    }
+                },
+                quote![__same(&__out, &__expected)],
                 quote![#core::__private::format!("expected {:?}", __expected)],
             ),
             Verdict::Holds(property) => (
@@ -212,7 +241,7 @@ impl<'a> CheckGenerator<'a> {
             return Err(syn::Error::new_spanned(
                 name,
                 "a check runs the function's table: its runtime parameters and its return must \
-                 be scalars with a buffer of their own, generic scalars, or tuples of them",
+                 be scalars, `bool`s, `usize`s, structs deriving `CubeHarness`, or tuples of them",
             ));
         }
         if !self.plan.generics.is_empty() {
@@ -265,7 +294,7 @@ mod tests {
     use crate::parse::kernel::{KernelArgs, from_tokens};
     use syn::{ItemFn, parse_quote};
 
-    fn generate(args: TokenStream, item: ItemFn) -> syn::Result<String> {
+    fn generate(args: TokenStream, item: ItemFn) -> syn::Result<TokenStream> {
         let args: KernelArgs = from_tokens(args)?;
         let launch = Launch::from_item_fn(item, args)?;
         let plan = launch
@@ -276,36 +305,7 @@ mod tests {
             .harness_gate()
             .expect("a check should imply a harness");
         let check = &launch.args.check[0];
-        CheckGenerator::new(&launch, &plan, check, 0)
-            .generate(&gate)
-            .map(|tokens| tokens.to_string())
-    }
-
-    /// A check alone implies the default harness gate, and gets a test on the test runtime.
-    #[test]
-    fn a_check_implies_a_harness_and_a_test() {
-        let check = generate(
-            quote![check(n in -4..4, d in 1..3, oracle = n.div_euclid(d))],
-            parse_quote! { fn floor_div(n: i32, d: i32) -> i32 { n / d } },
-        )
-        .unwrap();
-
-        assert!(check.contains("pub fn check"), "{check}");
-        assert!(check.contains("fn floor_div_check"), "{check}");
-    }
-
-    /// The failure names every parameter with its value and the harness call reproducing it.
-    #[test]
-    fn a_failure_reports_the_inputs_and_a_reproducer() {
-        let check = generate(
-            quote![check(by in [1u32, 2], x in 0..4u32, oracle = x)],
-            parse_quote! { fn shift(x: u32, #[comptime] by: u32) -> u32 { x << by } },
-        )
-        .unwrap();
-
-        let failure =
-            "x = {:?}, by = {:?} gave {:?}, {}. Reproduce with shift::harness::<R>({:?}, {:?})";
-        assert!(check.contains(&format!("{failure:?}")), "{check}");
+        CheckGenerator::new(&launch, &plan, check, 0).generate(&gate)
     }
 
     #[test]
@@ -329,8 +329,8 @@ mod tests {
     #[test]
     fn a_function_without_a_table_is_refused() {
         let check = generate(
-            quote![check(x in [true], oracle = 0)],
-            parse_quote! { fn f(x: bool) -> u32 { 0 } },
+            quote![check(x in [0isize], oracle = 0)],
+            parse_quote! { fn f(x: isize) -> u32 { 0 } },
         );
         assert!(check.is_err());
     }

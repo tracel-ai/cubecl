@@ -14,7 +14,11 @@ pub fn gcd(a: usize, b: usize) -> usize {
 /// # Assumptions
 ///
 /// `d > 0`.
-#[cube(check(n in -64..64, d in 1..16, oracle = n.div_euclid(d)))]
+#[cube(check(
+    n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
+    d in (1..16).chain([i32::MAX]),
+    oracle = n.div_euclid(d),
+))]
 fn floor_div(n: i32, d: i32) -> i32 {
     let q = n / d;
     select(n % d < 0, q - 1, q)
@@ -26,8 +30,8 @@ fn floor_div(n: i32, d: i32) -> i32 {
 ///
 /// `d > 0`.
 #[cube(check(
-    n in -64..64,
-    d in 1..16,
+    n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
+    d in (1..16).chain([i32::MAX]),
     oracle = (n.div_euclid(d), n.rem_euclid(d)),
 ))]
 pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {

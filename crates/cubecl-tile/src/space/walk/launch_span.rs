@@ -227,7 +227,16 @@ fn push_launch_apart(
 
 /// The tiles from `tile` on of a dimension of `extent` tiles, `stride` apart: none from a tile
 /// past the last.
-#[cube(harness)]
+///
+/// # Assumptions
+///
+/// `stride` is positive, and `extent + stride - 1` fits a `u32`, the narrowest address.
+#[cube(check(
+    stride in [1usize, 2, 3, 4, 5, 1024],
+    extent in (0..12).chain((0..3).map(|k| u32::MAX as usize - (stride - 1) - k)),
+    tile in (0..16).chain(extent.checked_sub(1)),
+    oracle = extent.saturating_sub(tile).div_ceil(stride),
+))]
 fn tiles_from(tile: usize, extent: usize, stride: usize) -> usize {
     let first = tile.min_with(extent);
     extent
@@ -242,31 +251,4 @@ fn tiles_from(tile: usize, extent: usize, stride: usize) -> usize {
 fn push_one_tile(counts: &mut Coords<usize>, scales: &mut Coords<usize>) {
     counts.push(1usize);
     scales.push(1usize);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
-
-    #[test]
-    fn the_tiles_from_the_first_are_every_stride() {
-        assert_eq!(tiles_from::harness::<TestRuntime>(0, 10, 3), 4);
-    }
-
-    #[test]
-    fn the_last_tile_is_one_tile() {
-        assert_eq!(tiles_from::harness::<TestRuntime>(9, 10, 3), 1);
-    }
-
-    #[test]
-    fn a_tile_past_the_last_has_none() {
-        assert_eq!(tiles_from::harness::<TestRuntime>(12, 10, 3), 0);
-    }
-
-    #[test]
-    fn a_ragged_run_counts_its_last_tile() {
-        assert_eq!(tiles_from::harness::<TestRuntime>(2, 10, 4), 2);
-    }
 }

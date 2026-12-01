@@ -103,8 +103,24 @@ fn along_first(swizzled: Coords2d) -> (usize, usize) {
 }
 
 /// [`swizzle`](fn@swizzle) over strips cut from a dimension of `strip_dimension` elements that
-/// `step_length` need not divide; the last strip holds what is left.
-#[cube(harness)]
+/// `step_length` need not divide; the last strip holds what is left. An index past the grid lands
+/// off it.
+#[cube(
+    check(
+        step_length in [1u32, 2, 3, 4, 8],
+        num_steps in 1..17usize,
+        strip_dimension in 1..17usize,
+        index in 0..num_steps * strip_dimension,
+        oracle = tests::walked(num_steps, step_length, strip_dimension)[index],
+    ),
+    check(
+        step_length in [1u32, 2, 4],
+        num_steps in 1..6usize,
+        strip_dimension in 1..9usize,
+        index in num_steps * strip_dimension..num_steps * (strip_dimension + 4 * step_length as usize),
+        holds = |(step, along)| step as usize >= num_steps || along as usize >= strip_dimension,
+    )
+)]
 fn swizzle_ragged(
     index: usize,
     num_steps: usize,
@@ -136,7 +152,12 @@ fn swizzle_ragged(
 }
 
 /// [`CubeOrder::swizzle`].
-#[cube(harness)]
+#[cube(check(
+    step_length in [1u32, 2, 3, 4],
+    num_steps in 1..6usize,
+    index in 0..num_steps * 4 * step_length as usize,
+    oracle = tests::walked(num_steps, step_length, 4 * step_length as usize)[index],
+))]
 pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> (u32, u32) {
     comptime!(assert!(
         step_length > 0,
@@ -158,7 +179,14 @@ pub fn swizzle(index: usize, num_steps: usize, #[comptime] step_length: u32) -> 
 /// `strip_index`, a strip of `num_steps` steps of `width` boxes each, `strip_offset` boxes along
 /// from the first. Even strips run their steps forward and odd ones back, and even steps run
 /// along forward and odd ones back.
-#[cube(harness)]
+#[cube(check(
+    strip_index in 0..4u32,
+    num_steps in 1..5usize,
+    width in 1..4u32,
+    pos_in_strip in 0..num_steps as u32 * width,
+    strip_offset in [0u32, 6],
+    oracle = tests::snaked(strip_index, num_steps, width, strip_offset)[pos_in_strip as usize],
+))]
 fn snake(
     strip_index: u32,
     pos_in_strip: u32,
@@ -183,54 +211,51 @@ fn snake(
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-    /// The cube each flat index of a `count_x` by `count_y` grid lands on under a swizzle `width`
-    /// boxes wide, snaking down `y` in strips along `x` ([`CubeOrder::SwizzleRow`]) or,
-    /// `transposed`, along `x` in strips down `y` ([`CubeOrder::SwizzleCol`]).
-    fn swizzled_grid(
-        count_x: usize,
-        count_y: usize,
-        width: u32,
-        transposed: bool,
-    ) -> Vec<(usize, usize)> {
-        let (steps, strips) = match transposed {
-            false => (count_y, count_x),
-            true => (count_x, count_y),
+    /// The `(step, along)` of every box of strip `strip`, in the order the snake walks them: its
+    /// steps first to last on an even strip and last to first on an odd one, each step's `width`
+    /// boxes first to last on an even turn and last to first on an odd one, `offset` boxes along.
+    pub fn snaked(strip: u32, steps: usize, width: u32, offset: u32) -> Vec<(u32, u32)> {
+        let steps = 0..steps as u32;
+        let steps: Vec<u32> = match strip % 2 {
+            0 => steps.collect(),
+            _ => steps.rev().collect(),
         };
-        (0..count_x * count_y)
-            .map(|flat| {
-                let (step, along) =
-                    swizzle_ragged::harness::<TestRuntime>(flat, steps, width, strips);
-                match transposed {
-                    false => (along as usize, step as usize),
-                    true => (step as usize, along as usize),
-                }
-            })
-            .collect()
+        let mut boxes = Vec::new();
+        for (turn, step) in steps.into_iter().enumerate() {
+            let along: Vec<u32> = match turn % 2 {
+                0 => (0..width).collect(),
+                _ => (0..width).rev().collect(),
+            };
+            boxes.extend(along.into_iter().map(|along| (step, along + offset)));
+        }
+        boxes
     }
 
-    /// Every swizzle is a permutation of the grid, divisible or ragged.
-    #[test]
-    fn every_swizzle_is_a_permutation_of_the_grid() {
-        for &(x, y) in &[(8usize, 8usize), (6, 10), (7, 5), (3, 9), (13, 1)] {
-            for (width, transposed) in [(2, false), (4, false), (2, true), (8, true)] {
-                let mut seen = vec![false; x * y];
-                for (px, py) in swizzled_grid(x, y, width, transposed) {
-                    assert!(
-                        px < x && py < y,
-                        "width {width} on {x}x{y}: ({px}, {py}) is off the grid"
-                    );
-                    let at = py * x + px;
-                    assert!(
-                        !seen[at],
-                        "width {width} on {x}x{y}: two cubes hold ({px}, {py})"
-                    );
-                    seen[at] = true;
-                }
-            }
+    /// Every box of a grid of `steps` steps by `strip_dimension` boxes, in the order the swizzle
+    /// walks them: strips `step_length` wide, the last holding what is left, each snaked in turn.
+    /// Built once per grid, since a check reads it once per box.
+    pub fn walked(steps: usize, step_length: u32, strip_dimension: usize) -> Rc<[(u32, u32)]> {
+        thread_local! {
+            static WALKS: RefCell<HashMap<(usize, u32, usize), Rc<[(u32, u32)]>>> =
+                RefCell::default();
         }
+        WALKS.with_borrow_mut(|walks| {
+            walks
+                .entry((steps, step_length, strip_dimension))
+                .or_insert_with(|| {
+                    let strip_dimension = strip_dimension as u32;
+                    (0..strip_dimension.div_ceil(step_length))
+                        .flat_map(|strip| {
+                            let offset = strip * step_length;
+                            let width = step_length.min(strip_dimension - offset);
+                            snaked(strip, steps, width, offset)
+                        })
+                        .collect()
+                })
+                .clone()
+        })
     }
 
     /// A strip one box wide is the grid's own order.
@@ -240,56 +265,5 @@ mod tests {
         assert_eq!(CubeOrder::SwizzleCol(1).canonicalize(), CubeOrder::RowMajor);
         assert!(!CubeOrder::SwizzleRow(1).swizzles());
         assert!(CubeOrder::SwizzleRow(4).swizzles());
-    }
-
-    /// An index past the grid lands off it without dividing by zero.
-    #[test]
-    fn an_index_past_the_grid_lands_off_it() {
-        for index in [12, 18, 30] {
-            let (_, along) = swizzle_ragged::harness::<TestRuntime>(index, 3, 2, 4);
-            assert!(
-                along >= 4,
-                "index {index}, past the grid, landed on it at {along}"
-            );
-        }
-    }
-
-    /// Over a 16x16 grid, the first sixteen cubes of a swizzle four boxes wide span four columns.
-    #[test]
-    fn a_swizzle_keeps_the_cubes_that_run_together_close() {
-        let xs: Vec<usize> = swizzled_grid(16, 16, 4, false)
-            .into_iter()
-            .take(16)
-            .map(|(x, _)| x)
-            .collect();
-        assert_eq!(xs.iter().max().unwrap() - xs.iter().min().unwrap() + 1, 4);
-    }
-
-    /// A grid whose strips divide it swizzles as the ragged swizzle does.
-    #[test]
-    fn a_divided_grid_swizzles_as_a_ragged_one() {
-        for index in 0..32 {
-            assert_eq!(
-                swizzle::harness::<TestRuntime>(index, 4, 2),
-                swizzle_ragged::harness::<TestRuntime>(index, 4, 2, 8),
-                "index {index}"
-            );
-        }
-    }
-
-    /// An even strip runs its steps forward, an even step along forward and an odd one back.
-    #[test]
-    fn an_even_strip_runs_forward() {
-        assert_eq!(snake::harness::<TestRuntime>(0, 0, 4, 2, 0), (0, 0));
-        assert_eq!(snake::harness::<TestRuntime>(0, 1, 4, 2, 0), (0, 1));
-        assert_eq!(snake::harness::<TestRuntime>(0, 2, 4, 2, 0), (1, 1));
-        assert_eq!(snake::harness::<TestRuntime>(0, 3, 4, 2, 0), (1, 0));
-    }
-
-    /// An odd strip runs its steps back from the last, offset along by the strips before it.
-    #[test]
-    fn an_odd_strip_runs_back() {
-        assert_eq!(snake::harness::<TestRuntime>(1, 0, 4, 2, 2), (3, 2));
-        assert_eq!(snake::harness::<TestRuntime>(1, 7, 4, 2, 2), (0, 2));
     }
 }

@@ -716,32 +716,32 @@ mod tests {
         Field::Float(FloatKind::BF16),
     ];
 
-    /// The value in slot `slot` of `word`, unpacked as `field` into the line of a word's values.
+    /// The value in slot `slot` of `word`, unpacked as `field` into the line of a word's values,
+    /// and the whole line packed back, which gives `word` back when its every code is finite.
     #[cube(check(
         field in FIELDS,
-        slot in 0..slots(field),
-        word in words_with_code_in(field, slot),
-        oracle = decoded(field, code_in(field, word, slot)),
+        slot in 0..slot_count(field),
+        word in [0, top_finite_code(field)]
+            .into_iter()
+            .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
+        holds = |(value, packed): (f32, u32)| {
+            let expected = decoded(field, code_in(field, word, slot));
+            let finite = (0..slot_count(field))
+                .all(|other| decoded(field, code_in(field, word, other)).is_finite());
+            (value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan())
+                && (packed == word || !finite)
+        },
     ))]
-    fn unpacked_at(word: u32, slot: u32, #[comptime] field: Field) -> f32 {
-        let nf = comptime!(u32::BITS as usize / field.size_bits());
-        let size!(NF) = nf;
-        let words = Vector::<u32, Const<1>>::new(word);
-        unpack_line::<f32, Const<1>, NF>(words, field).extract_dynamic(usize::cast_from(slot))
-    }
-
-    /// `word` unpacked as `field` into its values, then packed back.
-    #[cube(check(
-        field in FIELDS,
-        word in (0..slots(field)).flat_map(|slot| words_with_code_in(field, slot)),
-        oracle = word,
-    ))]
-    fn repacked(word: u32, #[comptime] field: Field) -> u32 {
+    fn unpacked_and_repacked(word: u32, slot: u32, #[comptime] field: Field) -> (f32, u32) {
         let nf = comptime!(u32::BITS as usize / field.size_bits());
         let size!(NF) = nf;
         let words = Vector::<u32, Const<1>>::new(word);
         let values = unpack_line::<f32, Const<1>, NF>(words, field);
-        pack_line::<Const<1>, NF>(values, field).extract(0usize)
+        let value = values.extract_dynamic(usize::cast_from(slot));
+        (
+            value,
+            pack_line::<Const<1>, NF>(values, field).extract(0usize),
+        )
     }
 
     /// The value `field`'s code `code` stands for, decoded on the host.
@@ -763,7 +763,7 @@ mod tests {
     }
 
     /// How many of `field`'s codes a word holds.
-    fn slots(field: Field) -> u32 {
+    fn slot_count(field: Field) -> u32 {
         u32::BITS / field.size_bits() as u32
     }
 
@@ -773,20 +773,36 @@ mod tests {
         (word >> (slot * bits)) & (u32::MAX >> (u32::BITS - bits))
     }
 
-    /// A word holding each finite code of `field` in slot `slot`. Every other slot holds the
-    /// highest finite code, which sets the field's top bits, so a field read or written without
-    /// masking its neighbours shows.
-    fn words_with_code_in(field: Field, slot: u32) -> Vec<u32> {
-        let bits = field.size_bits() as u32;
-        let codes = (0..1u32 << bits)
+    /// Every code of `field`.
+    fn codes(field: Field) -> Vec<u32> {
+        (0..1u32 << field.size_bits()).collect()
+    }
+
+    /// The codes of `field` standing for a finite value, which pack back as they unpacked.
+    fn finite_codes(field: Field) -> Vec<u32> {
+        codes(field)
+            .into_iter()
             .filter(|&code| decoded(field, code).is_finite())
-            .collect::<Vec<_>>();
-        let filler = *codes.last().expect("a field should have a finite code");
-        let filled = (0..slots(field)).fold(0u32, |word, other| word | filler << (other * bits));
+            .collect()
+    }
+
+    /// The highest finite code of `field`, which sets the field's top bits.
+    fn top_finite_code(field: Field) -> u32 {
+        *finite_codes(field)
+            .last()
+            .expect("a field should have a finite code")
+    }
+
+    /// A word holding each of `codes` in slot `slot`, every other slot holding `filler`, so a
+    /// field read or written without masking its neighbours shows.
+    fn words_with(field: Field, slot: u32, codes: &[u32], filler: u32) -> Vec<u32> {
+        let bits = field.size_bits() as u32;
+        let filled =
+            (0..slot_count(field)).fold(0u32, |word, other| word | filler << (other * bits));
         // The xor swaps the filler in `slot` for the code.
         codes
-            .into_iter()
-            .map(|code| filled ^ (filler ^ code) << (slot * bits))
+            .iter()
+            .map(|&code| filled ^ (filler ^ code) << (slot * bits))
             .collect()
     }
 

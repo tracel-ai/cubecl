@@ -24,8 +24,24 @@ pub struct LdmatrixLane {
 }
 
 /// The row unit `unit` addresses of an `ldmatrix` reading `matrices` matrices: row `unit % 8` of
-/// matrix `unit / 8`, wrapping onto the matrices where the plane has more units than they rows.
-#[cube(harness)]
+/// matrix `unit / 8`, as PTX reads it from thread `unit`, wrapping onto the matrices where the
+/// plane has more units than they rows, whose addresses PTX does not read.
+// The first check's oracle is the PTX ISA's `ldmatrix`: thread `l` addresses row `l % 8` of
+// matrix `l / 8`.
+#[cube(
+    check(
+        matrices in [1u32, 2, 4],
+        unit in 0..64u32,
+        requires = unit < 8 * matrices,
+        oracle = LdmatrixLane { matrix: unit / 8, row: unit % 8 },
+    ),
+    check(
+        matrices in [1u32, 2, 4],
+        unit in 0..64u32,
+        requires = unit >= 8 * matrices,
+        holds = |lane| lane.matrix < matrices && lane.row == unit % 8,
+    )
+)]
 pub fn ldmatrix_lane(unit: u32, #[comptime] matrices: u32) -> LdmatrixLane {
     let row = unit % 8;
     LdmatrixLane {
@@ -275,24 +291,5 @@ pub fn along_k(
         MatrixIdent::A => (row, col + comptime!(k_offset as u32)),
         MatrixIdent::B => (row + comptime!(k_offset as u32), col),
         MatrixIdent::Accumulator => (row, col),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// [`ldmatrix_lane`] as its matrix and its row, checked against the row PTX's `ldmatrix`
-    /// reads from every unit of a plane of 32 or 64 units for 1, 2 or 4 matrices: thread `l`
-    /// gives the address of row `l % 8` of matrix `l / 8`. PTX reads no address from the threads
-    /// past the matrices' rows, which repeat the first.
-    #[cube(check(
-        matrices in [1u32, 2, 4],
-        unit in 0..64u32,
-        oracle = (unit / 8 % matrices, unit % 8),
-    ))]
-    fn ldmatrix_lane_parts(unit: u32, #[comptime] matrices: u32) -> (u32, u32) {
-        let lane = ldmatrix_lane(unit, matrices);
-        (lane.matrix, lane.row)
     }
 }

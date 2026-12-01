@@ -75,11 +75,9 @@ impl KernelArgs {
     /// The gate of the function's harness: the one `harness` names, or the
     /// default one a `check` implies.
     pub fn harness_gate(&self) -> Option<HarnessGate> {
-        match (&self.harness, self.check.is_empty()) {
-            (Some(gate), _) => Some(gate.clone()),
-            (None, true) => None,
-            (None, false) => Some(HarnessGate::default()),
-        }
+        self.harness
+            .clone()
+            .or_else(|| (!self.check.is_empty()).then(HarnessGate::default))
     }
 
     /// The arguments of a kernel generated beside this one, to launch it: the

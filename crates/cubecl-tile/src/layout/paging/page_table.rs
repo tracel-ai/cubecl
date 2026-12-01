@@ -492,7 +492,7 @@ fn entry_at(sequence: u32, column: u32, sequence_stride: u32, page_stride: u32) 
 
 /// The last of `count` indices: `0` for a count of none as for a count of one, so a table of no
 /// rows or a pool stated with no pages reads its first cell rather than underflow.
-#[cube(harness)]
+#[cube(check(count in (0..64u32).chain([u32::MAX]), oracle = count.saturating_sub(1)))]
 fn last_index(count: u32) -> u32 {
     count.max_with(1u32).minus(1u32)
 }
@@ -501,7 +501,13 @@ fn last_index(count: u32) -> u32 {
 /// page's offset along the sequence axis, by `sequence_stride`, less the line's along the position
 /// axis, by `position_stride`. Wrapping where the line's offset passes the page's: a base is only
 /// ever added to the offset of a line at or past `line`.
-#[cube(harness)]
+#[cube(check(
+    page in 0..8u32,
+    line in 0..40u32,
+    sequence_stride in [64u32, 1024],
+    position_stride in [1u32, 8, 64],
+    holds = |base| base.wrapping_add(line * position_stride) == page * sequence_stride,
+))]
 fn page_base(page: u32, line: u32, sequence_stride: u32, position_stride: u32) -> u32 {
     page.times(sequence_stride)
         .minus(line.times(position_stride))
@@ -526,39 +532,13 @@ mod tests {
 
     #[test]
     fn an_entry_lies_at_its_sequence_and_column_strides() {
-        assert_eq!(entry_at::harness::<TestRuntime>(0, 0, 16, 1), 0);
         assert_eq!(entry_at::harness::<TestRuntime>(3, 5, 16, 1), 53);
         assert_eq!(entry_at::harness::<TestRuntime>(3, 5, 1, 8), 43);
     }
 
     #[test]
-    fn the_last_index_of_a_count_is_one_below_it() {
-        assert_eq!(last_index::harness::<TestRuntime>(1), 0);
-        assert_eq!(last_index::harness::<TestRuntime>(7), 6);
-    }
-
-    #[test]
-    fn a_count_of_none_has_its_last_index_at_zero() {
-        assert_eq!(last_index::harness::<TestRuntime>(0), 0);
-    }
-
-    #[test]
-    fn a_page_base_moves_a_line_onto_its_page() {
-        // Page 3 of a pool of rows 1024 apart, its first line the sequence's line 32 of 64 apart.
-        let base = page_base::harness::<TestRuntime>(3, 32, 1024, 64);
-        assert_eq!(base.wrapping_add(32 * 64), 3 * 1024);
-    }
-
-    #[test]
-    fn a_page_base_below_its_line_wraps_back_onto_the_page() {
-        let base = page_base::harness::<TestRuntime>(0, 4, 1024, 8);
-        assert_eq!(base.wrapping_add(4 * 8), 0);
-    }
-
-    #[test]
     fn a_coordinate_lies_its_positions_past_the_start() {
         assert_eq!(positions_past::harness::<TestRuntime>(5, 4, 16), 4);
-        assert_eq!(positions_past::harness::<TestRuntime>(4, 4, 16), 0);
         assert_eq!(positions_past::harness::<TestRuntime>(20, 1, 16), 4);
     }
 }

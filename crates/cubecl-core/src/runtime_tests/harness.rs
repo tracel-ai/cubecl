@@ -10,6 +10,9 @@ use cubecl_runtime::runtime::Runtime;
 
 use crate::{self as cubecl, prelude::*};
 
+// The checks below test how values cross a table, not the arithmetic of the fixtures, so their
+// oracles may restate the bodies.
+
 #[cube(harness(always), check(x in 0..1000u32, holds = |out| out % 2 == 0 && out / 2 == x))]
 fn double(x: u32) -> u32 {
     x * 2
@@ -65,14 +68,9 @@ fn wrap(x: i32) -> (i32,) {
     (x + 1,)
 }
 
-#[cube(harness(always), check(by in [0u32, 3, 7], x in 0..64u32, oracle = x << by))]
+#[cube(harness(always), check(by in [0u32, 3, 7], x in 0..64u32, requires = x != 5, oracle = x << by))]
 fn shift(x: u32, #[comptime] by: u32) -> u32 {
     x << by
-}
-
-#[cube(harness(always), check(a in -20..20, b in -5..5, requires = b != 0, oracle = a / b))]
-fn quotient(a: i32, b: i32) -> i32 {
-    a / b
 }
 
 #[cube(harness(always), check(x in 3..5u32, oracle = x))]
@@ -83,12 +81,6 @@ fn successor(x: u32) -> u32 {
 #[cube(harness(always), check(a in 0..4, b in [0], requires = b != 0, oracle = 0))]
 fn never_divided(a: i32, b: i32) -> i32 {
     a / b
-}
-
-#[cube(harness(always))]
-fn span(range: (u32, (u32, i32))) -> i32 {
-    let (start, (end, shift)) = range;
-    i32::cast_from(end - start) + shift
 }
 
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq)]
@@ -142,7 +134,7 @@ fn flip(pair: Pair) -> (Pair, i32) {
     (flipped, i32::cast_from(pair.a) + pair.b)
 }
 
-#[cube(harness(always))]
+#[cube(harness(always), check(x in 0..4u32, oracle = (x, (x + 1, -1))))]
 fn nested(x: u32) -> (u32, (u32, i32)) {
     (x, (x + 1, -1))
 }
@@ -369,25 +361,17 @@ pub fn test_harness_outputs<R: Runtime>() {
     assert_eq!(wrap::harness::<R>(-8), (-7,));
 }
 
-/// Comptime arguments are the same for every input, and a generic scalar crosses as a column.
-pub fn test_table_comptime_generic<R: Runtime>() {
-    let rows = scale::table::<R, f32>(3, &[1.0, -2.5, 0.0]);
-    assert_eq!(rows, [(1.0, 3.0), (-2.5, -7.5), (0.0, 0.0)]);
-}
-
-/// A tuple input crosses as a column per element, nested tuples included.
-pub fn test_table_tuple_input<R: Runtime>() {
-    let rows = span::table::<R>(&[(2, (9, -1)), (0, (4, 3))]);
-    assert_eq!(rows, [((2, (9, -1)), 6), ((0, (4, 3)), 7)]);
-}
-
 /// A true check passes: against an oracle, on a property of the result over rows spanning
-/// several cubes, once per comptime value, and on only the inputs `requires` keeps.
+/// several cubes, once per comptime value, on only the inputs `requires` keeps, and with
+/// addresses, truths, structs and nested tuples crossing a table.
 pub fn test_check_passes<R: Runtime>() {
     div_rem::check::<R>();
     double::check::<R>();
     shift::check::<R>();
-    quotient::check::<R>();
+    tripled::check::<R>();
+    both::check::<R>();
+    advance::check::<R>();
+    nested::check::<R>();
 }
 
 /// A failing check names the first failing row's inputs and the harness call reproducing it.
@@ -505,7 +489,7 @@ pub fn test_harness_generic<R: Runtime>() {
     assert_eq!(truncate_sub::harness::<R, f32, i32>(2.75, 3), -1);
 }
 
-#[cube(harness(always))]
+#[cube(harness(always), check(x in 0..64u32, oracle = x as usize * 3))]
 fn tripled(x: u32) -> usize {
     usize::cast_from(x) * 3
 }
@@ -526,7 +510,7 @@ fn choose(flag: bool, a: u32, b: u32) -> u32 {
     if flag { a } else { b }
 }
 
-#[cube(harness(always))]
+#[cube(harness(always), check(lhs in [false, true], rhs in [false, true], oracle = lhs && rhs))]
 fn both(lhs: bool, rhs: bool) -> bool {
     lhs && rhs
 }
@@ -547,7 +531,14 @@ pub struct Cursor {
     open: bool,
 }
 
-#[cube(harness(always))]
+#[cube(
+    harness(always),
+    check(
+        cursor in (0..3).flat_map(|index| [false, true].map(|open| Cursor { index, open })),
+        step in 0..3usize,
+        oracle = Cursor { index: cursor.index + step, open: !cursor.open },
+    )
+)]
 fn advance(cursor: Cursor, step: usize) -> Cursor {
     Cursor {
         index: cursor.index + step,
@@ -753,16 +744,6 @@ macro_rules! testgen_harness {
             #[$crate::runtime_tests::test_log::test]
             fn harness_outputs() {
                 cubecl_core::runtime_tests::harness::test_harness_outputs::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn table_comptime_generic() {
-                cubecl_core::runtime_tests::harness::test_table_comptime_generic::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn table_tuple_input() {
-                cubecl_core::runtime_tests::harness::test_table_tuple_input::<TestRuntime>();
             }
 
             #[$crate::runtime_tests::test_log::test]

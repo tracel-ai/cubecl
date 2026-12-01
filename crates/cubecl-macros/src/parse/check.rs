@@ -1,10 +1,5 @@
 //! The `check` argument of `#[cube]`: the values each parameter of a function
 //! ranges over, the inputs kept, and what the function must return on them.
-//!
-//! ```ignore
-//! #[cube(check(n in -64..64, d in 1..16, oracle = n.div_euclid(d)))]
-//! fn floor_div(n: i32, d: i32) -> i32 { .. }
-//! ```
 
 use darling::FromMeta;
 use syn::{
@@ -33,7 +28,7 @@ pub struct Domain {
 /// What a result must be to pass.
 #[derive(Clone)]
 pub enum Verdict {
-    /// Equal, as `CheckEq` compares, to this expression over the parameters.
+    /// Equal in bits, every NaN alike, to this expression over the parameters.
     Oracle(Expr),
     /// Accepted by this closure, given the result, over the parameters.
     Holds(Expr),
@@ -50,12 +45,21 @@ impl Parse for CheckItem {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let name: Ident = input.parse()?;
         if input.peek(Token![in]) {
-            input.parse::<Token![in]>()?;
-            return Ok(CheckItem::Domain(Domain {
-                param: name,
-                values: input.parse()?,
-            }));
+            CheckItem::domain(name, input)
+        } else {
+            CheckItem::keyed(name, input)
         }
+    }
+}
+
+impl CheckItem {
+    fn domain(param: Ident, input: ParseStream) -> syn::Result<Self> {
+        input.parse::<Token![in]>()?;
+        let values = input.parse()?;
+        Ok(CheckItem::Domain(Domain { param, values }))
+    }
+
+    fn keyed(name: Ident, input: ParseStream) -> syn::Result<Self> {
         input.parse::<Token![=]>()?;
         let value: Expr = input.parse()?;
         match name.to_string().as_str() {
@@ -79,19 +83,23 @@ impl Parse for Check {
         for item in items {
             match item {
                 CheckItem::Domain(domain) => domains.push(domain),
-                CheckItem::Requires(expr) => requires.push(expr),
+                CheckItem::Requires(value) => requires.push(value),
                 CheckItem::Verdict(verdict) => verdicts.push(verdict),
             }
         }
-        if requires.len() > 1 {
-            return Err(input.error("a check takes at most one `requires`"));
-        }
+        let requires = <[Expr; 1]>::try_from(requires)
+            .map(|[value]| Some(value))
+            .or_else(|rest| {
+                rest.is_empty()
+                    .then_some(None)
+                    .ok_or_else(|| input.error("a check takes at most one `requires`"))
+            })?;
         let [verdict] = <[Verdict; 1]>::try_from(verdicts).map_err(|_| {
             input.error("a check takes exactly one of `oracle = ..` or `holds = ..`")
         })?;
         Ok(Check {
             domains,
-            requires: requires.pop(),
+            requires,
             verdict,
         })
     }
