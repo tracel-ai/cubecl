@@ -499,7 +499,7 @@ impl Projection {
         self.physical[pa].as_stated().divisor
     }
 
-    /// Whether any physical axis is [rational](crate::layout::projection::axis_map::StatedAxisMap::is_rational).
+    /// Whether any physical axis is [rational](crate::StatedAxisMap::is_rational).
     pub(crate) fn is_rational(&self) -> bool {
         self.physical.iter().any(|m| m.as_stated().is_rational())
     }
@@ -521,7 +521,8 @@ impl Projection {
     }
 
     /// How term `t` of physical axis `pa` moves along `walk`, the innermost axis read as `lines`
-    /// says ([`StatedAxisMap::term_step`](crate::layout::projection::axis_map::StatedAxisMap::term_step)); `None` where the walk does not move its dimension.
+    /// says ([`StatedAxisMap::term_step`](crate::StatedAxisMap::term_step)); `None` where the walk
+    /// does not move its dimension.
     pub(crate) fn walked_step(
         &self,
         pa: usize,

@@ -327,7 +327,7 @@ impl<E: Float> OnlineSoftmax<E> {
     }
 
     /// The max of every plane's maxima, each plane's first unit (`writes`) writing its own into
-    /// `maxima` at its `plane`'s slots ([`plane_slot()`](super::accumulator::plane_slot)).
+    /// `maxima` at its `plane`'s slots (`plane_slot`).
     fn merged_max(
         &self,
         maxima: &mut Shared<[E]>,

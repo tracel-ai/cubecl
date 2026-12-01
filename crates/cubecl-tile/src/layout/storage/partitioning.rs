@@ -368,7 +368,8 @@ impl<'a> StatedStoragePartitioning<'a> {
 
     /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
     /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
-    /// the bound geometry's [`dense_run`](crate::layout::storage::geometry::Axes::dense_run) says how far a run really goes.
+    /// the bound geometry's [`dense_run`](crate::layout::storage::geometry::Axes::dense_run) says
+    /// how far a run really goes.
     pub fn contiguous_tiles(
         &self,
         extents: &[(Dimension, usize)],

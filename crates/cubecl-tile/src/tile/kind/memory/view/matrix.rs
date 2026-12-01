@@ -48,7 +48,9 @@ impl TileMatrix {
     /// The `i`-th matrix of a tile whose window is `bound`, over the dimensions
     /// [`MatrixDimensions`] names, each dimension counted in `load`s: a run along the innermost
     /// dimension for a plain buffer, and for one stored in tiles, every dimension the load spans
-    /// ([`StatedVectorTile::counts`](crate::layout::storage::vector_tile::StatedVectorTile::counts)).
+    /// ([`StatedVectorTile::counts`]).
+    ///
+    /// [`StatedVectorTile::counts`]: crate::layout::storage::vector_tile::StatedVectorTile::counts
     pub fn batch(
         bound: &Coords<u32>,
         #[comptime] space: &Space,

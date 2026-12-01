@@ -599,8 +599,10 @@ fn push_line_coord(
     }
 }
 
-/// [`StatedVectorTile::offset_in`](crate::layout::storage::vector_tile::StatedVectorTile::offset_in) of a line counted at run time: its number unravelled over the order
-/// `block`'s lines are walked in, which is known at expansion.
+/// [`StatedVectorTile::offset_in`] of a line counted at run time: its number unravelled over the
+/// order `block`'s lines are walked in, which is known at expansion.
+///
+/// [`StatedVectorTile::offset_in`]: crate::layout::storage::vector_tile::StatedVectorTile::offset_in
 #[cube]
 fn line_offset_in(
     l: u32,

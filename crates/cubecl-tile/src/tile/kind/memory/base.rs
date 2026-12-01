@@ -332,7 +332,9 @@ impl Memory {
     }
 
     /// The width of a load of this window over `space`, for `reader` stepping its slices
-    /// ([`StatedVectorTile::width_along_slices`](crate::layout::storage::vector_tile::StatedVectorTile::width_along_slices)).
+    /// ([`StatedVectorTile::width_along_slices`]).
+    ///
+    /// [`StatedVectorTile::width_along_slices`]: crate::layout::storage::vector_tile::StatedVectorTile::width_along_slices
     pub fn load_width(
         &self,
         #[comptime] space: &Space,
