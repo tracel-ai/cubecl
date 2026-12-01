@@ -65,6 +65,12 @@ fn wrap(x: i32) -> (i32,) {
     (x + 1,)
 }
 
+#[cube(harness(always))]
+fn span(range: (u32, (u32, i32))) -> i32 {
+    let (start, (end, shift)) = range;
+    i32::cast_from(end - start) + shift
+}
+
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq)]
 #[cube(harness(always))]
 pub struct Point<F: Float> {
@@ -341,6 +347,34 @@ pub fn test_harness_outputs<R: Runtime>() {
     assert_eq!(div_rem::harness::<R>(17, 5), (3, 2));
     assert_eq!(split::harness::<R, f32>(3.25), (0.25, 3, 6));
     assert_eq!(wrap::harness::<R>(-8), (-7,));
+}
+
+/// A table runs a function once per input in one launch spanning several cubes, the inputs of
+/// several parameters as a tuple and a tuple return as one.
+pub fn test_table<R: Runtime>() {
+    let inputs = (0..1000u32)
+        .map(|a| (a, a % 7 + 1))
+        .collect::<alloc::vec::Vec<_>>();
+    for ((a, b), (q, r)) in div_rem::table::<R>(&inputs) {
+        assert_eq!((q, r), (a / b, a % b), "div_rem({a}, {b})");
+    }
+}
+
+/// Comptime arguments are the same for every input, and a generic scalar crosses as a column.
+pub fn test_table_comptime_generic<R: Runtime>() {
+    let rows = scale::table::<R, f32>(3, &[1.0, -2.5, 0.0]);
+    assert_eq!(rows, [(1.0, 3.0), (-2.5, -7.5), (0.0, 0.0)]);
+}
+
+/// A tuple input crosses as a column per element, nested tuples included.
+pub fn test_table_tuple_input<R: Runtime>() {
+    let rows = span::table::<R>(&[(2, (9, -1)), (0, (4, 3))]);
+    assert_eq!(rows, [((2, (9, -1)), 6), ((0, (4, 3)), 7)]);
+}
+
+/// An empty table launches nothing.
+pub fn test_table_empty<R: Runtime>() {
+    assert!(double::table::<R>(&[]).is_empty());
 }
 
 /// Tuples nest, since every value is read back through `HarnessOutput`.
@@ -691,6 +725,26 @@ macro_rules! testgen_harness {
             #[$crate::runtime_tests::test_log::test]
             fn harness_outputs() {
                 cubecl_core::runtime_tests::harness::test_harness_outputs::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn table() {
+                cubecl_core::runtime_tests::harness::test_table::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn table_comptime_generic() {
+                cubecl_core::runtime_tests::harness::test_table_comptime_generic::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn table_tuple_input() {
+                cubecl_core::runtime_tests::harness::test_table_tuple_input::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn table_empty() {
+                cubecl_core::runtime_tests::harness::test_table_empty::<TestRuntime>();
             }
 
             #[$crate::runtime_tests::test_log::test]

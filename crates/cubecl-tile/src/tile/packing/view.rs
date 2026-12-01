@@ -688,64 +688,206 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
 mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
+    use cubecl::e2m1;
     use cubecl_runtime::TestRuntime;
 
     const Q8S: Field = Field::Quant(QuantValue::Q8S);
     const Q4S: Field = Field::Quant(QuantValue::Q4S);
     const INDEX4: Field = Field::Index { bits: 4 };
 
-    /// A normal `f16` of either sign, and one with bits above its own, which are ignored.
+    /// The value in slot `slot` of `word` unpacked as `field` into a line of `NF` values.
+    #[cube(harness)]
+    fn unpacked_at<NF: Size>(word: u32, slot: u32, #[comptime] field: Field) -> f32 {
+        let words = Vector::<u32, Const<1>>::new(word);
+        unpack_line::<f32, Const<1>, NF>(words, field).extract_dynamic(usize::cast_from(slot))
+    }
+
+    /// `word` unpacked as `field` into its `NF` values, then packed back.
+    #[cube(harness)]
+    fn repacked<NF: Size>(word: u32, #[comptime] field: Field) -> u32 {
+        let words = Vector::<u32, Const<1>>::new(word);
+        let values = unpack_line::<f32, Const<1>, NF>(words, field);
+        pack_line::<Const<1>, NF>(values, field).extract(0usize)
+    }
+
+    /// The codes of a `bits`-wide field that stand for a finite value, by `value`.
+    fn finite_codes(bits: u32, value: &impl Fn(u32) -> f32) -> Vec<u32> {
+        (0..1u32 << bits)
+            .filter(|&code| value(code).is_finite())
+            .collect()
+    }
+
+    /// The low `bits` bits of a word.
+    fn field_mask(bits: u32) -> u32 {
+        u32::MAX >> (u32::BITS - bits)
+    }
+
+    /// Every finite code of a `bits`-wide field in each slot of a word, as the word and the slot.
+    /// Every other slot holds the highest finite code, which sets the field's top bits, so a
+    /// field read or written without masking its neighbours shows.
+    fn codes_in_every_slot(bits: u32, value: &impl Fn(u32) -> f32) -> Vec<(u32, u32)> {
+        let codes = finite_codes(bits, value);
+        let filler = *codes.last().expect("a field should have a finite code");
+        let mask = field_mask(bits);
+        let slots = u32::BITS / bits;
+        let filled = (0..slots).fold(0u32, |word, slot| word | filler << (slot * bits));
+        codes
+            .into_iter()
+            .flat_map(|code| {
+                (0..slots).map(move |slot| {
+                    let shift = slot * bits;
+                    (filled & !(mask << shift) | code << shift, slot)
+                })
+            })
+            .collect()
+    }
+
+    /// Every finite code of `field`, in each slot of a word, unpacks to the value `value` gives
+    /// it, a negative zero included.
+    fn assert_unpacks<NF: Size>(field: Field, bits: u32, value: impl Fn(u32) -> f32) {
+        let words = codes_in_every_slot(bits, &value);
+        for ((word, slot), unpacked) in unpacked_at::table::<TestRuntime, NF>(field, &words) {
+            let code = word >> (slot * bits) & field_mask(bits);
+            assert_eq!(
+                unpacked.to_bits(),
+                value(code).to_bits(),
+                "{field:?} slot {slot} of {word:#010x} unpacked to {unpacked}"
+            );
+        }
+    }
+
+    /// Every finite code of `field`, in each slot of a word, packs back to that word.
+    fn assert_repacks<NF: Size>(field: Field, bits: u32, value: impl Fn(u32) -> f32) {
+        let words = codes_in_every_slot(bits, &value)
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect::<Vec<_>>();
+        for (word, packed) in repacked::table::<TestRuntime, NF>(field, &words) {
+            assert_eq!(
+                packed, word,
+                "{field:?} word {word:#010x} packed back to {packed:#010x}"
+            );
+        }
+    }
+
+    /// A `bits`-wide two's complement code's value.
+    fn signed(bits: u32) -> impl Fn(u32) -> f32 {
+        move |code| match code < 1 << (bits - 1) {
+            true => code as f32,
+            false => code as f32 - (1u32 << bits) as f32,
+        }
+    }
+
+    fn unsigned(code: u32) -> f32 {
+        code as f32
+    }
+
+    fn e4m3_value(code: u32) -> f32 {
+        e4m3::from_bits(code as u8).to_f32()
+    }
+
+    fn e5m2_value(code: u32) -> f32 {
+        e5m2::from_bits(code as u8).to_f32()
+    }
+
+    fn e2m1_value(code: u32) -> f32 {
+        e2m1::from_bits(code as u8).to_f32()
+    }
+
+    fn f16_value(code: u32) -> f32 {
+        half::f16::from_bits(code as u16).to_f32()
+    }
+
+    fn bf16_value(code: u32) -> f32 {
+        half::bf16::from_bits(code as u16).to_f32()
+    }
+
     #[test]
-    fn a_normal_f16_widens_to_its_value() {
-        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0x3C00), 1.0);
-        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xC000), -2.0);
+    fn every_signed_integer_code_unpacks_to_its_value_from_each_slot() {
+        assert_unpacks::<Const<4>>(Q8S, 8, signed(8));
+        assert_unpacks::<Const<8>>(Q4S, 4, signed(4));
+        assert_unpacks::<Const<16>>(Field::Quant(QuantValue::Q2S), 2, signed(2));
+    }
+
+    #[test]
+    fn every_signed_integer_code_packs_back_from_each_slot() {
+        assert_repacks::<Const<4>>(Q8S, 8, signed(8));
+        assert_repacks::<Const<8>>(Q4S, 4, signed(4));
+        assert_repacks::<Const<16>>(Field::Quant(QuantValue::Q2S), 2, signed(2));
+    }
+
+    #[test]
+    fn every_index_code_unpacks_unsigned_from_each_slot() {
+        assert_unpacks::<Const<4>>(Field::Index { bits: 8 }, 8, unsigned);
+        assert_unpacks::<Const<8>>(INDEX4, 4, unsigned);
+        assert_unpacks::<Const<16>>(Field::Index { bits: 2 }, 2, unsigned);
+    }
+
+    #[test]
+    fn every_index_code_packs_back_from_each_slot() {
+        assert_repacks::<Const<4>>(Field::Index { bits: 8 }, 8, unsigned);
+        assert_repacks::<Const<8>>(INDEX4, 4, unsigned);
+        assert_repacks::<Const<16>>(Field::Index { bits: 2 }, 2, unsigned);
+    }
+
+    #[test]
+    fn every_finite_minifloat_code_unpacks_to_its_value_from_each_slot() {
+        assert_unpacks::<Const<4>>(Field::Fp8(Fp8Format::E4M3), 8, e4m3_value);
+        assert_unpacks::<Const<4>>(Field::Fp8(Fp8Format::E5M2), 8, e5m2_value);
+        assert_unpacks::<Const<8>>(Field::Quant(QuantValue::E2M1), 4, e2m1_value);
+    }
+
+    #[test]
+    fn every_finite_minifloat_code_packs_back_from_each_slot() {
+        assert_repacks::<Const<4>>(Field::Fp8(Fp8Format::E4M3), 8, e4m3_value);
+        assert_repacks::<Const<4>>(Field::Fp8(Fp8Format::E5M2), 8, e5m2_value);
+        assert_repacks::<Const<8>>(Field::Quant(QuantValue::E2M1), 4, e2m1_value);
+    }
+
+    #[test]
+    fn every_finite_half_code_unpacks_to_its_value_from_each_slot() {
+        assert_unpacks::<Const<2>>(Field::Float(FloatKind::F16), 16, f16_value);
+        assert_unpacks::<Const<2>>(Field::Float(FloatKind::BF16), 16, bf16_value);
+    }
+
+    #[test]
+    fn every_finite_half_code_packs_back_from_each_slot() {
+        assert_repacks::<Const<2>>(Field::Float(FloatKind::F16), 16, f16_value);
+        assert_repacks::<Const<2>>(Field::Float(FloatKind::BF16), 16, bf16_value);
+    }
+
+    /// Every `f16` bit pattern widens to the value the `half` crate reads, and a NaN to a NaN of
+    /// its sign.
+    #[test]
+    fn every_f16_widens_to_its_value() {
+        let patterns = (0..=u32::from(u16::MAX)).collect::<Vec<_>>();
+        for (bits, widened) in f16_bits_to_f32::table::<TestRuntime>(&patterns) {
+            let value = f16_value(bits);
+            let same = match value.is_nan() {
+                true => widened.is_nan() && widened.is_sign_negative() == value.is_sign_negative(),
+                false => widened.to_bits() == value.to_bits(),
+            };
+            assert!(same, "{bits:#06x} widened to {widened}, not {value}");
+        }
+    }
+
+    /// Every finite `f16`, widened, narrows to the bits the `half` crate gives it, subnormals and
+    /// negative zero included.
+    #[test]
+    fn every_finite_f16_narrows_back_to_its_bits() {
+        let widened = finite_codes(16, &f16_value)
+            .into_iter()
+            .map(|bits| f16_value(bits).to_bits())
+            .collect::<Vec<_>>();
+        for (bits, narrowed) in f32_bits_to_f16::table::<TestRuntime>(&widened) {
+            let expected = half::f16::from_f32(f32::from_bits(bits)).to_bits();
+            assert_eq!(narrowed, u32::from(expected), "{:e}", f32::from_bits(bits));
+        }
+    }
+
+    #[test]
+    fn bits_above_an_f16_are_ignored() {
         assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xFFFF_3C00), 1.0);
-    }
-
-    #[test]
-    fn a_subnormal_f16_widens_to_its_value() {
-        assert_eq!(
-            f16_bits_to_f32::harness::<TestRuntime>(0x0001),
-            2f32.powi(-24)
-        );
-    }
-
-    #[test]
-    fn an_infinite_or_nan_f16_stays_one() {
-        assert_eq!(
-            f16_bits_to_f32::harness::<TestRuntime>(0x7C00),
-            f32::INFINITY
-        );
-        assert!(f16_bits_to_f32::harness::<TestRuntime>(0xFE00).is_nan());
-    }
-
-    /// A normal value of either sign, and the largest finite `f16`.
-    #[test]
-    fn a_normal_f32_narrows_to_its_f16_bits() {
-        assert_eq!(
-            f32_bits_to_f16::harness::<TestRuntime>(1.0f32.to_bits()),
-            0x3C00
-        );
-        assert_eq!(
-            f32_bits_to_f16::harness::<TestRuntime>((-2.0f32).to_bits()),
-            0xC000
-        );
-        assert_eq!(
-            f32_bits_to_f16::harness::<TestRuntime>(65504.0f32.to_bits()),
-            0x7BFF
-        );
-    }
-
-    /// Below `2^-14` an `f16` is a whole number of `2^-24`.
-    #[test]
-    fn a_value_below_the_normal_f16_range_narrows_to_a_subnormal() {
-        let smallest = 2f32.powi(-24).to_bits();
-        let three_of_2_20 = (-3.0 * 2f32.powi(-20)).to_bits();
-        assert_eq!(f32_bits_to_f16::harness::<TestRuntime>(smallest), 0x0001);
-        assert_eq!(
-            f32_bits_to_f16::harness::<TestRuntime>(three_of_2_20),
-            0x8030
-        );
     }
 
     #[test]
@@ -792,41 +934,6 @@ mod tests {
         let values =
             unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0x7000_82F1], Q4S);
         assert_eq!(values, [1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0]);
-    }
-
-    #[test]
-    fn an_index_field_unpacks_unsigned() {
-        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0xF1], INDEX4);
-        assert_eq!(values, [1.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    }
-
-    /// `e2m1` codes `7` (`6.0`) and `0xA` (`-1.0`), decoded in software.
-    #[test]
-    fn an_e2m1_field_unpacks_to_its_values() {
-        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(
-            &[0xA7],
-            Field::Quant(QuantValue::E2M1),
-        );
-        assert_eq!(values, [6.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    }
-
-    /// `e4m3` codes `0x38` (`1.0`), `0x40` (`2.0`) and `0xB8` (`-1.0`), decoded from their bits.
-    #[test]
-    fn an_fp8_field_unpacks_to_its_values() {
-        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<4>>(
-            &[0x00B8_4038],
-            Field::Fp8(Fp8Format::E4M3),
-        );
-        assert_eq!(values, [1.0, 2.0, -1.0, 0.0]);
-    }
-
-    #[test]
-    fn a_half_field_unpacks_to_its_values() {
-        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<2>>(
-            &[0xC000_3C00],
-            Field::Float(FloatKind::F16),
-        );
-        assert_eq!(values, [1.0, -2.0]);
     }
 
     #[test]

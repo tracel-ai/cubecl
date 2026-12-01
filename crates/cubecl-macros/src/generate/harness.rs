@@ -44,18 +44,23 @@
 //! A `#[comptime]` parameter is compiled into the kernel, so it may be of any
 //! type a kernel takes as comptime: a scalar, or a configuration like an enum.
 //!
+//! A function whose runtime parameters and return are buffer scalars or tuples
+//! of them also gets a `table`, which runs it on many inputs in one launch: see
+//! `table.rs`.
+//!
 //! The harness is only compiled in tests unless another gate is given, with
 //! `harness(cfg(<predicate>))` or `harness(always)`. A function that isn't
 //! harnessable is reported whatever the gate.
 
 use darling::util::Flag;
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{ToTokens, format_ident, quote};
 use syn::{
     GenericArgument, GenericParam, Ident, ItemFn, PathArguments, Type, TypeParamBound,
     WherePredicate, parse_quote,
 };
 
+use super::table::TableGenerator;
 use crate::{
     parse::{
         harness::HarnessGate,
@@ -119,6 +124,45 @@ pub struct HarnessPlan {
     /// A value or a tuple of them, possibly nested, read back through its
     /// `HarnessOutput` impl.
     pub returns: Type,
+    /// Whether the function also gets a `table`: its runtime values and its
+    /// return are buffer scalars or tuples of them, so each can cross as a
+    /// column of rows.
+    pub tabulates: bool,
+}
+
+impl HarnessValue {
+    /// Whether the value crosses into a table as columns: a scalar with a
+    /// buffer of its own, a generic scalar, or a tuple of them.
+    pub fn is_column(&self) -> bool {
+        match self {
+            HarnessValue::Scalar(ty) => !is_input_scalar(ty),
+            HarnessValue::Generic(_) => true,
+            HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_column),
+            _ => false,
+        }
+    }
+
+    /// The element of the column a leaf crosses a table as, or `None` for a
+    /// comptime argument.
+    pub fn column_elem(&self) -> Option<TokenStream> {
+        match self {
+            HarnessValue::Scalar(ty) => Some(ty.to_token_stream()),
+            HarnessValue::Generic(ident) => Some(ident.to_token_stream()),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a type is a scalar that crosses by value only, having no buffer.
+fn is_input_scalar(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    path.qself.is_none()
+        && path
+            .path
+            .get_ident()
+            .is_some_and(|ident| INPUT_SCALARS.contains(&ident.to_string().as_str()))
 }
 
 /// Whether a return type holds an `Array` or a `Vector`, whose length the
@@ -164,13 +208,7 @@ fn classify_input(
             false => None,
         };
     }
-    if let Type::Path(path) = ty
-        && path.qself.is_none()
-        && path
-            .path
-            .get_ident()
-            .is_some_and(|ident| INPUT_SCALARS.contains(&ident.to_string().as_str()))
-    {
+    if is_input_scalar(ty) {
         return Some(HarnessValue::Scalar(ty.clone()));
     }
     classify(ty)
@@ -222,7 +260,7 @@ fn element_name(param: &Ident, i: usize) -> Ident {
 
 /// The values that cross one by one for a parameter: the parameter itself, or
 /// every element of a tuple, nested tuples included.
-fn leaves(param: &Ident, value: &HarnessValue) -> Vec<(Ident, HarnessValue)> {
+pub fn leaves(param: &Ident, value: &HarnessValue) -> Vec<(Ident, HarnessValue)> {
     match value {
         HarnessValue::Tuple(elems) => elems
             .iter()
@@ -235,7 +273,7 @@ fn leaves(param: &Ident, value: &HarnessValue) -> Vec<(Ident, HarnessValue)> {
 
 /// The pattern that takes a parameter apart into its leaves on the host, or
 /// the expression that puts it back together from them in the kernel.
-fn assembled(
+pub fn assembled(
     param: &Ident,
     value: &HarnessValue,
     leaf: &dyn Fn(&Ident) -> TokenStream,
@@ -252,8 +290,15 @@ fn assembled(
     }
 }
 
+/// The statement taking a tuple parameter apart into its leaves on the host,
+/// which cross one by one.
+pub fn take_apart(param: &Ident, value: &HarnessValue) -> TokenStream {
+    let pattern = assembled(param, value, &|leaf| quote![#leaf]);
+    quote![let #pattern = #param;]
+}
+
 /// The type the host passes for a parameter that crosses by value.
-fn host_type(value: &HarnessValue) -> TokenStream {
+pub fn host_type(value: &HarnessValue) -> TokenStream {
     let harness_input = prelude_type("HarnessInput");
     match value {
         HarnessValue::Scalar(ty) | HarnessValue::Comptime(ty) => quote![#ty],
@@ -267,6 +312,59 @@ fn host_type(value: &HarnessValue) -> TokenStream {
         HarnessValue::Slice { elem, mutable } => {
             let mutability = mutable.then(|| quote![mut]);
             quote![&#mutability [#elem]]
+        }
+    }
+}
+
+/// The generics of a harnessed function, as its harness and table kernels take them.
+pub struct HarnessGenerics {
+    /// Each generic with the bounds the kernel needs of it.
+    pub declared: Vec<TokenStream>,
+    /// The turbofish the kernel calls the function with: every generic.
+    pub call_turbofish: TokenStream,
+    /// The turbofish the kernel is launched with: its scalar generics, since
+    /// a width is the kernel's to define at launch.
+    pub launch_turbofish: TokenStream,
+    /// The value of each width, read from the `Const` the caller names.
+    pub widths: Vec<TokenStream>,
+}
+
+impl HarnessGenerics {
+    pub fn new(plan: &HarnessPlan) -> Self {
+        let cube_element = prelude_type("CubeElement");
+        let launch_arg = prelude_type("LaunchArg");
+        let size_bound = prelude_type("Size");
+        let turbofish = |generics: Vec<&Ident>| match generics.is_empty() {
+            true => quote![],
+            false => quote![::<#(#generics),*>],
+        };
+        let (sizes, scalars): (Vec<_>, Vec<_>) = plan
+            .generics
+            .iter()
+            .partition(|(_, bound)| bound == SIZE_BOUND);
+        let widths = sizes
+            .iter()
+            .map(|(ident, _)| {
+                let message = format!("`{ident}` of a harness is a `Const` width");
+                quote![<#ident as #size_bound>::try_value_const().expect(#message)]
+            })
+            .collect();
+        // A scalar generic must be a `CubeElement` to be read back, and a
+        // `LaunchArg` for a cube type over it to be launched. A width keeps
+        // its single bound, which makes it the kernel's to define.
+        let declared = plan
+            .generics
+            .iter()
+            .map(|(ident, bound)| match bound == SIZE_BOUND {
+                true => quote![#ident: #bound],
+                false => quote![#ident: #bound + #cube_element + #launch_arg],
+            })
+            .collect();
+        Self {
+            declared,
+            call_turbofish: turbofish(plan.generics.iter().map(|(ident, _)| ident).collect()),
+            launch_turbofish: turbofish(scalars.iter().map(|(ident, _)| ident).collect()),
+            widths,
         }
     }
 }
@@ -517,10 +615,28 @@ impl Launch {
             return None;
         }
 
+        fn column_returnable(ty: &Type, classify: &dyn Fn(&Type) -> Option<HarnessValue>) -> bool {
+            match ty {
+                Type::Tuple(tuple) => {
+                    !tuple.elems.is_empty()
+                        && tuple.elems.iter().all(|ty| column_returnable(ty, classify))
+                }
+                ty => classify(ty).as_ref().is_some_and(HarnessValue::is_column),
+            }
+        }
+        let runtime_params = params
+            .iter()
+            .filter(|(_, value)| !matches!(value, HarnessValue::Comptime(_)))
+            .collect::<Vec<_>>();
+        let tabulates = !runtime_params.is_empty()
+            && runtime_params.iter().all(|(_, value)| value.is_column())
+            && column_returnable(returns, &classify);
+
         Some(HarnessPlan {
             generics,
             params,
             returns: returns.clone(),
+            tabulates,
         })
     }
 
@@ -529,7 +645,6 @@ impl Launch {
         let buffer_arg = prelude_type("BufferArg");
         let array_type = prelude_type("Array");
         let cube_element = prelude_type("CubeElement");
-        let launch_arg = prelude_type("LaunchArg");
         let harness_input = prelude_type("HarnessInput");
         let harness_output = prelude_type("HarnessOutput");
         let store_output = prelude_type("__expand_store_output");
@@ -545,36 +660,12 @@ impl Launch {
 
         let name = &self.func.sig.name;
         let kernel_name = format_ident!("{name}_harness");
-        let turbofish = |generics: Vec<&Ident>| match generics.is_empty() {
-            true => quote![],
-            false => quote![::<#(#generics),*>],
-        };
-        let (sizes, scalars): (Vec<_>, Vec<_>) = plan
-            .generics
-            .iter()
-            .partition(|(_, bound)| bound == SIZE_BOUND);
-        // The function is called with every generic, but a width is the
-        // kernel's to define at launch, from the `Const` the caller names.
-        let call_turbofish = turbofish(plan.generics.iter().map(|(ident, _)| ident).collect());
-        let launch_turbofish = turbofish(scalars.iter().map(|(ident, _)| ident).collect());
-        let widths = sizes
-            .iter()
-            .map(|(ident, _)| {
-                let message = format!("`{ident}` of a harness is a `Const` width");
-                quote![<#ident as #size_bound>::try_value_const().expect(#message)]
-            })
-            .collect::<Vec<_>>();
-        // A scalar generic must be a `CubeElement` to be read back, and a
-        // `LaunchArg` for a cube type over it to be launched. A width keeps
-        // its single bound, which makes it the kernel's to define.
-        let generics = plan
-            .generics
-            .iter()
-            .map(|(ident, bound)| match bound == SIZE_BOUND {
-                true => quote![#ident: #bound],
-                false => quote![#ident: #bound + #cube_element + #launch_arg],
-            })
-            .collect::<Vec<_>>();
+        let HarnessGenerics {
+            declared: generics,
+            call_turbofish,
+            launch_turbofish,
+            widths,
+        } = HarnessGenerics::new(plan);
         let ret = &plan.returns;
 
         // The kernel calls the function through a path the cube parser turns
@@ -705,12 +796,8 @@ impl Launch {
             let ty = host_type(value);
             quote![#param: #ty]
         });
-        // A tuple is taken apart into its leaves, which cross one by one.
         let take_apart = plan.params.iter().filter_map(|(param, value)| match value {
-            HarnessValue::Tuple(_) => {
-                let pattern = assembled(param, value, &|leaf| quote![#leaf]);
-                Some(quote![let #pattern = #param;])
-            }
+            HarnessValue::Tuple(_) => Some(take_apart(param, value)),
             _ => None,
         });
         let slice_handle = |param: &Ident| format_ident!("__harness_{param}");
@@ -839,9 +926,15 @@ impl Launch {
              If the kernel fails to compile or run."
         );
 
+        let table = match plan.tabulates {
+            true => TableGenerator::new(self, plan).generate(gate)?,
+            false => TokenStream::new(),
+        };
         let gate = gate.attr();
 
         Ok(quote! {
+            #table
+
             #gate
             #[doc(hidden)]
             pub mod __harness_call {
@@ -1218,6 +1311,41 @@ mod tests {
         )
         .unwrap();
         assert!(launch.harness_plan().is_none());
+    }
+
+    #[test]
+    fn scalar_functions_tabulate() {
+        let tabulates = |item: ItemFn| plan(item).unwrap().tabulates;
+
+        assert!(tabulates(
+            parse_quote! { fn f(n: i32, d: i32) -> i32 { n } }
+        ));
+        assert!(tabulates(parse_quote! {
+            fn f<F: Float, N: Size>(t: (u32, F), #[comptime] c: u32) -> (F, (u32, i64)) { t }
+        }));
+    }
+
+    #[test]
+    fn functions_without_columns_do_not_tabulate() {
+        let untabulated: Vec<ItemFn> = vec![
+            parse_quote! { fn f(#[comptime] c: u32) -> u32 { 0 } },
+            parse_quote! { fn f(x: bool) -> u32 { 0 } },
+            parse_quote! { fn f(x: (u32, usize)) -> u32 { 0 } },
+            parse_quote! { fn f(x: u32) -> bool { true } },
+            parse_quote! { fn f(x: u32) -> (u32, usize) { (x, 0) } },
+            parse_quote! { fn f(x: &[u32]) -> u32 { 0 } },
+            parse_quote! { fn f(p: Point) -> u32 { 0 } },
+            parse_quote! { fn f(x: u32) -> Point { 0 } },
+            parse_quote! { fn f<N: Size>(x: Vector<u32, N>) -> u32 { 0 } },
+            parse_quote! { fn f(x: u32) -> Array<u32> { 0 } },
+        ];
+        for item in untabulated {
+            let source = item.to_token_stream().to_string();
+            assert!(
+                !plan(item).unwrap().tabulates,
+                "`{source}` shouldn't tabulate"
+            );
+        }
     }
 
     // The harness kernel goes through the same expansion as the function, so

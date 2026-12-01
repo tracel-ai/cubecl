@@ -392,3 +392,113 @@ macro_rules! harness_tuple {
 }
 
 all_tuples!(harness_tuple, 1, 12, T, t);
+
+/// A value a table kernel returns once per row, each row at the index of its input: a scalar or
+/// a tuple of them, stored as one buffer of rows per scalar.
+///
+/// # Assumptions
+///
+/// [`read`](Self::read) is handed the bytes of the buffers [`alloc`](Self::alloc) pushed, in
+/// that order, each holding at least `rows` elements.
+///
+/// # Guarantees
+///
+/// Row `i` that [`read`](Self::read) returns is the value
+/// [`__expand_store_row`](Self::__expand_store_row) stored at row `i`.
+pub trait TableOutput: CubeType + Sized {
+    /// The buffers a kernel stores the rows into.
+    type Out: LaunchArg;
+
+    /// The value the host gets back for one row.
+    type Host;
+
+    /// Allocate the buffers for `rows` rows, pushing each one's handle in the order
+    /// [`read`](Self::read) takes them back.
+    fn alloc(
+        client: &Client,
+        rows: usize,
+        handles: &mut Vec<Handle>,
+    ) -> <Self::Out as LaunchArg>::RuntimeArg;
+
+    /// Store the value as row `row` of its buffers.
+    fn __expand_store_row(
+        scope: &Scope,
+        out: &mut <Self::Out as CubeType>::ExpandType,
+        row: NativeExpand<usize>,
+        value: Self::ExpandType,
+    );
+
+    /// Rebuild the first `rows` rows from the bytes of their buffers.
+    fn read(bytes: &mut impl Iterator<Item = Bytes>, rows: usize) -> Vec<Self::Host>;
+}
+
+#[cube]
+fn store_row<T: CubePrimitive>(out: &mut Box<[T]>, row: usize, value: T) {
+    out[row] = value;
+}
+
+impl<T: CubePrimitive + CubeElement> TableOutput for T {
+    type Out = Box<[T]>;
+    type Host = T;
+
+    fn alloc(client: &Client, rows: usize, handles: &mut Vec<Handle>) -> BufferArg {
+        let handle = client.empty(rows * core::mem::size_of::<T>());
+        handles.push(handle.clone());
+        // SAFETY: the buffer holds exactly `rows` elements.
+        unsafe { BufferArg::from_raw_parts(handle, rows) }
+    }
+
+    fn __expand_store_row(
+        scope: &Scope,
+        out: &mut NativeExpand<Box<[T]>>,
+        row: NativeExpand<usize>,
+        value: NativeExpand<T>,
+    ) {
+        store_row::expand::<T>(scope, out, row, value);
+    }
+
+    fn read(bytes: &mut impl Iterator<Item = Bytes>, rows: usize) -> Vec<T> {
+        let bytes = bytes
+            .next()
+            .expect("every scalar of a table should have a buffer");
+        T::from_bytes(&bytes)[..rows].to_vec()
+    }
+}
+
+macro_rules! table_tuple {
+    ($(($T:ident, $t:ident)),*) => {
+        impl<$($T: TableOutput),*> TableOutput for ($($T,)*) {
+            type Out = ($($T::Out,)*);
+            type Host = ($($T::Host,)*);
+
+            fn alloc(
+                client: &Client,
+                rows: usize,
+                handles: &mut Vec<Handle>,
+            ) -> <Self::Out as LaunchArg>::RuntimeArg {
+                ($($T::alloc(client, rows, handles),)*)
+            }
+
+            #[allow(non_snake_case)]
+            fn __expand_store_row(
+                scope: &Scope,
+                out: &mut <Self::Out as CubeType>::ExpandType,
+                row: NativeExpand<usize>,
+                value: Self::ExpandType,
+            ) {
+                let ($($T,)*) = out;
+                let ($($t,)*) = value;
+                $(<$T as TableOutput>::__expand_store_row(scope, $T, row.clone(), $t);)*
+            }
+
+            fn read(bytes: &mut impl Iterator<Item = Bytes>, rows: usize) -> Vec<Self::Host> {
+                $(let mut $t = $T::read(bytes, rows).into_iter();)*
+                (0..rows)
+                    .map(|_| ($($t.next().expect("every column should hold a value for every row"),)*))
+                    .collect()
+            }
+        }
+    };
+}
+
+all_tuples!(table_tuple, 1, 12, T, t);

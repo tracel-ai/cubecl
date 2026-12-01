@@ -284,26 +284,54 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    /// Unit `l` addresses row `l % 8` of matrix `l / 8`.
-    #[test]
-    fn a_unit_addresses_its_row_of_its_matrix() {
-        let lane = ldmatrix_lane::harness::<TestRuntime>(13, 4);
-        assert_eq!(lane, LdmatrixLane { matrix: 1, row: 5 });
+    /// [`ldmatrix_lane`] as its matrix and its row.
+    #[cube(harness)]
+    fn ldmatrix_lane_parts(unit: u32, #[comptime] matrices: u32) -> (u32, u32) {
+        let lane = ldmatrix_lane(unit, matrices);
+        (lane.matrix, lane.row)
     }
 
-    /// The plane's last unit addresses the last row of the fourth matrix.
+    /// Every unit of a plane of 32 or 64 units addresses the row PTX's `ldmatrix` reads from it
+    /// for 1, 2 or 4 matrices: thread `l` gives the address of row `l % 8` of matrix `l / 8`.
+    /// PTX reads no address from the threads past the matrices' rows, which repeat the first.
     #[test]
-    fn the_last_unit_addresses_the_last_row_of_four_matrices() {
-        let lane = ldmatrix_lane::harness::<TestRuntime>(31, 4);
-        assert_eq!(lane, LdmatrixLane { matrix: 3, row: 7 });
+    fn every_unit_addresses_its_ldmatrix_row() {
+        for units in [32u32, 64] {
+            for matrices in [1u32, 2, 4] {
+                let plane = (0..units).collect::<Vec<_>>();
+                for (unit, lane) in ldmatrix_lane_parts::table::<TestRuntime>(matrices, &plane) {
+                    let ptx = (unit % (8 * matrices) / 8, unit % 8);
+                    assert_eq!(lane, ptx, "unit {unit} of {units}, {matrices} matrices");
+                }
+            }
+        }
     }
 
-    /// Past the instruction's matrices, units wrap onto them.
+    /// On a plane of 32 or 64 units, every row of each of 1, 2 or 4 matrices is addressed by as
+    /// many units as any other, and no unit addresses a row outside them.
     #[test]
-    fn units_past_the_matrices_wrap_onto_them() {
-        let two = ldmatrix_lane::harness::<TestRuntime>(17, 2);
-        assert_eq!(two, LdmatrixLane { matrix: 0, row: 1 });
-        let one = ldmatrix_lane::harness::<TestRuntime>(31, 1);
-        assert_eq!(one, LdmatrixLane { matrix: 0, row: 7 });
+    fn every_row_of_every_matrix_is_addressed_equally_often() {
+        for units in [32u32, 64] {
+            for matrices in [1u32, 2, 4] {
+                let plane = (0..units).collect::<Vec<_>>();
+                let mut counts = [[0u32; 8]; 4];
+                for (unit, (matrix, row)) in
+                    ldmatrix_lane_parts::table::<TestRuntime>(matrices, &plane)
+                {
+                    assert!(
+                        matrix < matrices && row < 8,
+                        "unit {unit} of {units} addresses row {row} of matrix {matrix} of {matrices}"
+                    );
+                    counts[matrix as usize][row as usize] += 1;
+                }
+                let each = units / (8 * matrices);
+                for (matrix, rows) in counts.iter().take(matrices as usize).enumerate() {
+                    assert_eq!(
+                        rows, &[each; 8],
+                        "matrix {matrix} of {matrices}, {units} units"
+                    );
+                }
+            }
+        }
     }
 }

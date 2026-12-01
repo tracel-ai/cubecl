@@ -17,6 +17,7 @@ pub mod kernel;
 pub mod launch;
 pub mod signature;
 pub mod statement;
+pub mod table;
 
 pub trait RuntimeField: Clone + UsesTypeParams {
     fn ty(self) -> Type;
