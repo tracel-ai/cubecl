@@ -8,6 +8,7 @@ pub(crate) mod binding;
 #[cfg(test)]
 mod bindings;
 pub(crate) mod decline;
+pub(crate) mod device_limits;
 pub(crate) mod spec;
 #[cfg(test)]
 mod test_launches;

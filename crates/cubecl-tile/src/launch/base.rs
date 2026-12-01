@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
 use cubecl::prelude::*;
 
+use crate::launch::device_limits::DeviceLimits;
 use crate::{
     Arg, Decline, Dimension, Geometry, Partitioning, PartitioningLaunch, Space, SpaceLaunch,
     Unlabelled,
@@ -18,45 +19,6 @@ pub enum Grid {
         cube_dim: CubeDim,
     },
     FromLevels,
-}
-
-/// Whether the device spawns `cube_count` cubes of `cube_dim` ([`Launcher::spawnable`]).
-pub fn spawnable(
-    hardware: &HardwareProperties,
-    cube_dim: CubeDim,
-    cube_count: &CubeCount,
-) -> Result<(), Decline> {
-    let units = cube_dim.num_elems();
-    if units > hardware.max_units_per_cube {
-        return Err(Decline::CubePastDevice {
-            units,
-            most: hardware.max_units_per_cube,
-        });
-    }
-    if units == 0 {
-        return Err(Decline::NoUnits);
-    }
-    let (most_x, most_y, most_z) = hardware.max_cube_dim;
-    if cube_dim.x > most_x || cube_dim.y > most_y || cube_dim.z > most_z {
-        return Err(Decline::CubeShapePastDevice {
-            shape: (cube_dim.x, cube_dim.y, cube_dim.z),
-            most: hardware.max_cube_dim,
-        });
-    }
-    let CubeCount::Static(x, y, z) = *cube_count else {
-        return Ok(());
-    };
-    if x == 0 || y == 0 || z == 0 {
-        return Err(Decline::NoCubes);
-    }
-    let (most_x, most_y, most_z) = hardware.max_cube_count;
-    if x > most_x || y > most_y || z > most_z {
-        return Err(Decline::GridPastDevice {
-            count: (x, y, z),
-            most: hardware.max_cube_count,
-        });
-    }
-    Ok(())
 }
 
 /// The grid `over_concrete`'s levels read off, where its planes are one unit or the device's
@@ -130,7 +92,7 @@ impl Launcher {
         cube_dim: CubeDim,
         cube_count: &CubeCount,
     ) -> Result<(), Decline> {
-        spawnable(hardware, cube_dim, cube_count)
+        DeviceLimits { hardware }.spawns(cube_dim, cube_count)
     }
 
     /// `partitioning` over `concrete`'s real extents, on `grid`, or the [`Decline`] saying why the
@@ -157,7 +119,10 @@ impl Launcher {
             } => (cube_count, cube_dim),
             Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
         };
-        spawnable(&client.properties().hardware, cube_dim, &cube_count)?;
+        DeviceLimits {
+            hardware: &client.properties().hardware,
+        }
+        .spawns(cube_dim, &cube_count)?;
         fillers_served(client, partitioning.fillers())?;
         Ok(Launcher {
             client: client.clone(),
@@ -178,7 +143,10 @@ impl Launcher {
     ///
     /// [`Decline::SharedMemoryPastDevice`] past what the device gives.
     pub fn holding(self, bytes: usize) -> Result<Self, Decline> {
-        shared_memory_held(&self.client.properties().hardware, bytes)?;
+        DeviceLimits {
+            hardware: &self.client.properties().hardware,
+        }
+        .holds_shared_memory(bytes)?;
         Ok(self)
     }
 
@@ -300,18 +268,6 @@ fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
     Ok(())
 }
 
-/// Whether a cube of a device of `hardware` holds `bytes` of shared memory: what the device gives
-/// a cube, less what it reserves for cube-scoped matrices.
-fn shared_memory_held(hardware: &HardwareProperties, bytes: usize) -> Result<(), Decline> {
-    let most = hardware
-        .max_shared_memory_size
-        .saturating_sub(hardware.cube_mma_reserved_shared_memory);
-    if bytes > most {
-        return Err(Decline::SharedMemoryPastDevice { bytes, most });
-    }
-    Ok(())
-}
-
 /// The widest line `client`'s device moves `type_size`-byte values in that every operand serves
 /// along `dimension` and that divides the leaf edge along it; one where an operand spans a
 /// dimension of `overhangs`, since a masked access counts in lines and would clip wrongly.
@@ -350,49 +306,3 @@ fn widest_vector_size(
         .unwrap_or(1)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A grid with a zero dimension is refused, not launched: cubecl's CUDA server returns without
-    /// dispatching one, so the launch would answer with an uncomputed buffer. Every dimension,
-    /// since the count is read off whichever dimension a level put there.
-    #[test]
-    fn a_grid_with_a_zero_dimension_is_refused() {
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 30,
-            max_shared_memory_size: 32 * 1024,
-            max_cube_count: (u32::MAX, u32::MAX, u32::MAX),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            num_streaming_multiprocessors: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            max_vector_size: 4,
-            cube_mma_reserved_shared_memory: 0,
-        };
-        let cube_dim = CubeDim::new_2d(32, 1);
-        for count in [
-            CubeCount::Static(0, 8, 1),
-            CubeCount::Static(64, 0, 1),
-            CubeCount::Static(64, 8, 0),
-        ] {
-            assert_eq!(
-                spawnable(&hardware, cube_dim, &count),
-                Err(Decline::NoCubes),
-                "{count:?}"
-            );
-        }
-        assert_eq!(
-            spawnable(&hardware, cube_dim, &CubeCount::Static(64, 8, 1)),
-            Ok(())
-        );
-    }
-}

@@ -6,7 +6,8 @@ use cubecl::zspace::SmallVec;
 use crate::{
     Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
 };
-use crate::{Delivery, Issuer, Monoid};
+use super::edges::Edges;
+use crate::Delivery;
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
 /// how its values sit in words, how its buffer is stored and who moves it into a stage.
@@ -199,7 +200,17 @@ impl TileSpec {
     /// [`Decline::CheckedInsideStorageTile`] where a checked operand is read inside its storage
     /// tile, and [`Decline::TensorMovedAsTensorMap`] where its delivery moves a tensor map.
     pub(crate) fn servable(&self) -> Result<(), Decline> {
-        servability(self)
+        self.edges().servability()
+    }
+
+    /// The facts that decide how a launch reads this spec's edges.
+    pub(crate) fn edges(&self) -> Edges<'_> {
+        Edges {
+            modes: &self.boundaries,
+            packing: self.packing,
+            storage: self.storage,
+            delivery: self.delivery,
+        }
     }
 
     /// The spec a launch derives for an operand, its servability unchecked.
@@ -286,44 +297,6 @@ fn policy_modes(spec: &TileSpec, policy: BoundaryPolicy) -> Vec<Option<Boundary>
         | BoundaryPolicy::Overhanging(boundary) => Some(boundary),
     };
     vec![mode; spec.projection.coordinate_rank()]
-}
-
-/// [`TileSpec::servable`].
-fn servability(spec: &TileSpec) -> Result<(), Decline> {
-    for &boundary in spec.boundaries.iter().flatten() {
-        spec.delivery.reads_edge(boundary)?;
-    }
-    if !matches!(spec.packing, Packing::Plain)
-        && Boundary::edge_identity(&spec.boundaries).is_some()
-    {
-        return Err(Decline::IdentityEdgeOfPackedValues);
-    }
-    // A masked read fills every position past an edge with one value: zero is the sum's identity.
-    let mut fills = spec
-        .boundaries
-        .iter()
-        .flatten()
-        .filter_map(|boundary| match boundary {
-            Boundary::Zero => Some(Monoid::Sum),
-            Boundary::Identity(monoid) => Some(*monoid),
-            Boundary::Clamp => None,
-        });
-    if let Some(first) = fills.next()
-        && fills.any(|other| other != first)
-    {
-        return Err(Decline::MixedEdgeFills);
-    }
-    // A checked operand masks every window from the root down, and inside its storage tile a
-    // window is read as one unmasked run, so such a launch cannot expand.
-    if let Storage::Tiled(Some(level)) = spec.storage
-        && !spec.boundaries.is_empty()
-    {
-        return Err(Decline::CheckedInsideStorageTile { level });
-    }
-    match spec.delivery.issuer() {
-        Issuer::Unit => Ok(()),
-        Issuer::Cube => Err(Decline::TensorMovedAsTensorMap(spec.delivery)),
-    }
 }
 
 #[cfg(test)]
