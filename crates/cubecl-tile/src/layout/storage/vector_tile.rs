@@ -147,8 +147,8 @@ impl Transaction {
     }
 }
 
-/// `load.count(space)`, `load.start(line, space)`, `load.index(&coords, space)`: written out by
-/// hand, since a compile-time value has no kernel-side twin for `#[cube]` to hang a method on.
+/// `load.start(line, space)`, `load.index(&coords, space)`: written out by hand, since a
+/// compile-time value has no kernel-side twin for `#[cube]` to hang a method on.
 impl VectorTile {
     /// The first value of the `line`-th load of a window spanning `space`, one coordinate per
     /// dimension, the loads counted in the order the buffer lays them (`order`):
@@ -161,10 +161,6 @@ impl VectorTile {
     /// these loads: each coordinate divided by the load's extent along its dimension.
     pub fn index(&self, coords: &Coords<u32>, space: &Space) -> CoordsDyn {
         VectorTile::index_of(coords, space, self)
-    }
-
-    pub fn __expand_count_method(&self, scope: &Scope, space: &Space) -> NativeExpand<u32> {
-        VectorTile::__expand_count_of(scope, space, self)
     }
 
     pub fn __expand_start_method(
@@ -240,7 +236,6 @@ impl VectorTile {
         })
     }
 }
-impl VectorTile {}
 
 impl VectorTile {
     /// This load's extents and the stored tiles above it, as its queries read them.
@@ -452,6 +447,11 @@ impl<'a> StatedVectorTile<'a> {
             .collect()
     }
 
+    /// How many loads a window spanning `space` holds: the product of its [`counts`](Self::counts).
+    pub fn load_count(&self, space: &Space) -> usize {
+        self.counts(space).iter().product()
+    }
+
     /// How much of each of a buffer's axes one load covers, over a buffer addressed through
     /// `projection` and stored in `stored` tiles, finest first: a stated tile the load takes whole
     /// is covered entirely, and a plain buffer's innermost axis by the load's width. `1` elsewhere.
@@ -576,10 +576,6 @@ impl<'a> StatedVectorTile<'a> {
 
 #[cube]
 impl VectorTile {
-    fn count_of(#[comptime] space: &Space, #[comptime] tile: &VectorTile) -> u32 {
-        comptime!(tile.as_stated().counts(space).iter().product::<usize>() as u32).runtime()
-    }
-
     #[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
     fn start_of(
         line: u32,
@@ -629,13 +625,6 @@ impl VectorTile {
             index.push(coords.at(p).divided_by(extent));
         }
         index
-    }
-}
-
-impl VectorTile {
-    /// How many loads a window spanning `space` holds.
-    pub fn count(&self, space: &Space) -> u32 {
-        VectorTile::count_of(space, self)
     }
 }
 

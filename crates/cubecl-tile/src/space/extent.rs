@@ -285,21 +285,6 @@ impl Shape {
         Shape::new(&counts)
     }
 
-    /// The fewest of this box along `dimension` that every one of `divisors` divides.
-    fn count_whole_for<'a>(
-        &self,
-        divisors: impl IntoIterator<Item = &'a Shape> + Clone,
-        dimension: Dimension,
-    ) -> usize {
-        (1..)
-            .find(|count| {
-                divisors.clone().into_iter().all(|divisor| {
-                    (self.along(dimension) * count).is_multiple_of(divisor.along(dimension))
-                })
-            })
-            .expect("some count of a box should be a multiple of every divisor")
-    }
-
     /// The dimensions in this space but not in `output`: those contracted.
     pub fn difference<'a>(&'a self, output: &'a Shape) -> impl Iterator<Item = Dimension> + 'a {
         self.dimensions()
@@ -351,6 +336,23 @@ impl Shape {
     /// mid-line.
     pub fn whole_run(&self, dimension: Dimension, widest: usize) -> usize {
         gcd(widest, self.extent(dimension))
+    }
+}
+
+impl Shape {
+    /// The fewest of this box along `dimension` that every one of `divisors` divides.
+    fn count_whole_for<'a>(
+        &self,
+        divisors: impl IntoIterator<Item = &'a Shape> + Clone,
+        dimension: Dimension,
+    ) -> usize {
+        (1..)
+            .find(|count| {
+                divisors.clone().into_iter().all(|divisor| {
+                    (self.along(dimension) * count).is_multiple_of(divisor.along(dimension))
+                })
+            })
+            .expect("some count of a box should be a multiple of every divisor")
     }
 }
 

@@ -270,7 +270,7 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
         out.clone(),
         acc_dimensions,
     );
-    let lines = load.count(&space);
+    let lines = comptime!(load.as_stated().load_count(&space) as u32).runtime();
     let rank = space.rank();
     let strides = comptime!(dense_strides(&space));
     let run_stride = comptime!(strides[space.position(finest)]);
