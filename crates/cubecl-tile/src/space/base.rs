@@ -49,10 +49,6 @@ impl SpaceExpand {
         self.comptime()
     }
 
-    pub fn shape(&self) -> &Shape {
-        &self.shape
-    }
-
     pub fn rank(&self) -> usize {
         self.shape.rank()
     }
@@ -111,10 +107,6 @@ impl SpaceExpand {
 }
 
 impl Space {
-    pub fn shape(&self) -> &Shape {
-        &self.shape
-    }
-
     pub fn rank(&self) -> usize {
         self.shape.rank()
     }
@@ -276,6 +268,11 @@ impl Space {
 }
 
 impl Space {
+    /// The box this space spans, the data its queries read.
+    pub(crate) fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
     /// Whether `other` is this space with some one-wide dimensions dropped, order and extents kept.
     pub(crate) fn narrows_to(&self, other: &Space) -> bool {
         self.shape.narrows_to(&other.shape)
