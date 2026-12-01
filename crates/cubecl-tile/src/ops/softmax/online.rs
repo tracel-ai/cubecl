@@ -53,10 +53,11 @@ enum SliceSlots {
 /// with other holders' parts of them.
 #[derive(CubeType)]
 pub struct OnlineSoftmaxState<E: Float> {
-    /// Each slice's running max, `E::min_value()` for a slice whose every cell so far is masked.
+    /// Each slice's running max, `E::min_value()` for a slice whose every cell so far is masked: a
+    /// Position Usage by slice.
     pub max: Array<E>,
     /// Each slice's running sum of `exp(score − max)`, zero for a slice whose every cell so far is
-    /// masked.
+    /// masked: a Position Usage by slice.
     pub sum: Array<E>,
 }
 

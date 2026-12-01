@@ -41,6 +41,14 @@ pub struct PlaneOrder {
 impl PlaneOrder {
     /// Blocks of `block` tiles, one tile a plane, taken in `block_order`, one block a cube: what a
     /// cube level holding a plane level of `block` hands out.
+    ///
+    /// # Assumptions
+    ///
+    /// `block` names each dimension once, each at least one tile.
+    ///
+    /// # Panics
+    ///
+    /// Where `block` holds no tile along a dimension.
     pub fn new(block: &[(Dimension, usize)], block_order: CubeOrder) -> Self {
         for &(dimension, tiles) in block {
             assert!(

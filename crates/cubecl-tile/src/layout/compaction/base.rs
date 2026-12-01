@@ -97,6 +97,14 @@ impl Compaction {
     }
 
     /// How many cells the stage allocates, in lines of `vector_size` values.
+    ///
+    /// # Assumptions
+    ///
+    /// The innermost physical axis is ungathered, stepping by one: it is read in lines.
+    ///
+    /// # Panics
+    ///
+    /// Where the innermost axis breaks that Assumption.
     pub fn cells_in_lines_of(&self, vector_size: usize) -> usize {
         self.axes.cells_in_lines_of(vector_size)
     }

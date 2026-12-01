@@ -14,7 +14,9 @@ use crate::launch::arg::relay;
 ///
 /// # Assumptions
 ///
-/// - Each level is finer than the one before it.
+/// - Each level is finer than the one before it. Nothing checks this one: a coarser level below
+///   a finer one cuts windows past its parent's box, which the overhang masks, so it costs work,
+///   not results.
 /// - At most one level distributes over a scope, but for cube levels riding different grid axes
 ///   ([`Levels::cubes`](crate::Levels::cubes)); a cube's planes are dealt singly or in groups of
 ///   one size.
@@ -91,7 +93,7 @@ impl Partitioning {
     ///
     /// # Panics
     ///
-    /// Where `levels` break the type's Assumptions.
+    /// Where `levels` break the type's second or third Assumption.
     pub fn new(space: Space, levels: Vec<Level>) -> Self {
         StatedPartitioning {
             space: &space,

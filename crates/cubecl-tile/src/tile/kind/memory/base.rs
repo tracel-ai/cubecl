@@ -1416,7 +1416,7 @@ impl Boundary {
 impl Boundary {
     /// The monoid whose identity a read past the edge returns, over an operand's per-axis
     /// `boundaries`: the one an [`Identity`](Boundary::Identity) names, or `None` where every
-    /// edge reads zero or clamps.
+    /// edge reads zero, the sum's identity included, or clamps.
     pub(crate) fn edge_identity(boundaries: &[Option<Boundary>]) -> Option<Monoid> {
         boundaries
             .iter()

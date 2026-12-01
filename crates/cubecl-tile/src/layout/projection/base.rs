@@ -57,7 +57,8 @@ impl Projection {
     ///
     /// # Panics
     ///
-    /// Where `merged`, `into` or the operand breaks the first two Assumptions.
+    /// Where `merged` or `into` breaks the first Assumption, or the operand is storage-tiled.
+    /// Nothing checks the buffer's shape, which the projection never sees.
     pub fn flattened(&self, into: Dimension, merged: &[(Dimension, usize)]) -> Projection {
         assert!(
             merged.iter().all(|&(d, _)| self.dimensions.contains(&d)),

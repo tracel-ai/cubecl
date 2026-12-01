@@ -76,6 +76,10 @@ impl Geometry {
     /// # Errors
     ///
     /// As [`pieces`](Self::pieces).
+    ///
+    /// # Panics
+    ///
+    /// As [`pieces`](Self::pieces).
     pub fn labels(&self, dimensions: &[Dimension]) -> Result<Vec<Dimension>, Decline> {
         Ok(names_of_pieces(self.pieces(dimensions)?))
     }
@@ -91,6 +95,10 @@ impl Geometry {
     /// [`Decline::RankBelowLabels`] for a buffer that stands for fewer logical axes than
     /// `dimensions` name, and [`Decline::BatchAxesInPieces`] for a tiling that stores a batch axis
     /// anywhere but ahead, one axis.
+    ///
+    /// # Panics
+    ///
+    /// Where the tiling breaks the type's Assumption.
     pub fn pieces(&self, dimensions: &[Dimension]) -> Result<Vec<(Dimension, usize)>, Decline> {
         if !self.tiling.is_tiled() && dimensions.len() > self.rank() {
             return Err(Decline::RankBelowLabels {

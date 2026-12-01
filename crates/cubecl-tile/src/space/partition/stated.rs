@@ -15,7 +15,8 @@ pub struct StatedPartitioning<'a> {
 }
 
 impl<'a> StatedPartitioning<'a> {
-    /// Panics where the levels break an Assumption of [`Partitioning`](crate::Partitioning).
+    /// Panics where the levels break the second or third Assumption of
+    /// [`Partitioning`](crate::Partitioning).
     pub fn assert_valid(&self) {
         let plane_levels: Vec<Coverage> = self
             .levels

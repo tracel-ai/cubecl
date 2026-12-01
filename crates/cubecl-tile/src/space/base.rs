@@ -158,6 +158,11 @@ impl Space {
 }
 
 impl Space {
+    /// A space of static `extents`, in the order given.
+    ///
+    /// # Assumptions
+    ///
+    /// `extents` name each dimension once.
     pub fn new(extents: &[(Dimension, usize)]) -> Self {
         let extents: SmallVec<[(Dimension, Extent); MAX_RANK]> = extents
             .iter()
@@ -192,7 +197,8 @@ impl Space {
     ///
     /// # Assumptions
     ///
-    /// The parts that share a dimension agree on its extent there, or one of them is one wide.
+    /// The parts that share a dimension agree on its static extent there, or one of them is one
+    /// wide or dynamic there.
     ///
     /// # Panics
     ///
@@ -245,6 +251,14 @@ impl Space {
     }
 
     /// The dimensions `operands` jointly contract against `output`.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`merge`](Self::merge), over `operands`.
+    ///
+    /// # Panics
+    ///
+    /// As [`merge`](Self::merge).
     pub fn contracted(operands: &[&Space], output: &Space) -> SmallVec<[Dimension; MAX_RANK]> {
         Shape::contracted(operands.iter().map(|operand| &operand.shape), &output.shape)
     }
