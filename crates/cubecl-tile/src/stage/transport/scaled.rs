@@ -753,10 +753,6 @@ pub(crate) mod through_product_table {
 
     pub(crate) fn expand(scope: &Scope, src: &TileExpand, decoded: Option<ElemType>) -> TileExpand {
         let reads = reads_product_table(scope, src, decoded);
-        eprintln!(
-            "TABLE-PROBE decoded={decoded:?} packing={:?} reads={reads}",
-            src.__expand_packing_method(scope)
-        );
         if !reads {
             return src.clone();
         }
