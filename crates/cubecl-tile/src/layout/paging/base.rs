@@ -4,7 +4,7 @@
 use crate::*;
 
 /// Which dimensions of an operand a page table resolves: `sequence` names the page a table row
-/// lists, `position` a run of `page_size` positions within one.
+/// lists, `position` a run of `page_position_count` positions within one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Paging {
     pub sequence: Dimension,
@@ -105,5 +105,110 @@ impl Paging {
             0 => Err(Decline::PagingOfAnEmptyPool),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Dimension = Dimension(0);
+    const P: Dimension = Dimension(1);
+    const C: Dimension = Dimension(2);
+
+    fn pool(
+        shape: &[usize],
+        stored_tiles: &[(Dimension, usize)],
+        delivery: Delivery,
+    ) -> Result<Paging, Decline> {
+        Paging::of_pool(
+            S,
+            P,
+            shape,
+            &Projection::direct(&[S, P, C]),
+            stored_tiles,
+            delivery,
+        )
+    }
+
+    /// A pool's pages run along its sequence axis, a page its extent along the position axis.
+    #[test]
+    fn a_pool_pages_its_sequence_axis() {
+        let paging = pool(&[4, 16, 8], &[], Delivery::SyncPerUnit).unwrap();
+        assert_eq!(paging.page_position_count, 16);
+    }
+
+    /// A pool of no pages has nothing to resolve.
+    #[test]
+    fn a_pool_of_no_pages_is_declined() {
+        assert_eq!(
+            pool(&[0, 16, 8], &[], Delivery::SyncPerUnit),
+            Err(Decline::PagingOfAnEmptyPool)
+        );
+    }
+
+    /// A page of no positions has nothing to resolve.
+    #[test]
+    fn a_page_of_no_positions_is_declined() {
+        assert_eq!(
+            pool(&[4, 0, 8], &[], Delivery::SyncPerUnit),
+            Err(Decline::PagingOfAnEmptyPool)
+        );
+    }
+
+    /// A pool stored in tiles is no layout a table resolves coordinate by coordinate.
+    #[test]
+    fn a_pool_stored_in_tiles_is_declined() {
+        assert_eq!(
+            pool(&[4, 16, 8], &[(C, 4)], Delivery::SyncPerUnit),
+            Err(Decline::PagingOfAStatedLayout)
+        );
+    }
+
+    /// A pool moved a box at a time is moved past the table.
+    #[test]
+    fn a_pool_moved_by_runs_is_declined() {
+        assert_eq!(
+            pool(&[4, 16, 8], &[], Delivery::Tma),
+            Err(Decline::PagingMovedByRuns)
+        );
+    }
+
+    /// Pages along the line axis would split a line across pages.
+    #[test]
+    fn pages_along_the_line_axis_are_declined() {
+        let projection = Projection::direct(&[P, S]);
+        assert_eq!(
+            Paging::of_pool(S, P, &[16, 4], &projection, &[], Delivery::SyncPerUnit),
+            Err(Decline::PagesAlongALine(S))
+        );
+    }
+
+    /// A sequence and a position on one axis are no page and place within it.
+    #[test]
+    fn a_sequence_and_position_on_one_axis_are_declined() {
+        let paging = Paging {
+            sequence: S,
+            position: S,
+            page_position_count: 16,
+        };
+        assert_eq!(
+            paging.axes(&Projection::direct(&[S, C])),
+            Err(Decline::PagingOfOneAxis(S))
+        );
+    }
+
+    /// A dimension no axis carries cannot be resolved.
+    #[test]
+    fn a_dimension_no_axis_carries_is_declined() {
+        let paging = Paging {
+            sequence: S,
+            position: P,
+            page_position_count: 16,
+        };
+        assert_eq!(
+            paging.axes(&Projection::direct(&[S, C])),
+            Err(Decline::PagingOfAnUnlabelledDimension(P))
+        );
     }
 }

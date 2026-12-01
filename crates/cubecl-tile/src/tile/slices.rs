@@ -518,3 +518,43 @@ fn broadcast_stride(broadcast: &Space, dimension: Dimension) -> usize {
         0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    /// A tile over a dimension the space spans at another extent is no broadcast of it.
+    #[test]
+    #[should_panic(expected = "Broadcast::new: every dimension")]
+    fn a_broadcast_at_another_extent_panics() {
+        let _ = Broadcast::new(&Space::new(&[(M, 4), (N, 8)]), &Space::new(&[(N, 4)]));
+    }
+
+    /// A row read by every slice steps along the slice and stays put across slices.
+    #[test]
+    fn a_row_broadcast_over_the_slices_steps_along_each_slice() {
+        let broadcast = Broadcast::new(&Space::new(&[(M, 4), (N, 8)]), &Space::new(&[(N, 8)]));
+        assert_eq!(broadcast.strides(), (0, 0, 1));
+    }
+
+    /// A column read along each slice stays put along the slice and steps across slices.
+    #[test]
+    fn a_column_broadcast_along_the_slices_steps_across_them() {
+        let broadcast = Broadcast::new(&Space::new(&[(M, 4), (N, 8)]), &Space::new(&[(M, 4)]));
+        assert_eq!(broadcast.strides(), (0, 1, 0));
+    }
+
+    /// Slices that read a tile unevenly have no one stride between them.
+    #[test]
+    #[should_panic(expected = "Broadcast::strides")]
+    fn uneven_slices_have_no_strides() {
+        let broadcast = Broadcast {
+            slice: vec![0, 1, 3],
+            position: 1,
+        };
+        let _ = broadcast.strides();
+    }
+}

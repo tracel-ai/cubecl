@@ -598,6 +598,30 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+
+    /// A checked operand masks what overhangs its edge.
+    #[test]
+    fn a_checked_operand_masks_its_overhang() {
+        let spec = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), None]);
+        assert_eq!(overhang_of(&spec), Overhang::Masked);
+    }
+
+    /// An unchecked operand fits its window.
+    #[test]
+    fn an_unchecked_operand_fits() {
+        assert_eq!(overhang_of(&TileSpec::direct(&[M, K])), Overhang::Fits);
+    }
+
+    /// A clamp cannot clamp a line wider than one along the innermost dimension.
+    #[test]
+    #[should_panic(expected = "Boundary::Clamp cannot clamp the vectorized innermost dimension")]
+    fn a_clamped_innermost_dimension_served_wide_panics() {
+        let spec = TileSpec::direct(&[M, K]).with_modes(&[None, Some(Boundary::Clamp)]);
+        check_operand(&Space::new(&[(M, 8), (K, 8)]), &spec, 4);
+    }
+
     /// A plain innermost axis a load takes a line of counts lines one line apart.
     #[test]
     fn a_plain_innermost_axis_counts_lines() {

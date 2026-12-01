@@ -291,6 +291,48 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+    const K: Dimension = Dimension(2);
+
+    fn split_across_cubes(levels: Levels) -> Partitioning {
+        Partitioning::new(Space::new(&[(M, 16), (N, 16), (K, 64)]), levels.build())
+    }
+
+    /// The carry leaves out the one dimension spread across the cubes of a box.
+    #[test]
+    fn a_relay_splits_the_dimension_the_carry_leaves_out() {
+        let partitioning = split_across_cubes(
+            Levels::leaf(&[(M, 8), (N, 8), (K, 8)])
+                .walk_every(&[K])
+                .cubes(&[M, N, K])
+                .across(K, 4),
+        );
+        assert_eq!(Relay::split(&partitioning, &TileSpec::direct(&[M, N])), 2);
+    }
+
+    /// A first level that is no cube level hands no cube boxes of its own to relay.
+    #[test]
+    #[should_panic(expected = "the first level must hand each cube its own boxes")]
+    fn a_relay_under_no_cube_level_panics() {
+        let partitioning =
+            split_across_cubes(Levels::leaf(&[(M, 8), (N, 8), (K, 8)]).walk_every(&[M, N, K]));
+        let _ = Relay::split(&partitioning, &TileSpec::direct(&[M, N]));
+    }
+
+    /// A carry that spans every dimension spread across cubes leaves no turns to take.
+    #[test]
+    #[should_panic(expected = "the carry must leave out exactly one dimension")]
+    fn a_carry_spanning_the_split_panics() {
+        let partitioning = split_across_cubes(
+            Levels::leaf(&[(M, 8), (N, 8), (K, 8)])
+                .walk_every(&[K])
+                .cubes(&[M, N, K])
+                .across(K, 4),
+        );
+        let _ = Relay::split(&partitioning, &TileSpec::direct(&[M, K]));
+    }
+
     /// Ten tiles over four workers run three a worker, so four runs hold a tile.
     #[test]
     fn every_run_holds_a_tile_where_the_grid_fills_them() {
