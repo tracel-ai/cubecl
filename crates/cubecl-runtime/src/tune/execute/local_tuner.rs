@@ -142,6 +142,9 @@ where
     /// - A call the winner rejects runs the next one that serves it.
     /// - A tune that stopped on a lost card decides nothing: the call runs the candidates in plan
     ///   order.
+    /// - With `std`, a candidate whose priority in a group, or that group's priority, panics for
+    ///   the key is left out of that group's plan, as a negative priority leaves it, rather than
+    ///   failing the call.
     ///
     /// # Panics
     ///
