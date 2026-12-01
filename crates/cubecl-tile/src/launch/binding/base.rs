@@ -364,7 +364,11 @@ impl<'a> Arg<'a, Labelled> {
         // A staggered buffer reads back as its dense statement: its strides say where a run ends.
         let dense_run = geometry.as_stated().axes.dense_run();
         let mut tiles = partitioning
-            .map(|storage| storage.contiguous_tiles(&geometry.as_stated().extents(&labels)))
+            .map(|storage| {
+                storage
+                    .as_stated()
+                    .contiguous_tiles(&geometry.as_stated().extents(&labels))
+            })
             .unwrap_or_default();
         tiles.retain(|tile| tile.iter().map(|&(_, extent)| extent).product::<usize>() <= dense_run);
         // Each level's window along the operand's dimensions, outermost first: the extent this

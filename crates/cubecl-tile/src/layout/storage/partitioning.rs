@@ -173,38 +173,6 @@ impl StoragePartitioning {
             unnested,
         })
     }
-
-    /// The axes of a buffer storing `dimensions` as `fragments` pieces each, level-major, each the
-    /// dimension it is a piece of and how many of that dimension's pieces are coarser: `[k, n]`
-    /// stored `[k/32, n/32, 32, 32]` is `[(K, 0), (N, 0), (K, 1), (N, 1)]`.
-    pub(crate) fn level_major(
-        dimensions: &[Dimension],
-        fragments: &[usize],
-    ) -> Vec<(Dimension, usize)> {
-        StatedStoragePartitioning::level_major(dimensions, fragments)
-    }
-
-    /// Whether `tile`, finest first, is held by this partitioning over a tensor of `extents`.
-    /// For a partitioning read from a buffer, supply that buffer's logical extents.
-    /// Stated tiles are taken whole; the rest of a dimension may be divided.
-    /// Reaching a zero count while consuming the tile returns [`TileMisfit::Unwhole`].
-    pub(crate) fn holds(
-        &self,
-        tile: &[(Dimension, usize)],
-        extents: &[(Dimension, usize)],
-    ) -> Result<(), TileMisfit> {
-        self.as_stated().holds(tile, extents)
-    }
-
-    /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
-    /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
-    /// the bound geometry's [`dense_run`](Geometry::dense_run) says how far a run really goes.
-    pub(crate) fn contiguous_tiles(
-        &self,
-        extents: &[(Dimension, usize)],
-    ) -> PieceList<SmallVec<[(Dimension, usize); MAX_RANK]>> {
-        self.as_stated().contiguous_tiles(extents)
-    }
 }
 
 /// The rest's piece counts `counts`, one per rest axis, kept where any is known: "none known" has
@@ -351,7 +319,9 @@ impl<'a> StatedStoragePartitioning<'a> {
         Ok(Geometry::new(&axes).with_tiling(tiling))
     }
 
-    /// As [`StoragePartitioning::level_major`](crate::StoragePartitioning::level_major).
+    /// The axes of a buffer storing `dimensions` as `fragments` pieces each, level-major, each the
+    /// dimension it is a piece of and how many of that dimension's pieces are coarser: `[k, n]`
+    /// stored `[k/32, n/32, 32, 32]` is `[(K, 0), (N, 0), (K, 1), (N, 1)]`.
     pub fn level_major(dimensions: &[Dimension], fragments: &[usize]) -> Vec<(Dimension, usize)> {
         assert_eq!(
             dimensions.len(),
@@ -372,7 +342,10 @@ impl<'a> StatedStoragePartitioning<'a> {
             .collect()
     }
 
-    /// As [`StoragePartitioning::holds`](crate::StoragePartitioning::holds).
+    /// Whether `tile`, finest first, is held by this partitioning over a tensor of `extents`.
+    /// For a partitioning read from a buffer, supply that buffer's logical extents.
+    /// Stated tiles are taken whole; the rest of a dimension may be divided.
+    /// Reaching a zero count while consuming the tile returns [`TileMisfit::Unwhole`].
     pub fn holds(
         &self,
         tile: &[(Dimension, usize)],
@@ -393,7 +366,9 @@ impl<'a> StatedStoragePartitioning<'a> {
         Ok(())
     }
 
-    /// As [`StoragePartitioning::contiguous_tiles`](crate::StoragePartitioning::contiguous_tiles).
+    /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
+    /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
+    /// the bound geometry's [`dense_run`](Geometry::dense_run) says how far a run really goes.
     pub fn contiguous_tiles(
         &self,
         extents: &[(Dimension, usize)],
@@ -708,9 +683,9 @@ mod tests {
     fn a_folded_broadcast_holds_only_the_addressing_piece() {
         let storage = folded_broadcast();
         let extents = [(K, 6)];
-        assert_eq!(storage.holds(&[(K, 2)], &extents), Ok(()));
+        assert_eq!(storage.as_stated().holds(&[(K, 2)], &extents), Ok(()));
         assert_eq!(
-            storage.holds(&[(K, 6)], &extents),
+            storage.as_stated().holds(&[(K, 6)], &extents),
             Err(TileMisfit::RunsOut { wanted: K })
         );
     }
@@ -748,7 +723,8 @@ mod tests {
         let labels = geometry.labels(&[M, K]).unwrap();
         let read = StoragePartitioning::new(geometry.as_stated(), &labels).unwrap();
         assert_eq!(
-            read.holds(&[(K, 2), (M, 2)], &geometry.as_stated().extents(&labels)),
+            read.as_stated()
+                .holds(&[(K, 2), (M, 2)], &geometry.as_stated().extents(&labels)),
             Err(TileMisfit::Unnested { dimension: M })
         );
     }
@@ -759,8 +735,11 @@ mod tests {
             .tile(&[(N, 8), (K, 32)])
             .grid(&[N, K]);
         let extents = [(K, 64), (N, 64)];
-        assert_eq!(with_read.holds(&[(N, 4)], &extents), Ok(()));
-        assert_eq!(with_read.holds(&[(N, 32), (K, 32)], &extents), Ok(()));
+        assert_eq!(with_read.as_stated().holds(&[(N, 4)], &extents), Ok(()));
+        assert_eq!(
+            with_read.as_stated().holds(&[(N, 32), (K, 32)], &extents),
+            Ok(())
+        );
     }
 
     #[test]
@@ -768,7 +747,7 @@ mod tests {
         let extents = [(K, 64), (N, 64)];
         let tiles = StorageLevels::new(&[(N, 32), (K, 32)]).grid(&[N, K]);
         assert_eq!(
-            tiles.holds(&[(N, 4)], &extents),
+            tiles.as_stated().holds(&[(N, 4)], &extents),
             Err(TileMisfit::Overshoots {
                 dimension: N,
                 wanted: 4,
@@ -777,7 +756,9 @@ mod tests {
         );
         let column_first = StorageLevels::new(&[(K, 32), (N, 32)]).grid(&[N, K]);
         assert_eq!(
-            column_first.holds(&[(N, 32), (K, 32)], &extents),
+            column_first
+                .as_stated()
+                .holds(&[(N, 32), (K, 32)], &extents),
             Err(TileMisfit::Interleaved {
                 wanted: N,
                 found: K
@@ -789,10 +770,10 @@ mod tests {
     fn a_read_cuts_itself_out_of_the_rest_of_a_dimension() {
         let rows = StorageLevels::new(&[]).grid(&[N, K]);
         let extents = [(K, 64), (N, 4096)];
-        assert_eq!(rows.holds(&[(N, 8)], &extents), Ok(()));
-        assert!(rows.holds(&[(N, 3)], &extents).is_err());
+        assert_eq!(rows.as_stated().holds(&[(N, 8)], &extents), Ok(()));
+        assert!(rows.as_stated().holds(&[(N, 3)], &extents).is_err());
         assert_eq!(
-            rows.holds(&[(N, 8), (K, 0)], &extents),
+            rows.as_stated().holds(&[(N, 8), (K, 0)], &extents),
             Err(TileMisfit::Unwhole {
                 dimension: K,
                 extent: 64,
@@ -809,9 +790,12 @@ mod tests {
             .tile(&[(K, 8), (N, 8)])
             .grid(&[K, N]);
         let extents = [(K, 256), (N, 64)];
-        assert_eq!(values.holds(&[(K, 8)], &extents), Ok(()));
-        assert_eq!(values.holds(&[(K, 16), (N, 2)], &extents), Ok(()));
-        assert!(values.holds(&[(K, 32)], &extents).is_err());
+        assert_eq!(values.as_stated().holds(&[(K, 8)], &extents), Ok(()));
+        assert_eq!(
+            values.as_stated().holds(&[(K, 16), (N, 2)], &extents),
+            Ok(())
+        );
+        assert!(values.as_stated().holds(&[(K, 32)], &extents).is_err());
     }
 
     #[test]
@@ -856,8 +840,8 @@ mod tests {
         assert_eq!(with_one.labels(&[K, N]), vec![K, N, K, N, N]);
         assert_eq!(without.labels(&[K, N]), vec![K, N, K, N]);
         let (read, extents) = ([(N, 4), (K, 2)], [(K, 8), (N, 8)]);
-        assert_eq!(with_one.holds(&read, &extents), Ok(()));
-        assert_eq!(without.holds(&read, &extents), Ok(()));
+        assert_eq!(with_one.as_stated().holds(&read, &extents), Ok(()));
+        assert_eq!(without.as_stated().holds(&read, &extents), Ok(()));
     }
 
     /// The level-major order a stated buffer lists its axes in: every dimension's coarsest piece in the
@@ -882,6 +866,7 @@ mod tests {
         extents: &[(Dimension, usize)],
     ) -> Vec<Vec<(Dimension, usize)>> {
         storage
+            .as_stated()
             .contiguous_tiles(extents)
             .iter()
             .map(|tile| tile.to_vec())

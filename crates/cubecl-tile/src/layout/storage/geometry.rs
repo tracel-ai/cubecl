@@ -214,6 +214,7 @@ impl<'a> StatedGeometry<'a> {
         let plain_line = plain_line_dimension(self.tiling, tile).map(|dim| (dim, values));
         let tile = plain_line.as_ref().map_or(tile, core::slice::from_ref);
         storage
+            .as_stated()
             .holds(tile, &self.extents(labels))
             .map_err(LineMisfit::Tile)?;
         let inside = match plain_line {

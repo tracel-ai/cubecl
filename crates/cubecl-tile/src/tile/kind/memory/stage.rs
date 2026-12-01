@@ -690,7 +690,10 @@ impl StageForm {
     /// `pieces` axes.
     fn positional(rank: usize, pieces: usize) -> Projection {
         let dimensions: Vec<Dimension> = (0..rank).map(|p| Dimension(p as u8)).collect();
-        let pieces = StoragePartitioning::level_major(&dimensions, &vec![pieces; rank]);
+        let pieces = crate::layout::storage::partitioning::StatedStoragePartitioning::level_major(
+            &dimensions,
+            &vec![pieces; rank],
+        );
         Projection::tiled(&dimensions, &pieces)
     }
 
