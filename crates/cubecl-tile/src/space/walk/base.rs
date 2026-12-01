@@ -569,31 +569,7 @@ impl Walk {
 ///
 /// Along a contiguous spread `coord` is below `scale`, the run's length; along an interleaved one
 /// `position` is below `scale`, the count of workers taking turns.
-#[cube(check(
-    spread in [None, Some(Spread::Contiguous), Some(Spread::Interleaved)],
-    reversed in [false, true],
-    coord in 0..13usize,
-    position in 0..5usize,
-    scale in 1..6usize,
-    tiles in 0..16usize,
-    requires = match spread {
-        None => true,
-        Some(Spread::Contiguous) => coord < scale,
-        Some(Spread::Interleaved) => position < scale,
-    },
-    oracle = {
-        let tile = match spread {
-            None => Some(coord),
-            Some(Spread::Contiguous) => (0..).filter(|tile| tile / scale == position).nth(coord),
-            Some(Spread::Interleaved) => (0..).filter(|tile| tile % scale == position).nth(coord),
-        };
-        let tile = tile.expect("the instance should hold a tile at every step");
-        match reversed {
-            true => (0..tiles).rev().nth(tile).unwrap_or(tile),
-            false => tile,
-        }
-    },
-))]
+#[cube(harness)]
 fn reached_tile(
     coord: usize,
     position: usize,
@@ -915,6 +891,44 @@ impl WalkExpand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`reached_tile`] found by walking the tiles: the `coord`-th tile of the instance, counted
+    /// from the last tile where the dimension is `reversed`.
+    fn reached(
+        spread: Option<Spread>,
+        reversed: bool,
+        coord: usize,
+        position: usize,
+        scale: usize,
+        tiles: usize,
+    ) -> usize {
+        let tile = match spread {
+            None => Some(coord),
+            Some(Spread::Contiguous) => (0..).filter(|tile| tile / scale == position).nth(coord),
+            Some(Spread::Interleaved) => (0..).filter(|tile| tile % scale == position).nth(coord),
+        };
+        let tile = tile.expect("the instance should hold a tile at every step");
+        match reversed {
+            true => (0..tiles).rev().nth(tile).unwrap_or(tile),
+            false => tile,
+        }
+    }
+
+    check!(reached_tile,
+        comptime(
+            spread in [None, Some(Spread::Contiguous), Some(Spread::Interleaved)],
+            reversed in [false, true],
+        ),
+        coord in 0..13usize,
+        position in 0..5usize,
+        scale in 1..6usize,
+        tiles in 0..16usize,
+        requires = match spread {
+            None => true,
+            Some(Spread::Contiguous) => coord < scale,
+            Some(Spread::Interleaved) => position < scale,
+        },
+        oracle = reached(spread, reversed, coord, position, scale, tiles));
 
     fn bounds(lines: usize, units: Option<usize>) -> Option<(usize, usize)> {
         Walk::bounds(

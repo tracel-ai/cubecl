@@ -711,17 +711,19 @@ fn describe(
 ///     oracle = n.div_euclid(d));
 /// ```
 ///
-/// The function carries `#[cube(harness)]`, has no generics, and its runtime parameters and
-/// return are table rows. Each domain is a host expression yielding values for one parameter,
-/// bound by its name:
+/// The function carries `#[cube(harness)]`, or `#[cube(table)]` for a struct input, has no
+/// generics, and its runtime parameters and return are table rows. Each domain is a host
+/// expression yielding values for one parameter, bound by its name:
 ///
 /// - `comptime(a in .., b in ..)` groups the comptime parameters, in parameter order, each
 ///   reading the earlier ones. The table is launched once per combination.
-/// - the runtime parameters follow, in parameter order, each reading every comptime one and the
-///   earlier runtime ones.
+/// - the runtime parameters follow, each reading every comptime one and the earlier domains,
+///   which must be in parameter order unless `args(p, q, ..)` names the runtime parameters in
+///   that order.
 /// - `requires = <bool>` keeps the inputs it holds for, on the host, before they are uploaded.
 /// - exactly one of `oracle = <expected>`, equal in bits to the result with every NaN alike, or
-///   `holds = |out| <bool>`, a property of the result over the parameters.
+///   `holds = |out| <bool>`, a property of the result over the parameters, `out` being any
+///   closure parameter pattern.
 ///
 /// `check!(name = my_test, f, ..)` names the test, for a function with several checks. A
 /// parameter missing from the domains or listed out of order is a type error at the `table`
@@ -746,57 +748,98 @@ macro_rules! check {
 #[macro_export]
 macro_rules! check_on {
     ($runtime:ty, $f:ident, $($rest:tt)*) => {
-        $crate::__check_parse!([$runtime, $f] [] [] [] $($rest)* ,)
+        $crate::__check_parse!([$runtime, $f] [] [] [] [] $($rest)* ,)
     };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __check_parse {
-    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*]
+    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
         comptime($($cp:ident in $cd:expr),* $(,)?), $($rest:tt)*) => {
-        $crate::__check_parse!([$($head)*] [$($c)* $(($cp, $cd))*] [$($p)*] [$($q)*] $($rest)*)
+        $crate::__check_parse!(
+            [$($head)*] [$($c)* $(($cp, $cd))*] [$($p)*] [$($q)*] [$($a)*] $($rest)*
+        )
     };
-    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*]
+    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
+        args($($ap:ident),* $(,)?), $($rest:tt)*) => {
+        $crate::__check_parse!(
+            [$($head)*] [$($c)*] [$($p)*] [$($q)*] [$($ap)*] $($rest)*
+        )
+    };
+    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
         requires = $r:expr, $($rest:tt)*) => {
-        $crate::__check_parse!([$($head)*] [$($c)*] [$($p)*] [$($q)* ($r)] $($rest)*)
+        $crate::__check_parse!(
+            [$($head)*] [$($c)*] [$($p)*] [$($q)* ($r)] [$($a)*] $($rest)*
+        )
     };
-    ([$r:ty, $f:ident] [$(($c:ident, $cd:expr))*] [$(($p:ident, $pd:expr))*] [$(($q:expr))*]
+    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
         oracle = $o:expr, $(,)*) => {
-        $crate::__check_run!(
-            [$r, $f] [$(($c, $cd))*] [$(($p, $pd))*] [$(($q))*]
-            check_oracle [] (|($($p,)*)| $o)
+        $crate::__check_order!(
+            [$($a)*] [$($head)*] [$($c)*] [$($p)*] [$($q)*] oracle [$o]
         )
     };
-    ([$r:ty, $f:ident] [$(($c:ident, $cd:expr))*] [$(($p:ident, $pd:expr))*] [$(($q:expr))*]
-        holds = |$out:ident| $h:expr, $(,)*) => {
-        $crate::__check_run!(
-            [$r, $f] [$(($c, $cd))*] [$(($p, $pd))*] [$(($q))*]
-            check_property [stringify!($h)] (|($($p,)*), $out| $h)
+    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
+        holds = |$out:pat_param| $h:expr, $(,)*) => {
+        $crate::__check_order!(
+            [$($a)*] [$($head)*] [$($c)*] [$($p)*] [$($q)*] holds [$out, $h]
         )
     };
-    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*]
+    ([$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*] [$($a:tt)*]
         $param:ident in $d:expr, $($rest:tt)*) => {
-        $crate::__check_parse!([$($head)*] [$($c)*] [$($p)* ($param, $d)] [$($q)*] $($rest)*)
+        $crate::__check_parse!(
+            [$($head)*] [$($c)*] [$($p)* ($param, $d)] [$($q)*] [$($a)*] $($rest)*
+        )
+    };
+}
+
+/// The order the runtime parameters cross in: the one `args(..)` names, else the domains'.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __check_order {
+    ([$($a:ident)+] $($rest:tt)*) => {
+        $crate::__check_run!([$($a)+] $($rest)*)
+    };
+    ([] [$($head:tt)*] [$($c:tt)*] [$(($p:ident, $pd:expr))*] $($rest:tt)*) => {
+        $crate::__check_run!([$($p)*] [$($head)*] [$($c)*] [$(($p, $pd))*] $($rest)*)
     };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __check_run {
-    ([$r:ty, $f:ident] [$(($c:ident, $cd:expr))*] [$(($p:ident, $pd:expr))*] [$(($q:expr))*]
-        $method:ident [$($extra:expr),*] ($verdict:expr)) => {
+    ([$($ord:ident)*] [$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*]
+        oracle [$o:expr]) => {
+        $crate::__check_body!(
+            [$($ord)*] [$($head)*] [$($c)*] [$($p)*] [$($q)*]
+            check_oracle [] (|($($ord,)*)| $o)
+        )
+    };
+    ([$($ord:ident)*] [$($head:tt)*] [$($c:tt)*] [$($p:tt)*] [$($q:tt)*]
+        holds [$out:pat_param, $h:expr]) => {
+        $crate::__check_body!(
+            [$($ord)*] [$($head)*] [$($c)*] [$($p)*] [$($q)*]
+            check_property [::core::stringify!($h)] (|($($ord,)*), $out| $h)
+        )
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __check_body {
+    ([$($ord:ident)*] [$r:ty, $f:ident] [$(($c:ident, $cd:expr))*] [$(($p:ident, $pd:expr))*]
+        [$(($q:expr))*] $method:ident [$($extra:expr),*] ($verdict:expr)) => {
         #[allow(unused_variables, clippy::clone_on_copy)]
         let () = {
             let mut __check = $crate::prelude::TableChecker::new(
                 ::core::stringify!($f),
-                ::core::stringify!(($($p,)*)),
+                ::core::stringify!(($($ord,)*)),
             );
             $crate::__check_nest!([$(($c, $cd))*] {
                 let mut __inputs = $crate::__private::vec::Vec::new();
                 $crate::__check_nest!([$(($p, $pd))*] {
                     $(if !$q { continue; })*
-                    __inputs.push(($(::core::clone::Clone::clone(&$p),)*));
+                    __inputs.push(($(::core::clone::Clone::clone(&$ord),)*));
                 });
                 let __outputs = $f::table::<$r>(
                     $(::core::clone::Clone::clone(&$c),)*

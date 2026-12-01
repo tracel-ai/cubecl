@@ -13,7 +13,7 @@ use crate::{self as cubecl, prelude::*};
 // The checks below test how values cross a table, not the arithmetic of the fixtures, so their
 // oracles may restate the bodies.
 
-#[cube(harness(always), check(x in 0..1000u32, holds = |out| out % 2 == 0 && out / 2 == x))]
+#[cube(harness(always))]
 fn double(x: u32) -> u32 {
     x * 2
 }
@@ -52,7 +52,7 @@ fn answer() -> u32 {
     42
 }
 
-#[cube(harness(always), check(a in 0..60u32, b in 1..9u32, oracle = (a / b, a % b)))]
+#[cube(harness(always))]
 fn div_rem(a: u32, b: u32) -> (u32, u32) {
     (a / b, a % b)
 }
@@ -68,17 +68,17 @@ fn wrap(x: i32) -> (i32,) {
     (x + 1,)
 }
 
-#[cube(harness(always), check(by in [0u32, 3, 7], x in 0..64u32, requires = x != 5, oracle = x << by))]
+#[cube(harness(always))]
 fn shift(x: u32, #[comptime] by: u32) -> u32 {
     x << by
 }
 
-#[cube(harness(always), check(x in 3..5u32, oracle = x))]
+#[cube(harness(always))]
 fn successor(x: u32) -> u32 {
     x + 1
 }
 
-#[cube(harness(always), check(a in 0..4, b in [0], requires = b != 0, oracle = 0))]
+#[cube(harness(always))]
 fn never_divided(a: i32, b: i32) -> i32 {
     a / b
 }
@@ -134,7 +134,7 @@ fn flip(pair: Pair) -> (Pair, i32) {
     (flipped, i32::cast_from(pair.a) + pair.b)
 }
 
-#[cube(harness(always), check(x in 0..4u32, oracle = (x, (x + 1, -1))))]
+#[cube(harness(always))]
 fn nested(x: u32) -> (u32, (u32, i32)) {
     (x, (x + 1, -1))
 }
@@ -365,47 +365,36 @@ pub fn test_harness_outputs<R: Runtime>() {
 /// several cubes, once per comptime value, on only the inputs `requires` keeps, and with
 /// addresses, truths, structs and nested tuples crossing a table.
 pub fn test_check_passes<R: Runtime>() {
-    div_rem::check::<R>();
-    double::check::<R>();
-    shift::check::<R>();
-    tripled::check::<R>();
-    both::check::<R>();
-    advance::check::<R>();
-    nested::check::<R>();
-}
-
-/// `check!` runs a function's table over the product of its domains: comptime values once per
-/// combination, the runtime ones filtered by `requires`, against an oracle or a property.
-pub fn test_check_macro_passes<R: Runtime>() {
     check_on!(R, multiply_add,
         a in -3..4, b in [0, 5], c in 0..2,
         requires = a != 1,
         oracle = a * b + c);
+    check_on!(R, div_rem, a in 0..60u32, b in 1..9u32, oracle = (a / b, a % b));
+    check_on!(R, double, x in 0..1000u32, holds = |out| out % 2 == 0 && out / 2 == x);
     check_on!(R, shift,
         comptime(by in [0u32, 3, 7]),
         x in 0..64u32,
-        holds = |out| out >> by == x);
-}
-
-/// A failing `check!` names how many rows failed, the first failing input and a harness call
-/// reproducing it.
-pub fn test_check_macro_failure<R: Runtime>() {
-    check_on!(R, multiply_add, a in 0..3, b in [2], c in [1], oracle = a * b);
-}
-
-/// A `check!` that keeps no input fails.
-pub fn test_check_macro_without_inputs<R: Runtime>() {
-    check_on!(R, multiply_add, a in 0..3, b in [2], c in [1], requires = a > 5, oracle = a);
+        requires = x != 5,
+        oracle = x << by);
+    check_on!(R, tripled, x in 0..64u32, oracle = x as usize * 3);
+    check_on!(R, both,
+        lhs in [false, true], rhs in [false, true],
+        oracle = lhs && rhs);
+    check_on!(R, advance,
+        cursor in (0..3).flat_map(|index| [false, true].map(|open| Cursor { index, open })),
+        step in 0..3usize,
+        oracle = Cursor { index: cursor.index + step, open: !cursor.open });
+    check_on!(R, nested, x in 0..4u32, oracle = (x, (x + 1, -1)));
 }
 
 /// A failing check names the first failing row's inputs and the harness call reproducing it.
 pub fn test_check_failure_reports_the_inputs<R: Runtime>() {
-    successor::check::<R>();
+    check_on!(R, successor, x in 3..5u32, oracle = x);
 }
 
 /// A check whose `requires` keeps no input fails.
 pub fn test_check_without_inputs_fails<R: Runtime>() {
-    never_divided::check::<R>();
+    check_on!(R, never_divided, a in 0..4, b in [0], requires = b != 0, oracle = 0);
 }
 
 /// An empty table launches nothing.
@@ -513,7 +502,7 @@ pub fn test_harness_generic<R: Runtime>() {
     assert_eq!(truncate_sub::harness::<R, f32, i32>(2.75, 3), -1);
 }
 
-#[cube(harness(always), check(x in 0..64u32, oracle = x as usize * 3))]
+#[cube(harness(always))]
 fn tripled(x: u32) -> usize {
     usize::cast_from(x) * 3
 }
@@ -534,7 +523,7 @@ fn choose(flag: bool, a: u32, b: u32) -> u32 {
     if flag { a } else { b }
 }
 
-#[cube(harness(always), check(lhs in [false, true], rhs in [false, true], oracle = lhs && rhs))]
+#[cube(harness(always))]
 fn both(lhs: bool, rhs: bool) -> bool {
     lhs && rhs
 }
@@ -555,14 +544,7 @@ pub struct Cursor {
     open: bool,
 }
 
-#[cube(
-    harness(always),
-    check(
-        cursor in (0..3).flat_map(|index| [false, true].map(|open| Cursor { index, open })),
-        step in 0..3usize,
-        oracle = Cursor { index: cursor.index + step, open: !cursor.open },
-    )
-)]
+#[cube(harness(always), table)]
 fn advance(cursor: Cursor, step: usize) -> Cursor {
     Cursor {
         index: cursor.index + step,
@@ -777,7 +759,7 @@ macro_rules! testgen_harness {
 
             #[$crate::runtime_tests::test_log::test]
             #[should_panic(
-                expected = "x = 3 gave 4, expected 3. Reproduce with successor::harness::<R>(3)"
+                expected = "gave 4, expected 3. Reproduce with successor::harness::<R>(3)"
             )]
             fn check_failure_reports_the_inputs() {
                 cubecl_core::runtime_tests::harness::test_check_failure_reports_the_inputs::<
@@ -786,7 +768,7 @@ macro_rules! testgen_harness {
             }
 
             #[$crate::runtime_tests::test_log::test]
-            #[should_panic(expected = "keeps no input")]
+            #[should_panic(expected = "kept no input")]
             fn check_without_inputs_fails() {
                 cubecl_core::runtime_tests::harness::test_check_without_inputs_fails::<TestRuntime>(
                 );

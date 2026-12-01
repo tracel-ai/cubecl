@@ -465,7 +465,7 @@ fn unpack_placed_byte_line<F: Numeric, NQ: Size, NF: Size>(
 }
 
 /// One `f16` bit pattern decoded to `f32` in integer arithmetic; high bits are ignored.
-#[cube(check(bits in 0..=0xFFFFu32, oracle = half::f16::from_bits(bits as u16).to_f32()))]
+#[cube(harness)]
 fn f16_bits_to_f32(bits: u32) -> f32 {
     let sign = (bits & 0x8000u32) << 16u32;
     let exponent = (bits >> 10u32) & 0x1fu32;
@@ -485,13 +485,7 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
 /// One finite `f32` on `f16`'s grid, given as its bits, as the `f16` bit pattern in integer
 /// arithmetic, the mirror of [`f16_bits_to_f32`]: a device without `f16` arithmetic has no
 /// `f16` to reinterpret, and casting to one there keeps the `f32`.
-#[cube(check(
-    bits in (0..=u16::MAX)
-        .map(half::f16::from_bits)
-        .filter(|value| value.is_finite())
-        .map(|value| value.to_f32().to_bits()),
-    oracle = u32::from(half::f16::from_f32(f32::from_bits(bits)).to_bits()),
-))]
+#[cube(harness)]
 fn f32_bits_to_f16(bits: u32) -> u32 {
     let sign = (bits >> 16u32) & 0x8000u32;
     let exponent = (bits >> 23u32) & 0xffu32;
@@ -693,6 +687,7 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+
     extern crate cubecl as cubecl_runtime;
     use cubecl::e2m1;
     use cubecl_runtime::TestRuntime;
@@ -716,22 +711,20 @@ mod tests {
         Field::Float(FloatKind::BF16),
     ];
 
+    check!(f16_bits_to_f32,
+        bits in 0..=0xFFFFu32,
+        oracle = half::f16::from_bits(bits as u16).to_f32());
+
+    check!(f32_bits_to_f16,
+        bits in (0..=u16::MAX)
+            .map(half::f16::from_bits)
+            .filter(|value| value.is_finite())
+            .map(|value| value.to_f32().to_bits()),
+        oracle = u32::from(half::f16::from_f32(f32::from_bits(bits)).to_bits()));
+
     /// The value in slot `slot` of `word`, unpacked as `field` into the line of a word's values,
     /// and the whole line packed back, which gives `word` back when its every code is finite.
-    #[cube(check(
-        field in FIELDS,
-        slot in 0..slot_count(field),
-        word in [0, top_finite_code(field)]
-            .into_iter()
-            .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
-        holds = |(value, packed): (f32, u32)| {
-            let expected = decoded(field, code_in(field, word, slot));
-            let finite = (0..slot_count(field))
-                .all(|other| decoded(field, code_in(field, word, other)).is_finite());
-            (value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan())
-                && (packed == word || !finite)
-        },
-    ))]
+    #[cube(harness)]
     fn unpacked_and_repacked(word: u32, slot: u32, #[comptime] field: Field) -> (f32, u32) {
         let nf = comptime!(u32::BITS as usize / field.size_bits());
         let size!(NF) = nf;
@@ -743,6 +736,21 @@ mod tests {
             pack_line::<Const<1>, NF>(values, field).extract(0usize),
         )
     }
+
+    check!(unpacked_and_repacked,
+    comptime(field in FIELDS),
+    slot in 0..slot_count(field),
+    word in [0, top_finite_code(field)]
+        .into_iter()
+        .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
+    args(word, slot),
+    holds = |(value, packed)| {
+        let expected = decoded(field, code_in(field, word, slot));
+        let finite = (0..slot_count(field))
+            .all(|other| decoded(field, code_in(field, word, other)).is_finite());
+        (value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan())
+            && (packed == word || !finite)
+    });
 
     /// The value `field`'s code `code` stands for, decoded on the host.
     fn decoded(field: Field, code: u32) -> f32 {

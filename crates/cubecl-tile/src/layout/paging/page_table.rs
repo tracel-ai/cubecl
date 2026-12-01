@@ -492,7 +492,7 @@ fn entry_at(sequence: u32, column: u32, sequence_stride: u32, page_stride: u32) 
 
 /// The last of `count` indices: `0` for a count of none as for a count of one, so a table of no
 /// rows or a pool stated with no pages reads its first cell rather than underflow.
-#[cube(check(count in (0..64u32).chain([u32::MAX]), oracle = count.saturating_sub(1)))]
+#[cube(harness)]
 fn last_index(count: u32) -> u32 {
     count.max_with(1u32).minus(1u32)
 }
@@ -501,13 +501,7 @@ fn last_index(count: u32) -> u32 {
 /// page's offset along the sequence axis, by `sequence_stride`, less the line's along the position
 /// axis, by `position_stride`. Wrapping where the line's offset passes the page's: a base is only
 /// ever added to the offset of a line at or past `line`.
-#[cube(check(
-    page in 0..8u32,
-    line in 0..40u32,
-    sequence_stride in [64u32, 1024],
-    position_stride in [1u32, 8, 64],
-    holds = |base| base.wrapping_add(line * position_stride) == page * sequence_stride,
-))]
+#[cube(harness)]
 fn page_base(page: u32, line: u32, sequence_stride: u32, position_stride: u32) -> u32 {
     page.times(sequence_stride)
         .minus(line.times(position_stride))
@@ -527,6 +521,18 @@ fn positions_past(coordinate: u32, #[comptime] unit: u32, start: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    check!(last_index,
+        count in (0..64u32).chain([u32::MAX]),
+        oracle = count.saturating_sub(1));
+
+    check!(page_base,
+        page in 0..8u32,
+        line in 0..40u32,
+        sequence_stride in [64u32, 1024],
+        position_stride in [1u32, 8, 64],
+        holds = |base| base.wrapping_add(line * position_stride) == page * sequence_stride);
+
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 

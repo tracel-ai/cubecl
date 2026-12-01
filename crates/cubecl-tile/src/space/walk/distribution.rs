@@ -224,11 +224,7 @@ impl DimensionDistribution {
 /// # Assumptions
 ///
 /// `divisor` is at least one, and `dividend + divisor - 1` fits a `u32`, the narrowest address.
-#[cube(check(
-    divisor in [1usize, 2, 3, 4, 8, 16, 32],
-    dividend in (0..64).chain((0..3).map(|k| u32::MAX as usize - (divisor - 1) - k)),
-    oracle = dividend.div_ceil(divisor),
-))]
+#[cube(harness)]
 pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
     dividend
         .plus((divisor - 1).runtime())
@@ -261,4 +257,14 @@ impl DimensionDistribution {
         let start = pos.times(run);
         run.min_with(grid.max_with(start).minus(start))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    check!(quotient_rounded_up,
+        comptime(divisor in [1usize, 2, 3, 4, 8, 16, 32]),
+        dividend in (0..64).chain((0..3).map(|k| u32::MAX as usize - (divisor - 1) - k)),
+        oracle = dividend.div_ceil(divisor));
 }

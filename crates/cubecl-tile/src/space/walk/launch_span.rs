@@ -231,12 +231,7 @@ fn push_launch_apart(
 /// # Assumptions
 ///
 /// `stride` is positive, and `extent + stride - 1` fits a `u32`, the narrowest address.
-#[cube(check(
-    stride in [1usize, 2, 3, 4, 5, 1024],
-    extent in (0..12).chain((0..3).map(|k| u32::MAX as usize - (stride - 1) - k)),
-    tile in (0..16).chain(extent.checked_sub(1)),
-    oracle = extent.saturating_sub(tile).div_ceil(stride),
-))]
+#[cube(harness)]
 fn tiles_from(tile: usize, extent: usize, stride: usize) -> usize {
     let first = tile.min_with(extent);
     extent
@@ -251,4 +246,16 @@ fn tiles_from(tile: usize, extent: usize, stride: usize) -> usize {
 fn push_one_tile(counts: &mut Coords<usize>, scales: &mut Coords<usize>) {
     counts.push(1usize);
     scales.push(1usize);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    check!(tiles_from,
+        stride in [1usize, 2, 3, 4, 5, 1024],
+        extent in (0..12).chain((0..3).map(|k| u32::MAX as usize - (stride - 1) - k)),
+        tile in (0..16).chain(extent.checked_sub(1)),
+        args(tile, extent, stride),
+        oracle = extent.saturating_sub(tile).div_ceil(stride));
 }

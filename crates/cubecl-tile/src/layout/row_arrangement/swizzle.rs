@@ -244,22 +244,23 @@ mod tests {
     /// [`swizzled_line`] once and twice: a line stays in its row and in its place in its chunk,
     /// and the swizzle is its own inverse, so it permutes each row a chunk at a time. A swizzle
     /// the TMA engine has a descriptor for lands each line where the engine does.
-    #[cube(check(
-        swizzle in swizzles(),
-        line in 0..row_lines(&swizzle),
-        row in 0..64u32,
-        holds = |(moved, back)| {
-            let lines_per_chunk = swizzle.lines_per_chunk as u32;
-            back == line
-                && moved < row_lines(&swizzle)
-                && moved % lines_per_chunk == line % lines_per_chunk
-                && (swizzle.tma().is_none() || moved == tma_line(&swizzle, line, row))
-        },
-    ))]
+    #[cube(harness)]
     fn swizzled_line_twice(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> (u32, u32) {
         let moved = swizzled_line(swizzle, line, row);
         (moved, swizzled_line(swizzle, moved, row))
     }
+
+    check!(swizzled_line_twice,
+    comptime(swizzle in swizzles()),
+    line in 0..row_lines(&swizzle),
+    row in 0..64u32,
+    holds = |(moved, back)| {
+        let lines_per_chunk = swizzle.lines_per_chunk as u32;
+        back == line
+            && moved < row_lines(&swizzle)
+            && moved % lines_per_chunk == line % lines_per_chunk
+            && (swizzle.tma().is_none() || moved == tma_line(&swizzle, line, row))
+    });
 
     /// A row cycles the keys the largest power of two dividing its chunks allows: four for the
     /// twelve chunks of a head dim of 96 `f16` values, two for the six of 48.

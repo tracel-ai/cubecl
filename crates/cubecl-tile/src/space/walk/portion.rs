@@ -120,11 +120,7 @@ impl Portion {
 /// # Assumptions
 ///
 /// `i` is below `bounds.touched`, so the run holds steps and `bounds.stride` is positive.
-#[cube(table, check(
-    bounds in tests::every_run(),
-    i in 0..bounds.touched,
-    oracle = tests::shared(bounds, i),
-))]
+#[cube(table)]
 fn region_share(bounds: PortionBounds, i: usize) -> RegionShare {
     let PortionBounds {
         first,
@@ -154,13 +150,7 @@ fn region_share(bounds: PortionBounds, i: usize) -> RegionShare {
 /// # Assumptions
 ///
 /// `stride` is positive.
-#[cube(check(
-    instances in tests::INSTANCES,
-    regions in tests::REGIONS,
-    stride in tests::STRIDES,
-    run in 0..instances,
-    oracle = tests::cut(regions, stride, run, instances),
-))]
+#[cube(harness)]
 fn portion_bounds(
     regions: usize,
     stride: usize,
@@ -218,6 +208,18 @@ pub fn portion_of(this: Walk, steps: usize) -> Portion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    check!(region_share,
+        bounds in every_run(),
+        i in 0..bounds.touched,
+        oracle = shared(bounds, i));
+
+    check!(portion_bounds,
+        comptime(instances in INSTANCES),
+        regions in REGIONS,
+        stride in STRIDES,
+        run in 0..instances,
+        oracle = cut(regions, stride, run, instances));
 
     // The instances, regions and steps per region the portion is checked over: no region, odd and
     // even counts, more instances than steps, and runs straddling regions.
