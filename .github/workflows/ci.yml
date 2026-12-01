@@ -157,6 +157,9 @@ jobs:
           # Every test expands and compiles its kernels at launch, which at opt-level 0 is most
           # of the suite's time. Debug assertions and overflow checks stay on.
           CARGO_PROFILE_DEV_OPT_LEVEL: 1
+          # Full debug info at opt-level 1 fills the runner's disk once trybuild builds its own
+          # copy of the dependencies. Line tables still turn on the kernels' own debug info.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: xtask test --ci ${{ matrix.test-args }}
 
   linux-miri-tests:
