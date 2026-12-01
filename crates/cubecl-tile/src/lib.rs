@@ -132,6 +132,7 @@ pub use space::partition::level::Level;
 pub use space::partition::levels::Levels;
 pub use space::planes::Planes;
 pub use space::region::Region;
+pub use space::region::RegionExpand;
 pub use space::vector_region::VectorRegion;
 pub use space::walk::base::Walk;
 pub use stage::base::{FactorStage, StageOrder, StageSource, StageStorage};
