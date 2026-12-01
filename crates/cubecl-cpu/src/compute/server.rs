@@ -4,13 +4,15 @@ use cubecl_server::memory_management::relocation::DeviceRelocator;
 
 use crate::compute::{
     cpu_kernel::CpuCompiledKernel,
+    deferral::{Backlog, LaunchDeferrer, PendingLaunch},
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
     schedule::{BindingsResource, ScheduleTask, ScheduledCpuBackend},
+    shared_kernel::SharedKernel,
 };
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::ServerStorage;
 use cubecl_core::{
-    CompilationError, CubeCount, MemoryConfiguration,
+    CubeCount, MemoryConfiguration,
     ir::MemoryDeviceProperties,
     server::{
         BufferBinding, CopyDescriptor, IoError, KernelArguments, KernelResource, LaunchError,
@@ -23,7 +25,8 @@ use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
-    execution::LaunchMode,
+    execution::{IssuedLaunch, LaunchMode, LaunchPurpose, StatisticsRecorder},
+    id::KernelId,
     kernel::CubeKernel,
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode},
@@ -31,14 +34,45 @@ use cubecl_server::{
     stream::scheduler::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
     stream::{ExecuteScope, FailureStore, WriteScoped, failed_writing},
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 
+/// The CPU device's server.
+///
+/// A launch issued for the work whose kernel is not loaded waits for it rather than compiling
+/// on arrival, and every launch issued for the work after it waits behind it. The first call
+/// that runs or observes work compiles the kernels of every waiting launch, of every stream, in
+/// one batch, then runs the launches in the order they arrived.
+///
+/// # Assumptions
+///
+/// Client launches reach it asynchronously, so launches of several streams wait together.
+///
+/// # Guarantees
+///
+/// - Every launch has the observable effect of one compiled and registered when it arrived: the
+///   same outputs, the same failure on its outputs, the same order against every operation on a
+///   buffer it shares.
+/// - `read`, `sync`, `flush`, `check`, `get_resource`, `start_profile`, `end_profile`,
+///   `memory_cleanup`, and a `write` into memory a waiting launch binds, see every earlier launch
+///   registered.
+/// - The kernels of the launches that waited between two resolutions compile in one batch,
+///   while no kernel of this server runs whenever the batch compiles a kernel not loaded before.
+/// - A launch of a loaded kernel issued while no launch waits runs on arrival.
 #[derive(Debug)]
 pub struct CpuServer {
     scheduler: SchedulerMultiStream<ScheduledCpuBackend>,
     utilities: Arc<ServerUtilities>,
     /// The kernels compiled so far, and how to compile another.
     kernels: KernelLoader<CpuKernelCompiler>,
+    /// The launches waiting for their kernels.
+    deferrer: LaunchDeferrer,
+    /// The artifacts whose load succeeded here. Membership Usage: asked whether a launch's
+    /// kernel is loaded, which the loader does not answer. Only decides whether a launch waits
+    /// and whether a batch pauses execution, never what a launch does.
+    loaded: HashSet<ArtifactId<BufferAlignment>>,
+    /// Scratch Usage: the launches one resolution runs, kept for its capacity.
+    resolving: Vec<PendingLaunch>,
     // A buffer that can be used to store stream id without extra allocations.
     streams_pool: Vec<StreamId>,
     written_pool: Vec<BufferBinding>,
@@ -94,6 +128,9 @@ impl CpuServer {
                 #[cfg(compilation_cache)]
                 store,
             )),
+            deferrer: LaunchDeferrer::new(),
+            loaded: HashSet::new(),
+            resolving: Vec::new(),
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
         }
@@ -128,60 +165,297 @@ impl CpuServer {
         }
     }
 
-    fn prepare_task(
+    /// Runs a launch issued for the work now, or keeps it waiting for its kernel when its kernel
+    /// is not loaded or another launch waits. A launch for a race, a provisional run or under an
+    /// open override runs now, behind every launch waiting: its purpose and the collector it
+    /// counts to are the launching call's, which a later resolution would not have.
+    fn launch_executed(
         &mut self,
-        kernel: &CpuCompiledKernel,
+        kernel: Box<dyn CubeKernel>,
+        id: ArtifactId<BufferAlignment>,
         count: CubeCount,
-        bindings: BindingsResource,
+        bindings: KernelArguments,
         stream_id: StreamId,
-    ) -> Result<ScheduleTask, CompilationError> {
-        let cube_count = match count {
-            CubeCount::Static(x, y, z) => [x, y, z],
-            CubeCount::Dynamic(binding) => {
-                let stream = self.scheduler.stream(&binding.stream);
-                let resource = stream
-                    .memory_management
-                    .get_resource(binding.memory, binding.offset_start, binding.offset_end)
-                    .unwrap();
-
-                stream.submit();
-
-                let bytes = resource.read();
-                let x = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
-                let y = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
-                let z = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
-                [x, y, z]
-            }
-        };
-
-        self.prepare_task_inner(kernel, cube_count, bindings, stream_id)
+    ) {
+        if deferrable(
+            LaunchPurpose::running(),
+            StatisticsRecorder::current().is_some(),
+        ) {
+            self.run_or_defer(kernel, id, count, bindings, stream_id)
+        } else {
+            self.run_eagerly(kernel.as_ref(), id, count, bindings, stream_id)
+        }
     }
 
-    fn prepare_task_inner(
+    /// Resolves every waiting launch, then runs this one.
+    fn run_eagerly(
         &mut self,
-        kernel: &CpuCompiledKernel,
-        cube_count: [u32; 3],
-        bindings: BindingsResource,
+        kernel: &dyn CubeKernel,
+        id: ArtifactId<BufferAlignment>,
+        count: CubeCount,
+        bindings: KernelArguments,
         stream_id: StreamId,
-    ) -> Result<ScheduleTask, CompilationError> {
-        let cube_dim = kernel.mlir.cube_dim;
+    ) {
+        self.resolve_pending();
+        self.run_launch(kernel, id, count, bindings, stream_id);
+    }
 
-        let mlir_engine = kernel
-            .mlir
-            .repr
-            .clone()
-            .expect("the compiler refuses a kernel without a representation")
-            .expect_jit();
+    fn run_or_defer(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        id: ArtifactId<BufferAlignment>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        if self.runs_now(&id) {
+            self.run_launch(kernel.as_ref(), id, count, bindings, stream_id)
+        } else {
+            self.defer_launch(kernel, id, count, bindings, stream_id)
+        }
+    }
 
-        let task = ScheduleTask::Execute {
-            stream_id,
-            pliron_engine: mlir_engine,
+    /// Whether a launch of `id` runs as it arrives: its kernel is loaded and no launch waits.
+    fn runs_now(&self, id: &ArtifactId<BufferAlignment>) -> bool {
+        self.deferrer.backlog() == Backlog::Empty && self.loaded.contains(id)
+    }
+
+    /// Queues the kernel in the loader and keeps the launch waiting behind every other.
+    fn defer_launch(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        id: ArtifactId<BufferAlignment>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let kernel = SharedKernel::from(kernel);
+        self.kernels.enqueue(kernel.to_boxed(), id.variant);
+        self.deferrer.defer(PendingLaunch {
+            kernel,
+            id,
+            count,
             bindings,
-            cube_dim,
-            cube_count,
-        };
+            stream: stream_id,
+        });
+        self.resolve_when_full();
+    }
 
-        Ok(task)
+    /// Resolves once [`MAX_PENDING_LAUNCHES`](crate::compute::deferral::MAX_PENDING_LAUNCHES)
+    /// launches wait, so a stream that never syncs still runs.
+    fn resolve_when_full(&mut self) {
+        if self.deferrer.backlog() == Backlog::Full {
+            self.resolve_pending()
+        }
+    }
+
+    /// Resolves before a host write into memory a waiting launch binds, so the write lands
+    /// where it would have had the launch registered on arrival.
+    fn resolve_for_write(&mut self, binding: &BufferBinding) {
+        if self.deferrer.binds(binding) {
+            self.resolve_pending()
+        }
+    }
+
+    /// Compiles the kernels of every waiting launch, of every stream, in one batch, then runs
+    /// the launches in the order they arrived, each as it would have run on arrival.
+    ///
+    /// The launches leave the deferrer only once the batch is compiled, so a panic while it
+    /// compiles leaves them waiting for the next resolution.
+    fn resolve_pending(&mut self) {
+        if self.deferrer.backlog() == Backlog::Empty {
+            return;
+        }
+        self.pause_when_compiling();
+        self.kernels.compile_queued(&self.scheduler.logger);
+        let mut resolving = core::mem::take(&mut self.resolving);
+        self.deferrer.drain_into(&mut resolving);
+        // Only launches issued for the work wait, so they run as the work's, whatever launch
+        // or call resolves them: a race's launch resolving them must not count their failures.
+        let work = IssuedLaunch::new(LaunchPurpose::Work);
+        for launch in resolving.drain(..) {
+            let PendingLaunch {
+                kernel,
+                id,
+                count,
+                bindings,
+                stream,
+            } = launch;
+            work.run(|| self.run_launch(kernel.as_kernel(), id, count, bindings, stream));
+        }
+        self.resolving = resolving;
+    }
+
+    /// Waits for the kernels running on the threadpool when the batch compiles a kernel not
+    /// loaded before, so the compile threads have the cores. Tasks still queued in the scheduler
+    /// stay queued.
+    fn pause_when_compiling(&mut self) {
+        if self.deferrer.ids().any(|id| !self.loaded.contains(id)) {
+            self.pause_execution()
+        }
+    }
+
+    fn pause_execution(&mut self) {
+        self.streams_pool.clear();
+        self.streams_pool.extend(self.scheduler.stream_ids());
+        for stream_id in &self.streams_pool {
+            self.scheduler.stream(stream_id).submit();
+        }
+    }
+
+    /// Loads the kernel and runs the launch, or leaves its declared outputs carrying why the
+    /// kernel failed.
+    fn run_launch(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: ArtifactId<BufferAlignment>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        match self.load_for_launch(kernel, &id) {
+            Ok(loaded) => self.dispatch(&loaded, id.kernel, count, bindings, stream_id),
+            Err(err) => self.fail_launch(err, &bindings, stream_id),
+        }
+    }
+
+    fn load_for_launch(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<BufferAlignment>,
+    ) -> Result<CpuCompiledKernel, LaunchError> {
+        self.kernels
+            .load(kernel, id, &self.scheduler.logger)
+            .inspect(|_| {
+                self.loaded.insert(id.clone());
+            })
+    }
+
+    /// A kernel that fails to compile has no compiled IO, so the caller's declared IO decides:
+    /// only the declared outputs carry the failure, never the buffers the kernel was only going
+    /// to read, which would refuse every later launch sharing them.
+    fn fail_launch(&mut self, err: LaunchError, bindings: &KernelArguments, stream_id: StreamId) {
+        let error = ServerError::Launch(err);
+        self.scheduler.stream(&stream_id).profile_failure(&error);
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(None).cloned());
+        failed_writing(self, stream_id, written, error);
+    }
+
+    /// Compiles the kernel of a discarded launch. It stages nothing: it was never going to
+    /// write, so a failure leaves nothing stale. It touches no buffer either, since resolving a
+    /// resource or a dynamic count would materialize memory a discarded launch leaves unmapped.
+    fn compile_discarded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<BufferAlignment>,
+        stream_id: StreamId,
+    ) {
+        if let Err(err) = self.load_for_launch(kernel, id) {
+            self.scheduler
+                .stream(&stream_id)
+                .profile_failure(&ServerError::Launch(err))
+        }
+    }
+
+    /// Runs the launch in its write scope. The scope claims what the launch writes until the
+    /// body proves the work enqueued, so a failure, or a panic, anywhere in it leaves a read of
+    /// those buffers failing on the error rather than copying bytes nothing wrote. An input that
+    /// already carries a failure skips the launch instead, and the scope settles that too.
+    fn dispatch(
+        &mut self,
+        loaded: &CpuCompiledKernel,
+        kernel: KernelId,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let io = loaded.mlir.io.as_deref();
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        // A dynamic count travels outside `resources`, so `buffers_read` never names it, yet
+        // the dispatch reads it as its grid dimensions: the read the skip exists to prevent.
+        let count_read = match &count {
+            CubeCount::Dynamic(binding) => Some(binding),
+            CubeCount::Static(..) => None,
+        };
+        ExecuteScope::launching(
+            self,
+            kernel,
+            stream_id,
+            bindings.buffers_read(io).chain(count_read),
+            written,
+        )
+        .execute(|server| server.register_launch(loaded, count, bindings, stream_id));
+    }
+
+    /// Registers the launch's task with the scheduler, aligned with every stream its buffers
+    /// depend on. Arguments refused while they were registered never run: the scope leaves the
+    /// outputs carrying why.
+    fn register_launch(
+        &mut self,
+        loaded: &CpuCompiledKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        bindings.check_arguments()?;
+        let io = loaded.mlir.io.as_deref();
+        let cube_count = self.cube_count(count);
+        self.streams_pool.clear();
+        bindings
+            .resources
+            .iter()
+            .filter_map(|b| {
+                let KernelResource::Buffer(b) = b else {
+                    return None;
+                };
+                Some(b)
+            })
+            .for_each(|b| self.streams_pool.extend(self.scheduler.streams_to_align(b)));
+        let mut written = core::mem::take(&mut self.written_pool);
+        written.extend(
+            bindings
+                .buffers_written(io)
+                .filter(|b| b.stream != stream_id)
+                .cloned(),
+        );
+        let bindings = self.prepare_bindings(bindings);
+        let task = ScheduleTask::execute(loaded, cube_count, bindings, stream_id);
+        self.scheduler
+            .register(stream_id, task, &self.streams_pool, &written);
+        written.clear();
+        self.written_pool = written;
+        Ok(())
+    }
+
+    fn cube_count(&mut self, count: CubeCount) -> [u32; 3] {
+        match count {
+            CubeCount::Static(x, y, z) => [x, y, z],
+            CubeCount::Dynamic(binding) => self.read_cube_count(binding),
+        }
+    }
+
+    /// Reads a dynamic count once the work that writes it ran: the streams it aligns with
+    /// execute, then the owning stream's running kernels complete.
+    fn read_cube_count(&mut self, binding: BufferBinding) -> [u32; 3] {
+        let streams = self.scheduler.streams_to_align(&binding).collect();
+        self.scheduler.execute_streams(streams);
+        let stream = self.scheduler.stream(&binding.stream);
+        let resource = stream
+            .memory_management
+            .get_resource(binding.memory, binding.offset_start, binding.offset_end)
+            .expect("the cube count's binding should resolve to a resource");
+        stream.submit();
+        let bytes = resource.read();
+        let dimension = |at: usize| {
+            u32::from_ne_bytes(
+                bytes[at..at + 4]
+                    .try_into()
+                    .expect("a cube count dimension should span 4 bytes"),
+            )
+        };
+        [dimension(0), dimension(4), dimension(8)]
     }
 
     pub(crate) fn utilities(&self) -> Arc<ServerUtilities> {
@@ -235,6 +509,7 @@ impl Server for CpuServer {
         descriptors: Vec<CopyDescriptor>,
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+        self.resolve_pending();
         // Buffers another stream wrote are only as good as the work that wrote
         // them; see `StreamPool::ensure_written`.
         if let Err(err) = self
@@ -288,6 +563,7 @@ impl Server for CpuServer {
         // would leave the buffer unwritten for a caller whose flush has already
         // reported and cleared that error.
         for (desc, data) in descriptors {
+            self.resolve_for_write(&desc.handle);
             // Each copy runs in its own scope over its destination: the write
             // that lands fills it, which is what releases an earlier
             // failure's hold on it — a caller recovers by writing from the
@@ -365,6 +641,7 @@ impl Server for CpuServer {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.resolve_pending();
         self.scheduler.relocating(stream_id).reclaim()
     }
 
@@ -376,132 +653,20 @@ impl Server for CpuServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        // Compilation comes first — memoized, so a launch after the first
-        // pays a map lookup — because the write scope stages what the
-        // compiled kernel says it writes. A kernel that fails to compile has
-        // no IR and no compiled answer, so the caller's declared IO decides:
-        // only the declared outputs are left carrying the failure, never the
-        // buffers the kernel was only going to read — tainting those would
-        // refuse every later launch that shares them, an autotune sweep
-        // above all.
-        //
-        // A discarded launch stages none either way. It was never going to write, so a
-        // failure in it leaves nothing stale, and tainting its buffers would
-        // fail unrelated reads of memory the run deliberately left alone. It
-        // stops right after compilation, before anything that touches a
-        // buffer: resolving resources or reading a dynamic cube count would
-        // materialize memory discarding a launch exists to leave unmapped. It registers
-        // no stream dependency either, which is correct rather than an
-        // oversight — nothing is scheduled, so there is no work for a later
-        // stream to order against.
         // Storage bases and pool offsets are 64-byte aligned. A view can weaken that
-        // guarantee, so cache a separate specialization for its common alignment.
-        // Inspect only descriptors: discarded launches must not materialize any buffer.
-        let alignment =
-            bindings
-                .resources
-                .iter()
-                .fold(
-                    BytesStorage::ALIGNMENT as u32,
-                    |align, resource| match resource {
-                        KernelResource::Buffer(binding) => {
-                            let bits = binding.offset_start.unwrap_or(0).trailing_zeros();
-                            1u32 << bits.min(align.trailing_zeros())
-                        }
-                        _ => align,
-                    },
-                );
-        let alignment = BufferAlignment(alignment);
-        if launch_mode == LaunchMode::Queue {
-            self.kernels.enqueue(kernel, alignment);
-            return;
-        }
+        // guarantee, so a separate specialization is cached for its common alignment.
+        let alignment = BufferAlignment::from_arguments(&bindings);
         let id = ArtifactId {
             kernel: kernel.id(),
             variant: alignment,
         };
-        let loaded = match self
-            .kernels
-            .load(kernel.as_ref(), &id, &self.scheduler.logger)
-        {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let error = ServerError::Launch(err);
-                self.scheduler.stream(&stream_id).profile_failure(&error);
-                if !launch_mode.discards_launch() {
-                    let mut written = self.write_set();
-                    written.extend(bindings.buffers_written(None).cloned());
-                    failed_writing(self, stream_id, written, error);
-                }
-                return;
+        match launch_mode {
+            LaunchMode::Queue => self.kernels.enqueue(kernel, alignment),
+            LaunchMode::Execute => self.launch_executed(kernel, id, count, bindings, stream_id),
+            LaunchMode::Compile | LaunchMode::Resolve => {
+                self.compile_discarded(kernel.as_ref(), &id, stream_id)
             }
-        };
-        if launch_mode.discards_launch() {
-            return;
         }
-
-        let io = loaded.mlir.io.as_deref();
-
-        // The scope claims what the launch writes until the body proves the
-        // work enqueued, so a failure — or a panic — anywhere in it leaves a
-        // read of those buffers failing on the error rather than copying
-        // bytes nothing wrote. An input that already carries a failure skips
-        // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
-        // A dynamic count travels outside `resources`, so `buffers_read`
-        // never names it — yet the dispatch reads it as its grid dimensions,
-        // which is exactly the garbage-as-cube-count read the skip exists to
-        // prevent.
-        let count_read = match &count {
-            CubeCount::Dynamic(binding) => Some(binding),
-            CubeCount::Static(..) => None,
-        };
-        ExecuteScope::launching(
-            self,
-            id.kernel,
-            stream_id,
-            bindings.buffers_read(io).chain(count_read),
-            written,
-        )
-        .execute(|server| {
-            // Arguments refused while they were registered never run: the scope
-            // leaves the outputs carrying why.
-            bindings.check_arguments()?;
-            server.streams_pool.clear();
-            bindings
-                .resources
-                .iter()
-                .filter_map(|b| {
-                    let KernelResource::Buffer(b) = b else {
-                        return None;
-                    };
-                    Some(b)
-                })
-                .for_each(|b| {
-                    server
-                        .streams_pool
-                        .extend(server.scheduler.streams_to_align(b))
-                });
-            let mut written = core::mem::take(&mut server.written_pool);
-            written.extend(
-                bindings
-                    .buffers_written(io)
-                    .filter(|b| b.stream != stream_id)
-                    .cloned(),
-            );
-            let bindings = server.prepare_bindings(bindings);
-            let task = server
-                .prepare_task(&loaded, count, bindings, stream_id)
-                .map_err(|err| ServerError::Launch(LaunchError::CompilationError(err)))?;
-
-            server
-                .scheduler
-                .register(stream_id, task, &server.streams_pool, &written);
-            written.clear();
-            server.written_pool = written;
-            Ok(())
-        });
     }
 
     fn check(
@@ -509,6 +674,7 @@ impl Server for CpuServer {
         handles: Vec<BufferBinding>,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         self.scheduler.ensure_written(handles.iter())
     }
 
@@ -517,6 +683,7 @@ impl Server for CpuServer {
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         // Nothing beyond that is the flush's to report: a launch failure
@@ -529,6 +696,7 @@ impl Server for CpuServer {
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> DynFut<Result<(), ServerError>> {
+        self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         let mut result = stream.flush(stream_id);
@@ -541,6 +709,7 @@ impl Server for CpuServer {
     }
 
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
+        self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         stream.start_profile(stream_id)
@@ -551,6 +720,7 @@ impl Server for CpuServer {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
+        self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         stream.end_profile(token, stream_id)
@@ -570,6 +740,13 @@ impl Server for CpuServer {
 
 impl ServerCommunication for CpuServer {}
 
+/// Whether a launch may wait for its kernel: one issued for the work, under no override. A race's
+/// or a provisional run's launch, or one under an open override, counts to the context it was
+/// issued in, which only a launch running on arrival still has.
+fn deferrable(purpose: LaunchPurpose, override_open: bool) -> bool {
+    purpose == LaunchPurpose::Work && !override_open
+}
+
 pub(crate) fn contiguous_strides(shape: &Shape) -> Strides {
     let rank = shape.len();
     let mut strides = strides![1; rank];
@@ -587,6 +764,7 @@ impl ServerStorage for CpuServer {
         binding: BufferBinding,
         stream_id: StreamId,
     ) -> Result<ManagedResource<<Self::Storage as StorageAllocator>::Resource>, ServerError> {
+        self.resolve_pending();
         // The same claim check a read makes: a buffer a failed launch never
         // filled reports the failure rather than handing back a pointer to
         // whatever was there before.
@@ -620,5 +798,26 @@ mod contiguous_strides_tests {
     fn strides_are_row_major() {
         assert_eq!(contiguous_strides(&shape![7]), strides![1]);
         assert_eq!(contiguous_strides(&shape![2, 3, 4]), strides![12, 4, 1]);
+    }
+}
+
+#[cfg(test)]
+mod deferrable_tests {
+    use super::*;
+
+    #[test]
+    fn deferrable_takes_a_plain_work_launch() {
+        assert!(deferrable(LaunchPurpose::Work, false));
+    }
+
+    #[test]
+    fn deferrable_refuses_a_race_or_provisional_launch() {
+        assert!(!deferrable(LaunchPurpose::Race, false));
+        assert!(!deferrable(LaunchPurpose::Provisional, false));
+    }
+
+    #[test]
+    fn deferrable_refuses_under_an_open_override() {
+        assert!(!deferrable(LaunchPurpose::Work, true));
     }
 }
