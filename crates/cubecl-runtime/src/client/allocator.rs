@@ -13,7 +13,10 @@ use crate::{
 };
 use alloc::{format, sync::Arc, vec, vec::Vec};
 use core::ops::Range;
-use cubecl_common::bytes::{AllocationProperty, Bytes};
+use cubecl_common::{
+    bytes::{AllocationProperty, Bytes},
+    device_handle::DeviceHandle,
+};
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_zspace::Shape;
 
@@ -43,15 +46,9 @@ impl<'a> Allocator<'a> {
         input: Input,
         task: impl FnOnce(Input) -> Re,
     ) -> Re {
-        let stream_id = StreamId::current();
-        self.client
-            .device()
-            .submit(move |server| server.allocation_mode(mode, stream_id));
-        // All tasks created on the same stream allocate in this mode.
+        let window = self.open_window(mode);
         let output = task(input);
-        self.client
-            .device()
-            .submit(move |server| server.allocation_mode(MemoryAllocationMode::Auto, stream_id));
+        window.close();
         output
     }
 
@@ -240,6 +237,44 @@ impl<'a> Allocator<'a> {
                 .into_iter()
                 .try_for_each(|id| server.memory_cleanup(id))
         }))
+    }
+}
+
+impl<'a> Allocator<'a> {
+    /// Puts `mode` in force on the stream, until the returned closer closes it.
+    fn open_window(&self, mode: MemoryAllocationMode) -> WindowCloser<'a> {
+        self.set_mode(mode);
+        WindowCloser {
+            device: self.client.device(),
+            stream_id: self.stream_id,
+        }
+    }
+}
+
+/// Closes an allocation window of a stream when dropped, on a panic too, which puts back the
+/// mode that was in force before it opened.
+struct WindowCloser<'a> {
+    device: &'a DeviceHandle<dyn Server>,
+    stream_id: StreamId,
+}
+
+impl WindowCloser<'_> {
+    /// Closes the window.
+    fn close(self) {
+        core::mem::drop(self);
+    }
+
+    fn close_window(&self) {
+        let stream_id = self.stream_id;
+        // `Auto` closes the innermost window, the server's windows being a stack.
+        self.device
+            .submit(move |server| server.allocation_mode(MemoryAllocationMode::Auto, stream_id));
+    }
+}
+
+impl Drop for WindowCloser<'_> {
+    fn drop(&mut self) {
+        self.close_window();
     }
 }
 
