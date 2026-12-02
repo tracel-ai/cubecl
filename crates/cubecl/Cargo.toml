@@ -93,6 +93,14 @@ webgpu = ["wgpu"]
 wgpu = ["cubecl-wgpu"]
 wgpu-msl = ["wgpu", "cubecl-wgpu/msl"]
 wgpu-spirv = ["wgpu", "cubecl-wgpu/spirv"]
+# The wgpu runtime's sources of device utilization, on by default with it; see
+# `cubecl-wgpu`. With default features off, each can be turned back on alone.
+wgpu-monitoring = ["wgpu", "cubecl-wgpu/monitoring"]
+wgpu-monitoring-amdgpu-busy-percent = ["wgpu", "cubecl-wgpu/monitoring-amdgpu-busy-percent"]
+wgpu-monitoring-gpu-engine-counters = ["wgpu", "cubecl-wgpu/monitoring-gpu-engine-counters"]
+wgpu-monitoring-intel-idle-residency = ["wgpu", "cubecl-wgpu/monitoring-intel-idle-residency"]
+wgpu-monitoring-io-accelerator = ["wgpu", "cubecl-wgpu/monitoring-io-accelerator"]
+wgpu-monitoring-nvml = ["wgpu", "cubecl-wgpu/monitoring-nvml"]
 
 # The runtime tests run on: wgpu unless exactly one other runtime is enabled.
 test-runtime = ["wgpu"]
