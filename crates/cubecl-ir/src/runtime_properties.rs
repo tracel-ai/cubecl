@@ -20,6 +20,7 @@ pub struct TargetProperties {
 ///   which are not serialized.
 /// - Two values compare equal only where their operand facts are the same functions: two calls
 ///   building the same facts give unequal values.
+/// - Its operand facts hash alike, so a hash tells two values apart by their other fields alone.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, TypeHash)]
 pub struct MmaProperties {
@@ -201,29 +202,41 @@ impl MmaProperties {
     }
 
     /// `fact` of operand `ident`, of `elem`, in a contraction of `shape`, asked in the calling
-    /// thread's context. Building a context registers every dialect, which costs more than any
-    /// fact, and a host asks these facts for each candidate of every launch it prepares; a
-    /// thread's context interns one matrix type for each operand, shape and element asked.
+    /// thread's context, or in a context of its own once the thread's is destroyed as the thread
+    /// exits. Building a context registers every dialect, which costs more than any fact, and a
+    /// host asks these facts for each candidate of every launch it prepares; a thread's context
+    /// interns one matrix type for each operand, shape and element asked.
     fn with_matrix<T>(
         ident: MatrixIdent,
         shape: MatrixShape,
         elem: ElemType,
-        fact: impl FnOnce(&Context, TypedHandle<MatrixType>) -> T,
+        fact: impl Fn(&Context, TypedHandle<MatrixType>) -> T,
     ) -> T {
         std::thread_local! {
             static CONTEXT: Context = Context::default();
         }
-        CONTEXT.with(|ctx| {
-            let matrix = MatrixType::get(
-                ctx,
-                ident,
-                shape,
-                elem.to_type(ctx),
-                MatrixLayout::ColMajor,
-                MatrixScope::Plane,
-            );
-            fact(ctx, matrix)
-        })
+        CONTEXT
+            .try_with(|ctx| Self::asked_in(ctx, ident, shape, elem, &fact))
+            .unwrap_or_else(|_| Self::asked_in(&Context::default(), ident, shape, elem, &fact))
+    }
+
+    /// `fact` of operand `ident`, of `elem`, in a contraction of `shape`, asked in `ctx`.
+    fn asked_in<T>(
+        ctx: &Context,
+        ident: MatrixIdent,
+        shape: MatrixShape,
+        elem: ElemType,
+        fact: &impl Fn(&Context, TypedHandle<MatrixType>) -> T,
+    ) -> T {
+        let matrix = MatrixType::get(
+            ctx,
+            ident,
+            shape,
+            elem.to_type(ctx),
+            MatrixLayout::ColMajor,
+            MatrixScope::Plane,
+        );
+        fact(ctx, matrix)
     }
 }
 
