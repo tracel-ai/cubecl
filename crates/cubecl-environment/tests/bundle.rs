@@ -983,12 +983,9 @@ fn exporting_over_an_older_schema_bundle_replaces_it() {
 
     // Age the file: rewrite its schema version.
     {
-        use cubecl_environment::future::block_on;
-
-        let database =
-            block_on(turso::Builder::new_local(bundle_path.to_str().unwrap()).build()).unwrap();
-        let connection = database.connect().unwrap();
-        block_on(connection.execute("UPDATE meta SET v = '0' WHERE k = 'schema_version'", ()))
+        let connection = rusqlite::Connection::open(&bundle_path).unwrap();
+        connection
+            .execute("UPDATE meta SET v = '0' WHERE k = 'schema_version'", ())
             .unwrap();
     }
     assert!(matches!(

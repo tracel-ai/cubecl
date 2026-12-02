@@ -1,5 +1,4 @@
-//! `SQLite`, through rusqlite, under an environment's native files: the
-//! `rusqlite` feature.
+//! `SQLite`, through rusqlite, under an environment's native files.
 //!
 //! `SQLite` coordinates every process sharing a file through the file's own
 //! locks and its `-shm` index, which has no cap on the frames a log may hold:
