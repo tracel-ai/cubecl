@@ -170,10 +170,7 @@ impl<'a> BufferCreator<'a> {
         });
     }
 
-    /// Writes `data` into `handle`, in place. A `handle` of another device is not written:
-    /// it carries [`ServerError::ForeignHandle`] on its own device instead, and `data` is
-    /// dropped.
-    #[track_caller]
+    /// Writes `data` into `handle`, in place, as [`Client::write`] guarantees.
     pub fn write(&self, handle: &Handle, data: Bytes) {
         let stream_id = self.stream_id;
         let descriptor = flat_bytes(handle.to_binding(), data.len());

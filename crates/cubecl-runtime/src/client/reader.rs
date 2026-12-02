@@ -77,8 +77,8 @@ impl<'a> Reader<'a> {
             .expect("the read should succeed; `read_one_tensor_async` hands back its error")
     }
 
-    /// `source`, read on first access to the returned [`Bytes`]. That read answers
-    /// [`ServerError::ForeignHandle`] for a source of another device, as every read does.
+    /// `source`, read on first access to the returned [`Bytes`], as [`Client::read_lazy`]
+    /// guarantees.
     #[cfg(not(target_family = "wasm"))]
     pub fn read_lazy(&self, source: CopyDescriptor<Handle>) -> Bytes {
         LazyDeviceAllocationController::new(self.client.clone(), source).into_bytes()

@@ -324,7 +324,7 @@ impl<M: Marker> ServerCommunication for DummyServer<M> {
         Ok(())
     }
 
-    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError) {
+    fn fail_writes(&mut self, _stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
         self.taint(error, written.iter());
     }
 }

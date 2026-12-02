@@ -6,7 +6,7 @@ use super::{
     graph::Graph,
     launcher::Launcher,
     memory_reporter::MemoryReporter,
-    owner::OwnerRegistry,
+    owner::OwnerLoader,
     peer_binder::PeerBinder,
     profiler::{ProfileWindow, Profiler, WindowStart},
     reader::Reader,
@@ -46,8 +46,6 @@ use cubecl_zspace::Shape;
 ///
 /// # Assumptions
 ///
-/// - Every [`Handle`] or [`CopyDescriptor`] handed to it was made by a `Client` of this process,
-///   as every handle the runtime hands out is.
 /// - A call that returns no error is made while the device's service is open, before the
 ///   process exits.
 /// - The device handle runs work on a thread of its own, for the calls that run collectives
@@ -57,11 +55,11 @@ use cubecl_zspace::Shape;
 ///
 /// - Every clone reaches the same device.
 /// - A handle of another device is never read or written as this device's memory. A call that
-///   returns a [`ServerError`] answers it with [`ServerError::ForeignHandle`]. Work that would
-///   write memory, a [`write`](Self::write), a [`launch`](Self::launch) or a transfer, is not
-///   queued, and the memory it would have written carries `ForeignHandle` on the device that
-///   owns it, where the next read, [`check`](Self::check) or [`sync_buffers`](Self::sync_buffers)
-///   of it reports it. The collectives are the exception, each stating it.
+///   returns a [`ServerError`] answers it with [`ServerError::ForeignHandle`]. Any other call
+///   is refused, and the memory it would have written carries `ForeignHandle` on the device
+///   that owns it while a server runs there, where the next read, [`check`](Self::check) or
+///   [`sync_buffers`](Self::sync_buffers) of it reports it. The collectives are the exception,
+///   each stating it.
 /// - Work a call queues on a stream goes out on the stream [`set_stream`](Self::set_stream)
 ///   pinned the client to, or else on the calling thread's stream. A call that works on other
 ///   streams says so.
@@ -77,6 +75,8 @@ pub struct Client {
     device: DeviceHandle<dyn Server>,
     utilities: Arc<ServerUtilities>,
     stream_id: Option<StreamId>,
+    /// Loads the client of another device of the same runtime.
+    load_peer: fn(DeviceId) -> Client,
 }
 
 /// The state a `DeviceHandle` reaches, seen as the server it is. A client
@@ -118,12 +118,13 @@ impl Client {
     ) -> Result<Self, ServiceCreationError> {
         let utilities = Server::utilities(&server);
         let context = DeviceHandle::<S>::insert(device_id, server)?.seen_as(as_server::<S>);
-        OwnerRegistry::global().register(TypeId::of::<S>(), Self::load::<S>);
+        OwnerLoader::global().register(TypeId::of::<S>(), Self::running::<S>);
 
         Ok(Self {
             device: context,
             utilities,
             stream_id: None,
+            load_peer: Self::load::<S>,
         })
     }
 
@@ -138,17 +139,29 @@ impl Client {
     ///
     /// When a server of another type than `S` runs on `device_id`, which breaks the Assumption.
     pub fn load<S: ServerStorage>(device_id: DeviceId) -> Self {
-        let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>);
+        OwnerLoader::global().register(TypeId::of::<S>(), Self::running::<S>);
+        Self::reaching::<S>(DeviceHandle::<S>::new(device_id))
+    }
+
+    /// The client of `device_id` when a server of type `S` already runs there, without
+    /// starting one.
+    pub(crate) fn running<S: ServerStorage>(device_id: DeviceId) -> Option<Self> {
+        DeviceHandle::<S>::running(device_id).map(Self::reaching::<S>)
+    }
+
+    /// The client reaching the server `context` holds.
+    fn reaching<S: ServerStorage>(context: DeviceHandle<S>) -> Self {
+        let context = context.seen_as(as_server::<S>);
         let utilities = context
             .utilities()
             .downcast::<ServerUtilities>()
             .expect("a device's utilities should be the `ServerUtilities` its server made");
-        OwnerRegistry::global().register(TypeId::of::<S>(), Self::load::<S>);
 
         Self {
             device: context,
             utilities,
             stream_id: None,
+            load_peer: Self::load::<S>,
         }
     }
 
@@ -287,8 +300,7 @@ impl Client {
     ///   read is the data as it was at this call. A zero-copy host read keeps holding the source
     ///   until dropped or copied for mutation.
     ///
-    /// - A failed read, [`ServerError::ForeignHandle`] for a source of another device included,
-    ///   surfaces at the first access to the returned [`Bytes`]: as an
+    /// - A failed read surfaces at the first access to the returned [`Bytes`]: as an
     ///   [`AccessError::Read`](cubecl_common::bytes::AccessError::Read) where the access returns
     ///   one, and as a panic where it copies into a buffer of the caller's.
     #[cfg(not(target_family = "wasm"))]
@@ -426,13 +438,7 @@ impl Client {
     ///
     /// # Guarantees
     ///
-    /// A `handle` of another device is not written: it carries [`ServerError::ForeignHandle`] on
-    /// its own device, and `data` is dropped.
-    ///
-    /// # Panics
-    ///
-    /// When `handle` breaks the type's Assumption, made for a runtime never loaded here.
-    #[track_caller]
+    /// For a `handle` of another device, refused as the type guarantees, `data` is dropped.
     pub fn write(&self, handle: &Handle, data: Bytes) {
         BufferCreator::new(self).write(handle, data);
     }
@@ -599,8 +605,7 @@ impl Client {
     ///   devices, and it has a collective transport. Otherwise, and always across runtimes or
     ///   from imported host memory, they go through the host.
     /// - The returned handle holds the source's bytes, or carries the failure that kept them
-    ///   from it: the one the source carries, or [`ServerError::ForeignHandle`] for a `src` of
-    ///   another device, which is not read.
+    ///   from it: the one the source carries, or `ForeignHandle` for a refused `src`.
     #[track_caller]
     pub fn to_client(&mut self, src: Handle, dst_server: &Self) -> Handle {
         Transferrer::new(self, dst_server).transfer(src)
@@ -731,13 +736,14 @@ impl Client {
     ///
     /// # Guarantees
     ///
-    /// A source of another device than this client's is not sent: no send or recv is queued,
-    /// and the returned handle carries [`ServerError::ForeignHandle`].
+    /// A source of another device is refused before the Assumptions are checked: no send or
+    /// recv is queued, and the returned handle carries `ForeignHandle`.
     ///
     /// # Panics
     ///
-    /// Before anything is queued, when the runtime has no transport, when the source is
-    /// imported host memory, and when `dst_server` is not another device of this runtime.
+    /// Before anything is queued, for a source of this client's device, when the runtime has no
+    /// transport, when the source is imported host memory, and when `dst_server` is not another
+    /// device of this runtime.
     #[track_caller]
     pub fn to_client_tensor(
         &mut self,
@@ -760,14 +766,16 @@ impl Client {
     /// - A kernel with a `Peer` parameter reaches the device before the call returns.
     /// - A launch whose timing the device refuses still runs, untimed.
     /// - A launch with a buffer or a dynamic count of another device, which binds only through a
-    ///   `Peer` parameter, is queued nowhere: every buffer it declares written carries
-    ///   [`ServerError::ForeignHandle`] on its own device, as the outputs of a kernel that never
-    ///   compiled carry its failure. A launch the stream discards claims nothing.
+    ///   `Peer` parameter, is refused as the type guarantees. The memory it would have written is
+    ///   what it declares written, as for a kernel that never compiled: a binding it declares
+    ///   nothing about counts as written, its other device's inputs included, since naming a
+    ///   buffer that was only read fails loudly while missing one written hands back stale bytes.
+    ///   Its own outputs are claimed on the stream it was issued on. A launch the stream discards
+    ///   claims nothing.
     ///
     /// # Panics
     ///
-    /// When a peer binding breaks this call's Assumption, and when a buffer it declares written
-    /// breaks the type's, made for a runtime never loaded here.
+    /// When a peer binding breaks this call's Assumption.
     #[track_caller]
     pub fn launch(&self, kernel: Box<dyn CubeKernel>, count: CubeCount, bindings: KernelArguments) {
         unsafe { Launcher::new(self).launch(kernel, count, bindings) }
@@ -1204,6 +1212,11 @@ impl Client {
     /// The stream this client's work goes out on: the pinned one, else the calling thread's.
     pub(crate) fn stream_id(&self) -> StreamId {
         self.stream_id.unwrap_or_else(StreamId::current)
+    }
+
+    /// The client of `device_id`, of this client's runtime.
+    pub(crate) fn load_peer(&self, device_id: DeviceId) -> Client {
+        (self.load_peer)(device_id)
     }
 
     /// The stream its launches go out on, on its device's service: what a

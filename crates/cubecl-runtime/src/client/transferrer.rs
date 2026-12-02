@@ -28,9 +28,8 @@ impl<'a> Transferrer<'a> {
         Self { src, dst }
     }
 
-    /// `src` on the destination, by the route that can take it. A `src` of another device than
-    /// the source client's is not read: the destination carries
-    /// [`ServerError::ForeignHandle`] instead.
+    /// `src` on the destination, by the route that can take it, as [`Client::to_client`]
+    /// guarantees.
     #[track_caller]
     pub fn transfer(&self, src: Handle) -> Handle {
         if let Err(error) = local(self.src.service_id(), &src.to_binding()) {
@@ -40,20 +39,29 @@ impl<'a> Transferrer<'a> {
         let len = src.size_in_used() as usize;
         let descriptor = flat_bytes(src.binding(), len);
         match on_device {
-            true => self.transfer_on_device(descriptor),
+            true => self.send(descriptor),
             false => self.transfer_through_host(descriptor).memory,
         }
     }
 
-    /// The buffer `src_descriptor` describes, sent device to device. A source of another device
-    /// than the source client's is not sent: the destination carries
-    /// [`ServerError::ForeignHandle`] instead, and no send or recv is queued.
+    /// The buffer `src_descriptor` describes, sent device to device, as
+    /// [`Client::to_client_tensor`] guarantees. Locality is checked first, so a source of
+    /// another device is never sent whatever else it breaks.
     #[track_caller]
     pub fn transfer_on_device(&self, src_descriptor: CopyDescriptor) -> Handle {
-        self.expect_device_route(&src_descriptor);
         if let Err(error) = local(self.src.service_id(), &src_descriptor.handle) {
             return self.fail_destination(src_descriptor.handle.size_in_used(), error);
         }
+        self.send(src_descriptor)
+    }
+}
+
+impl Transferrer<'_> {
+    /// The buffer `src_descriptor` describes, of the source client's device, sent device to
+    /// device.
+    #[track_caller]
+    fn send(&self, src_descriptor: CopyDescriptor) -> Handle {
+        self.expect_device_route(&src_descriptor);
         let stream_id_src = self.src.stream_id();
         let stream_id_dst = self.dst.stream_id();
         let device_id_src = self.src.device().device_id();
@@ -104,9 +112,6 @@ impl<'a> Transferrer<'a> {
 
         handle
     }
-}
-
-impl Transferrer<'_> {
     /// Whether `src` goes device to device: the runtime has a transport, the clients share it
     /// on distinct devices, and the memory is the device's own rather than imported.
     fn goes_on_device(&self, src: &Handle) -> bool {
@@ -136,8 +141,8 @@ impl Transferrer<'_> {
     fn fail_destination(&self, bytes: u64, error: ServerError) -> Handle {
         let handle = Handle::new(self.dst.service_id(), self.dst.stream_id(), bytes);
         let written = handle.to_binding();
-        BufferCreator::new(self.dst).fill(handle.clone(), move |server, _| {
-            server.fail_writes(vec![written], error)
+        BufferCreator::new(self.dst).fill(handle.clone(), move |server, stream| {
+            server.fail_writes(stream, vec![written], error)
         });
         handle
     }
@@ -187,7 +192,7 @@ impl Transferrer<'_> {
         };
         creator.fill(base, move |server, stream_id_dst| match read {
             Ok(data) => server.write(vec![(dst_descriptor, only(data))], stream_id_dst),
-            Err(error) => server.fail_writes(vec![dst_descriptor.handle], error),
+            Err(error) => server.fail_writes(stream_id_dst, vec![dst_descriptor.handle], error),
         });
         layout
     }

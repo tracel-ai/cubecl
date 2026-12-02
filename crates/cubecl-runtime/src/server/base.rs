@@ -1498,24 +1498,40 @@ pub trait ServerCommunication {
         Err(ServerError::no_device_transport(Collective::PeerAccess))
     }
 
-    /// Work this server did not run was to write `written`, buffers of this
-    /// device, and failed with `error`: a kernel on another device, a host
+    /// Work this server did not run, issued on `stream`, was to write
+    /// `written` and failed with `error`: a kernel on another device, a host
     /// copy whose source could not be read, or work the client refused before
     /// it reached any server, such as a launch naming another device's memory.
     ///
-    /// Every implementation makes each of `written` fail on `error` at its
-    /// next read, check or sync, as a launch here that never ran would, and
-    /// orders the claim after the work already queued on the bindings'
-    /// stream. Required: a runtime that dropped the failure would hand back
-    /// the bytes that were there before as if written.
-    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError);
-
-    /// A kernel on another device enqueued the writes it makes to `written`,
-    /// buffers of this device: a failure they carried is released, as an
-    /// enqueued launch here would release it.
+    /// Required: a runtime that dropped the failure would hand back the bytes
+    /// that were there before as if written.
     ///
-    /// The default does nothing: a runtime without peer access never shares a
-    /// buffer, so no other device writes one.
+    /// # Assumptions
+    ///
+    /// Every binding of `written` is a buffer of this device.
+    ///
+    /// # Guarantees
+    ///
+    /// Every implementation claims `written` as a launch on `stream` that
+    /// never ran would: each binding fails on `error` at its next read, check
+    /// or sync, until something writes it again; the claim is ordered after
+    /// the work already queued on `stream` and on each binding's stream; and a
+    /// capture or a profile open on `stream` hears the failure.
+    fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError);
+
+    /// A kernel on another device enqueued the writes it makes to `written`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every binding of `written` is a buffer of this device, shared with the
+    /// device whose kernel writes it.
+    ///
+    /// # Guarantees
+    ///
+    /// Every implementation releases a failure `written` carried, as an
+    /// enqueued launch here would. The default does nothing, which is that
+    /// release for a runtime without peer access: it never shares a buffer, so
+    /// no other device writes one.
     #[allow(unused_variables)]
     fn peer_enqueued(&mut self, written: Vec<BufferBinding>) {}
 }

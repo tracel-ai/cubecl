@@ -859,10 +859,8 @@ impl Server for CpuServer {
 }
 
 impl ServerCommunication for CpuServer {
-    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError) {
-        if let Some(stream) = written.first().map(|binding| binding.stream) {
-            failed_writing(self, stream, written, error);
-        }
+    fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
+        failed_writing(self, stream, written, error);
     }
 }
 
