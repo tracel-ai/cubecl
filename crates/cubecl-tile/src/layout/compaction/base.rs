@@ -8,15 +8,32 @@ use crate::{Dimension, DimensionTerm, Divisor, Offset, PhysicalAxisMap, Projecti
 
 /// The compacted stage of a [`Projection`]: per physical axis, its cell count and source step,
 /// plus the projection addressing it.
+///
+/// # Assumptions
+///
+/// The projection it compacts reads forward along every axis, is not flattened, and is valid at
+/// the width it is compacted for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Compaction {
-    steps: SmallVec<[usize; MAX_RANK]>,
-    extents: SmallVec<[usize; MAX_RANK]>,
+    axes: StageAxes,
     projection: Projection,
+}
+
+/// The physical axes of a compacted stage: each one's cell count and source step.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct StageAxes {
+    /// The step per physical axis: a Position Usage by axis.
+    pub steps: SmallVec<[usize; MAX_RANK]>,
+    /// The cell count per physical axis, in elements: a Position Usage by axis.
+    pub extents: SmallVec<[usize; MAX_RANK]>,
 }
 
 impl Compaction {
     /// Compact `projection`'s window over the sub-tile whose extents `extent_of` gives.
+    ///
+    /// # Panics
+    ///
+    /// Where `projection` breaks the type's Assumption.
     pub fn new(
         projection: &Projection,
         vector_size: usize,
@@ -37,12 +54,13 @@ impl Compaction {
             let axis_map = projection.physical_axis(pa);
             // At offset 0 on the stage, a static divisor may reduce even under a Dynamic offset.
             let scaled: Vec<(Dimension, Scale)> = axis_map
-                .terms()
+                .as_stated()
+                .terms
                 .iter()
                 .map(|t| (t.dimension, t.scale))
                 .collect();
-            let stage_map = PhysicalAxisMap::scaled(&scaled).over(axis_map.divisor());
-            let (extent, step, map) = if stage_map.is_rational() {
+            let stage_map = PhysicalAxisMap::scaled(&scaled).over(axis_map.as_stated().divisor);
+            let (extent, step, map) = if stage_map.as_stated().is_rational() {
                 rational_axis(axis_map, stage_map, &extent_of)
             } else {
                 integral_axis(&stage_map, &extent_of)
@@ -59,8 +77,7 @@ impl Compaction {
         }
 
         Compaction {
-            steps,
-            extents,
+            axes: StageAxes { steps, extents },
             projection,
         }
     }
@@ -72,28 +89,52 @@ impl Compaction {
 
     /// The step per physical axis: stage coordinate times step is the source coordinate.
     pub fn steps(&self) -> &[usize] {
-        &self.steps
+        &self.axes.steps
     }
 
     /// The cell count per physical axis, in elements.
     pub fn extents(&self) -> &[usize] {
-        &self.extents
+        &self.axes.extents
     }
 
-    /// How many cells the stage allocates, in lines.
-    pub fn cells(&self, vector_size: usize) -> usize {
-        self.line_extents(vector_size).iter().product()
+    /// How many cells the stage allocates, in lines of `vector_size` values.
+    ///
+    /// # Assumptions
+    ///
+    /// The window has at least one physical axis, and its innermost is ungathered, stepping by
+    /// one: it is read in lines.
+    ///
+    /// # Panics
+    ///
+    /// Where the window has no physical axis, or its innermost axis is gathered, breaking that
+    /// Assumption.
+    pub fn cells_in_lines_of(&self, vector_size: usize) -> usize {
+        self.axes.cells_in_lines_of(vector_size)
     }
 }
 
 impl Compaction {
     /// Whether the window has no holes, so a fill reads the source box straight through.
     pub(crate) fn is_dense(&self) -> bool {
-        self.steps.iter().all(|&g| g == 1)
+        self.axes.is_dense()
     }
 
     /// [`extents`](Compaction::extents) with the innermost in `vector_size`-wide lines.
     pub(crate) fn line_extents(&self, vector_size: usize) -> Vec<usize> {
+        self.axes.line_extents(vector_size)
+    }
+}
+
+impl StageAxes {
+    fn cells_in_lines_of(&self, vector_size: usize) -> usize {
+        self.line_extents(vector_size).iter().product()
+    }
+
+    fn is_dense(&self) -> bool {
+        self.steps.iter().all(|&g| g == 1)
+    }
+
+    fn line_extents(&self, vector_size: usize) -> Vec<usize> {
         let last = self.extents.len() - 1;
         assert!(
             self.steps[last] == 1,
@@ -115,8 +156,8 @@ fn rational_axis(
     stage_map: PhysicalAxisMap,
     extent_of: &impl Fn(Dimension) -> usize,
 ) -> (usize, usize, PhysicalAxisMap) {
-    let terms = stage_map.terms();
-    let d = stage_map.divisor().bound();
+    let terms = stage_map.as_stated().terms;
+    let d = stage_map.as_stated().divisor.bound();
     let moving: Vec<_> = terms
         .iter()
         .filter(|t| extent_of(t.dimension) > 1)
@@ -146,12 +187,12 @@ fn starts_on_cells(
     moving: &[&DimensionTerm],
     extent_of: &impl Fn(Dimension) -> usize,
 ) -> bool {
-    let d = stage_map.divisor().bound();
+    let d = stage_map.as_stated().divisor.bound();
     match moving {
         [term] => {
             term.scale.bound() == 1
                 && shifted_by_cells(stage_map, extent_of)
-                && matches!(stage_map.divisor(), Divisor::Static(_))
+                && matches!(stage_map.as_stated().divisor, Divisor::Static(_))
                 && extent_of(term.dimension).is_multiple_of(d)
                 && axis_map.offset() == Offset::Static(0)
         }
@@ -162,9 +203,10 @@ fn starts_on_cells(
 /// Whether `stage_map` shifts by whole cells alone: every term along a dimension of one value has
 /// a static coefficient its divisor's bound divides.
 fn shifted_by_cells(stage_map: &PhysicalAxisMap, extent_of: &impl Fn(Dimension) -> usize) -> bool {
-    let d = stage_map.divisor().bound();
+    let d = stage_map.as_stated().divisor.bound();
     stage_map
-        .terms()
+        .as_stated()
+        .terms
         .iter()
         .filter(|t| extent_of(t.dimension) == 1)
         .all(|t| match t.scale {
@@ -179,7 +221,7 @@ fn integral_axis(
     stage_map: &PhysicalAxisMap,
     extent_of: &impl Fn(Dimension) -> usize,
 ) -> (usize, usize, PhysicalAxisMap) {
-    let terms = stage_map.terms();
+    let terms = stage_map.as_stated().terms;
     // Only moving terms constrain the step; a moving Dynamic coefficient forces step 1.
     let step = terms
         .iter()
@@ -260,7 +302,7 @@ mod tests {
         let c = Compaction::new(&conv(1, 1), 4, extents(8, 3, 16));
         assert!(c.is_dense());
         assert_eq!(c.extents(), &[10, 16]);
-        assert_eq!(c.cells(4), 10 * 4);
+        assert_eq!(c.cells_in_lines_of(4), 10 * 4);
     }
 
     #[test]
@@ -389,7 +431,12 @@ mod tests {
             Compaction::new(&conv(2, 1), 4, extents(8, 3, 16)).extents(),
             c.extents()
         );
-        assert!(c.projection().physical_axis(0).has_dynamic_scale());
+        assert!(
+            c.projection()
+                .physical_axis(0)
+                .as_stated()
+                .has_dynamic_scale()
+        );
         assert_eq!(c.projection().dynamic_scale_index(0, 0), Some(0));
     }
 
@@ -439,7 +486,7 @@ mod tests {
         assert!(c.is_dense());
         assert_eq!(c.steps(), &[1, 1]);
         assert_eq!(c.extents(), &[8, 16]);
-        assert!(c.projection().physical_axis(0).is_rational());
+        assert!(c.projection().physical_axis(0).as_stated().is_rational());
         assert_eq!(c.projection().divisor(0), Divisor::Static(3));
     }
 
@@ -511,7 +558,7 @@ mod tests {
                     PhysicalAxisMap::of(CI),
                 ],
             );
-            if exact.physical_axis(0).is_rational() {
+            if exact.physical_axis(0).as_stated().is_rational() {
                 assert!(Compaction::new(&exact, 4, extents(8, 3, 16)).extents()[0] <= box_extent);
             }
         }

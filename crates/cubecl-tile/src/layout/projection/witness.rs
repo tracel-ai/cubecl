@@ -14,7 +14,11 @@ impl Witness {
             return None;
         }
         match projection.carriers(dimension)[..] {
-            [pa] if projection.physical_axis(pa).is_identity(dimension) => {
+            [pa] if projection
+                .physical_axis(pa)
+                .as_stated()
+                .is_identity(dimension) =>
+            {
                 Some(Witness { axis: pa })
             }
             _ => None,

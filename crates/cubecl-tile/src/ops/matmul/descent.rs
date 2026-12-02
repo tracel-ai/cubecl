@@ -105,8 +105,7 @@ impl Descent {
 fn walks_contraction(level: &Level, acc: &Placement, operands: &Space) -> bool {
     level
         .dimensions()
-        .iter()
-        .any(|&dimension| operands.contains(dimension) && !acc.space.contains(dimension))
+        .any(|dimension| operands.contains(dimension) && !acc.space.contains(dimension))
 }
 
 /// Whether one fragment of `fragment` takes factors of `element` deeper than its instruction
@@ -133,8 +132,7 @@ fn steps_contraction_only(acc: &Placement) -> bool {
     acc.below().first().is_some_and(|level| {
         level
             .dimensions()
-            .iter()
-            .all(|&dimension| !acc.space.contains(dimension))
+            .all(|dimension| !acc.space.contains(dimension))
     })
 }
 

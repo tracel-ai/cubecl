@@ -1,4 +1,7 @@
-use cubecl_ir::{ElemType, features::Features};
+use cubecl_ir::{
+    ElemType,
+    features::{Features, MmaConfig},
+};
 
 /// The matrix instruction a [`ComputeCmma`](super::ThroughputMode::ComputeCmma) probe times.
 #[derive(Eq, PartialEq, Clone, Hash, Debug, Copy)]
@@ -46,13 +49,19 @@ impl CmmaDims {
             .iter()
             .chain(features.matmul.mma.iter())
             .filter(|it| it.a_type == lhs && it.b_type == rhs && it.cd_type == acc)
-            .map(|it| CmmaDims {
-                m: it.m as usize,
-                n: it.n as usize,
-                k: it.k as usize,
-            })
+            .map(CmmaDims::from)
             .filter(|dims| dims.fits_within(&bound))
             .max_by_key(CmmaDims::num_elems)
+    }
+}
+
+impl From<&MmaConfig> for CmmaDims {
+    fn from(config: &MmaConfig) -> Self {
+        Self {
+            m: config.m as usize,
+            n: config.n as usize,
+            k: config.k as usize,
+        }
     }
 }
 

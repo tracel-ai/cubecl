@@ -30,7 +30,7 @@ impl GridShape {
             shape: MmaShape::new(
                 dimensions.rows(&leaf),
                 dimensions.cols(&leaf),
-                lhs_leaf.contracted_extent(&place.space),
+                lhs_leaf.shape().contracted_extent(place.space.shape()),
             ),
         }
     }
@@ -119,7 +119,7 @@ fn level_planes(level: &Level, handed: &Space) -> usize {
     level
         .plane_order()
         .map(|order| order.planes_per_cube())
-        .or_else(|| level.unit_cube().map(|cube| cube.planes))
+        .or_else(|| level.unit_cube().map(|cube| cube.plane_count))
         .unwrap_or_else(|| distributing_planes(level, handed))
 }
 
@@ -139,7 +139,6 @@ fn distributing_planes(level: &Level, handed: &Space) -> usize {
 fn distributed_instances(level: &Level, handed: &Space) -> usize {
     level
         .dimensions()
-        .into_iter()
         .filter(|&dimension| level.distributes(dimension))
         .map(|dimension| {
             level.instances_along(handed, dimension).unwrap_or_else(|| {
@@ -505,7 +504,7 @@ pub fn register_accumulator<EA: Numeric>(
     // The block's lines are the rhs's loads, or, where the rhs runs along the contraction, one
     // column's run of a load summed into a cell.
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.run_length());
+    let rw = comptime!(rhs_load.as_stated().run_length());
     let aw = out.vector_size();
     let contracted_per_step = comptime!(memory::contracted_per_step(
         &lhs.placement().space,
@@ -572,14 +571,14 @@ fn rows_along(place: &Placement, rows: &Space, cols: &Space) -> Placement {
 /// walk, which the kernel never states. The leaf contracts one dimension there.
 fn walk_contraction(place: &Placement, lhs: &Space, depth: usize) -> Placement {
     let lhs_leaf = lhs.leaf(place.below());
-    if lhs_leaf.contracted_extent(&place.space) == depth {
+    if lhs_leaf.shape().contracted_extent(place.space.shape()) == depth {
         return place.clone();
     }
     // A dimension the leaf holds one of, as a batch the operand carries and the output does not, is
     // contracted in one step: only the dimension the walk steps through is named.
     let contracted: Vec<Dimension> = lhs_leaf
-        .difference(&place.space)
-        .into_iter()
+        .shape()
+        .difference(place.space.shape())
         .filter(|&dimension| lhs_leaf.extent(dimension) > 1)
         .collect();
     let [dimension] = contracted.as_slice() else {
@@ -667,7 +666,10 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
     comptime!(assert!(
         matches!(instruction, Instruction::Mma { .. })
             && rows == m
-            && leaf.contracted_extent(&sum.placement().space) == k,
+            && leaf
+                .shape()
+                .contracted_extent(sum.placement().space.shape())
+                == k,
         "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
          contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
     ));

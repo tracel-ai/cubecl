@@ -151,7 +151,7 @@ impl Case {
             Form::Static,
         );
         let storage = StageStorage::Tiled {
-            block: launcher.partitioning().leaf().extents(),
+            block: launcher.partitioning().leaf().extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         };
@@ -375,7 +375,7 @@ impl Flattened {
             Form::Static,
         );
         let storage = StageStorage::Tiled {
-            block: launcher.partitioning().leaf().extents(),
+            block: launcher.partitioning().leaf().extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         };

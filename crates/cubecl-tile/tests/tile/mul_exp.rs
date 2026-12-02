@@ -64,7 +64,7 @@ fn by_units(
     let bias =
         Procedural::new::<f32, Decay>(comptime!(space.space().subspace(&[Q, S])), Decay { rate })
             .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u) = (query.at(&unit), key.at(&unit));

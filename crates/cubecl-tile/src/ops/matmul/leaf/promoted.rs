@@ -20,7 +20,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     register_line_width(this.vector_size());
     // A load stored across several columns reads as their runs along the contraction.
     let rhs_load = rhs.vector_tile();
-    let vw = comptime!(rhs_load.run_length());
+    let vw = comptime!(rhs_load.as_stated().run_length());
     let lw = lhs.vector_size();
     let contracted_per_step = comptime!(this.contracted_per_step());
     // A packed rhs is served at its packing factor, so this checks the block was opened by it:
@@ -57,7 +57,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &lhs.placement().space,
         &rhs.placement().space
     ]));
-    let kc = operands.contracted_extent(out);
+    let kc = operands.shape().contracted_extent(out.shape());
     let (mr, nr) = comptime!((this.mr(), this.nr()));
 
     // Read the column edge off the operands so a split column group stays one edge.
@@ -76,7 +76,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     let config = comptime!(this.config());
     // The scalars the block holds: a line a cell, one value where a cell sums a run, a run's
     // partials where it keeps them.
-    let unroll = comptime!(mr * nr * this.vector_size() <= config.budget);
+    let unroll = comptime!(mr * nr * this.vector_size() <= config.budget_register_count);
     let component_fanout = config.component_fanout;
 
     // Every value this block reads is read under its factor, so an `e2m1` operand is read
@@ -165,7 +165,7 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
     let kc = comptime!(lhs.nr() * lw);
     // A block over budget walks its columns at runtime: unrolled, every cell's read and step
     // is spelled out once per step of the contraction.
-    let unroll = comptime!(mr * nr * this.vector_size() <= this.config().budget);
+    let unroll = comptime!(mr * nr * this.vector_size() <= this.config().budget_register_count);
     let data = this.lines_mut::<T>();
     let rhs_dimensions = comptime!(
         MatrixDimensions::new(&rhs.placement().space, kc, nr * vw)

@@ -58,7 +58,7 @@ impl StagePlan {
         let commits = Rendezvous::commits(&deliveries);
         let fences = Rendezvous::fences(&deliveries);
         // A barrier slot arrives `full` once per fill, so fixing one operand would break parity.
-        let can_fix_invariants = op_space.is_static() && sync != Rendezvous::Barrier;
+        let can_fix_invariants = op_space.shape().is_static() && sync != Rendezvous::Barrier;
         let refills = operands
             .iter()
             .map(|op| match op {

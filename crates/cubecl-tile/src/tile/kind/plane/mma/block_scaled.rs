@@ -58,7 +58,12 @@ pub fn block_scaled_definition<CD: Numeric>(
     #[comptime] shape: MmaShape,
 ) -> MmaDefinition<LhsCodes, RhsCodes, CD> {
     let MmaShape { m, n, k } = shape;
-    MmaDefinition::<LhsCodes, RhsCodes, CD>::new_scaled::<BlockScale>(m, n, k, k / form.block)
+    MmaDefinition::<LhsCodes, RhsCodes, CD>::new_scaled::<BlockScale>(
+        m,
+        n,
+        k,
+        k / form.block_value_count,
+    )
 }
 
 /// Refuses `src`, loaded into a fragment of `T` in role `ident`, as an operand of the device's
@@ -118,7 +123,7 @@ fn refuse_unless_block_scaled<T: Numeric>(
             Packing::Plain | Packing::Words { .. } => None,
         };
         let scale_field = Field::of_float(form.scales);
-        let step_scales = k / form.block;
+        let step_scales = k / form.block_value_count;
         // Each refusal, in the order they are checked: the first that holds is the one named.
         let refusals: [Refusal<'_>; 10] = [
             (&|| !offered, &|| {
@@ -158,8 +163,11 @@ fn refuse_unless_block_scaled<T: Numeric>(
                      one; take the coarser ones out for the sum (`Tile::factor`)"
                 )
             }),
-            (&|| !k.is_multiple_of(form.block), &|| {
-                format!("a depth of {k} is not whole blocks of {}", form.block)
+            (&|| !k.is_multiple_of(form.block_value_count), &|| {
+                format!(
+                    "a depth of {k} is not whole blocks of {}",
+                    form.block_value_count
+                )
             }),
             (
                 &|| word_field.is_some_and(|field| field != scale_field),
@@ -385,8 +393,8 @@ fn load_block_scales<NS: Size>(
             served,
             space,
             dimensions,
-            k / form.block,
-            form.block,
+            k / form.block_value_count,
+            form.block_value_count,
         )
     };
 }

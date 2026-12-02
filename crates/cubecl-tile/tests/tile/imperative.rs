@@ -16,7 +16,7 @@ const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
 /// The software instruction the leaf runs: a 16-cell budget, no edge split, no unit fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c = a · b` over a K walk whose blocks of `a` and `b` are double-buffered in shared memory,
 /// the leaf running the software instruction on the block's final tiles.

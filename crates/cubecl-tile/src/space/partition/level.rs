@@ -15,6 +15,8 @@ pub const COPIED_LINE_DIMENSION: Dimension = Dimension(0);
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Level {
     coverage: Coverage,
+    /// How the level cuts each dimension it names: a Keyed Usage by dimension, and an Arrival
+    /// Usage for the order it named them in.
     cuts: DimensionMap<Cut>,
     /// Dimensions a cube level hands one tile of, riding the grid's `Z`
     /// ([`batching`](Level::batching)): asked whether it holds a dimension, and
@@ -79,10 +81,10 @@ impl Level {
     }
 
     /// The dimensions this level names, in the order it named them.
-    pub fn dimensions(&self) -> Vec<Dimension> {
-        (0..self.cuts.len())
-            .map(|i| self.cuts.dimension_at(i))
-            .collect()
+    pub fn dimensions(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
+        self.cuts.dimensions()
     }
 
     /// The tile this level steps `dimension` in, where it names it.
@@ -111,6 +113,10 @@ impl Level {
     }
 
     /// The space one region of this level covers.
+    ///
+    /// # Assumptions
+    ///
+    /// `space` holds every dimension this level names.
     pub fn child(&self, space: &Space) -> Space {
         Space::from_extents(
             &space
@@ -475,11 +481,7 @@ impl Level {
             !self.cuts.contains(dimension),
             "Level: {dimension:?} is named twice; a level states each of its dimensions once"
         );
-        let mut cuts: Vec<_> = self
-            .dimensions()
-            .into_iter()
-            .map(|a| (a, self.cuts.get(a)))
-            .collect();
+        let mut cuts: Vec<_> = self.dimensions().map(|a| (a, self.cuts.get(a))).collect();
         cuts.push((dimension, cut));
         self.cuts = DimensionMap::new(&cuts);
     }
@@ -526,18 +528,23 @@ impl Level {
         let cube_axes = [CubeAxis::X, CubeAxis::Y, CubeAxis::Z];
         let position = self
             .dimensions()
-            .into_iter()
             .filter(|a| !self.batches.contains(a))
             .position(|a| a == dimension)
-            .expect("the dimension is named and not a batch");
+            .expect("the dimension should be named and not a batch");
         Some(cube_axes[position])
+    }
+
+    /// The grid axes this level's dimensions ride, none off a cube level.
+    pub(crate) fn cube_axes(&self) -> impl Iterator<Item = CubeAxis> + '_ {
+        self.dimensions()
+            .filter_map(|dimension| self.cube_axis(dimension))
     }
 
     /// The extent one region of this level covers along `dimension` of `space`.
     pub(crate) fn extent_in(&self, space: &Space, dimension: Dimension) -> Extent {
         match self.tile(dimension) {
             Some(tile) => Extent::Static(tile),
-            None => space.extent_raw(dimension),
+            None => space.shape().extent_raw(dimension),
         }
     }
 
@@ -569,7 +576,10 @@ impl Level {
     pub(crate) fn tiles_const(&self, space: &Space, dimension: Dimension) -> Option<usize> {
         match self.count(dimension) {
             None => Some(1),
-            Some(count) => count.tiles_const(space.extent_raw(dimension), self.cut(dimension).tile),
+            Some(count) => count.tiles_const(
+                space.shape().extent_raw(dimension),
+                self.cut(dimension).tile,
+            ),
         }
     }
 

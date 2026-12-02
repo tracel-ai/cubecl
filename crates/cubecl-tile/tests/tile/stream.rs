@@ -253,7 +253,7 @@ const KK: Dimension = Dimension(4);
 const BB: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// One step of the contraction into `acc`'s cell at `region`.
 #[cube]

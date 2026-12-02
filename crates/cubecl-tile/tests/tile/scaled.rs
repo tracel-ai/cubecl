@@ -47,7 +47,7 @@ const KB: Dimension = Dimension(2);
 const KI: Dimension = Dimension(3);
 
 /// The register block the contractions here run under, but for the wide-lhs one.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c = (a ⊗ s) · b`, with `s` at whatever granularity its own projection states.
 #[cube(launch)]
@@ -1805,14 +1805,14 @@ fn wide_lhs_scaled_matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_r = c.at(&region).accumulating(
-            comptime!(SoftwareMatmul::new(64).component_fanout()),
+            comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
             Semiring::SumProd,
         );
         match side {
             Scaled::Lhs => c_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
             Scaled::Rhs => c_r
                 .accumulating(
-                    comptime!(SoftwareMatmul::new(64).component_fanout()),
+                    comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
                     Semiring::SumProd,
                 )
                 .mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),

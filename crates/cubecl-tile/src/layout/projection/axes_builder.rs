@@ -59,20 +59,23 @@ impl AxesBuilder {
             }
         };
         for map in outer {
-            for term in map.terms() {
+            for term in map.as_stated().terms {
                 mention(term.dimension, &mut dimensions);
             }
         }
         for &dimension in &self.spanning {
             assert!(
-                !self.physical.iter().any(|map| map.addresses(dimension)),
+                !self
+                    .physical
+                    .iter()
+                    .any(|map| map.as_stated().addresses(dimension)),
                 "Projection::axes: {dimension:?} is stated as spanning (addressed by no axis) but an axis \
                  addresses it"
             );
             mention(dimension, &mut dimensions);
         }
         // Last, so the line runs along it; a storage-tiled dimension keeps its earlier position.
-        for term in innermost.terms() {
+        for term in innermost.as_stated().terms {
             mention(term.dimension, &mut dimensions);
         }
         Projection::new(&dimensions, &self.physical)
@@ -144,7 +147,8 @@ impl From<StencilAxis> for PhysicalAxisMap {
     fn from(window: StencilAxis) -> Self {
         let map = PhysicalAxisMap::affine(&window.coefficients).shifted(-(window.pad as isize));
         debug_assert!(
-            window.coefficients.len() == 1 || map.composition() == Composition::Overlapping,
+            window.coefficients.len() == 1
+                || map.as_stated().composition == Composition::Overlapping,
             "a window over several dimensions takes the overlapping reading"
         );
         map

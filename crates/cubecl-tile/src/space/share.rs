@@ -81,7 +81,7 @@ impl UnitShare {
     fn unit_bits(level: &Level, spanned: &Space) -> Option<(usize, usize)> {
         // Innermost first, so `weight` is the dimension's stride in the unit index.
         let (mut weight, mut unit_bits) = (1usize, 0usize);
-        for dimension in level.dimensions().into_iter().rev() {
+        for dimension in level.dimensions().rev() {
             let plane_units = UnitShare::plane_units(level, spanned, dimension)?;
             if !spanned.contains(dimension) {
                 unit_bits |= (plane_units - 1) * weight;
@@ -114,7 +114,7 @@ impl UnitShare {
     fn units_stated(count: Count, dimension: Dimension) -> usize {
         let plane_units = count
             .stated()
-            .expect("Level::new: a units level carries stated counts");
+            .expect("Level::new: a units level should carry stated counts");
         assert!(
             plane_units.is_power_of_two(),
             "UnitShare: {dimension:?} rides {plane_units} units, which is not a power of two, so its \
@@ -139,7 +139,12 @@ pub enum SplitShare {
 
 impl SplitShare {
     /// What one instance of an operand spanning `spanned` holds after `level` is distributed over
-    /// `space`. `space` must be the level's whole space, not the operand's projection.
+    /// `space`.
+    ///
+    /// # Assumptions
+    ///
+    /// `space` is the level's whole space, not the operand's projection, and `spanned` is a
+    /// subspace of it.
     pub fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
         match level.coverage() {
             Coverage::Walk => SplitShare::Whole,
@@ -199,8 +204,7 @@ impl SplitShare {
         match level.shared_by() {
             Some(_) => level
                 .dimensions()
-                .iter()
-                .any(|dimension| !spanned.contains(*dimension)),
+                .any(|dimension| !spanned.contains(dimension)),
             None => level.dimensions().into_iter().any(|dimension: Dimension| {
                 !spanned.contains(dimension) && level.instances_along(space, dimension) != Some(1)
             }),
@@ -309,8 +313,8 @@ mod tests {
             .launch_units(
                 &[M, K],
                 UnitCube {
-                    plane_width: 32,
-                    planes: 1,
+                    plane_unit_count: 32,
+                    plane_count: 1,
                 },
             )
             .level();

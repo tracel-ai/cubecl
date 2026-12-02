@@ -35,7 +35,8 @@ impl Bound {
     ///
     /// Where its Assumption is broken.
     pub fn arg(self) -> TileTensorLaunch {
-        launch_arg(self)
+        let width = self.bound_width();
+        self.values.into_launch(width, self.spec)
     }
 
     /// This operand read through `table` under `indexing`, as
@@ -73,7 +74,7 @@ impl Bound {
     ///
     /// Where its Assumption is broken.
     pub fn tensor(self) -> TensorArg {
-        tensor_arg(self)
+        self.values.into_tensor()
     }
 
     /// The comptime spec the kernel compiles this operand with.
@@ -110,12 +111,32 @@ impl Bound {
     ///
     /// For an operand a table places, or where `boundaries` holds a count other than its
     /// coordinate rank.
-    pub fn with_boundaries(self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
-        added_boundaries(self, boundaries)
+    pub fn with_boundaries(mut self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
+        assert!(
+            !self.values.is_indexed(),
+            "Bound::with_boundaries: the spec should not change once a table places the operand"
+        );
+        let rank = self.spec.projection().coordinate_rank();
+        assert!(
+            boundaries.len() == rank,
+            "Bound::with_boundaries: {} modes stated but the operand has {rank} coordinate dimensions",
+            boundaries.len()
+        );
+        let merged = self
+            .spec
+            .edges()
+            .with_stated(boundaries, self.vector_size)?;
+        self.spec = self.spec.with_modes(&merged);
+        self.spec.servable()?;
+        Ok(self)
     }
 
-    /// The width the binding is declared at, narrower than `vector_size` when packed: a packed
-    /// binding served fewer values a line than a word holds is still read a whole word at a time.
+    /// The width the binding is declared at, narrower than `vector_size` when packed.
+    ///
+    /// # Guarantees
+    ///
+    /// At least one: a packed binding served fewer values a line than a word holds is still read
+    /// a whole word at a time.
     pub fn bound_width(&self) -> usize {
         self.spec.packing().physical(self.vector_size).max(1)
     }
@@ -170,72 +191,50 @@ impl Bound {
     pub(crate) fn into_unbound(self, geometry: Geometry) -> Unbound {
         Unbound {
             spec: self.spec,
-            vector_size: self.vector_size,
+            vector_value_count: self.vector_size,
             geometry,
         }
     }
 }
 
-/// [`Bound::tensor`].
-fn tensor_arg(this: Bound) -> TensorArg {
-    match this.values {
-        BoundValues::Tensor(tensor, _) => tensor,
-        BoundValues::Indexed(_) => {
-            panic!("Bound::tensor: a table should not place an operand read as a bare tensor")
-        }
-        BoundValues::Geometry => {
-            panic!("Bound::tensor: the operand should hold a tensor, not geometry alone")
+impl BoundValues {
+    /// The tensor these values read.
+    ///
+    /// # Assumptions
+    ///
+    /// They are a tensor no table places.
+    fn into_tensor(self) -> TensorArg {
+        match self {
+            BoundValues::Tensor(tensor, _) => tensor,
+            BoundValues::Indexed(_) => {
+                panic!("Bound::tensor: a table should not place an operand read as a bare tensor")
+            }
+            BoundValues::Geometry => {
+                panic!("Bound::tensor: the operand should hold a tensor, not geometry alone")
+            }
         }
     }
-}
 
-/// [`Bound::arg`].
-fn launch_arg(this: Bound) -> TileTensorLaunch {
-    let width = this.bound_width();
-    match this.values {
-        BoundValues::Tensor(tensor, element) => {
-            TileTensorLaunch::new(tensor, element, width, this.spec)
-        }
-        BoundValues::Indexed(launch) => launch,
-        BoundValues::Geometry => {
-            panic!("Bound::arg: the operand should hold a tensor, not geometry alone")
+    /// The kernel's launch argument reading these values bound `width` values a line under
+    /// `spec`: the launch a table places them through as it is.
+    ///
+    /// # Assumptions
+    ///
+    /// They hold a tensor.
+    fn into_launch(self, width: usize, spec: TileSpec) -> TileTensorLaunch {
+        match self {
+            BoundValues::Tensor(tensor, element) => {
+                TileTensorLaunch::new(tensor, element, width, spec)
+            }
+            BoundValues::Indexed(launch) => launch,
+            BoundValues::Geometry => {
+                panic!("Bound::arg: the operand should hold a tensor, not geometry alone")
+            }
         }
     }
-}
 
-/// [`Bound::with_boundaries`].
-fn added_boundaries(mut bound: Bound, boundaries: &[Option<Boundary>]) -> Result<Bound, Decline> {
-    assert!(
-        !matches!(bound.values, BoundValues::Indexed(_)),
-        "Bound::with_boundaries: the spec should not change once a table places the operand"
-    );
-    let rank = bound.spec.projection().coordinate_rank();
-    assert!(
-        boundaries.len() == rank,
-        "Bound::with_boundaries: {} modes stated but the operand has {rank} coordinate dimensions",
-        boundaries.len()
-    );
-    let kept = bound.spec.boundary_modes();
-    let kept_at = |pa: usize| kept.get(pa).copied().flatten();
-    let merged: Vec<Option<Boundary>> = boundaries
-        .iter()
-        .enumerate()
-        .map(|(pa, &stated)| stated.or(kept_at(pa)))
-        .collect();
-    // A line of the innermost dimension is checked whole only where it masks: a check added
-    // there, or one turned into a clamp, could cut a line.
-    let innermost = rank.saturating_sub(1);
-    let (was, now) = (kept_at(innermost), merged.last().copied().flatten());
-    let cuts_a_line = match (was, now) {
-        (None, Some(_)) => true,
-        (Some(before), Some(after)) => before.masks() && !after.masks(),
-        (_, None) => false,
-    };
-    if bound.vector_size > 1 && cuts_a_line {
-        return Err(Decline::UncheckableVectorEdge);
+    /// Whether a table places these values, whose launch then already holds their spec.
+    fn is_indexed(&self) -> bool {
+        matches!(self, BoundValues::Indexed(_))
     }
-    let spec = bound.spec.with_modes(&merged);
-    spec.servable()?;
-    bound.spec = spec;
-    Ok(bound)
 }
