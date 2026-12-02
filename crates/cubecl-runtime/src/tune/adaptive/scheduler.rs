@@ -755,7 +755,8 @@ const MIN_SURVIVOR_COUNT: usize = 2;
 /// Compile the kernels of `candidates` in one batch, on as many threads as compile at once,
 /// rather than each inside its own warmup, one after another.
 ///
-/// Each runs once on this stream with its launches discarded, which queues the kernels they reach
+/// Each runs once on this stream with its launches discarded inside a candidate gathering, which
+/// queues the kernels they reach under every process mode
 /// ([`LaunchMode::Queue`](crate::execution::LaunchMode::Queue)); the queue then compiles together.
 /// Only this stream discards, so another thread's launches still run. A candidate that rejects
 /// the problem or panics keeps its error, as its warmup would have reported it: it is never a

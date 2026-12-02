@@ -1,5 +1,6 @@
 use super::super::{ProcessModeOverride, StatisticsCollector, StreamModeOverride};
 use super::*;
+use crate::tune::CandidateGathering;
 use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_environment::stream::StreamId;
 // `serial_test`'s macro expands to `vec!`, which a `no_std` crate has to
@@ -44,6 +45,18 @@ fn a_launch_compiles_under_compile_and_autotune() {
         LaunchMode::new(stream(0, 7))
     });
     assert_eq!(mode, LaunchMode::Compile);
+}
+
+/// A gathering compiles its candidates' kernels as one batch, so their launches
+/// queue rather than compile one by one.
+#[test]
+#[serial_test::serial]
+fn a_launch_queues_inside_a_gathering_under_compile_and_autotune() {
+    let mode = under(ProcessMode::CompileAndAutotune, || {
+        let _gathering = CandidateGathering::open();
+        LaunchMode::new(stream(0, 7))
+    });
+    assert_eq!(mode, LaunchMode::Queue);
 }
 
 #[test]
@@ -105,6 +118,16 @@ fn a_planning_stream_compiles_under_compile_and_autotune() {
         LaunchMode::planning(stream(0, 10))
     });
     assert_eq!(mode, LaunchMode::Compile);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_planning_stream_queues_inside_a_gathering_under_compile_and_autotune() {
+    let mode = under(ProcessMode::CompileAndAutotune, || {
+        let _gathering = CandidateGathering::open();
+        LaunchMode::planning(stream(0, 10))
+    });
+    assert_eq!(mode, LaunchMode::Queue);
 }
 
 /// A stream's mode holds for that stream of that device alone.
