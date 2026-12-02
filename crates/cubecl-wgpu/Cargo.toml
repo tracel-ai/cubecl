@@ -26,22 +26,21 @@ default = [
     "cubecl-spirv?/default",
 ]
 exclusive-memory-only = ["cubecl-server/exclusive-memory-only"]
-# Every source of device utilization `cubecl-monitoring` reads; each reads one
-# vendor's driver on one platform, and a device none of them covers reports its
+# The sources of device utilization `cubecl-monitoring` reads, each on the
+# platform and cards it covers; a device no compiled source covers reports its
 # utilization as unavailable. A build that targets known hardware can turn off
 # the default features and keep only its own sources: `monitoring-nvml` pulls
-# NVIDIA's management library bindings on Linux.
+# NVIDIA's management library bindings on Linux. On macOS the I/O Registry
+# source is always on, since it also states the GPU's core count.
 monitoring = [
     "monitoring-amdgpu-busy-percent",
     "monitoring-gpu-engine-counters",
     "monitoring-intel-idle-residency",
-    "monitoring-io-accelerator",
     "monitoring-nvml",
 ]
 monitoring-amdgpu-busy-percent = ["cubecl-monitoring/amdgpu-busy-percent"]
 monitoring-gpu-engine-counters = ["cubecl-monitoring/gpu-engine-counters"]
 monitoring-intel-idle-residency = ["cubecl-monitoring/intel-idle-residency"]
-monitoring-io-accelerator = ["cubecl-monitoring/io-accelerator"]
 monitoring-nvml = ["cubecl-monitoring/nvml"]
 persistence = ["cubecl-server/persistence"]
 std = [
@@ -123,6 +122,8 @@ wgpu = { workspace = true, features = [
     "vulkan-portability",
     "fragile-send-sync-non-atomic-wasm",
 ] }
+# Metal reports no core count: the I/O Registry entry of the card states it.
+cubecl-monitoring = { workspace = true, features = ["io-accelerator"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { version = "0.6", optional = true }
