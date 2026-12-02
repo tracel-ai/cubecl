@@ -1,6 +1,6 @@
 use super::{
     Client, communication_issuer::CommunicationIssuer, exchange::Exchange, group::MemberBuffers,
-    locality::expect_local,
+    locality::expect_local, owner::OwnerRegistry,
 };
 use crate::{
     execution::ProcessMode,
@@ -11,7 +11,10 @@ use crate::{
     },
 };
 use alloc::{format, vec::Vec};
-use cubecl_common::{device::DeviceId, device_handle::DeviceHandle};
+use cubecl_common::{
+    device::{DeviceId, ServiceId},
+    device_handle::DeviceHandle,
+};
 use cubecl_environment::{stream::StreamId, sync::Mutex};
 use cubecl_ir::ElemType;
 
@@ -50,7 +53,13 @@ impl<'a> CollectiveQueuer<'a> {
         }
         let members: Vec<Client> = device_ids
             .iter()
-            .map(|device| self.client.load_peer(*device))
+            .map(|device| {
+                let service = ServiceId {
+                    device: *device,
+                    service: self.client.service_id().service,
+                };
+                OwnerRegistry::global().owner(service)
+            })
             .collect();
         for member in &members {
             let device_ids = device_ids.clone();
