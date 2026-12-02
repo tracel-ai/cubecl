@@ -58,6 +58,12 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
         Self { state }
     }
 
+    fn running<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
+        let state = ChannelDeviceState::running::<S>(device_id)?;
+
+        Some(Self { state })
+    }
+
     fn device_id(&self) -> DeviceId {
         self.state.client.runner_id().device
     }
@@ -351,6 +357,24 @@ const SHUTDOWN_JOIN_YIELD_BUDGET: u32 = 1024;
 const SHUTDOWN_JOIN_POLL: Duration = Duration::from_micros(200);
 
 impl ChannelDeviceState {
+    /// The cached state of the `S` serving `device_id`, without starting a runner or a
+    /// service. A device being shut down serves nothing new, so it answers `None` too.
+    pub fn running<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
+        let runner_id = RunnerId {
+            device: device_id,
+            stage: S::stage(),
+        };
+        let guard = CHANNELS.lock();
+        let registry = guard.as_ref()?;
+        if registry.shutting_down.contains(&runner_id) {
+            return None;
+        }
+        registry
+            .channels
+            .get(&(runner_id, TypeId::of::<S>()))
+            .cloned()
+    }
+
     pub fn init<S: DeviceService>(
         device_id: DeviceId,
         service: Option<S>,
