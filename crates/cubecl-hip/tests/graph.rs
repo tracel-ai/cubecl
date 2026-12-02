@@ -584,8 +584,8 @@ fn hip_graph_holds_an_import_of_another_stream_until_it_drops() {
     assert!(Arc::get_mut(&mut memory).is_some());
 }
 
-/// An import released just before a recording, its release still pending on the stream, leaves
-/// the recording intact.
+/// An import released just before a recording, its release likely still pending on the stream,
+/// leaves the recording intact.
 #[test]
 fn hip_graph_records_over_a_pending_import_release() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
