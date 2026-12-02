@@ -119,7 +119,12 @@ fn profile_in<O: Send + 'static>(
     func: impl FnOnce() -> O,
 ) -> Result<Result<(O, ProfileDuration), ProfileError>, ServerError> {
     let window = open_window(device, stream_id, start)?;
+    let abandoner = WindowAbandoner {
+        device,
+        window: Some(window),
+    };
     let out = func();
+    let window = abandoner.release();
     Ok(close_window(device, window, out))
 }
 
@@ -172,6 +177,35 @@ fn start_refused(error: CallError) -> ServerError {
     ServerError::Generic {
         reason: format!("Can't start profiling because of a call error: {error:?}"),
         backtrace: BackTrace::capture(),
+    }
+}
+
+/// Abandons the window it holds when dropped, as when the profiled work panics, unless the
+/// window was released to be closed.
+struct WindowAbandoner<'d> {
+    device: &'d DeviceHandle<dyn Server>,
+    window: Option<ProfileWindow>,
+}
+
+impl WindowAbandoner<'_> {
+    /// The window, no longer abandoned on drop.
+    fn release(mut self) -> ProfileWindow {
+        self.window
+            .take()
+            .expect("the abandoner should hold its window until released")
+    }
+
+    /// Queues the drop of the window, when it still holds one.
+    fn abandon(&mut self) {
+        if let Some(window) = self.window.take() {
+            queue_abandon(self.device, window);
+        }
+    }
+}
+
+impl Drop for WindowAbandoner<'_> {
+    fn drop(&mut self) {
+        self.abandon();
     }
 }
 
