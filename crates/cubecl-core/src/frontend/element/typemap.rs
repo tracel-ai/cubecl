@@ -681,6 +681,7 @@ impl<Marker: 'static> PowfNativeExpand for DynamicScalar<Marker> {
 }
 
 impl<Marker: 'static, I: CubePrimitive> Powi<I> for DynamicScalar<Marker> {}
+impl<Marker: 'static, I: CubePrimitive> Ldexp<I> for DynamicScalar<Marker> {}
 
 impl<Marker: 'static> Hypot for DynamicScalar<Marker> {}
 impl<Marker: 'static> HypotNativeExpand for DynamicScalar<Marker> {

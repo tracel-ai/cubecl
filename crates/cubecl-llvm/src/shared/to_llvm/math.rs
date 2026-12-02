@@ -465,6 +465,30 @@ lower_binary_intrinsic_arith!(SaturatingSSubOp => "llvm.ssub.sat");
 lower_binary_intrinsic_arith!(SaturatingUSubOp => "llvm.usub.sat");
 
 #[op_interface_impl]
+impl ToLLVMDialect for LdexpOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let lhs = self.lhs(ctx);
+        let rhs = self.rhs(ctx);
+        let lhs_ty = lhs.get_type(ctx);
+        let rhs_ty = rhs.get_type(ctx);
+        let name = format!(
+            "llvm.ldexp.{}.{}",
+            llvm_mangled_ty(ctx, lhs_ty),
+            llvm_mangled_ty(ctx, rhs_ty)
+        );
+        let res_ty = cube_type_to_llvm(ctx, self.get_result(ctx).get_type(ctx));
+        let result = call_intrinsic(ctx, rewriter, &name, res_ty, vec![lhs, rhs]);
+        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
+        Ok(())
+    }
+}
+
+#[op_interface_impl]
 impl ToLLVMDialect for FNegOp {
     fn rewrite(
         &self,
