@@ -370,7 +370,10 @@ pub fn open(namespace: &str) -> Box<dyn Storage> {
                 // the database failed to open doesn't serve the previous
                 // environment's entries.
                 Err(error) => {
-                    log::warn!("Unable to open Turso cache for '{namespace}', using memory: {error}");
+                    log::warn!(
+                        "Unable to open the {} cache for '{namespace}', using memory: {error}",
+                        super::sql::ENGINE
+                    );
                     Box::new(MemoryStorage::in_environment(namespace))
                 }
             }

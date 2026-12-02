@@ -1,12 +1,12 @@
-//! Turso under an environment's database.
+//! Turso under an environment's database in the browser.
 //!
 //! The engine's API is a set of futures, but its work is synchronous: a
 //! statement steps, asks its I/O for a page, and steps again once the I/O has
-//! answered. Natively the file system answers within the call, and the
-//! browser's files are synchronous access handles that do the same, so a
-//! statement never waits on anything an event loop would deliver. Every
-//! statement here is driven to completion on the spot ([`drive`]), and the
-//! calls this engine answers are synchronous like the other engine's.
+//! answered. The browser's files are synchronous access handles that answer
+//! within the call, so a statement never waits on anything an event loop
+//! would deliver. Every statement here is driven to completion on the spot
+//! ([`drive`]), and the calls this engine answers are synchronous like the
+//! other engine's.
 //!
 //! Opening is the exception: the browser reaches its files through promises,
 //! so [`Database::open`] stays `async`.
@@ -21,37 +21,14 @@ use super::{Opening, Param, SqlError};
 /// The engine, as a message names it.
 pub(crate) const ENGINE: &str = "Turso";
 
-/// The frames of a log turso indexes between the processes sharing its file,
-/// past which every read of the file fails as `database is locked` until the
-/// log restarts.
-#[cfg_attr(
-    browser_cache,
-    expect(dead_code, reason = "one tab writes the browser's files")
-)]
-pub(crate) const INDEXED_LOG_FRAMES: Option<u64> = Some(262_144);
-
 /// A database file opened by the engine, which every connection to the file
 /// in this process shares.
 #[derive(Debug)]
 pub(crate) struct Database(::turso::Database);
 
 impl Database {
-    /// Opens the file at `location` as `opening` says.
-    #[cfg(native_cache)]
-    pub(crate) async fn open(location: &str, opening: Opening) -> Result<Self, SqlError> {
-        let builder = ::turso::Builder::new_local(location);
-        let opened = match opening {
-            Opening::ReadOnly => builder.read_only(true).build().await,
-            Opening::ProcessLocal => builder.experimental_multiprocess_wal(false).build().await,
-            Opening::Staging => builder.experimental_vacuum(true).build().await,
-            Opening::Shared => open_shared(location).await,
-        };
-        opened.map(Self).map_err(SqlError::from)
-    }
-
     /// Opens the browser's file at `location`, which this tab alone reads and
     /// writes, whatever `opening` says.
-    #[cfg(browser_cache)]
     pub(crate) async fn open(location: &str, opening: Opening) -> Result<Self, SqlError> {
         let _ = opening;
         let wal = alloc::format!("{location}-wal");
@@ -72,82 +49,11 @@ impl Database {
     }
 }
 
-/// Opens `location` with its WAL shared between processes, or for this
-/// process alone where the engine won't share it.
-///
-/// Writable for this process alone is still a cache that outlives the run.
-/// Passed up, the refusal would land in the read-only fallback instead: a new
-/// file doesn't open there at all, and an existing one opens unable to take a
-/// single write.
-#[cfg(native_cache)]
-async fn open_shared(location: &str) -> Result<::turso::Database, ::turso::Error> {
-    // Windows' I/O backend never shares a WAL, so it isn't asked to: its
-    // refusal would only be recognized by its wording.
-    if cfg!(windows) {
-        log::info!("cubecl cache: opening {location} for this process alone");
-        return open_writable(location, false).await;
-    }
-    match open_writable(location, true).await {
-        Err(err) if multiprocess_wal_unsupported(&err) => {
-            log::info!("cubecl cache: {err}; opening {location} for this process alone");
-            open_writable(location, false).await
-        }
-        opened => opened,
-    }
-}
-
-/// Opens `location` writable, its WAL shared between processes when
-/// `multiprocess`.
-///
-/// Without it, the engine locks the file for the process that opened it. A
-/// second process sharing the cache root is refused a writable open and takes
-/// the read-only fallback, as it would for any file it can't write: it reads
-/// what the first one stored, but can't add to it.
-#[cfg(native_cache)]
-async fn open_writable(
-    location: &str,
-    multiprocess: bool,
-) -> Result<::turso::Database, ::turso::Error> {
-    ::turso::Builder::new_local(location)
-        .experimental_multiprocess_wal(multiprocess)
-        .build()
-        .await
-}
-
-/// Whether `err` is the engine declining to share a file's WAL between
-/// processes.
-///
-/// It declines wherever it can't coordinate the WAL through shared memory:
-/// on Windows, whose I/O backend has no such coordination and which
-/// [`open_shared`] therefore never asks; on network and cluster file
-/// systems (NFS, SMB, Lustre, Ceph, 9p, ...), whose shared memory isn't
-/// coherent between hosts; and for in-memory databases. Every one of
-/// them reaches the SDK as a plain [`::turso::Error::Error`], the variant most
-/// engine errors map to, so the message is the only thing that sets them
-/// apart from a failure that single-process mode would hit just the same.
-#[cfg(native_cache)]
-fn multiprocess_wal_unsupported(err: &::turso::Error) -> bool {
-    matches!(err, ::turso::Error::Error(message) if message.contains("multiprocess WAL is not supported"))
-}
-
-/// Whether `message` is the engine refusing to open a file for this process
-/// alone because another process has it open.
-///
-/// The engine reports it as a locking error, which reaches the SDK as a plain
-/// [`::turso::Error::Error`] like most of its errors: the wording is what sets
-/// it apart, as for [`multiprocess_wal_unsupported`].
-fn held_by_another_process(message: &str) -> bool {
-    message.contains("in another process") || message.contains("locked by another process")
-}
-
 impl From<::turso::Error> for SqlError {
     fn from(error: ::turso::Error) -> Self {
         let message = error.to_string();
         match error {
             ::turso::Error::Busy(_) | ::turso::Error::BusySnapshot(_) => Self::Busy(message),
-            ::turso::Error::Error(_) if held_by_another_process(&message) => {
-                Self::HeldByAnotherProcess(message)
-            }
             ::turso::Error::Corrupt(_) => Self::Corrupt(message),
             ::turso::Error::NotAdb(_) => Self::NotADatabase(message),
             ::turso::Error::Readonly(_) => Self::ReadOnly(message),
@@ -200,21 +106,6 @@ impl Connection {
     pub(crate) fn busy_timeout(&self, timeout: Duration) -> Result<(), SqlError> {
         self.0.busy_timeout(timeout).map_err(SqlError::from)
     }
-
-    /// Folds the log into the file and restarts it from its first frame.
-    ///
-    /// Reports whether the checkpoint completed; it doesn't when another
-    /// connection holds the log, and Turso folds every other cause into the
-    /// same flag while logging the reason itself.
-    #[cfg(native_cache)]
-    pub(crate) fn checkpoint(&self) -> Result<bool, SqlError> {
-        let mut complete = true;
-        self.pragma("wal_checkpoint(TRUNCATE)", &mut |row| {
-            // A row that doesn't decode is read as "did not complete".
-            complete &= row.integer(0).is_ok_and(|busy| busy == 0);
-        })?;
-        Ok(complete)
-    }
 }
 
 /// One row a query returned.
@@ -251,79 +142,21 @@ fn values(params: &[Param<'_>]) -> Vec<::turso::Value> {
 
 /// Runs one of the engine's futures to completion.
 ///
-/// Natively this blocks the thread, as reading a file would. In the browser
-/// nothing can block, and nothing has to: an engine future is pending only
-/// between a step that asked for I/O and the next, and the browser's files
-/// ([`crate::persistence::turso_browser`]) answer within the call, so the
-/// next poll finds the answer. Polling in a loop is therefore how it is
-/// driven — and why a future that awaits the event loop must never come
-/// through here. Opening the database does, and stays `async`.
+/// Nothing in the browser can block, and nothing has to: an engine future is
+/// pending only between a step that asked for I/O and the next, and the
+/// browser's files ([`crate::persistence::turso_browser`]) answer within the
+/// call, so the next poll finds the answer. Polling in a loop is therefore
+/// how it is driven — and why a future that awaits the event loop must never
+/// come through here. Opening the database does, and stays `async`.
 fn drive<T>(future: impl Future<Output = T>) -> T {
-    #[cfg(not(browser_cache))]
-    {
-        crate::future::block_on(future)
-    }
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
 
-    #[cfg(browser_cache)]
-    {
-        use core::pin::pin;
-        use core::task::{Context, Poll, Waker};
-
-        let mut future = pin!(future);
-        let mut context = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return output;
-            }
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
         }
-    }
-}
-
-#[cfg(all(test, native_cache))]
-mod tests {
-    use super::*;
-    use crate::future::block_on;
-
-    /// Where the engine won't share a file's WAL between processes, the file
-    /// still opens writable, for this process alone, rather than failing into
-    /// the read-only fallback, which can't open a file that isn't an
-    /// environment yet.
-    ///
-    /// Windows and network file systems are where this matters, and CI runs on
-    /// neither. An in-memory location is declined by the same check, with the
-    /// same error, on every platform.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_location_without_a_shared_wal_opens_for_this_process() {
-        let database = block_on(Database::open(":memory:", Opening::Shared)).unwrap();
-        let connection = database.connect().unwrap();
-        connection
-            .execute("CREATE TABLE notes (body TEXT)", &[])
-            .unwrap();
-        assert_eq!(
-            connection
-                .execute("INSERT INTO notes VALUES (?1)", &["written".into()])
-                .unwrap(),
-            1
-        );
-    }
-
-    /// The fallback keys on the engine's message, so it is pinned here: an
-    /// engine that rewords the refusal must fail this test, not quietly send
-    /// every such location back to the read-only fallback.
-    ///
-    /// Only where the engine coordinates WALs at all, 64-bit Unix and Windows;
-    /// elsewhere it ignores the request rather than refusing it.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
-    fn the_engine_declines_a_shared_wal_in_words_we_recognize() {
-        let Err(err) = block_on(open_writable(":memory:", true)) else {
-            panic!("an in-memory database must not get a shared WAL");
-        };
-        assert!(
-            multiprocess_wal_unsupported(&err),
-            "unrecognized refusal: {err}"
-        );
     }
 }
