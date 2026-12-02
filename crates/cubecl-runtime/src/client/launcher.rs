@@ -274,6 +274,8 @@ fn warn_refused_profile(name: &str, err: &ProfileError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::Handle;
+    use cubecl_common::device::{DeviceId, ServiceId};
 
     #[test]
     fn grid_with_a_zero_dimension_is_empty() {
@@ -283,5 +285,12 @@ mod tests {
     #[test]
     fn grid_with_every_dimension_is_not_empty() {
         assert!(!is_empty_grid(&CubeCount::Static(4, 2, 1)));
+    }
+
+    #[test]
+    fn dynamic_grid_is_not_empty() {
+        let service = ServiceId::of::<()>(DeviceId::new(0, 0));
+        let count = Handle::new(service, StreamId::current(), 12).binding();
+        assert!(!is_empty_grid(&CubeCount::Dynamic(count)));
     }
 }

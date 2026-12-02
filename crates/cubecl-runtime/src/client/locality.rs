@@ -61,3 +61,42 @@ pub fn flat_bytes<B>(handle: B, len: usize) -> CopyDescriptor<B> {
 pub fn contiguous_bytes(len: usize) -> MemoryLayoutDescriptor {
     MemoryLayoutDescriptor::new(MemoryLayoutStrategy::Contiguous, [len].into(), BYTE_SIZE)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_common::device::DeviceId;
+    use cubecl_environment::stream::StreamId;
+
+    fn service(index: u16) -> ServiceId {
+        ServiceId::of::<()>(DeviceId::new(0, index.into()))
+    }
+
+    fn handle_on(service: ServiceId) -> Handle {
+        Handle::new(service, StreamId::current(), 16)
+    }
+
+    #[test]
+    fn binding_of_its_own_device_is_local() {
+        assert!(local(service(0), &handle_on(service(0)).binding()).is_ok());
+    }
+
+    #[test]
+    fn binding_of_another_device_is_foreign() {
+        let answer = local(service(0), &handle_on(service(1)).binding());
+        assert!(matches!(answer, Err(ServerError::ForeignHandle { .. })));
+    }
+
+    #[test]
+    fn bindings_of_its_own_device_are_all_answered() {
+        let handles = [handle_on(service(0)), handle_on(service(0))];
+        assert_eq!(local_bindings(service(0), &handles).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bindings_with_one_of_another_device_are_foreign() {
+        let handles = [handle_on(service(0)), handle_on(service(1))];
+        let answer = local_bindings(service(0), &handles);
+        assert!(matches!(answer, Err(ServerError::ForeignHandle { .. })));
+    }
+}
