@@ -19,7 +19,9 @@ pub mod errors;
 pub mod indexing;
 pub mod striding;
 
-pub(crate) const INLINE_DIMS: usize = 5;
+/// The rank up to which [`Shape`] and [`Strides`] keep their dims inline: up to it, building or
+/// cloning them doesn't allocate.
+pub const INLINE_DIMS: usize = 5;
 
 pub mod metadata;
 mod shape;
