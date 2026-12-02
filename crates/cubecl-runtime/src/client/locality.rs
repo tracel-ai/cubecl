@@ -98,6 +98,28 @@ mod tests {
     }
 
     #[test]
+    #[should_panic]
+    fn expecting_a_binding_of_another_device_panics() {
+        expect_local(service(0), &handle_on(service(1)).binding());
+    }
+
+    #[test]
+    fn another_device_of_the_runtime_is_a_peer() {
+        assert!(is_peer(service(0), service(1)));
+    }
+
+    #[test]
+    fn its_own_device_is_no_peer() {
+        assert!(!is_peer(service(0), service(0)));
+    }
+
+    #[test]
+    fn a_device_of_another_runtime_is_no_peer() {
+        let other_runtime = ServiceId::of::<u8>(DeviceId::new(0, 1));
+        assert!(!is_peer(service(0), other_runtime));
+    }
+
+    #[test]
     fn bindings_of_its_own_device_are_all_answered() {
         let handles = [handle_on(service(0)), handle_on(service(0))];
         assert_eq!(local_bindings(service(0), &handles).unwrap().len(), 2);

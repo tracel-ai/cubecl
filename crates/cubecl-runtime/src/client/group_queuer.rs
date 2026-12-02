@@ -211,14 +211,7 @@ impl GroupQueuer<'_> {
     ) {
         self.expect_on_member(member, src);
         self.expect_on_member(member, dst);
-        let overlap = src.overlap(dst);
-        assert!(
-            matches!(
-                (overlap, in_place),
-                (Overlap::Disjoint, _) | (Overlap::Same, InPlaceUse::Allowed)
-            ),
-            "member {member}'s {collective} source and destination overlap ({overlap:?})"
-        );
+        expect_apart(collective, member, src, dst, in_place);
     }
 
     fn expect_on_member(&self, member: usize, handle: &Handle) {
@@ -283,6 +276,26 @@ fn expect_reduced_elements(exchange: Exchange, bytes: u64) {
     }
 }
 
+/// Checks a member's source and destination are disjoint, or exactly the same bytes where the
+/// collective runs in place.
+fn expect_apart(
+    collective: Collective,
+    member: usize,
+    src: &Handle,
+    dst: &Handle,
+    in_place: InPlaceUse,
+) {
+    let overlap = src.overlap(dst);
+    assert!(
+        matches!(
+            (overlap, in_place),
+            (Overlap::Disjoint, _) | (Overlap::Same, InPlaceUse::Allowed)
+        ),
+        "member {member}'s {collective} source and destination should be disjoint, or the same \
+         bytes where it runs in place, not {overlap:?}"
+    );
+}
+
 /// The server refuses memory that is not shareable too, but only on its own member: the others
 /// would wait in the collective for it forever.
 fn expect_shareable(collective: Collective, member: usize, handle: &Handle) {
@@ -315,4 +328,92 @@ fn expect_size(
         size == expected,
         "member {member}'s {collective} {buffer} holds {size} bytes where it needs {expected}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_management::{IMPORTED_POOL_POS, MemoryLocation};
+    use cubecl_common::device::ServiceId;
+    use cubecl_environment::stream::StreamId;
+
+    fn handle(size: u64) -> Handle {
+        let service = ServiceId::of::<()>(DeviceId::new(0, 0));
+        Handle::new(service, StreamId::current(), size)
+    }
+
+    #[test]
+    fn a_buffer_of_the_size_expected_fits() {
+        expect_size(
+            Collective::AllGather,
+            CollectiveBuffer::Source,
+            0,
+            &handle(64),
+            64,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "holds 32 bytes where it needs 64")]
+    fn a_buffer_of_another_size_is_refused() {
+        expect_size(
+            Collective::AllGather,
+            CollectiveBuffer::Source,
+            0,
+            &handle(32),
+            64,
+        );
+    }
+
+    #[test]
+    fn device_memory_is_shareable() {
+        expect_shareable(Collective::AllGather, 0, &handle(64));
+    }
+
+    #[test]
+    #[should_panic(expected = "imported host memory")]
+    fn imported_memory_is_refused() {
+        let imported = handle(64);
+        imported
+            .memory
+            .descriptor()
+            .update_location(MemoryLocation::new(IMPORTED_POOL_POS, 0, 0));
+        expect_shareable(Collective::AllGather, 0, &imported);
+    }
+
+    #[test]
+    fn distinct_buffers_are_apart() {
+        expect_apart(
+            Collective::AllGather,
+            0,
+            &handle(64),
+            &handle(64),
+            InPlaceUse::Refused,
+        );
+    }
+
+    #[test]
+    fn one_buffer_runs_in_place_where_allowed() {
+        let buffer = handle(64);
+        expect_apart(
+            Collective::AllReduce,
+            0,
+            &buffer,
+            &buffer,
+            InPlaceUse::Allowed,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "should be disjoint")]
+    fn one_buffer_is_refused_where_in_place_is_refused() {
+        let buffer = handle(64);
+        expect_apart(
+            Collective::AllGather,
+            0,
+            &buffer,
+            &buffer,
+            InPlaceUse::Refused,
+        );
+    }
 }

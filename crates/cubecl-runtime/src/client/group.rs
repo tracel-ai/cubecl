@@ -270,6 +270,14 @@ mod tests {
     }
 
     #[test]
+    fn a_group_of_no_client_is_empty() {
+        assert_eq!(
+            ClientGroup::new(Vec::new()).err(),
+            Some(ClientGroupError::Empty)
+        );
+    }
+
+    #[test]
     fn ascending_devices_are_strictly_ascending() {
         assert!(is_strictly_ascending(&[
             DeviceId::new(0, 0),

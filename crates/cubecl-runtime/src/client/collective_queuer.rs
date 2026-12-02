@@ -358,6 +358,21 @@ fn repeated_device(device_ids: &[DeviceId]) -> Option<DeviceId> {
 mod tests {
     use super::*;
 
+    fn f32() -> ElemType {
+        ElemType::Float(cubecl_ir::FloatKind::F32)
+    }
+
+    #[test]
+    fn whole_elements_are_accepted() {
+        expect_whole_elements(Collective::AllReduce, f32(), 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot cut 6 bytes")]
+    fn a_partial_element_is_refused() {
+        expect_whole_elements(Collective::AllReduce, f32(), 6);
+    }
+
     #[test]
     fn distinct_devices_repeat_none() {
         let devices = [DeviceId::new(0, 0), DeviceId::new(0, 1)];

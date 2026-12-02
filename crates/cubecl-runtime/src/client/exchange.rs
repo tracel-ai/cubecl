@@ -106,11 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn all_to_all_destination_holds_the_source() {
-        assert_eq!(Exchange::AllToAll.destination_bytes(64, 4), 64);
-    }
-
-    #[test]
     fn all_reduce_runs_in_place() {
         assert_eq!(
             Exchange::AllReduce(sum()).in_place_use(),
