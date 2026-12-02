@@ -59,10 +59,14 @@ pub trait StorageAllocator: Send {
     /// Releases every deallocation still deferred.
     fn flush(&mut self);
 
-    /// Whether a release a [`flush`](Self::flush) started still waits on the device's work
-    /// queued before it, which a flush after that work completes finishes.
-    fn has_pending_release(&self) -> bool {
-        false
+    /// Waits for the device's work queued before each release a [`flush`](Self::flush) started,
+    /// then completes those releases.
+    ///
+    /// # Errors
+    ///
+    /// When the driver fails the wait.
+    fn complete_releases(&mut self) -> Result<(), IoError> {
+        Ok(())
     }
 
     /// The bytes this storage holds from the device right now: allocated and

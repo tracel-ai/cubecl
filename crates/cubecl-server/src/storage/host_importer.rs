@@ -72,9 +72,17 @@ impl<A: HostMemoryApi> HostImporter<A> {
         self.imported.get(id).map(|(ptr, _)| *ptr)
     }
 
-    /// Whether a release still waits on the work queued on the stream before it.
-    pub fn has_pending_release(&self) -> bool {
-        !self.pending.is_empty()
+    /// Waits for the work queued on the stream before the last release, then lets go of every
+    /// release that completed.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure to wait, after which a release whose event the driver cannot query
+    /// is let go of as a failed query lets go of it.
+    pub fn complete_releases(&mut self) -> Result<(), DriverError> {
+        let waited = (self.pending.back()).map_or(Ok(()), |release| release.event.sync_host());
+        self.drop_completed();
+        waited
     }
 
     /// Releases the imports among `ids` behind the work queued on the stream so far.
@@ -259,6 +267,30 @@ mod tests {
     fn a_failure_poisoning_the_device_is_no_refusal() {
         let failed = refused_unless_poisoned(DriverError::poisoned("map", 1), 1);
         assert!(!matches!(failed, IoError::HostMemoryRefused { .. }));
+    }
+
+    #[test]
+    fn completing_the_releases_waits_for_the_stream() {
+        let (driver, mut first, _) = devices();
+        let host = host();
+        let handle = first.import(&host).unwrap();
+        driver.done.set(Some(Ok(false)));
+        first.release_after_stream(&[handle.id]);
+        first.complete_releases().unwrap();
+        assert_eq!(Arc::strong_count(host.memory()), 1);
+        assert_eq!(driver.unpins.get(), 1);
+    }
+
+    #[test]
+    fn a_failed_wait_to_complete_the_releases_is_reported() {
+        let (driver, mut first, _) = devices();
+        let host = host();
+        let handle = first.import(&host).unwrap();
+        driver.done.set(Some(Ok(false)));
+        first.release_after_stream(&[handle.id]);
+        driver.done.set(Some(Err(DriverError::new("wait", 1))));
+        assert!(first.complete_releases().is_err());
+        assert_eq!(driver.unpins.get(), 0);
     }
 
     #[test]

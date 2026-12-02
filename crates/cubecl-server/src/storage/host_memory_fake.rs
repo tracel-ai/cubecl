@@ -67,7 +67,9 @@ impl EventApi for Fake {
     }
 
     fn event_wait(_event: &()) -> Result<(), DriverError> {
-        unreachable!("the importer should never block on an event")
+        let done = driver().done.take().unwrap_or(Ok(true));
+        driver().done.set(Some(done.clone().map(|_| true)));
+        done.map(|_| ())
     }
 
     fn event_elapsed(_start: &(), _end: &()) -> Result<Duration, DriverError> {
