@@ -154,7 +154,7 @@ impl<'a, D: Driver> Command<'a, D> {
         // The info cache's buffers are live slices in the dynamic pools; an
         // explicit cleanup exists to leave those pools empty, so every entry
         // not pinned by a live graph goes too.
-        stream.info_cache().clear_unpinned();
+        stream.info_cache().clear_unpinned(drop);
 
         DeviceRelocator::reclaim(self)?;
         let (stream, failures) = self.streams.current_and_failures();

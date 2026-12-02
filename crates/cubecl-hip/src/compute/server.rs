@@ -936,7 +936,10 @@ fn info_buffer(command: &mut Command<'_>, words: Vec<u64>) -> Result<Handle, Ser
         Lookup::Build { store } => {
             let handle = command.create_metadata(bytemuck::cast_slice(&words))?;
             if store {
-                command.stream().info_cache.store(words, handle.clone());
+                command
+                    .stream()
+                    .info_cache
+                    .store(words, handle.clone(), drop);
             }
             Ok(handle)
         }

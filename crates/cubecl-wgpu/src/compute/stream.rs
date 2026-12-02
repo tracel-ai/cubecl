@@ -37,7 +37,7 @@ use cubecl_server::memory_management::{Cleanup, MemoryManagement};
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ErrorGraph, FailureId, ManagedMemoryHandle, SharedMemoryBindings},
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
+    metadata_cache::{Lookup, MetadataCachePolicy, MetadataInfoCache},
     stream::{StreamCapture, StreamMemory},
     timestamp_profiler::TimestampProfiler,
 };
@@ -248,7 +248,11 @@ impl WgpuStream {
             // bucketed exclusive pages with a 32 KiB minimum, so every cached
             // entry pins a whole page (512 × 32 KiB ≈ 16 MiB worst case) —
             // unlike CUDA/HIP where an entry is a small dynamic-pool slice.
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::new(512, 2048)),
+            info_cache: MetadataInfoCache::new(MetadataCachePolicy {
+                start_entry_count: 512,
+                max_entry_count: 512,
+                max_cached_bytes: 2048,
+            }),
             capturing: StreamCapture::new(captures),
             recording: GraphRecording::default(),
         }
@@ -346,14 +350,6 @@ impl WgpuStream {
                 resources,
                 mut shared_inputs,
             } => {
-                // The capture lifecycle drives the info cache: while a graph is
-                // prepared or recording, every buffer is cached, none is
-                // evicted, and touched entries are pinned to the graph being
-                // built (see [`StreamCapture::cache_mode`]). Set on the
-                // launch path, before anything resolves an info buffer, as the
-                // hardware backends do.
-                self.info_cache.mode(self.capturing.cache_mode());
-
                 if self.capturing.is_recording() {
                     // Cross-stream input pins belong to the graph for its whole
                     // lifetime, not to the next submission.
@@ -724,16 +720,21 @@ impl WgpuStream {
     /// without cloning. A hit's buffer bytes always equal the key bytes, so it
     /// is byte-identical to what the miss path would have built and uploaded.
     pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
-        let size = core::mem::size_of_val(words.as_slice());
-        if !self.info_cache.should_cache(size) {
+        // While a graph is prepared or recorded, every buffer is cached, none
+        // is evicted, and touched entries are pinned to the graph being built
+        // (see [`StreamCapture::cache_mode`]).
+        let store = match self.info_cache.lookup(self.capturing.cache_mode(), &words) {
+            Lookup::Hit((_handle, resource)) => return resource,
+            Lookup::Build { store } => store,
+        };
+        if !store {
             return self.create_uniform(bytemuck::cast_slice(&words));
         }
-        if let Some((_handle, resource)) = self.info_cache.get(&words) {
-            return resource;
-        }
+        let size = core::mem::size_of_val(words.as_slice());
         let (handle, resource) = self.auxiliary.reserve_uniform(size as u64);
         self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
-        self.info_cache.insert(words, (handle, resource.clone()));
+        self.info_cache
+            .store(words, (handle, resource.clone()), drop);
         resource
     }
 

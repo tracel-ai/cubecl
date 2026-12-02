@@ -650,7 +650,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // explicit cleanup exists to leave the pools empty, so every entry not
         // pinned by a live graph goes too (entries are recreated on their next
         // miss).
-        stream.info_cache.clear_unpinned();
+        stream.info_cache.clear_unpinned(drop);
         self.scheduler.relocating(stream_id).reclaim()
     }
 
@@ -867,7 +867,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         stream.submit();
         // Release the info-cache entries this graph pinned; entries no other
         // live graph still pins are dropped, freeing their buffers.
-        stream.info_cache.graph_release(graph);
+        stream.info_cache.graph_release(graph, drop);
         drop(wgpu_graph);
     }
 }

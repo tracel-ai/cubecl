@@ -206,7 +206,7 @@ impl<D: GraphDriver> Captures<D> {
     pub fn destroy(&mut self, id: GraphId, stream: Option<&mut D::Stream>) {
         self.graphs.remove(&id);
         if let Some(stream) = stream {
-            stream.info_cache().graph_release(id);
+            stream.info_cache().graph_release(id, drop);
         }
     }
 }
