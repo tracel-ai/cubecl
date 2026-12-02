@@ -131,6 +131,9 @@ impl<'a> CollectiveQueuer<'a> {
             issuer.issue_collective(collective, &device_ids, size, CollectivePath::Skipped);
             return;
         }
+        // Checked before anything is queued: the server would refuse on the device thread, and
+        // the peers that queued their part would wait in it forever.
+        self.expect_reduces(collective, dtype);
         self.prepare(collective, device_ids.clone());
         let _collective = ExecutionScope::under(issuer.issue_collective(
             collective,
@@ -222,6 +225,22 @@ impl CollectiveQueuer<'_> {
                 self.client.name()
             );
         }
+    }
+
+    /// Panics on the caller when the runtime's transport does not reduce `dtype`; a runtime
+    /// without one is refused by [`prepare`](Self::prepare).
+    fn expect_reduces(&self, collective: Collective, dtype: ElemType) {
+        let reduces = self
+            .client
+            .utilities()
+            .device_transport
+            .as_ref()
+            .is_none_or(|transport| transport.reduces.contains(&dtype));
+        assert!(
+            reduces,
+            "{collective} on {} cannot reduce {dtype:?}",
+            self.client.name()
+        );
     }
 
     /// How this runtime runs a collective, which only a runtime with a device transport does.
