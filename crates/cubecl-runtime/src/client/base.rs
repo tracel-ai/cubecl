@@ -791,8 +791,15 @@ impl Client {
     ///
     /// # Guarantees
     ///
-    /// The capture this call prepared is over when it returns, whatever it returns, and when
-    /// `work` panics: left prepared, the stream would discard every launch that follows.
+    /// - The capture this call prepared is over when it returns, whatever it returns, and when
+    ///   `work` panics: left prepared, the stream would discard every launch that follows.
+    /// - The graphs captured on one stream share the pages their captures pinned: a capture's
+    ///   temporaries reuse the room earlier graphs' temporaries left free, so the stream holds
+    ///   the largest graph's working set, and a smaller graph captured after the largest fits in
+    ///   what it pinned.
+    /// - What `work` leaves allocated, its outputs, sits on room of its own: the work is planned
+    ///   first and the recorded run places each output it found apart, so no other graph's
+    ///   replay writes over it.
     ///
     /// # Errors
     ///
@@ -1011,7 +1018,7 @@ impl Client {
         BufferCreator::new(self).set_mode(mode);
     }
 
-    /// Ask the client to release memory that it can release.
+    /// Ask the client to release memory that it can release, on every stream of the device.
     ///
     /// Results vary with what the memory allocator deems beneficial, so no memory is
     /// guaranteed to be freed.

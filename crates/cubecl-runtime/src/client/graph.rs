@@ -12,23 +12,9 @@ use cubecl_environment::stream::StreamId;
 /// skipping the launch path it was recorded from. Cheap to clone: every clone replays the same
 /// graph.
 ///
-/// # Assumptions
-///
-/// Input writes and output reads go on the stream the graph was captured on: the client that
-/// issues them is pinned to it with [`set_stream`](super::Client::set_stream), or every write,
-/// replay and read comes from the same unpinned client. [`replay`](Graph::replay) dispatches on
-/// the capture stream, and a write on another stream races it.
-///
 /// # Guarantees
 ///
-/// - The last clone dropped releases the graph on the device, after the replays in flight.
-/// - The graphs captured on one stream share the pages their captures pinned: a capture's
-///   temporaries reuse the room earlier graphs' temporaries left free, so the stream holds about
-///   the largest graph's working set, and a smaller graph captured after the largest fits in
-///   what it pinned.
-/// - What the captured work leaves allocated, its outputs, sits on room of its own:
-///   [`Client::capture`](super::Client::capture) plans the work first and the recorded run
-///   places each output it found apart, so no other graph's replay writes over it.
+/// The last clone dropped releases the graph on the device, after the replays in flight.
 #[derive(Clone)]
 pub struct Graph {
     replayer: Arc<GraphReplayer>,
@@ -71,8 +57,11 @@ impl Graph {
     /// - **No concurrent use** — no other stream or thread touches buffers the
     ///   graph reads or writes while the replay executes; the replay is ordered
     ///   only against work on its capture stream.
-    /// - **Same-stream refreshes** — input writes and output reads are issued on
-    ///   the capture stream, as the type's Assumptions say.
+    /// - **Same-stream refreshes** — input writes and output reads go on the stream the graph
+    ///   was captured on: the client that issues them is pinned to it with
+    ///   [`set_stream`](super::Client::set_stream), or every write, replay and read comes from
+    ///   the same unpinned client. The replay dispatches on the capture stream, and a write on
+    ///   another stream races it.
     pub unsafe fn replay(&self) -> Result<(), ServerError> {
         self.replayer.replay()
     }

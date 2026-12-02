@@ -70,7 +70,7 @@ impl<'a> Launcher<'a> {
         unsafe { self.launch_timed(execution, kernel, count, bindings, issued, launch_mode) };
     }
 
-    /// Hands the commands queued on the client's stream to the device.
+    /// Flushes the server's commands queued on the client's stream, handing them to the device.
     pub fn flush(&self) -> Result<(), ServerError> {
         let stream_id = self.stream_id;
         answer_or_closed(
@@ -246,7 +246,8 @@ struct QueueFlusher<'a> {
 }
 
 impl QueueFlusher<'_> {
-    /// Hands everything queued so far to the device.
+    /// Flushes the device handle's queue, handing every task queued so far to the server
+    /// thread.
     pub fn flush(&self) {
         self.device.flush_queue();
     }
