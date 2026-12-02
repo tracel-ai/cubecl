@@ -1137,7 +1137,8 @@ pub trait Server:
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
 
     /// Enable collecting timestamps.
