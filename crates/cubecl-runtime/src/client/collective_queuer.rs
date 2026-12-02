@@ -54,9 +54,13 @@ impl<'a> CollectiveQueuer<'a> {
             .collect();
         for member in &members {
             let device_ids = device_ids.clone();
-            member
-                .device()
-                .submit(move |server| server.comm_init(device_ids).unwrap());
+            member.device().submit(move |server| {
+                // Logged rather than unwrapped: a panic here would answer the next call that
+                // waits on this device, and the collectives over the group fail on their own.
+                if let Err(err) = server.comm_init(device_ids) {
+                    log::error!("setting up a collective group failed: {err}");
+                }
+            });
             member
                 .utilities()
                 .initialized_comms
