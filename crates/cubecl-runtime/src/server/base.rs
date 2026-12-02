@@ -1834,6 +1834,22 @@ pub enum IoError {
         backtrace: BackTrace,
     },
 
+    /// An allocation needs a new page, and its pool already holds as many
+    /// pages as a memory location can number.
+    ///
+    /// A cleanup returns the pages nothing lives on, so reclaiming and
+    /// retrying is a reasonable response.
+    #[error(
+        "Can't allocate {size} bytes: its memory pool already holds the most pages a location can number\n{backtrace}"
+    )]
+    PagesExhausted {
+        /// The size of the allocation in bytes.
+        size: u64,
+        /// The captured backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
     /// Strides aren't supported for this copy operation on this runtime
     #[error("the provided strides are not supported for this operation\n{backtrace}")]
     UnsupportedStrides {

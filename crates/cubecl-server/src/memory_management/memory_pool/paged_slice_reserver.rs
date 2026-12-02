@@ -5,7 +5,7 @@ use crate::{
         MemoryLocation, PageGuard,
         memory_pool::{
             PageMapping, PageSuballocator, Slice, SliceAllocator, SliceReserver, missing,
-            pool_origin,
+            page_index, pool_origin,
         },
     },
     server::IoError,
@@ -185,7 +185,10 @@ impl PagedSliceReserver {
         self.pages
             .retain_mut(|page| !page.release_if_unused(storage, failures));
         for (index, page) in self.pages.iter_mut().enumerate() {
-            page.set_page_index(index as u16);
+            let index = u16::try_from(index).expect(
+                "a page that was numbered should stay numbered after a release removes pages",
+            );
+            page.set_page_index(index);
         }
     }
 }
@@ -223,7 +226,7 @@ impl PagedSliceReserver {
         mapping: PageMapping,
     ) -> Result<ManagedMemoryHandle, IoError> {
         let location_base = MemoryLocation {
-            page: self.pages.len() as u16,
+            page: page_index(self.pages.len(), size)?,
             ..self.location_base
         };
         let handle =
