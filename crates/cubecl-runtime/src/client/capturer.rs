@@ -11,7 +11,7 @@ const MAX_RECORDING_COUNT: usize = 3;
 
 /// Where a stream is in a graph capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapturePhase {
+pub enum CaptureStage {
     /// No capture is under way on the stream.
     Idle,
     /// The stream plans a capture's work: its launches are discarded.
@@ -81,19 +81,19 @@ impl<'a> GraphCapturer<'a> {
     }
 
     /// Where the stream is in a capture, answered without reaching the device thread.
-    pub fn phase(&self) -> CapturePhase {
+    pub fn phase(&self) -> CaptureStage {
         let captures = &self.client.utilities().captures;
         // The stream id costs more than the check, and no capture under way answers already.
         if !captures.any_active() {
-            return CapturePhase::Idle;
+            return CaptureStage::Idle;
         }
         let stream_id = self.client.stream_id();
         if captures.any_planning() && captures.is_planning(stream_id) {
-            return CapturePhase::Planning;
+            return CaptureStage::Planning;
         }
-        match captures.is_capturing(stream_id) {
-            true => CapturePhase::Recording,
-            false => CapturePhase::Idle,
+        match captures.any_recording() && captures.is_capturing(stream_id) {
+            true => CaptureStage::Recording,
+            false => CaptureStage::Idle,
         }
     }
 
@@ -191,7 +191,7 @@ impl GraphCapturer<'_> {
     /// again. A capture this stream is not planning is left alone: a refusal because another
     /// one records must not end it.
     fn abandon(&self, err: ServerError) -> ServerError {
-        if let CapturePhase::Planning = self.phase() {
+        if let CaptureStage::Planning = self.phase() {
             core::mem::drop(self.stop());
         }
         err
@@ -200,7 +200,8 @@ impl GraphCapturer<'_> {
 
 /// Closes the capture a [`GraphCapturer::capture`] prepared, should the call leave it under
 /// way: a panic in the work, or an early return. A capture its stream no longer holds is left
-/// alone.
+/// alone. The closing call's own failure is dropped, a panic of `end_capture` included, on an
+/// early return as on a panic.
 struct CaptureCloser<'c, 'a> {
     capturer: &'c GraphCapturer<'a>,
 }
@@ -214,7 +215,7 @@ impl CaptureCloser<'_, '_> {
 
 impl CaptureCloser<'_, '_> {
     fn close_capture(&self) {
-        if let CapturePhase::Planning | CapturePhase::Recording = self.capturer.phase() {
+        if let CaptureStage::Planning | CaptureStage::Recording = self.capturer.phase() {
             self.capturer.discard();
         }
     }

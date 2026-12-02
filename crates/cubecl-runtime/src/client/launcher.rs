@@ -1,7 +1,6 @@
 use super::{
     Client,
     call::on_stream,
-    capturer::{CapturePhase, GraphCapturer},
     locality::expect_local,
     peer_binder::PeerBinder,
     profiler::{Profiler, WindowStart},
@@ -121,9 +120,12 @@ impl Launcher<'_> {
     /// How the launch runs on the stream: resolved only, while the stream plans a capture.
     fn launch_mode(&self) -> LaunchMode {
         let stream = self.client.service_stream();
-        match GraphCapturer::new(self.client).phase() {
-            CapturePhase::Planning => LaunchMode::planning(stream),
-            CapturePhase::Idle | CapturePhase::Recording => LaunchMode::new(stream),
+        // Asked as cheaply as possible: every launch asks, and no stream planning answers already,
+        // without the capture record's lock.
+        let captures = &self.client.utilities().captures;
+        match captures.any_planning() && captures.is_planning(self.stream_id) {
+            true => LaunchMode::planning(stream),
+            false => LaunchMode::new(stream),
         }
     }
 

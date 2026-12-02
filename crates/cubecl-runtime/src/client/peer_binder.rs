@@ -33,13 +33,10 @@ impl<'a> PeerBinder<'a> {
     /// What the client's kernels can do with memory `peer` shared: none for itself or another
     /// runtime.
     pub fn access(&self, peer: &Client) -> PeerAccess {
-        let peer_device = peer.device().device_id();
-        if peer.service_id().service != self.client.service_id().service
-            || peer_device == self.client.device().device_id()
-        {
+        if !is_peer(self.client.service_id(), peer.service_id()) {
             return PeerAccess::None;
         }
-        self.reaches(peer_device)
+        self.reaches(peer.device().device_id())
     }
 
     /// `handle`, shared with the other devices of the runtime.

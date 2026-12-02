@@ -1,7 +1,7 @@
 use super::{
     buffer_creator::{BufferCreator, bytes_of},
     call::exclusive_failed,
-    capturer::{CapturePhase, GraphCapturer},
+    capturer::{CaptureStage, GraphCapturer},
     collective_queuer::CollectiveQueuer,
     graph::Graph,
     launcher::Launcher,
@@ -702,11 +702,11 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// When `src` or `dst` break the Assumptions, or are of another device, which breaks the
-    /// type's, before this device queues its part; peers already queued are left waiting. While
-    /// this client queues its part, also when the transport, `dtype` or `device_ids` break the
-    /// Assumptions, and on a blocking device handle, which breaks the type's. A client that
-    /// discards communication checks none of those.
+    /// When the sizes of `src` and `dst` break the Assumptions, before this device queues its
+    /// part; peers already queued are left waiting. While this client queues its part, also when
+    /// `src` or `dst` is of another device or the device handle blocks, which break the type's
+    /// Assumptions, and when the transport, `dtype` or `device_ids` break this call's. A client
+    /// that [discards communication](Self::discards_communication) checks only the sizes.
     pub fn all_reduce(
         &mut self,
         src: Handle,
@@ -746,16 +746,16 @@ impl Client {
 
     /// Launches the `kernel` with the given `bindings`.
     ///
+    /// # Assumptions
+    ///
+    /// A peer binding is of another device of this runtime, whose memory this device has the
+    /// [access](Self::peer_access) its parameter needs.
+    ///
     /// # Guarantees
     ///
     /// - A grid with no cube queues nothing.
     /// - A kernel with a `Peer` parameter reaches the device before the call returns.
     /// - A launch whose timing the device refuses still runs, untimed.
-    ///
-    /// # Assumptions
-    ///
-    /// A peer binding is of another device of this runtime, whose memory this device has the
-    /// [access](Self::peer_access) its parameter needs.
     ///
     /// # Panics
     ///
@@ -947,7 +947,7 @@ impl Client {
     pub fn is_capturing(&self) -> bool {
         matches!(
             GraphCapturer::new(self).phase(),
-            CapturePhase::Planning | CapturePhase::Recording
+            CaptureStage::Planning | CaptureStage::Recording
         )
     }
 
@@ -1128,10 +1128,14 @@ impl Client {
 
     /// Measure the execution time of some inner operations.
     ///
+    /// # Assumptions
+    ///
+    /// The device can be taken exclusively: no other holder has it, and its runner runs.
+    ///
     /// # Guarantees
     ///
-    /// The window is abandoned when `func` panics: the abandon is queued, and reaches the device
-    /// with the next flush.
+    /// The window is abandoned when `func` panics. On a device handle that runs work on a thread
+    /// of its own, the abandon reaches the device at once.
     ///
     /// # Errors
     ///
@@ -1139,8 +1143,8 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// When the device could not be taken, and when `func` panics: its panic is raised again on
-    /// the caller, after the window is abandoned.
+    /// When the device could not be taken, which breaks the Assumption, and when `func` panics:
+    /// its panic is raised again on the caller, after the window is abandoned.
     #[track_caller]
     pub fn profile<O: Send + 'static>(
         &self,
