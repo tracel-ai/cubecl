@@ -73,16 +73,24 @@ impl<A: HostMemoryApi> HostImporter<A> {
     }
 
     /// Waits for the work queued on the stream before the last release, then lets go of every
-    /// release that completed.
+    /// release, which all complete by then.
     ///
     /// # Errors
     ///
-    /// The driver's failure to wait, after which a release whose event the driver cannot query
-    /// is let go of as a failed query lets go of it.
+    /// The driver's failure to wait, after which only the releases a query finds complete are let
+    /// go of, and one whose event the driver cannot query as a failed query lets go of it.
     pub fn complete_releases(&mut self) -> Result<(), DriverError> {
-        let waited = (self.pending.back()).map_or(Ok(()), |release| release.event.sync_host());
-        self.drop_completed();
-        waited
+        let Some(last) = self.pending.back() else {
+            return Ok(());
+        };
+        if let Err(err) = last.event.sync_host() {
+            self.drop_completed();
+            return Err(err);
+        }
+        (self.pending.drain(..))
+            .flat_map(|release| release.released)
+            .for_each(Self::let_go);
+        Ok(())
     }
 
     /// Releases the imports among `ids` behind the work queued on the stream so far.

@@ -1104,7 +1104,8 @@ impl Client {
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     pub fn memory_cleanup(&self) -> Result<(), ServerError> {
         BufferCreator::new(self).cleanup()
     }
