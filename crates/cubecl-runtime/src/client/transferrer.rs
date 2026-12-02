@@ -121,6 +121,11 @@ impl Transferrer<'_> {
             src_descriptor.handle.memory.descriptor().is_shareable(),
             "a device to device transfer refuses imported host memory"
         );
+        let (src, dst) = (self.src.service_id(), self.dst.service_id());
+        assert!(
+            src.service == dst.service,
+            "a device to device transfer from {src} should go to a device of its runtime, not {dst}"
+        );
     }
 
     /// Panics on the caller when the runtime has no device transport.
