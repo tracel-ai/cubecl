@@ -53,6 +53,7 @@ pub use cubecl_runtime::memory_management::{
     MemoryScope, StreamMemoryReport,
 };
 pub use cubecl_runtime::server;
+pub use cubecl_runtime::storage::HOST_MEMORY_ALIGNMENT_BYTES;
 pub use cubecl_runtime::throughput;
 pub use cubecl_runtime::tune;
 
