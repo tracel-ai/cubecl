@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{answer_or_closed, call_failed, on_stream},
+    call::{answer_or_closed, call_failed, on_stream, submit_quietly},
 };
 use crate::server::{ProfileError, ProfilingToken, Server, ServerError};
 use cubecl_common::{device_handle::DeviceHandle, profile::ProfileDuration};
@@ -166,7 +166,9 @@ fn close_window<O: Send + 'static>(
 /// Queues the drop of `window`, unmeasured.
 fn queue_abandon(device: &DeviceHandle<dyn Server>, window: ProfileWindow) {
     let ProfileWindow { stream_id, token } = window;
-    device.submit(move |server| server.abandon_profile(stream_id, token));
+    submit_quietly(device, move |server| {
+        server.abandon_profile(stream_id, token)
+    });
 }
 
 /// Abandons the window it holds when dropped, as when the profiled work panics, unless the

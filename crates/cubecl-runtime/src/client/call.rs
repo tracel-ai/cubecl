@@ -6,8 +6,18 @@
 use super::Client;
 use crate::server::{Server, ServerError};
 use alloc::{boxed::Box, format, vec::Vec};
-use cubecl_common::device_handle::CallError;
+use cubecl_common::device_handle::{CallError, DeviceHandle};
 use cubecl_environment::{backtrace::BackTrace, future::DynFut, stream::StreamId};
+
+/// Queues `task` on `device`, and lets it go rather than panicking when the device can no
+/// longer take it: a guard calls this while its thread may be unwinding, where a second panic
+/// aborts the process.
+pub fn submit_quietly(
+    device: &DeviceHandle<dyn Server>,
+    task: impl FnOnce(&mut dyn Server) + Send + 'static,
+) {
+    core::mem::drop(device.spawn(task));
+}
 
 /// The one answer of a call over one descriptor.
 pub fn only<T>(answers: Vec<T>) -> T {

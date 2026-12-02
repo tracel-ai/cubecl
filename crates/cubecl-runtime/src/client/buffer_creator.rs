@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{answer_or_closed, on_stream, only},
+    call::{answer_or_closed, on_stream, only, submit_quietly},
     locality::{contiguous_bytes, expect_local, flat_bytes},
 };
 use crate::{
@@ -260,8 +260,9 @@ impl WindowCloser<'_> {
     fn close_window(&self) {
         let stream_id = self.stream_id;
         // `Auto` closes the innermost window, the server's windows being a stack.
-        self.device
-            .submit(move |server| server.allocation_mode(MemoryAllocationMode::Auto, stream_id));
+        submit_quietly(self.device, move |server| {
+            server.allocation_mode(MemoryAllocationMode::Auto, stream_id)
+        });
     }
 }
 

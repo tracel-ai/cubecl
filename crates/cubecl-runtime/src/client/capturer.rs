@@ -96,6 +96,21 @@ impl<'a> GraphCapturer<'a> {
             false => CapturePhase::Idle,
         }
     }
+
+    /// Ends the stream's capture and releases the graph it sealed, answering nothing: a device
+    /// that can no longer take the call is let go rather than panicked on, as a guard calls this
+    /// while its thread may be unwinding.
+    pub fn discard(&self) {
+        let stream_id = self.client.stream_id();
+        let ended = self
+            .client
+            .device()
+            .spawn(move |server| server.end_capture(stream_id))
+            .join();
+        if let Ok(Ok(id)) = ended {
+            core::mem::drop(Graph::new(id, self.client.device().clone(), stream_id));
+        }
+    }
 }
 
 impl GraphCapturer<'_> {
@@ -200,7 +215,7 @@ impl CaptureCloser<'_, '_> {
 impl CaptureCloser<'_, '_> {
     fn close_capture(&self) {
         if let CapturePhase::Planning | CapturePhase::Recording = self.capturer.phase() {
-            core::mem::drop(self.capturer.stop());
+            self.capturer.discard();
         }
     }
 }

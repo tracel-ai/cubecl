@@ -1,4 +1,4 @@
-use super::call::answer_or_closed;
+use super::call::{answer_or_closed, submit_quietly};
 use crate::{
     id::GraphId,
     server::{Server, ServerError},
@@ -116,8 +116,9 @@ impl GraphReplayer {
         // only thread allowed to touch it) and only once in-flight replays have
         // completed — `replay` returns at enqueue time, not completion. The
         // backend syncs the stream before it destroys.
-        self.device
-            .submit(move |server| server.graph_destroy(id, stream_id));
+        submit_quietly(&self.device, move |server| {
+            server.graph_destroy(id, stream_id)
+        });
     }
 }
 
