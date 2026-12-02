@@ -88,6 +88,7 @@ impl DeviceService for MetalServer {
         );
 
         cubecl_cpp::metal::register_metal_features(&mut device_props);
+        device_props.features.host_memory_import = true;
 
         let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
         let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);

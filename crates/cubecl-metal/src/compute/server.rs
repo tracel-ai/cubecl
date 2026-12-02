@@ -21,8 +21,8 @@ use cubecl_core::{
     MemoryConfiguration,
     prelude::*,
     server::{
-        BufferBinding, CopyDescriptor, IoError, KernelArguments, KernelResource, ProfileError,
-        ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CopyDescriptor, Handle, IoError, KernelArguments, KernelResource,
+        ProfileError, ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
     },
 };
 use cubecl_environment::future::{self, DynFut};
@@ -36,8 +36,11 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{ManagedResource, StorageAllocator},
-    stream::{ExecuteScope, FailureStore, MultiStream, StreamCapture, WriteScoped, failed_writing},
+    storage::{HostRange, ManagedResource, StorageAllocator},
+    stream::{
+        ExecuteScope, FailureStore, MultiStream, StreamCapture, WriteScoped, failed_writing,
+        refuse_forbidden_writes,
+    },
     timestamp_profiler::TimestampProfiler,
 };
 use objc2::rc::Retained;
@@ -240,7 +243,17 @@ impl MetalServer {
     }
 }
 
-impl ServerCommunication for MetalServer {}
+impl ServerCommunication for MetalServer {
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => failed_writing(self, stream, written, error),
+            None => self.streams.written(written.iter()),
+        }
+    }
+}
 
 impl WriteScoped for MetalServer {
     type Streams = MultiStream<MetalStreamBackend>;
@@ -281,6 +294,16 @@ impl Server for MetalServer {
             backtrace: cubecl_environment::backtrace::BackTrace::capture(),
         }
         .into())
+    }
+
+    fn import_host_memory(
+        &mut self,
+        host: HostRange,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        Ok(self
+            .command_no_inputs(stream_id)?
+            .import_host_memory(&host)?)
     }
 
     fn initialize_memory(
@@ -400,6 +423,11 @@ impl Server for MetalServer {
         // the launch instead, and the scope settles that too.
         let mut written = self.write_set();
         written.extend(bindings.buffers_written(io.as_deref()).cloned());
+        let Ok(written) =
+            refuse_forbidden_writes(self, stream_id, &bindings, io.as_deref(), written)
+        else {
+            return;
+        };
         ExecuteScope::launching(
             self,
             kernel_id.clone(),
