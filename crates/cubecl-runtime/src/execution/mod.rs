@@ -15,7 +15,8 @@
 //! a kernel — the first of a [`CompileAndAutotune`](ProcessMode::CompileAndAutotune)
 //! pass, or the first tune before it measures — which compiles the whole
 //! queue in one batch. Under `CompileAndAutotune` every launch compiles its
-//! kernel and is discarded, and the tunes measure. A workload then pays for
+//! kernel and is discarded, except those a tune gathers, which queue to compile
+//! together, and the tunes measure. A workload then pays for
 //! compilation and tuning without paying for the work that provoked them,
 //! which is what makes producing a shippable environment affordable.
 //!
