@@ -954,11 +954,12 @@ impl Client {
     /// # Guarantees
     ///
     /// - `host` stays pinned and alive until the last work reading the handle completes. Once
-    ///   nothing holds the handle, a binding of it or a graph reading it, an import or
-    ///   [cleanup](Self::memory_cleanup) on the stream that imported it queues the release behind
-    ///   that work, and a later one lets go of `host` once the release completes, unpinning it
-    ///   when no other device still imports it. Dropping the caller's own `host` frees nothing
-    ///   the devices still read.
+    ///   nothing holds the handle, a binding of it or a graph reading it, an import on the stream
+    ///   that imported it queues the release behind that work, and a later import or cleanup lets
+    ///   go of `host` once the release completes; a [cleanup](Self::memory_cleanup) waits for
+    ///   that work and lets go of it itself. Letting go unpins `host` when no other device still
+    ///   imports it, unless the driver refuses, which leaks it pinned. Dropping the caller's own
+    ///   `host` frees nothing the devices still read.
     /// - The handle is never [mutable in place](Handle::can_mut), and a [write](Self::write) to
     ///   it, or a launch that may write it, fails the handle.
     /// - A graph records kernels reading an import made before the recording.
@@ -2150,7 +2151,8 @@ impl Client {
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// stream's fault, when waiting on it to release an import reveals one.
     pub fn memory_cleanup(&self) -> Result<(), ServerError> {
         self.device
             .submit_blocking(move |server| {

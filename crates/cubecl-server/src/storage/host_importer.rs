@@ -72,6 +72,11 @@ impl<A: HostMemoryApi> HostImporter<A> {
         self.imported.get(id).map(|(ptr, _)| *ptr)
     }
 
+    /// Whether a release still waits on the work queued on the stream before it.
+    pub fn has_pending_release(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Releases the imports among `ids` behind the work queued on the stream so far.
     pub fn release_after_stream(&mut self, ids: &[StorageId]) {
         let released: Vec<_> = ids

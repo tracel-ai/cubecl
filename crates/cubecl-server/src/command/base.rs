@@ -141,14 +141,15 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// # Guarantees
     ///
-    /// Lets go of every import the current stream released, once the work queued before it is
-    /// done.
+    /// Waits for the current stream's work before each import it released, then lets go of the
+    /// import as [`HostImports`](crate::storage::HostImports) does, rather than leave it to a
+    /// later cleanup. A stream with no release pending is not waited on.
     ///
     /// # Errors
     ///
     /// Refused while any stream records a graph: releasing memory waits on
     /// the device, and a wait on a stream that records aborts its capture.
-    /// The stream's fault, when waiting on it reveals one.
+    /// The stream's fault, when waiting on it for a release reveals one.
     pub fn memory_cleanup(&mut self) -> Result<(), ServerError> {
         self.refuse_while_recording()?;
         let stream = self.streams.current();
@@ -167,8 +168,16 @@ impl<'a, D: Driver> Command<'a, D> {
         stream.host_memory().cleanup(Cleanup::Explicit, failures);
 
         // The flush above only queues an import's release behind the stream's work.
-        D::Stream::fence(self.streams.current().signal()).sync_host()?;
-        self.flush_storage();
+        if self
+            .streams
+            .current()
+            .device_memory()
+            .storage()
+            .has_pending_release()
+        {
+            D::Stream::fence(self.streams.current().signal()).sync_host()?;
+            self.flush_storage();
+        }
         Ok(())
     }
 
