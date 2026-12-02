@@ -60,7 +60,13 @@ impl DeviceHandleSpec for ReentrantMutexDeviceHandle {
             .map
             .borrow()
             .contains_key(&TypeId::of::<S>());
-        started.then(|| Self::locate::<S>(device_id))
+        started.then(|| ReentrantMutexDeviceHandle {
+            lock,
+            device_id,
+            type_id: TypeId::of::<S>(),
+            type_name: core::any::type_name::<S>(),
+            init: init_state::<S>,
+        })
     }
 
     fn device_id(&self) -> DeviceId {

@@ -46,7 +46,7 @@ fn test_running_reaches_a_started_service() {
 }
 
 #[test]
-fn test_running_starts_no_service() {
+fn test_running_answers_none_for_a_service_never_started() {
     let context = DeviceFixture::new(
         DeviceHandle::<TestDeviceState<1>>::new,
         DeviceHandle::<TestDeviceState<1>>::shutdown,

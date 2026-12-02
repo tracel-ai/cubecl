@@ -143,28 +143,6 @@ impl Client {
         Self::reaching::<S>(DeviceHandle::<S>::new(device_id))
     }
 
-    /// The client of `device_id` when a server of type `S` already runs there, without
-    /// starting one.
-    pub(crate) fn running<S: ServerStorage>(device_id: DeviceId) -> Option<Self> {
-        DeviceHandle::<S>::running(device_id).map(Self::reaching::<S>)
-    }
-
-    /// The client reaching the server `context` holds.
-    fn reaching<S: ServerStorage>(context: DeviceHandle<S>) -> Self {
-        let context = context.seen_as(as_server::<S>);
-        let utilities = context
-            .utilities()
-            .downcast::<ServerUtilities>()
-            .expect("a device's utilities should be the `ServerUtilities` its server made");
-
-        Self {
-            device: context,
-            utilities,
-            stream_id: None,
-            load_peer: Self::load::<S>,
-        }
-    }
-
     /// The service this client reaches: what its handles are stamped with.
     pub fn service_id(&self) -> ServiceId {
         self.device.service_id()
@@ -1217,6 +1195,28 @@ impl Client {
     /// The client of `device_id`, of this client's runtime.
     pub(crate) fn load_peer(&self, device_id: DeviceId) -> Client {
         (self.load_peer)(device_id)
+    }
+
+    /// The client of `device_id` when a server of type `S` already runs there, without
+    /// starting one.
+    pub(crate) fn running<S: ServerStorage>(device_id: DeviceId) -> Option<Self> {
+        DeviceHandle::<S>::running(device_id).map(Self::reaching::<S>)
+    }
+
+    /// The client reaching the server `context` holds.
+    fn reaching<S: ServerStorage>(context: DeviceHandle<S>) -> Self {
+        let context = context.seen_as(as_server::<S>);
+        let utilities = context
+            .utilities()
+            .downcast::<ServerUtilities>()
+            .expect("a device's utilities should be the `ServerUtilities` its server made");
+
+        Self {
+            device: context,
+            utilities,
+            stream_id: None,
+            load_peer: Self::load::<S>,
+        }
     }
 
     /// The stream its launches go out on, on its device's service: what a

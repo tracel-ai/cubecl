@@ -1488,6 +1488,29 @@ mod tests {
     }
 
     #[test]
+    fn test_running_answers_none_while_the_device_shuts_down() {
+        let handle = mock_fixture();
+        let runner_id = RunnerId {
+            device: handle.device_id(),
+            stage: MockService::stage(),
+        };
+        let shutting_down = |marked: bool| {
+            let mut guard = CHANNELS.lock();
+            let registry = guard.get_or_insert_with(Registry::default);
+            match marked {
+                true => registry.shutting_down.insert(runner_id),
+                false => registry.shutting_down.remove(&runner_id),
+            }
+        };
+
+        shutting_down(true);
+        let running = ChannelDeviceHandle::running::<MockService>(handle.device_id());
+        shutting_down(false);
+
+        assert!(running.is_none());
+    }
+
+    #[test]
     fn test_basic_execution_and_state_persistence() {
         let handle = mock_fixture();
 
