@@ -117,7 +117,7 @@ fn copy_encoded<F: Float, I: Numeric, WP: Size>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let loads = comptime!(load.counts(&space).iter().product::<usize>());
+    let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     // The loads dealt to the units that fill, as a straight fill's lines are.
     for load in Walk::copy(&fill, comptime!(loads).runtime()) {
         encode_load_into::<F, I, WP, LW>(
@@ -175,7 +175,8 @@ fn encode_load_into<F: Float, I: Numeric, WP: Size, LW: Size>(
         let mut to = Coords::<u32>::new();
         #[unroll]
         for p in 0..rank {
-            let inner = comptime!(load.offset_along(offset, space.dimension_at(p)) as u32);
+            let inner =
+                comptime!(load.as_stated().offset_along(offset, space.dimension_at(p)) as u32);
             let coord = start.at(p) + inner;
             at.push(coord);
             push_where_spanned(&mut to, coord, from.contains(space.dimension_at(p)));
@@ -277,7 +278,7 @@ pub fn calibrate<F: Float>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let blocks = comptime!((load.counts(&space).iter().product::<usize>() * n) as u32);
+    let blocks = comptime!((load.as_stated().counts(&space).iter().product::<usize>() * n) as u32);
     // Lanes share a word's blocks where the plane is a word wide; a unit alone, or a plane
     // narrower than a word, takes a word at a time. The plane's width is the launch's, the
     // same for every unit, so the shuffles below are the whole plane's.
@@ -451,8 +452,8 @@ fn calibrate_block<F: Float, LW: Size>(
     let packing = this.packing();
     let dtype = comptime!(packing.scale_dtype(this.element()));
     let space = comptime!(this.placement().space.clone());
-    let (along, _) = comptime!(load.along_one_dimension("Tile::quantize_from"));
-    let block = from.subspace(&from.difference(&space));
+    let (along, _) = comptime!(load.as_stated().along_one_dimension("Tile::quantize_from"));
+    let block = from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>());
     let lines = block.tiles(&line.space());
     let blocks = comptime!(ScaleBlocks {
         along,
@@ -591,13 +592,17 @@ fn push_line_coord(
     #[comptime] dimension: Dimension,
 ) {
     match fixed {
-        Some(fixed) => at.push(comptime!(line.offset_in(fixed, block, dimension) as u32).runtime()),
+        Some(fixed) => {
+            at.push(comptime!(line.as_stated().offset_in(fixed, block, dimension) as u32).runtime())
+        }
         None => at.push(line_offset_in(l, line.clone(), block, dimension)),
     }
 }
 
-/// [`VectorTile::offset_in`] of a line counted at run time: its number unravelled over the order
-/// `block`'s lines are walked in, which is known at expansion.
+/// [`StatedVectorTile::offset_in`] of a line counted at run time: its number unravelled over the
+/// order `block`'s lines are walked in, which is known at expansion.
+///
+/// [`StatedVectorTile::offset_in`]: crate::layout::storage::vector_tile::StatedVectorTile::offset_in
 #[cube]
 fn line_offset_in(
     l: u32,
@@ -605,7 +610,7 @@ fn line_offset_in(
     #[comptime] block: &Space,
     #[comptime] dimension: Dimension,
 ) -> u32 {
-    let order = line.order(block);
+    let order = line.as_stated().order(block);
     let p = block.position(dimension);
     let mut rest = l;
     let mut loads = 0u32;
@@ -701,7 +706,12 @@ fn one_block_a_load(
     scales: &Space,
     scale_load: &VectorTile,
 ) -> bool {
-    let block = values.subspace(&values.difference(scales));
+    let block = values.subspace(
+        &values
+            .shape()
+            .difference(scales.shape())
+            .collect::<Vec<_>>(),
+    );
     scale_load.values() == 1
         && load.values() == block.cells()
         && load.extents().iter().all(|&(dimension, extent)| {

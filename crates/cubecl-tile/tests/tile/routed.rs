@@ -35,7 +35,7 @@ const LINE: usize = 4;
 /// another cannot land on the right answer.
 const ROUTES: [u32; TOKENS] = [2, 0, 2, 1];
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `x[m, k]`.
 fn activations(depth: usize) -> Vec<f32> {

@@ -153,7 +153,7 @@ impl PageTable {
             last_entry,
             // A bound pool holds a page at least; one stated by hand is kept off underflow.
             last_page: last_index(pool_pages),
-            page_size: paging.page_size,
+            page_size: paging.page_position_count,
             sequence_axis,
             position_axis,
             unit,

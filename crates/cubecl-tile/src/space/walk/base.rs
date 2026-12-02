@@ -22,12 +22,17 @@ use crate::space::walk::portion::{self, Portion};
 pub struct Walk {
     /// The level's tiles along each dimension, which a reversed dimension counts back from.
     tiles: Coords<usize>,
+    /// The steps the walk takes along each dimension: a Position Usage by dimension.
     counts: Coords<usize>,
+    /// This instance's position along each dimension: a Position Usage by dimension.
     positions: Coords<usize>,
+    /// The steps between this instance's tiles along each dimension: a Position Usage by
+    /// dimension.
     scales: Coords<usize>,
     /// Per-dimension routed coordinate ([`routed`](Walk::routed)), `0` elsewhere.
     route: Coords<u32>,
-    /// Which dimensions [`route`](Self::route) speaks for.
+    /// Which dimensions [`route`](Self::route) speaks for: a Membership Usage, asked whether it
+    /// holds a dimension's position.
     #[cube(comptime)]
     routed_at: Vec<usize>,
     base: usize,
@@ -40,7 +45,7 @@ pub struct Walk {
     space: Space,
     #[cube(comptime)]
     level: Level,
-    /// How the level distributes each dimension of the space, in dimension order.
+    /// How the level distributes each dimension of the space: a Position Usage by dimension.
     #[cube(comptime)]
     distributes: Vec<DimensionDistribution>,
     /// Whether iterating this walk unrolls.
@@ -163,7 +168,10 @@ impl Walk {
     }
 
     /// This walk over the `steps` regions starting at flat step `base`.
-    /// The caller must keep `base + steps` within [`total`](Walk::total); nothing checks it.
+    ///
+    /// # Assumptions
+    ///
+    /// `base + steps` is within [`total`](Walk::total); nothing checks it.
     pub fn range(self, base: usize, steps: usize) -> Walk {
         intrinsic!(|_| self.with_range(base, steps))
     }
@@ -405,11 +413,11 @@ impl Walk {
                     within, fillers, ..
                 },
             ) => DimensionDistribution::unit_within(within, fillers),
-            (None, _) => {
-                DimensionDistribution::hardware(distribution.scope, distribution.cube_axis)
-                    .divided_by(inner_weight)
-                    .remainder(instances.at(p))
-            }
+            (None, _) => mixed_radix_digit_of(
+                DimensionDistribution::hardware(distribution.scope, distribution.cube_axis),
+                inner_weight,
+                instances.at(p),
+            ),
         }
     }
 
@@ -522,10 +530,9 @@ impl Walk {
     /// The coordinate of step `idx` along dimension `p` (last dimension fastest).
     fn step_coord(&self, idx: usize, #[comptime] p: usize) -> usize {
         let rank = comptime!(self.space.rank());
-        let quot = idx.divided_by(
-            self.counts
-                .product(comptime!(((p + 1)..rank).collect::<Vec<_>>())),
-        );
+        let inner = self
+            .counts
+            .product(comptime!(((p + 1)..rank).collect::<Vec<_>>()));
         // `% count` is skipped when `idx` has no more significant coordinate, which constant
         // evaluation cannot know; except for a count of one, where `% 1` is `0`.
         let count = self.counts.at(p);
@@ -534,11 +541,8 @@ impl Walk {
             .counts
             .product(comptime!((0..p).collect::<Vec<_>>()))
             .constant();
-        if comptime!(one != Some(1) && earlier == Some(1)) {
-            quot
-        } else {
-            quot.remainder(count)
-        }
+        let outermost = comptime!(one != Some(1) && earlier == Some(1));
+        step_coordinate(idx, inner, count, outermost)
     }
 
     /// The tile dimension `p`'s step coordinate `coord` reaches, with the instance's position added
@@ -640,14 +644,14 @@ impl Walk {
     /// The most turns a copy's walk writes out one after another ([`copy`](Walk::copy)): past
     /// it, a loop strides by the units. A runtime stride stalls each store on Metal's in-order
     /// pipe; a long run written out bloats the kernel.
-    const MOST_WRITTEN_TURNS: usize = 8;
+    const MOST_WRITTEN_TURN_COUNT: usize = 8;
 
     /// Whether a copy of `lines` lines that `level` deals writes its turns out: where each unit
     /// takes a known few of them, a known count of lines dealt to a known count of units.
     pub(crate) fn copy_turns_written(level: &Level, lines: Option<usize>) -> bool {
         lines
             .and_then(|lines| level.copy_turns(lines))
-            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURNS)
+            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURN_COUNT)
     }
 
     /// The position of the one dimension `level`'s units take in turns ([`Count::InTurns`]): such a
@@ -728,7 +732,7 @@ impl WalkExpand {
     /// This walk, stepping the run along `dimension`.
     fn with_run(mut self, dimension: Dimension) -> Self {
         assert!(
-            self.level.dimensions() == [dimension] && !self.level.is_reversed(dimension),
+            self.level.dimensions().eq([dimension]) && !self.level.is_reversed(dimension),
             "Walk::over_run: a walk over a run along {dimension:?} steps that dimension alone, in order"
         );
         self.run = Some(dimension);
@@ -888,6 +892,25 @@ impl WalkExpand {
     }
 }
 
+/// The coordinate of step `idx` along a dimension `count` steps long, below which `inner` steps
+/// of the finer dimensions pass for each of its own: no remainder taken where it is the
+/// `outermost` one, whose quotient no coarser dimension wraps.
+#[cube(harness)]
+fn step_coordinate(idx: usize, inner: usize, count: usize, #[comptime] outermost: bool) -> usize {
+    let quotient = idx.divided_by(inner);
+    if outermost {
+        quotient
+    } else {
+        quotient.remainder(count)
+    }
+}
+
+/// The digit of `index` of radix `count` whose finer digits weigh `weight` together.
+#[cube(harness)]
+fn mixed_radix_digit_of(index: usize, weight: usize, count: usize) -> usize {
+    index.divided_by(weight).remainder(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,7 +975,7 @@ mod tests {
         assert!(Walk::copy_turns_written(&level, Some(256)));
         assert!(Walk::copy_turns_written(
             &level,
-            Some(64 * Walk::MOST_WRITTEN_TURNS)
+            Some(64 * Walk::MOST_WRITTEN_TURN_COUNT)
         ));
     }
 
@@ -962,10 +985,28 @@ mod tests {
     fn a_copy_of_many_or_unknown_turns_strides() {
         let known = Level::copied_by(ComputeScope::Cube, Some(64));
         let unknown = Level::copied_by(ComputeScope::Cube, None);
-        let many = 64 * (Walk::MOST_WRITTEN_TURNS + 1);
+        let many = 64 * (Walk::MOST_WRITTEN_TURN_COUNT + 1);
         assert!(!Walk::copy_turns_written(&known, Some(many)));
         assert!(!Walk::copy_turns_written(&known, None));
         assert!(!Walk::copy_turns_written(&unknown, Some(256)));
+    }
+
+    /// A step's coordinate is its quotient by the finer steps, wrapped by its own count.
+    #[test]
+    fn a_step_coordinate_wraps_within_its_count() {
+        assert_eq!(step_coordinate::harness::<TestRuntime>(23, 4, 3, false), 2);
+    }
+
+    /// The outermost dimension's coordinate is its quotient whole.
+    #[test]
+    fn an_outermost_step_coordinate_is_not_wrapped() {
+        assert_eq!(step_coordinate::harness::<TestRuntime>(23, 4, 3, true), 5);
+    }
+
+    /// A digit is the index past its finer digits, within its radix.
+    #[test]
+    fn a_digit_is_read_past_its_finer_digits() {
+        assert_eq!(mixed_radix_digit_of::harness::<TestRuntime>(23, 4, 3), 2);
     }
 
     /// An even deal takes a constant count, and an unknown count of units bounds nothing.

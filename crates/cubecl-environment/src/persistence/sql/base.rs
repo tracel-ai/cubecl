@@ -48,12 +48,6 @@ impl From<i64> for Param<'_> {
 pub(crate) enum SqlError {
     /// Another connection held what the call needed past the busy timeout.
     Busy(String),
-    /// A file opened for this process alone is open in another process.
-    #[cfg_attr(
-        sqlite_engine,
-        expect(dead_code, reason = "SQLite opens every file for any process")
-    )]
-    HeldByAnotherProcess(String),
     /// The file is damaged.
     Corrupt(String),
     /// The file is not a database.
@@ -72,7 +66,6 @@ impl core::fmt::Display for SqlError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Busy(message)
-            | Self::HeldByAnotherProcess(message)
             | Self::Corrupt(message)
             | Self::NotADatabase(message)
             | Self::ReadOnly(message)
@@ -101,10 +94,6 @@ pub(crate) enum Opening {
     ReadOnly,
     /// Read and written, by this process and any other sharing the file.
     Shared,
-    /// Read and written by this process alone, which the engine refuses
-    /// while another process has the file open
-    /// ([`SqlError::HeldByAnotherProcess`]).
-    ProcessLocal,
     /// A file this process alone writes and may compact (`VACUUM`): a bundle
     /// being staged.
     Staging,

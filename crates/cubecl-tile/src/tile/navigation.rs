@@ -206,7 +206,7 @@ pub fn over(this: &Tile, #[comptime] level: &Level) -> Walk {
 #[cube]
 pub fn witnessed_space(#[comptime] space: &Space, a: &Tile, b: &Tile, c: &Tile) -> Space {
     let mut sizes = Sequence::<usize>::new();
-    if !space.is_static() {
+    if !space.shape().is_static() {
         push_witnessed_sizes(&mut sizes, space, a, b, c);
     }
     Space::with_sizes(space, sizes)
@@ -227,7 +227,7 @@ fn push_witnessed_sizes(
         let dimension = space.dimension_at(p);
         // Evaluate `Static` dimensions here so one `Dynamic` dimension doesn't require a bound
         // for the rest.
-        let size = match space.extent_raw(dimension) {
+        let size = match space.shape().extent_raw(dimension) {
             Extent::Static(n) => comptime!(n).runtime(),
             Extent::Dynamic => witnessed_extent(dimension, a, b, c),
         };

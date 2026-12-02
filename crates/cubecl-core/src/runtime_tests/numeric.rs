@@ -111,6 +111,9 @@ pub fn test_tf32_scalar_and_vector_rounding<R: Runtime>(client: Client) {
     }
 }
 
+/// What the shift tests fill their output with before the launch: no expected value.
+const UNWRITTEN: u32 = 0x5A5A_5A5A;
+
 /// Arithmetic shift of an `i32` reinterpreted from a `u32`: signedness must come from the shift,
 /// not from where the operand came from.
 #[cube(launch)]
@@ -140,13 +143,15 @@ pub fn test_shr_signed_from_unsigned<R: Runtime>(client: Client) {
     ];
     for (lanes, launch) in [1, 4].into_iter().zip(launches) {
         let input = client.create_from_slice(u32::as_bytes(&values));
-        let output = client.empty(values.len() * size_of::<i32>());
+        // Filled, so a launch that writes nothing fails rather than reading back memory an
+        // earlier buffer left holding the expected values.
+        let output = client.create_from_slice(i32::as_bytes(&[UNWRITTEN as i32; 4]));
         launch(
             &client,
             CubeCount::new_single(),
             CubeDim::new_1d(32),
-            unsafe { BufferArg::from_raw_parts(input, values.len() / lanes) },
-            unsafe { BufferArg::from_raw_parts(output.clone(), values.len() / lanes) },
+            unsafe { BufferArg::from_raw_parts(input, values.len()) },
+            unsafe { BufferArg::from_raw_parts(output.clone(), values.len()) },
         );
         let bytes = client.read_one(output).unwrap();
         assert_eq!(i32::from_bytes(&bytes), expected, "width={lanes}");
@@ -181,13 +186,15 @@ pub fn test_shr_unsigned_from_signed<R: Runtime>(client: Client) {
     ];
     for (lanes, launch) in [1, 4].into_iter().zip(launches) {
         let input = client.create_from_slice(i32::as_bytes(&values));
-        let output = client.empty(values.len() * size_of::<u32>());
+        // Filled, so a launch that writes nothing fails rather than reading back memory an
+        // earlier buffer left holding the expected values.
+        let output = client.create_from_slice(u32::as_bytes(&[UNWRITTEN; 4]));
         launch(
             &client,
             CubeCount::new_single(),
             CubeDim::new_1d(32),
-            unsafe { BufferArg::from_raw_parts(input, values.len() / lanes) },
-            unsafe { BufferArg::from_raw_parts(output.clone(), values.len() / lanes) },
+            unsafe { BufferArg::from_raw_parts(input, values.len()) },
+            unsafe { BufferArg::from_raw_parts(output.clone(), values.len()) },
         );
         let bytes = client.read_one(output).unwrap();
         assert_eq!(u32::from_bytes(&bytes), expected, "width={lanes}");

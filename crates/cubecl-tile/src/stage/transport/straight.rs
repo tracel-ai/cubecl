@@ -52,7 +52,7 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
     let fill = comptime!(this.access().copy.clone());
     let total_c = total.constant();
     // A gathered destination's line count must equal the compacted window's.
-    let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
+    let cells = comptime!(compaction.as_ref().map(|c| c.cells_in_lines_of(w)));
     comptime!(assert!(
         cells.is_none_or(|n| total_c.is_some_and(|t| t as usize == n)),
         "Memory::fill_straight: a gathered source fills a destination of {total_c:?} lines, \
@@ -264,7 +264,10 @@ fn plain_source<'a, I2: Numeric, W: Size>(
 /// The innermost extent of `space` in cells, checked against both widths; `None` when `Dynamic`.
 /// The extent must be a whole number of `sw`-wide source lines.
 pub fn fill_extent(space: &Space, sw: usize, w: usize, check: bool) -> Option<usize> {
-    match space.extent_raw(space.dimension_at(space.rank() - 1)) {
+    match space
+        .shape()
+        .extent_raw(space.dimension_at(space.rank() - 1))
+    {
         Extent::Static(e) => static_fill_extent(e, sw),
         Extent::Dynamic => dynamic_fill_extent(sw, w, check),
     }

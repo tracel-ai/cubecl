@@ -131,7 +131,7 @@ pub struct BlockScaledOperands {
     /// The type of a block scale.
     pub scales: FloatKind,
     /// Values of `k` one scale covers.
-    pub block: usize,
+    pub block_value_count: usize,
 }
 
 impl BlockScaledOperands {
@@ -145,7 +145,7 @@ impl BlockScaledOperands {
             m: m as u32,
             n: n as u32,
             k: k as u32,
-            scales_factor: (k / self.block) as u32,
+            scales_factor: (k / self.block_value_count) as u32,
         }
     }
 
@@ -160,7 +160,7 @@ impl BlockScaledOperands {
             lhs: float(instruction.a_type)?,
             rhs: float(instruction.b_type)?,
             scales: float(instruction.scales_type)?,
-            block: (instruction.k as usize).checked_div(scales)?,
+            block_value_count: (instruction.k as usize).checked_div(scales)?,
         })
     }
 

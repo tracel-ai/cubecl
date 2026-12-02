@@ -777,23 +777,26 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
         }
     }
 
+    /// Visits `root` and everything nested in it once, each after the states it reads where no loop
+    /// feeds them: blocks and their ops last to first, and an op after the ops of its regions.
+    ///
+    /// An op visited before its regions reads their entry states unset, and settling them later
+    /// visits it again along with every op above it in its block, once per region op.
     fn initialize_inner(
         &mut self,
         solver: &DataflowSolver,
         ctx: &Context,
         root: Ptr<Operation>,
     ) -> Result<()> {
-        self.process_operation(solver, ctx, root)?;
-
         for region in root.deref(ctx).regions() {
-            for block in region.deref(ctx).iter(ctx) {
+            for block in region.deref(ctx).iter(ctx).rev() {
                 self.visit_block(solver, ctx, block)?;
                 for op in block.deref(ctx).iter(ctx).rev() {
                     self.initialize_inner(solver, ctx, op)?;
                 }
             }
         }
-        Ok(())
+        self.process_operation(solver, ctx, root)
     }
 }
 

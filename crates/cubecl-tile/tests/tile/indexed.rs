@@ -39,7 +39,7 @@ const EXPERTS: usize = 3;
 /// cannot land on the right answer.
 const ROUTES: [u32; ROWS] = [2, 0, 2, 1];
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The steps of `K` a walking kernel takes: two of them over the features.
 const K_STEP: usize = 2;

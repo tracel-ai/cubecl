@@ -19,7 +19,6 @@ workspace = true
 [features]
 autotune-checks = []
 persistence = ["std", "cubecl-environment/persistence"]
-# The native caches on SQLite instead of Turso; see `cubecl-environment`.
 channel-cell = []
 channel-mpsc = []
 channel-mutex = []
@@ -33,7 +32,9 @@ default = [
 ]
 exclusive-memory-only = []
 profile-tracy = ["dep:tracy-client"]
-rusqlite = ["persistence", "cubecl-environment/rusqlite"]
+# Deprecated: native persistence is always on SQLite now, so this only turns on
+# `persistence`. Kept so that manifests naming it still build.
+rusqlite = ["persistence"]
 std = [
     "cubecl-common/std",
     "cubecl-environment/std",

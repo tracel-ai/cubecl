@@ -1,4 +1,7 @@
-use cubecl_core::ir::{ElemType, FloatKind, features::Features};
+use cubecl_core::ir::{
+    ElemType, FloatKind,
+    features::{Features, TypeUsage},
+};
 use cubecl_runtime::{client::Client, throughput::ComputeCmmaConfig};
 
 use crate::throughput::compute_direct;
@@ -20,6 +23,16 @@ impl Arithmetic {
         }
 
         dtypes
+    }
+
+    /// Whether the device of `features` does arithmetic in `dtype`, rather than only converting
+    /// or storing it: a type it does not has no arithmetic probe that lowers.
+    pub(super) fn computed_in(features: &Features, dtype: ElemType) -> bool {
+        features
+            .types
+            .elem
+            .get(&dtype)
+            .is_some_and(|uses| uses.contains(TypeUsage::Arithmetic))
     }
 
     /// The probe issues no loads, so it sweeps down from the widest vector kept in registers.

@@ -54,6 +54,7 @@ pub use cache::table::LAYOUT_PREFIX;
 pub use cache::table::{StoredTune, TuneEntry, TuneTableName};
 pub use hook::bounds_generator::BoundsGenerator;
 pub use key::anchor::Anchor;
+pub(crate) use measure::candidate_gathering::CandidateGathering;
 pub use set::autotune_output::AutotuneOutput;
 // `cubecl-common` cannot depend on `cubecl-runtime`, so `Work` lives there and
 // autotune bounds and benchmark reporting share one definition.

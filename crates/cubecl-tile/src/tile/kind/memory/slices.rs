@@ -27,7 +27,10 @@ pub fn scale_add_along<E: Float>(
     #[comptime] space: &Space,
     #[comptime] dimension: Dimension,
 ) {
-    let (slices, length) = comptime!((space.slices_along(dimension), space.extent(dimension)));
+    let (slices, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
     let width = this.load_width(space, length, "DimensionSlices::scale_add");
     let loads = comptime!(length / width);
     let size!(W) = width;
@@ -56,7 +59,10 @@ pub fn mul_exp_along<E: Float>(
     #[comptime] space: &Space,
     #[comptime] dimension: Dimension,
 ) {
-    let (slices, length) = comptime!((space.slices_along(dimension), space.extent(dimension)));
+    let (slices, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
     let width = this.load_width(space, length, "DimensionSlices::mul_exp");
     let loads = comptime!(length / width);
     let size!(W) = width;
@@ -88,7 +94,10 @@ pub fn maxima_along<E: Float>(
     #[comptime] space: &Space,
     #[comptime] dimension: Dimension,
 ) -> Array<E> {
-    let (slices, length) = comptime!((space.slices_along(dimension), space.extent(dimension)));
+    let (slices, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
     let width = this.load_width(space, length, "DimensionSlices::maxima");
     let loads = comptime!(length / width);
     let size!(W) = width;
@@ -119,7 +128,10 @@ pub fn exp2_scaled_minus_along<E: Float>(
     #[comptime] space: &Space,
     #[comptime] dimension: Dimension,
 ) {
-    let (count, length) = comptime!((space.slices_along(dimension), space.extent(dimension)));
+    let (count, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
     let width = this.load_width(space, length, "DimensionSlices::exp2_scaled_minus");
     let loads = comptime!(length / width);
     let size!(W) = width;
@@ -153,7 +165,10 @@ pub fn sums_along<E: Float>(
     #[comptime] space: &Space,
     #[comptime] dimension: Dimension,
 ) -> Array<E> {
-    let (slices, length) = comptime!((space.slices_along(dimension), space.extent(dimension)));
+    let (slices, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
     let width = this.load_width(space, length, "DimensionSlices::sums");
     let loads = comptime!(length / width);
     let size!(W) = width;
@@ -205,7 +220,9 @@ pub fn probabilities_along<E: Float>(
     #[comptime] broadcast: Broadcast,
 ) {
     let (slices, length) = comptime!((
-        space.slices_along(space.dimension_at(space.rank() - 1)),
+        space
+            .shape()
+            .slices_along(space.dimension_at(space.rank() - 1)),
         space.extent_at(space.rank() - 1)
     ));
     let step = broadcast.position;
@@ -248,7 +265,9 @@ pub fn softmax_gradient_along<E: Float>(
     #[comptime] broadcast: Broadcast,
 ) {
     let (slices, length) = comptime!((
-        space.slices_along(space.dimension_at(space.rank() - 1)),
+        space
+            .shape()
+            .slices_along(space.dimension_at(space.rank() - 1)),
         space.extent_at(space.rank() - 1)
     ));
     let step = broadcast.position;

@@ -450,7 +450,12 @@ pub fn edged<'b, T: Numeric, W: Size, C: Coordinates + 'b>(
     view: View<'b, Vector<T, W>, C>,
     #[comptime] check: bool,
 ) -> Masked<'b, Vector<T, W>, C> {
-    let identity = comptime!(Boundary::edge_identity(&this.window().boundaries));
+    let identity = comptime!(
+        BoundaryModes {
+            modes: &this.window().boundaries
+        }
+        .identity()
+    );
     match identity {
         Some(monoid) => Masked::filled(
             view,
@@ -662,7 +667,7 @@ pub fn whole_matrix(
 pub fn projection_in_kernel(this: &Memory, #[comptime] space: &Space) -> ProjectionInKernel {
     let load = this.vector_tile(space);
     ProjectionInKernel::new(
-        Coords::constant(comptime!(load.counts(space))),
+        Coords::constant(comptime!(load.as_stated().counts(space))),
         this.map().clone(),
         space.clone(),
         comptime!(this.projection().clone()),
@@ -918,10 +923,10 @@ fn cut_axis(
 ) -> AxisCut {
     let dimension = space.dimension_at(p);
     // The edge counts loads: along a dimension a load spans, over its extent there.
-    let edge = comptime!(load.loads_in(
+    let edge = comptime!(load.as_stated().loads_in(
         dimension,
         step.level.extent_in(space, dimension).get(),
-        space.extent_raw(dimension)
+        space.shape().extent_raw(dimension)
     ));
     let index = step.coord(dimension);
     let from = this.window().origin.at(p);
@@ -1152,6 +1157,15 @@ pub fn within(
         this.store().vector_size()
     ));
 
+    // Past `until` the window reads zero, and a masked read fills every axis with one value.
+    let boundaries = comptime!(zeroed_along(&this.window().boundaries, rank, at));
+    comptime!(assert!(
+        BoundaryModes { modes: &boundaries }.identity().is_none(),
+        "Memory::within: a window reads zero past `until` along {dimension:?}, so no other \
+         dimension of it should read a monoid's identity but the sum's past its edge; it reads {:?}'s",
+        BoundaryModes { modes: &boundaries }.identity()
+    ));
+
     let mut origin = Coords::<i32>::new();
     let mut bound = Coords::<u32>::new();
     #[unroll]
@@ -1178,7 +1192,7 @@ pub fn within(
             this.window().extent.clone(),
             bound,
             comptime!(this.window().signed),
-            comptime!(zeroed_along(&this.window().boundaries, rank, at)),
+            boundaries.clone(),
         ),
         comptime!(cut_where_moved(moved)),
         start,
@@ -1279,7 +1293,7 @@ fn gathered_dimension_descent(
     #[comptime] pa: usize,
 ) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
-    let n = axis_map.terms().len();
+    let n = axis_map.as_stated().terms.len();
     let picks = comptime!((0..n).collect::<Vec<_>>());
     let lined = pa == projection.physical_rank() - 1;
 
@@ -1288,7 +1302,7 @@ fn gathered_dimension_descent(
     let mut spans = Coords::<u32>::new();
     #[unroll]
     for t in 0..n {
-        let term = comptime!(axis_map.terms()[t]);
+        let term = comptime!(axis_map.as_stated().terms[t]);
         let edge = comptime!(cut.level.extent_in(&cut.space, term.dimension).get());
         let (moved, span) =
             term_descent(cut, map, projection, term, edge, lined, vector_size, pa, t);
@@ -1297,7 +1311,7 @@ fn gathered_dimension_descent(
     }
     let advance = terms.sum(picks.clone());
 
-    if !axis_map.is_rational() {
+    if !axis_map.as_stated().is_rational() {
         whole_descent(projection, cut, &spans, advance, lined, vector_size, pa)
     } else {
         rational_descent(projection, map, &spans, advance, pa)
@@ -1338,12 +1352,12 @@ fn rational_descent(
     #[comptime] pa: usize,
 ) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
-    let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
+    let picks = comptime!((0..axis_map.as_stated().terms.len()).collect::<Vec<_>>());
     // No `/ vector_size`: `Projection::validate` forces width `1` on a rational innermost
     // dimension.
     let numerator = advance.plus(map.residues.at(pa));
     let field = spans.sum(picks);
-    match axis_map.divisor() {
+    match axis_map.as_stated().divisor {
         Divisor::Static(d) => divided_descent(numerator, field, comptime!(d as u32)),
         Divisor::Dynamic { .. } => divided_descent(
             numerator,
@@ -1427,8 +1441,8 @@ fn whole_descent(
     #[comptime] pa: usize,
 ) -> AxisDescent {
     let axis_map = projection.physical_axis(pa);
-    let picks = comptime!((0..axis_map.terms().len()).collect::<Vec<_>>());
-    let span = if !axis_map.has_dynamic_scale() {
+    let picks = comptime!((0..axis_map.as_stated().terms.len()).collect::<Vec<_>>());
+    let span = if !axis_map.as_stated().has_dynamic_scale() {
         comptime!(static_span(
             projection,
             &cut.level,
@@ -1500,7 +1514,7 @@ fn lined_step(
 ) -> usize {
     assert!(
         (edge * s).is_multiple_of(vector_size)
-            || matches!(space.extent_raw(term.dimension), Extent::Static(x) if x == edge),
+            || matches!(space.shape().extent_raw(term.dimension), Extent::Static(x) if x == edge),
         "Memory::at: the innermost edge {edge} of {:?} is neither a whole number \
          of {vector_size}-wide lines nor the dimension's whole extent, so a step would \
          start mid-line",
@@ -1549,7 +1563,11 @@ fn load_edge(
 ) -> Option<usize> {
     match level.extent_in(space, dimension) {
         Extent::Dynamic => None,
-        edge => Some(load.loads_in(dimension, edge.get(), space.extent_raw(dimension))),
+        edge => Some(load.as_stated().loads_in(
+            dimension,
+            edge.get(),
+            space.shape().extent_raw(dimension),
+        )),
     }
 }
 
@@ -1577,7 +1595,7 @@ fn level_cut(
         && (0..rank).all(|p| {
             let dimension = operand.dimension_at(p);
             edges[p].is_none()
-                || (matches!(operand.extent_raw(dimension), Extent::Static(_))
+                || (matches!(operand.shape().extent_raw(dimension), Extent::Static(_))
                     && !level.overhangs(parent, operand, dimension))
         });
     WindowCut::Level { edges, nested }

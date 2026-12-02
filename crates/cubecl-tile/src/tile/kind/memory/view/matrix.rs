@@ -48,7 +48,9 @@ impl TileMatrix {
     /// The `i`-th matrix of a tile whose window is `bound`, over the dimensions
     /// [`MatrixDimensions`] names, each dimension counted in `load`s: a run along the innermost
     /// dimension for a plain buffer, and for one stored in tiles, every dimension the load spans
-    /// ([`VectorTile::counts`]).
+    /// ([`StatedVectorTile::counts`]).
+    ///
+    /// [`StatedVectorTile::counts`]: crate::layout::storage::vector_tile::StatedVectorTile::counts
     pub fn batch(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
@@ -60,7 +62,7 @@ impl TileMatrix {
         let rank = space.rank();
         // Rounded up like the buffer's own load count, so a checked read covers a partial last
         // load.
-        let counts = load.counts(space);
+        let counts = load.as_stated().counts(space);
         // A row, or a column, steps the innermost dimension of its group, so a load may reach along
         // that dimension and no other: the loads of a group are then consecutive rows (or columns),
         // in order. A dimension of one inside a group steps nothing, so the innermost is the last

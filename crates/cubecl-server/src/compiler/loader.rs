@@ -1427,7 +1427,10 @@ mod tests {
         });
 
         let mut loader = loader(4);
-        loader.target.compiler.slow = true;
+        // The batch's wall also holds the store and the records it writes,
+        // which a loaded runner stretches by hundreds of milliseconds: the
+        // lowerings are long enough that three of them outlast that.
+        loader.target.compiler.lowering = core::time::Duration::from_millis(250);
         // A source the store takes: a session that changes nothing keeps
         // nothing it observed.
         loader.target.compiler.shared_source = true;
@@ -1482,7 +1485,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_kernel_without_a_source_finalizes_where_it_lowered() {
         let mut loader = loader(4);
-        loader.target.compiler.slow = true;
+        loader.target.compiler.lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1568,7 +1571,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_queue_compiles_on_several_threads() {
         let mut loader = loader(4);
-        loader.target.compiler.slow = true;
+        loader.target.compiler.lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..8 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1812,6 +1815,10 @@ mod tests {
         scratch_bytes: 64,
     };
 
+    /// A lowering long enough for other threads to pick up the rest of the
+    /// queue.
+    const SLOW_LOWERING: core::time::Duration = core::time::Duration::from_millis(20);
+
     #[derive(Debug, Default)]
     struct FakeCompiler {
         lowered: AtomicUsize,
@@ -1819,9 +1826,9 @@ mod tests {
         failing: Option<u32>,
         /// The number of the kernel whose lowering panics.
         panicking: Option<u32>,
-        /// Whether lowering takes long enough for other threads to pick up
-        /// the rest of the queue.
-        slow: bool,
+        /// How long each lowering takes: long enough, when set, for other
+        /// threads to pick up the rest of the queue.
+        lowering: core::time::Duration,
         /// The threads lowering ran on.
         threads: Mutex<BTreeSet<String>>,
         /// Whether every kernel lowers to the same source.
@@ -1858,9 +1865,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(alloc::format!("{:?}", std::thread::current().id()));
-            if self.slow {
-                std::thread::sleep(core::time::Duration::from_millis(20));
-            }
+            std::thread::sleep(self.lowering);
 
             let number = (0..64)
                 .find(|number| Numbered(*number).id() == id.kernel)
