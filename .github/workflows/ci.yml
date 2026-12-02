@@ -123,16 +123,18 @@ jobs:
     strategy:
       matrix:
         rust: [stable, prev]
-        # A runner is lost about 69 minutes in, and cubecl-tile's tests alone take about 40 of
-        # them: they run on a runner of their own.
-        part: [tile, rest]
+        # cubecl-tile's tests share a runner with cubecl-core's trybuild tests, which build their
+        # own copy of the dependencies. The rest run on the other, so both take about as long.
+        part: [tile-core, rest]
         include:
-          - part: tile
+          - part: tile-core
             # The CPU runtime compiles the kernels of every test thread together, where lavapipe
             # compiles them one at a time on its device thread.
             test-args: --target crates --only cubecl-tile --features cubecl/cpu
+            # cubecl-core has no `cubecl/cpu` feature, so it runs on its own.
+            more-test-args: --target crates --only cubecl-core
           - part: rest
-            test-args: --exclude cubecl-tile
+            test-args: --exclude cubecl-tile,cubecl-core
           - rust: stable
             toolchain: stable
           - rust: prev
@@ -162,7 +164,11 @@ jobs:
           # Full debug info at opt-level 1 fills the runner's disk once trybuild builds its own
           # copy of the dependencies. Line tables still turn on the kernels' own debug info.
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
-        run: xtask test --ci ${{ matrix.test-args }}
+        run: |
+          xtask test --ci ${{ matrix.test-args }}
+          if [ -n "${{ matrix.more-test-args }}" ]; then
+            xtask test --ci ${{ matrix.more-test-args }}
+          fi
 
   linux-miri-tests:
     runs-on: [
