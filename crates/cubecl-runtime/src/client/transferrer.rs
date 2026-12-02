@@ -1,10 +1,10 @@
 use super::{
     Client,
     buffer_creator::BufferCreator,
-    call::future_or_closed,
+    call::future_on_stream,
     collective_queuer::{CollectiveQueuer, PEER_ORDER},
     communication_issuer::CommunicationIssuer,
-    locality::{expect_local, flat_bytes},
+    locality::{expect_local, flat_bytes, is_peer},
 };
 use crate::{
     logging::{Communication, ExecutionKind, ExecutionScope, StreamRole, TransferRoute},
@@ -102,8 +102,7 @@ impl Transferrer<'_> {
     /// on distinct devices, and the memory is the device's own rather than imported.
     fn goes_on_device(&self, src: &Handle) -> bool {
         self.src.has_device_transport()
-            && self.dst.service_id().service == self.src.service_id().service
-            && self.dst.device().device_id() != self.src.device().device_id()
+            && is_peer(self.src.service_id(), self.dst.service_id())
             && src.memory.is_shareable()
     }
 
@@ -133,7 +132,6 @@ impl Transferrer<'_> {
         );
         let shape = src_descriptor.shape.clone();
         let elem_size = src_descriptor.elem_size;
-        let stream_id_src = self.src.stream_id();
         let carried = carries_failed_read(&src_descriptor, self.dst);
         let transfer = crate::logging::issue(|| {
             ExecutionKind::Communication(Communication::Transfer {
@@ -146,11 +144,9 @@ impl Transferrer<'_> {
         .filter(crate::logging::ReportedExecution::times_communications)
         .map(|transfer| (transfer, Instant::now()));
 
-        let read = future_or_closed(
-            self.src
-                .device()
-                .submit_blocking(move |server| server.read(vec![src_descriptor], stream_id_src)),
-        );
+        let read = future_on_stream(self.src, move |server, stream_id| {
+            server.read(vec![src_descriptor], stream_id)
+        });
         let read = cubecl_environment::future::block_on(read);
         if let Err(error) = &read
             && !carried

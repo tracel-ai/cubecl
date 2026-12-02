@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{answer_or_closed, call_failed},
+    call::{answer_or_closed, call_failed, on_stream},
 };
 use crate::server::{ProfileError, ProfilingToken, Server, ServerError};
 use cubecl_common::{device_handle::DeviceHandle, profile::ProfileDuration};
@@ -45,11 +45,9 @@ impl<'a> Profiler<'a> {
     /// A window opened where the stream is.
     pub fn start(&self) -> Result<ProfileWindow, ProfileError> {
         let stream_id = self.client.stream_id();
-        let token = answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.start_profile(stream_id)),
-        )
+        let token = on_stream(self.client, move |server, stream_id| {
+            server.start_profile(stream_id)
+        })
         .map_err(|err| ProfileError::from(&err))?;
         Ok(ProfileWindow { stream_id, token })
     }

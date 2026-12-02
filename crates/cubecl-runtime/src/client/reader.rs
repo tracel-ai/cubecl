@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{answer_or_closed, future_or_closed},
+    call::{future_on_stream, on_stream},
     locality::{flat_bytes, local, local_bindings},
 };
 #[cfg(not(target_family = "wasm"))]
@@ -58,12 +58,9 @@ impl<'a> Reader<'a> {
         {
             return Box::pin(core::future::ready(Err(err)));
         }
-        let stream_id = self.client.stream_id();
-        future_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.read(descriptors, stream_id)),
-        )
+        future_on_stream(self.client, move |server, stream_id| {
+            server.read(descriptors, stream_id)
+        })
     }
 
     pub fn read_one_descriptor(
@@ -115,7 +112,6 @@ impl<'a> Reader<'a> {
         &self,
         handle: Handle,
     ) -> Result<ManagedResource<<S::Storage as StorageAllocator>::Resource>, ServerError> {
-        let stream_id = self.client.stream_id();
         let binding = handle.binding();
         local(self.client.service_id(), &binding)?;
         if !self.serves::<S>() {
@@ -125,12 +121,12 @@ impl<'a> Reader<'a> {
                 backtrace: BackTrace::capture(),
             });
         }
-        answer_or_closed(self.client.device().submit_blocking(move |server| {
+        on_stream(self.client, move |server, stream_id| {
             let server = (server as &mut dyn Any)
                 .downcast_mut::<S>()
                 .expect("the server should be an `S`, as checked before submitting");
             server.get_resource(binding, stream_id)
-        }))
+        })
     }
 
     /// Whether the failures the buffers of `handles` carry let them be trusted, with no barrier.
@@ -139,12 +135,9 @@ impl<'a> Reader<'a> {
         handles: impl IntoIterator<Item = &'h Handle>,
     ) -> Result<(), ServerError> {
         let bindings = local_bindings(self.client.service_id(), handles)?;
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.check(bindings, stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.check(bindings, stream_id)
+        })
     }
 
     /// The barrier on the client's stream, then the failures the buffers of `handles` carry.
@@ -152,16 +145,13 @@ impl<'a> Reader<'a> {
         &self,
         handles: impl IntoIterator<Item = &'h Handle>,
     ) -> DynFut<Result<(), ServerError>> {
-        let stream_id = self.client.stream_id();
         let bindings = match local_bindings(self.client.service_id(), handles) {
             Ok(bindings) => bindings,
             Err(err) => return Box::pin(core::future::ready(Err(err))),
         };
-        future_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.sync(bindings, stream_id)),
-        )
+        future_on_stream(self.client, move |server, stream_id| {
+            server.sync(bindings, stream_id)
+        })
     }
 }
 
@@ -178,12 +168,9 @@ impl Reader<'_> {
     fn check_source(&self, source: &CopyDescriptor<Handle>) -> Result<(), ServerError> {
         let binding = source.handle.to_binding();
         local(self.client.service_id(), &binding)?;
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.check(vec![binding], stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.check(vec![binding], stream_id)
+        })
     }
 }
 

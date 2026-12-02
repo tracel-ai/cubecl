@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::answer_or_closed,
+    call::{answer_or_closed, on_stream},
     locality::{contiguous_bytes, expect_local, flat_bytes},
 };
 use crate::{
@@ -194,12 +194,9 @@ impl<'a> BufferCreator<'a> {
             .into());
         }
         let host = HostRange::new(host.clone(), range)?;
-        let stream_id = self.stream_id;
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.import_host_memory(host, stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.import_host_memory(host, stream_id)
+        })
     }
 
     /// Moves each of `bytes` that [needs it](needs_staging) into a staging buffer the device
@@ -212,12 +209,9 @@ impl<'a> BufferCreator<'a> {
             return;
         }
         let sizes: Vec<usize> = staged.iter().map(|bytes| bytes.len()).collect();
-        let stream_id = self.stream_id;
-        let Ok(stagings) = answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.staging(&sizes, stream_id)),
-        ) else {
+        let Ok(stagings) = on_stream(self.client, move |server, stream_id| {
+            server.staging(&sizes, stream_id)
+        }) else {
             return;
         };
         for (bytes, mut staging) in staged.into_iter().zip(stagings) {

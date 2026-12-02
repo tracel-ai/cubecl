@@ -26,6 +26,12 @@ pub fn local(service: ServiceId, binding: &BufferBinding) -> Result<(), ServerEr
     })
 }
 
+/// Whether `other` is a peer of `own`: another device of the same runtime, which a transport
+/// between devices or a peer mapping can reach.
+pub fn is_peer(own: ServiceId, other: ServiceId) -> bool {
+    other.service == own.service && other.device != own.device
+}
+
 /// [`local`] for a call that has no error to return: a foreign handle is a bug in the caller,
 /// and the alternative to stopping here is reading another device's memory.
 #[track_caller]

@@ -3,10 +3,38 @@
 //! [`CallResultExt::unwrap_or_resume`](cubecl_common::device_handle::CallResultExt::unwrap_or_resume)
 //! does.
 
-use crate::server::ServerError;
+use super::Client;
+use crate::server::{Server, ServerError};
 use alloc::{boxed::Box, format};
 use cubecl_common::device_handle::CallError;
-use cubecl_environment::{backtrace::BackTrace, future::DynFut};
+use cubecl_environment::{backtrace::BackTrace, future::DynFut, stream::StreamId};
+
+/// What `call` answers, run on `client`'s device thread on the client's stream, or the error of
+/// a closed service.
+pub fn on_stream<R: Send, E: From<ServerError> + Send>(
+    client: &Client,
+    call: impl FnOnce(&mut dyn Server, StreamId) -> Result<R, E> + Send,
+) -> Result<R, E> {
+    let stream_id = client.stream_id();
+    answer_or_closed(
+        client
+            .device()
+            .submit_blocking(move |server| call(server, stream_id)),
+    )
+}
+
+/// [`on_stream`], for a call that answers with a future.
+pub fn future_on_stream<R: Send + 'static>(
+    client: &Client,
+    call: impl FnOnce(&mut dyn Server, StreamId) -> DynFut<Result<R, ServerError>> + Send,
+) -> DynFut<Result<R, ServerError>> {
+    let stream_id = client.stream_id();
+    future_or_closed(
+        client
+            .device()
+            .submit_blocking(move |server| call(server, stream_id)),
+    )
+}
 
 /// The answer of a blocking call, or the error of a closed service: a client still issuing
 /// work as the process exits ([`DeviceHandle::close`](cubecl_common::device_handle::DeviceHandle))

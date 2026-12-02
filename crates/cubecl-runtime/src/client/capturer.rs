@@ -1,4 +1,4 @@
-use super::{Client, call::answer_or_closed, graph::Graph};
+use super::{Client, call::on_stream, graph::Graph};
 use crate::server::ServerError;
 
 /// Runs a capture plans before recording whatever it found: a cold fused path settles by its
@@ -35,51 +35,37 @@ impl<'a> GraphCapturer<'a> {
     }
 
     pub fn prepare(&self) -> Result<(), ServerError> {
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.graph_prepare(stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.graph_prepare(stream_id)
+        })
     }
 
     pub fn end_run(&self) -> Result<bool, ServerError> {
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.graph_end_run(stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.graph_end_run(stream_id)
+        })
         .map_err(|err| self.abandon(err))
     }
 
     pub fn start_run(&self) -> Result<(), ServerError> {
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.graph_start_run(stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.graph_start_run(stream_id)
+        })
         .map_err(|err| self.abandon(err))
     }
 
     pub fn start(&self) -> Result<(), ServerError> {
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.begin_capture(stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.begin_capture(stream_id)
+        })
         .map_err(|err| self.abandon(err))
     }
 
     pub fn stop(&self) -> Result<Graph, ServerError> {
         let stream_id = self.client.stream_id();
-        let id = answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.end_capture(stream_id)),
-        )?;
+        let id = on_stream(self.client, move |server, stream_id| {
+            server.end_capture(stream_id)
+        })?;
         Ok(Graph::new(id, self.client.device().clone(), stream_id))
     }
 
@@ -167,12 +153,9 @@ impl GraphCapturer<'_> {
     /// keeping a buffer it placed as a temporary, and answer whether there was one (see
     /// [`Server::graph_prepare_retry`](crate::server::Server::graph_prepare_retry)).
     fn prepare_retry(&self) -> Result<bool, ServerError> {
-        let stream_id = self.client.stream_id();
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.graph_prepare_retry(stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.graph_prepare_retry(stream_id)
+        })
     }
 
     /// End this stream's planning after `err`, which is handed back, so the stream may capture

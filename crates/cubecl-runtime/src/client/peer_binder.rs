@@ -1,4 +1,8 @@
-use super::{Client, call::answer_or_closed, locality::local};
+use super::{
+    Client,
+    call::answer_or_closed,
+    locality::{is_peer, local},
+};
 use crate::server::{
     BufferBinding, Handle, KernelResource, PeerAccess, PeerBinding, PeerMemory, ServerError,
 };
@@ -77,7 +81,7 @@ impl PeerBinder<'_> {
             return Some(KernelResource::Buffer(peer.binding().clone()));
         }
         assert!(
-            service.service == own.service,
+            is_peer(own, service),
             "a peer buffer of {service} was launched on {own}, of another runtime"
         );
         let access = self.reaches(service.device);

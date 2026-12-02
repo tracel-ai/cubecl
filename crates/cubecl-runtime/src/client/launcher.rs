@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::answer_or_closed,
+    call::on_stream,
     capturer::GraphCapturer,
     locality::expect_local,
     peer_binder::PeerBinder,
@@ -72,12 +72,9 @@ impl<'a> Launcher<'a> {
 
     /// Flushes the server's commands queued on the client's stream, handing them to the device.
     pub fn flush(&self) -> Result<(), ServerError> {
-        let stream_id = self.stream_id;
-        answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.flush(stream_id)),
-        )
+        on_stream(self.client, move |server, stream_id| {
+            server.flush(stream_id)
+        })
     }
 }
 
