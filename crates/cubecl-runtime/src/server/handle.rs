@@ -117,6 +117,21 @@ impl PeerMemory {
         *self.inner.failure.lock() = Some(error);
     }
 
+    /// Work on another device that was to write `written`, this memory as a kernel binds it,
+    /// failed with `error`: the memory carries it here for the other peers that read it, and
+    /// on its owner for a read there, claimed on `written`'s stream.
+    ///
+    /// The owner's claim is not joined: it runs in the owner's own order, ahead of any read
+    /// submitted after the caller synced that device, and a refusal never waits on it.
+    pub fn fail_on_owner(&self, written: BufferBinding, error: ServerError) {
+        self.fail(error.clone());
+        let stream = written.stream;
+        drop(
+            self.owner()
+                .spawn(move |server| server.fail_writes(stream, alloc::vec![written], error)),
+        );
+    }
+
     /// Work writing the memory was enqueued. Whether it carried a failure until now.
     pub fn repair(&self) -> bool {
         self.inner.failure.lock().take().is_some()

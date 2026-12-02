@@ -97,17 +97,8 @@ impl Launcher<'_> {
         Some(flusher)
     }
 
-    /// Refuses the launch when a buffer of `bindings` or a dynamic `count` is another device's:
-    /// another device's memory binds only through a `Peer` parameter, and its coordinates mean
-    /// nothing here. Answers whether it refused.
-    ///
-    /// # Guarantees
-    ///
-    /// A refused launch is queued nowhere, and every buffer it declares written, on any device,
-    /// carries [`ServerError::ForeignHandle`] on its owner: the caller's declaration stands in
-    /// for the compiled kernel's answer, as for a kernel that never compiled. A launch the stream
-    /// discards writes nothing, so its refusal claims nothing either.
-    #[track_caller]
+    /// Refuses the launch when a buffer of `bindings` or a dynamic `count` is another device's,
+    /// as [`Client::launch`] guarantees. Answers whether it refused.
     fn refuse_foreign(
         &self,
         count: &CubeCount,
@@ -128,12 +119,14 @@ impl Launcher<'_> {
         else {
             return false;
         };
-        if !launch_mode.discards_launch() {
-            let error = foreign_error(service, foreign);
-            let refuser = ForeignRefuser::new(self.client);
-            refuser.refuse(bindings.buffers_written(None).cloned(), error.clone());
-            refuser.refuse_peers(bindings.peers_written(None), error);
+        // A discarded launch writes nothing, so its refusal claims nothing either.
+        if launch_mode.discards_launch() {
+            return true;
         }
+        let error = foreign_error(service, foreign);
+        let refuser = ForeignRefuser::new(self.client);
+        refuser.refuse(bindings.buffers_written(None).cloned(), error.clone());
+        refuser.refuse_peers(bindings.peers_written(None), error);
         true
     }
 

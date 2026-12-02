@@ -51,16 +51,7 @@ impl PeerLaunch {
     /// owner for a read there.
     pub fn failed(&self, error: &ServerError) {
         for binding in &self.written {
-            let peer = shared(binding);
-            peer.fail(error.clone());
-            let written = vec![binding.clone()];
-            let error = error.clone();
-            // Not joined: the owner settles it in its own order, ahead of any
-            // read submitted after the caller synced this device.
-            drop(
-                peer.owner()
-                    .spawn(move |server| server.fail_writes(written, error)),
-            );
+            shared(binding).fail_on_owner(binding.clone(), error.clone());
         }
     }
 

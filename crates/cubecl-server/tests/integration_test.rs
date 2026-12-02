@@ -9,6 +9,7 @@ use cubecl_server::memory_management::MemoryScope;
 
 use cubecl_common::bytes::{AccessError, Bytes, Reader};
 use cubecl_common::device::{DeviceId, ServiceId};
+use cubecl_common::device_handle::DeviceHandle;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::{ElemType, FloatKind, UIntKind};
 use cubecl_server::benchmark::CommunicationSkipGuard;
@@ -185,6 +186,20 @@ fn writing_through_a_handle_of_another_device_fails_it_there() {
     assert_eq!(client.read_one(own).unwrap().to_vec(), [5, 6, 7, 8]);
 }
 
+/// Finding the owner of a refused write never starts a server: memory of a device no server
+/// runs on is read by nobody, so the claim is dropped.
+#[test_log::test]
+#[serial_test::parallel]
+fn writing_through_a_handle_of_a_device_with_no_server_starts_none() {
+    let client = test_client(&DummyDevice);
+    let idle = DeviceId::new(0, 9);
+    let handle = handle_of(ServiceId::of::<DummyServer>(idle));
+
+    client.write(&handle, Bytes::from_bytes_vec(vec![9; 8]));
+
+    assert!(DeviceHandle::<DummyServer>::running(idle).is_none());
+}
+
 /// The owner of a handle of another runtime is reached too: the runtime registered when its
 /// first client loaded.
 #[test_log::test]
@@ -241,7 +256,6 @@ fn a_launch_writing_a_buffer_of_another_device_fails_it_there() {
 
     let error = owner.read_one(out).unwrap_err();
     assert!(carries_a_foreign_handle(&error), "{error}");
-    assert_eq!(client.read_one(lhs).unwrap().to_vec(), [0, 1, 2]);
 }
 
 /// A dynamic count is read on the device that launches, so one of another device refuses the

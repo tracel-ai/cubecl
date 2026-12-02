@@ -625,10 +625,8 @@ impl ServerCommunication for CudaServer {
         Ok(self.get_resource(binding, stream)?.resource().ptr)
     }
 
-    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError) {
-        if let Some(stream) = written.first().map(|binding| binding.stream) {
-            failed_writing(self, stream, written, error);
-        }
+    fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
+        failed_writing(self, stream, written, error);
     }
 
     fn peer_enqueued(&mut self, written: Vec<BufferBinding>) {
