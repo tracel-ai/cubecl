@@ -258,6 +258,32 @@ fn a_launch_writing_a_buffer_of_another_device_fails_it_there() {
     assert!(carries_a_foreign_handle(&error), "{error}");
 }
 
+/// A refused launch with no output on its own device still fails a profile open on the stream
+/// it was issued on: a refused candidate must not measure as a fast one. A runtime of its own,
+/// since the dummy server profiles a whole device and a failure beside it would fail this one.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_refused_launch_with_only_foreign_outputs_fails_the_profile_around_it() {
+    let client = Client::load::<DummyServer<Isolated>>(DeviceId::new(0, 5));
+    let owner = Client::load::<DummyServer<Isolated>>(DeviceId::new(0, 6));
+    let lhs = client.create_from_slice(&[0u8, 1, 2]);
+    let rhs = client.create_from_slice(&[4u8, 4, 4]);
+    let out = owner.create_from_slice(&[7u8, 7, 7]);
+
+    let profiled = client.profile(
+        || {
+            client.launch(
+                Box::new(KernelTask::new(DummyElementwiseAddition)),
+                CubeCount::Static(1, 1, 1),
+                reading_into(&[&lhs, &rhs], &out),
+            )
+        },
+        "refused",
+    );
+
+    assert!(profiled.is_err(), "the refused launch measured clean");
+}
+
 /// A dynamic count is read on the device that launches, so one of another device refuses the
 /// launch as a buffer does.
 #[test_log::test]

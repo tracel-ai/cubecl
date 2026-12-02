@@ -1516,7 +1516,8 @@ pub trait ServerCommunication {
     /// never ran would: each binding fails on `error` at its next read, check
     /// or sync, until something writes it again; the claim is ordered after
     /// the work already queued on `stream` and on each binding's stream; and a
-    /// capture or a profile open on `stream` hears the failure.
+    /// capture or a profile open on `stream` hears the failure, even when
+    /// `written` is empty.
     fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError);
 
     /// A kernel on another device enqueued the writes it makes to `written`.

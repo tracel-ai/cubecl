@@ -18,8 +18,8 @@ pub type RunningClient = fn(DeviceId) -> Option<Client>;
 /// [`load`](Self::load) answers the client of the runtime and device a [`ServiceId`] names
 /// while its server runs, and `None` otherwise.
 pub struct OwnerLoader {
-    /// Each runtime's server type and how to reach its clients. Its usages are a Keyed Usage
-    /// by server type, in [`load`](Self::load), and a Membership Usage, in
+    /// Each runtime's server type and how to reach its clients: looked up by server type in
+    /// [`load`](Self::load), and checked for a type already in it by
     /// [`register`](Self::register). A process starts a handful of runtimes, so a scan is the
     /// lookup.
     runtimes: RwLock<Vec<(TypeId, RunningClient)>>,
@@ -41,7 +41,7 @@ impl OwnerLoader {
             return;
         }
         let mut runtimes = self.runtimes.write();
-        if runtimes.iter().all(|(known, _)| *known != service) {
+        if !contains(&runtimes, service) {
             runtimes.push((service, running));
         }
     }
@@ -68,11 +68,13 @@ impl OwnerLoader {
 
     /// Whether a runtime of server type `service` registered.
     fn knows(&self, service: TypeId) -> bool {
-        self.runtimes
-            .read()
-            .iter()
-            .any(|(known, _)| *known == service)
+        contains(&self.runtimes.read(), service)
     }
+}
+
+/// Whether `runtimes` holds the runtime of server type `service`.
+fn contains(runtimes: &[(TypeId, RunningClient)], service: TypeId) -> bool {
+    runtimes.iter().any(|(known, _)| *known == service)
 }
 
 #[cfg(test)]

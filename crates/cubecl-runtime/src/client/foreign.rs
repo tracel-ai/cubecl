@@ -15,9 +15,9 @@ pub struct ForeignRefuser<'a> {
 
 /// The bindings one owner claims in one task, on one stream.
 struct Claim {
-    service: ServiceId,
-    stream: StreamId,
-    written: Vec<BufferBinding>,
+    pub service: ServiceId,
+    pub stream: StreamId,
+    pub written: Vec<BufferBinding>,
 }
 
 impl<'a> ForeignRefuser<'a> {
@@ -31,8 +31,9 @@ impl<'a> ForeignRefuser<'a> {
     /// # Guarantees
     ///
     /// - This client's own buffers are claimed on its stream, in its queue order, as a launch
-    ///   of it that failed to compile claims its outputs: a capture or a profile open on the
-    ///   stream hears the failure.
+    ///   of it that failed to compile claims its outputs. The claim is made even when none of
+    ///   `written` is its own, so a capture or a profile open on the stream always hears the
+    ///   failure.
     /// - Another device's are claimed on each binding's stream, in a task its owner runs in
     ///   its own order, ahead of any read submitted after the caller synced that device. The
     ///   task is not joined, so a refusal never waits on another device.
@@ -41,13 +42,7 @@ impl<'a> ForeignRefuser<'a> {
     pub fn refuse(&self, written: impl IntoIterator<Item = BufferBinding>, error: ServerError) {
         let own = self.client.service_id();
         for claim in claims(own, self.client.stream_id(), written) {
-            let (stream, written, error) = (claim.stream, claim.written, error.clone());
-            let task = move |server: &mut dyn Server| server.fail_writes(stream, written, error);
-            if claim.service == own {
-                self.client.device().submit(task);
-            } else if let Some(owner) = OwnerLoader::global().load(claim.service) {
-                submit_quietly(owner.device(), task);
-            }
+            self.submit(own, claim, error.clone());
         }
     }
 
@@ -60,9 +55,28 @@ impl<'a> ForeignRefuser<'a> {
         error: ServerError,
     ) {
         for peer in written {
-            peer.memory()
-                .fail_on_owner(peer.binding().clone(), error.clone());
+            peer.fail_on_owner(error.clone());
         }
+    }
+}
+
+impl ForeignRefuser<'_> {
+    /// Has the owner of `claim` fail it: this client's device in its queue order, another
+    /// device only while a server runs there.
+    fn submit(&self, own: ServiceId, claim: Claim, error: ServerError) {
+        let Claim {
+            service,
+            stream,
+            written,
+        } = claim;
+        let task = move |server: &mut dyn Server| server.fail_writes(stream, written, error);
+        if service == own {
+            return self.client.device().submit(task);
+        }
+        let Some(owner) = OwnerLoader::global().load(service) else {
+            return;
+        };
+        submit_quietly(owner.device(), task);
     }
 }
 
@@ -75,15 +89,19 @@ pub fn foreign_error(own: ServiceId, binding: &BufferBinding) -> ServerError {
     }
 }
 
-/// `written` as the claims that fail it: `own`'s buffers in one claim on `stream`, the stream
-/// the refused work was issued on, and every other owner's grouped by owner and by the stream
-/// of each binding. Claims and the bindings in them keep the order they first appear in.
+/// `written` as the claims that fail it: first `own`'s buffers in one claim on `stream`, the
+/// stream the refused work was issued on, made even when none is `own`'s, then every other
+/// owner's grouped by owner and by the stream of each binding, in the order they first appear.
 fn claims(
     own: ServiceId,
     stream: StreamId,
     written: impl IntoIterator<Item = BufferBinding>,
 ) -> Vec<Claim> {
-    let mut claims: Vec<Claim> = Vec::new();
+    let mut claims = vec![Claim {
+        service: own,
+        stream,
+        written: Vec::new(),
+    }];
     for binding in written {
         let service = binding.service;
         let stream = match service == own {
@@ -143,6 +161,15 @@ mod tests {
     }
 
     #[test]
+    fn the_issuing_stream_is_claimed_with_no_buffer_of_its_own() {
+        let written = [binding_on(service(1), stream(1))];
+
+        let claims = claims(service(0), stream(7), written);
+
+        assert_eq!(shape(&claims)[0], (service(0), stream(7), 0));
+    }
+
+    #[test]
     fn foreign_buffers_are_claimed_on_their_own_streams() {
         let written = [
             binding_on(service(1), stream(1)),
@@ -153,16 +180,16 @@ mod tests {
         let claims = claims(service(0), stream(7), written);
 
         assert_eq!(
-            shape(&claims),
-            vec![(service(1), stream(1), 2), (service(1), stream(2), 1)]
+            shape(&claims)[1..],
+            [(service(1), stream(1), 2), (service(1), stream(2), 1)]
         );
     }
 
     #[test]
-    fn owners_are_claimed_in_first_seen_order() {
+    fn other_owners_are_claimed_in_first_seen_order() {
         let written = [
             binding_on(service(2), stream(1)),
-            binding_on(service(0), stream(1)),
+            binding_on(service(1), stream(1)),
         ];
 
         let owners: Vec<_> = claims(service(0), stream(7), written)
@@ -170,7 +197,7 @@ mod tests {
             .map(|claim| claim.service)
             .collect();
 
-        assert_eq!(owners, vec![service(2), service(0)]);
+        assert_eq!(owners, vec![service(0), service(2), service(1)]);
     }
 
     #[test]
