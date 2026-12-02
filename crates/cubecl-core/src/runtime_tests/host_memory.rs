@@ -90,12 +90,10 @@ pub fn test_kernel_reads_imported_ranges(client: Client) {
     assert_eq!(copy_out(&client, third), expected[2 * WORD_COUNT..]);
 }
 
-/// Queues the release of the imports dropped on `client`'s stream, then lets go of them once done.
+/// Lets go of the imports dropped on `client`'s stream.
 fn release(client: &Client) {
-    for _ in 0..2 {
-        cubecl_environment::future::block_on(client.sync()).unwrap();
-        client.memory_cleanup().unwrap();
-    }
+    cubecl_environment::future::block_on(client.sync()).unwrap();
+    client.memory_cleanup().unwrap();
 }
 
 /// The clients of `clients` that import host memory, or `None` when fewer than two do.
@@ -202,7 +200,7 @@ pub fn test_imports_show_in_memory_report(client: Client) {
     assert!(imported.in_use_bytes >= 2 * chunk);
 }
 
-/// Once its handle is dropped and the work reading it is done, a cleanup lets go of the memory.
+/// Once its handle is dropped, one cleanup lets go of the memory.
 pub fn test_cleanup_releases_imported_memory(client: Client) {
     if skips(&client) {
         return;
@@ -213,11 +211,8 @@ pub fn test_cleanup_releases_imported_memory(client: Client) {
         .unwrap();
     copy_out(&client, handle);
 
-    // The first cleanup queues the release behind the stream, the second finds it done.
-    for _ in 0..2 {
-        cubecl_environment::future::block_on(client.sync()).unwrap();
-        client.memory_cleanup().unwrap();
-    }
+    cubecl_environment::future::block_on(client.sync()).unwrap();
+    client.memory_cleanup().unwrap();
     assert!(Arc::get_mut(&mut memory).is_some());
 }
 
