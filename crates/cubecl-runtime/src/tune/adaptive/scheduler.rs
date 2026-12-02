@@ -8,6 +8,7 @@ use core::time::Duration;
 use cubecl_common::profile::{Instant, ProfileDuration};
 
 use crate::config::autotune::BenchConfig;
+use crate::execution::{StreamMode, StreamModeOverride};
 use crate::server::ServerError;
 use crate::tune::adaptive::candidate_tracker::{CandidateState, CandidateTracker};
 use crate::tune::adaptive::first_pass_planner::{CompileWindows, FirstPassPlanner};
@@ -17,7 +18,9 @@ use crate::tune::measure::outcome::best_scored;
 use crate::tune::measure::tune_fn::TuneFn;
 use crate::tune::plan::batch::Batch;
 use crate::tune::plan::planner::TunePlanner;
-use crate::tune::{AutotuneError, AutotuneOutput, AutotuneResult, TuneInputs, TuneStage};
+use crate::tune::{
+    AutotuneError, AutotuneOutput, AutotuneResult, CandidateGathering, TuneInputs, TuneStage,
+};
 
 /// The outcome of benchmarking one batch of the plan.
 #[derive(Debug)]
@@ -756,8 +759,7 @@ const MIN_SURVIVOR_COUNT: usize = 2;
 /// rather than each inside its own warmup, one after another.
 ///
 /// Each runs once on this stream with its launches discarded inside a candidate gathering, which
-/// queues the kernels they reach under every process mode
-/// ([`LaunchMode::Queue`](crate::execution::LaunchMode::Queue)); the queue then compiles together.
+/// queues the kernels they reach; the queue then compiles together.
 /// Only this stream discards, so another thread's launches still run. A candidate that rejects
 /// the problem or panics keeps its error, as its warmup would have reported it: it is never a
 /// kernel to fall back on. One whose kernel fails to compile reports it at its warmup.
@@ -769,11 +771,8 @@ fn compile_together<'a, 'c, F: TuneInputs, Out: AutotuneOutput>(
 ) where
     <F as TuneInputs>::At<'a>: Clone,
 {
-    let queuing = crate::execution::StreamModeOverride::new(
-        crate::execution::StreamMode::Discard,
-        sampler.client(),
-    );
-    let gathering = crate::tune::measure::candidate_gathering::CandidateGathering::open();
+    let queuing = StreamModeOverride::new(StreamMode::Discard, sampler.client());
+    let gathering = CandidateGathering::open();
     for candidate in candidates {
         if let Err(unusable @ (AutotuneError::Rejected { .. } | AutotuneError::Panicked { .. })) =
             sampler.contain_race(

@@ -20,10 +20,9 @@ pub enum ProcessMode {
     ///   the top is taken from the next one.
     /// - A tunable set with no group states no priority, so all of it is queued.
     CompileOnly,
-    /// Launches compile their kernels and are discarded. A tune measures its
-    /// candidates for real, compiling at their turn those a `CompileOnly` pass
-    /// left out, as many at once as compile together: while it gathers them, their
-    /// launches queue rather than compile one by one.
+    /// Launches compile their kernels and are discarded, unless a tune gathers
+    /// them to compile together. A tune measures its candidates for real,
+    /// compiling at their turn those a `CompileOnly` pass left out.
     CompileAndAutotune,
 }
 

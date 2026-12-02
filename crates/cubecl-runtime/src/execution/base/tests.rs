@@ -47,8 +47,6 @@ fn a_launch_compiles_under_compile_and_autotune() {
     assert_eq!(mode, LaunchMode::Compile);
 }
 
-/// A gathering compiles its candidates' kernels as one batch, so their launches
-/// queue rather than compile one by one.
 #[test]
 #[serial_test::serial]
 fn a_launch_queues_inside_a_gathering_under_compile_and_autotune() {
@@ -95,9 +93,9 @@ fn a_planning_stream_runs_where_an_override_runs_it() {
 #[test]
 #[serial_test::serial]
 fn a_planning_stream_resolves_where_an_override_discards_it() {
-    let gathering = StreamModeOverride::on_stream(StreamMode::Discard, stream(0, 9));
+    let discarding = StreamModeOverride::on_stream(StreamMode::Discard, stream(0, 9));
     assert_eq!(LaunchMode::planning(stream(0, 9)), LaunchMode::Resolve);
-    core::mem::drop(gathering);
+    core::mem::drop(discarding);
 }
 
 /// Under a process mode that discards every launch, a planning stream's
@@ -127,6 +125,15 @@ fn a_planning_stream_queues_inside_a_gathering_under_compile_and_autotune() {
         let _gathering = CandidateGathering::open();
         LaunchMode::planning(stream(0, 10))
     });
+    assert_eq!(mode, LaunchMode::Queue);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_planning_stream_queues_inside_a_gathering_while_the_process_executes() {
+    let gathering = CandidateGathering::open();
+    let mode = LaunchMode::planning(stream(0, 9));
+    core::mem::drop(gathering);
     assert_eq!(mode, LaunchMode::Queue);
 }
 

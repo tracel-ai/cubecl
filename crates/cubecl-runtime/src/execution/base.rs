@@ -7,19 +7,16 @@ use crate::tune::CandidateGathering;
 pub enum LaunchMode {
     /// Compile if needed, then run it. The normal case.
     Execute,
-    /// Compile if needed, cache the artifact, and discard the launch: a
-    /// discarded launch under `CompileAndAutotune` outside a candidate
-    /// gathering. A kernel of the work that fails to compile has no output to
-    /// carry the failure, so the collector of the override open lists it
+    /// Compile if needed, cache the artifact, and discard the launch. A
+    /// kernel of the work that fails to compile has no output to carry the
+    /// failure, so the collector of the override open lists it
     /// ([`StatisticsCollector::work_failures`](super::StatisticsCollector::work_failures)).
     ///
     /// A server honoring this must still do everything a first launch does
     /// short of dispatching — expand, compile, validate, populate its caches —
     /// or the pass buys nothing.
     Compile,
-    /// Queue the kernel to be compiled with others, and discard the launch: a
-    /// discarded launch under `CompileOnly`, under `Execute`, or inside a
-    /// candidate gathering whatever the process mode.
+    /// Queue the kernel to be compiled with others, and discard the launch.
     ///
     /// A server honoring this compiles the queue when it next loads a kernel
     /// for a launch, or when asked to (`Server::compile_queued`): flushing or
@@ -47,23 +44,11 @@ impl LaunchMode {
 
 impl LaunchMode {
     /// What a launch issued on `stream` does now.
-    ///
-    /// A discarded launch queues while a candidate gathering is open on this thread, whatever the
-    /// process mode: the gathering compiles its queue as one batch, which a launch compiling
-    /// inline would leave empty, one candidate compiling after another.
     pub(crate) fn new(stream: ServiceStream) -> Self {
-        let mode = ProcessMode::current();
-        let stream_mode = STREAM_MODES.mode(stream, mode.stream_mode());
-        match (stream_mode, mode, CandidateGathering::is_open()) {
-            (StreamMode::Execute, _, _) => Self::Execute,
-            (StreamMode::Discard, _, true) => Self::Queue,
-            // A stream discarding its launches while the process executes
-            // queues them: they compile with the next launch that loads a
-            // kernel.
-            (StreamMode::Discard, ProcessMode::CompileOnly | ProcessMode::Execute, false) => {
-                Self::Queue
-            }
-            (StreamMode::Discard, ProcessMode::CompileAndAutotune, false) => Self::Compile,
+        let process = ProcessMode::current();
+        match STREAM_MODES.mode(stream, process.stream_mode()) {
+            StreamMode::Execute => Self::Execute,
+            StreamMode::Discard => Self::discarded(process),
         }
     }
 
@@ -75,17 +60,25 @@ impl LaunchMode {
     /// pass compiles in batches and maps pages lazily, and a resolving launch would compile on
     /// its own and give its buffers device backing. Its recording runs nothing either.
     ///
-    /// While a candidate gathering is open on this thread, a discarded launch queues whatever the
-    /// process mode, as [`new`](Self::new) says.
+    /// A launch a [`CandidateGathering`] gathers queues rather than resolves, so the buffers it
+    /// would allocate are not put in the pools: the recorded run finds only those of the launches
+    /// that resolved.
     pub(crate) fn planning(stream: ServiceStream) -> Self {
         let process = ProcessMode::current();
         let stream_mode = STREAM_MODES.mode(stream, StreamMode::Discard);
         match (stream_mode, process, CandidateGathering::is_open()) {
             (StreamMode::Execute, _, _) => Self::Execute,
-            (StreamMode::Discard, _, true) => Self::Queue,
             (StreamMode::Discard, ProcessMode::Execute, false) => Self::Resolve,
-            (StreamMode::Discard, ProcessMode::CompileOnly, false) => Self::Queue,
-            (StreamMode::Discard, ProcessMode::CompileAndAutotune, false) => Self::Compile,
+            (StreamMode::Discard, _, _) => Self::discarded(process),
+        }
+    }
+
+    /// What a launch discarded under `process` does.
+    fn discarded(process: ProcessMode) -> Self {
+        match (process, CandidateGathering::is_open()) {
+            (_, true) => Self::Queue,
+            (ProcessMode::CompileOnly | ProcessMode::Execute, false) => Self::Queue,
+            (ProcessMode::CompileAndAutotune, false) => Self::Compile,
         }
     }
 }

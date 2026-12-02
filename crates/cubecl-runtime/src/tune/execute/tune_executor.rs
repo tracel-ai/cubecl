@@ -139,7 +139,7 @@ where
     #[cfg(feature = "autotune-checks")]
     {
         use crate::execution::{ProcessMode, StreamMode, StreamModeOverride};
-        use crate::tune::measure::candidate_gathering::CandidateGathering;
+        use crate::tune::CandidateGathering;
         use crate::tune::measure::candidate_sampler::CandidateSampler;
         use alloc::string::ToString;
         use alloc::vec::IntoIter;

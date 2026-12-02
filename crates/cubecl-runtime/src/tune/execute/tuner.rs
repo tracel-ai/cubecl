@@ -18,9 +18,10 @@ use crate::tune::drive::pending_unmarker::PendingUnmarker;
 use crate::tune::drive::settler::TuneSettler;
 use crate::tune::hook::hook_binder::enter_stage;
 use crate::tune::log::tune_logger::TuneLogger;
-use crate::tune::measure::candidate_gathering::CandidateGathering;
 use crate::tune::measure::candidate_sampler::CandidateSampler;
-use crate::tune::{AutotuneKey, AutotuneOutput, CheckResult, TunableSet, TuneInputs, TuneStage};
+use crate::tune::{
+    AutotuneKey, AutotuneOutput, CandidateGathering, CheckResult, TunableSet, TuneInputs, TuneStage,
+};
 
 /// Tunes the keys of one candidate list on the devices of one hardware, and keeps their tunes.
 ///
