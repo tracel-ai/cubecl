@@ -139,10 +139,16 @@ impl<'a, D: Driver> Command<'a, D> {
     /// Release everything the current stream is holding that nothing still
     /// needs.
     ///
+    /// # Guarantees
+    ///
+    /// Lets go of every import the current stream released, once the work queued before it is
+    /// done.
+    ///
     /// # Errors
     ///
     /// Refused while any stream records a graph: releasing memory waits on
     /// the device, and a wait on a stream that records aborts its capture.
+    /// The stream's fault, when waiting on it reveals one.
     pub fn memory_cleanup(&mut self) -> Result<(), ServerError> {
         self.refuse_while_recording()?;
         let stream = self.streams.current();
@@ -159,6 +165,10 @@ impl<'a, D: Driver> Command<'a, D> {
         DeviceRelocator::reclaim(self)?;
         let (stream, failures) = self.streams.current_and_failures();
         stream.host_memory().cleanup(Cleanup::Explicit, failures);
+
+        // The flush above only queues an import's release behind the stream's work.
+        D::Stream::fence(self.streams.current().signal()).sync_host()?;
+        self.flush_storage();
         Ok(())
     }
 
