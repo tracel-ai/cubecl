@@ -27,6 +27,7 @@ pub struct Driver {
     pub refuse_unpin: Cell<bool>,
     /// Whether a recorded event completed, or the error its query returns.
     pub done: Cell<Option<Result<bool, DriverError>>>,
+    pub queries: Cell<usize>,
 }
 
 std::thread_local! {
@@ -61,6 +62,7 @@ impl EventApi for Fake {
     }
 
     fn event_query(_event: &()) -> Result<bool, DriverError> {
+        driver().queries.set(driver().queries.get() + 1);
         let done = driver().done.take().unwrap_or(Ok(true));
         driver().done.set(Some(done.clone()));
         done

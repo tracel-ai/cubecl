@@ -278,15 +278,19 @@ mod tests {
     }
 
     #[test]
-    fn completing_the_releases_waits_for_the_stream() {
+    fn completing_the_releases_waits_for_the_stream_once() {
         let (driver, mut first, _) = devices();
-        let host = host();
-        let handle = first.import(&host).unwrap();
+        let (one, other) = (host(), host());
+        let handles = [first.import(&one).unwrap(), first.import(&other).unwrap()];
         driver.done.set(Some(Ok(false)));
-        first.release_after_stream(&[handle.id]);
+        first.release_after_stream(&[handles[0].id]);
+        first.release_after_stream(&[handles[1].id]);
+        let queried = driver.queries.get();
         first.complete_releases().unwrap();
-        assert_eq!(Arc::strong_count(host.memory()), 1);
-        assert_eq!(driver.unpins.get(), 1);
+        assert_eq!(driver.queries.get(), queried);
+        assert_eq!(Arc::strong_count(one.memory()), 1);
+        assert_eq!(Arc::strong_count(other.memory()), 1);
+        assert_eq!(driver.unpins.get(), 2);
     }
 
     #[test]
