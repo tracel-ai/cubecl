@@ -182,6 +182,10 @@ impl StorageAllocator for GpuStorage {
         self.perform_deallocations();
     }
 
+    fn has_pending_release(&self) -> bool {
+        self.host_imports.has_pending_release()
+    }
+
     fn bytes_allocated(&self) -> u64 {
         self.allocated
     }

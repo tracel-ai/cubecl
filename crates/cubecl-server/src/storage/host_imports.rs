@@ -54,6 +54,11 @@ impl<A: HostMemoryApi> HostImports<A> {
         self.importer.device_ptr(id)
     }
 
+    /// Whether a release still waits on the work queued on the stream before it.
+    pub fn has_pending_release(&self) -> bool {
+        self.importer.has_pending_release()
+    }
+
     /// Releases the imports among `ids` behind the work queued on the stream so far, and lets go
     /// of those whose release completed.
     pub fn release_after_stream(&mut self, ids: &[StorageId]) {
