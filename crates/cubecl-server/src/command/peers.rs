@@ -59,7 +59,7 @@ impl PeerLaunch {
             // read submitted after the caller synced this device.
             drop(
                 peer.owner()
-                    .spawn(move |server| server.peer_wrote(written, Some(error))),
+                    .spawn(move |server| server.fail_writes(written, error)),
             );
         }
     }
@@ -102,7 +102,7 @@ impl PeerLaunch {
                 let written = vec![binding.clone()];
                 drop(
                     peer.owner()
-                        .spawn(move |server| server.peer_wrote(written, None)),
+                        .spawn(move |server| server.peer_enqueued(written)),
                 );
             }
         }

@@ -323,6 +323,10 @@ impl<M: Marker> ServerCommunication for DummyServer<M> {
         }
         Ok(())
     }
+
+    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError) {
+        self.taint(error, written.iter());
+    }
 }
 
 impl<M: Marker> Server for DummyServer<M> {

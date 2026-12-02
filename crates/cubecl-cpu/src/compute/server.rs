@@ -858,7 +858,13 @@ impl Server for CpuServer {
     }
 }
 
-impl ServerCommunication for CpuServer {}
+impl ServerCommunication for CpuServer {
+    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError) {
+        if let Some(stream) = written.first().map(|binding| binding.stream) {
+            failed_writing(self, stream, written, error);
+        }
+    }
+}
 
 /// Whether a launch may wait for its kernel: one issued for the work, under no override. A race's
 /// or a provisional run's launch, or one under an open override, counts to the context it was

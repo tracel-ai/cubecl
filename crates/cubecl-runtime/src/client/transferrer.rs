@@ -4,13 +4,13 @@ use super::{
     call::{future_on_stream, only},
     collective_queuer::{CollectiveQueuer, PEER_ORDER},
     communication_issuer::CommunicationIssuer,
-    locality::{expect_local, flat_bytes, is_peer},
+    locality::{flat_bytes, is_peer, local},
 };
 use crate::{
     logging::{Communication, ExecutionKind, ExecutionScope, StreamRole, TransferRoute},
     server::{
         Collective, ComputeWait, CopyDescriptor, Handle, MemoryLayout, MemoryLayoutDescriptor,
-        MemoryLayoutStrategy, SendOutcome,
+        MemoryLayoutStrategy, SendOutcome, ServerError,
     },
 };
 use alloc::{format, vec};
@@ -28,10 +28,14 @@ impl<'a> Transferrer<'a> {
         Self { src, dst }
     }
 
-    /// `src` on the destination, by the route that can take it.
+    /// `src` on the destination, by the route that can take it. A `src` of another device than
+    /// the source client's is not read: the destination carries
+    /// [`ServerError::ForeignHandle`] instead.
     #[track_caller]
     pub fn transfer(&self, src: Handle) -> Handle {
-        expect_local(self.src.service_id(), &src.to_binding());
+        if let Err(error) = local(self.src.service_id(), &src.to_binding()) {
+            return self.fail_destination(src.size_in_used(), error);
+        }
         let on_device = self.goes_on_device(&src);
         let len = src.size_in_used() as usize;
         let descriptor = flat_bytes(src.binding(), len);
@@ -41,10 +45,15 @@ impl<'a> Transferrer<'a> {
         }
     }
 
-    /// The buffer `src_descriptor` describes, sent device to device.
+    /// The buffer `src_descriptor` describes, sent device to device. A source of another device
+    /// than the source client's is not sent: the destination carries
+    /// [`ServerError::ForeignHandle`] instead, and no send or recv is queued.
     #[track_caller]
     pub fn transfer_on_device(&self, src_descriptor: CopyDescriptor) -> Handle {
         self.expect_device_route(&src_descriptor);
+        if let Err(error) = local(self.src.service_id(), &src_descriptor.handle) {
+            return self.fail_destination(src_descriptor.handle.size_in_used(), error);
+        }
         let stream_id_src = self.src.stream_id();
         let stream_id_dst = self.dst.stream_id();
         let device_id_src = self.src.device().device_id();
@@ -110,7 +119,6 @@ impl Transferrer<'_> {
     #[track_caller]
     fn expect_device_route(&self, src_descriptor: &CopyDescriptor) {
         CollectiveQueuer::new(self.src).expect_device_transport(Collective::Send);
-        expect_local(self.src.service_id(), &src_descriptor.handle);
         assert!(
             src_descriptor.handle.memory.descriptor().is_shareable(),
             "a device to device transfer refuses imported host memory"
@@ -123,7 +131,19 @@ impl Transferrer<'_> {
         );
     }
 
-    /// The buffer `src_descriptor` describes, read to the host and written on the destination.
+    /// A new buffer of `bytes` on the destination, carrying `error` in place of the bytes of a
+    /// source that cannot be read.
+    fn fail_destination(&self, bytes: u64, error: ServerError) -> Handle {
+        let handle = Handle::new(self.dst.service_id(), self.dst.stream_id(), bytes);
+        let written = handle.to_binding();
+        BufferCreator::new(self.dst).fill(handle.clone(), move |server, _| {
+            server.fail_writes(vec![written], error)
+        });
+        handle
+    }
+
+    /// The buffer `src_descriptor` describes, read to the host and written on the destination,
+    /// which carries the read's failure when the source cannot be read.
     #[track_caller]
     fn transfer_through_host(&self, src_descriptor: CopyDescriptor) -> MemoryLayout {
         let alloc_descriptor = MemoryLayoutDescriptor::new(
@@ -133,7 +153,6 @@ impl Transferrer<'_> {
         );
         let shape = src_descriptor.shape.clone();
         let elem_size = src_descriptor.elem_size;
-        let carried = carries_failed_read(&src_descriptor, self.dst);
         let transfer = crate::logging::issue(|| {
             ExecutionKind::Communication(Communication::Transfer {
                 from: self.src.service_id(),
@@ -149,11 +168,6 @@ impl Transferrer<'_> {
             server.read(vec![src_descriptor], stream_id)
         });
         let read = cubecl_environment::future::block_on(read);
-        if let Err(error) = &read
-            && !carried
-        {
-            panic!("a transfer through the host should read its source: {error}");
-        }
         if let Some((transfer, started)) = transfer {
             transfer.deliver_unread(ProfileDuration::new_system_time(started, Instant::now()));
         }
@@ -173,17 +187,8 @@ impl Transferrer<'_> {
         };
         creator.fill(base, move |server, stream_id_dst| match read {
             Ok(data) => server.write(vec![(dst_descriptor, only(data))], stream_id_dst),
-            Err(error) => server.peer_wrote(vec![dst_descriptor.handle], Some(error)),
+            Err(error) => server.fail_writes(vec![dst_descriptor.handle], error),
         });
         layout
     }
-}
-
-/// Whether `dst` carries a failed read of `src` onto its copy, rather than the copy panicking: a
-/// read of imported host memory fails where a refused write failed it, and a runtime that
-/// imports host memory taints the buffers a
-/// [`peer_wrote`](crate::server::ServerCommunication::peer_wrote) failed, whichever runtime the
-/// source is of.
-fn carries_failed_read(src: &CopyDescriptor, dst: &Client) -> bool {
-    src.handle.memory.descriptor().is_imported() && dst.features().host_memory_import
 }

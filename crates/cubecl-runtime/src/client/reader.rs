@@ -1,10 +1,10 @@
+#[cfg(not(target_family = "wasm"))]
+use super::lazy::LazyDeviceAllocationController;
 use super::{
     Client,
     call::{future_on_stream, on_stream, only},
     locality::{flat_bytes, local, local_bindings},
 };
-#[cfg(not(target_family = "wasm"))]
-use super::{lazy::LazyDeviceAllocationController, locality::expect_local};
 use crate::{
     server::{CopyDescriptor, Handle, ServerError, ServerStorage},
     storage::{ManagedResource, StorageAllocator},
@@ -77,11 +77,10 @@ impl<'a> Reader<'a> {
             .expect("the read should succeed; `read_one_tensor_async` hands back its error")
     }
 
-    /// `source`, read on first access to the returned [`Bytes`].
+    /// `source`, read on first access to the returned [`Bytes`]. That read answers
+    /// [`ServerError::ForeignHandle`] for a source of another device, as every read does.
     #[cfg(not(target_family = "wasm"))]
-    #[track_caller]
     pub fn read_lazy(&self, source: CopyDescriptor<Handle>) -> Bytes {
-        expect_local(self.client.service_id(), &source.handle.to_binding());
         LazyDeviceAllocationController::new(self.client.clone(), source).into_bytes()
     }
 
