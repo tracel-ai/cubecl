@@ -580,12 +580,14 @@ impl ServerCommunication for HipServer {
         Ok(self.get_resource(binding, stream)?.resource().ptr as u64)
     }
 
-    fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
-        failed_writing(self, stream, written, error);
-    }
-
-    fn peer_enqueued(&mut self, written: Vec<BufferBinding>) {
-        self.streams.written(written.iter());
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => failed_writing(self, stream, written, error),
+            None => self.streams.written(written.iter()),
+        }
     }
 }
 

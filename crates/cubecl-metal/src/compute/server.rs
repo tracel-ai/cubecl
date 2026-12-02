@@ -240,11 +240,7 @@ impl MetalServer {
     }
 }
 
-impl ServerCommunication for MetalServer {
-    fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
-        failed_writing(self, stream, written, error);
-    }
-}
+impl ServerCommunication for MetalServer {}
 
 impl WriteScoped for MetalServer {
     type Streams = MultiStream<MetalStreamBackend>;

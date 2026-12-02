@@ -1,7 +1,7 @@
 use super::{
     Client,
     call::on_stream,
-    foreign::{ForeignRefuser, foreign_error},
+    locality::expect_local,
     peer_binder::PeerBinder,
     profiler::{Profiler, WindowStart},
 };
@@ -50,19 +50,17 @@ impl<'a> Launcher<'a> {
         if is_empty_grid(&count) {
             return;
         }
+        self.expect_local_count(&count);
         let _reach_device_now = self.bind_peers(&mut bindings);
+        self.expect_local_resources(&bindings);
 
         // Decided here, where the launch is issued, from the stream it goes
         // out on: the server receives the verdict, not what decided it.
         let launch_mode = self.launch_mode();
-        if self.refuse_foreign(&count, &bindings, launch_mode) {
-            return;
-        }
-        // So are, once it is not refused, where its kernels count, since the
-        // device runs it later and an override closing in between must not
-        // change that, and what it is issued for: a race's launch loads a
-        // kernel the work may never pick, and the server records only the
-        // work's.
+        // So are where its kernels count, since the device runs it later and
+        // an override closing in between must not change that, and what it is
+        // issued for: a race's launch loads a kernel the work may never pick,
+        // and the server records only the work's.
         let issued = IssuedLaunch::new(LaunchPurpose::issued());
         match self.issue_timed(kernel.as_ref(), launch_mode) {
             Some(execution) => unsafe {
@@ -81,6 +79,14 @@ impl<'a> Launcher<'a> {
 }
 
 impl Launcher<'_> {
+    /// Checks a dynamic `count` reads the client's own memory.
+    #[track_caller]
+    fn expect_local_count(&self, count: &CubeCount) {
+        if let CubeCount::Dynamic(binding) = count {
+            expect_local(self.client.service_id(), binding);
+        }
+    }
+
     /// Binds every `Peer` argument of `bindings` on the client's device, and answers the
     /// flusher that hands the launch to the device at once: a kernel with a `Peer` parameter
     /// may wait on another device, and a host blocked on that device would never flush it.
@@ -97,37 +103,18 @@ impl Launcher<'_> {
         Some(flusher)
     }
 
-    /// Refuses the launch when a buffer of `bindings` or a dynamic `count` is another device's,
-    /// as [`Client::launch`] guarantees. Answers whether it refused.
-    fn refuse_foreign(
-        &self,
-        count: &CubeCount,
-        bindings: &KernelArguments,
-        launch_mode: LaunchMode,
-    ) -> bool {
+    /// Checks every buffer of `bindings` is the client's own: another device's memory binds
+    /// only through a `Peer` parameter.
+    #[track_caller]
+    fn expect_local_resources(&self, bindings: &KernelArguments) {
         let service = self.client.service_id();
-        let count = match count {
-            CubeCount::Dynamic(binding) => Some(binding),
-            CubeCount::Static(..) => None,
-        };
-        let Some(foreign) = bindings
+        for binding in bindings
             .resources
             .iter()
             .filter_map(|resource| resource.local_binding())
-            .chain(count)
-            .find(|binding| binding.service != service)
-        else {
-            return false;
-        };
-        // A discarded launch writes nothing, so its refusal claims nothing either.
-        if launch_mode.discards_launch() {
-            return true;
+        {
+            expect_local(service, binding);
         }
-        let error = foreign_error(service, foreign);
-        let refuser = ForeignRefuser::new(self.client);
-        refuser.refuse(bindings.buffers_written(None).cloned(), error.clone());
-        refuser.refuse_peers(bindings.peers_written(None), error);
-        true
     }
 
     /// How the launch runs on the stream: resolved only, while the stream plans a capture.

@@ -639,17 +639,6 @@ pub fn lazy_read_of_stale_buffer_fails_at_read<R: Runtime>(client: Client) {
     );
 }
 
-/// A copy through the host of a buffer a failed launch left unwritten hands back a buffer that
-/// carries the failure: the destination's server fails the write it got no bytes for, on every
-/// runtime, rather than the copy panicking or handing back bytes nobody wrote.
-pub fn test_a_host_copy_of_a_stale_buffer_carries_its_failure<R: Runtime>(client: Client) {
-    let out = launch_rejected(&client, "host-copy");
-
-    let copy = client.clone().to_client(out, &client);
-
-    assert_rejected(&client, copy, "host-copy");
-}
-
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_stream_errors {
@@ -662,14 +651,6 @@ macro_rules! testgen_stream_errors {
             fn lazy_read_of_stale_buffer_fails_at_read() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::stream_errors::lazy_read_of_stale_buffer_fails_at_read::<
-                    TestRuntime,
-                >(client);
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn test_a_host_copy_of_a_stale_buffer_carries_its_failure() {
-                let client = TestRuntime::client(&Default::default());
-                cubecl_core::runtime_tests::stream_errors::test_a_host_copy_of_a_stale_buffer_carries_its_failure::<
                     TestRuntime,
                 >(client);
             }

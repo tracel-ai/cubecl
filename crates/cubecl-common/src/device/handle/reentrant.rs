@@ -46,29 +46,6 @@ impl DeviceHandleSpec for ReentrantMutexDeviceHandle {
         Self::locate::<S>(device_id)
     }
 
-    fn running<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
-        let lock = GLOBAL
-            .lock()
-            .state
-            .as_ref()?
-            .states
-            .get(&device_id)?
-            .clone();
-        let started = lock
-            .lock
-            .lock()
-            .map
-            .borrow()
-            .contains_key(&TypeId::of::<S>());
-        started.then(|| ReentrantMutexDeviceHandle {
-            lock,
-            device_id,
-            type_id: TypeId::of::<S>(),
-            type_name: core::any::type_name::<S>(),
-            init: init_state::<S>,
-        })
-    }
-
     fn device_id(&self) -> DeviceId {
         self.device_id
     }

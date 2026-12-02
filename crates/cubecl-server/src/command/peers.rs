@@ -7,9 +7,7 @@
 //! devices hold is what a peer kernel checks before reading.
 
 use crate::kernel::BufferIOAttr;
-use crate::server::{
-    BufferBinding, IoError, KernelArguments, PeerBinding, PeerMemory, ServerError,
-};
+use crate::server::{BufferBinding, IoError, KernelArguments, PeerMemory, ServerError};
 use crate::stream::{WriteScoped, failed_writing};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,7 +20,7 @@ use cubecl_environment::stream::StreamId;
 #[derive(Debug, Default)]
 pub struct PeerLaunch {
     read: Vec<PeerMemory>,
-    written: Vec<PeerBinding>,
+    written: Vec<BufferBinding>,
 }
 
 impl PeerLaunch {
@@ -34,7 +32,10 @@ impl PeerLaunch {
                 .peers_read(io)
                 .map(|peer| peer.memory().clone())
                 .collect(),
-            written: bindings.peers_written(io).cloned().collect(),
+            written: bindings
+                .peers_written(io)
+                .map(|peer| peer.binding().clone())
+                .collect(),
         }
     }
 
@@ -49,8 +50,17 @@ impl PeerLaunch {
     /// going to write carries the failure, here for other peers and on its
     /// owner for a read there.
     pub fn failed(&self, error: &ServerError) {
-        for peer in &self.written {
-            peer.fail_on_owner(error.clone());
+        for binding in &self.written {
+            let peer = shared(binding);
+            peer.fail(error.clone());
+            let written = vec![binding.clone()];
+            let error = error.clone();
+            // Not joined: the owner settles it in its own order, ahead of any
+            // read submitted after the caller synced this device.
+            drop(
+                peer.owner()
+                    .spawn(move |server| server.peer_wrote(written, Some(error))),
+            );
         }
     }
 
@@ -86,16 +96,22 @@ impl PeerLaunch {
     /// The launch was enqueued: the peer memory it writes no longer carries a
     /// failure an earlier writer left, here or on its owner.
     pub fn enqueued(&self) {
-        for peer in &self.written {
-            let memory = peer.memory();
-            if memory.repair() {
-                let written = vec![peer.binding().clone()];
+        for binding in &self.written {
+            let peer = shared(binding);
+            if peer.repair() {
+                let written = vec![binding.clone()];
                 drop(
-                    memory
-                        .owner()
-                        .spawn(move |server| server.peer_enqueued(written)),
+                    peer.owner()
+                        .spawn(move |server| server.peer_wrote(written, None)),
                 );
             }
         }
     }
+}
+
+fn shared(binding: &BufferBinding) -> &PeerMemory {
+    binding
+        .peer
+        .as_ref()
+        .expect("a peer binding is built from shared memory")
 }

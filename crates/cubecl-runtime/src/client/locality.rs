@@ -1,12 +1,12 @@
 //! Whether memory is the client's own, and the flat byte copies a client describes.
 
-use super::foreign::foreign_error;
 use crate::server::{
     BufferBinding, CopyDescriptor, Handle, MemoryLayoutDescriptor, MemoryLayoutStrategy,
     ServerError,
 };
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 use cubecl_common::device::ServiceId;
+use cubecl_environment::backtrace::BackTrace;
 use cubecl_zspace::Strides;
 
 /// The size of the element of a flat run of bytes.
@@ -16,10 +16,14 @@ const FLAT_ELEM_SIZE_BYTES: usize = 1;
 /// another device, so a foreign binding is refused before anything is submitted, rather than
 /// read there.
 pub fn local(service: ServiceId, binding: &BufferBinding) -> Result<(), ServerError> {
-    match binding.service == service {
-        true => Ok(()),
-        false => Err(foreign_error(service, binding)),
+    if binding.service == service {
+        return Ok(());
     }
+    Err(ServerError::ForeignHandle {
+        handle: format!("{}", binding.service),
+        client: format!("{service}"),
+        backtrace: BackTrace::capture(),
+    })
 }
 
 /// Whether `other` is a peer of `own`: another device of the same runtime, which a transport
@@ -28,9 +32,8 @@ pub fn is_peer(own: ServiceId, other: ServiceId) -> bool {
     other.service == own.service && other.device != own.device
 }
 
-/// [`local`] for a collective, which has no error to return: its peers wait on this device's
-/// part whatever happens, and queuing it over another device's coordinates reads memory this
-/// device does not own.
+/// [`local`] for a call that has no error to return: a foreign handle is a bug in the caller,
+/// and the alternative to stopping here is reading another device's memory.
 #[track_caller]
 pub fn expect_local(service: ServiceId, binding: &BufferBinding) {
     if let Err(err) = local(service, binding) {

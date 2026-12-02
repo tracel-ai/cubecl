@@ -62,16 +62,6 @@ impl DeviceHandleSpec for MutexDeviceHandle {
         Self { state, device_id }
     }
 
-    fn running<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
-        let guard = DEVICE_REGISTRY.lock();
-        let state = guard
-            .as_ref()?
-            .get(&device_id)?
-            .get(&TypeId::of::<S>())?
-            .clone();
-        Some(Self { state, device_id })
-    }
-
     fn device_id(&self) -> DeviceId {
         self.device_id
     }

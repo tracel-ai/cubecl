@@ -1,8 +1,7 @@
 use super::{
     Client,
     call::{answer_or_closed, on_stream, only, submit_quietly},
-    foreign::{ForeignRefuser, foreign_error},
-    locality::{contiguous_bytes, flat_bytes},
+    locality::{contiguous_bytes, expect_local, flat_bytes},
 };
 use crate::{
     memory_management::MemoryAllocationMode,
@@ -170,16 +169,12 @@ impl<'a> BufferCreator<'a> {
         });
     }
 
-    /// Writes `data` into `handle`, in place, as [`Client::write`] guarantees.
+    /// Writes `data` into `handle`, in place.
+    #[track_caller]
     pub fn write(&self, handle: &Handle, data: Bytes) {
         let stream_id = self.stream_id;
         let descriptor = flat_bytes(handle.to_binding(), data.len());
-        let own = self.client.service_id();
-        if descriptor.handle.service != own {
-            let error = foreign_error(own, &descriptor.handle);
-            ForeignRefuser::new(self.client).refuse([descriptor.handle], error);
-            return;
-        }
+        expect_local(self.client.service_id(), &descriptor.handle);
         self.client.device().submit(move |server| {
             server.write(vec![(descriptor, data)], stream_id);
         });

@@ -354,26 +354,6 @@ impl PeerBinding {
             .expect("a peer binding is built from shared memory")
     }
 
-    /// Work on another device that was to write this buffer failed with `error`.
-    ///
-    /// # Guarantees
-    ///
-    /// - The shared memory carries `error` at once, for the other peers that read it.
-    /// - The owner claims the buffer for `error` on the buffer's stream, in a task it runs in
-    ///   its own order, ahead of any read submitted after the caller synced that device. The
-    ///   task is not joined, so the caller never waits on the owner.
-    pub fn fail_on_owner(&self, error: ServerError) {
-        let memory = self.memory();
-        memory.fail(error.clone());
-        let written = self.binding.clone();
-        let stream = written.stream;
-        drop(
-            memory
-                .owner()
-                .spawn(move |server| server.fail_writes(stream, alloc::vec![written], error)),
-        );
-    }
-
     /// The buffer on its own device, which keeps the memory in place.
     pub fn into_binding(self) -> BufferBinding {
         self.binding

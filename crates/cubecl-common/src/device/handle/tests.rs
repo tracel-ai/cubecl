@@ -32,33 +32,6 @@ fn test_concurrent_increment() {
 }
 
 #[test]
-fn test_running_reaches_a_started_service() {
-    let context = DeviceFixture::new(
-        DeviceHandle::<TestDeviceState<1>>::new,
-        DeviceHandle::<TestDeviceState<1>>::shutdown,
-    );
-    context.submit_blocking(|state| state.counter += 1).unwrap();
-
-    let running = DeviceHandle::<TestDeviceState<1>>::running(context.device_id())
-        .expect("the service was started");
-
-    assert_eq!(running.submit_blocking(|state| state.counter).unwrap(), 1);
-}
-
-#[test]
-fn test_running_answers_none_for_a_service_never_started() {
-    let context = DeviceFixture::new(
-        DeviceHandle::<TestDeviceState<1>>::new,
-        DeviceHandle::<TestDeviceState<1>>::shutdown,
-    );
-    context.submit_blocking(|state| state.counter += 1).unwrap();
-
-    let other = DeviceHandle::<TestDeviceState<2>>::running(context.device_id());
-
-    assert!(other.is_none());
-}
-
-#[test]
 fn test_spawn_returns_the_result() {
     let context = DeviceFixture::new(
         DeviceHandle::<TestDeviceState<1>>::new,

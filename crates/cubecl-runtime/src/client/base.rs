@@ -6,7 +6,6 @@ use super::{
     graph::Graph,
     launcher::Launcher,
     memory_reporter::MemoryReporter,
-    owner::OwnerLoader,
     peer_binder::PeerBinder,
     profiler::{ProfileWindow, Profiler, WindowStart},
     reader::Reader,
@@ -27,7 +26,7 @@ use crate::{
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::any::{Any, TypeId};
+use core::any::Any;
 use core::ops::Range;
 use cubecl_common::{
     bytes::Bytes,
@@ -46,6 +45,8 @@ use cubecl_zspace::Shape;
 ///
 /// # Assumptions
 ///
+/// - Every [`Handle`] or [`CopyDescriptor`] handed to a call that returns no [`ServerError`]
+///   addresses this client's device ([`service_id`](Self::service_id)).
 /// - A call that returns no error is made while the device's service is open, before the
 ///   process exits.
 /// - The device handle runs work on a thread of its own, for the calls that run collectives
@@ -54,12 +55,8 @@ use cubecl_zspace::Shape;
 /// # Guarantees
 ///
 /// - Every clone reaches the same device.
-/// - A handle of another device is never read or written as this device's memory. A call that
-///   returns a [`ServerError`] answers it with [`ServerError::ForeignHandle`]. Any other call
-///   is refused, and the memory it would have written carries `ForeignHandle` on the device
-///   that owns it while a server runs there, where the next read, [`check`](Self::check) or
-///   [`sync_buffers`](Self::sync_buffers) of it reports it. The collectives are the exception,
-///   each stating it.
+/// - A call that returns a [`ServerError`] answers a handle of another device with
+///   [`ServerError::ForeignHandle`].
 /// - Work a call queues on a stream goes out on the stream [`set_stream`](Self::set_stream)
 ///   pinned the client to, or else on the calling thread's stream. A call that works on other
 ///   streams says so.
@@ -67,8 +64,9 @@ use cubecl_zspace::Shape;
 ///   process exits, rather than panicking. The `# Errors` sections below leave that error out.
 /// - A failure of work already queued, such as a kernel that failed to compile, is carried by
 ///   the buffers the work left unwritten, and surfaces at the calls that answer for those
-///   buffers, each naming it in its `# Errors`, never where the work was queued. One access
-///   with no error to return panics on it instead: a first access to the bytes of
+///   buffers, each naming it in its `# Errors`, never where the work was queued. Two calls with
+///   no error to return panic on it instead: [`to_client`](Self::to_client) through the host,
+///   on a source it cannot read, and a first access to the bytes of
 ///   [`read_lazy`](Self::read_lazy) that copies them into a buffer of the caller's.
 #[derive(Clone)]
 pub struct Client {
@@ -118,7 +116,6 @@ impl Client {
     ) -> Result<Self, ServiceCreationError> {
         let utilities = Server::utilities(&server);
         let context = DeviceHandle::<S>::insert(device_id, server)?.seen_as(as_server::<S>);
-        OwnerLoader::global().register(TypeId::of::<S>(), Self::running::<S>);
 
         Ok(Self {
             device: context,
@@ -139,8 +136,18 @@ impl Client {
     ///
     /// When a server of another type than `S` runs on `device_id`, which breaks the Assumption.
     pub fn load<S: ServerStorage>(device_id: DeviceId) -> Self {
-        OwnerLoader::global().register(TypeId::of::<S>(), Self::running::<S>);
-        Self::reaching::<S>(DeviceHandle::<S>::new(device_id))
+        let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>);
+        let utilities = context
+            .utilities()
+            .downcast::<ServerUtilities>()
+            .expect("a device's utilities should be the `ServerUtilities` its server made");
+
+        Self {
+            device: context,
+            utilities,
+            stream_id: None,
+            load_peer: Self::load::<S>,
+        }
     }
 
     /// The service this client reaches: what its handles are stamped with.
@@ -281,7 +288,12 @@ impl Client {
     /// - A failed read surfaces at the first access to the returned [`Bytes`]: as an
     ///   [`AccessError::Read`](cubecl_common::bytes::AccessError::Read) where the access returns
     ///   one, and as a panic where it copies into a buffer of the caller's.
+    ///
+    /// # Panics
+    ///
+    /// When `source` is of another device, which breaks the type's Assumption.
     #[cfg(not(target_family = "wasm"))]
+    #[track_caller]
     pub fn read_lazy(&self, source: CopyDescriptor<Handle>) -> Bytes {
         Reader::new(self).read_lazy(source)
     }
@@ -414,9 +426,10 @@ impl Client {
     ///
     /// Non-blocking.
     ///
-    /// # Guarantees
+    /// # Panics
     ///
-    /// For a `handle` of another device, refused as the type guarantees, `data` is dropped.
+    /// When `handle` is of another device.
+    #[track_caller]
     pub fn write(&self, handle: &Handle, data: Bytes) {
         BufferCreator::new(self).write(handle, data);
     }
@@ -577,13 +590,21 @@ impl Client {
     /// NCCL's queue behind a collective; a stream [`sync_collective`](Self::sync_collective) made
     /// wait on one still does.
     ///
+    /// # Assumptions
+    ///
+    /// A transfer through the host reads its source, unless the destination carries the failure
+    /// of an [imported](Self::import_host_memory) source.
+    ///
     /// # Guarantees
     ///
-    /// - The bytes go device to device when both clients are of the same runtime, on distinct
-    ///   devices, and it has a collective transport. Otherwise, and always across runtimes or
-    ///   from imported host memory, they go through the host.
-    /// - The returned handle holds the source's bytes, or carries the failure that kept them
-    ///   from it: the one the source carries, or `ForeignHandle` for a refused `src`.
+    /// The bytes go device to device when both clients are of the same runtime, on distinct
+    /// devices, and it has a collective transport. Otherwise, and always across runtimes or from
+    /// imported host memory, they go through the host.
+    ///
+    /// # Panics
+    ///
+    /// When `src` is of another device than this client's, which breaks the type's Assumption,
+    /// and when a transfer through the host fails to read its source, which breaks this call's.
     #[track_caller]
     pub fn to_client(&mut self, src: Handle, dst_server: &Self) -> Handle {
         Transferrer::new(self, dst_server).transfer(src)
@@ -671,8 +692,6 @@ impl Client {
     /// # Assumptions
     ///
     /// - `src` is a whole number of `dtype` elements, and `dst` holds as many bytes.
-    /// - `src` and `dst` are this client's device's: the peers wait on this part whatever
-    ///   happens, so the failure of a foreign handle cannot be carried by buffers here.
     /// - The runtime has a transport between its devices, which reduces `dtype`.
     /// - No device appears twice among `device_ids`.
     ///
@@ -685,8 +704,8 @@ impl Client {
     ///
     /// When the sizes of `src` and `dst` break the Assumptions, before this device queues its
     /// part; peers already queued are left waiting. While this client queues its part, also when
-    /// the device handle blocks, which breaks the type's Assumption, and when `src`, `dst`, the
-    /// transport, `dtype` or `device_ids` break this call's. A client
+    /// `src` or `dst` is of another device or the device handle blocks, which break the type's
+    /// Assumptions, and when the transport, `dtype` or `device_ids` break this call's. A client
     /// that [discards communication](Self::discards_communication) checks only the sizes.
     pub fn all_reduce(
         &mut self,
@@ -712,16 +731,10 @@ impl Client {
     ///   receive waits on the source, whose queue may hold a transfer waiting on the
     ///   destination's.
     ///
-    /// # Guarantees
-    ///
-    /// A source of another device is refused before the Assumptions are checked: no send or
-    /// recv is queued, and the returned handle carries `ForeignHandle`.
-    ///
     /// # Panics
     ///
-    /// Before anything is queued, for a source of this client's device, when the runtime has no
-    /// transport, when the source is imported host memory, and when `dst_server` is not another
-    /// device of this runtime.
+    /// Before anything is queued, when the runtime has no transport, when the source is
+    /// imported host memory, and when `dst_server` is not another device of this runtime.
     #[track_caller]
     pub fn to_client_tensor(
         &mut self,
@@ -743,17 +756,11 @@ impl Client {
     /// - A grid with no cube queues nothing.
     /// - A kernel with a `Peer` parameter reaches the device before the call returns.
     /// - A launch whose timing the device refuses still runs, untimed.
-    /// - A launch with a buffer or a dynamic count of another device, which binds only through a
-    ///   `Peer` parameter, is refused as the type guarantees. The memory it would have written is
-    ///   what it declares written, as for a kernel that never compiled: a binding it declares
-    ///   nothing about counts as written, its other device's inputs included, since naming a
-    ///   buffer that was only read fails loudly while missing one written hands back stale bytes.
-    ///   Its own outputs are claimed on the stream it was issued on. A launch the stream discards
-    ///   claims nothing.
     ///
     /// # Panics
     ///
-    /// When a peer binding breaks this call's Assumption.
+    /// When a binding or a dynamic count is of another device, which breaks the type's
+    /// Assumption, and when a peer binding breaks this call's.
     #[track_caller]
     pub fn launch(&self, kernel: Box<dyn CubeKernel>, count: CubeCount, bindings: KernelArguments) {
         unsafe { Launcher::new(self).launch(kernel, count, bindings) }
@@ -1195,28 +1202,6 @@ impl Client {
     /// The client of `device_id`, of this client's runtime.
     pub(crate) fn load_peer(&self, device_id: DeviceId) -> Client {
         (self.load_peer)(device_id)
-    }
-
-    /// The client of `device_id` when a server of type `S` already runs there, without
-    /// starting one.
-    pub(crate) fn running<S: ServerStorage>(device_id: DeviceId) -> Option<Self> {
-        DeviceHandle::<S>::running(device_id).map(Self::reaching::<S>)
-    }
-
-    /// The client reaching the server `context` holds.
-    fn reaching<S: ServerStorage>(context: DeviceHandle<S>) -> Self {
-        let context = context.seen_as(as_server::<S>);
-        let utilities = context
-            .utilities()
-            .downcast::<ServerUtilities>()
-            .expect("a device's utilities should be the `ServerUtilities` its server made");
-
-        Self {
-            device: context,
-            utilities,
-            stream_id: None,
-            load_peer: Self::load::<S>,
-        }
     }
 
     /// The stream its launches go out on, on its device's service: what a

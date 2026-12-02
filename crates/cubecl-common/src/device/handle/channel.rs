@@ -58,12 +58,6 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
         Self { state }
     }
 
-    fn running<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
-        let state = ChannelDeviceState::running::<S>(device_id)?;
-
-        Some(Self { state })
-    }
-
     fn device_id(&self) -> DeviceId {
         self.state.client.runner_id().device
     }
@@ -357,24 +351,6 @@ const SHUTDOWN_JOIN_YIELD_BUDGET: u32 = 1024;
 const SHUTDOWN_JOIN_POLL: Duration = Duration::from_micros(200);
 
 impl ChannelDeviceState {
-    /// The cached state of the `S` serving `device_id`, without starting a runner or a
-    /// service. A device being shut down serves nothing new, so it answers `None` too.
-    pub fn running<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
-        let runner_id = RunnerId {
-            device: device_id,
-            stage: S::stage(),
-        };
-        let guard = CHANNELS.lock();
-        let registry = guard.as_ref()?;
-        if registry.shutting_down.contains(&runner_id) {
-            return None;
-        }
-        registry
-            .channels
-            .get(&(runner_id, TypeId::of::<S>()))
-            .cloned()
-    }
-
     pub fn init<S: DeviceService>(
         device_id: DeviceId,
         service: Option<S>,
@@ -1485,29 +1461,6 @@ mod tests {
             DeviceHandle::<MockService, ChannelDeviceHandle>::new,
             shutdown_device,
         )
-    }
-
-    #[test]
-    fn test_running_answers_none_while_the_device_shuts_down() {
-        let handle = mock_fixture();
-        let runner_id = RunnerId {
-            device: handle.device_id(),
-            stage: MockService::stage(),
-        };
-        let shutting_down = |marked: bool| {
-            let mut guard = CHANNELS.lock();
-            let registry = guard.get_or_insert_with(Registry::default);
-            match marked {
-                true => registry.shutting_down.insert(runner_id),
-                false => registry.shutting_down.remove(&runner_id),
-            }
-        };
-
-        shutting_down(true);
-        let running = ChannelDeviceHandle::running::<MockService>(handle.device_id());
-        shutting_down(false);
-
-        assert!(running.is_none());
     }
 
     #[test]

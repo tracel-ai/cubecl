@@ -98,11 +98,7 @@ pub struct WgpuServer<C: WgpuCompiler> {
     _compiler: PhantomData<C>,
 }
 
-impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {
-    fn fail_writes(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
-        failed_writing(self, stream, written, error);
-    }
-}
+impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {}
 
 impl<C: WgpuCompiler> WriteScoped for WgpuServer<C> {
     type Streams = SchedulerMultiStream<ScheduledWgpuBackend>;

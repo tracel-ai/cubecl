@@ -323,12 +323,6 @@ impl<M: Marker> ServerCommunication for DummyServer<M> {
         }
         Ok(())
     }
-
-    /// The dummy server profiles the whole device, so a profile open on any stream hears it.
-    fn fail_writes(&mut self, _stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
-        self.timestamps.failure(&error);
-        self.taint(error, written.iter());
-    }
 }
 
 impl<M: Marker> Server for DummyServer<M> {

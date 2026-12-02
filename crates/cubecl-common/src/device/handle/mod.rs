@@ -80,20 +80,6 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
         }
     }
 
-    /// A handle to the `S` already serving `device_id`, or `None` when none was started there
-    /// or it was shut down.
-    ///
-    /// # Guarantees
-    ///
-    /// Unlike [`new`](Self::new), it never starts a runner or a service.
-    pub fn running(device_id: DeviceId) -> Option<Self> {
-        Some(Self {
-            handle: I::running::<S>(device_id)?,
-            service: ServiceId::of::<S>(device_id),
-            cast: downcast::<S>,
-        })
-    }
-
     /// Stops serving `S` on `device_id` now, though handles to it remain, and drops it on its
     /// runner.
     ///
