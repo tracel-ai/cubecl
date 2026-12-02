@@ -18,6 +18,12 @@ pub enum LaunchPurpose {
     /// An autotune race: a candidate run to be measured, or to gather its
     /// kernels before it is.
     Race,
+    /// An autotune race run while its sampler holds the device to itself, so
+    /// no launch but the race's loads a kernel meanwhile: the only purpose a
+    /// server may refuse a kernel for by default, as one that spills registers
+    /// (see
+    /// [`refuse_register_spills_in_races`](crate::config::compilation::CompilationConfig::refuse_register_spills_in_races)).
+    ExclusiveRace,
     /// The work, run by a candidate of a tune that has not decided its pick
     /// yet — its kernels only gathered, or its measurement still pending. The
     /// work's as far as what it launched goes, but a kernel of it that fails
@@ -32,18 +38,19 @@ impl LaunchPurpose {
     pub fn is_works(self) -> bool {
         match self {
             Self::Work | Self::Provisional => true,
-            Self::Race => false,
+            Self::Race | Self::ExclusiveRace => false,
         }
     }
 
     /// The purpose of a kernel two launches asked for, one issued for
     /// `self` and one for `other`: the work's when either was, a race's only
-    /// when both were.
+    /// when both were, and an exclusive race's only when both were.
     pub fn joined(self, other: Self) -> Self {
         match (self, other) {
             (Self::Work, _) | (_, Self::Work) => Self::Work,
             (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
-            (Self::Race, Self::Race) => Self::Race,
+            (Self::Race, _) | (_, Self::Race) => Self::Race,
+            (Self::ExclusiveRace, Self::ExclusiveRace) => Self::ExclusiveRace,
         }
     }
 
@@ -62,11 +69,22 @@ impl LaunchPurpose {
         issuing::get().unwrap_or(Self::Work)
     }
 
+    /// The purpose of a race issued on this thread now: an exclusive race
+    /// inside [`hold_for_races`], a race otherwise.
+    fn raced() -> Self {
+        match holding::get() {
+            true => Self::ExclusiveRace,
+            false => Self::Race,
+        }
+    }
+
     /// The purpose of a launch issued inside a run for `inner` opened while
-    /// `self` was in force: a race's anywhere inside a race, provisional
-    /// anywhere inside a provisional run otherwise.
+    /// `self` was in force: a race's anywhere inside a race, an exclusive
+    /// one's when either is, provisional anywhere inside a provisional run
+    /// otherwise.
     fn nested(self, inner: Self) -> Self {
         match (self, inner) {
+            (Self::ExclusiveRace, _) | (_, Self::ExclusiveRace) => Self::ExclusiveRace,
             (Self::Race, _) | (_, Self::Race) => Self::Race,
             (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
             (Self::Work, Self::Work) => Self::Work,
@@ -78,7 +96,16 @@ impl LaunchPurpose {
 /// on this thread are issued for the race. The thread is the one that
 /// issues them, the device's own when the race runs there.
 pub fn race<R>(candidate: impl FnOnce() -> R) -> R {
-    issue_for(LaunchPurpose::Race, candidate)
+    issue_for(LaunchPurpose::raced(), candidate)
+}
+
+/// Runs `task`, run while a race's sampler holds the device to itself: the
+/// races it runs on this thread issue their launches as
+/// [exclusive races](LaunchPurpose::ExclusiveRace). The thread is the one the
+/// hold runs on, the device's own when the device runs work on a thread of
+/// its own.
+pub fn hold_for_races<R>(task: impl FnOnce() -> R) -> R {
+    with_value(holding::replace, (), task)
 }
 
 /// Runs `candidate`, a candidate of a tune not decided yet run as the
@@ -115,6 +142,39 @@ mod issuing {
 
     pub fn get() -> Option<LaunchPurpose> {
         ISSUING.with(Cell::get)
+    }
+}
+
+/// Whether this thread runs inside [`hold_for_races`].
+#[cfg(feature = "std")]
+mod holding {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static HOLDING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn replace(holding: Option<()>) -> Option<()> {
+        HOLDING
+            .with(|cell| cell.replace(holding.is_some()))
+            .then_some(())
+    }
+
+    pub fn get() -> bool {
+        HOLDING.with(Cell::get)
+    }
+}
+
+/// Without std no launch is a race's, as [`issuing`] says: nothing is held
+/// for one either.
+#[cfg(not(feature = "std"))]
+mod holding {
+    pub fn replace(_holding: Option<()>) -> Option<()> {
+        None
+    }
+
+    pub fn get() -> bool {
+        false
     }
 }
 
@@ -167,6 +227,39 @@ mod tests {
     fn a_provisional_run_inside_a_race_is_still_a_race() {
         let nested = race(|| run_provisionally(LaunchPurpose::issued));
         assert_eq!(nested, LaunchPurpose::Race);
+    }
+
+    #[test]
+    fn a_race_inside_a_hold_is_an_exclusive_race() {
+        let held = hold_for_races(|| race(LaunchPurpose::issued));
+        assert_eq!(held, LaunchPurpose::ExclusiveRace);
+    }
+
+    #[test]
+    fn a_launch_inside_a_hold_outside_a_race_is_the_works() {
+        assert_eq!(hold_for_races(LaunchPurpose::issued), LaunchPurpose::Work);
+    }
+
+    #[test]
+    fn a_race_after_a_hold_is_not_exclusive() {
+        hold_for_races(|| ());
+        assert_eq!(race(LaunchPurpose::issued), LaunchPurpose::Race);
+    }
+
+    #[test]
+    fn a_kernel_a_shared_and_an_exclusive_race_asked_for_is_a_shared_races() {
+        assert_eq!(
+            LaunchPurpose::ExclusiveRace.joined(LaunchPurpose::Race),
+            LaunchPurpose::Race
+        );
+    }
+
+    #[test]
+    fn a_kernel_an_exclusive_race_and_a_provisional_run_asked_for_is_provisional() {
+        assert_eq!(
+            LaunchPurpose::ExclusiveRace.joined(LaunchPurpose::Provisional),
+            LaunchPurpose::Provisional
+        );
     }
 
     #[test]

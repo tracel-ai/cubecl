@@ -1,6 +1,7 @@
 use alloc::string::{String, ToString};
 use derive_more::Display;
 
+use crate::compiler::CompilationError;
 use crate::server::{LaunchError, ProfileError, ServerError};
 
 /// Why a candidate has no measurement.
@@ -119,6 +120,17 @@ impl AutotuneError {
     pub(crate) fn executed_unmeasured(&self) -> bool {
         matches!(self, Self::Unknown { .. })
     }
+
+    /// Whether one of the candidate's kernels was refused for spilling registers: it would run,
+    /// with its spills, outside a race that refuses them.
+    pub(crate) fn refused_for_spilling(&self) -> bool {
+        matches!(
+            self,
+            Self::Launch(LaunchError::CompilationError(
+                CompilationError::RegisterSpill { .. }
+            ))
+        )
+    }
 }
 
 impl core::fmt::Debug for AutotuneError {
@@ -136,7 +148,7 @@ impl From<LaunchError> for AutotuneError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::CompilationError;
+    use crate::compiler::SpillReport;
 
     #[test]
     fn a_harness_failure_is_executed_unmeasured() {
@@ -146,6 +158,31 @@ mod tests {
         };
 
         assert!(unknown.executed_unmeasured());
+    }
+
+    #[test]
+    fn a_spilling_kernel_refused_is_refused_for_spilling() {
+        let refused = AutotuneError::Launch(LaunchError::CompilationError(
+            CompilationError::RegisterSpill {
+                kernel: "matmul".into(),
+                report: SpillReport {
+                    spill_store_bytes: 4,
+                    scratch_bytes: 64,
+                },
+            },
+        ));
+
+        assert!(refused.refused_for_spilling());
+    }
+
+    #[test]
+    fn another_launch_failure_is_not_refused_for_spilling() {
+        let error = AutotuneError::Launch(LaunchError::OutOfMemory {
+            reason: "the pool is full".into(),
+            backtrace: Default::default(),
+        });
+
+        assert!(!error.refused_for_spilling());
     }
 
     #[test]

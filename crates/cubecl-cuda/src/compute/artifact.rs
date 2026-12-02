@@ -119,12 +119,13 @@ fn report_in_assembler_log(log: &str) -> Option<SpillReport> {
         })
 }
 
-/// Warns that the assembler's `log` reports no spill, when the configuration refuses spills:
-/// a driver that changed the log's format, or wrote none, never has a kernel refused.
+/// Warns that the assembler's `log` reports no spill, when the configuration refuses spills,
+/// everywhere or in races: a driver that changed the log's format, or wrote none, never has a
+/// kernel refused.
 fn warn_on_unreported_spills(log: &str) {
-    let refusing = CubeClRuntimeConfig::get()
-        .compilation
-        .refuse_register_spills;
+    let compilation = &CubeClRuntimeConfig::get().compilation;
+    let refusing =
+        compilation.refuse_register_spills || compilation.refuse_register_spills_in_races;
     if refusing && report_in_assembler_log(log).is_none() {
         log::warn!(
             "The CUDA assembler's log reports no register spill, so no kernel it assembled is \
