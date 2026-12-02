@@ -24,12 +24,12 @@ use cubecl_zspace::Shape;
 
 /// Allocates a client's buffers on its stream, fills them, and sets the mode its stream
 /// allocates in.
-pub struct Allocator<'a> {
+pub struct BufferCreator<'a> {
     client: &'a Client,
     stream_id: StreamId,
 }
 
-impl<'a> Allocator<'a> {
+impl<'a> BufferCreator<'a> {
     pub fn new(client: &'a Client) -> Self {
         Self {
             client,
@@ -39,7 +39,7 @@ impl<'a> Allocator<'a> {
 
     /// Runs `task` with every allocation of the stream in `mode`, and restores the mode that was
     /// in force before however `task` ends.
-    pub fn allocate_in_window<Re, Input>(
+    pub fn create_in_window<Re, Input>(
         &self,
         mode: MemoryAllocationMode,
         input: Input,
@@ -239,7 +239,7 @@ impl<'a> Allocator<'a> {
     }
 }
 
-impl<'a> Allocator<'a> {
+impl<'a> BufferCreator<'a> {
     /// Puts `mode` in force on the stream, until the returned closer closes it.
     fn open_window(&self, mode: MemoryAllocationMode) -> WindowCloser<'a> {
         self.set_mode(mode);
@@ -259,10 +259,12 @@ struct WindowCloser<'a> {
 
 impl WindowCloser<'_> {
     /// Closes the window.
-    fn close(self) {
+    pub fn close(self) {
         core::mem::drop(self);
     }
+}
 
+impl WindowCloser<'_> {
     fn close_window(&self) {
         let stream_id = self.stream_id;
         // `Auto` closes the innermost window, the server's windows being a stack.

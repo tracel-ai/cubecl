@@ -109,7 +109,8 @@ struct GraphReplayer {
 }
 
 impl GraphReplayer {
-    fn replay(&self) -> Result<(), ServerError> {
+    /// Replays the graph on its capture stream.
+    pub fn replay(&self) -> Result<(), ServerError> {
         let id = self.id;
         let stream_id = self.stream_id;
         answer_or_closed(
@@ -119,7 +120,7 @@ impl GraphReplayer {
     }
 
     /// Ships the release to the server actor.
-    fn release(&self) {
+    pub fn release(&self) {
         let id = self.id;
         let stream_id = self.stream_id;
         // Destroying the raw executable must happen on the server actor (the

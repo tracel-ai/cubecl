@@ -1,7 +1,5 @@
-use super::Client;
-use crate::throughput::{
-    CachedThroughput, ThroughputCache, ThroughputError, ThroughputKey, ThroughputValue,
-};
+use super::{CachedThroughput, ThroughputCache, ThroughputError, ThroughputKey, ThroughputValue};
+use crate::client::Client;
 
 /// Measures the peak throughput of a client's device, once per key and device.
 pub struct ThroughputMeasurer<'a> {

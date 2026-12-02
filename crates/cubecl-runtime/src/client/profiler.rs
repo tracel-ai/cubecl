@@ -180,14 +180,14 @@ struct WindowAbandoner<'d> {
 
 impl WindowAbandoner<'_> {
     /// The window, no longer abandoned on drop.
-    fn release(mut self) -> ProfileWindow {
+    pub fn release(mut self) -> ProfileWindow {
         self.window
             .take()
             .expect("the abandoner should hold its window until released")
     }
 
     /// Queues the drop of the window, when it still holds one.
-    fn abandon(&mut self) {
+    pub fn abandon(&mut self) {
         if let Some(window) = self.window.take() {
             queue_abandon(self.device, window);
         }

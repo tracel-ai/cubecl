@@ -1,7 +1,7 @@
 //! The client of a device, the one way into the runtime, and the collectives over several.
 
-mod allocator;
 mod base;
+mod buffer_creator;
 mod call;
 mod capturer;
 mod collective_queuer;
@@ -19,8 +19,6 @@ mod part;
 mod peer_binder;
 mod profiler;
 mod reader;
-mod syncer;
-mod throughput_measurer;
 mod transferrer;
 
 pub use base::Client;

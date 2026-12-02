@@ -1,5 +1,6 @@
 use super::{
     Client,
+    call::answer_or_closed,
     capturer::GraphCapturer,
     locality::expect_local,
     peer_binder::PeerBinder,
@@ -9,7 +10,7 @@ use crate::{
     execution::{IssuedLaunch, LaunchMode, LaunchPurpose},
     kernel::CubeKernel,
     logging::{ExecutionKind, ExecutionPlace, ReportedExecution, StreamRole},
-    server::{CubeCount, KernelArguments, ProfileError, Server},
+    server::{CubeCount, KernelArguments, ProfileError, Server, ServerError},
 };
 use alloc::{boxed::Box, sync::Arc};
 use cubecl_common::device_handle::{CallResultExt, DeviceHandle};
@@ -67,6 +68,16 @@ impl<'a> Launcher<'a> {
             return;
         };
         unsafe { self.launch_timed(execution, kernel, count, bindings, issued, launch_mode) };
+    }
+
+    /// Hands the commands queued on the client's stream to the device.
+    pub fn flush(&self) -> Result<(), ServerError> {
+        let stream_id = self.stream_id;
+        answer_or_closed(
+            self.client
+                .device()
+                .submit_blocking(move |server| server.flush(stream_id)),
+        )
     }
 }
 
@@ -236,7 +247,7 @@ struct QueueFlusher<'a> {
 
 impl QueueFlusher<'_> {
     /// Hands everything queued so far to the device.
-    fn flush(&self) {
+    pub fn flush(&self) {
         self.device.flush_queue();
     }
 }

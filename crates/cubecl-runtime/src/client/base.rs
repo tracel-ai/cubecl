@@ -1,5 +1,5 @@
 use super::{
-    allocator::{Allocator, bytes_of},
+    buffer_creator::{BufferCreator, bytes_of},
     call::exclusive_failed,
     capturer::GraphCapturer,
     collective_queuer::CollectiveQueuer,
@@ -9,8 +9,6 @@ use super::{
     peer_binder::PeerBinder,
     profiler::{ProfileWindow, Profiler, WindowStart},
     reader::Reader,
-    syncer::Syncer,
-    throughput_measurer::ThroughputMeasurer,
     transferrer::Transferrer,
 };
 use crate::{
@@ -355,7 +353,7 @@ impl Client {
         input: Input,
         task: F,
     ) -> Re {
-        Allocator::new(self).allocate_in_window(MemoryAllocationMode::Persistent, input, task)
+        BufferCreator::new(self).create_in_window(MemoryAllocationMode::Persistent, input, task)
     }
 
     /// Run `task` with every allocation it makes on this client's stream given its own device
@@ -379,7 +377,7 @@ impl Client {
         input: Input,
         task: F,
     ) -> Re {
-        Allocator::new(self).allocate_in_window(MemoryAllocationMode::Dedicated, input, task)
+        BufferCreator::new(self).create_in_window(MemoryAllocationMode::Dedicated, input, task)
     }
 
     /// Write `data` into an existing allocation, in place (same device pointer).
@@ -397,12 +395,12 @@ impl Client {
     /// When `handle` is of another device.
     #[track_caller]
     pub fn write(&self, handle: &Handle, data: Bytes) {
-        Allocator::new(self).write(handle, data);
+        BufferCreator::new(self).write(handle, data);
     }
 
     /// Returns a resource handle containing the given [Bytes].
     pub fn create(&self, data: Bytes) -> Handle {
-        Allocator::new(self).create_contiguous(data)
+        BufferCreator::new(self).create_contiguous(data)
     }
 
     /// [`create_tensor`](Self::create_tensor), from a slice it copies. `create_tensor` takes
@@ -429,7 +427,7 @@ impl Client {
     /// width, and its strides say so. Aligned rows let the device load as much data as possible
     /// in a single instruction.
     pub fn create_tensor(&self, bytes: Bytes, shape: Shape, elem_size: usize) -> MemoryLayout {
-        Allocator::new(self).create_optimized(bytes, shape, elem_size)
+        BufferCreator::new(self).create_optimized(bytes, shape, elem_size)
     }
 
     /// [`create_tensors`](Self::create_tensors), from slices it copies. `create_tensors` takes
@@ -438,7 +436,7 @@ impl Client {
         &self,
         descriptors: Vec<(MemoryLayoutDescriptor, &[u8])>,
     ) -> Vec<MemoryLayout> {
-        Allocator::new(self).create_from_slices(descriptors)
+        BufferCreator::new(self).create_from_slices(descriptors)
     }
 
     /// Reserves all `descriptors` in a single storage buffer, copies the corresponding data into
@@ -448,12 +446,12 @@ impl Client {
         &self,
         descriptors: Vec<(MemoryLayoutDescriptor, Bytes)>,
     ) -> Vec<MemoryLayout> {
-        Allocator::new(self).create_pairs(descriptors)
+        BufferCreator::new(self).create_pairs(descriptors)
     }
 
     /// Reserves `size` bytes in the storage, and returns a handle over them.
     pub fn empty(&self, size: usize) -> Handle {
-        Allocator::new(self).empty_contiguous(size)
+        BufferCreator::new(self).empty_contiguous(size)
     }
 
     /// A handle to `range` of `host`, the [`HostRange`](crate::storage::HostRange) this device's
@@ -496,19 +494,19 @@ impl Client {
         host: &Arc<Bytes>,
         range: Range<u64>,
     ) -> Result<Handle, ServerError> {
-        Allocator::new(self).import_host_memory(host, range)
+        BufferCreator::new(self).import_host_memory(host, range)
     }
 
     /// Reserves `shape` in the storage, and returns a tensor handle for it.
     /// See [`Client::create_tensor`].
     pub fn empty_tensor(&self, shape: Shape, elem_size: usize) -> MemoryLayout {
-        Allocator::new(self).empty_optimized(shape, elem_size)
+        BufferCreator::new(self).empty_optimized(shape, elem_size)
     }
 
     /// Reserves all `descriptors` in a single storage buffer, and returns the handles for them.
     /// See [`Client::create_tensor`].
     pub fn empty_tensors(&self, descriptors: Vec<MemoryLayoutDescriptor>) -> Vec<MemoryLayout> {
-        Allocator::new(self).empty(descriptors)
+        BufferCreator::new(self).empty(descriptors)
     }
 
     /// Moves each of `bytes` that would gain from it into a staging buffer, pinned memory the
@@ -523,7 +521,7 @@ impl Client {
     where
         I: Iterator<Item = &'a mut Bytes>,
     {
-        Allocator::new(self).stage(bytes, file_only);
+        BufferCreator::new(self).stage(bytes, file_only);
     }
 
     /// What kernels launched through this client can do with memory `peer`
@@ -745,7 +743,7 @@ impl Client {
     ///
     /// What the server reports flushing, and the error a closed device answers.
     pub fn flush(&self) -> Result<(), ServerError> {
-        Syncer::new(self).flush()
+        Launcher::new(self).flush()
     }
 
     /// Compile every kernel queued for compilation (see
@@ -933,7 +931,7 @@ impl Client {
         &self,
         handles: impl IntoIterator<Item = &'a Handle>,
     ) -> DynFut<Result<(), ServerError>> {
-        Syncer::new(self).sync_buffers(handles)
+        Reader::new(self).sync_buffers(handles)
     }
 
     /// The properties of the device: its features, limits and memory layout.
@@ -1006,7 +1004,7 @@ impl Client {
     /// the mode once it is done: buffers allocated in a mode that is never left are never
     /// reclaimed by the ordinary sweep.
     pub unsafe fn allocation_mode(&self, mode: MemoryAllocationMode) {
-        Allocator::new(self).set_mode(mode);
+        BufferCreator::new(self).set_mode(mode);
     }
 
     /// Ask the client to release memory that it can release.
@@ -1019,7 +1017,7 @@ impl Client {
     /// Refused while a stream records a graph: releasing memory waits on the
     /// device, and a wait on a stream that records aborts its capture.
     pub fn memory_cleanup(&self) -> Result<(), ServerError> {
-        Allocator::new(self).cleanup()
+        BufferCreator::new(self).cleanup()
     }
 
     /// Open a profiling window at the current position of the calling stream.
@@ -1109,7 +1107,7 @@ impl Client {
         key: ThroughputKey,
         probe: impl FnOnce() -> Result<ThroughputValue, ThroughputError> + Send,
     ) -> Result<ThroughputValue, ThroughputError> {
-        ThroughputMeasurer::new(self).measure(key, probe)
+        crate::throughput::ThroughputMeasurer::new(self).measure(key, probe)
     }
 }
 

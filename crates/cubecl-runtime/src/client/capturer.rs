@@ -195,10 +195,12 @@ struct CaptureCloser<'c, 'a> {
 
 impl CaptureCloser<'_, '_> {
     /// Closes the capture, on the way out of a capture that returned.
-    fn close(self) {
+    pub fn close(self) {
         core::mem::drop(self);
     }
+}
 
+impl CaptureCloser<'_, '_> {
     fn close_capture(&self) {
         if self.capturer.is_capturing() {
             core::mem::drop(self.capturer.stop());

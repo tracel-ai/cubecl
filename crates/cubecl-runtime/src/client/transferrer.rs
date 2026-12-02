@@ -1,6 +1,6 @@
 use super::{
     Client,
-    allocator::Allocator,
+    buffer_creator::BufferCreator,
     call::future_or_closed,
     collective_queuer::{CollectiveQueuer, PEER_ORDER},
     communication_issuer::CommunicationIssuer,
@@ -165,8 +165,8 @@ impl Transferrer<'_> {
         // written there, so it takes that device's layout policy, stream and
         // `ServiceId`. Stamping it from the source would hand back a handle the
         // destination refuses as foreign.
-        let allocator = Allocator::new(self.dst);
-        let (base, mut layouts) = allocator.place(&[alloc_descriptor]);
+        let creator = BufferCreator::new(self.dst);
+        let (base, mut layouts) = creator.place(&[alloc_descriptor]);
         let layout = layouts.remove(0);
         let dst_descriptor = CopyDescriptor {
             handle: base.to_binding(),
@@ -174,7 +174,7 @@ impl Transferrer<'_> {
             strides: layout.strides.clone(),
             elem_size,
         };
-        allocator.fill(base, move |server, stream_id_dst| match read {
+        creator.fill(base, move |server, stream_id_dst| match read {
             Ok(mut data) => server.write(vec![(dst_descriptor, data.remove(0))], stream_id_dst),
             Err(error) => server.peer_wrote(vec![dst_descriptor.handle], Some(error)),
         });

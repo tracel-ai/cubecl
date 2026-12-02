@@ -14,7 +14,8 @@ use core::any::{Any, TypeId};
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::{backtrace::BackTrace, future::DynFut, future::reader::read_sync};
 
-/// Reads a client's buffers back to the host, and checks what they carry without reading them.
+/// Reads a client's buffers back to the host, and checks or syncs what they carry without reading
+/// them.
 pub struct Reader<'a> {
     client: &'a Client,
 }
@@ -143,6 +144,23 @@ impl<'a> Reader<'a> {
             self.client
                 .device()
                 .submit_blocking(move |server| server.check(bindings, stream_id)),
+        )
+    }
+
+    /// The barrier on the client's stream, then the failures the buffers of `handles` carry.
+    pub fn sync_buffers<'h>(
+        &self,
+        handles: impl IntoIterator<Item = &'h Handle>,
+    ) -> DynFut<Result<(), ServerError>> {
+        let stream_id = self.client.stream_id();
+        let bindings = match local_bindings(self.client.service_id(), handles) {
+            Ok(bindings) => bindings,
+            Err(err) => return Box::pin(core::future::ready(Err(err))),
+        };
+        future_or_closed(
+            self.client
+                .device()
+                .submit_blocking(move |server| server.sync(bindings, stream_id)),
         )
     }
 }
