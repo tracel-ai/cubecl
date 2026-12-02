@@ -8,9 +8,7 @@ use super::{
 /// queued by that member.
 ///
 /// The members wait for each other on their devices, so every part is queued, and in one order on
-/// every member, which is the caller's to keep: the order the parts were made does not set it. A
-/// part is checked against its own member's buffers, with a source of the size its collective
-/// was recorded with.
+/// every member, which is the caller's to keep: the order the parts were made does not set it.
 #[must_use = "every member queues its part, or its peers wait for it forever"]
 pub struct MemberPart {
     group: ClientGroup,
@@ -26,17 +24,22 @@ impl MemberPart {
     ///
     /// # Assumptions
     ///
-    /// Every buffer fits this member's part: on its device, and of the size the part takes.
+    /// - Every buffer fits this member's part: on its device, and of the size the part takes,
+    ///   the source of the size its collective was recorded with.
+    /// - The source and destination are disjoint, or the very same bytes for a collective that
+    ///   runs in place.
+    /// - A source the collective cuts into chunks splits evenly over the members.
     ///
     /// # Guarantees
     ///
-    /// A part queued with an [imported](super::Client::import_host_memory) buffer fails: its
-    /// destination carries
-    /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused).
+    /// - The part is checked against this member's own buffers before it is queued.
+    /// - A part queued with an [imported](super::Client::import_host_memory) buffer fails: its
+    ///   destination carries
+    ///   [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused).
     ///
     /// # Panics
     ///
-    /// When a buffer breaks the Assumption. Peers that queued their parts are left waiting.
+    /// When the buffers break the Assumptions. Peers that queued their parts are left waiting.
     pub fn queue(self, buffers: MemberBuffers) {
         GroupQueuer::new(&self.group).queue_part(
             self.rank,

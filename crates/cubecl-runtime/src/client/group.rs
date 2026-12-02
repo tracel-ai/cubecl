@@ -12,11 +12,10 @@ use thiserror::Error;
 /// holding every member's buffers, or through [`parts`](Self::parts) for each member queueing its
 /// own part.
 ///
-/// Member `i` is rank `i`, in ascending device order. Work queued after a collective reads its
-/// result, but per-device `all_reduce` calls are not ordered against it, and on a device both use
-/// the two can hang. A member whose part fails, such as one whose source an earlier failure left
-/// stale, leaves the others waiting in it and runs no later collective over the group. Buffers
-/// move as bytes, so a pitched handle's row padding counts toward its chunks.
+/// Per-device `all_reduce` calls are not ordered against the group's collectives, and on a
+/// device both use the two can hang. A member whose part fails, such as one whose source an
+/// earlier failure left stale, leaves the others waiting in it and runs no later collective over
+/// the group.
 ///
 /// # Assumptions
 ///
@@ -26,7 +25,17 @@ use thiserror::Error;
 ///   member, and a broadcast's source is on a member's device.
 /// - Every buffer handed to a collective fits it: on its member's device, of the size the
 ///   collective takes, and not [imported](Client::import_host_memory) host memory.
+/// - A member's source and destination are disjoint, or the very same bytes for a collective
+///   that runs in place ([`all_reduce`](Self::all_reduce), or a broadcast's root).
+/// - A collective that cuts its source into chunks ([`reduce_scatter`](Self::reduce_scatter),
+///   [`all_to_all`](Self::all_to_all)) is handed a source whose bytes split evenly over the
+///   members. Buffers move as bytes, so a pitched handle's row padding counts toward its chunks.
 /// - A collective that reduces is of an element type the members [reduce](Self::reduces).
+///
+/// # Guarantees
+///
+/// - Member `i` is rank `i`, in ascending device order.
+/// - Work queued after a collective reads its result.
 #[derive(Clone)]
 pub struct ClientGroup {
     /// The members' clients, read by rank, and walked in rank order to queue each part.

@@ -9,12 +9,12 @@ use cubecl_environment::stream::StreamId;
 
 /// A captured graph produced by [`Client::stop_capture`](super::Client::stop_capture): a
 /// recorded launch sequence that [`replay`](Graph::replay) re-runs against its original buffers,
-/// skipping the launch path it was recorded from. Cheap to clone: every clone replays the same
-/// graph.
+/// skipping the launch path it was recorded from. Cheap to clone.
 ///
 /// # Guarantees
 ///
-/// The last clone dropped releases the graph on the device, after the replays in flight.
+/// - Every clone replays the same graph.
+/// - The last clone dropped releases the graph on the device, after the replays in flight.
 #[derive(Clone)]
 pub struct Graph {
     replayer: Arc<GraphReplayer>,
@@ -40,8 +40,8 @@ impl Graph {
     ///
     /// # Errors
     ///
-    /// When the server knows no such graph, or it was destroyed, when the device refuses the
-    /// dispatch, and the error a closed device answers.
+    /// When the server knows no such graph, or it was destroyed, and when the device refuses the
+    /// dispatch. A closed device answers an error too, as [`Client`](super::Client) guarantees.
     ///
     /// # Safety
     ///

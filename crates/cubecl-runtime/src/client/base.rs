@@ -41,26 +41,33 @@ use cubecl_zspace::Shape;
 /// The one way into a device: it allocates, reads and writes the device's memory, launches
 /// kernels, captures graphs, profiles and moves data between devices.
 ///
-/// A `Client` is cheap to clone: every clone reaches the same device. It reaches it from the
-/// thread that calls it, so its work is ordered with the other work of that thread's stream.
+/// A `Client` is cheap to clone.
 ///
 /// # Assumptions
 ///
-/// Every [`Handle`] or [`CopyDescriptor`] handed to a call that returns no [`ServerError`]
-/// addresses this client's device ([`service_id`](Self::service_id)).
+/// - Every [`Handle`] or [`CopyDescriptor`] handed to a call that returns no [`ServerError`]
+///   addresses this client's device ([`service_id`](Self::service_id)).
+/// - A call that returns no error is made while the device's service is open, before the
+///   process exits.
+/// - The device handle runs work on a thread of its own, for the calls that run collectives
+///   or wait on their stream.
 ///
 /// # Guarantees
 ///
+/// - Every clone reaches the same device.
 /// - A call that returns a [`ServerError`] answers a handle of another device with
 ///   [`ServerError::ForeignHandle`].
 /// - Work a call queues on a stream goes out on the stream [`set_stream`](Self::set_stream)
 ///   pinned the client to, or else on the calling thread's stream. A call that works on other
 ///   streams says so.
-/// - A blocking call on a device whose service closed as the process exits answers a
-///   [`ServerError`], where it has one to answer, rather than panicking.
+/// - A blocking call that returns an error answers one on a device whose service closed as the
+///   process exits, rather than panicking. The `# Errors` sections below leave that error out.
 /// - A failure of work already queued, such as a kernel that failed to compile, is carried by
 ///   the buffers the work left unwritten, and surfaces at the calls that answer for those
-///   buffers, each naming it in its `# Errors`, never where the work was queued.
+///   buffers, each naming it in its `# Errors`, never where the work was queued. Two calls with
+///   no error to return panic on it instead: [`to_client`](Self::to_client) through the host,
+///   on a source it cannot read, and a first access to the bytes of
+///   [`read_lazy`](Self::read_lazy) that copies them into a buffer of the caller's.
 #[derive(Clone)]
 pub struct Client {
     device: DeviceHandle<dyn Server>,
@@ -87,9 +94,13 @@ impl Client {
 
     /// Create a new client with a new server.
     ///
+    /// # Assumptions
+    ///
+    /// No server is registered for `device_id` yet.
+    ///
     /// # Panics
     ///
-    /// When a server is already registered for `device_id`.
+    /// When a server is already registered for `device_id`, which breaks the Assumption.
     pub fn init<S: ServerStorage>(device_id: DeviceId, server: S) -> Self {
         Self::try_init(device_id, server).expect("the device should have no server registered yet")
     }
@@ -117,9 +128,13 @@ impl Client {
     /// Load the client for the given device, starting a server of type `S`
     /// there if none runs yet.
     ///
+    /// # Assumptions
+    ///
+    /// A server already running on `device_id` is an `S`.
+    ///
     /// # Panics
     ///
-    /// When a server of another type than `S` runs on `device_id`.
+    /// When a server of another type than `S` runs on `device_id`, which breaks the Assumption.
     pub fn load<S: ServerStorage>(device_id: DeviceId) -> Self {
         let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>);
         let utilities = context
@@ -154,8 +169,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ServerError::ForeignHandle`] for a handle of another device, the failure a buffer
-    /// carries, and the error a closed device answers.
+    /// [`ServerError::ForeignHandle`] for a handle of another device, and the failure a buffer
+    /// carries.
     pub fn read_async(
         &self,
         handles: Vec<Handle>,
@@ -183,14 +198,23 @@ impl Client {
 
     /// [`read_one`](Self::read_one), for a caller with no error to handle, such as a test.
     ///
+    /// # Assumptions
+    ///
+    /// The read succeeds: `handle` is this device's and carries no failure.
+    ///
     /// # Panics
     ///
-    /// When the read fails.
+    /// When the read fails, which breaks the Assumption.
     pub fn read_one_unchecked(&self, handle: Handle) -> Bytes {
         Reader::new(self).read_one_unchecked(handle)
     }
 
     /// The bytes `descriptors` lay out, read to the host.
+    ///
+    /// # Assumptions
+    ///
+    /// Each tensor is in the layout the runtime created it with, or a stricter one: contiguous,
+    /// or strided like the runtime's own layout, padded on its last dimension only.
     ///
     /// # Errors
     ///
@@ -208,8 +232,7 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// Each tensor is in the layout the runtime created it with, or a stricter one: contiguous,
-    /// or strided like the runtime's own layout, padded on its last dimension only.
+    /// As [`read_tensor_async`](Self::read_tensor_async).
     ///
     /// # Errors
     ///
@@ -219,7 +242,10 @@ impl Client {
     }
 
     /// [`read_tensor_async`](Self::read_tensor_async) of one tensor.
-    /// See [`Client::read_tensor`].
+    ///
+    /// # Assumptions
+    ///
+    /// As [`read_tensor_async`](Self::read_tensor_async).
     ///
     /// # Errors
     ///
@@ -233,9 +259,14 @@ impl Client {
 
     /// [`read_tensor`](Self::read_tensor) of one tensor, for a caller with no error to handle.
     ///
+    /// # Assumptions
+    ///
+    /// As [`read_tensor_async`](Self::read_tensor_async), and the read succeeds: `descriptor` is
+    /// this device's and carries no failure.
+    ///
     /// # Panics
     ///
-    /// When the read fails.
+    /// When the read fails, which breaks the Assumption.
     pub fn read_one_unchecked_tensor(&self, descriptor: CopyDescriptor) -> Bytes {
         Reader::new(self).read_one_descriptor_unchecked(descriptor)
     }
@@ -254,12 +285,13 @@ impl Client {
     ///   read is the data as it was at this call. A zero-copy host read keeps holding the source
     ///   until dropped or copied for mutation.
     ///
+    /// - A failed read surfaces at the first access to the returned [`Bytes`]: as an
+    ///   [`AccessError::Read`](cubecl_common::bytes::AccessError::Read) where the access returns
+    ///   one, and as a panic where it copies into a buffer of the caller's.
+    ///
     /// # Panics
     ///
-    /// When `source` is of another device. A failed read surfaces at the first access to the
-    /// returned [`Bytes`]: as an [`AccessError::Read`](cubecl_common::bytes::AccessError::Read)
-    /// where the access returns one, and as a panic where it copies into a buffer of the
-    /// caller's.
+    /// When `source` is of another device, which breaks the type's Assumption.
     #[cfg(not(target_family = "wasm"))]
     #[track_caller]
     pub fn read_lazy(&self, source: CopyDescriptor<Handle>) -> Bytes {
@@ -273,8 +305,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ServerError::ForeignHandle`] for a source of another device, the failure the source
-    /// carries when queued, and the error a closed device answers. A device fault is not
+    /// [`ServerError::ForeignHandle`] for a source of another device, and the failure the
+    /// source carries when queued. A device fault is not
     /// detected here: the copy is deferred, so it surfaces as an error on first access to the
     /// returned [`Bytes`].
     #[cfg(not(target_family = "wasm"))]
@@ -307,8 +339,8 @@ impl Client {
     /// # Errors
     ///
     /// [`ServerError::ForeignHandle`] for a handle of another device,
-    /// [`ServerError::ServiceMismatch`] when the server is not an `S`, the failure the buffer
-    /// carries, and the error a closed device answers.
+    /// [`ServerError::ServiceMismatch`] when the server is not an `S`, and the failure the
+    /// buffer carries.
     pub fn get_resource<S: ServerStorage>(
         &self,
         handle: Handle,
@@ -554,18 +586,25 @@ impl Client {
 
     /// Transfer data from one client to another.
     ///
-    /// The bytes go device to device when both clients are of the same runtime, on distinct
-    /// devices, and it has a collective transport; otherwise, and always across runtimes or from
-    /// [imported](Self::import_host_memory) host memory, they go through the host.
-    ///
     /// On CUDA, transfers run on a communicator and stream of their own, so neither waits in
     /// NCCL's queue behind a collective; a stream [`sync_collective`](Self::sync_collective) made
     /// wait on one still does.
     ///
+    /// # Assumptions
+    ///
+    /// A transfer through the host reads its source, unless the destination carries the failure
+    /// of an [imported](Self::import_host_memory) source.
+    ///
+    /// # Guarantees
+    ///
+    /// The bytes go device to device when both clients are of the same runtime, on distinct
+    /// devices, and it has a collective transport. Otherwise, and always across runtimes or from
+    /// imported host memory, they go through the host.
+    ///
     /// # Panics
     ///
-    /// When `src` is of another device than this client's, and when a transfer through the host
-    /// fails to read a source whose failure the destination cannot carry.
+    /// When `src` is of another device than this client's, which breaks the type's Assumption,
+    /// and when a transfer through the host fails to read its source, which breaks this call's.
     #[track_caller]
     pub fn to_client(&mut self, src: Handle, dst_server: &Self) -> Handle {
         Transferrer::new(self, dst_server).transfer(src)
@@ -573,10 +612,19 @@ impl Client {
 
     /// Sets up the group over `device_ids` on every one of its devices, unless it already is.
     ///
+    /// # Assumptions
+    ///
+    /// The runtime has a transport between its devices, and no device appears twice among
+    /// `device_ids`.
+    ///
+    /// # Guarantees
+    ///
+    /// A setup that fails on a device is logged and not retried: the group counts as set up, so
+    /// its collectives fail on their own.
+    ///
     /// # Panics
     ///
-    /// When the runtime has no transport between its devices, and when a device appears twice
-    /// among `device_ids`.
+    /// When `device_ids` or the runtime break the Assumptions.
     pub fn ensure_init_collective(&self, device_ids: Vec<DeviceId>) {
         CollectiveQueuer::new(self).init_group(device_ids);
     }
@@ -597,14 +645,6 @@ impl Client {
     /// process discards its launches to gather, compile or tune kernels. A stream's own mode
     /// never decides it: stream modes are per device and per thread, and a member that queues
     /// its part waits on its peers forever.
-    ///
-    /// # Assumptions
-    ///
-    /// The process mode does not change between the members' calls of one collective.
-    ///
-    /// # Guarantees
-    ///
-    /// Every member of a collective answers alike.
     pub fn discards_communication(&self) -> bool {
         CollectiveQueuer::new(self).discards()
     }
@@ -635,7 +675,7 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// On a blocking device handle.
+    /// On a blocking device handle, which breaks the type's Assumption.
     pub fn sync_collective(&self) {
         CollectiveQueuer::new(self).sync();
     }
@@ -651,8 +691,9 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// `src` is a whole number of `dtype` elements, `dst` holds
-    /// as many bytes, and the runtime's transport reduces `dtype`.
+    /// - `src` is a whole number of `dtype` elements, and `dst` holds as many bytes.
+    /// - The runtime has a transport between its devices, which reduces `dtype`.
+    /// - No device appears twice among `device_ids`.
     ///
     /// # Guarantees
     ///
@@ -661,9 +702,11 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// When `src`, `dst` or `dtype` break the Assumptions, before this device queues its part;
-    /// peers already queued are left waiting. Also on a blocking device handle, without a
-    /// transport between the devices, and when a device appears twice among `device_ids`.
+    /// When `src` or `dst` break the Assumptions, or are of another device, which breaks the
+    /// type's, before this device queues its part; peers already queued are left waiting. While
+    /// this client queues its part, also when the transport, `dtype` or `device_ids` break the
+    /// Assumptions, and on a blocking device handle, which breaks the type's. A client that
+    /// discards communication checks none of those.
     pub fn all_reduce(
         &mut self,
         src: Handle,
@@ -709,11 +752,15 @@ impl Client {
     /// - A kernel with a `Peer` parameter reaches the device before the call returns.
     /// - A launch whose timing the device refuses still runs, untimed.
     ///
+    /// # Assumptions
+    ///
+    /// A peer binding is of another device of this runtime, whose memory this device has the
+    /// [access](Self::peer_access) its parameter needs.
+    ///
     /// # Panics
     ///
-    /// When a binding or a dynamic count is of another device, when a peer binding is of
-    /// another runtime, and when this device's [access](Self::peer_access) to a peer's memory is
-    /// short of what its parameter needs.
+    /// When a binding or a dynamic count is of another device, which breaks the type's
+    /// Assumption, and when a peer binding breaks this call's.
     #[track_caller]
     pub fn launch(&self, kernel: Box<dyn CubeKernel>, count: CubeCount, bindings: KernelArguments) {
         unsafe { Launcher::new(self).launch(kernel, count, bindings) }
@@ -734,7 +781,7 @@ impl Client {
     /// [`ServerError::Several`] naming every failure these buffers carry, each
     /// once however many carry it. The bytes are gone, so there is nothing to
     /// retry: this is the answer, not a hint. [`ServerError::ForeignHandle`] for a handle of
-    /// another device, and the error a closed device answers.
+    /// another device.
     pub fn check<'a>(
         &self,
         handles: impl IntoIterator<Item = &'a Handle>,
@@ -746,7 +793,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// What the server reports flushing, and the error a closed device answers.
+    /// What the server reports flushing.
     pub fn flush(&self) -> Result<(), ServerError> {
         Launcher::new(self).flush()
     }
@@ -909,8 +956,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// When no capture is under way on the stream, when the window refused something it was
-    /// asked to record, such as a write, and the error a closed device answers.
+    /// When no capture is under way on the stream, and when the window refused something it was
+    /// asked to record, such as a write.
     pub fn stop_capture(&self) -> Result<Graph, ServerError> {
         GraphCapturer::new(self).stop()
     }
@@ -925,7 +972,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// The device fault the barrier found, and the error a closed device answers.
+    /// The device fault the barrier found.
     pub fn sync(&self) -> DynFut<Result<(), ServerError>> {
         self.sync_buffers([])
     }
@@ -940,8 +987,8 @@ impl Client {
     /// # Errors
     ///
     /// The device fault the barrier found, [`ServerError::Several`] naming
-    /// every failure these buffers carry, [`ServerError::ForeignHandle`] for a handle of another
-    /// device, and the error a closed device answers.
+    /// every failure these buffers carry, and [`ServerError::ForeignHandle`] for a handle of
+    /// another device.
     pub fn sync_buffers<'a>(
         &self,
         handles: impl IntoIterator<Item = &'a Handle>,
@@ -998,7 +1045,8 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// When the device's service closed, as the process exits.
+    /// When the device's service closed, as the process exits, which breaks the type's
+    /// Assumption.
     pub fn memory_report(&self, scope: MemoryScope) -> MemoryReport {
         MemoryReporter::new(self).report(scope)
     }
@@ -1052,8 +1100,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// When the stream refuses a window, such as while it records a graph, and when the device
-    /// is closed.
+    /// When the stream refuses a window, such as while it records a graph.
     pub fn profile_start(&self) -> Result<ProfileWindow, ProfileError> {
         Profiler::new(self).start()
     }
@@ -1062,7 +1109,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// When the server knows no such window, and when the device is closed.
+    /// When the server knows no such window.
     pub fn profile_end(&self, window: ProfileWindow) -> Result<ProfileDuration, ProfileError> {
         Profiler::new(self).end(window)
     }
@@ -1088,8 +1135,12 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// When the window could not be opened or closed, and when the device could not be taken. On
-    /// a device handle that runs work on a thread of its own, also when `func` panicked.
+    /// When the window could not be opened or closed.
+    ///
+    /// # Panics
+    ///
+    /// When the device could not be taken, and when `func` panics: its panic is raised again on
+    /// the caller, after the window is abandoned.
     #[track_caller]
     pub fn profile<O: Send + 'static>(
         &self,
