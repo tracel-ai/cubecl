@@ -109,6 +109,7 @@ impl Transferrer<'_> {
     fn goes_on_device(&self, src: &Handle) -> bool {
         self.src.has_device_transport()
             && self.dst.service_id().service == self.src.service_id().service
+            && self.dst.device().device_id() != self.src.device().device_id()
             && src.memory.is_shareable()
     }
 
