@@ -209,9 +209,15 @@ fn steps_ahead(
         // One slot: every unit has read the last region's stage before any overwrites it.
         // R15 spike: `R15_ONE_WAIT` makes that barrier a storage one, which on AMD waits for every
         // load in flight once, as the fork does, before the decode and the contractions.
+        // Spike: `WAIT_LOADS=region` waits for the loads alone (`s_wait_loadcnt 0`) there, then
+        // keeps the cube barrier: E3's one wait without the device scope's invalidation.
+        let wait_loads = std::env::var("WAIT_LOADS").ok();
         if std::env::var("R15_ONE_WAIT").is_ok() {
             cubecl::prelude::sync_storage::expand(scope);
         } else {
+            if wait_loads.as_deref() == Some("region") {
+                cubecl::prelude::wait_loads::expand(scope);
+            }
             this.publish(scope, FIRST_SLOT);
         }
         this.__expand_store_method::<Lhs, Rhs>(
@@ -231,6 +237,11 @@ fn steps_ahead(
                 let current = held
                     .pop_front()
                     .expect("steps_ahead: each step should hold what its load read");
+                // Spike: `WAIT_LOADS=step` waits once for every load in flight before each step's
+                // contraction, in place of the waits LLVM spreads through it.
+                if wait_loads.as_deref() == Some("step") {
+                    cubecl::prelude::wait_loads::expand(scope);
+                }
                 contractor.contract(scope, lhs, rhs, &region, step, current);
                 if step + lead < steps {
                     held.push_back(contractor.load(scope, lhs, rhs, &region, step + lead));

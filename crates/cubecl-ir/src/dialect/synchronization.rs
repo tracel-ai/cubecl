@@ -152,6 +152,21 @@ impl MemoryEffectsOp for ScheduleBarrierOp {
     }
 }
 
+/// Spike: the unit waits until every load it issued to global memory has returned, and nothing
+/// else: no barrier, no fence, no cache invalidation. A target with no such counter lowers it to
+/// nothing.
+#[cube_op(name = "sync.wait_loads")]
+#[result_ty(none)]
+#[op_traits(CanMaterialize, HasSideEffects)]
+pub struct WaitLoadsOp {}
+
+#[op_interface_impl]
+impl MemoryEffectsOp for WaitLoadsOp {
+    fn memory_effects(&self, _: &Context) -> Vec<MemoryEffect> {
+        vec![]
+    }
+}
+
 /// Fences the async proxy in CUDA, to make shared memory available to it. Does not implement
 /// `Synchronizes`, because it works only as a memory availability barrier with an outside chip.
 /// It does not synchronize the actual threads, and is typically called only by the TMA leader.

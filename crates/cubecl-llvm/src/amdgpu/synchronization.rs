@@ -19,6 +19,23 @@ pub fn lower_schedule_barrier(scope: &Scope) {
     scope.register(&op);
 }
 
+const WAIT_LOADCNT: &str = "llvm.amdgcn.s.wait.loadcnt";
+
+/// Spike: `s_wait_loadcnt 0`, the wait for every load in flight and nothing else (GFX12's split
+/// counter; no other generation is lowered here).
+pub fn lower_wait_loads(scope: &Scope) {
+    let none_left = {
+        let ctx = scope.ctx_mut();
+        let attr = int_attr(ctx, 16, 0);
+        llvm::ConstantOp::new(ctx, Box::new(attr))
+    };
+    scope.register(&none_left);
+    let void_ty = VoidType::get(scope.ctx_mut()).into();
+    let count = none_left.get_result(scope.ctx());
+    let op = call_op(scope.ctx_mut(), WAIT_LOADCNT, void_ty, vec![count]);
+    scope.register(&op);
+}
+
 fn fence(scope: &Scope, sync_scope: &str, ordering: AtomicOrderingAttr) -> llvm::FenceOp {
     fence_at(
         scope,

@@ -3,7 +3,7 @@
 use crate::prelude::*;
 use cubecl_core::ir::dialect::synchronization::{
     FenceOp, MemoryOrder, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
-    SyncScope,
+    SyncScope, WaitLoadsOp,
 };
 
 /// Only AMDGPU's scheduler takes a fence in the IR; elsewhere the barrier is nothing.
@@ -13,6 +13,19 @@ impl LowerOp for ScheduleBarrierOp {
         match scope.ctx().target() {
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_schedule_barrier(scope),
+            _ => {}
+        }
+        vec![]
+    }
+}
+
+/// Only AMDGPU counts its loads in flight; elsewhere the wait is nothing.
+#[op_interface_impl]
+impl LowerOp for WaitLoadsOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        match scope.ctx().target() {
+            #[cfg(feature = "amdgpu")]
+            LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_wait_loads(scope),
             _ => {}
         }
         vec![]

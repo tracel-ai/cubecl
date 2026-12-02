@@ -4,7 +4,7 @@ use crate::{
     ir::{
         Scope,
         dialect::synchronization::{
-            FenceOp, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
+            FenceOp, ScheduleBarrierOp, WaitLoadsOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
         },
     },
     prelude::{CubePrimitive, Numeric},
@@ -45,6 +45,20 @@ pub mod schedule_barrier {
 
     pub fn expand(scope: &Scope) {
         scope.register(&ScheduleBarrierOp::new(scope.ctx_mut()));
+    }
+}
+
+/// Spike: the unit waits for every load it issued to global memory, and for nothing else (AMDGPU's
+/// `s_wait_loadcnt 0`); nothing elsewhere.
+pub fn wait_loads() {
+    unexpanded!()
+}
+
+pub mod wait_loads {
+    use super::*;
+
+    pub fn expand(scope: &Scope) {
+        scope.register(&WaitLoadsOp::new(scope.ctx_mut()));
     }
 }
 
