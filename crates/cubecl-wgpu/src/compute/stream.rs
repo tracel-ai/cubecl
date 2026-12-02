@@ -35,9 +35,9 @@ use cubecl_server::memory_management::relocation::{
 };
 use cubecl_server::memory_management::{Cleanup, MemoryManagement};
 use cubecl_server::{
+    info_memory::{InfoMemory, SlotId, StagedInfo},
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId, ManagedMemoryHandle, SharedMemoryBindings},
-    metadata_cache::{Lookup, MetadataCachePolicy, MetadataInfoCache},
+    memory_management::{ErrorGraph, FailureId, PageUpdate, SharedMemoryBindings},
     stream::{StreamCapture, StreamMemory},
     timestamp_profiler::TimestampProfiler,
 };
@@ -83,7 +83,7 @@ impl Timings {
 pub struct WgpuStream {
     /// The memory every buffer a user allocates lives in.
     pub memory: MemoryManagement<WgpuStorage>,
-    /// The memories the stream keeps for its own reads and launches.
+    /// The staging memory the stream's reads map.
     pub auxiliary: AuxiliaryMemory,
     pub device: wgpu::Device,
     /// Whether the device is poisoned, shared with every other stream on the device.
@@ -107,14 +107,9 @@ pub struct WgpuStream {
     /// Kept alive here until the next `flush` ties their release to the submission's completion.
     /// See [`ScheduleTask::Execute::pins`](crate::schedule::ScheduleTask).
     shared_bindings: SharedMemoryBindings,
-    /// Reusable per-launch info uniforms (kernel shapes/strides/scalars), keyed
-    /// by the exact info words they were built from — same scheme as the CUDA
-    /// and HIP servers. A hit reuses the already-uploaded uniform buffer, so a
-    /// stable-shape launch costs no uniform reservation and no
-    /// `queue.write_buffer`. The cached [`ManagedMemoryHandle`] keeps the slice
-    /// reserved past the per-flush release in
-    /// [`AuxiliaryMemory::release_uniforms`].
-    pub(crate) info_cache: MetadataInfoCache<(ManagedMemoryHandle, WgpuResource)>,
+    /// The uniforms the stream's launches read their info from, as on CUDA and
+    /// HIP. A slot given back is handed out again only after the next submit.
+    pub(crate) info_memory: InfoMemory<WgpuStorage>,
     /// This stream's position in the graph-capture lifecycle (see
     /// [`StreamCapture`]). Enforces the ordered `graph_prepare` →
     /// `begin_capture` → `end_capture` transitions; while recording, enqueued
@@ -148,7 +143,9 @@ impl StreamRelocator for WgpuStream {
                 .memory
                 .relocation_need()
                 .while_recording(self.capturing.device().any_recording()),
-            allocated_bytes: self.memory.bytes_allocated() + self.auxiliary.bytes_allocated(),
+            allocated_bytes: self.memory.bytes_allocated()
+                + self.auxiliary.bytes_allocated()
+                + self.info_memory.bytes_allocated(),
         }
     }
 
@@ -169,7 +166,6 @@ impl StreamRelocator for WgpuStream {
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
         self.memory.cleanup(Cleanup::Explicit, failures);
-        self.auxiliary.cleanup_uniforms();
     }
 }
 
@@ -222,8 +218,9 @@ impl WgpuStream {
             logger.clone(),
             use_vulkan_compiler,
         );
-        let auxiliary =
-            AuxiliaryMemory::new(&device, &memory_properties, logger, use_vulkan_compiler);
+        let auxiliary = AuxiliaryMemory::new(&device, &memory_properties, logger);
+        let info_memory =
+            mem_manager::info_memory(&device, &memory_properties, use_vulkan_compiler);
 
         Self {
             memory,
@@ -244,15 +241,7 @@ impl WgpuStream {
             submission_load: SubmissionLoad::default(),
             pending_write_count,
             shared_bindings: SharedMemoryBindings::default(),
-            // Tighter entry cap than the default policy: the uniforms pool is
-            // bucketed exclusive pages with a 32 KiB minimum, so every cached
-            // entry pins a whole page (512 × 32 KiB ≈ 16 MiB worst case) —
-            // unlike CUDA/HIP where an entry is a small dynamic-pool slice.
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy {
-                start_entry_count: 512,
-                max_entry_count: 512,
-                max_cached_bytes: 2048,
-            }),
+            info_memory,
             capturing: StreamCapture::new(captures),
             recording: GraphRecording::default(),
         }
@@ -699,42 +688,35 @@ impl WgpuStream {
         })
     }
 
-    pub(crate) fn create_uniform(&mut self, data: &[u8]) -> WgpuResource {
-        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64);
-        // A uniform created inside a recording window (e.g. a Vulkan address
-        // buffer) is referenced by the recorded task on every replay, so it is
-        // pinned to the recording instead of released on the next flush.
-        if self.capturing.is_recording() {
-            self.recording.uniform_pins.push(handle);
+    /// Stage the info `words` of a launch, or its Vulkan address buffer, into
+    /// a uniform of the info memory, reusing the one a launch already staged
+    /// with the same words. While a graph is prepared or recorded every info
+    /// is kept and pinned to the graph (see [`StreamCapture::cache_mode`]).
+    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
+        let size_bytes = core::mem::size_of_val(words.as_slice()) as u64;
+        // A software graph allocates as any launch does.
+        let staged = self
+            .info_memory
+            .stage(&words, self.capturing.cache_mode(), PageUpdate::Allow)
+            .expect("the info memory should have room for a launch's info");
+        let (slot, keep) = match staged {
+            StagedInfo::Hit(slot) => return self.info_slot(slot, size_bytes),
+            StagedInfo::Miss { slot, keep } => (slot, keep),
+        };
+        let resource = self.info_slot(slot, size_bytes);
+        self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
+        match keep {
+            true => self.info_memory.keep(words, slot),
+            // Handed out again only after the next submit, which runs this launch.
+            false => self.info_memory.release(slot),
         }
-        self.write_to_buffer(&resource, data);
         resource
     }
 
-    /// Stage the metadata info `words` into a uniform, reusing a cached one
-    /// when a launch has already staged these exact words. The info is
-    /// read-only metadata (no buffer bindings), so sharing it across launches —
-    /// even of different kernels — is sound; see
-    /// [`MetadataInfoCache`](cubecl_server::metadata_cache::MetadataInfoCache).
-    /// `words` is taken by value so a miss hands it to the cache as the key
-    /// without cloning. A hit's buffer bytes always equal the key bytes, so it
-    /// is byte-identical to what the miss path would have built and uploaded.
-    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
-        // While a graph is prepared or recorded, every buffer is cached, none
-        // is evicted, and touched entries are pinned to the graph being built
-        // (see [`StreamCapture::cache_mode`]).
-        let store = match self.info_cache.lookup(self.capturing.cache_mode(), &words) {
-            Lookup::Hit((_handle, resource)) => return resource,
-            Lookup::Build { store } => store,
-        };
-        if !store {
-            return self.create_uniform(bytemuck::cast_slice(&words));
-        }
-        let size = core::mem::size_of_val(words.as_slice());
-        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64);
-        self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
-        self.info_cache
-            .store(words, (handle, resource.clone()), drop);
+    /// The uniform of `slot`, bound to its first `size_bytes`.
+    fn info_slot(&mut self, slot: SlotId, size_bytes: u64) -> WgpuResource {
+        let mut resource = self.info_memory.resolve(slot);
+        resource.size = size_bytes;
         resource
     }
 
@@ -927,7 +909,7 @@ impl WgpuStream {
 
         // The main pool's pages are cleaned up by the server before it
         // reserves, and only while no stream records.
-        self.auxiliary.release_uniforms();
+        self.info_memory.release_retired();
 
         #[cfg(renderdoc)]
         RENDERDOC.with(|renderdoc| {
