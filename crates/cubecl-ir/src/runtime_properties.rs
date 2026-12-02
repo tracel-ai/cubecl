@@ -7,7 +7,7 @@ use crate::{
 
 /// What a target states of itself to the kernels expanded for it, read while they expand.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, TypeHash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, TypeHash, Default)]
 pub struct TargetProperties {
     pub mma: MmaProperties,
 }
@@ -20,9 +20,8 @@ pub struct TargetProperties {
 ///   which are not serialized.
 /// - Two values compare equal only where their operand facts are the same functions: two calls
 ///   building the same facts give unequal values.
-/// - Its operand facts hash alike, so a hash tells two values apart by their other fields alone.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, TypeHash)]
+#[derive(Debug, Clone, PartialEq, Eq, TypeHash)]
 pub struct MmaProperties {
     /// The bits one register holds, which a vector of an operand's elements fills.
     pub register_size_bits: usize,
@@ -142,10 +141,6 @@ impl<T> PartialEq for OperandFact<T> {
     fn eq(&self, other: &Self) -> bool {
         alloc::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
-}
-
-impl<T> core::hash::Hash for OperandFact<T> {
-    fn hash<H: core::hash::Hasher>(&self, _state: &mut H) {}
 }
 
 impl<T> TypeHash for OperandFact<T> {
