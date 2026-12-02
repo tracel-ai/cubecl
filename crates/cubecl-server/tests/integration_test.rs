@@ -531,13 +531,13 @@ fn a_client_group_refuses_overlapping_buffers_on_the_caller() {
             .collect()
     };
 
-    assert_refused("overlap (Partial)", || {
+    assert_refused("not Partial", || {
         group.all_gather(overlapping(|dst| dst.clone().offset_end(8)))
     });
-    assert_refused("overlap (Same)", || {
+    assert_refused("not Same", || {
         group.all_to_all(overlapping(|dst| dst.clone()))
     });
-    assert_refused("overlap (Partial)", || {
+    assert_refused("not Partial", || {
         let whole = group.clients()[0].empty(12);
         let dst = group
             .clients()
