@@ -285,9 +285,10 @@ mod tests {
         driver.done.set(Some(Ok(false)));
         first.release_after_stream(&[handles[0].id]);
         first.release_after_stream(&[handles[1].id]);
-        let queried = driver.queries.get();
+        let (queried, last) = (driver.queries.get(), driver.events.get() - 1);
         first.complete_releases().unwrap();
         assert_eq!(driver.queries.get(), queried);
+        assert_eq!(*driver.waited.borrow(), [last]);
         assert_eq!(Arc::strong_count(one.memory()), 1);
         assert_eq!(Arc::strong_count(other.memory()), 1);
         assert_eq!(driver.unpins.get(), 2);
