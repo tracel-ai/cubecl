@@ -679,6 +679,7 @@ impl Client {
     ///
     /// # Assumptions
     ///
+    /// - The runtime has a transport between its devices.
     /// - The source can be read in a contiguous manner, and is not
     ///   [imported](Self::import_host_memory) host memory, which the destination's device imports
     ///   on its own.
@@ -689,8 +690,8 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// When the runtime has no transport between its devices, and when the source or
-    /// `dst_server` break the Assumptions.
+    /// Before anything is queued, when the runtime has no transport, when the source is
+    /// imported host memory, and when `dst_server` is not another device of this runtime.
     #[track_caller]
     pub fn to_client_tensor(
         &mut self,

@@ -117,8 +117,9 @@ impl Transferrer<'_> {
         );
         let (src, dst) = (self.src.service_id(), self.dst.service_id());
         assert!(
-            src.service == dst.service,
-            "a device to device transfer from {src} should go to a device of its runtime, not {dst}"
+            is_peer(src, dst),
+            "a device to device transfer from {src} should go to another device of its runtime, \
+             not {dst}"
         );
     }
 
