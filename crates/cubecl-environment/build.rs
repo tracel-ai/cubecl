@@ -7,6 +7,8 @@ fn main() {
         // Targets with a working `thread_local!` (includes single-threaded wasm with std).
         stream_local: { feature = "std" },
         // Filesystem and environment access for config loading and caching.
+        // Keep the OS list in step with the `rusqlite` target table of the
+        // manifest.
         std_io: { all(feature = "std", any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android")) },
         // Native durable persistence and bundle tooling.
         native_cache: { all(feature = "persistence", std_io) },

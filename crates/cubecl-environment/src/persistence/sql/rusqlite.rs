@@ -1,9 +1,7 @@
 //! `SQLite`, through rusqlite, under an environment's native files.
 //!
 //! `SQLite` coordinates every process sharing a file through the file's own
-//! locks and its `-shm` index, which has no cap on the frames a log may hold:
-//! nothing here restarts a log to keep it readable, and a file opened for
-//! this process alone is opened like any other.
+//! locks and its `-shm` index.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -16,9 +14,6 @@ use super::{Opening, Param, SqlError};
 
 /// The engine, as a message names it.
 pub(crate) const ENGINE: &str = "SQLite";
-
-/// `SQLite` indexes a log of any length between processes.
-pub(crate) const INDEXED_LOG_FRAMES: Option<u64> = None;
 
 /// A database file, which each connection opens on its own: what to open,
 /// and how.
@@ -34,7 +29,7 @@ impl Database {
     pub(crate) async fn open(location: &str, opening: Opening) -> Result<Self, SqlError> {
         match opening {
             Opening::ReadOnly => Self::open_read_only(location),
-            Opening::Shared | Opening::ProcessLocal | Opening::Staging => {
+            Opening::Shared | Opening::Staging => {
                 let database = Self {
                     path: location.to_string(),
                     flags: OpenFlags::default(),

@@ -122,11 +122,14 @@ spin = { workspace = true, features = [
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Only ever used to resolve a cache root, which needs a file system.
 etcetera = { workspace = true, optional = true }
-# The engine under the native database files.
-rusqlite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, default-features = false, features = [
     "rt",
 ] }
+
+# The engine under the native database files, on the targets whose file
+# system persistence reaches (`std_io` in `build.rs`).
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
+rusqlite = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The engine under the browser's database files, on OPFS.

@@ -783,9 +783,9 @@ fn a_local_blob_replaces_a_stale_imported_one() {
 /// The shipping scenario: a bundle installed where it cannot be written to.
 ///
 /// A container image layer, a Nix store path and a macOS app bundle are all
-/// read-only *directories*. The engine never checkpoints on close, so an
-/// export that shipped the file without folding its WAL in would import zero
-/// entries here, and report success while doing it.
+/// read-only *directories*. An export that shipped the file without folding
+/// its WAL in would import zero entries here, and report success while doing
+/// it.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -883,10 +883,10 @@ fn a_bundle_installed_read_only_can_be_loaded_in_place() {
 /// A shipped bundle is one file with a rollback-journal header: nothing
 /// beside it, and nothing a reader has to create beside it.
 ///
-/// Turso is WAL-only and leaves a WAL header behind however the file was
-/// checkpointed, and `SQLite` reads that header as "build me a `-shm` first" —
-/// which fails in the read-only directory a bundle is usually installed into.
-/// The export rewrites the field once the WAL is folded in.
+/// A file in WAL mode says so in its header, and `SQLite` reads that header as
+/// "build me a `-shm` first" — which fails in the read-only directory a
+/// bundle is usually installed into. The export leaves WAL mode, folding the
+/// log in.
 #[test]
 #[serial_test::serial]
 fn a_shipped_bundle_is_a_single_rollback_journal_file() {

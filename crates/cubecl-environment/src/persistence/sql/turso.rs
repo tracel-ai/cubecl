@@ -49,24 +49,11 @@ impl Database {
     }
 }
 
-/// Whether `message` is the engine refusing to open a file for this process
-/// alone because another process has it open.
-///
-/// The engine reports it as a locking error, which reaches the SDK as a plain
-/// [`::turso::Error::Error`] like most of its errors: the wording is what sets
-/// it apart.
-fn held_by_another_process(message: &str) -> bool {
-    message.contains("in another process") || message.contains("locked by another process")
-}
-
 impl From<::turso::Error> for SqlError {
     fn from(error: ::turso::Error) -> Self {
         let message = error.to_string();
         match error {
             ::turso::Error::Busy(_) | ::turso::Error::BusySnapshot(_) => Self::Busy(message),
-            ::turso::Error::Error(_) if held_by_another_process(&message) => {
-                Self::HeldByAnotherProcess(message)
-            }
             ::turso::Error::Corrupt(_) => Self::Corrupt(message),
             ::turso::Error::NotAdb(_) => Self::NotADatabase(message),
             ::turso::Error::Readonly(_) => Self::ReadOnly(message),
