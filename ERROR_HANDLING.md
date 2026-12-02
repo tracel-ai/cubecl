@@ -108,6 +108,15 @@ The declaration is what keeps one candidate that fails to compile from
 poisoning an autotune sweep: the failure claims the outputs the candidate
 declared, never the inputs every other candidate still has to read.
 
+Work the client refuses before it reaches any server claims its write set the
+same way. A launch that binds another device's buffer through a plain
+parameter, or a dynamic count of another device, never compiles anywhere: its
+declared write set carries `ForeignHandle`, each buffer on the device that owns
+it, through `ServerCommunication::fail_writes`. A `write` to a handle of
+another device, and a transfer whose source the client cannot read, fail the
+memory they would have written the same way. Every runtime implements
+`fail_writes`, so no such failure is dropped on the way to a read.
+
 ### The scope is the capture window's only informant
 
 On a stream recording a graph, the scope's exit is also what the window hears.

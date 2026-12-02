@@ -1,7 +1,7 @@
 use super::{
     Client,
     call::on_stream,
-    locality::expect_local,
+    foreign::{ForeignRefuser, foreign_error},
     peer_binder::PeerBinder,
     profiler::{Profiler, WindowStart},
 };
@@ -50,17 +50,19 @@ impl<'a> Launcher<'a> {
         if is_empty_grid(&count) {
             return;
         }
-        self.expect_local_count(&count);
         let _reach_device_now = self.bind_peers(&mut bindings);
-        self.expect_local_resources(&bindings);
 
         // Decided here, where the launch is issued, from the stream it goes
         // out on: the server receives the verdict, not what decided it.
         let launch_mode = self.launch_mode();
-        // So are where its kernels count, since the device runs it later and
-        // an override closing in between must not change that, and what it is
-        // issued for: a race's launch loads a kernel the work may never pick,
-        // and the server records only the work's.
+        if self.refuse_foreign(&count, &bindings, launch_mode) {
+            return;
+        }
+        // So are, once it is not refused, where its kernels count, since the
+        // device runs it later and an override closing in between must not
+        // change that, and what it is issued for: a race's launch loads a
+        // kernel the work may never pick, and the server records only the
+        // work's.
         let issued = IssuedLaunch::new(LaunchPurpose::issued());
         match self.issue_timed(kernel.as_ref(), launch_mode) {
             Some(execution) => unsafe {
@@ -79,14 +81,6 @@ impl<'a> Launcher<'a> {
 }
 
 impl Launcher<'_> {
-    /// Checks a dynamic `count` reads the client's own memory.
-    #[track_caller]
-    fn expect_local_count(&self, count: &CubeCount) {
-        if let CubeCount::Dynamic(binding) = count {
-            expect_local(self.client.service_id(), binding);
-        }
-    }
-
     /// Binds every `Peer` argument of `bindings` on the client's device, and answers the
     /// flusher that hands the launch to the device at once: a kernel with a `Peer` parameter
     /// may wait on another device, and a host blocked on that device would never flush it.
@@ -103,18 +97,44 @@ impl Launcher<'_> {
         Some(flusher)
     }
 
-    /// Checks every buffer of `bindings` is the client's own: another device's memory binds
-    /// only through a `Peer` parameter.
+    /// Refuses the launch when a buffer of `bindings` or a dynamic `count` is another device's:
+    /// another device's memory binds only through a `Peer` parameter, and its coordinates mean
+    /// nothing here. Answers whether it refused.
+    ///
+    /// # Guarantees
+    ///
+    /// A refused launch is queued nowhere, and every buffer it declares written, on any device,
+    /// carries [`ServerError::ForeignHandle`] on its owner: the caller's declaration stands in
+    /// for the compiled kernel's answer, as for a kernel that never compiled. A launch the stream
+    /// discards writes nothing, so its refusal claims nothing either.
     #[track_caller]
-    fn expect_local_resources(&self, bindings: &KernelArguments) {
+    fn refuse_foreign(
+        &self,
+        count: &CubeCount,
+        bindings: &KernelArguments,
+        launch_mode: LaunchMode,
+    ) -> bool {
         let service = self.client.service_id();
-        for binding in bindings
+        let count = match count {
+            CubeCount::Dynamic(binding) => Some(binding),
+            CubeCount::Static(..) => None,
+        };
+        let Some(foreign) = bindings
             .resources
             .iter()
             .filter_map(|resource| resource.local_binding())
-        {
-            expect_local(service, binding);
+            .chain(count)
+            .find(|binding| binding.service != service)
+        else {
+            return false;
+        };
+        if !launch_mode.discards_launch() {
+            let error = foreign_error(service, foreign);
+            let refuser = ForeignRefuser::new(self.client);
+            refuser.refuse(bindings.buffers_written(None).cloned(), error.clone());
+            refuser.refuse_peers(bindings.peers_written(None), error);
         }
+        true
     }
 
     /// How the launch runs on the stream: resolved only, while the stream plans a capture.

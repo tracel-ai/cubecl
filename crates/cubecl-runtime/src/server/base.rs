@@ -1498,17 +1498,26 @@ pub trait ServerCommunication {
         Err(ServerError::no_device_transport(Collective::PeerAccess))
     }
 
-    /// A kernel on another device finished enqueuing the writes it makes to
-    /// `written`, buffers of this device: the failure that stopped it, or
-    /// `None` when it was enqueued.
+    /// Work this server did not run was to write `written`, buffers of this
+    /// device, and failed with `error`: a kernel on another device, a host
+    /// copy whose source could not be read, or work the client refused before
+    /// it reached any server, such as a launch naming another device's memory.
     ///
-    /// A failure taints them as a failed launch here would, so a read fails
-    /// on the cause, and an enqueued write releases a failure they carried.
-    /// The default does nothing: a runtime without peer access never shares
-    /// a buffer. A runtime that [imports](crate::client::Client::import_host_memory)
-    /// host memory taints them, which a host copy of a failed import relies on.
+    /// Every implementation makes each of `written` fail on `error` at its
+    /// next read, check or sync, as a launch here that never ran would, and
+    /// orders the claim after the work already queued on the bindings'
+    /// stream. Required: a runtime that dropped the failure would hand back
+    /// the bytes that were there before as if written.
+    fn fail_writes(&mut self, written: Vec<BufferBinding>, error: ServerError);
+
+    /// A kernel on another device enqueued the writes it makes to `written`,
+    /// buffers of this device: a failure they carried is released, as an
+    /// enqueued launch here would release it.
+    ///
+    /// The default does nothing: a runtime without peer access never shares a
+    /// buffer, so no other device writes one.
     #[allow(unused_variables)]
-    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {}
+    fn peer_enqueued(&mut self, written: Vec<BufferBinding>) {}
 }
 
 /// The result of a [`send`](ServerCommunication::send), for the

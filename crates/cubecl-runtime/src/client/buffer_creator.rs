@@ -1,7 +1,8 @@
 use super::{
     Client,
     call::{answer_or_closed, on_stream, only, submit_quietly},
-    locality::{contiguous_bytes, expect_local, flat_bytes},
+    foreign::{ForeignRefuser, foreign_error},
+    locality::{contiguous_bytes, flat_bytes},
 };
 use crate::{
     memory_management::MemoryAllocationMode,
@@ -169,12 +170,19 @@ impl<'a> BufferCreator<'a> {
         });
     }
 
-    /// Writes `data` into `handle`, in place.
+    /// Writes `data` into `handle`, in place. A `handle` of another device is not written:
+    /// it carries [`ServerError::ForeignHandle`] on its own device instead, and `data` is
+    /// dropped.
     #[track_caller]
     pub fn write(&self, handle: &Handle, data: Bytes) {
         let stream_id = self.stream_id;
         let descriptor = flat_bytes(handle.to_binding(), data.len());
-        expect_local(self.client.service_id(), &descriptor.handle);
+        let own = self.client.service_id();
+        if descriptor.handle.service != own {
+            let error = foreign_error(own, &descriptor.handle);
+            ForeignRefuser::new(self.client).refuse([descriptor.handle], error);
+            return;
+        }
         self.client.device().submit(move |server| {
             server.write(vec![(descriptor, data)], stream_id);
         });

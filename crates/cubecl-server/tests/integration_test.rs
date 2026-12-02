@@ -7,12 +7,13 @@ mod dummy;
 use crate::dummy::{DummyDevice, DummyElementwiseAddition, test_client};
 use cubecl_server::memory_management::MemoryScope;
 
-use cubecl_common::bytes::Bytes;
+use cubecl_common::bytes::{AccessError, Bytes, Reader};
 use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::{ElemType, FloatKind, UIntKind};
 use cubecl_server::benchmark::CommunicationSkipGuard;
 use cubecl_server::client::{Client, ClientGroup, ClientGroupError, Exchange, MemberBuffers};
+use cubecl_server::kernel::BufferIOAttr;
 use cubecl_server::logging::{
     CollectivePath, Communication, Execution, ExecutionId, ExecutionKind, ExecutionObservation,
     ExecutionObserver, ExecutionPlace, ExecutionScope, Measurement, ProfileDuration, StreamRole,
@@ -146,29 +147,197 @@ fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
     );
 }
 
-/// A call with no error to return stops instead of reading another device's
-/// memory.
-#[test_log::test]
-#[serial_test::parallel]
-#[should_panic(expected = "was used on")]
-fn writing_through_a_foreign_handle_panics() {
-    let client = test_client(&DummyDevice);
-    let handle = handle_of(ServiceId::of::<()>(DeviceId::new(0, 0)));
-
-    client.write(&handle, Bytes::from_bytes_vec(vec![0; 8]));
+/// Whether `error` is a read's report of one buffer whose writer failed on
+/// [`ServerError::ForeignHandle`].
+fn carries_a_foreign_handle(error: &ServerError) -> bool {
+    let ServerError::Several { errors, .. } = error else {
+        return false;
+    };
+    matches!(
+        &errors[..],
+        [ServerError::Unwritten { root, .. }] if matches!(**root, ServerError::ForeignHandle { .. })
+    )
 }
 
-/// The transfer reads the source on this client's server, so a handle from
-/// elsewhere is refused before the read, on either transfer path.
+/// Launch arguments that read `inputs` and write `output`, declared as a generated launch
+/// function declares them.
+fn reading_into(inputs: &[&Handle], output: &Handle) -> KernelArguments {
+    let args = inputs.iter().fold(KernelArguments::new(), |args, input| {
+        args.with_buffer_io(input.to_binding(), BufferIOAttr::ReadOnly)
+    });
+    args.with_buffer_io(output.to_binding(), BufferIOAttr::WriteOnly)
+}
+
+/// A write has no error to return, so a handle of another device is not written: the handle
+/// carries the failure on its own device, and this one is left alone.
 #[test_log::test]
 #[serial_test::parallel]
-#[should_panic(expected = "was used on")]
-fn transferring_a_foreign_handle_to_another_client_panics() {
+fn writing_through_a_handle_of_another_device_fails_it_there() {
+    let client = test_client(&DummyDevice);
+    let owner = Client::load::<DummyServer>(DeviceId::new(0, 1));
+    let handle = owner.create_from_slice(&[1u8, 2, 3, 4]);
+    let own = client.create_from_slice(&[5u8, 6, 7, 8]);
+
+    client.write(&handle, Bytes::from_bytes_vec(vec![9; 4]));
+
+    let error = owner.read_one(handle).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+    assert_eq!(client.read_one(own).unwrap().to_vec(), [5, 6, 7, 8]);
+}
+
+/// The owner of a handle of another runtime is reached too: the runtime registered when its
+/// first client loaded.
+#[test_log::test]
+#[serial_test::parallel]
+fn writing_through_a_handle_of_another_runtime_fails_it_there() {
+    let client = test_client(&DummyDevice);
+    let owner = Client::load::<DummyServer<Other>>(client.service_id().device);
+    let handle = owner.create_from_slice(&[1u8, 2, 3, 4]);
+
+    client.write(&handle, Bytes::from_bytes_vec(vec![9; 4]));
+
+    let error = owner.read_one(handle).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+}
+
+/// A launch that binds another device's buffer through a plain parameter is queued nowhere:
+/// the output it declares carries the failure, and the inputs it only reads stay readable.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_launch_reading_a_buffer_of_another_device_fails_its_output() {
+    let client = test_client(&DummyDevice);
+    let owner = Client::load::<DummyServer>(DeviceId::new(0, 1));
+    let lhs = client.create_from_slice(&[0u8, 1, 2]);
+    let rhs = owner.create_from_slice(&[4u8, 4, 4]);
+    let out = client.create_from_slice(&[7u8, 7, 7]);
+
+    client.launch(
+        Box::new(KernelTask::new(DummyElementwiseAddition)),
+        CubeCount::Static(1, 1, 1),
+        reading_into(&[&lhs, &rhs], &out),
+    );
+
+    let error = client.read_one(out).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+    assert_eq!(client.read_one(lhs).unwrap().to_vec(), [0, 1, 2]);
+    assert_eq!(owner.read_one(rhs).unwrap().to_vec(), [4, 4, 4]);
+}
+
+/// A refused launch's output of another device carries the failure on that device.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_launch_writing_a_buffer_of_another_device_fails_it_there() {
+    let client = test_client(&DummyDevice);
+    let owner = Client::load::<DummyServer>(DeviceId::new(0, 1));
+    let lhs = client.create_from_slice(&[0u8, 1, 2]);
+    let rhs = client.create_from_slice(&[4u8, 4, 4]);
+    let out = owner.create_from_slice(&[7u8, 7, 7]);
+
+    client.launch(
+        Box::new(KernelTask::new(DummyElementwiseAddition)),
+        CubeCount::Static(1, 1, 1),
+        reading_into(&[&lhs, &rhs], &out),
+    );
+
+    let error = owner.read_one(out).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+    assert_eq!(client.read_one(lhs).unwrap().to_vec(), [0, 1, 2]);
+}
+
+/// A dynamic count is read on the device that launches, so one of another device refuses the
+/// launch as a buffer does.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_launch_with_a_dynamic_count_of_another_device_fails_its_output() {
+    let client = test_client(&DummyDevice);
+    let owner = Client::load::<DummyServer>(DeviceId::new(0, 1));
+    let count = owner.create_from_slice(&[1u8; 12]);
+    let lhs = client.create_from_slice(&[0u8, 1, 2]);
+    let rhs = client.create_from_slice(&[4u8, 4, 4]);
+    let out = client.create_from_slice(&[7u8, 7, 7]);
+
+    client.launch(
+        Box::new(KernelTask::new(DummyElementwiseAddition)),
+        CubeCount::Dynamic(count.binding()),
+        reading_into(&[&lhs, &rhs], &out),
+    );
+
+    let error = client.read_one(out).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+}
+
+/// A transfer reads its source on the source client's device, so a source of elsewhere is not
+/// read: the destination carries the failure.
+#[test_log::test]
+#[serial_test::parallel]
+fn transferring_a_handle_of_another_device_fails_the_destination() {
     let mut client = test_client(&DummyDevice);
-    let destination = client.clone();
+    let destination = Client::load::<DummyServer>(DeviceId::new(0, 1));
     let handle = handle_of(ServiceId::of::<()>(DeviceId::new(0, 0)));
 
-    client.to_client(handle, &destination);
+    let transferred = client.to_client(handle, &destination);
+
+    assert_eq!(transferred.service, destination.service_id());
+    let error = destination.read_one(transferred).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+}
+
+/// The device route queues no send for a source of elsewhere: the destination carries
+/// `ForeignHandle`, not the refusal every send of this runtime answers.
+#[test_log::test]
+#[serial_test::parallel]
+fn sending_a_handle_of_another_device_fails_the_destination() {
+    let mut source = Client::load::<DummyServer<Transported>>(DeviceId::new(0, 0));
+    let destination = Client::load::<DummyServer<Transported>>(DeviceId::new(0, 1));
+    let elsewhere = Client::load::<DummyServer<Transported>>(DeviceId::new(0, 2));
+    let handle = elsewhere.create_from_slice(&[1u8, 2, 3, 4]);
+    let descriptor = handle.copy_descriptor([4].into(), [1].into(), 1);
+
+    let transferred = source.to_client_tensor(descriptor, &destination);
+
+    let error = destination.read_one(transferred).unwrap_err();
+    assert!(carries_a_foreign_handle(&error), "{error}");
+}
+
+/// A transfer through the host whose source cannot be read hands back a destination carrying
+/// the source's failure, rather than panicking.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_transfer_through_the_host_carries_the_failure_of_its_source() {
+    let mut source = test_client(&DummyDevice);
+    let destination = Client::load::<DummyServer<Other>>(DeviceId::new(0, 0));
+    let lhs = source.create_from_slice(&[0u8, 1, 2]);
+    let out = source.empty(3);
+    source.launch(
+        Box::new(KernelTask::new(DummyElementwiseAdditionBrokenCompilation)),
+        CubeCount::Static(1, 1, 1),
+        reading_into(&[&lhs], &out),
+    );
+
+    let transferred = source.to_client(out, &destination);
+
+    let error = destination.read_one(transferred).unwrap_err();
+    assert!(
+        format!("{error}").contains("this dummy kernel never compiles"),
+        "{error}"
+    );
+}
+
+/// The bytes of a lazy read of another device's buffer fail on first access, as a read of it
+/// does.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_lazy_read_of_a_handle_of_another_device_fails_on_access() {
+    let client = test_client(&DummyDevice);
+    let handle = handle_of(ServiceId::of::<DummyServer>(DeviceId::new(0, 1)));
+
+    let bytes = client.read_lazy(CopyDescriptor::new(handle, [8].into(), [1].into(), 1));
+
+    let access = bytes.read(Reader::new());
+    assert!(
+        matches!(&access, Err(AccessError::Read(reason)) if reason.contains("was used on")),
+        "{access:?}"
+    );
 }
 
 #[test_log::test]
