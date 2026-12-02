@@ -20,9 +20,7 @@ use cubecl_common::{
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_zspace::Shape;
 
-/// The size of the element of a flat run of bytes.
-
-/// Allocates a client's buffers on its stream, fills them, and sets the mode its stream
+/// Creates a client's buffers on its stream, fills them, and sets the mode its stream
 /// allocates in.
 pub struct BufferCreator<'a> {
     client: &'a Client,

@@ -69,7 +69,7 @@ mod tests {
     use cubecl_environment::stream::StreamId;
 
     fn service(index: u16) -> ServiceId {
-        ServiceId::of::<()>(DeviceId::new(0, index.into()))
+        ServiceId::of::<()>(DeviceId::new(0, index))
     }
 
     fn handle_on(service: ServiceId) -> Handle {
