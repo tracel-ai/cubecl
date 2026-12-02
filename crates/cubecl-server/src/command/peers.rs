@@ -7,11 +7,10 @@
 //! devices hold is what a peer kernel checks before reading.
 
 use crate::kernel::BufferIOAttr;
-use crate::server::{BufferBinding, IoError, KernelArguments, PeerMemory, ServerError};
-use crate::stream::{WriteScoped, failed_writing};
+use crate::server::{BufferBinding, KernelArguments, PeerMemory, ServerError};
+use crate::stream::{WriteScoped, refuse_forbidden_writes};
 use alloc::vec;
 use alloc::vec::Vec;
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::stream::StreamId;
 
 /// The memory of other devices one launch reads and writes.
@@ -64,33 +63,18 @@ impl PeerLaunch {
         }
     }
 
-    /// `written`, the buffers of this device the launch writes, when the launch writes no memory
-    /// the device may not write, such as imported host memory, per `io`, the compiled kernel's
-    /// answer.
-    ///
-    /// Otherwise `None`: the launch fails before it runs with [`IoError::HostMemoryRefused`],
-    /// which `written`, the memory it may not write and the peer memory it was going to write all
-    /// carry.
+    /// [`refuse_forbidden_writes`], failing the peer memory the launch writes too when it refuses.
     pub fn refuse_forbidden_writes<S: WriteScoped>(
         &self,
         server: &mut S,
         stream: StreamId,
         bindings: &KernelArguments,
         io: Option<&[BufferIOAttr]>,
-        mut written: Vec<BufferBinding>,
+        written: Vec<BufferBinding>,
     ) -> Option<Vec<BufferBinding>> {
-        let permitted_count = written.len();
-        written.extend(bindings.forbidden_writes(io).cloned());
-        if written.len() == permitted_count {
-            return Some(written);
-        }
-        let error = ServerError::from(IoError::HostMemoryRefused {
-            reason: "the kernel may write imported host memory, which is read-only".into(),
-            backtrace: BackTrace::capture(),
-        });
-        self.failed(&error);
-        failed_writing(server, stream, written, error);
-        None
+        refuse_forbidden_writes(server, stream, bindings, io, written)
+            .inspect_err(|error| self.failed(error))
+            .ok()
     }
 
     /// The launch was enqueued: the peer memory it writes no longer carries a

@@ -29,10 +29,12 @@
 //! claimed, which is exactly what a read of one of its buffers has to fail on.
 
 use crate::id::KernelId;
+use crate::kernel::BufferIOAttr;
 use crate::memory_management::FailureId;
-use crate::server::{BufferBinding, ServerError};
+use crate::server::{BufferBinding, IoError, KernelArguments, ServerError};
 use crate::stream::{FailureStore, StreamCapture};
 use alloc::vec::Vec;
+use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::stream::StreamId;
 
 /// A server whose device work runs inside an [`ExecuteScope`].
@@ -268,4 +270,29 @@ pub fn failed_writing<S: WriteScoped>(
     error: ServerError,
 ) {
     let _ = ExecuteScope::over(server, stream, written).execute(|_| Err::<(), _>(error));
+}
+
+/// `written`, the buffers the launch writes, when the launch writes no memory the device may
+/// not write, such as imported host memory, per `io`, the compiled kernel's answer.
+///
+/// Otherwise the launch fails before it runs with [`IoError::HostMemoryRefused`], which
+/// `written` and the memory it may not write carry, and the error is returned.
+pub fn refuse_forbidden_writes<S: WriteScoped>(
+    server: &mut S,
+    stream: StreamId,
+    bindings: &KernelArguments,
+    io: Option<&[BufferIOAttr]>,
+    mut written: Vec<BufferBinding>,
+) -> Result<Vec<BufferBinding>, ServerError> {
+    let permitted_count = written.len();
+    written.extend(bindings.forbidden_writes(io).cloned());
+    if written.len() == permitted_count {
+        return Ok(written);
+    }
+    let error = ServerError::from(IoError::HostMemoryRefused {
+        reason: "the kernel may write imported host memory, which is read-only".into(),
+        backtrace: BackTrace::capture(),
+    });
+    failed_writing(server, stream, written, error.clone());
+    Err(error)
 }
