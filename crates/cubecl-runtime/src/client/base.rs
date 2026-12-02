@@ -1,6 +1,6 @@
 use super::{
     allocator::{Allocator, bytes_of},
-    call::exclusive_refused,
+    call::exclusive_failed,
     capturer::GraphCapturer,
     collective_queuer::CollectiveQueuer,
     graph::Graph,
@@ -332,7 +332,7 @@ impl Client {
         &'a self,
         task: F,
     ) -> Result<Re, ServerError> {
-        self.device.exclusive(task).map_err(exclusive_refused)
+        self.device.exclusive(task).map_err(exclusive_failed)
     }
 
     /// Run `task` with every allocation it makes on this client's stream routed to the

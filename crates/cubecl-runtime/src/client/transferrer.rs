@@ -2,7 +2,7 @@ use super::{
     Client,
     allocator::Allocator,
     call::future_or_closed,
-    collective_queuer::PEER_ORDER,
+    collective_queuer::{CollectiveQueuer, PEER_ORDER},
     communication_issuer::CommunicationIssuer,
     locality::{expect_local, flat_bytes},
 };
@@ -13,7 +13,7 @@ use crate::{
         MemoryLayoutStrategy, SendOutcome,
     },
 };
-use alloc::vec;
+use alloc::{format, vec};
 use cubecl_common::profile::{Instant, ProfileDuration};
 
 /// Transfers a buffer of one client to another: device to device over the runtime's transport,
@@ -64,36 +64,30 @@ impl<'a> Transferrer<'a> {
         // NCCL pairs sends and recvs in the order each device queues them.
         let _order = PEER_ORDER.lock();
 
-        let timing =
-            CommunicationIssuer::new(self.src).issue_part(StreamRole::Transfer, ComputeWait::Now);
-        self.src.device().submit(move |server_src| {
-            if let Some(timing) = timing {
-                server_src.time_next_communication(timing);
-            }
-            if let Err(err) = server_src.send(src_descriptor, stream_id_src, device_id_dst, report)
-            {
-                log::error!("send to {device_id_dst:?} failed: {err}");
-            }
-        });
+        let issuer_src = CommunicationIssuer::new(self.src);
+        let timing = issuer_src.issue_part(StreamRole::Transfer, ComputeWait::Now);
+        issuer_src.submit_part(
+            timing,
+            move |server| server.send(src_descriptor, stream_id_src, device_id_dst, report),
+            move |err| format!("send to {device_id_dst:?} failed: {err}"),
+        );
         // Flushed before the recv is queued: called from the destination's own thread, the recv
         // runs at once and waits on this send.
         self.src.device().flush_queue();
 
-        let timing =
-            CommunicationIssuer::new(self.dst).issue_part(StreamRole::Transfer, ComputeWait::Now);
-        self.dst.device().submit(move |server_dst| {
-            // A failed recv taints the destination handle, so the read that
-            // consumes this transfer fails on the cause.
-            if let Some(timing) = timing {
-                server_dst.time_next_communication(timing);
-            }
-            if let Err(err) = server_dst.recv(handle_cloned, stream_id_dst, device_id_src, outcome)
-            {
-                log::error!(
+        // A failed recv taints the destination handle, so the read that consumes this transfer
+        // fails on the cause.
+        let issuer_dst = CommunicationIssuer::new(self.dst);
+        let timing = issuer_dst.issue_part(StreamRole::Transfer, ComputeWait::Now);
+        issuer_dst.submit_part(
+            timing,
+            move |server| server.recv(handle_cloned, stream_id_dst, device_id_src, outcome),
+            move |err| {
+                format!(
                     "recv from {device_id_src:?} failed; the destination carries the failure: {err}"
-                );
-            }
-        });
+                )
+            },
+        );
 
         // On a pair's first transfer, the send and the recv each wait in the join for the other, so
         // neither may sit in a queue behind work that waits on this thread.
@@ -116,7 +110,7 @@ impl Transferrer<'_> {
     /// Checks the device route can take `src_descriptor`.
     #[track_caller]
     fn expect_device_route(&self, src_descriptor: &CopyDescriptor) {
-        self.expect_device_transport();
+        CollectiveQueuer::new(self.src).expect_device_transport(Collective::Send);
         expect_local(self.src.service_id(), &src_descriptor.handle);
         assert!(
             src_descriptor.handle.memory.descriptor().is_shareable(),
@@ -126,17 +120,6 @@ impl Transferrer<'_> {
         assert!(
             src.service == dst.service,
             "a device to device transfer from {src} should go to a device of its runtime, not {dst}"
-        );
-    }
-
-    /// Panics on the caller when the runtime has no device transport.
-    fn expect_device_transport(&self) {
-        assert!(
-            self.src.has_device_transport(),
-            "Can't use `{}` on {}, which has no transport between its devices; `to_client` \
-             copies through the host",
-            Collective::Send,
-            self.src.name()
         );
     }
 

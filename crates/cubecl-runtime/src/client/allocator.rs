@@ -1,7 +1,7 @@
 use super::{
     Client,
     call::answer_or_closed,
-    locality::{expect_local, flat_bytes},
+    locality::{contiguous_bytes, expect_local, flat_bytes},
 };
 use crate::{
     memory_management::MemoryAllocationMode,
@@ -21,7 +21,6 @@ use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_zspace::Shape;
 
 /// The size of the element of a flat run of bytes.
-const BYTE_SIZE: usize = 1;
 
 /// Allocates a client's buffers on its stream, fills them, and sets the mode its stream
 /// allocates in.
@@ -281,11 +280,6 @@ impl Drop for WindowCloser<'_> {
 /// `slice`, copied once into [`Bytes`].
 pub fn bytes_of(slice: &[u8]) -> Bytes {
     Bytes::from_bytes_vec(slice.to_vec())
-}
-
-/// A contiguous run of `len` bytes.
-fn contiguous_bytes(len: usize) -> MemoryLayoutDescriptor {
-    MemoryLayoutDescriptor::new(MemoryLayoutStrategy::Contiguous, [len].into(), BYTE_SIZE)
 }
 
 /// Whether bytes of `property` move to a staging buffer before a copy to the device: pinned

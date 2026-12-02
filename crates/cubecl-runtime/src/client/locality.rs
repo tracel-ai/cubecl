@@ -1,6 +1,9 @@
 //! Whether memory is the client's own, and the flat byte copies a client describes.
 
-use crate::server::{BufferBinding, CopyDescriptor, Handle, ServerError};
+use crate::server::{
+    BufferBinding, CopyDescriptor, Handle, MemoryLayoutDescriptor, MemoryLayoutStrategy,
+    ServerError,
+};
 use alloc::{format, vec::Vec};
 use cubecl_common::device::ServiceId;
 use cubecl_environment::backtrace::BackTrace;
@@ -52,4 +55,9 @@ pub fn local_bindings<'a>(
 pub fn flat_bytes<B>(handle: B, len: usize) -> CopyDescriptor<B> {
     let strides: Strides = [1].into();
     CopyDescriptor::new(handle, [len].into(), strides, BYTE_SIZE)
+}
+
+/// A contiguous run of `len` bytes.
+pub fn contiguous_bytes(len: usize) -> MemoryLayoutDescriptor {
+    MemoryLayoutDescriptor::new(MemoryLayoutStrategy::Contiguous, [len].into(), BYTE_SIZE)
 }

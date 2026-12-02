@@ -1,11 +1,10 @@
-use super::{Client, call::answer_or_closed};
-use crate::server::{ProfileError, ProfilingToken, Server, ServerError};
-use alloc::format;
-use cubecl_common::{
-    device_handle::{CallError, DeviceHandle},
-    profile::ProfileDuration,
+use super::{
+    Client,
+    call::{answer_or_closed, call_failed},
 };
-use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
+use crate::server::{ProfileError, ProfilingToken, Server, ServerError};
+use cubecl_common::{device_handle::DeviceHandle, profile::ProfileDuration};
+use cubecl_environment::stream::StreamId;
 
 /// A profiling window opened by [`Client::profile_start`], closed by
 /// [`Client::profile_end`] or dropped by [`Client::profile_abandon`].
@@ -136,7 +135,7 @@ fn open_window(
 ) -> Result<ProfileWindow, ServerError> {
     let token = device
         .submit_blocking(move |server| start_window(server, stream_id, start))
-        .unwrap_or_else(|error| Err(start_refused(error)))?;
+        .unwrap_or_else(|error| Err(call_failed("starting a profile", error)))?;
     Ok(ProfileWindow { stream_id, token })
 }
 
@@ -170,14 +169,6 @@ fn close_window<O: Send + 'static>(
 fn queue_abandon(device: &DeviceHandle<dyn Server>, window: ProfileWindow) {
     let ProfileWindow { stream_id, token } = window;
     device.submit(move |server| server.abandon_profile(stream_id, token));
-}
-
-/// Why a window could not be opened: the call to the device failed.
-fn start_refused(error: CallError) -> ServerError {
-    ServerError::Generic {
-        reason: format!("Can't start profiling because of a call error: {error:?}"),
-        backtrace: BackTrace::capture(),
-    }
 }
 
 /// Abandons the window it holds when dropped, as when the profiled work panics, unless the

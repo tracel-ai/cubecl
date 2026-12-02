@@ -10,7 +10,7 @@ use crate::{
         Reduction, Server, ServerError,
     },
 };
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 use cubecl_common::{device::DeviceId, device_handle::DeviceHandle};
 use cubecl_environment::{stream::StreamId, sync::Mutex};
 use cubecl_ir::ElemType;
@@ -96,17 +96,11 @@ impl<'a> CollectiveQueuer<'a> {
                 timing
             });
 
-        self.client.device().submit(move |server| {
-            // Logged rather than unwrapped: a panic here would answer the
-            // next call that waits on this device, which is not where a failed
-            // collective sync belongs.
-            if let Some(timing) = timing {
-                server.time_next_communication(timing);
-            }
-            if let Err(err) = server.sync_collective(stream_id) {
-                log::error!("sync_collective failed: {err}");
-            }
-        });
+        CommunicationIssuer::new(self.client).submit_part(
+            timing,
+            move |server| server.sync_collective(stream_id),
+            |err| format!("sync_collective failed: {err}"),
+        );
 
         // We don't actually need or want to sync the server here, but we need to make sure any
         // task enqueued on the communication channel is done.
@@ -163,6 +157,23 @@ impl<'a> CollectiveQueuer<'a> {
         self.init_group(device_ids);
     }
 
+    /// Panics on the caller when the runtime has no device transport for `operation`.
+    #[track_caller]
+    pub fn expect_device_transport(&self, operation: Collective) {
+        // The server refuses too, but on the device thread, where the channel turns the panic into
+        // a log line and the caller only sees a later read fail.
+        if !self.client.has_device_transport() {
+            let alternative = match operation {
+                Collective::Send | Collective::Recv => "; `to_client` copies through the host",
+                _ => "",
+            };
+            panic!(
+                "Can't use `{operation}` on {}, which has no transport between its devices{alternative}",
+                self.client.name()
+            );
+        }
+    }
+
     /// Queues one member's part of `exchange` on the client, its compute stream waiting for it
     /// before anything queued after.
     pub fn queue_exchange(
@@ -213,22 +224,6 @@ impl CollectiveQueuer<'_> {
             .initialized_comms
             .read()
             .contains(comm_id)
-    }
-
-    /// Panics on the caller when the runtime has no device transport.
-    fn expect_device_transport(&self, operation: Collective) {
-        // The server refuses too, but on the device thread, where the channel turns the panic into
-        // a log line and the caller only sees a later read fail.
-        if !self.client.has_device_transport() {
-            let alternative = match operation {
-                Collective::Send | Collective::Recv => "; `to_client` copies through the host",
-                _ => "",
-            };
-            panic!(
-                "Can't use `{operation}` on {}, which has no transport between its devices{alternative}",
-                self.client.name()
-            );
-        }
     }
 
     /// Panics on the caller when the runtime's transport does not reduce `dtype`; a runtime
@@ -327,20 +322,19 @@ impl CollectiveQueuer<'_> {
         part: impl FnOnce(&mut dyn Server, StreamId) -> Result<(), ServerError> + Send + 'static,
     ) {
         let stream_id = self.client.stream_id();
-        let timing = CommunicationIssuer::new(self.client)
-            .issue_part(crate::logging::StreamRole::Collective, wait);
-        self.client.device().submit(move |server| {
-            if let Some(timing) = timing {
-                server.time_next_communication(timing);
-            }
-            // The tainted destination is the report; an unwrap would only become a warning here.
-            if let Err(err) = part(server, stream_id) {
-                log::error!(
+        let issuer = CommunicationIssuer::new(self.client);
+        let timing = issuer.issue_part(crate::logging::StreamRole::Collective, wait);
+        // The tainted destination is the report; an unwrap would only become a warning here.
+        issuer.submit_part(
+            timing,
+            move |server| part(server, stream_id),
+            move |err| {
+                format!(
                     "{collective} failed, so the peers that queued their part wait in it, and the \
                      destination carries the failure: {err}"
-                );
-            }
-        });
+                )
+            },
+        );
     }
 }
 

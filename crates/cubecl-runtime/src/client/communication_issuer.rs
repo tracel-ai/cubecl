@@ -4,8 +4,9 @@ use crate::{
         CollectivePath, Communication, ExecutionId, ExecutionKind, ExecutionPlace,
         ReportedExecution, StreamRole, WaitTarget,
     },
-    server::{Collective, CommunicationTiming, ComputeWait},
+    server::{Collective, CommunicationTiming, ComputeWait, Server, ServerError},
 };
+use alloc::string::String;
 use cubecl_common::device::{DeviceId, ServiceId};
 
 /// Issues a client's communications to the installed observer: a collective, this device's
@@ -82,5 +83,24 @@ impl<'a> CommunicationIssuer<'a> {
         if let Some(wait) = wait.filter(ReportedExecution::times_communications) {
             wait.deliver_unread(timing.wait_window());
         }
+    }
+
+    /// Queues `part` on the client's device, timed by `timing` when the observer times it, and
+    /// logs its failure as `describe` words it.
+    ///
+    /// A failure is logged rather than unwrapped: a panic on the device thread would answer the
+    /// next call that waits on this device, and the buffers the part writes carry the failure.
+    pub fn submit_part(
+        &self,
+        timing: Option<CommunicationTiming>,
+        part: impl FnOnce(&mut dyn Server) -> Result<(), ServerError> + Send + 'static,
+        describe: impl FnOnce(ServerError) -> String + Send + 'static,
+    ) {
+        self.client.device().submit(move |server| {
+            timing
+                .into_iter()
+                .for_each(|timing| server.time_next_communication(timing));
+            part(server).unwrap_or_else(|err| log::error!("{}", describe(err)));
+        });
     }
 }

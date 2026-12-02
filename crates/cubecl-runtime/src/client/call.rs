@@ -32,10 +32,16 @@ pub fn future_or_closed<R: Send + 'static>(
     }
 }
 
-/// Why a device could not be taken exclusively, or why its exclusive task failed.
-pub fn exclusive_refused(error: CallError) -> ServerError {
+/// Why an exclusive task did not answer.
+pub fn exclusive_failed(error: CallError) -> ServerError {
+    call_failed("an exclusive task", error)
+}
+
+/// The error of a call `action` names that the device thread did not answer: its runner is
+/// gone, another holder has the device, or the task panicked.
+pub fn call_failed(action: &str, error: CallError) -> ServerError {
     ServerError::Generic {
-        reason: format!("{error:?}"),
+        reason: format!("{action} failed: {error:?}"),
         backtrace: BackTrace::capture(),
     }
 }
