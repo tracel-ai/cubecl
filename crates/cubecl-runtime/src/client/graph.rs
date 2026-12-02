@@ -10,25 +10,25 @@ use cubecl_environment::stream::StreamId;
 /// A captured graph produced by [`Client::stop_capture`](super::Client::stop_capture): a
 /// recorded launch sequence that [`replay`](Graph::replay) re-runs against its original buffers,
 /// skipping the launch path it was recorded from. Cheap to clone: every clone replays the same
-/// graph, and the last one dropped releases it on the device, after the replays in flight.
+/// graph.
 ///
-/// **Stream ordering.** [`replay`](Graph::replay) always dispatches on the
-/// stream the graph was captured on, but input writes and output reads go on the
-/// *writing client's* current stream. They are ordered against the replay only
-/// when they land on that same stream, so keep the client pinned to the capture
-/// stream (via [`set_stream`](super::Client::set_stream)) — or issue all writes,
-/// replays, and reads from the same unpinned client — for the whole decode loop.
-/// Refreshing inputs from a client on a different stream races the replay and
-/// silently feeds it stale data.
+/// # Assumptions
 ///
-/// **Shared memory.** The graphs captured on one stream share the pages their
-/// captures pinned: a capture's temporaries reuse the room earlier graphs'
-/// temporaries left free, so the stream holds about the largest graph's
-/// working set — capture the largest graph first, and every smaller one fits
-/// in what it pinned. What the captured work leaves allocated — its outputs —
-/// never sits on that room: [`Client::capture`](super::Client::capture) plans the work first,
-/// and the recorded run places each output it found on room of its own, so no
-/// other graph's replay writes over it.
+/// Input writes and output reads go on the stream the graph was captured on: the client that
+/// issues them is pinned to it with [`set_stream`](super::Client::set_stream), or every write,
+/// replay and read comes from the same unpinned client. [`replay`](Graph::replay) dispatches on
+/// the capture stream, and a write on another stream races it.
+///
+/// # Guarantees
+///
+/// - The last clone dropped releases the graph on the device, after the replays in flight.
+/// - The graphs captured on one stream share the pages their captures pinned: a capture's
+///   temporaries reuse the room earlier graphs' temporaries left free, so the stream holds about
+///   the largest graph's working set, and a smaller graph captured after the largest fits in
+///   what it pinned.
+/// - What the captured work leaves allocated, its outputs, sits on room of its own:
+///   [`Client::capture`](super::Client::capture) plans the work first and the recorded run
+///   places each output it found apart, so no other graph's replay writes over it.
 #[derive(Clone)]
 pub struct Graph {
     replayer: Arc<GraphReplayer>,
@@ -48,7 +48,7 @@ impl Graph {
     /// # Guarantees
     ///
     /// - It blocks only until the device thread accepts the dispatch, never until the device
-    ///   runs it: what it measures is the latency of enqueuing the pass.
+    ///   runs it.
     /// - A failure also leaves the graph's write set carrying it, so a read of those buffers
     ///   keeps failing until a replay lands.
     ///
@@ -72,7 +72,7 @@ impl Graph {
     ///   graph reads or writes while the replay executes; the replay is ordered
     ///   only against work on its capture stream.
     /// - **Same-stream refreshes** — input writes and output reads are issued on
-    ///   the capture stream, as the type's stream ordering says.
+    ///   the capture stream, as the type's Assumptions say.
     pub unsafe fn replay(&self) -> Result<(), ServerError> {
         self.replayer.replay()
     }

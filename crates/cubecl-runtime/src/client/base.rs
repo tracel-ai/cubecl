@@ -46,19 +46,21 @@ use cubecl_zspace::Shape;
 ///
 /// # Assumptions
 ///
-/// Every [`Handle`] or [`CopyDescriptor`] handed to a call addresses this client's device
-/// ([`service_id`](Self::service_id)). A call that returns a [`ServerError`] answers another
-/// device's handle with [`ServerError::ForeignHandle`], and one that does not panics on it.
+/// Every [`Handle`] or [`CopyDescriptor`] handed to a call that returns no [`ServerError`]
+/// addresses this client's device ([`service_id`](Self::service_id)).
 ///
 /// # Guarantees
 ///
-/// - Work goes out on the stream [`set_stream`](Self::set_stream) pinned the client to, or else
-///   on the calling thread's stream.
+/// - A call that returns a [`ServerError`] answers a handle of another device with
+///   [`ServerError::ForeignHandle`].
+/// - Work a call queues on a stream goes out on the stream [`set_stream`](Self::set_stream)
+///   pinned the client to, or else on the calling thread's stream. A call that works on other
+///   streams says so.
 /// - A blocking call on a device whose service closed as the process exits answers a
 ///   [`ServerError`], where it has one to answer, rather than panicking.
 /// - A failure of work already queued, such as a kernel that failed to compile, is carried by
-///   the buffers the work left unwritten, and surfaces where they are read, checked or synced,
-///   never where the work was queued.
+///   the buffers the work left unwritten, and surfaces at the calls that answer for those
+///   buffers, each naming it in its `# Errors`, never where the work was queued.
 #[derive(Clone)]
 pub struct Client {
     device: DeviceHandle<dyn Server>,
@@ -254,8 +256,10 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// When `source` is of another device, and on the first access to the returned [`Bytes`]
-    /// when the read fails.
+    /// When `source` is of another device. A failed read surfaces at the first access to the
+    /// returned [`Bytes`]: as an [`AccessError::Read`](cubecl_common::bytes::AccessError::Read)
+    /// where the access returns one, and as a panic where it copies into a buffer of the
+    /// caller's.
     #[cfg(not(target_family = "wasm"))]
     #[track_caller]
     pub fn read_lazy(&self, source: CopyDescriptor<Handle>) -> Bytes {
@@ -324,8 +328,8 @@ impl Client {
     /// # Errors
     ///
     /// The device could not be taken exclusively, because another holder has it or its runner
-    /// is gone, and nothing ran, so the caller may retry. Also when `task` panicked, with the
-    /// panic's message.
+    /// is gone, and nothing ran, so the caller may retry. On a device handle that runs work on a
+    /// thread of its own, also when `task` panicked, with the panic's message.
     pub fn exclusive<'a, Re: Send + 'static, F: FnOnce() -> Re + Send + 'a>(
         &'a self,
         task: F,
@@ -388,7 +392,7 @@ impl Client {
     /// (see the stream-ordering notes on [`Graph`]) so the write orders against
     /// the replays instead of racing them.
     ///
-    /// Non-blocking: the write is enqueued on this client's current stream.
+    /// Non-blocking.
     ///
     /// # Panics
     ///
@@ -647,7 +651,7 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// `src` and `dst` are this client's, `src` is a whole number of `dtype` elements, `dst` holds
+    /// `src` is a whole number of `dtype` elements, `dst` holds
     /// as many bytes, and the runtime's transport reduces `dtype`.
     ///
     /// # Guarantees
@@ -675,7 +679,7 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// - The source is this client's, can be read in a contiguous manner, and is not
+    /// - The source can be read in a contiguous manner, and is not
     ///   [imported](Self::import_host_memory) host memory, which the destination's device imports
     ///   on its own.
     /// - `dst_server` is of the same runtime, on another device.
@@ -1020,7 +1024,7 @@ impl Client {
         BufferCreator::new(self).cleanup()
     }
 
-    /// Open a profiling window at the current position of the calling stream.
+    /// Open a profiling window at the current position of this client's stream.
     ///
     /// Prefer the bracketed [`profile`](Self::profile), which also holds the
     /// device for the closure. This pair is for a caller that cannot bracket the
@@ -1068,12 +1072,13 @@ impl Client {
     ///
     /// # Guarantees
     ///
-    /// The window is abandoned when `func` panics.
+    /// The window is abandoned when `func` panics: the abandon is queued, and reaches the device
+    /// with the next flush.
     ///
     /// # Errors
     ///
-    /// When the window could not be opened or closed, when the device could not be taken, and
-    /// when `func` panicked.
+    /// When the window could not be opened or closed, and when the device could not be taken. On
+    /// a device handle that runs work on a thread of its own, also when `func` panicked.
     #[track_caller]
     pub fn profile<O: Send + 'static>(
         &self,
@@ -1100,8 +1105,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Whatever `probe` reports, or [`Launch`](ThroughputError::Launch) where
-    /// the device could not be taken or `probe` panicked.
+    /// Whatever `probe` reports, or [`Launch`](ThroughputError::Launch) where the device could
+    /// not be taken, or, on a device handle that runs work on a thread of its own, where `probe`
+    /// panicked.
     pub fn measure_throughput(
         &self,
         key: ThroughputKey,
