@@ -292,7 +292,6 @@ where
         func_passes.add_pass(LowerOpsAfterUnrollCppPass::<T>::default());
 
         func_passes.add_pass(SCCPPass);
-        func_passes.add_pass(InstCombinePass::default());
         func_passes.add_pass(SimpleCSEPass::without_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(DCEPass);
@@ -311,6 +310,8 @@ where
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(CanonicalizePass::default());
         func_passes.add_pass(DCEPass);
+        // Late, so every vector size sees the same simplified products.
+        func_passes.add_pass(InstCombinePass::default());
 
         func_passes.add_pass(PromoteBitwisePass);
         func_passes.add_pass(PromoteUnsupportedTypesPass::default());
