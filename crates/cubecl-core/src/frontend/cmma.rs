@@ -55,12 +55,11 @@ use cubecl_macros::{comptime_type, cube, intrinsic};
 
 use alloc::format;
 use cubecl_ir::{
-    ElementPositions, ExpandValue, FragmentPositions, MmaProperties, OperandFact, Scope,
-    VectorSize,
+    ElemType, ElementPositions, ExpandValue, FragmentPositions, Scope, VectorSize,
     attributes::ZeroAttr,
     dialect::matrix::{LdMatrixOp, MmaManualOp, MmaManualScaledOp, RegistersOp, StMatrixOp},
     ident,
-    interfaces::TypedExt,
+    interfaces::{ScalarType, TypedExt},
     pliron::value::Value,
     types,
 };
@@ -68,7 +67,7 @@ use cubecl_ir::{
 pub use cubecl_ir::types::matrix::{
     LdMatrixForm, MatrixIdent, MatrixLayout, MatrixShape, MatrixType, StMatrixForm,
 };
-use pliron::r#type::{TypeHandle, TypedHandle};
+use pliron::r#type::{TypeHandle, type_cast};
 
 #[derive(Clone, Copy)]
 pub struct Plane;
@@ -166,7 +165,8 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     /// - The target states which lane holds which cell of a fragment
     ///   ([`FragmentPositions::AsElementPositions`]).
     /// - The target has element positions for the fragment's role, shape and element
-    ///   ([`MmaProperties::element_positions`]); on AMD, the fragment's tile is `16 × 16`.
+    ///   ([`MmaProperties::lanes`](cubecl_ir::MmaProperties::lanes)); on AMD, the fragment's
+    ///   tile is `16 × 16`.
     /// - `N` divides the cells a lane holds.
     ///
     /// # Guarantees
@@ -352,32 +352,19 @@ impl<A: CubeType, B: CubeType, CD: CubeType> PlaceExpand for MmaDefinitionExpand
 impl<A: CubeType, B: CubeType, CD: CubeType> CubeDebug for MmaDefinitionExpand<A, B, CD> {}
 
 impl<A: CubeType, B: CubeType, CD: CubeType> MmaDefinitionExpand<A, B, CD> {
-    /// The type of the operand of role `ident`.
-    fn matrix_ty(&self, scope: &Scope, ident: MatrixIdent) -> TypedHandle<MatrixType> {
+    /// The element the operand of role `ident` is stored in, which the target's facts of it are
+    /// asked of.
+    fn operand_elem(&self, scope: &Scope, ident: MatrixIdent) -> ElemType {
         let storage = match ident {
             MatrixIdent::A => self.a_type,
             MatrixIdent::B => self.b_type,
             MatrixIdent::Accumulator => self.cd_type,
         };
-        MatrixType::get(
-            scope.ctx(),
-            ident,
-            self.shape,
-            storage,
-            MatrixLayout::ColMajor,
-            types::MatrixScope::Plane,
-        )
-    }
-
-    /// What the target states of the operand of role `ident`, through the fact `fact` picks.
-    fn operand_fact<T>(
-        &self,
-        scope: &Scope,
-        ident: MatrixIdent,
-        fact: impl FnOnce(&MmaProperties) -> &OperandFact<T>,
-    ) -> T {
-        let matrix_ty = self.matrix_ty(scope, ident);
-        fact(&scope.state().target_properties.mma).apply(scope.ctx(), ident, matrix_ty)
+        let ctx = scope.ctx();
+        let storage = storage.deref(ctx);
+        type_cast::<dyn ScalarType>(&*storage)
+            .expect("a matrix operand should be stored in a scalar type")
+            .elem_type(ctx)
     }
 }
 
@@ -685,7 +672,11 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
     /// Number of elements in each vector passed to the execute function. Represents the maximum
     /// number of contiguous elements held by the thread.
     pub fn vector_size(&self, #[comptime] ident: MatrixIdent) -> comptime_type!(VectorSize) {
-        intrinsic!(|scope| self.operand_fact(scope, ident, |mma| &mma.contiguous_elements))
+        intrinsic!(|scope| {
+            let elem = self.operand_elem(scope, ident);
+            let mma = &scope.state().target_properties.mma;
+            mma.vector_size(ident, self.shape, elem)
+        })
     }
 
     /// Returns the coordinates of the `nth` element handled by the `lane_id`, the unit's index in
@@ -718,7 +709,11 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
         &self,
         #[comptime] ident: MatrixIdent,
     ) -> comptime_type!(Option<ElementPositions>) {
-        intrinsic!(|scope| self.operand_fact(scope, ident, |mma| &mma.element_positions))
+        intrinsic!(|scope| {
+            let elem = self.operand_elem(scope, ident);
+            let mma = &scope.state().target_properties.mma;
+            mma.element_positions_of(ident, self.shape, elem)
+        })
     }
 
     /// Index of the scales for this thread, along the non-major dimension of the matrix.

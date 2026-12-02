@@ -888,7 +888,8 @@ fn best_call<'a>(
 pub(crate) mod tests {
     use super::*;
     use cubecl::ir::{
-        ContiguousElements, DeviceIdentity, HardwareProperties, MemoryDeviceProperties, VectorSize,
+        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, MmaLanes, VectorSize,
+        amd::{AmdMatrixCore, AmdMfma, AmdWmma},
         features::Features,
     };
     use cubecl::profile::TimingMethod;
@@ -987,13 +988,10 @@ pub(crate) mod tests {
         target
     }
 
-    /// A target whose `A` and accumulator lie alike, a lane's vectors of each as long as given.
-    fn sum_is_next_a_in(a: VectorSize, acc: VectorSize) -> TargetProperties {
+    /// A target whose `A` and accumulator lie alike, its lanes placed as `lanes` places them.
+    fn sum_is_next_a_on(lanes: MmaLanes) -> TargetProperties {
         let mut target = sum_is_next_a();
-        target.mma.contiguous_elements = ContiguousElements::new(move |_, ident, _| match ident {
-            MatrixIdent::A | MatrixIdent::B => a,
-            MatrixIdent::Accumulator => acc,
-        });
+        target.mma.lanes = lanes;
         target
     }
 
@@ -1443,7 +1441,7 @@ pub(crate) mod tests {
         let pick = |kind| {
             Instruction::for_accumulator(
                 &device,
-                &sum_is_next_a_in(4, 2),
+                &sum_is_next_a_on(MmaLanes::MmaSync),
                 ComputeScope::Plane,
                 held,
                 FragmentSource::Values(fp8(kind)),
@@ -1482,7 +1480,8 @@ pub(crate) mod tests {
     }
 
     /// Held `16 × 16` cells are reread as an `e4m3` `A` where a lane's vectors of the two are as
-    /// long, as RDNA4's are, and not where an `A` vector is four accumulator vectors long.
+    /// long, as RDNA4's are, and not where an `A` vector is four accumulator vectors long, as
+    /// CDNA's is.
     #[test]
     fn held_cells_meet_e4m3_values_as_the_registers_lay_them() {
         let mut device = rdna();
@@ -1509,8 +1508,10 @@ pub(crate) mod tests {
             .map(|p| (p.instruction, p.cell(), p.depth()))
         };
 
-        assert_eq!(pick(sum_is_next_a_in(8, 8)), Some((mma(), [16, 16], 16)));
-        assert_eq!(pick(sum_is_next_a_in(8, 2)), None);
+        let rdna4 = MmaLanes::Amd(AmdMatrixCore::Wmma(AmdWmma::Rdna4));
+        let cdna3 = MmaLanes::Amd(AmdMatrixCore::Mfma(AmdMfma::Cdna3));
+        assert_eq!(pick(sum_is_next_a_on(rdna4)), Some((mma(), [16, 16], 16)));
+        assert_eq!(pick(sum_is_next_a_on(cdna3)), None);
     }
 
     /// Plane groups of four issue the plane group MMA.
