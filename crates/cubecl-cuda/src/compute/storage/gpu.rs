@@ -229,6 +229,10 @@ impl StorageAllocator for GpuStorage {
         self.perform_deallocations();
     }
 
+    fn complete_releases(&mut self) -> Result<(), IoError> {
+        self.host_imports.complete_releases()
+    }
+
     fn bytes_allocated(&self) -> u64 {
         self.allocated
     }

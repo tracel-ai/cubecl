@@ -572,10 +572,8 @@ fn hip_graph_holds_an_import_of_another_stream_until_it_drops() {
     // The release waits behind the stream that imported, so only its own cleanup retires it.
     let release = || {
         cubecl_environment::future::block_on(client.sync()).unwrap();
-        for _ in 0..2 {
-            cubecl_environment::future::block_on(importer.sync()).unwrap();
-            importer.memory_cleanup().unwrap();
-        }
+        cubecl_environment::future::block_on(importer.sync()).unwrap();
+        importer.memory_cleanup().unwrap();
     };
     drop(input);
     release();
@@ -603,7 +601,12 @@ fn hip_graph_records_over_a_pending_import_release() {
         .unwrap();
     add_one_on(&client, &imported, &output, n);
     drop((imported, released));
-    client.memory_cleanup().unwrap();
+    // A second import's periodic cleanup queues the first's release behind the stream, without
+    // waiting on it as an explicit cleanup does.
+    let kept = host_floats(&[0.0; 4]);
+    let _kept = client
+        .import_host_memory(&kept, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap();
 
     let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
     record_add_one(&client, &input, &output, n);

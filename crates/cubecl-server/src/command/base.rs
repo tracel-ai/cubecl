@@ -139,12 +139,26 @@ impl<'a, D: Driver> Command<'a, D> {
     /// Release everything the current stream is holding that nothing still
     /// needs.
     ///
+    /// # Guarantees
+    ///
+    /// Waits for the current stream's work before each import it released, then lets go of the
+    /// import as [`HostImports`](crate::storage::HostImports) does, rather than leave it to a
+    /// later cleanup. The wait for a release is made only where one is pending.
+    ///
     /// # Errors
     ///
     /// Refused while any stream records a graph: releasing memory waits on
     /// the device, and a wait on a stream that records aborts its capture.
+    /// The driver's failure to wait for a release.
     pub fn memory_cleanup(&mut self) -> Result<(), ServerError> {
         self.refuse_while_recording()?;
+        self.clean_up_pools()?;
+        Ok(self.complete_import_releases()?)
+    }
+
+    /// Hand back the pages of the current stream's pools that nothing holds, and queue the release
+    /// of each import it freed.
+    fn clean_up_pools(&mut self) -> Result<(), ServerError> {
         let stream = self.streams.current();
         // Deferred frees sit in the drop queue until a fenced flush, so an
         // explicit cleanup must drain it first or the pools still see those
@@ -160,6 +174,15 @@ impl<'a, D: Driver> Command<'a, D> {
         let (stream, failures) = self.streams.current_and_failures();
         stream.host_memory().cleanup(Cleanup::Explicit, failures);
         Ok(())
+    }
+
+    /// Let go of each import the current stream released, once the work queued before it is done.
+    fn complete_import_releases(&mut self) -> Result<(), IoError> {
+        self.streams
+            .current()
+            .device_memory()
+            .storage()
+            .complete_releases()
     }
 
     /// Flush the current stream's drop queue, freeing what the device is
@@ -231,7 +254,7 @@ impl<'a, D: Driver> Command<'a, D> {
             // placed otherwise than the plan the recording follows.
             Err(err) => {
                 log::warn!("device allocation of {size} B failed ({err}); reclaiming and retrying");
-                self.make_room(&err, kind);
+                self.make_room(&err, kind)?;
                 let (stream, failures) = self.streams.current_and_failures();
                 stream
                     .device_memory()
@@ -243,26 +266,40 @@ impl<'a, D: Driver> Command<'a, D> {
     /// Get back what the reservation that failed with `err` needs: a slot for
     /// a new page size when the arena an allocation of `kind` goes to is full,
     /// memory otherwise.
-    fn make_room(&mut self, err: &IoError, kind: AllocationKind) {
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure to wait for an import's release.
+    fn make_room(&mut self, err: &IoError, kind: AllocationKind) -> Result<(), IoError> {
         match (err, kind) {
             // Only a relocation that may allocate empties the outdated pools
             // whatever room the current pages have.
             (
                 IoError::PageSizesExhausted { .. },
                 AllocationKind::Eager | AllocationKind::GraphIntermediate,
-            ) => DeviceRelocator::relocate(self, RelocationReason::ArenaFull),
+            ) => {
+                DeviceRelocator::relocate(self, RelocationReason::ArenaFull);
+                Ok(())
+            }
             // Nothing frees a slot of the separate arena: it is never
             // relocated, since its graphs pin what it holds, and every
             // reservation already drained its outdated pools that emptied. The
             // retry reports the exhaustion, rather than placing the output on
             // the shared room.
-            (IoError::PageSizesExhausted { .. }, AllocationKind::GraphOutput) => {}
-            // No stream records (the caller checked), which is the only
-            // refusal a cleanup has.
-            _ => {
-                let _ = self.memory_cleanup();
-            }
+            (IoError::PageSizesExhausted { .. }, AllocationKind::GraphOutput) => Ok(()),
+            _ => self.clean_up_for_room(),
         }
+    }
+
+    /// Clean up the pools as a cleanup does, and complete the import releases that frees.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure to wait for an import's release.
+    fn clean_up_for_room(&mut self) -> Result<(), IoError> {
+        // No stream records (the caller checked), which is the only refusal a cleanup has.
+        let _ = self.clean_up_pools();
+        self.complete_import_releases()
     }
 
     /// Give `memory` `size` bytes of device memory on the current stream.
