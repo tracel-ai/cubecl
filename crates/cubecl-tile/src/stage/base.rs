@@ -87,6 +87,9 @@ impl StageOrder {
     /// - The source's order for a stage its fill does not copy as it lies
     ///   ([`StageSource::copied_as_it_lies`]), or that any delivery but the units' own loads and
     ///   stores ([`Delivery::SyncPerUnit`]) fills: a copy engine moves each source line whole.
+    /// - The source's order for a stage whose blocks hold more than one value of a Dimension
+    ///   besides the contracted and the innermost ones: the run a lane holds may then cross
+    ///   several Dimensions, which lie apart once one of them is moved.
     /// - The source's order for swizzled rows: a swizzle permutes the chunks of the source's rows.
     /// - The source's order on every target whose fragment load reads a strided run as fast as
     ///   a contiguous one.
@@ -111,12 +114,20 @@ impl StageOrder {
         else {
             return StageOrder::AsSource;
         };
-        let extent = space.extent(dimension);
-        let edge = block
-            .iter()
-            .find(|&&(along, _)| along == dimension)
-            .map_or(extent, |&(_, edge)| edge.min(extent));
-        match Self::stored_run(stage.elem_bits, edge) {
+        let edge = |dimension: Dimension| {
+            let extent = space.extent(dimension);
+            block
+                .iter()
+                .find(|&&(along, _)| along == dimension)
+                .map_or(extent, |&(_, edge)| edge.min(extent))
+        };
+        let split = space
+            .dimensions()
+            .any(|other| other != dimension && other != innermost && edge(other) > 1);
+        if split {
+            return StageOrder::AsSource;
+        }
+        match Self::stored_run(stage.elem_bits, edge(dimension)) {
             Some(run) => StageOrder::AlongRun { dimension, run },
             None => StageOrder::AsSource,
         }
@@ -643,6 +654,35 @@ mod tests {
         let stage = rhs(None, Delivery::SyncPerUnit);
         let storage = tiled(RowChunks::Padded).ordered_for_fragments(&stage, &element_wise());
         assert_eq!(storage.order(), StageOrder::AsSource);
+    }
+
+    /// A contraction a block holds over two dimensions keeps its order, since moving one of them
+    /// would part the run; a second dimension of one value a block keeps the run whole.
+    #[test]
+    fn a_contraction_split_over_two_dimensions_stays_as_source() {
+        const ABOVE: Dimension = Dimension(7);
+        let order = |above: usize| {
+            let stage = FactorStage {
+                space: Space::new(&[(ABOVE, above), (K, 16), (N, 64)]),
+                ..rhs(Some(K), Delivery::SyncPerUnit)
+            };
+            let storage = StageStorage::Tiled {
+                block: vec![(ABOVE, above), (K, 16), (N, 16)],
+                chunks: RowChunks::Padded,
+                order: StageOrder::AsSource,
+            };
+            storage
+                .ordered_for_fragments(&stage, &element_wise())
+                .order()
+        };
+        assert_eq!(order(2), StageOrder::AsSource);
+        assert_eq!(
+            order(1),
+            StageOrder::AlongRun {
+                dimension: K,
+                run: 8
+            }
+        );
     }
 
     /// A copy engine moves each source line whole, so it lays no stage in another order.
