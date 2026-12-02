@@ -613,7 +613,6 @@ impl MetalEvent {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             });
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         self.fault()
     }
 
@@ -627,7 +626,6 @@ impl MetalEvent {
         if !self.is_complete() {
             return Ok(false);
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         self.fault().map(|()| true)
     }
 
@@ -656,8 +654,10 @@ impl MetalEvent {
 
 impl MetalEvent {
     /// The stream's sticky fault slot, as the error a wait on a signaled
-    /// event fails with.
+    /// event fails with. Read after an acquire fence, so it sees every fault
+    /// recorded before the event was signaled.
     fn fault(&self) -> Result<(), ServerError> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         match self.fault.lock().clone() {
             Some(reason) => Err(ServerError::Generic {
                 reason: format!("the Metal stream faulted at execution time: {reason}"),
