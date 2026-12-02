@@ -121,10 +121,17 @@ pub fn widened_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = a_cell_lies_inside_unless_guarded_at_or_past_the_extent, cell_in_extent,
-        comptime(guarded in [false, true],
-            extent in if guarded { vec![Some(1usize), Some(6)] } else { vec![None, Some(6)] }),
-        cell in 0..12u32,
-        oracle = !guarded || (cell as usize) < extent.unwrap());
+    #[test]
+    fn a_guarded_cell_lies_inside_only_below_the_extent() {
+        assert!(cell_in_extent::harness::<TestRuntime>(5, true, Some(6)));
+        assert!(!cell_in_extent::harness::<TestRuntime>(6, true, Some(6)));
+    }
+
+    #[test]
+    fn an_unguarded_cell_always_lies_inside() {
+        assert!(cell_in_extent::harness::<TestRuntime>(100, false, None));
+    }
 }

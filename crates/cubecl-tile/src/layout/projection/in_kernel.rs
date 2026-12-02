@@ -619,6 +619,8 @@ impl Layout for ProjectionInKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
     const A: Dimension = Dimension(0);
     const B: Dimension = Dimension(1);
@@ -626,7 +628,7 @@ mod tests {
     /// The innermost physical axis of `[A, B]` read two values a line, `⌊(8a + 3b)/2⌋`: `A`'s
     /// term exact past the floor, `B`'s inside it. The axis walked `count` counts of `unit` along
     /// `A` from `(a, b)`.
-    #[cube(harness)]
+    #[cube]
     fn walked_on_a_divided_axis(a: u32, b: u32, count: u32, #[comptime] unit: usize) -> u32 {
         let projection = comptime!(Projection::new(
             &[A, B],
@@ -652,12 +654,13 @@ mod tests {
         map.advance(&map.anchor(from, &walk), &counts, &walk)[1]
     }
 
-    // A step taken past the floor lands where the map does, its coefficient read in lines:
-    // `⌊(8a + 3b)/2⌋` with `a`'s eight values four lines, `⌊(4a + 3b)/2⌋`.
-    check!(name = anchor_and_advance_agree_on_an_innermost_divided_axis, walked_on_a_divided_axis,
-        comptime(unit in [1usize, 2]),
-        a in 0..3u32,
-        b in 0..4u32,
-        count in 0..3u32,
-        oracle = (4 * (a + count * unit as u32) + 3 * b) / 2);
+    // `⌊(8a + 3b)/2⌋` with `a`'s eight values four lines.
+    check! {
+        fn anchor_and_advance_agree_on_an_innermost_divided_axis[unit: usize = [1, 2]](
+            a: u32 = 0..3,
+            b: u32 = 0..4,
+            count: u32 = 0..3
+        ) -> u32 { walked_on_a_divided_axis(a, b, count, unit) }
+            == (4 * (a + count * unit as u32) + 3 * b) / 2
+    }
 }

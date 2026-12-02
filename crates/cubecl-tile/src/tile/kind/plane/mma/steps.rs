@@ -245,8 +245,11 @@ fn e2m1_pair_shift(k: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = a_pair_of_codes_shares_a_byte_and_each_later_pair_sits_one_byte_up, e2m1_pair_shift,
-        k in 0..8u32,
-        oracle = [0u32, 0, 8, 8, 16, 16, 24, 24][k as usize]);
+    check! {
+        fn a_pair_of_codes_shares_a_byte_and_each_later_pair_sits_one_byte_up(k: u32 = 0..8)
+            -> u32 { e2m1_pair_shift(k) } == [0, 0, 8, 8, 16, 16, 24, 24][k as usize]
+    }
 }

@@ -86,6 +86,8 @@ pub fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
     const EPSILON: f32 = 1.0e-3;
     const GUARD: DivGuard = DivGuard {
@@ -93,15 +95,43 @@ mod tests {
         fallback: 7.0,
     };
 
-    // The reciprocal of a power of two is exact where the backend's division is correctly rounded.
-    check!(name = a_denominator_beyond_epsilon_takes_its_reciprocal_else_the_fallback,
-    guarded_recip::<f32>,
-    comptime(guard in [GUARD]),
-    d in [4.0, -4.0, 0.5, -0.25, 1024.0, 0.0, -0.0, 1.0e-4, -1.0e-4, EPSILON, -EPSILON, f32::NAN],
-    holds = |out| match d.abs() > guard.epsilon {
-        true => out * d == 1.0,
-        false => out.to_bits() == guard.fallback.to_bits(),
-    });
+    #[test]
+    fn a_denominator_beyond_epsilon_takes_its_reciprocal() {
+        assert_eq!(guarded_recip::harness::<TestRuntime, f32>(4.0, GUARD), 0.25);
+    }
+
+    #[test]
+    fn a_negative_denominator_keeps_its_sign() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(-4.0, GUARD),
+            -0.25
+        );
+    }
+
+    #[test]
+    fn a_denominator_within_epsilon_takes_the_fallback() {
+        assert_eq!(guarded_recip::harness::<TestRuntime, f32>(0.0, GUARD), 7.0);
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(-1.0e-4, GUARD),
+            7.0
+        );
+    }
+
+    #[test]
+    fn a_denominator_at_epsilon_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(EPSILON, GUARD),
+            7.0
+        );
+    }
+
+    #[test]
+    fn a_nan_denominator_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(f32::NAN, GUARD),
+            7.0
+        );
+    }
 
     #[test]
     fn division_guard_accepts_finite_non_negative_thresholds() {

@@ -450,10 +450,13 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    check!(name = a_value_is_its_word_and_field_among_words_of_fields, word_field,
-        comptime(per_word in [1u32, 4, 8]),
-        position in 0..40u32,
-        holds = |WordField { word, field }| field < per_word && word * per_word + field == position);
+    check! {
+        fn a_value_fills_the_field_its_position_leaves_of_its_word
+            [per_word: u32 = [1, 4, 8]](position: u32)
+            -> (word: u32, field: u32) { word_field(position, per_word) }
+            holds field < per_word
+                && word as u64 * per_word as u64 + field as u64 == position as u64
+    }
 
     /// The window's origin and the coordinates add up along each dimension but the line's.
     #[test]

@@ -222,7 +222,7 @@ impl DimensionDistribution {
 ///
 /// # Assumptions
 ///
-/// `divisor` is at least one, and `dividend + divisor - 1` fits a `u32`, the narrowest address.
+/// `divisor` is at least one.
 #[cube(harness)]
 pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
     dividend
@@ -261,9 +261,13 @@ impl DimensionDistribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = quotient_rounded_up_is_the_ceiling_division, quotient_rounded_up,
-        comptime(divisor in [1usize, 2, 3, 4, 8, 16, 32]),
-        dividend in (0..64).chain((0..3).map(|k| u32::MAX as usize - (divisor - 1) - k)),
-        oracle = dividend.div_ceil(divisor));
+    check! {
+        fn a_quotient_rounds_up[divisor: usize = [1, 3, 8]](dividend: u32)
+            -> u32 { quotient_rounded_up(dividend as usize, divisor) as u32 }
+            where { dividend <= u32::MAX - (divisor as u32 - 1) }
+            == dividend.div_ceil(divisor as u32)
+    }
 }

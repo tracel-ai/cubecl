@@ -154,48 +154,6 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    /// Swizzles of rows short and long, of a power of two of chunks or not, of lines narrower
-    /// and wider than a chunk, one TMA span long or longer, and of blocks of `K` merged into one
-    /// row.
-    fn swizzles() -> impl Iterator<Item = ChunkSwizzle> {
-        let stages: [(&[usize], usize, usize); 13] = [
-            (&[16, 16], 4, 2),
-            (&[16, 96], 2, 2),
-            (&[16, 48], 2, 2),
-            (&[16, 12], 16, 2),
-            (&[64, 16], 2, 2),
-            (&[64, 2], 16, 2),
-            (&[64, 32], 2, 2),
-            (&[64, 64], 2, 2),
-            (&[64, 8], 16, 2),
-            (&[64, 128], 2, 2),
-            (&[64, 4], 32, 2),
-            (&[64, 4, 2], 16, 3),
-            (&[64, 4, 1], 8, 3),
-        ];
-        stages
-            .into_iter()
-            .filter_map(|(extents, line_bytes, block_axes)| {
-                ChunkSwizzle::new(extents, LineBytes(line_bytes), block_axes)
-            })
-    }
-
-    /// Lines one block row of `swizzle` holds.
-    fn row_lines(swizzle: &ChunkSwizzle) -> u32 {
-        (swizzle.row_chunks * swizzle.lines_per_chunk) as u32
-    }
-
-    /// Where the TMA engine lands line `line` of row `row` under `swizzle`'s descriptor swizzle:
-    /// CUTLASS's `Swizzle<B, 4, 3>`, the 16-byte chunk bits `XORed` with the address bits above
-    /// the 128-byte bank period.
-    fn tma_line(swizzle: &ChunkSwizzle, line: u32, row: u32) -> u32 {
-        let lines_per_chunk = swizzle.lines_per_chunk as u32;
-        let chunk = (line / lines_per_chunk) as usize;
-        let address = (row as usize * swizzle.row_chunks + chunk) * RowChunks::CHUNK_BYTES;
-        let key = (address >> 7) & ((1 << swizzle.row_chunks.trailing_zeros()) - 1);
-        (chunk ^ key) as u32 * lines_per_chunk + line % lines_per_chunk
-    }
-
     /// Where `swizzle` keeps line `line` of block row `row`, as the kernel places it.
     fn line_of(swizzle: &ChunkSwizzle, line: usize, row: usize) -> usize {
         swizzled_line::harness::<TestRuntime>(*swizzle, line as u32, row as u32) as usize
@@ -224,6 +182,13 @@ mod tests {
         assert_eq!(slots.len(), 8);
     }
 
+    /// Lines wider than the chunks an engine moves are swizzled by the units alone.
+    #[test]
+    fn lines_wider_than_a_chunk_have_no_tma_swizzle() {
+        let swizzle = ChunkSwizzle::new(&[64, 4], LineBytes(32), 2).unwrap();
+        assert_eq!(swizzle.tma(), None);
+    }
+
     #[test]
     fn rows_short_and_long_start_on_distinct_banks() {
         for (row_lines, line_bytes) in [(2, 16), (16, 16), (8, 8), (16, 4)] {
@@ -241,43 +206,33 @@ mod tests {
         }
     }
 
-    /// [`swizzled_line`] once and twice: a line stays in its row and in its place in its chunk,
-    /// and the swizzle is its own inverse, so it permutes each row a chunk at a time. A swizzle
-    /// the TMA engine has a descriptor for lands each line where the engine does.
-    #[cube(harness)]
-    fn swizzled_line_twice(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> (u32, u32) {
-        let moved = swizzled_line(swizzle, line, row);
-        (moved, swizzled_line(swizzle, moved, row))
-    }
-
-    check!(name = a_swizzle_permutes_each_row_within_its_chunks, swizzled_line_twice,
-    comptime(swizzle in swizzles()),
-    line in 0..row_lines(&swizzle),
-    row in 0..64u32,
-    holds = |(moved, back)| {
-        let lines_per_chunk = swizzle.lines_per_chunk as u32;
-        back == line
-            && moved < row_lines(&swizzle)
-            && moved % lines_per_chunk == line % lines_per_chunk
-    });
-
-    check!(name = a_tma_swizzle_lands_where_the_engine_does, swizzled_line_twice,
-        comptime(swizzle in swizzles()),
-        line in 0..row_lines(&swizzle),
-        row in 0..64u32,
-        requires = swizzle.tma().is_some(),
-        holds = |(moved, _)| moved == tma_line(&swizzle, line, row));
-
-    /// A row cycles the keys the largest power of two dividing its chunks allows: four for the
-    /// twelve chunks of a head dim of 96 `f16` values, two for the six of 48.
+    /// Whatever its count of chunks, a power of two or not (twelve for a head dim of 96 `f16`
+    /// values, six for 48), a row is permuted within itself a chunk at a time.
     #[test]
-    fn a_row_cycles_the_keys_its_chunks_allow() {
+    fn a_row_is_permuted_within_itself_a_chunk_at_a_time() {
         for (row_lines, line_bytes, keys) in [(16, 4, 4), (96, 2, 4), (48, 2, 2), (12, 16, 4)] {
             let swizzle = ChunkSwizzle::new(&[16, row_lines], LineBytes(line_bytes), 2).unwrap();
             assert_eq!(
                 swizzle.keys, keys,
                 "{row_lines} lines of {line_bytes} bytes"
             );
+            let lines_per_chunk = swizzle.lines_per_chunk;
+            for row in 0..16 {
+                let mut lines: Vec<usize> = (0..row_lines)
+                    .map(|line| line_of(&swizzle, line, row))
+                    .collect();
+                for line in 0..row_lines {
+                    let moved = line_of(&swizzle, line, row);
+                    assert_eq!(moved % lines_per_chunk, line % lines_per_chunk);
+                    assert_eq!(line_of(&swizzle, moved, row), line);
+                }
+                lines.sort();
+                assert_eq!(
+                    lines,
+                    (0..row_lines).collect::<Vec<_>>(),
+                    "{row_lines} lines of {line_bytes} bytes, row {row}"
+                );
+            }
         }
     }
 
@@ -289,11 +244,20 @@ mod tests {
         assert!(ChunkSwizzle::new(&[16, 100], LineBytes(2), 2).is_none());
     }
 
-    /// A row of one 32, 64 or 128-byte span has the descriptor swizzle the TMA engine lands it
-    /// with, which the check of `swizzled_line_twice` holds it to; a longer row has none, nor one of
-    /// lines wider than the chunks the engine moves.
+    /// Where the TMA engine lands chunk `chunk` of row `row` under its swizzle of a
+    /// `row_bytes`-byte row: CUTLASS's `Swizzle<B, 4, 3>`, the 16-byte chunk bits `XORed` with the
+    /// bits above the 128-byte bank period.
+    fn tma_chunk(row_bytes: usize, row: usize, chunk: usize) -> usize {
+        let bits = (row_bytes / RowChunks::CHUNK_BYTES).trailing_zeros();
+        let address = row * row_bytes + chunk * RowChunks::CHUNK_BYTES;
+        chunk ^ ((address >> 7) & ((1 << bits) - 1))
+    }
+
+    /// A row of one 32, 64 or 128-byte span is swizzled as the TMA engine lands it, so a
+    /// descriptor fills the stage a fragment reads swizzled; a longer row has no descriptor
+    /// swizzle.
     #[test]
-    fn a_row_of_one_tma_span_has_its_descriptor_swizzle() {
+    fn a_row_of_one_tma_span_is_swizzled_as_the_engine_lands_it() {
         for (row_lines, line_bytes, mode) in [
             (16, 2, Some(TensorMapSwizzle::B32)),
             (2, 16, Some(TensorMapSwizzle::B32)),
@@ -301,7 +265,6 @@ mod tests {
             (64, 2, Some(TensorMapSwizzle::B128)),
             (8, 16, Some(TensorMapSwizzle::B128)),
             (128, 2, None),
-            (4, 32, None),
         ] {
             let swizzle = ChunkSwizzle::new(&[64, row_lines], LineBytes(line_bytes), 2).unwrap();
             assert_eq!(
@@ -309,6 +272,21 @@ mod tests {
                 mode,
                 "{row_lines} lines of {line_bytes} bytes"
             );
+            if mode.is_none() {
+                continue;
+            }
+            let row_bytes = row_lines * line_bytes;
+            let lines_per_chunk = RowChunks::CHUNK_BYTES / line_bytes;
+            for row in 0..64 {
+                for chunk in 0..row_bytes / RowChunks::CHUNK_BYTES {
+                    let line = line_of(&swizzle, chunk * lines_per_chunk, row);
+                    assert_eq!(
+                        line / lines_per_chunk,
+                        tma_chunk(row_bytes, row, chunk),
+                        "row {row}, chunk {chunk} of a {row_bytes}-byte row"
+                    );
+                }
+            }
         }
     }
 
@@ -343,14 +321,25 @@ mod tests {
 
     /// A block split along `K` into `(KB, KI)` keeps its blocks of `K` side by side as one row,
     /// keyed on the rows before them: four blocks of sixteen `f16` values are one 128-byte row,
-    /// swizzled as the TMA engine lands a box of the matrix they split (the check of
-    /// `swizzled_line_twice` holds its lines to the engine's); four blocks of two
+    /// swizzled as the TMA engine lands a box of the matrix they split; four blocks of two
     /// 4-byte words are one 32-byte row. A row past a bank period merges no further.
     #[test]
     fn blocks_of_k_side_by_side_are_one_row() {
         let f16 = ChunkSwizzle::new(&[64, 4, 2], LineBytes(16), 3).unwrap();
         assert_eq!((f16.row_axis(), f16.line_axis(), f16.span()), (0, 1, 2));
         assert_eq!(f16.tma(), Some(TensorMapSwizzle::B128));
+        for row in 0..64 {
+            for block in 0..4 {
+                for chunk in 0..2 {
+                    let line = block * 2 + chunk;
+                    assert_eq!(
+                        line_of(&f16, line, row),
+                        tma_chunk(128, row, line),
+                        "row {row}, block {block}, chunk {chunk}"
+                    );
+                }
+            }
+        }
         let words = ChunkSwizzle::new(&[64, 4, 1], LineBytes(8), 3).unwrap();
         assert_eq!((words.row_axis(), words.span()), (0, 2));
         assert_eq!(words.tma(), Some(TensorMapSwizzle::B32));

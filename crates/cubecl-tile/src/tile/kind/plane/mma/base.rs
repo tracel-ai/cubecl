@@ -1964,30 +1964,33 @@ fn rows_of_nth(positions: &ElementPositions, lanes: usize, nth: usize) -> Vec<us
 mod tests {
     use super::*;
     use cubecl::ir::{CoordinatePart, ElementIndex};
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    // Read as laid, a row is itself. Under a run of 8-bit accumulators, each `k` of a 16-wide half
-    // reads the accumulator column the `A` holds there, within the half's own base: the table is
-    // the column of `k = group · 4 + parity · 2 + cell`.
-    check!(name = a_row_is_read_as_laid_or_as_the_accumulator_column_its_a_holds, key_row,
-    comptime(keys in [KeyOrder::AsLaid, KeyOrder::AccumulatorRun]),
-    row in 0..64u32,
-    oracle = match keys {
-        KeyOrder::AsLaid => row,
-        KeyOrder::AccumulatorRun => {
-            row / 16 * 16
-                + [0u32, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15][row as usize % 16]
-        }
-    });
+    check! {
+        fn a_b_reads_the_row_its_keys_order_holds
+            [keys: KeyOrder = [KeyOrder::AsLaid, KeyOrder::AccumulatorRun]](key: u32 = 0..64)
+            -> u32 { key_row(key, keys) }
+            == match keys {
+                KeyOrder::AsLaid => key,
+                KeyOrder::AccumulatorRun => {
+                    key / 16 * 16
+                        + [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15][key as usize % 16]
+                }
+            }
+    }
 
-    // The window's rows lie `stride` apart, the fragment's row and column swapped where the
-    // window holds it transposed.
-    check!(name = a_strided_cell_is_its_row_and_column_among_rows_of_a_stride, strided_cell,
-        comptime(transposed in [false, true]),
-        row in 0..16u32,
-        col in 0..16u32,
-        stride in [16u32, 20, 32],
-        holds = |cell| (cell / stride, cell % stride)
-            == if transposed { (col, row) } else { (row, col) });
+    /// A cell lies its row's stride on from the window's first cell, then its column on.
+    #[test]
+    fn a_strided_cell_lies_rows_of_stride_then_its_column_on() {
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, false), 35);
+    }
+
+    /// In a window holding the fragment transposed, the cell's column counts the window's rows.
+    #[test]
+    fn a_transposed_strided_cell_steps_rows_by_its_column() {
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true), 50);
+    }
 
     /// Two rows per lane group of 16, as RDNA3's accumulator: row `2 · nth + lane / 16`.
     fn two_lane_groups() -> ElementPositions {

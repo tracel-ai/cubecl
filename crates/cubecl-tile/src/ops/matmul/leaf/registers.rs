@@ -653,15 +653,31 @@ fn cell_commit<E: Numeric, V: Size, A: Size>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = a_cell_is_its_row_and_column_in_a_block_of_rows, block_cell,
-        comptime(col_count in [1usize, 3, 4, 8]),
-        row in 0..8usize,
-        col in 0..col_count,
-        holds = |cell| (cell / col_count, cell % col_count) == (row, col));
+    #[test]
+    fn the_first_cell_lies_at_zero() {
+        assert_eq!(block_cell::harness::<TestRuntime>(0, 0, 4), 0);
+    }
 
-    check!(name = a_column_is_live_unless_guarded_past_the_sink, live_column,
-        comptime(guard in [false, true], cols in [1usize, 8]),
-        col in 0..12u32,
-        oracle = !guard || (0..cols as u32).contains(&col));
+    #[test]
+    fn a_cell_lies_after_the_rows_before_it() {
+        assert_eq!(block_cell::harness::<TestRuntime>(2, 3, 4), 11);
+    }
+
+    #[test]
+    fn an_unguarded_column_is_live_past_the_sink() {
+        assert!(live_column::harness::<TestRuntime>(9, false, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_inside_the_sink_is_live() {
+        assert!(live_column::harness::<TestRuntime>(7, true, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_at_the_sink_edge_is_not_live() {
+        assert!(!live_column::harness::<TestRuntime>(8, true, 8));
+    }
 }

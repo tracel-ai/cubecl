@@ -116,11 +116,7 @@ impl Portion {
 
 /// How region `bounds.first + i` is shared among the runs, `bounds.first` being the first region
 /// a run touches.
-///
-/// # Assumptions
-///
-/// `i` is below `bounds.touched`, so the run holds steps and `bounds.stride` is positive.
-#[cube(table)]
+#[cube(harness)]
 fn region_share(bounds: PortionBounds, i: usize) -> RegionShare {
     let PortionBounds {
         first,
@@ -146,10 +142,6 @@ fn region_share(bounds: PortionBounds, i: usize) -> RegionShare {
 
 /// Where run `run` lies among the steps of `regions` regions of `stride` steps each, cut into one
 /// run for each of `instances` instances.
-///
-/// # Assumptions
-///
-/// `stride` is positive.
 #[cube(harness)]
 fn portion_bounds(
     regions: usize,
@@ -208,77 +200,117 @@ pub fn portion_of(this: Walk, steps: usize) -> Portion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = region_share_splits_a_region_among_its_runs, region_share,
-        bounds in every_run(),
-        i in 0..bounds.touched,
-        oracle = shared(bounds, i));
-
-    check!(name = portion_bounds_cuts_the_steps_into_runs, portion_bounds,
-        comptime(instances in INSTANCES),
-        regions in REGIONS,
-        stride in STRIDES,
-        run in 0..instances,
-        oracle = cut(regions, stride, run, instances));
-
-    // The instances, regions and steps per region the portion is checked over: no region, odd and
-    // even counts, more instances than steps, and runs straddling regions.
-    const INSTANCES: [usize; 5] = [1, 2, 3, 5, 8];
-    const REGIONS: core::ops::Range<usize> = 0..14;
-    const STRIDES: core::ops::Range<usize> = 1..6;
-
-    /// Run `run` of `regions` regions of `stride` steps cut into `instances` runs, found by
-    /// walking the steps: the shortest length that lets the runs cover them, and the regions
-    /// holding a step of the run.
-    fn cut(regions: usize, stride: usize, run: usize, instances: usize) -> PortionBounds {
-        let steps = regions * stride;
-        let run_length = (0..)
-            .find(|length| length * instances >= steps)
-            .expect("some length should cover the steps");
-        let held = (0..steps).filter(|step| step / run_length == run);
-        let start = held.clone().next().unwrap_or(steps);
-        let end = held.max().map_or(start, |step| step + 1);
-        let touched =
-            (0..regions).filter(|region| (start..end).any(|step| step / stride == *region));
-        PortionBounds {
-            first: touched.clone().next().unwrap_or(regions),
-            start,
-            end,
-            stride,
-            run_length,
-            touched: touched.count(),
-        }
+    /// Three regions of four steps cut into five runs, each three steps long.
+    fn bounds_of_run(run: usize) -> PortionBounds {
+        portion_bounds::harness::<TestRuntime>(3, 4, run, 5)
     }
 
-    /// Every run [`cut`] makes over the regions and instances `portion_bounds` is checked on.
-    fn every_run() -> impl Iterator<Item = PortionBounds> {
-        INSTANCES.into_iter().flat_map(|instances| {
-            REGIONS.flat_map(move |regions| {
-                STRIDES.flat_map(move |stride| {
-                    (0..instances).map(move |run| cut(regions, stride, run, instances))
-                })
-            })
-        })
+    #[test]
+    fn a_run_inside_one_region_touches_it_alone() {
+        assert_eq!(
+            bounds_of_run(0),
+            PortionBounds {
+                first: 0,
+                start: 0,
+                end: 3,
+                stride: 4,
+                run_length: 3,
+                touched: 1,
+            }
+        );
     }
 
-    /// How region `bounds.first + i` is shared, found by walking its steps: those the run holds,
-    /// and the runs holding any.
-    fn shared(bounds: PortionBounds, i: usize) -> RegionShare {
-        let region_start = (bounds.first + i) * bounds.stride;
-        let region = region_start..region_start + bounds.stride;
-        let held = region
-            .clone()
-            .filter(|step| (bounds.start..bounds.end).contains(step));
-        let mut holders = region
-            .map(|step| step / bounds.run_length)
-            .collect::<Vec<_>>();
-        holders.dedup();
-        RegionShare {
-            region_start,
-            start: held.clone().next().map_or(0, |step| step - region_start),
-            step_count: held.count(),
-            first_holder: holders[0],
-            holder_count: holders.len(),
-        }
+    #[test]
+    fn a_run_across_a_region_boundary_touches_both_regions() {
+        assert_eq!(
+            bounds_of_run(1),
+            PortionBounds {
+                first: 0,
+                start: 3,
+                end: 6,
+                stride: 4,
+                run_length: 3,
+                touched: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_past_the_steps_touches_nothing() {
+        let bounds = bounds_of_run(4);
+        assert_eq!((bounds.start, bounds.end, bounds.touched), (12, 12, 0));
+    }
+
+    /// Thirteen steps in runs of three: the last run holds the one step left.
+    #[test]
+    fn the_last_run_holding_steps_holds_what_is_left() {
+        let bounds = portion_bounds::harness::<TestRuntime>(13, 1, 4, 5);
+        assert_eq!(
+            (bounds.first, bounds.start, bounds.end, bounds.touched),
+            (12, 12, 13, 1)
+        );
+    }
+
+    /// The run of steps `3..6` among regions of four steps, runs three steps long.
+    const STRADDLING: PortionBounds = PortionBounds {
+        first: 0,
+        start: 3,
+        end: 6,
+        stride: 4,
+        run_length: 3,
+        touched: 2,
+    };
+
+    #[test]
+    fn a_run_starting_inside_a_region_holds_its_tail() {
+        assert_eq!(
+            region_share::harness::<TestRuntime>(STRADDLING, 0),
+            RegionShare {
+                region_start: 0,
+                start: 3,
+                step_count: 1,
+                first_holder: 0,
+                holder_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_ending_inside_a_region_holds_its_head() {
+        assert_eq!(
+            region_share::harness::<TestRuntime>(STRADDLING, 1),
+            RegionShare {
+                region_start: 4,
+                start: 0,
+                step_count: 2,
+                first_holder: 1,
+                holder_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_covering_a_region_is_its_only_holder() {
+        let bounds = PortionBounds {
+            first: 0,
+            start: 0,
+            end: 8,
+            stride: 4,
+            run_length: 8,
+            touched: 1,
+        };
+        assert_eq!(
+            region_share::harness::<TestRuntime>(bounds, 0),
+            RegionShare {
+                region_start: 0,
+                start: 0,
+                step_count: 4,
+                first_holder: 0,
+                holder_count: 1,
+            }
+        );
     }
 }

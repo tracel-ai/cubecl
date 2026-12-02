@@ -44,10 +44,6 @@
 //! A `#[comptime]` parameter is compiled into the kernel, so it may be of any
 //! type a kernel takes as comptime: a scalar, or a configuration like an enum.
 //!
-//! A function with no width generic whose runtime parameters and return are table
-//! rows also gets a `table`, generic over its scalars like the harness, which runs it
-//! on many inputs in one launch, as `check!` does over a whole domain: see `table.rs`.
-//!
 //! The harness is only compiled in tests unless another gate is given, with
 //! `harness(cfg(<predicate>))` or `harness(always)`. A function that isn't
 //! harnessable is reported whatever the gate.
@@ -60,7 +56,6 @@ use syn::{
     WherePredicate, parse_quote,
 };
 
-use super::table::TableGenerator;
 use crate::{
     parse::{
         harness::HarnessGate,
@@ -124,47 +119,6 @@ pub struct HarnessPlan {
     /// A value or a tuple of them, possibly nested, read back through its
     /// `HarnessOutput` impl.
     pub returns: Type,
-    /// Whether the function can run as a `table`: its runtime values and its
-    /// return are table rows.
-    pub tabulates: bool,
-}
-
-impl HarnessPlan {
-    /// Whether the function gets a `table`: it tabulates, has no width generic, and takes only
-    /// plain inputs or has the `table` flag.
-    fn has_table(&self, table: &Flag) -> bool {
-        let plain = self
-            .params
-            .iter()
-            .all(|(_, value)| matches!(value, HarnessValue::Comptime(_)) || value.is_plain());
-        let sized = self.generics.iter().any(|(_, bound)| bound == SIZE_BOUND);
-        self.tabulates && !sized && (table.is_present() || plain)
-    }
-}
-
-impl HarnessValue {
-    /// Whether the value is a scalar but an `isize`, or a tuple of them, which a table takes
-    /// without being asked.
-    fn is_plain(&self) -> bool {
-        match self {
-            HarnessValue::Scalar(_) | HarnessValue::Generic(_) => self.is_row(),
-            HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_plain),
-            _ => false,
-        }
-    }
-
-    /// Whether the value crosses a table as a row: a scalar but an `isize`, a cube type, or a
-    /// tuple of them.
-    fn is_row(&self) -> bool {
-        match self {
-            HarnessValue::Scalar(ty) => {
-                !matches!(ty, Type::Path(path) if path.path.is_ident("isize"))
-            }
-            HarnessValue::Cube(_) | HarnessValue::Generic(_) => true,
-            HarnessValue::Tuple(elems) => elems.iter().all(HarnessValue::is_row),
-            _ => false,
-        }
-    }
 }
 
 /// Whether a return type holds an `Array` or a `Vector`, whose length the
@@ -319,13 +273,13 @@ fn host_type(value: &HarnessValue) -> TokenStream {
 
 impl Launch {
     pub fn harness(&self) -> TokenStream {
-        let Some(gate) = self.args.harness_gate() else {
+        let Some(gate) = &self.args.harness else {
             return TokenStream::new();
         };
 
         match self.harness_plan() {
             Some(plan) => self
-                .harness_tokens(&plan, &gate)
+                .harness_tokens(&plan, gate)
                 .unwrap_or_else(|err| err.into_compile_error()),
             None => syn::Error::new_spanned(
                 &self.func.sig.name,
@@ -563,19 +517,10 @@ impl Launch {
             return None;
         }
 
-        let runtime = params
-            .iter()
-            .filter(|(_, value)| !matches!(value, HarnessValue::Comptime(_)))
-            .collect::<Vec<_>>();
-        let tabulates = !runtime.is_empty()
-            && runtime.iter().all(|(_, value)| value.is_row())
-            && classify_input(returns, &classify).is_some_and(|value| value.is_row());
-
         Some(HarnessPlan {
             generics,
             params,
             returns: returns.clone(),
-            tabulates,
         })
     }
 
@@ -744,11 +689,15 @@ impl Launch {
         };
         let probe = returns_array(ret);
         let kernel_args = KernelArgs {
+            launch: Flag::present(),
             create_dummy_kernel: match probe {
                 true => Flag::present(),
                 false => Flag::default(),
             },
-            ..self.args.generated_kernel()
+            debug_symbols: self.args.debug_symbols,
+            no_debug_symbols: self.args.no_debug_symbols,
+            src_file: self.args.src_file.clone(),
+            ..Default::default()
         };
         let kernel = Launch::from_item_fn(kernel, kernel_args)?;
 
@@ -863,7 +812,6 @@ impl Launch {
                     let __lens = {
                         let __out = <#ret as #harness_output>::alloc(
                             &__client,
-                            1,
                             &mut ::core::iter::repeat(1),
                             &mut #core::__private::vec::Vec::new(),
                         );
@@ -891,15 +839,9 @@ impl Launch {
              If the kernel fails to compile or run."
         );
 
-        let table = match plan.has_table(&self.args.table) {
-            true => TableGenerator::new(self, plan).generate(gate)?,
-            false => TokenStream::new(),
-        };
         let gate = gate.attr();
 
         Ok(quote! {
-            #table
-
             #gate
             #[doc(hidden)]
             pub mod __harness_call {
@@ -926,7 +868,6 @@ impl Launch {
                 let mut __handles = #core::__private::vec::Vec::new();
                 let __out = <#ret as #harness_output>::alloc(
                     &__client,
-                    1,
                     &mut __lens.iter().copied(),
                     &mut __handles,
                 );
@@ -943,8 +884,7 @@ impl Launch {
                     .read(__handles)
                     .unwrap_or_else(|err| panic!("harness for `{}` failed: {err}", #name_str))
                     .into_iter();
-                let __ret = <#ret as #harness_output>::read(&mut __bytes, 1, &mut __lens.iter().copied())
-                    .remove(0);
+                let __ret = <#ret as #harness_output>::read(&mut __bytes, &mut __lens.iter().copied());
                 #(#write_back)*
                 __ret
             }
@@ -1278,23 +1218,6 @@ mod tests {
         )
         .unwrap();
         assert!(launch.harness_plan().is_none());
-    }
-
-    #[test]
-    fn functions_without_columns_do_not_tabulate() {
-        let untabulated: Vec<ItemFn> = vec![
-            parse_quote! { fn f(#[comptime] c: u32) -> u32 { 0 } },
-            parse_quote! { fn f(x: &[u32]) -> u32 { 0 } },
-            parse_quote! { fn f<N: Size>(x: Vector<u32, N>) -> u32 { 0 } },
-            parse_quote! { fn f(x: u32) -> Array<u32> { 0 } },
-        ];
-        for item in untabulated {
-            let source = item.to_token_stream().to_string();
-            assert!(
-                !plan(item).unwrap().tabulates,
-                "`{source}` shouldn't tabulate"
-            );
-        }
     }
 
     // The harness kernel goes through the same expansion as the function, so

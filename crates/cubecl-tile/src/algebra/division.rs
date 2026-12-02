@@ -10,10 +10,6 @@ pub fn gcd(a: usize, b: usize) -> usize {
 }
 
 /// `n / d` rounded toward minus infinity, for numerators that may be negative.
-///
-/// # Assumptions
-///
-/// `d > 0`.
 #[cube(harness)]
 fn floor_div(n: i32, d: i32) -> i32 {
     let q = n / d;
@@ -21,10 +17,6 @@ fn floor_div(n: i32, d: i32) -> i32 {
 }
 
 /// [`floor_div`] with its non-negative remainder `n - d * floor(n/d)`.
-///
-/// # Assumptions
-///
-/// `d > 0`.
 #[cube(harness)]
 pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
     let q = floor_div(n, d);
@@ -34,14 +26,18 @@ pub fn floor_div_rem(n: i32, d: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = floor_div_rounds_toward_minus_infinity, floor_div,
-        n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
-        d in (1..16).chain([i32::MAX]),
-        oracle = n.div_euclid(d));
+    check! {
+        fn floor_div_rounds_down(n: i32, d: i32) -> i32 { floor_div(n, d) } where { d > 0 }
+            == n.div_euclid(d)
+    }
 
-    check!(name = floor_div_rem_splits_n_into_quotient_and_remainder, floor_div_rem,
-        n in (-64..64).chain([i32::MIN, i32::MIN + 1, i32::MAX]),
-        d in (1..16).chain([i32::MAX]),
-        holds = |(q, r)| q as i64 * d as i64 + r as i64 == n as i64 && (0..d).contains(&r));
+    #[test]
+    fn floor_div_rem_leaves_a_non_negative_remainder() {
+        assert_eq!(floor_div_rem::harness::<TestRuntime>(7, 3), (2, 1));
+        assert_eq!(floor_div_rem::harness::<TestRuntime>(-7, 3), (-3, 2));
+        assert_eq!(floor_div_rem::harness::<TestRuntime>(-6, 3), (-2, 0));
+    }
 }

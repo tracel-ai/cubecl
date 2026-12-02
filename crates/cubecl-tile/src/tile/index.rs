@@ -629,29 +629,18 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    check!(name = a_position_lands_among_the_positions_or_on_the_last, clamped_position,
-        at in (0..12).chain([u32::MAX]),
-        len in 0..12u32,
-        oracle = if at < len { at } else { len.saturating_sub(1) });
-
-    #[test]
-    fn a_run_starts_at_the_entry_one_stride_before_its_end() {
-        let run = run_entries::harness::<TestRuntime>(6, 3, 9);
-        assert_eq!(run, RunEntries { start: 3, end: 6 });
+    check! {
+        fn a_position_past_the_positions_lands_on_the_last(position: u32, positions: u32)
+            -> u32 { clamped_position(position, positions) }
+            == position.min(positions.saturating_sub(1))
     }
 
-    /// The first run has no entry before it; it reads the first entry, which the table then
-    /// ignores for a start of zero.
-    #[test]
-    fn the_first_run_starts_at_the_first_entry() {
-        let run = run_entries::harness::<TestRuntime>(0, 3, 9);
-        assert_eq!(run, RunEntries { start: 0, end: 0 });
-    }
-
-    #[test]
-    fn a_run_past_the_table_reads_its_last_entry() {
-        let run = run_entries::harness::<TestRuntime>(12, 3, 9);
-        assert_eq!(run, RunEntries { start: 8, end: 8 });
+    check! {
+        fn a_run_reads_entries_a_stride_apart_within_the_table
+            (place: u32, stride: u32, entries: u32)
+            -> (start: u32, end: u32) { run_entries(place, stride, entries) }
+            holds start == place.saturating_sub(stride).min(entries.saturating_sub(1))
+                && end == place.min(entries.saturating_sub(1))
     }
 
     const M: Dimension = Dimension(0);

@@ -1619,15 +1619,16 @@ fn zeroed_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    // The move and the phase split the numerator by the divisor; the span counts the multiples
-    // of the divisor the field reaches from the phase, the phase's own included.
-    check!(name = a_divided_axis_moves_by_the_quotient_and_keeps_the_remainder_as_its_phase,
-        divided_descent,
-        numerator in 0..24u32,
-        field in [0u32, 1, 4, 5, 9],
-        divisor in 1..7u32,
-        holds = |AxisDescent { moved, residue, span }| moved * divisor + residue == numerator
-            && residue < divisor
-            && span as usize == (0..=field + residue).filter(|at| at % divisor == 0).count());
+    check! {
+        fn a_divided_axis_splits_its_numerator_and_spans_its_field
+            (numerator: u32, field: u32, divisor: u32)
+            -> (moved: u32, residue: u32, span: u32) { divided_descent(numerator, field, divisor) }
+            where { divisor > 0 && field < 1 << 30 && divisor < 1 << 30 }
+            holds residue < divisor
+                && moved as u64 * divisor as u64 + residue as u64 == numerator as u64
+                && span as u64 == (residue as u64 + field as u64) / divisor as u64 + 1
+    }
 }

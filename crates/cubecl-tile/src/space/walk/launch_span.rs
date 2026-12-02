@@ -226,10 +226,6 @@ fn push_launch_apart(
 
 /// The tiles from `tile` on of a dimension of `extent` tiles, `stride` apart: none from a tile
 /// past the last.
-///
-/// # Assumptions
-///
-/// `stride` is positive, and `extent + stride - 1` fits a `u32`, the narrowest address.
 #[cube(harness)]
 fn tiles_from(tile: usize, extent: usize, stride: usize) -> usize {
     let first = tile.min_with(extent);
@@ -250,13 +246,15 @@ fn push_one_tile(counts: &mut Coords<usize>, scales: &mut Coords<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = tiles_from_counts_the_tiles_left_of_a_dimension, tiles_from,
-        stride in [1usize, 2, 3, 4, 5, 1024],
-        extent in (0..12).chain((0..3).map(|k| u32::MAX as usize - (stride - 1) - k)),
-        tile in (0..16)
-            .chain(extent.checked_sub(1))
-            .chain([extent, u32::MAX as usize]),
-        args(tile, extent, stride),
-        oracle = extent.saturating_sub(tile).div_ceil(stride));
+    check! {
+        fn tiles_from_counts_the_tiles_left_of_a_dimension(
+            stride: u32 = [1, 2, 3, 4, 5, 1024],
+            extent: u32 = (0..12).chain((0..3).map(|k| u32::MAX - stride - k)),
+            tile: u32 = (0..16).chain(extent.checked_sub(1)).chain([extent, u32::MAX])
+        ) -> u32 { tiles_from(tile as usize, extent as usize, stride as usize) as u32 }
+            == extent.saturating_sub(tile).div_ceil(stride)
+    }
 }

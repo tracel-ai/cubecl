@@ -59,6 +59,10 @@
 // `#[cube]` expands to `cubecl::` paths, which the language crate serves.
 extern crate cubecl_core as cubecl;
 
+#[cfg(test)]
+#[macro_use]
+mod check;
+
 pub(crate) mod algebra;
 mod comptime_only;
 pub mod dialect;

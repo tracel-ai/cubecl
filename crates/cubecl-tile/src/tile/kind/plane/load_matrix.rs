@@ -24,12 +24,7 @@ pub struct LdmatrixLane {
 }
 
 /// The row unit `unit` addresses of an `ldmatrix` reading `matrices` matrices: row `unit % 8` of
-/// matrix `unit / 8`, as PTX reads it from thread `unit`, wrapping onto the matrices where the
-/// plane has more units than they rows, whose addresses PTX does not read.
-///
-/// # Assumptions
-///
-/// `matrices` is 1, 2 or 4, the counts of `ldmatrix`.
+/// matrix `unit / 8`, wrapping onto the matrices where the plane has more units than they rows.
 #[cube(harness)]
 pub fn ldmatrix_lane(unit: u32, #[comptime] matrices: u32) -> LdmatrixLane {
     let row = unit % 8;
@@ -286,18 +281,12 @@ pub fn along_k(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    // The first check's oracle is the PTX ISA's `ldmatrix`: thread `l` addresses row `l % 8` of
-    // matrix `l / 8`.
-    check!(name = ldmatrix_lane_is_the_row_ptx_reads_for_its_unit, ldmatrix_lane,
-        comptime(matrices in [1u32, 2, 4]),
-        unit in 0..64u32,
-        requires = unit < 8 * matrices,
-        oracle = LdmatrixLane { matrix: unit / 8, row: unit % 8 });
-
-    check!(name = ldmatrix_lane_wraps_onto_the_matrices_past_the_plane, ldmatrix_lane,
-        comptime(matrices in [1u32, 2, 4]),
-        unit in 0..64u32,
-        requires = unit >= 8 * matrices,
-        holds = |lane| lane.matrix < matrices && lane.row == unit % 8);
+    check! {
+        fn a_unit_addresses_its_row_of_its_matrix[matrices: u32 = [1, 2, 4]](unit: u32 = 0..128)
+            -> (matrix: u32, row: u32) { ldmatrix_lane(unit, matrices) }
+            holds row < 8 && matrix < matrices && matrix * 8 + row == unit % (8 * matrices)
+    }
 }

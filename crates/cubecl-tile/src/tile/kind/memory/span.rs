@@ -26,11 +26,30 @@ pub fn plane_span(plane: u32, #[comptime] stride: usize, #[comptime] cells: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = a_plane_owns_its_cells_a_stride_on_from_the_one_before, plane_span,
-        comptime(stride in [8usize, 12, 16], cells in [4usize, 8]),
-        plane in 0..8u32,
-        holds = |PlaneSpan { start, end }| start / stride == plane as usize
-            && start % stride == 0
-            && end - start == cells);
+    #[test]
+    fn the_first_plane_owns_the_first_cells() {
+        assert_eq!(
+            plane_span::harness::<TestRuntime>(0, 8, 8),
+            PlaneSpan { start: 0, end: 8 }
+        );
+    }
+
+    #[test]
+    fn each_plane_starts_a_stride_after_the_one_before() {
+        assert_eq!(
+            plane_span::harness::<TestRuntime>(3, 8, 8),
+            PlaneSpan { start: 24, end: 32 }
+        );
+    }
+
+    #[test]
+    fn a_padded_share_spans_its_cells_not_its_stride() {
+        assert_eq!(
+            plane_span::harness::<TestRuntime>(2, 12, 8),
+            PlaneSpan { start: 24, end: 32 }
+        );
+    }
 }

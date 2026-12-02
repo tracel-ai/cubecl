@@ -513,12 +513,16 @@ fn scratch_line(line: usize, #[comptime] lines_per_row: usize) -> ScratchLine {
 #[cfg(test)]
 mod scratch_line_tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = a_line_is_its_row_and_place_among_rows_of_lines, scratch_line,
-        comptime(lines_per_row in [1usize, 4, 8]),
-        line in 0..40usize,
-        holds = |ScratchLine { row, in_row }| in_row < lines_per_row as u32
-            && row as usize * lines_per_row + in_row as usize == line);
+    check! {
+        fn a_line_lies_in_its_row_after_the_lines_before_it
+            [lines_per_row: usize = [1, 4, 6]](line: u32)
+            -> (row: u32, in_row: u32) { scratch_line(line as usize, lines_per_row) }
+            holds (in_row as usize) < lines_per_row
+                && row as u64 * lines_per_row as u64 + in_row as u64 == line as u64
+    }
 }
 
 #[cfg(test)]

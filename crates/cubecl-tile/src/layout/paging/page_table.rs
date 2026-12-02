@@ -501,10 +501,6 @@ fn last_index(count: u32) -> u32 {
 /// page's offset along the sequence axis, by `sequence_stride`, less the line's along the position
 /// axis, by `position_stride`. Wrapping where the line's offset passes the page's: a base is only
 /// ever added to the offset of a line at or past `line`.
-///
-/// # Assumptions
-///
-/// `page * sequence_stride` and `line * position_stride` fit a `u32`.
 #[cube(harness)]
 fn page_base(page: u32, line: u32, sequence_stride: u32, position_stride: u32) -> u32 {
     page.times(sequence_stride)
@@ -525,30 +521,36 @@ fn positions_past(coordinate: u32, #[comptime] unit: u32, start: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    check!(name = last_index_stops_at_zero, last_index,
-        count in (0..64u32).chain([u32::MAX]),
-        oracle = count.saturating_sub(1));
-
-    check!(name = page_base_wraps_back_to_its_page, page_base,
-        page in 0..8u32,
-        line in 0..40u32,
-        sequence_stride in [64u32, 1024],
-        position_stride in [1u32, 8, 64],
-        holds = |base| base.wrapping_add(line * position_stride) == page * sequence_stride);
-
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
     #[test]
     fn an_entry_lies_at_its_sequence_and_column_strides() {
+        assert_eq!(entry_at::harness::<TestRuntime>(0, 0, 16, 1), 0);
         assert_eq!(entry_at::harness::<TestRuntime>(3, 5, 16, 1), 53);
         assert_eq!(entry_at::harness::<TestRuntime>(3, 5, 1, 8), 43);
+    }
+
+    check! {
+        fn the_last_index_of_a_count_is_one_below_it_or_zero(count: u32)
+            -> u32 { last_index(count) } == count.saturating_sub(1)
+    }
+
+    check! {
+        fn a_page_base_moves_a_line_onto_its_page(
+            page: u32 = 0..8,
+            line: u32 = 0..40,
+            sequence_stride: u32 = [64, 1024],
+            position_stride: u32 = [1, 8, 64]
+        ) -> u32 {
+            page_base(page, line, sequence_stride, position_stride) + line * position_stride
+        } == page * sequence_stride
     }
 
     #[test]
     fn a_coordinate_lies_its_positions_past_the_start() {
         assert_eq!(positions_past::harness::<TestRuntime>(5, 4, 16), 4);
+        assert_eq!(positions_past::harness::<TestRuntime>(4, 4, 16), 0);
         assert_eq!(positions_past::harness::<TestRuntime>(20, 1, 16), 4);
     }
 }

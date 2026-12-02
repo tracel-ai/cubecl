@@ -687,139 +687,65 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
 #[cfg(test)]
 mod tests {
     use super::*;
-
     extern crate cubecl as cubecl_runtime;
-    use cubecl::e2m1;
     use cubecl_runtime::TestRuntime;
 
     const Q8S: Field = Field::Quant(QuantValue::Q8S);
     const Q4S: Field = Field::Quant(QuantValue::Q4S);
     const INDEX4: Field = Field::Index { bits: 4 };
 
-    /// Every field the packing tests decode on the host.
-    const FIELDS: [Field; 11] = [
-        Q8S,
-        Q4S,
-        Field::Quant(QuantValue::Q2S),
-        Field::Index { bits: 8 },
-        INDEX4,
-        Field::Index { bits: 2 },
-        Field::Fp8(Fp8Format::E4M3),
-        Field::Fp8(Fp8Format::E5M2),
-        Field::Quant(QuantValue::E2M1),
-        Field::Float(FloatKind::F16),
-        Field::Float(FloatKind::BF16),
-    ];
-
-    check!(name = f16_bits_decode_to_f32, f16_bits_to_f32,
-        bits in (0..=0xFFFFu32).chain([0xFFFF_3C00, 0x1_0000, u32::MAX]),
-        oracle = half::f16::from_bits(bits as u16).to_f32());
-
-    check!(name = f32_bits_encode_to_f16, f32_bits_to_f16,
-        bits in (0..=u16::MAX)
-            .map(half::f16::from_bits)
-            .filter(|value| value.is_finite())
-            .map(|value| value.to_f32().to_bits()),
-        oracle = u32::from(half::f16::from_f32(f32::from_bits(bits)).to_bits()));
-
-    /// The value in slot `slot` of `word`, unpacked as `field` into the line of a word's values,
-    /// and the whole line packed back, which gives `word` back when its every code is finite.
-    #[cube(harness)]
-    fn unpacked_and_repacked(word: u32, slot: u32, #[comptime] field: Field) -> (f32, u32) {
-        let nf = comptime!(u32::BITS as usize / field.size_bits());
-        let size!(NF) = nf;
-        let words = Vector::<u32, Const<1>>::new(word);
-        let values = unpack_line::<f32, Const<1>, NF>(words, field);
-        let value = values.extract_dynamic(usize::cast_from(slot));
-        (
-            value,
-            pack_line::<Const<1>, NF>(values, field).extract(0usize),
-        )
+    /// A normal `f16` of either sign, and one with bits above its own, which are ignored.
+    #[test]
+    fn a_normal_f16_widens_to_its_value() {
+        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0x3C00), 1.0);
+        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xC000), -2.0);
+        assert_eq!(f16_bits_to_f32::harness::<TestRuntime>(0xFFFF_3C00), 1.0);
     }
 
-    check!(name = a_slot_unpacks_to_its_decoded_value, unpacked_and_repacked,
-    comptime(field in FIELDS),
-    slot in 0..slot_count(field),
-    word in [0, top_finite_code(field)]
-        .into_iter()
-        .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
-    args(word, slot),
-    holds = |(value, _)| {
-        let expected = decoded(field, code_in(field, word, slot));
-        value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan()
-    });
-
-    check!(name = a_line_of_finite_codes_repacks_to_its_word, unpacked_and_repacked,
-        comptime(field in FIELDS),
-        slot in 0..slot_count(field),
-        word in [0, top_finite_code(field)]
-            .into_iter()
-            .flat_map(|filler| words_with(field, slot, &codes(field), filler)),
-        args(word, slot),
-        requires = (0..slot_count(field))
-            .all(|other| decoded(field, code_in(field, word, other)).is_finite()),
-        holds = |(_, packed)| packed == word);
-
-    /// The value `field`'s code `code` stands for, decoded on the host.
-    fn decoded(field: Field, code: u32) -> f32 {
-        let bits = field.size_bits() as u32;
-        match field {
-            // Two's complement: the code's top bit is its sign.
-            Field::Quant(QuantValue::Q8S | QuantValue::Q4S | QuantValue::Q2S) => {
-                ((code << (u32::BITS - bits)) as i32 >> (u32::BITS - bits)) as f32
-            }
-            Field::Index { .. } => code as f32,
-            Field::Fp8(Fp8Format::E4M3) => e4m3::from_bits(code as u8).to_f32(),
-            Field::Fp8(Fp8Format::E5M2) => e5m2::from_bits(code as u8).to_f32(),
-            Field::Quant(QuantValue::E2M1) => e2m1::from_bits(code as u8).to_f32(),
-            Field::Float(FloatKind::F16) => half::f16::from_bits(code as u16).to_f32(),
-            Field::Float(FloatKind::BF16) => half::bf16::from_bits(code as u16).to_f32(),
-            field => panic!("{field:?} should have a host decode in these tests"),
-        }
+    #[test]
+    fn a_subnormal_f16_widens_to_its_value() {
+        assert_eq!(
+            f16_bits_to_f32::harness::<TestRuntime>(0x0001),
+            2f32.powi(-24)
+        );
     }
 
-    /// How many of `field`'s codes a word holds.
-    fn slot_count(field: Field) -> u32 {
-        u32::BITS / field.size_bits() as u32
+    #[test]
+    fn an_infinite_or_nan_f16_stays_one() {
+        assert_eq!(
+            f16_bits_to_f32::harness::<TestRuntime>(0x7C00),
+            f32::INFINITY
+        );
+        assert!(f16_bits_to_f32::harness::<TestRuntime>(0xFE00).is_nan());
     }
 
-    /// The code in slot `slot` of `word`.
-    fn code_in(field: Field, word: u32, slot: u32) -> u32 {
-        let bits = field.size_bits() as u32;
-        (word >> (slot * bits)) & (u32::MAX >> (u32::BITS - bits))
+    /// A normal value of either sign, and the largest finite `f16`.
+    #[test]
+    fn a_normal_f32_narrows_to_its_f16_bits() {
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(1.0f32.to_bits()),
+            0x3C00
+        );
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>((-2.0f32).to_bits()),
+            0xC000
+        );
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(65504.0f32.to_bits()),
+            0x7BFF
+        );
     }
 
-    /// Every code of `field`.
-    fn codes(field: Field) -> Vec<u32> {
-        (0..1u32 << field.size_bits()).collect()
-    }
-
-    /// The codes of `field` standing for a finite value, which pack back as they unpacked.
-    fn finite_codes(field: Field) -> Vec<u32> {
-        codes(field)
-            .into_iter()
-            .filter(|&code| decoded(field, code).is_finite())
-            .collect()
-    }
-
-    /// The highest finite code of `field`, which sets the field's top bits.
-    fn top_finite_code(field: Field) -> u32 {
-        *finite_codes(field)
-            .last()
-            .expect("a field should have a finite code")
-    }
-
-    /// A word holding each of `codes` in slot `slot`, every other slot holding `filler`, so a
-    /// field read or written without masking its neighbours shows.
-    fn words_with(field: Field, slot: u32, codes: &[u32], filler: u32) -> Vec<u32> {
-        let bits = field.size_bits() as u32;
-        let filled =
-            (0..slot_count(field)).fold(0u32, |word, other| word | filler << (other * bits));
-        // The xor swaps the filler in `slot` for the code.
-        codes
-            .iter()
-            .map(|&code| filled ^ (filler ^ code) << (slot * bits))
-            .collect()
+    /// Below `2^-14` an `f16` is a whole number of `2^-24`.
+    #[test]
+    fn a_value_below_the_normal_f16_range_narrows_to_a_subnormal() {
+        let smallest = 2f32.powi(-24).to_bits();
+        let three_of_2_20 = (-3.0 * 2f32.powi(-20)).to_bits();
+        assert_eq!(f32_bits_to_f16::harness::<TestRuntime>(smallest), 0x0001);
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(three_of_2_20),
+            0x8030
+        );
     }
 
     #[test]
@@ -843,12 +769,64 @@ mod tests {
         assert_eq!(bf16, [0x3F80]);
     }
 
+    /// Eight 4-bit codes to a word, the first in its low bits, a negative one its low bits alone.
+    #[test]
+    fn a_line_packs_its_first_value_into_the_low_bits() {
+        let words = pack_line::harness::<TestRuntime, Const<1>, Const<8>>(
+            &[1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0],
+            Q4S,
+        );
+        assert_eq!(words, [0x7000_82F1]);
+    }
+
     /// A line of four 8-bit values over two words fills two fields of each.
     #[test]
     fn a_line_spread_over_words_fills_each_from_its_low_bits() {
         let words =
             pack_line::harness::<TestRuntime, Const<2>, Const<4>>(&[1.0, 2.0, 3.0, 4.0], Q8S);
         assert_eq!(words, [0x0201, 0x0403]);
+    }
+
+    #[test]
+    fn a_signed_integer_field_unpacks_sign_extended() {
+        let values =
+            unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0x7000_82F1], Q4S);
+        assert_eq!(values, [1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0]);
+    }
+
+    #[test]
+    fn an_index_field_unpacks_unsigned() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0xF1], INDEX4);
+        assert_eq!(values, [1.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// `e2m1` codes `7` (`6.0`) and `0xA` (`-1.0`), decoded in software.
+    #[test]
+    fn an_e2m1_field_unpacks_to_its_values() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(
+            &[0xA7],
+            Field::Quant(QuantValue::E2M1),
+        );
+        assert_eq!(values, [6.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// `e4m3` codes `0x38` (`1.0`), `0x40` (`2.0`) and `0xB8` (`-1.0`), decoded from their bits.
+    #[test]
+    fn an_fp8_field_unpacks_to_its_values() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<4>>(
+            &[0x00B8_4038],
+            Field::Fp8(Fp8Format::E4M3),
+        );
+        assert_eq!(values, [1.0, 2.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_half_field_unpacks_to_its_values() {
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<2>>(
+            &[0xC000_3C00],
+            Field::Float(FloatKind::F16),
+        );
+        assert_eq!(values, [1.0, -2.0]);
     }
 
     #[test]

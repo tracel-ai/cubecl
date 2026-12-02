@@ -1,7 +1,7 @@
-//! The values a cube function's `harness` and `table` cross between the host and the device, see
+//! The values a cube function's `harness` hands back to the host, see
 //! `cubecl-macros/src/generate/harness.rs`.
 
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use cubecl_common::bytes::Bytes;
 use cubecl_ir::ContextExt;
 use cubecl_runtime::{kernel::KernelDefinition, server::Handle};
@@ -10,64 +10,46 @@ use variadics_please::all_tuples;
 use crate::prelude::*;
 use crate::{self as cubecl};
 
-/// A value a harness kernel returns to the host, or a table kernel once per row, row `i` being
-/// the value for input `i`.
+/// A value a harness kernel can return to the host.
 ///
-/// Implemented for every scalar, for arrays and vectors of them, for `bool` and vectors of it,
-/// for `usize`, for tuples of them, and for structs with `#[derive(CubeHarness)]`. A truth comes
-/// back as a `u32`, an address as two `u32` words, low first, the high one zero on a device with
-/// a 32-bit address width.
+/// Implemented for every scalar, for arrays and vectors of them, for `bool`
+/// and vectors of it, for `usize`, for tuples of them, and for structs with
+/// `#[derive(CubeHarness)]`.
 ///
-/// An array's length and a vector's width are comptime, so they're only known once the kernel is
-/// expanded. A harness returning one expands its kernel once before allocating, and
-/// [`__expand_store`](Self::__expand_store) records each length on the way, which
-/// [`alloc`](Self::alloc) and [`read`](Self::read) take back in the same order. Values without an
-/// array or a vector ignore them.
-///
-/// # Assumptions
-///
-/// [`alloc`](Self::alloc) and [`read`](Self::read) are handed the lengths
-/// [`__expand_store`](Self::__expand_store) recorded, in store order, and `read` the bytes of the
-/// buffers `alloc` pushed, in that order. A value holding an array or a vector has one row.
-///
-/// # Guarantees
-///
-/// Row `i` that [`read`](Self::read) returns is the value
-/// [`__expand_store`](Self::__expand_store) stored at row `i`.
+/// An array's length and a vector's width are comptime, so they're only
+/// known once the kernel is expanded. A harness returning one expands its
+/// kernel once before allocating, and [`__expand_store`](Self::__expand_store)
+/// records each length on the way, which [`alloc`](Self::alloc) and
+/// [`read`](Self::read) take back in the same order. Values without an array
+/// or a vector ignore them.
 pub trait HarnessOutput: CubeType + Sized {
     /// The buffers a kernel stores the value into.
     type Out: LaunchArg;
 
-    /// The value the host gets back: `Self`, except for an array or a vector, which comes back as
-    /// a `Vec`.
+    /// The value the host gets back: `Self`, except for an array, which comes
+    /// back as a `Vec`.
     type Host;
 
-    /// Allocate the buffers for `rows` rows, pushing each one's handle in the order
-    /// [`read`](Self::read) takes them back.
+    /// Allocate the buffers, pushing each one's handle in the order [`read`](Self::read) takes
+    /// them back.
     fn alloc(
         client: &Client,
-        rows: usize,
         lens: &mut impl Iterator<Item = usize>,
         handles: &mut Vec<Handle>,
     ) -> <Self::Out as LaunchArg>::RuntimeArg;
 
+    /// Store the value into its buffers.
     fn __expand_store(
         scope: &Scope,
         out: &mut <Self::Out as CubeType>::ExpandType,
-        row: NativeExpand<usize>,
         value: Self::ExpandType,
     );
 
-    /// Rebuild the first `rows` rows from the bytes of their buffers.
-    ///
-    /// # Panics
-    ///
-    /// If a buffer runs out, or holds fewer than `rows` rows.
+    /// Rebuild the value from the bytes of its buffers.
     fn read(
         bytes: &mut impl Iterator<Item = Bytes>,
-        rows: usize,
         lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<Self::Host>;
+    ) -> Self::Host;
 }
 
 /// The lengths of the arrays a harness kernel returns, in store order, kept
@@ -83,14 +65,43 @@ pub fn __expand_store_output<T: HarnessOutput>(
     value: T::ExpandType,
 ) {
     scope.ctx_mut().set_aux_ty(HarnessLens::default());
-    let row = 0usize.into_expand(scope);
-    T::__expand_store(scope, out, row, value);
+    T::__expand_store(scope, out, value);
 }
 
 /// The lengths of the arrays an expanded harness kernel returns.
 #[doc(hidden)]
 pub fn __output_lens(definition: &KernelDefinition) -> Vec<usize> {
     definition.body.ctx().aux_ty::<HarnessLens>().0.clone()
+}
+
+#[cube]
+fn store_scalar<T: CubePrimitive>(out: &mut Box<[T]>, value: T) {
+    out[0] = value;
+}
+
+impl<T: CubePrimitive + CubeElement> HarnessOutput for T {
+    type Out = Box<[T]>;
+    type Host = T;
+
+    fn alloc(
+        client: &Client,
+        _lens: &mut impl Iterator<Item = usize>,
+        handles: &mut Vec<Handle>,
+    ) -> BufferArg {
+        let handle = client.empty(core::mem::size_of::<T>());
+        handles.push(handle.clone());
+        // SAFETY: the buffer holds exactly one element.
+        unsafe { BufferArg::from_raw_parts(handle, 1) }
+    }
+
+    fn __expand_store(scope: &Scope, out: &mut NativeExpand<Box<[T]>>, value: NativeExpand<T>) {
+        store_scalar::expand::<T>(scope, out, value);
+    }
+
+    fn read(bytes: &mut impl Iterator<Item = Bytes>, _lens: &mut impl Iterator<Item = usize>) -> T {
+        let bytes = bytes.next().expect("a harness buffer for every scalar");
+        T::from_bytes(&bytes)[0]
+    }
 }
 
 #[cube]
@@ -107,21 +118,21 @@ impl<T: CubePrimitive + CubeElement> HarnessOutput for Array<T> {
 
     fn alloc(
         client: &Client,
-        _rows: usize,
         lens: &mut impl Iterator<Item = usize>,
         handles: &mut Vec<Handle>,
     ) -> BufferArg {
-        let len = lens
-            .next()
-            .expect("every array should have a harness length");
+        let len = lens.next().expect("a harness length for every array");
         // A buffer can't be empty, so an empty array still gets an element.
-        alloc_column::<T>(client, len.max(1), handles)
+        let capacity = len.max(1);
+        let handle = client.empty(capacity * core::mem::size_of::<T>());
+        handles.push(handle.clone());
+        // SAFETY: the buffer holds exactly `capacity` elements.
+        unsafe { BufferArg::from_raw_parts(handle, capacity) }
     }
 
     fn __expand_store(
         scope: &Scope,
         out: &mut NativeExpand<Box<[T]>>,
-        _row: NativeExpand<usize>,
         value: NativeExpand<Array<T>>,
     ) {
         let len = Array::<T>::__expand_len(scope, &value);
@@ -131,58 +142,174 @@ impl<T: CubePrimitive + CubeElement> HarnessOutput for Array<T> {
 
     fn read(
         bytes: &mut impl Iterator<Item = Bytes>,
-        _rows: usize,
         lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<Vec<T>> {
-        let len = lens
-            .next()
-            .expect("every array should have a harness length");
-        vec![read_column(bytes, len)]
+    ) -> Vec<T> {
+        let bytes = bytes.next().expect("a harness buffer for every array");
+        let len = lens.next().expect("a harness length for every array");
+        T::from_bytes(&bytes)[..len].to_vec()
     }
 }
 
-/// A vector comes back as a `Vec` of its width, which, like an array's length, is only known once
-/// the kernel is expanded. Lane `i` is stored as row `i` of its element.
-impl<T: Scalar + HarnessOutput, N: Size> HarnessOutput for Vector<T, N> {
-    type Out = T::Out;
-    type Host = Vec<T::Host>;
+#[cube]
+fn store_vector<T: Scalar, N: Size>(out: &mut Box<[T]>, value: Vector<T, N>) {
+    #[unroll]
+    for i in 0..N::value() {
+        out[i] = value.extract(i);
+    }
+}
+
+/// A vector comes back as a `Vec` of its width, which, like an array's
+/// length, is only known once the kernel is expanded.
+impl<T: Scalar + CubeElement, N: Size> HarnessOutput for Vector<T, N> {
+    type Out = Box<[T]>;
+    type Host = Vec<T>;
 
     fn alloc(
         client: &Client,
-        _rows: usize,
         lens: &mut impl Iterator<Item = usize>,
         handles: &mut Vec<Handle>,
-    ) -> <T::Out as LaunchArg>::RuntimeArg {
-        let width = lens
-            .next()
-            .expect("every vector should have a harness width");
-        <T as HarnessOutput>::alloc(client, width, lens, handles)
+    ) -> BufferArg {
+        <Array<T> as HarnessOutput>::alloc(client, lens, handles)
     }
 
     fn __expand_store(
         scope: &Scope,
-        out: &mut <T::Out as CubeType>::ExpandType,
-        _row: NativeExpand<usize>,
+        out: &mut NativeExpand<Box<[T]>>,
         value: NativeExpand<Vector<T, N>>,
     ) {
         let width = N::__expand_value(scope);
         scope.ctx_mut().aux_ty_mut::<HarnessLens>().0.push(width);
-        for lane in 0..width {
-            let lane_value = value.clone().__expand_extract_method(scope, lane);
-            let row = lane.into_expand(scope);
-            <T as HarnessOutput>::__expand_store(scope, out, row, lane_value);
-        }
+        store_vector::expand::<T, N>(scope, out, value);
     }
 
     fn read(
         bytes: &mut impl Iterator<Item = Bytes>,
-        _rows: usize,
         lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<Vec<T::Host>> {
-        let width = lens
-            .next()
-            .expect("every vector should have a harness width");
-        vec![<T as HarnessOutput>::read(bytes, width, lens)]
+    ) -> Vec<T> {
+        <Array<T> as HarnessOutput>::read(bytes, lens)
+    }
+}
+
+#[cube]
+fn store_bool(out: &mut Box<[u32]>, value: bool) {
+    out[0] = u32::cast_from(value);
+}
+
+/// A truth has no buffer of its own: it is stored as a `u32`, one where it holds.
+impl HarnessOutput for bool {
+    type Out = Box<[u32]>;
+    type Host = bool;
+
+    fn alloc(
+        client: &Client,
+        lens: &mut impl Iterator<Item = usize>,
+        handles: &mut Vec<Handle>,
+    ) -> BufferArg {
+        <u32 as HarnessOutput>::alloc(client, lens, handles)
+    }
+
+    fn __expand_store(
+        scope: &Scope,
+        out: &mut NativeExpand<Box<[u32]>>,
+        value: NativeExpand<bool>,
+    ) {
+        store_bool::expand(scope, out, value);
+    }
+
+    fn read(
+        bytes: &mut impl Iterator<Item = Bytes>,
+        lens: &mut impl Iterator<Item = usize>,
+    ) -> bool {
+        <u32 as HarnessOutput>::read(bytes, lens) != 0
+    }
+}
+
+#[cube]
+fn store_bool_vector<N: Size>(out: &mut Box<[u32]>, value: Vector<bool, N>) {
+    #[unroll]
+    for i in 0..N::value() {
+        out[i] = u32::cast_from(value.extract(i));
+    }
+}
+
+/// A vector of truths comes back as a `Vec<bool>` of its width, each lane stored as a `u32`.
+impl<N: Size> HarnessOutput for Vector<bool, N> {
+    type Out = Box<[u32]>;
+    type Host = Vec<bool>;
+
+    fn alloc(
+        client: &Client,
+        lens: &mut impl Iterator<Item = usize>,
+        handles: &mut Vec<Handle>,
+    ) -> BufferArg {
+        <Array<u32> as HarnessOutput>::alloc(client, lens, handles)
+    }
+
+    fn __expand_store(
+        scope: &Scope,
+        out: &mut NativeExpand<Box<[u32]>>,
+        value: NativeExpand<Vector<bool, N>>,
+    ) {
+        let width = N::__expand_value(scope);
+        scope.ctx_mut().aux_ty_mut::<HarnessLens>().0.push(width);
+        store_bool_vector::expand::<N>(scope, out, value);
+    }
+
+    fn read(
+        bytes: &mut impl Iterator<Item = Bytes>,
+        lens: &mut impl Iterator<Item = usize>,
+    ) -> Vec<bool> {
+        <Array<u32> as HarnessOutput>::read(bytes, lens)
+            .into_iter()
+            .map(|lane| lane != 0)
+            .collect()
+    }
+}
+
+#[cube]
+fn store_address(out: &mut Box<[u32]>, value: usize, #[comptime] wide: bool) {
+    out[0] = u32::cast_from(value);
+    out[1] = 0;
+    if wide {
+        out[1] = u32::cast_from(value >> 32);
+    }
+}
+
+/// An address is as wide as the kernel's address type, which the host doesn't know when it
+/// reads the value back. It is stored as two `u32` words, low first, the high one zero for a
+/// 32-bit address type, so no device needs 64-bit integers to return one.
+impl HarnessOutput for usize {
+    type Out = Box<[u32]>;
+    type Host = usize;
+
+    fn alloc(
+        client: &Client,
+        _lens: &mut impl Iterator<Item = usize>,
+        handles: &mut Vec<Handle>,
+    ) -> BufferArg {
+        let handle = client.empty(2 * core::mem::size_of::<u32>());
+        handles.push(handle.clone());
+        // SAFETY: the buffer holds exactly two words.
+        unsafe { BufferArg::from_raw_parts(handle, 2) }
+    }
+
+    fn __expand_store(
+        scope: &Scope,
+        out: &mut NativeExpand<Box<[u32]>>,
+        value: NativeExpand<usize>,
+    ) {
+        let wide = scope.ctx().address_type() == AddressType::U64;
+        store_address::expand(scope, out, value, wide);
+    }
+
+    fn read(
+        bytes: &mut impl Iterator<Item = Bytes>,
+        _lens: &mut impl Iterator<Item = usize>,
+    ) -> usize {
+        let bytes = bytes.next().expect("a harness buffer for every address");
+        let words = u32::from_bytes(&bytes);
+        let value = u64::from(words[0]) | (u64::from(words[1]) << 32);
+        usize::try_from(value).expect("a returned address should fit the host's `usize`")
     }
 }
 
@@ -190,11 +317,6 @@ impl<T: Scalar + HarnessOutput, N: Size> HarnessOutput for Vector<T, N> {
 /// kernel can't launch as it is, such as one whose expand is a list of comptime length.
 ///
 /// Every struct with `#[derive(CubeHarness)]` crosses as itself.
-///
-/// # Assumptions
-///
-/// The launch argument [`carrier_arg`](Self::carrier_arg) returns fills the kernel parameter
-/// [`__expand_from_carrier`](Self::__expand_from_carrier) reads.
 ///
 /// # Guarantees
 ///
@@ -224,349 +346,49 @@ impl HarnessOutput for () {
 
     fn alloc(
         _client: &Client,
-        _rows: usize,
         _lens: &mut impl Iterator<Item = usize>,
         _handles: &mut Vec<Handle>,
     ) {
     }
 
-    fn __expand_store(_scope: &Scope, _out: &mut (), _row: NativeExpand<usize>, _value: ()) {}
+    fn __expand_store(_scope: &Scope, _out: &mut (), _value: ()) {}
 
-    fn read(
-        _bytes: &mut impl Iterator<Item = Bytes>,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<()> {
-        vec![(); rows]
-    }
+    fn read(_bytes: &mut impl Iterator<Item = Bytes>, _lens: &mut impl Iterator<Item = usize>) {}
 }
 
-/// A value a table kernel takes once per row, row `i` being input `i`: a scalar, a truth, an
-/// address, a struct with `#[derive(CubeHarness)]`, or a tuple of them, stored as one buffer of
-/// rows per scalar, with truths and addresses encoded as [`HarnessOutput`] does.
-///
-/// It is not a [`HarnessInput`]: that carries one value as a launch argument, this a column of
-/// rows, which a carrier of comptime length such as `Coords` cannot be.
-///
-/// # Assumptions
-///
-/// Every address taken in fits the device's address width.
-///
-/// # Guarantees
-///
-/// Row `i` that [`__expand_load_row`](Self::__expand_load_row) loads from the columns
-/// [`upload`](Self::upload) made of `rows` is `rows[i]`.
-pub trait TableInput: CubeType + Sized {
-    /// The buffers holding every row.
-    type Columns: LaunchArg;
-
-    /// The value the host passes for one row.
-    type Host: Clone;
-
-    /// Upload `rows` as columns a kernel loads them from.
-    fn upload(client: &Client, rows: &[Self::Host]) -> <Self::Columns as LaunchArg>::RuntimeArg;
-
-    fn __expand_load_row(
-        scope: &Scope,
-        columns: &<Self::Columns as CubeType>::ExpandType,
-        row: NativeExpand<usize>,
-    ) -> Self::ExpandType;
-}
-
-fn upload_column<T: CubeElement>(client: &Client, words: &[T]) -> BufferArg {
-    let handle = client.create_from_slice(T::as_bytes(words));
-    // SAFETY: the buffer was created from exactly `words.len()` elements.
-    unsafe { BufferArg::from_raw_parts(handle, words.len()) }
-}
-
-/// An empty column of `len` elements, its handle pushed to `handles`.
-fn alloc_column<T: CubeElement>(
-    client: &Client,
-    len: usize,
-    handles: &mut Vec<Handle>,
-) -> BufferArg {
-    let handle = client.empty(len * core::mem::size_of::<T>());
-    handles.push(handle.clone());
-    // SAFETY: the buffer holds exactly `len` elements.
-    unsafe { BufferArg::from_raw_parts(handle, len) }
-}
-
-/// The first `len` elements of the next column.
-fn read_column<T: CubeElement>(bytes: &mut impl Iterator<Item = Bytes>, len: usize) -> Vec<T> {
-    let bytes = bytes.next().expect("every scalar should have a buffer");
-    T::from_bytes(&bytes)[..len].to_vec()
-}
-
-#[cube]
-fn load_row<T: CubePrimitive>(columns: &Box<[T]>, row: usize) -> T {
-    columns[row]
-}
-
-#[cube]
-fn store_row<T: CubePrimitive>(columns: &mut Box<[T]>, row: usize, value: T) {
-    columns[row] = value;
-}
-
-impl<T: CubePrimitive + CubeElement> TableInput for T {
-    type Columns = Box<[T]>;
-    type Host = T;
-
-    fn upload(client: &Client, rows: &[T]) -> BufferArg {
-        upload_column(client, rows)
-    }
-
-    fn __expand_load_row(
-        scope: &Scope,
-        columns: &NativeExpand<Box<[T]>>,
-        row: NativeExpand<usize>,
-    ) -> NativeExpand<T> {
-        load_row::expand::<T>(scope, columns, row)
-    }
-}
-
-impl<T: CubePrimitive + CubeElement> HarnessOutput for T {
-    type Out = Box<[T]>;
-    type Host = T;
-
-    fn alloc(
-        client: &Client,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-        handles: &mut Vec<Handle>,
-    ) -> BufferArg {
-        alloc_column::<T>(client, rows, handles)
-    }
-
-    fn __expand_store(
-        scope: &Scope,
-        out: &mut NativeExpand<Box<[T]>>,
-        row: NativeExpand<usize>,
-        value: NativeExpand<T>,
-    ) {
-        store_row::expand::<T>(scope, out, row, value);
-    }
-
-    fn read(
-        bytes: &mut impl Iterator<Item = Bytes>,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<T> {
-        read_column(bytes, rows)
-    }
-}
-
-#[cube]
-fn load_truth(columns: &Box<[u32]>, row: usize) -> bool {
-    columns[row] != 0u32
-}
-
-#[cube]
-fn store_truth(columns: &mut Box<[u32]>, row: usize, value: bool) {
-    columns[row] = u32::cast_from(value);
-}
-
-impl TableInput for bool {
-    type Columns = Box<[u32]>;
-    type Host = bool;
-
-    fn upload(client: &Client, rows: &[bool]) -> BufferArg {
-        let words = rows
-            .iter()
-            .map(|&truth| u32::from(truth))
-            .collect::<Vec<_>>();
-        upload_column(client, &words)
-    }
-
-    fn __expand_load_row(
-        scope: &Scope,
-        columns: &NativeExpand<Box<[u32]>>,
-        row: NativeExpand<usize>,
-    ) -> NativeExpand<bool> {
-        load_truth::expand(scope, columns, row)
-    }
-}
-
-impl HarnessOutput for bool {
-    type Out = Box<[u32]>;
-    type Host = bool;
-
-    fn alloc(
-        client: &Client,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-        handles: &mut Vec<Handle>,
-    ) -> BufferArg {
-        alloc_column::<u32>(client, rows, handles)
-    }
-
-    fn __expand_store(
-        scope: &Scope,
-        out: &mut NativeExpand<Box<[u32]>>,
-        row: NativeExpand<usize>,
-        value: NativeExpand<bool>,
-    ) {
-        store_truth::expand(scope, out, row, value);
-    }
-
-    fn read(
-        bytes: &mut impl Iterator<Item = Bytes>,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<bool> {
-        read_column::<u32>(bytes, rows)
-            .into_iter()
-            .map(|word| word != 0)
-            .collect()
-    }
-}
-
-#[cube]
-fn load_address(columns: &Box<[u32]>, row: usize, #[comptime] wide: bool) -> usize {
-    let mut address = usize::cast_from(columns[2 * row]);
-    if wide {
-        address += usize::cast_from(columns[2 * row + 1]) << 32;
-    }
-    address
-}
-
-#[cube]
-fn store_address(columns: &mut Box<[u32]>, row: usize, value: usize, #[comptime] wide: bool) {
-    columns[2 * row] = u32::cast_from(value);
-    columns[2 * row + 1] = if wide {
-        u32::cast_from(value >> 32)
-    } else {
-        u32::from_int(0)
-    };
-}
-
-/// Whether the kernel's addresses are 64 bits wide, with a high word to read and write.
-fn wide_addresses(scope: &Scope) -> bool {
-    scope.ctx().address_type() == AddressType::U64
-}
-
-impl TableInput for usize {
-    type Columns = Box<[u32]>;
-    type Host = usize;
-
-    fn upload(client: &Client, rows: &[usize]) -> BufferArg {
-        let words = rows
-            .iter()
-            .flat_map(|&address| {
-                let address = address as u64;
-                [address as u32, (address >> 32) as u32]
-            })
-            .collect::<Vec<_>>();
-        upload_column(client, &words)
-    }
-
-    fn __expand_load_row(
-        scope: &Scope,
-        columns: &NativeExpand<Box<[u32]>>,
-        row: NativeExpand<usize>,
-    ) -> NativeExpand<usize> {
-        load_address::expand(scope, columns, row, wide_addresses(scope))
-    }
-}
-
-impl HarnessOutput for usize {
-    type Out = Box<[u32]>;
-    type Host = usize;
-
-    fn alloc(
-        client: &Client,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-        handles: &mut Vec<Handle>,
-    ) -> BufferArg {
-        alloc_column::<u32>(client, 2 * rows, handles)
-    }
-
-    fn __expand_store(
-        scope: &Scope,
-        out: &mut NativeExpand<Box<[u32]>>,
-        row: NativeExpand<usize>,
-        value: NativeExpand<usize>,
-    ) {
-        store_address::expand(scope, out, row, value, wide_addresses(scope));
-    }
-
-    fn read(
-        bytes: &mut impl Iterator<Item = Bytes>,
-        rows: usize,
-        _lens: &mut impl Iterator<Item = usize>,
-    ) -> Vec<usize> {
-        read_column::<u32>(bytes, 2 * rows)
-            .chunks(2)
-            .map(|words| {
-                let address = u64::from(words[0]) | (u64::from(words[1]) << 32);
-                usize::try_from(address).expect("a returned address should fit the host's `usize`")
-            })
-            .collect()
-    }
-}
-
-macro_rules! tuple_impls {
-    ($(($T:ident, $t:ident, $v:ident)),*) => {
+macro_rules! harness_tuple {
+    ($(($T:ident, $t:ident)),*) => {
         impl<$($T: HarnessOutput),*> HarnessOutput for ($($T,)*) {
             type Out = ($($T::Out,)*);
             type Host = ($($T::Host,)*);
 
             fn alloc(
                 client: &Client,
-                rows: usize,
                 lens: &mut impl Iterator<Item = usize>,
                 handles: &mut Vec<Handle>,
             ) -> <Self::Out as LaunchArg>::RuntimeArg {
-                ($($T::alloc(client, rows, lens, handles),)*)
+                ($($T::alloc(client, lens, handles),)*)
             }
 
+            #[allow(non_snake_case)]
             fn __expand_store(
                 scope: &Scope,
                 out: &mut <Self::Out as CubeType>::ExpandType,
-                row: NativeExpand<usize>,
                 value: Self::ExpandType,
             ) {
-                let ($($t,)*) = out;
-                let ($($v,)*) = value;
-                $(<$T as HarnessOutput>::__expand_store(scope, $t, row.clone(), $v);)*
+                let ($($T,)*) = out;
+                let ($($t,)*) = value;
+                $(<$T as HarnessOutput>::__expand_store(scope, $T, $t);)*
             }
 
             fn read(
                 bytes: &mut impl Iterator<Item = Bytes>,
-                rows: usize,
                 lens: &mut impl Iterator<Item = usize>,
-            ) -> Vec<Self::Host> {
-                $(let mut $t = $T::read(bytes, rows, lens).into_iter();)*
-                (0..rows).map(|_| ($($t.next().expect("every column should hold a value for every row"),)*)).collect()
-            }
-        }
-
-        impl<$($T: TableInput),*> TableInput for ($($T,)*) {
-            type Columns = ($($T::Columns,)*);
-            type Host = ($($T::Host,)*);
-
-            fn upload(
-                client: &Client,
-                rows: &[Self::Host],
-            ) -> <Self::Columns as LaunchArg>::RuntimeArg {
-                $(let mut $t = Vec::with_capacity(rows.len());)*
-                for row in rows {
-                    let ($($v,)*) = row.clone();
-                    $($t.push($v);)*
-                }
-                ($($T::upload(client, &$t),)*)
-            }
-
-            fn __expand_load_row(
-                scope: &Scope,
-                columns: &<Self::Columns as CubeType>::ExpandType,
-                row: NativeExpand<usize>,
-            ) -> Self::ExpandType {
-                let ($($t,)*) = columns;
-                ($(<$T as TableInput>::__expand_load_row(scope, $t, row.clone()),)*)
+            ) -> Self::Host {
+                ($($T::read(bytes, lens),)*)
             }
         }
     };
 }
 
-all_tuples!(tuple_impls, 1, 12, T, t, v);
+all_tuples!(harness_tuple, 1, 12, T, t);

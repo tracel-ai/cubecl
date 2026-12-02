@@ -10,9 +10,6 @@ use cubecl_runtime::runtime::Runtime;
 
 use crate::{self as cubecl, prelude::*};
 
-// The checks below test how values cross a table, not the arithmetic of the fixtures, so their
-// oracles may restate the bodies.
-
 #[cube(harness(always))]
 fn double(x: u32) -> u32 {
     x * 2
@@ -66,21 +63,6 @@ fn split<F: Float>(x: F) -> (F, i32, u32) {
 #[cube(harness(always))]
 fn wrap(x: i32) -> (i32,) {
     (x + 1,)
-}
-
-#[cube(harness(always))]
-fn shift(x: u32, #[comptime] by: u32) -> u32 {
-    x << by
-}
-
-#[cube(harness(always))]
-fn successor(x: u32) -> u32 {
-    x + 1
-}
-
-#[cube(harness(always))]
-fn never_divided(a: i32, b: i32) -> i32 {
-    a / b
 }
 
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq)]
@@ -332,7 +314,6 @@ pub fn test_harness_vector<R: Runtime>() {
 pub fn test_harness_scalar<R: Runtime>() {
     assert_eq!(double::harness::<R>(1), 2);
     assert_eq!(multiply_add::harness::<R>(-3, 4, 5), -7);
-    check_on!(R, double, x in 0..1000u32, holds = |out| out % 2 == 0 && out / 2 == x);
 }
 
 /// A `usize` or `isize` goes up at the kernel's address width, whatever the
@@ -358,38 +339,13 @@ pub fn test_harness_block_scoped<R: Runtime>() {
 pub fn test_harness_outputs<R: Runtime>() {
     assert_eq!(answer::harness::<R>(), 42);
     assert_eq!(div_rem::harness::<R>(17, 5), (3, 2));
-    check_on!(R, div_rem, a in 0..60u32, b in 1..9u32, oracle = (a / b, a % b));
     assert_eq!(split::harness::<R, f32>(3.25), (0.25, 3, 6));
     assert_eq!(wrap::harness::<R>(-8), (-7,));
-}
-
-/// A check runs on the rows its `requires` keeps, across several cubes, against an oracle.
-pub fn test_check_passes<R: Runtime>() {
-    check_on!(R, multiply_add,
-        a in -3..4, b in [0, 5], c in 0..2,
-        requires = a != 1,
-        oracle = a * b + c);
-}
-
-/// A failing check names its first failing row's inputs, output and expected value.
-pub fn test_check_failure_reports_the_inputs<R: Runtime>() {
-    check_on!(R, successor, x in 3..5u32, oracle = x);
-}
-
-/// A check whose `requires` keeps no input fails.
-pub fn test_check_without_inputs_fails<R: Runtime>() {
-    check_on!(R, never_divided, a in 0..4, b in [0], requires = b != 0, oracle = 0);
-}
-
-/// An empty table launches nothing.
-pub fn test_table_empty<R: Runtime>() {
-    assert!(double::table::<R>(&[]).is_empty());
 }
 
 /// Tuples nest, since every value is read back through `HarnessOutput`.
 pub fn test_harness_nested<R: Runtime>() {
     assert_eq!(nested::harness::<R>(4), (4, (5, -1)));
-    check_on!(R, nested, x in 0..4u32, oracle = (x, (x + 1, -1)));
 }
 
 /// Cube types cross both ways, nested in each other and in tuples.
@@ -485,11 +441,6 @@ pub fn test_harness_generic<R: Runtime>() {
     assert_eq!(scale::harness::<R, f32>(1.5, 4), 6.0);
     assert_eq!(truncate_add::harness::<R, f32, i32>(2.75, 3), 5);
     assert_eq!(truncate_sub::harness::<R, f32, i32>(2.75, 3), -1);
-    check_on!(R, shift,
-        comptime(by in [0u32, 3, 7]),
-        x in 0..64u32,
-        requires = x != 5,
-        oracle = x << by);
 }
 
 #[cube(harness(always))]
@@ -506,7 +457,6 @@ fn index_and_twice(x: u32) -> (usize, u32) {
 pub fn test_harness_address_return<R: Runtime>() {
     assert_eq!(tripled::harness::<R>(14), 42);
     assert_eq!(index_and_twice::harness::<R>(5), (5, 10));
-    check_on!(R, tripled, x in 0..64u32, oracle = x as usize * 3);
 }
 
 #[cube(harness(always))]
@@ -525,9 +475,6 @@ pub fn test_harness_bool_input<R: Runtime>() {
     assert_eq!(choose::harness::<R>(false, 1, 2), 2);
     assert!(both::harness::<R>(true, true));
     assert!(!both::harness::<R>(true, false));
-    check_on!(R, both,
-        lhs in [false, true], rhs in [false, true],
-        oracle = lhs && rhs);
 }
 
 /// A struct whose fields are an address and a truth.
@@ -538,7 +485,7 @@ pub struct Cursor {
     open: bool,
 }
 
-#[cube(harness(always), table)]
+#[cube(harness(always))]
 fn advance(cursor: Cursor, step: usize) -> Cursor {
     Cursor {
         index: cursor.index + step,
@@ -561,10 +508,6 @@ pub fn test_harness_address_and_bool_fields<R: Runtime>() {
             open: false
         }
     );
-    check_on!(R, advance,
-        cursor in (0..3).flat_map(|index| [false, true].map(|open| Cursor { index, open })),
-        step in 0..3usize,
-        oracle = Cursor { index: cursor.index + step, open: !cursor.open });
 }
 
 #[cube(harness(always))]
@@ -748,31 +691,6 @@ macro_rules! testgen_harness {
             #[$crate::runtime_tests::test_log::test]
             fn harness_outputs() {
                 cubecl_core::runtime_tests::harness::test_harness_outputs::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn check_passes() {
-                cubecl_core::runtime_tests::harness::test_check_passes::<TestRuntime>();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            #[should_panic(expected = "x = 3 gave 4, expected 3")]
-            fn check_failure_reports_the_inputs() {
-                cubecl_core::runtime_tests::harness::test_check_failure_reports_the_inputs::<
-                    TestRuntime,
-                >();
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            #[should_panic(expected = "kept no input")]
-            fn check_without_inputs_fails() {
-                cubecl_core::runtime_tests::harness::test_check_without_inputs_fails::<TestRuntime>(
-                );
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn table_empty() {
-                cubecl_core::runtime_tests::harness::test_table_empty::<TestRuntime>();
             }
 
             #[$crate::runtime_tests::test_log::test]

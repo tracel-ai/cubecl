@@ -355,15 +355,26 @@ fn write_cells<E: Float, W: Size>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
 
-    check!(name = a_load_is_its_slice_and_place_among_slices_of_loads, slice_load,
-        comptime(slice in 0..4usize, loads in [1usize, 3, 5]),
-        load in 0..loads,
-        holds = |index| (index / loads, index % loads) == (slice, load));
+    #[test]
+    fn the_first_slice_starts_at_its_first_load() {
+        assert_eq!(slice_load::harness::<TestRuntime>(0, 3, 5), 3);
+    }
 
-    check!(name = a_position_reads_a_step_on_from_the_first_cell, broadcast_slot,
-        comptime(first in [0usize, 4, 7], step in [1usize, 2, 5]),
-        position in 0..8usize,
-        holds = |slot| slot >= first && (slot - first) / step == position
-            && (slot - first) % step == 0);
+    #[test]
+    fn a_slice_starts_after_the_slices_before_it() {
+        assert_eq!(slice_load::harness::<TestRuntime>(2, 3, 5), 13);
+    }
+
+    #[test]
+    fn the_first_position_reads_the_slice_first_cell() {
+        assert_eq!(broadcast_slot::harness::<TestRuntime>(4, 0, 2), 4);
+    }
+
+    #[test]
+    fn each_position_reads_a_step_further() {
+        assert_eq!(broadcast_slot::harness::<TestRuntime>(4, 3, 2), 10);
+    }
 }

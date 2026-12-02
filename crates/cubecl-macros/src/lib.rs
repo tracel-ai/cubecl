@@ -58,16 +58,6 @@ mod statement;
 ///     evaluated in the crate using the macro, so `feature = "..."` names one of its features.
 ///   * `harness(always)` - ungated
 ///
-///   A function without width generics whose runtime parameters and return are scalars (`bool` and
-///   `usize` included, not `isize`), or tuples of them also gets
-///   `f::table::<R, Scalars..>(comptime.., &inputs)`, which runs the function once per input in one launch,
-///   assumes every `usize` input fits the device's address width and the function reads no unit
-///   or cube position and calls no plane operation, and guarantees result `i` is the function's
-///   on input `i`. The runtime parameters cross as a tuple, even of one. The
-///   `check!` macro runs it over whole domains.
-/// * `table` - implies `harness`, and generates the `table` for a function with a struct input
-///   deriving `CubeHarness`, which only a table asked for gets.
-///
 /// # Trait arguments
 /// * `expand_base_traits` - base traits for the expanded "second half" of a trait with methods.
 ///
@@ -106,7 +96,7 @@ fn cube_impl(args: TokenStream, input: TokenStream) -> syn::Result<TokenStream> 
     let mut item: Item = syn::parse(input)?;
     let args: KernelArgs = from_tokens(args.into())?;
 
-    if args.harness_gate().is_some() && !matches!(item, Item::Fn(_)) {
+    if args.harness.is_some() && !matches!(item, Item::Fn(_)) {
         return Err(syn::Error::new_spanned(
             item,
             "`harness` is only supported on functions",
@@ -192,10 +182,9 @@ pub fn module_derive_cube_type(input: TokenStream) -> TokenStream {
 
 /// Derive macro to let a cube type cross between the host and a cube
 /// function's `harness`, as an input or an output. The type must also derive
-/// `CubeType`, `CubeLaunch` and `Clone`. Its fields may be scalars, `bool` and
-/// `usize` included, and other cube types deriving `CubeHarness`. As an input it
-/// is its own `HarnessInput` carrier. With 1 to 12 fields it is also a
-/// `TableInput`, so `check!` can take it.
+/// `CubeType` and `CubeLaunch`. Its fields may be scalars, `bool` and `usize`
+/// included, and other cube types deriving `CubeHarness`. As an input it is its
+/// own `HarnessInput` carrier.
 ///
 /// Its impls are gated like a harness, by `cfg(test)` unless another gate is
 /// given with `#[cube(harness(cfg(<predicate>)))]` or `#[cube(harness(always))]`.

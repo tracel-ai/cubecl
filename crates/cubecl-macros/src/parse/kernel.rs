@@ -34,8 +34,6 @@ pub(crate) struct KernelArgs {
     pub expand_only: Flag,
     /// Generate a harness, gated by `cfg(test)` unless another gate is given.
     pub harness: Option<HarnessGate>,
-    /// Generate a `table` for a harness with a cube type input, implying a harness.
-    pub table: Flag,
     pub cluster_dim: Option<Expr>,
     pub src_file: Option<LitStr>,
     /// Base traits for a split expand trait
@@ -69,26 +67,6 @@ pub fn from_tokens<T: FromMeta>(tokens: TokenStream) -> syn::Result<T> {
 impl KernelArgs {
     pub fn is_launch(&self) -> bool {
         self.launch.is_present() || self.launch_unchecked.is_present()
-    }
-
-    /// The gate of the function's harness: the one `harness` names, or the
-    /// default one a `table` implies.
-    pub fn harness_gate(&self) -> Option<HarnessGate> {
-        self.harness
-            .clone()
-            .or_else(|| self.table.is_present().then(HarnessGate::default))
-    }
-
-    /// The arguments of a kernel generated beside this one, to launch it: the
-    /// same debug settings, launchable.
-    pub fn generated_kernel(&self) -> KernelArgs {
-        KernelArgs {
-            launch: Flag::present(),
-            debug_symbols: self.debug_symbols,
-            no_debug_symbols: self.no_debug_symbols,
-            src_file: self.src_file.clone(),
-            ..Default::default()
-        }
     }
 
     /// Whether the expansion records source locations. The kernel settings decide at run time
