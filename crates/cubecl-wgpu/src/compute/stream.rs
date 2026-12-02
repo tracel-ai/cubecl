@@ -82,7 +82,7 @@ impl Timings {
 #[derive(Debug)]
 pub struct WgpuStream {
     /// The memory every buffer a user allocates lives in.
-    pub memory: MemoryManagement<WgpuStorage>,
+    pub(crate) memory: MemoryManagement<WgpuStorage>,
     /// The memories the stream keeps for its own reads and launches.
     pub auxiliary: AuxiliaryMemory,
     pub device: wgpu::Device,
@@ -251,6 +251,14 @@ impl WgpuStream {
             info_cache: MetadataInfoCache::new(MetadataCachePolicy::new(512, 2048)),
             capturing: StreamCapture::new(captures),
             recording: GraphRecording::default(),
+        }
+    }
+
+    /// Lets wgpu destroy the buffers whose submissions finished, which is when a host import
+    /// lets go of its memory.
+    pub(crate) fn release_finished(&self) {
+        if let Err(err) = self.device.poll(wgpu::PollType::Poll) {
+            log::warn!("wgpu: poll to release finished buffers failed ({err})");
         }
     }
 

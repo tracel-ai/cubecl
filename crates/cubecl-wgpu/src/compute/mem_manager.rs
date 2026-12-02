@@ -18,6 +18,12 @@ use wgpu::BufferUsages;
 const STAGING: &str = "Staging CPU Memory";
 const UNIFORMS: &str = "Uniform GPU Memory";
 
+/// The usages of every buffer the main memory allocates.
+pub const MAIN_STORAGE_USAGES: BufferUsages = BufferUsages::STORAGE
+    .union(BufferUsages::COPY_SRC)
+    .union(BufferUsages::COPY_DST)
+    .union(BufferUsages::INDIRECT);
+
 /// The memory every buffer a user allocates lives in, laid out as `config`
 /// says.
 pub(crate) fn main_memory(
@@ -28,14 +34,8 @@ pub(crate) fn main_memory(
     use_vulkan_compiler: bool,
 ) -> MemoryManagement<WgpuStorage> {
     MemoryManagement::from_configuration(
-        WgpuStorage::new(
-            device.clone(),
-            BufferUsages::STORAGE
-                | BufferUsages::COPY_SRC
-                | BufferUsages::COPY_DST
-                | BufferUsages::INDIRECT,
-            use_vulkan_compiler,
-        ),
+        WgpuStorage::new(device.clone(), MAIN_STORAGE_USAGES, use_vulkan_compiler)
+            .with_host_import(),
         properties,
         config,
         logger,

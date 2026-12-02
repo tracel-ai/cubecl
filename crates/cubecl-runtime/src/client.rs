@@ -575,6 +575,12 @@ impl Client {
     }
 
     /// Given a resource handle, returns the storage resource.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for a handle the device may not write, such as read-only
+    /// [imported](Self::import_host_memory) host memory: whoever holds the raw resource could
+    /// write it.
     pub fn get_resource<S: ServerStorage>(
         &self,
         handle: Handle,
@@ -945,11 +951,6 @@ impl Client {
     /// [`HOST_MEMORY_ALIGNMENT_BYTES`](crate::storage::HOST_MEMORY_ALIGNMENT_BYTES). On a host
     /// with several sockets, a device reading memory of the other socket crosses the link between
     /// them: one memory per socket, each device importing the nearest, avoids it.
-    ///
-    /// # Assumptions
-    ///
-    /// No [resource](Self::get_resource) of the handle outlives its device's service, which lets go
-    /// of the import as it closes.
     ///
     /// # Guarantees
     ///

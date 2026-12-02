@@ -261,7 +261,8 @@ impl<Storage: StorageAllocator> MemoryManagement<Storage> {
     ///
     /// # Errors
     ///
-    /// As [`get_resource`](Self::get_resource).
+    /// As [`get_resource`](Self::get_resource), and [`IoError::HostMemoryRefused`] for a binding
+    /// the device may not write, whose raw resource would let its holder write it.
     ///
     /// # Panics
     ///
@@ -272,6 +273,7 @@ impl<Storage: StorageAllocator> MemoryManagement<Storage> {
         offset_start: Option<u64>,
         offset_end: Option<u64>,
     ) -> Result<ManagedResource<Storage::Resource>, IoError> {
+        binding.ensure_device_writable()?;
         self.reserver
             .managed_resource(binding, offset_start, offset_end)
     }

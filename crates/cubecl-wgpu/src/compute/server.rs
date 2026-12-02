@@ -21,7 +21,7 @@ use cubecl_core::{
     MemoryConfiguration, WgpuCompilationOptions,
     prelude::*,
     server::{
-        CopyDescriptor, IoError, KernelArguments, ProfileError, ProfilingToken,
+        CopyDescriptor, Handle, IoError, KernelArguments, ProfileError, ProfilingToken,
         ServerCommunication, ServerError, ServerUtilities,
     },
     zspace::{Strides, strides},
@@ -30,11 +30,12 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
+use cubecl_server::command::PeerLaunch;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{ArtifactRoot, compilation_store};
 use cubecl_server::memory_management::{
-    ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
+    Cleanup, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
     relocation::{DeviceRelocator, RelocationReason},
 };
 use cubecl_server::{
@@ -45,7 +46,7 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::MemoryAllocationMode,
     server::Server,
-    storage::ManagedResource,
+    storage::{HostRange, ManagedResource, StorageAllocator},
     stream::scheduler::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
     stream::{ExecuteScope, FailureStore, StreamCapture, WriteScoped, failed_writing},
 };
@@ -98,7 +99,17 @@ pub struct WgpuServer<C: WgpuCompiler> {
     _compiler: PhantomData<C>,
 }
 
-impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {}
+impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => failed_writing(self, stream, written, error),
+            None => self.scheduler.written(written.iter()),
+        }
+    }
+}
 
 impl<C: WgpuCompiler> WriteScoped for WgpuServer<C> {
     type Streams = SchedulerMultiStream<ScheduledWgpuBackend>;
@@ -246,6 +257,37 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         .into())
     }
 
+    fn import_host_memory(
+        &mut self,
+        host: HostRange,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        if self
+            .scheduler
+            .stream(&stream_id)
+            .capturing
+            .device()
+            .any_recording()
+        {
+            return Err(IoError::HostMemoryRefused {
+                reason: "a stream is recording a graph: import before recording".into(),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
+        let handle = Handle::new(self.utilities.service, stream_id, host.len());
+        let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+        // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
+        stream.memory.cleanup(Cleanup::Periodic, failures);
+        stream.release_finished();
+        let storage = stream.memory.storage().import_host_memory(&host)?;
+        let reserved = stream.memory.adopt_import(storage);
+        stream
+            .memory
+            .bind(reserved, handle.memory.clone(), 0, failures);
+        Ok(handle)
+    }
+
     fn initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
@@ -380,6 +422,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             let mut written = self.write_set();
             written.push(desc.handle.clone());
             ExecuteScope::over(self, stream_id, written).execute(|server| {
+                desc.handle
+                    .ensure_device_writable()
+                    .map_err(ServerError::Io)?;
                 if contiguous_strides(&desc.shape) != desc.strides {
                     return Err(ServerError::Io(IoError::UnsupportedStrides {
                         backtrace: BackTrace::capture(),
@@ -493,6 +538,15 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // bytes nothing wrote.
         let mut written = self.write_set();
         written.extend(args.buffers_written(io.as_deref()).cloned());
+        let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
+            self,
+            stream_id,
+            &args,
+            io.as_deref(),
+            written,
+        ) else {
+            return;
+        };
         // A dynamic count travels outside `resources`, so `buffers_read`
         // never names it — yet the indirect dispatch reads it as its grid
         // dimensions, which is exactly the garbage-as-cube-count read the
@@ -651,7 +705,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // pinned by a live graph goes too (entries are recreated on their next
         // miss).
         stream.info_cache.clear_unpinned();
-        self.scheduler.relocating(stream_id).reclaim()
+        let reclaimed = self.scheduler.relocating(stream_id).reclaim();
+        self.scheduler.stream(&stream_id).release_finished();
+        reclaimed
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {

@@ -39,6 +39,7 @@ use wgpu::{
 use crate::{HostPtr, WgpuCompiler, WgpuMemory};
 
 mod features;
+pub(crate) mod host_memory;
 
 pub type VkSpirvCompiler = SpirvCompiler;
 
@@ -421,6 +422,11 @@ fn register_features(
     comp_options.vulkan.supports_non_semantic_info = extended_feat.non_semantic_info.is_some();
 
     props.features.plane.insert(Plane::Sync);
+    props.features.host_memory_import = host_memory::HostImporter::is_supported(
+        ash.raw_instance(),
+        adapter.raw_physical_device(),
+        extended_feat.external_memory_host.as_ref(),
+    );
     // SPIR-V spells the device scope on the barrier itself: `OpControlBarrier` with a
     // `Workgroup` execution scope and a `Device` memory scope, acquire-release.
     props.features.device_memory_scope = true;

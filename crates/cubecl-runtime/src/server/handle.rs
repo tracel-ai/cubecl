@@ -433,13 +433,7 @@ impl BufferBinding {
     /// [`IoError::HostMemoryRefused`] for [imported](crate::client::Client::import_host_memory)
     /// host memory, which the device only reads.
     pub fn ensure_device_writable(&self) -> Result<(), IoError> {
-        match self.memory.descriptor().is_device_writable() {
-            true => Ok(()),
-            false => Err(IoError::HostMemoryRefused {
-                reason: "imported host memory is read-only on the device".into(),
-                backtrace: BackTrace::capture(),
-            }),
-        }
+        self.memory.ensure_device_writable()
     }
 
     /// Whether a peer, a collective or a transfer between devices may hold this memory.
