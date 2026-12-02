@@ -24,7 +24,6 @@ use cubecl_environment::stream::StreamId;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
 use cubecl_server::device::CudaDevice;
-use cubecl_server::metadata_cache::Lookup;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -45,36 +44,6 @@ use cudarc::driver::sys::{
 };
 use std::collections::HashSet;
 use std::{ffi::c_void, sync::Arc};
-
-/// Stage `words` into a device buffer, reusing a cached one when a launch has
-/// already staged these exact info words. The info is read-only metadata (no
-/// tensor pointers), so sharing it across launches — even of different kernels
-/// — is sound, and it means a stable-shape decode allocates and copies no info
-/// inside a capture window (all launches hit warm buffers, so the captured
-/// graph gains no memcpy nodes for them).
-///
-/// The cache makes every decision (see
-/// [`MetadataInfoCache`](cubecl_server::metadata_cache::MetadataInfoCache)),
-/// and the capture lifecycle drives its mode so that during capture every
-/// buffer is cached and none is evicted. The buffer's bytes always equal the
-/// key bytes, so a hit is byte-identical to what the miss path would have built.
-fn info_buffer(command: &mut Command<'_>, words: &[u64]) -> Result<Handle, ServerError> {
-    let stream = command.stream();
-    let mode = stream.capturing.cache_mode();
-    match stream.info_cache.lookup(mode, words) {
-        Lookup::Hit(handle) => Ok(handle),
-        Lookup::Build { store } => {
-            let handle = command.create_metadata(bytemuck::cast_slice(words))?;
-            if store {
-                command
-                    .stream()
-                    .info_cache
-                    .store(words.to_vec(), handle.clone(), drop);
-            }
-            Ok(handle)
-        }
-    }
-}
 
 #[derive(Debug)]
 pub struct CudaServer {
@@ -974,14 +943,14 @@ impl CudaServer {
                 // buffer on this path; scalars and static metadata ride in the
                 // kernel's parameter block via `info_const` below.
                 let dyn_meta = &info.data[info.dynamic_metadata_offset..];
-                handle = Some(info_buffer(&mut command, dyn_meta)?);
+                handle = Some(command.info_resource(dyn_meta.to_vec())?);
             }
 
             (Some(info.data.as_ptr() as *mut c_void), handle)
         } else {
             let mut handle = Option::None;
             if !bindings.info.data.is_empty() {
-                handle = Some(info_buffer(&mut command, &bindings.info.data)?);
+                handle = Some(command.info_resource(bindings.info.data.clone())?);
             }
             (None, handle)
         };
@@ -1017,8 +986,8 @@ impl CudaServer {
             }
         }
 
-        if let Some(binding) = info_binding {
-            resources.push(command.resource(binding.binding())?.binding);
+        if let Some(info) = info_binding {
+            resources.push(info.binding);
         }
         resources.extend(info_const);
         if launch_mode == LaunchMode::Resolve {

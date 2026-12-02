@@ -13,6 +13,7 @@
 use super::stream_relocation_copier::StreamRelocationCopier;
 use super::{CopyLayout, DeviceResource, DeviceStream, Driver, Staging};
 use crate::id::KernelId;
+use crate::info_memory::StagedInfo;
 use crate::memory_management::drop_queue::StreamSyncer;
 use crate::memory_management::relocation::{
     DeviceRelocator, RelocationNeed, RelocationReason, RelocationScope,
@@ -132,7 +133,7 @@ impl<'a, D: Driver> Command<'a, D> {
         StreamMemoryReport {
             stream: self.streams.current,
             pools: self.streams.current().device_memory().memory_report(),
-            auxiliary: Vec::new(),
+            auxiliary: vec![self.streams.current().info_memory().report()],
         }
     }
 
@@ -151,10 +152,8 @@ impl<'a, D: Driver> Command<'a, D> {
         // slices as live.
         let signal = stream.signal();
         stream.drop_queue().drain(|| D::Stream::fence(signal));
-        // The info cache's buffers are live slices in the dynamic pools; an
-        // explicit cleanup exists to leave those pools empty, so every entry
-        // not pinned by a live graph goes too.
-        stream.info_cache().clear_unpinned(drop);
+        // An explicit cleanup gives back every info page no live graph pins a slot of.
+        stream.info_memory().clear_unpinned();
 
         DeviceRelocator::reclaim(self)?;
         let (stream, failures) = self.streams.current_and_failures();
@@ -306,22 +305,6 @@ impl<'a, D: Driver> Command<'a, D> {
         self.allocate_at(size, memory, placement)
     }
 
-    /// [`allocate`](Self::allocate) for what a graph keeps while a capture is under way: room
-    /// apart from what the stream's graphs share, whatever the plan says.
-    ///
-    /// Left out of the run's sequence: its placement never depends on the plan, and a launch's
-    /// metadata is built only where the cache misses, which the planning runs and the recording
-    /// need not agree on — a scalar that changes between runs misses once more.
-    fn allocate_separate(&mut self, size: u64, memory: ManagedMemoryHandle) -> Result<(), IoError> {
-        let current = self.streams.current;
-        let reserved = match self.streams.current().capturing().is_owned_by(current) {
-            true => self.reserve_as(size, AllocationKind::GraphOutput)?,
-            false => self.reserve(size)?,
-        };
-        self.bind(reserved, memory);
-        Ok(())
-    }
-
     fn allocate_at(
         &mut self,
         size: u64,
@@ -354,7 +337,9 @@ impl<'a, D: Driver> Command<'a, D> {
         if self.device_records() {
             return;
         }
-        self.streams.current().device_memory().storage().flush();
+        let stream = self.streams.current();
+        stream.device_memory().storage().flush();
+        stream.info_memory().flush_storage();
     }
 
     /// A handle to `host`, which the device's kernels read in place, imported into the current
@@ -599,6 +584,19 @@ impl<'a, D: Driver> Command<'a, D> {
 
         let layout = CopyLayout::of(&shape, &strides, elem_size)?;
         let resource = self.resource(binding)?;
+        self.copy_staged(&resource, &layout, data)
+    }
+
+    /// Enqueue the copy of `data` into `resource`, staged through pinned host memory when the
+    /// bytes call for it, and hold the bytes until the device is done reading them: in the drop
+    /// queue, or with the graph a recording seals into.
+    fn copy_staged(
+        &mut self,
+        resource: &DeviceResource<D>,
+        layout: &CopyLayout<'_>,
+        data: Bytes,
+    ) -> Result<(), IoError> {
+        let size = data.len();
         let staging = Staging::of(size, data.property());
 
         let data = match staging.through_pinned {
@@ -625,7 +623,7 @@ impl<'a, D: Driver> Command<'a, D> {
         // keeps it alive until the fence after the copy signals. A stream torn
         // down with the copy in flight drops the queue, which leaks the bytes
         // rather than freeing them under the copy.
-        unsafe { D::copy_to_device(&resource, &layout, &data, current)? };
+        unsafe { D::copy_to_device(resource, layout, &data, current)? };
 
         if current.capturing().is_recording() {
             // A copy recorded into a graph is not executed now but re-read on
@@ -651,21 +649,6 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// Whatever the allocation or the copy reports.
     pub fn create_with_data(&mut self, data: &[u8]) -> Result<Handle, IoError> {
-        self.create_on(data, Room::Planned)
-    }
-
-    /// [`create_with_data`](Self::create_with_data) for a launch's metadata: while a capture is
-    /// under way, the buffer may be kept for the graph's life (the info cache keeps everything a
-    /// capture builds), so it goes to room no graph's replay writes, however large it is.
-    ///
-    /// # Errors
-    ///
-    /// As [`create_with_data`](Self::create_with_data).
-    pub fn create_metadata(&mut self, data: &[u8]) -> Result<Handle, IoError> {
-        self.create_on(data, Room::Separate)
-    }
-
-    fn create_on(&mut self, data: &[u8], room: Room) -> Result<Handle, IoError> {
         let mut staging =
             self.reserve_pinned(data.len(), None)
                 .ok_or_else(|| IoError::Unknown {
@@ -677,10 +660,7 @@ impl<'a, D: Driver> Command<'a, D> {
 
         let size = staging.len() as u64;
         let handle = Handle::new(self.service, self.streams.current, size);
-        match room {
-            Room::Planned => self.allocate(size, handle.memory.clone())?,
-            Room::Separate => self.allocate_separate(size, handle.memory.clone())?,
-        }
+        self.allocate(size, handle.memory.clone())?;
 
         self.write_to_gpu(
             CopyDescriptor {
@@ -693,6 +673,65 @@ impl<'a, D: Driver> Command<'a, D> {
         )?;
 
         Ok(handle)
+    }
+
+    /// The device memory holding a launch's info `words`: the slot of the stream's
+    /// [info memory](crate::info_memory::InfoMemory) uploaded with them before, or a slot
+    /// uploaded with them now, kept for the launches with the same info when the cache says so.
+    ///
+    /// # Guarantees
+    ///
+    /// The memory holds `words` before any work enqueued after this call runs, and a slot whose
+    /// upload failed is never handed out with stale bytes. While the stream records, nothing is
+    /// allocated: the planning run left room for the misses it made.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::PageUpdateForbidden`] while recording, for a miss the room left cannot serve,
+    /// which also fails the recording; whatever the storage or the copy refuses.
+    pub fn info_resource(&mut self, words: Vec<u64>) -> Result<DeviceResource<D>, IoError> {
+        let stream = self.streams.current();
+        let mode = stream.capturing().cache_mode();
+        let update = stream.capturing().page_update();
+        let staged = match stream.info_memory().stage(&words, mode, update) {
+            Ok(staged) => staged,
+            Err(err @ IoError::PageUpdateForbidden { .. }) => {
+                stream.capturing().fail(err.clone().into());
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let (slot, keep) = match staged {
+            StagedInfo::Hit(slot) => return Ok(stream.info_memory().resolve(slot)),
+            StagedInfo::Miss { slot, keep } => (slot, keep),
+        };
+        let resource = stream.info_memory().resolve(slot);
+        if let Err(err) = self.upload_info(&resource, &words) {
+            self.streams.current().info_memory().release(slot);
+            return Err(err);
+        }
+        let info = self.streams.current().info_memory();
+        match keep {
+            true => info.keep(words, slot),
+            // Released before the launch reads it: its next upload is enqueued after the launch.
+            false => info.release(slot),
+        }
+        Ok(resource)
+    }
+
+    /// Enqueue the upload of `words` into `resource`, a slot of the info memory.
+    fn upload_info(&mut self, resource: &DeviceResource<D>, words: &[u64]) -> Result<(), IoError> {
+        let bytes: &[u8] = bytemuck::cast_slice(words);
+        // A launch without info has nothing to copy, and the staging would have no backing.
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut staging = self.reserve_cpu(bytes.len(), None);
+        staging.copy_from_slice(bytes);
+        let shape = [bytes.len()].into();
+        let strides = [1].into();
+        let layout = CopyLayout::of(&shape, &strides, 1)?;
+        self.copy_staged(resource, &layout, staging)
     }
 
     /// Wait for everything already enqueued on the current stream to finish.
@@ -838,15 +877,6 @@ impl<D: Driver> Command<'_, D> {
             .device_memory()
             .relocate(&mut copier, reason, failures);
     }
-}
-
-/// Where a buffer [`Command::create_on`] creates is placed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Room {
-    /// Where the capture's plan puts it, as [`Command::allocate`] does.
-    Planned,
-    /// Apart from the room the stream's graphs share, while a capture is under way.
-    Separate,
 }
 
 /// How many bytes reading `descriptor` copies to the host.
