@@ -2186,6 +2186,19 @@ impl Client {
         Ok(ProfileWindow { stream_id, token })
     }
 
+    /// [`profile_start`](Self::profile_start), the window opening at the next
+    /// kernel launched on the calling stream rather than where the stream is:
+    /// the host preparing that launch stays out of it.
+    pub fn profile_start_at_launch(&self) -> Result<ProfileWindow, ProfileError> {
+        let stream_id = self.stream_id();
+        let token = self
+            .device
+            .submit_blocking(move |server| server.start_profile_at_launch(stream_id))
+            .closed_as_error()
+            .map_err(|err| ProfileError::from(&err))?;
+        Ok(ProfileWindow { stream_id, token })
+    }
+
     /// Close `window` at the current position of the stream it was opened on.
     pub fn profile_end(&self, window: ProfileWindow) -> Result<ProfileDuration, ProfileError> {
         let ProfileWindow { stream_id, token } = window;
@@ -2217,6 +2230,24 @@ impl Client {
         func_name: &str,
     ) -> Result<(O, ProfileDuration), ProfileError> {
         self.profile_opened(WindowOpens::Now, func, func_name)
+    }
+
+    /// [`profile`](Self::profile), the window opening at the first kernel
+    /// `func` launches rather than before `func` runs.
+    ///
+    /// An idle device stamps a window's start the moment it is recorded, so a
+    /// window opened before `func` counts the host preparing its first launch
+    /// as device time. Opened at the launch, it holds the device's work from
+    /// that kernel on, as a replayed graph runs it; work `func` enqueues before
+    /// its first kernel is outside it. A backend that cannot stamp a launch
+    /// opens it where the stream is.
+    #[track_caller]
+    pub fn profile_at_launch<O: Send + 'static>(
+        &self,
+        func: impl FnOnce() -> O + Send,
+        func_name: &str,
+    ) -> Result<(O, ProfileDuration), ProfileError> {
+        self.profile_opened(WindowOpens::AtLaunch, func, func_name)
     }
 
     /// [`profile`](Self::profile), its window opened where `opens` says.

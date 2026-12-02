@@ -253,7 +253,7 @@ impl CandidateSampler<'_> {
             func()
         };
         let profiled = match self.access {
-            TuneDeviceAccess::Exclusive => self.client.profile(func, name),
+            TuneDeviceAccess::Exclusive => self.client.profile_at_launch(func, name),
             TuneDeviceAccess::Shared => profile_on_stream(self.client, func),
         };
         profiled.map_err(|error| {
@@ -284,15 +284,15 @@ fn logged(error: AutotuneError) -> AutotuneError {
     error
 }
 
-/// `func` timed between a window opened and closed on `client`'s calling stream, the window
-/// abandoned where `func` unwinds.
+/// `func` timed on `client`'s calling stream from the first kernel it launches to where it ends,
+/// the window abandoned where `func` unwinds.
 fn profile_on_stream<O>(
     client: &Client,
     func: impl FnOnce() -> O,
 ) -> Result<(O, ProfileDuration), ProfileError> {
     let mut open = OpenWindow {
         client,
-        window: Some(client.profile_start()?),
+        window: Some(client.profile_start_at_launch()?),
     };
     let out = func();
     let window = open.take();
