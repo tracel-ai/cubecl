@@ -1,11 +1,14 @@
 //! What one plane contracts through ([`Instruction`]).
 
+use std::sync::{LazyLock, Mutex};
+
 use cubecl::cmma::{MatrixIdent, MatrixLayout, MatrixShape};
 use cubecl::ir::features::{MmaConfig, Plane};
 use cubecl::ir::{
     DeviceProperties, ElemType, FloatKind, FragmentPositions, TargetProperties,
     features::ScaledMmaConfig,
 };
+use hashbrown::HashMap;
 
 use cubecl::quant::scheme::QuantValue;
 
@@ -56,8 +59,8 @@ impl Instruction {
         }
     }
 
-    /// The widest line along the rows (`m`) and along the columns (`n`) of an `m × n` sum held in
-    /// `sum` that this instruction's units write out of their registers on `target`, where the
+    /// The widest line along the rows (`m`) and along the columns (`n`) of a `cell`, `[m, n]`, of
+    /// a sum held in `sum` that this instruction's units write out of their registers on `target`, where the
     /// sum bounces no cell: a cmma fragment whose positions the target states writes the lines
     /// its units hold, alone or regrouped across units in registers ([`CellLines::widest`]). One
     /// along each side for every other case: a fragment that hides its positions bounces, and
@@ -70,28 +73,45 @@ impl Instruction {
     pub fn widest_line(
         self,
         target: &TargetProperties,
-        [m, n]: [usize; 2],
+        cell: [usize; 2],
         sum: ElemType,
     ) -> [usize; 2] {
-        let positions =
-            match self {
-                Self::Cmma if !self.hides_cell_positions(target) => target
-                    .mma
-                    .element_positions_of(MatrixIdent::Accumulator, (m, n, m).into(), sum),
-                Self::Cmma | Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => None,
-            };
-        let lanes = target.mma.const_plane_lane_count as usize;
-        let elems = target.mma.elems_per_lane(MatrixIdent::Accumulator, m * n);
-        let widest = |layout| {
-            positions.as_ref().map_or(1, |positions| {
-                CellLines::widest(positions, lanes, elems, layout)
-            })
-        };
-        [
-            widest(MatrixLayout::ColMajor),
-            widest(MatrixLayout::RowMajor),
-        ]
+        let key = (self, target.clone(), cell, sum);
+        if let Some(kept) = KEPT_WIDEST_LINES.lock().expect(KEPT_UNPOISONED).get(&key) {
+            return *kept;
+        }
+        let widest = self.computed_widest_line(target, cell, sum);
+        keep_widest_line(key, widest);
+        widest
     }
+}
+
+/// What [`Instruction::widest_line`] reads: the instruction, its target, the cell and the sum's
+/// element.
+type WidestLineInput = (Instruction, TargetProperties, [usize; 2], ElemType);
+
+/// Widest lines kept at most; past it the map starts over. A process asks them of its devices'
+/// targets, over their instructions' cells and a few sums' elements, which this bounds.
+const KEPT_WIDEST_LINE_COUNT: usize = 1024;
+
+/// The widest lines computed so far, across every client, keyed by their whole input. A host
+/// prices every candidate of each launch it prepares, each pricing asks a widest line, and
+/// reading the target's element positions costs microseconds each time, on the thread that issues
+/// every launch.
+static KEPT_WIDEST_LINES: LazyLock<Mutex<HashMap<WidestLineInput, [usize; 2]>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// No code panics while it holds [`KEPT_WIDEST_LINES`].
+const KEPT_UNPOISONED: &str = "the kept widest lines should never be held through a panic";
+
+/// Keep `widest`, the widest line of `input`, for the next time it is asked, the kept ones cleared
+/// once they reach their bound.
+fn keep_widest_line(input: WidestLineInput, widest: [usize; 2]) {
+    let mut kept = KEPT_WIDEST_LINES.lock().expect(KEPT_UNPOISONED);
+    if kept.len() >= KEPT_WIDEST_LINE_COUNT {
+        kept.clear();
+    }
+    kept.insert(input, widest);
 }
 
 /// What a manual-mma instruction's operands are: the blueprint's choice, which every leaf reads, so
@@ -357,6 +377,33 @@ impl Instruction {
 }
 
 impl Instruction {
+    /// [`widest_line`](Self::widest_line) as it reads `target`'s element positions.
+    fn computed_widest_line(
+        self,
+        target: &TargetProperties,
+        [m, n]: [usize; 2],
+        sum: ElemType,
+    ) -> [usize; 2] {
+        let positions =
+            match self {
+                Self::Cmma if !self.hides_cell_positions(target) => target
+                    .mma
+                    .element_positions_of(MatrixIdent::Accumulator, (m, n, m).into(), sum),
+                Self::Cmma | Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => None,
+            };
+        let lanes = target.mma.const_plane_lane_count as usize;
+        let elems = target.mma.elems_per_lane(MatrixIdent::Accumulator, m * n);
+        let widest = |layout| {
+            positions.as_ref().map_or(1, |positions| {
+                CellLines::widest(positions, lanes, elems, layout)
+            })
+        };
+        [
+            widest(MatrixLayout::ColMajor),
+            widest(MatrixLayout::RowMajor),
+        ]
+    }
+
     /// This instruction with its `B` reading its rows in `keys` order: a manual-mma one's
     /// ([`MmaIo::rhs_keys`]); any other reads them as they lie.
     pub(crate) fn reading_keys(self, keys: KeyOrder) -> Self {
@@ -1092,6 +1139,27 @@ pub(crate) mod tests {
         );
         assert_eq!(widest(Instruction::Cmma, amd(rdna3, Hidden)), [1, 1]);
         assert_eq!(widest(mma(), amd(rdna4, AsElementPositions)), [1, 1]);
+    }
+
+    /// A widest line kept for one target answers no other: the same matrix core with its positions
+    /// hidden writes one cell a line after the stated one wrote eight.
+    #[test]
+    fn a_kept_widest_line_answers_only_its_own_target() {
+        use cubecl_ir::amd::{AmdMatrixCore, AmdWmma};
+        let stated = amd(
+            AmdMatrixCore::Wmma(AmdWmma::Rdna4),
+            FragmentPositions::AsElementPositions,
+        );
+        let mut hidden = stated.clone();
+        hidden.mma.fragment_positions = FragmentPositions::Hidden;
+        assert_eq!(
+            Instruction::Cmma.widest_line(&stated, [16, 16], F32),
+            [8, 8]
+        );
+        assert_eq!(
+            Instruction::Cmma.widest_line(&hidden, [16, 16], F32),
+            [1, 1]
+        );
     }
 
     /// What a rescaled sum over `shape` contracts through on `device`.

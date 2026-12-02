@@ -7,7 +7,7 @@ use crate::{
 
 /// What a target states of itself to the kernels expanded for it, read while they expand.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, TypeHash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, TypeHash, Default)]
 pub struct TargetProperties {
     pub mma: MmaProperties,
 }
@@ -21,7 +21,7 @@ pub struct TargetProperties {
 /// - Two values compare equal only where their operand facts are the same functions: two calls
 ///   building the same facts give unequal values.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, TypeHash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, TypeHash)]
 pub struct MmaProperties {
     /// The bits one register holds, which a vector of an operand's elements fills.
     pub register_size_bits: usize,
@@ -143,6 +143,10 @@ impl<T> PartialEq for OperandFact<T> {
     }
 }
 
+impl<T> core::hash::Hash for OperandFact<T> {
+    fn hash<H: core::hash::Hasher>(&self, _state: &mut H) {}
+}
+
 impl<T> TypeHash for OperandFact<T> {
     fn write_hash(hasher: &mut impl core::hash::Hasher) {
         hasher.write_i32(0);
@@ -196,24 +200,30 @@ impl MmaProperties {
         elems * copies / self.const_plane_lane_count as usize
     }
 
-    /// `fact` of operand `ident`, of `elem`, in a contraction of `shape`, asked in a context of
-    /// its own.
+    /// `fact` of operand `ident`, of `elem`, in a contraction of `shape`, asked in the calling
+    /// thread's context. Building a context registers every dialect, which costs more than any
+    /// fact, and a host asks these facts for each candidate of every launch it prepares; a
+    /// thread's context interns one matrix type for each operand, shape and element asked.
     fn with_matrix<T>(
         ident: MatrixIdent,
         shape: MatrixShape,
         elem: ElemType,
         fact: impl FnOnce(&Context, TypedHandle<MatrixType>) -> T,
     ) -> T {
-        let ctx = Context::default();
-        let matrix = MatrixType::get(
-            &ctx,
-            ident,
-            shape,
-            elem.to_type(&ctx),
-            MatrixLayout::ColMajor,
-            MatrixScope::Plane,
-        );
-        fact(&ctx, matrix)
+        std::thread_local! {
+            static CONTEXT: Context = Context::default();
+        }
+        CONTEXT.with(|ctx| {
+            let matrix = MatrixType::get(
+                ctx,
+                ident,
+                shape,
+                elem.to_type(ctx),
+                MatrixLayout::ColMajor,
+                MatrixScope::Plane,
+            );
+            fact(ctx, matrix)
+        })
     }
 }
 
