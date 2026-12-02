@@ -100,4 +100,14 @@ impl<A: EventApi> drop_queue::StreamSyncer for EventFence<A> {
     fn sync_host(self) -> Result<(), ServerError> {
         self.sync_host()
     }
+
+    /// A fence reached at creation, its stream synchronized in place of an
+    /// event, answers `true` without asking the driver.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        match &self.event {
+            Ok(Some(event)) => Ok(event.is_reached()?),
+            Ok(None) => Ok(true),
+            Err(err) => Err(err.clone()),
+        }
+    }
 }

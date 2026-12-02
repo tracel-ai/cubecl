@@ -81,6 +81,11 @@ impl StreamSyncer for FakeFence {
     fn sync_host(self) -> Result<(), ServerError> {
         Ok(())
     }
+
+    /// The fake device runs nothing asynchronously, so every fence is passed.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        Ok(true)
+    }
 }
 
 pub struct FakeStream {

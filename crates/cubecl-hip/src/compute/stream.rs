@@ -137,6 +137,12 @@ impl EventStreamBackend for HipStreamBackend {
                     true => 16,
                     false => 64,
                 },
+                // The count above was found stable with flushes that wait on
+                // the device, so an integrated GPU keeps waiting on every one.
+                max_held_bytes: match self.is_integrated {
+                    true => 0,
+                    false => FlushingPolicy::default().max_held_bytes,
+                },
                 ..Default::default()
             }),
         })

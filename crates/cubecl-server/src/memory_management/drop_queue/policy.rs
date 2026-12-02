@@ -1,7 +1,7 @@
 /// The thresholds past which a [`PendingDropQueue`](super::PendingDropQueue)
-/// asks to be flushed.
+/// asks to be flushed, and past which a flush waits on the device.
 ///
-/// A flush is wanted when **either** limit is reached — whichever comes
+/// A flush is wanted when **either** staged limit is reached — whichever comes
 /// first. The counts saturate at `u32::MAX`, so a limit of `u32::MAX` is
 /// reached only once that many are staged.
 #[derive(Debug)]
@@ -10,13 +10,22 @@ pub struct FlushingPolicy {
     pub max_staged_count: u32,
     /// Flush when the staged allocations total this many bytes.
     pub max_staged_bytes: u32,
+    /// The bytes a flush may keep behind a fence the device has not passed
+    /// yet: once what it would keep reaches this many, the flush waits on the
+    /// device instead. `0` makes every flush wait.
+    pub max_held_bytes: u64,
 }
 
 impl Default for FlushingPolicy {
     fn default() -> Self {
+        let max_staged_bytes = 64 * 1024 * 1024; // 64 MiB
         Self {
             max_staged_count: 64,
-            max_staged_bytes: 64 * 1024 * 1024, // 64 MiB
+            max_staged_bytes,
+            // Four flushes' worth of staged bytes: a device a few flushes
+            // behind its host is not waited on, while what a flush keeps held
+            // stays bounded to a small multiple of one flush.
+            max_held_bytes: 4 * max_staged_bytes as u64,
         }
     }
 }
@@ -60,6 +69,12 @@ impl FlushTracker {
         self.staged_count >= self.policy.max_staged_count
             || self.staged_bytes >= self.policy.max_staged_bytes
     }
+
+    /// Whether keeping `held_bytes` behind a fence the device has not passed
+    /// reaches the policy's held limit, so the flush should wait instead.
+    pub fn should_wait_on_held_bytes(&self, held_bytes: u64) -> bool {
+        held_bytes >= self.policy.max_held_bytes
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +85,7 @@ mod tests {
         FlushTracker::new(FlushingPolicy {
             max_staged_count: 4,
             max_staged_bytes: 100,
+            max_held_bytes: 200,
         })
     }
 
@@ -123,6 +139,16 @@ mod tests {
         let mut tracker = tracker();
         tracker.track_staged_bytes(usize::MAX);
         assert_eq!(tracker.staged_bytes, u32::MAX);
+    }
+
+    #[test]
+    fn held_bytes_below_the_limit_need_no_wait() {
+        assert!(!tracker().should_wait_on_held_bytes(199));
+    }
+
+    #[test]
+    fn held_bytes_at_the_limit_need_a_wait() {
+        assert!(tracker().should_wait_on_held_bytes(200));
     }
 
     #[test]

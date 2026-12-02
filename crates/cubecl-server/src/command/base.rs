@@ -921,6 +921,10 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        fn is_reached(&self) -> Result<bool, ServerError> {
+            Ok(false)
+        }
     }
 
     /// Records, when dropped, how many times the fence had been waited on.
