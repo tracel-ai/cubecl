@@ -141,6 +141,7 @@ impl Transferrer<'_> {
     }
 
     /// The buffer `src_descriptor` describes, read to the host and written on the destination.
+    #[track_caller]
     fn transfer_through_host(&self, src_descriptor: CopyDescriptor) -> MemoryLayout {
         let alloc_descriptor = MemoryLayoutDescriptor::new(
             MemoryLayoutStrategy::Contiguous,

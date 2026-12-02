@@ -145,6 +145,7 @@ impl Launcher<'_> {
     /// # Safety
     ///
     /// As [`launch`](Launcher::launch).
+    #[track_caller]
     unsafe fn launch_timed(
         &self,
         execution: ReportedExecution,
