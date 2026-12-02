@@ -10,7 +10,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_zspace::Strides;
 
 /// The size of the element of a flat run of bytes.
-const BYTE_SIZE: usize = 1;
+const FLAT_ELEM_SIZE_BYTES: usize = 1;
 
 /// Whether `binding` addresses the device of `service`. Memory coordinates mean nothing on
 /// another device, so a foreign binding is refused before anything is submitted, rather than
@@ -60,12 +60,16 @@ pub fn local_bindings<'a>(
 /// A copy of `len` bytes of `handle`, as one flat run.
 pub fn flat_bytes<B>(handle: B, len: usize) -> CopyDescriptor<B> {
     let strides: Strides = [1].into();
-    CopyDescriptor::new(handle, [len].into(), strides, BYTE_SIZE)
+    CopyDescriptor::new(handle, [len].into(), strides, FLAT_ELEM_SIZE_BYTES)
 }
 
 /// A contiguous run of `len` bytes.
 pub fn contiguous_bytes(len: usize) -> MemoryLayoutDescriptor {
-    MemoryLayoutDescriptor::new(MemoryLayoutStrategy::Contiguous, [len].into(), BYTE_SIZE)
+    MemoryLayoutDescriptor::new(
+        MemoryLayoutStrategy::Contiguous,
+        [len].into(),
+        FLAT_ELEM_SIZE_BYTES,
+    )
 }
 
 #[cfg(test)]

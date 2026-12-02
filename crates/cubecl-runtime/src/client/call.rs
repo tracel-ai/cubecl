@@ -5,9 +5,17 @@
 
 use super::Client;
 use crate::server::{Server, ServerError};
-use alloc::{boxed::Box, format};
+use alloc::{boxed::Box, format, vec::Vec};
 use cubecl_common::device_handle::CallError;
 use cubecl_environment::{backtrace::BackTrace, future::DynFut, stream::StreamId};
+
+/// The one answer of a call over one descriptor.
+pub fn only<T>(answers: Vec<T>) -> T {
+    answers
+        .into_iter()
+        .next()
+        .expect("a call over one descriptor should answer one item for it")
+}
 
 /// What `call` answers, run on `client`'s device thread on the client's stream, or the error of
 /// a closed service.

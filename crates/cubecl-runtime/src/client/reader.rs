@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{future_on_stream, on_stream},
+    call::{future_on_stream, on_stream, only},
     locality::{flat_bytes, local, local_bindings},
 };
 #[cfg(not(target_family = "wasm"))]
@@ -172,9 +172,4 @@ impl Reader<'_> {
             server.check(vec![binding], stream_id)
         })
     }
-}
-
-/// The only bytes of a read of one buffer.
-fn only(mut bytes: Vec<Bytes>) -> Bytes {
-    bytes.remove(0)
 }

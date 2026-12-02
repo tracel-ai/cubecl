@@ -1,7 +1,7 @@
 use super::{
     Client,
     buffer_creator::BufferCreator,
-    call::future_on_stream,
+    call::{future_on_stream, only},
     collective_queuer::{CollectiveQueuer, PEER_ORDER},
     communication_issuer::CommunicationIssuer,
     locality::{expect_local, flat_bytes, is_peer},
@@ -163,8 +163,8 @@ impl Transferrer<'_> {
         // `ServiceId`. Stamping it from the source would hand back a handle the
         // destination refuses as foreign.
         let creator = BufferCreator::new(self.dst);
-        let (base, mut layouts) = creator.place(&[alloc_descriptor]);
-        let layout = layouts.remove(0);
+        let (base, layouts) = creator.place(&[alloc_descriptor]);
+        let layout = only(layouts);
         let dst_descriptor = CopyDescriptor {
             handle: base.to_binding(),
             shape,
@@ -172,7 +172,7 @@ impl Transferrer<'_> {
             elem_size,
         };
         creator.fill(base, move |server, stream_id_dst| match read {
-            Ok(mut data) => server.write(vec![(dst_descriptor, data.remove(0))], stream_id_dst),
+            Ok(data) => server.write(vec![(dst_descriptor, only(data))], stream_id_dst),
             Err(error) => server.peer_wrote(vec![dst_descriptor.handle], Some(error)),
         });
         layout

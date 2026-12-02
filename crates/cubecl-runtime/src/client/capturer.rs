@@ -4,10 +4,21 @@ use crate::server::ServerError;
 /// Runs a capture plans before recording whatever it found: a cold fused path settles by its
 /// second run. A work whose kept buffers never settle is recorded after this many runs all the
 /// same: only what the recording keeps decides whether it seals.
-const PLANNING_RUN_COUNT_MAX: usize = 4;
+const MAX_PLANNING_RUN_COUNT: usize = 4;
 /// Recordings a capture makes before it gives up: a refused one places the planning run of the
 /// next, which seals whenever it allocates as that run did.
-const RECORDING_COUNT_MAX: usize = 3;
+const MAX_RECORDING_COUNT: usize = 3;
+
+/// Where a stream is in a graph capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePhase {
+    /// No capture is under way on the stream.
+    Idle,
+    /// The stream plans a capture's work: its launches are discarded.
+    Planning,
+    /// The stream records its launches into a graph.
+    Recording,
+}
 
 /// A recorded run of a work: the graph, or why it was refused, and what the run returned.
 type Recording<T> = (Result<Graph, ServerError>, T);
@@ -69,18 +80,21 @@ impl<'a> GraphCapturer<'a> {
         Ok(Graph::new(id, self.client.device().clone(), stream_id))
     }
 
-    /// Whether the stream is planning a capture's work, answered without reaching the device
-    /// thread.
-    pub fn is_planning(&self) -> bool {
-        let captures = &self.client.utilities().captures;
-        captures.any_planning() && captures.is_planning(self.client.stream_id())
-    }
-
-    /// Whether the stream is capturing a graph, answered without reaching the device thread.
-    pub fn is_capturing(&self) -> bool {
+    /// Where the stream is in a capture, answered without reaching the device thread.
+    pub fn phase(&self) -> CapturePhase {
         let captures = &self.client.utilities().captures;
         // The stream id costs more than the check, and no capture under way answers already.
-        captures.any_active() && captures.is_capturing(self.client.stream_id())
+        if !captures.any_active() {
+            return CapturePhase::Idle;
+        }
+        let stream_id = self.client.stream_id();
+        if captures.any_planning() && captures.is_planning(stream_id) {
+            return CapturePhase::Planning;
+        }
+        match captures.is_capturing(stream_id) {
+            true => CapturePhase::Recording,
+            false => CapturePhase::Idle,
+        }
     }
 }
 
@@ -91,7 +105,7 @@ impl GraphCapturer<'_> {
         if self.finish_run(work)? {
             return Ok(());
         }
-        for _ in 1..PLANNING_RUN_COUNT_MAX {
+        for _ in 1..MAX_PLANNING_RUN_COUNT {
             self.start_run()?;
             if self.finish_run(work)? {
                 return Ok(());
@@ -113,7 +127,7 @@ impl GraphCapturer<'_> {
     /// buffer it placed as a temporary, up to the most recordings a capture makes.
     fn record<T>(&self, work: &mut impl FnMut() -> T) -> Result<(Graph, T), ServerError> {
         let (mut graph, mut output) = self.record_once(work)?;
-        for _ in 1..RECORDING_COUNT_MAX {
+        for _ in 1..MAX_RECORDING_COUNT {
             let Err(refusal) = graph else {
                 break;
             };
@@ -162,7 +176,7 @@ impl GraphCapturer<'_> {
     /// again. A capture this stream is not planning is left alone: a refusal because another
     /// one records must not end it.
     fn abandon(&self, err: ServerError) -> ServerError {
-        if self.is_planning() {
+        if let CapturePhase::Planning = self.phase() {
             core::mem::drop(self.stop());
         }
         err
@@ -185,7 +199,7 @@ impl CaptureCloser<'_, '_> {
 
 impl CaptureCloser<'_, '_> {
     fn close_capture(&self) {
-        if self.capturer.is_capturing() {
+        if let CapturePhase::Planning | CapturePhase::Recording = self.capturer.phase() {
             core::mem::drop(self.capturer.stop());
         }
     }

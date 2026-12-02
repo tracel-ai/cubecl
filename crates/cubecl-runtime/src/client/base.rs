@@ -1,7 +1,7 @@
 use super::{
     buffer_creator::{BufferCreator, bytes_of},
     call::exclusive_failed,
-    capturer::GraphCapturer,
+    capturer::{CapturePhase, GraphCapturer},
     collective_queuer::CollectiveQueuer,
     graph::Graph,
     launcher::Launcher,
@@ -898,7 +898,10 @@ impl Client {
     /// Answered without reaching the device thread, so code whose buffer decisions have to
     /// match between the planning runs and the recording can ask before every launch.
     pub fn is_capturing(&self) -> bool {
-        GraphCapturer::new(self).is_capturing()
+        matches!(
+            GraphCapturer::new(self).phase(),
+            CapturePhase::Planning | CapturePhase::Recording
+        )
     }
 
     /// Stop recording and return the captured graph, ready to

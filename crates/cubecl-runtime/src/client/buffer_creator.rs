@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{answer_or_closed, on_stream},
+    call::{answer_or_closed, on_stream, only},
     locality::{contiguous_bytes, expect_local, flat_bytes},
 };
 use crate::{
@@ -60,14 +60,14 @@ impl<'a> BufferCreator<'a> {
     /// One buffer holding `data`.
     pub fn create_contiguous(&self, data: Bytes) -> Handle {
         let descriptor = contiguous_bytes(data.len());
-        self.create(vec![descriptor], vec![data]).remove(0).memory
+        only(self.create(vec![descriptor], vec![data])).memory
     }
 
     /// One tensor holding `data`, laid out as the runtime prefers.
     pub fn create_optimized(&self, data: Bytes, shape: Shape, elem_size: usize) -> MemoryLayout {
         let descriptor =
             MemoryLayoutDescriptor::new(MemoryLayoutStrategy::Optimized, shape, elem_size);
-        self.create(vec![descriptor], vec![data]).remove(0)
+        only(self.create(vec![descriptor], vec![data]))
     }
 
     /// [`create_pairs`](Self::create_pairs), each slice copied once.
@@ -132,14 +132,14 @@ impl<'a> BufferCreator<'a> {
 
     /// One buffer of `size` bytes, left unwritten.
     pub fn empty_contiguous(&self, size: usize) -> Handle {
-        self.empty(vec![contiguous_bytes(size)]).remove(0).memory
+        only(self.empty(vec![contiguous_bytes(size)])).memory
     }
 
     /// One tensor of `shape`, laid out as the runtime prefers and left unwritten.
     pub fn empty_optimized(&self, shape: Shape, elem_size: usize) -> MemoryLayout {
         let descriptor =
             MemoryLayoutDescriptor::new(MemoryLayoutStrategy::Optimized, shape, elem_size);
-        self.empty(vec![descriptor]).remove(0)
+        only(self.empty(vec![descriptor]))
     }
 
     /// The handles `descriptors` lay out on one storage buffer of the stream, and the handle of
@@ -250,7 +250,7 @@ struct WindowCloser<'a> {
 }
 
 impl WindowCloser<'_> {
-    /// Closes the window.
+    /// Closes the window, which puts back the mode in force before it opened.
     pub fn close(self) {
         core::mem::drop(self);
     }

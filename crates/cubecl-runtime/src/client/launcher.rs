@@ -1,7 +1,7 @@
 use super::{
     Client,
     call::on_stream,
-    capturer::GraphCapturer,
+    capturer::{CapturePhase, GraphCapturer},
     locality::expect_local,
     peer_binder::PeerBinder,
     profiler::{Profiler, WindowStart},
@@ -63,11 +63,12 @@ impl<'a> Launcher<'a> {
         // issued for: a race's launch loads a kernel the work may never pick,
         // and the server records only the work's.
         let issued = IssuedLaunch::new(LaunchPurpose::issued());
-        let Some(execution) = self.issue_timed(kernel.as_ref(), launch_mode) else {
-            unsafe { self.submit(kernel, count, bindings, issued, launch_mode) };
-            return;
-        };
-        unsafe { self.launch_timed(execution, kernel, count, bindings, issued, launch_mode) };
+        match self.issue_timed(kernel.as_ref(), launch_mode) {
+            Some(execution) => unsafe {
+                self.launch_timed(execution, kernel, count, bindings, issued, launch_mode)
+            },
+            None => unsafe { self.submit(kernel, count, bindings, issued, launch_mode) },
+        }
     }
 
     /// Flushes the server's commands queued on the client's stream, handing them to the device.
@@ -120,9 +121,9 @@ impl Launcher<'_> {
     /// How the launch runs on the stream: resolved only, while the stream plans a capture.
     fn launch_mode(&self) -> LaunchMode {
         let stream = self.client.service_stream();
-        match GraphCapturer::new(self.client).is_planning() {
-            true => LaunchMode::planning(stream),
-            false => LaunchMode::new(stream),
+        match GraphCapturer::new(self.client).phase() {
+            CapturePhase::Planning => LaunchMode::planning(stream),
+            CapturePhase::Idle | CapturePhase::Recording => LaunchMode::new(stream),
         }
     }
 
