@@ -1206,15 +1206,6 @@ impl Client {
         self.stream_id.unwrap_or_else(StreamId::current)
     }
 
-    /// The client of `device_id`, of this client's runtime.
-    pub(crate) fn load_peer(&self, device_id: DeviceId) -> Client {
-        let service = ServiceId {
-            device: device_id,
-            service: self.service_id().service,
-        };
-        OwnerRegistry::global().owner(service)
-    }
-
     /// The stream its launches go out on, on its device's service: what a
     /// [`StreamModeOverride`](crate::execution::StreamModeOverride) sets the
     /// mode of.
