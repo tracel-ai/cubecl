@@ -252,13 +252,14 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     let first_holder = UNIT_POS_PLANE / holders * holders;
     let place = UNIT_POS_PLANE % holders;
     let size!(W) = width;
+    let may_start_below = comptime!(mem.projection().may_underflow());
     let mut sink = cell_sink::<Out, W>(mem, space);
     // A window whose first cell lies past the problem's edge has no cell inside it, as an edge
     // bounds every cell after it: the plane skips it whole, together, since the window is the
-    // plane's own.
+    // plane's own. One that may start below its destination has cells inside it past the first.
     let first = (0u32.runtime(), 0u32.runtime());
     let one = (1u32.runtime(), 1u32.runtime());
-    if sink.block_in_bounds(first, one) {
+    if may_start_below || sink.block_in_bounds(first, one) {
         write_lines::<T, Out, A, B, CD, W>(
             &mut sink,
             &mut cells,
@@ -272,9 +273,9 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     }
 }
 
-/// [`store_cells`] of a window the problem's edge does not cut: `cells`, regrouped among the
-/// units that hold each line, written a line of `lines.width` at a time, this unit `place` in its
-/// group led by unit `first_holder`.
+/// The lines of [`store_cells`]'s window: `cells`, regrouped among the units that hold each line,
+/// written a line of `lines.width` at a time, this unit `place` in its group led by unit
+/// `first_holder`.
 #[cube]
 fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W: Size>(
     sink: &mut MatrixViewMut<'_, Vector<Out, W>>,

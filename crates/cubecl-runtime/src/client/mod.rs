@@ -27,3 +27,4 @@ pub use graph::Graph;
 pub use group::{ClientGroup, ClientGroupError, MemberBuffers};
 pub use part::MemberPart;
 pub use profiler::ProfileWindow;
+pub(crate) use profiler::{Profiler, WindowStart};

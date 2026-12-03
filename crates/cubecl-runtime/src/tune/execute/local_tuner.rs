@@ -127,7 +127,8 @@ where
     ///   on the hardware of the first client it is called with.
     /// - `operations` holds a candidate, and some candidate serves `inputs`.
     /// - Some candidate the plan schedules for the key, at a non-negative priority, ends measured,
-    ///   or with only its profile failed ([`Unknown`](crate::tune::AutotuneError::Unknown)): a
+    ///   with only its profile failed ([`Unknown`](crate::tune::AutotuneError::Unknown)), or
+    ///   refused for spilling registers in its race: a
     ///   device that cannot be held ([`HoldFailed`](crate::tune::AutotuneError::HoldFailed)) or a
     ///   profile that cannot be opened ([`Unopened`](crate::tune::AutotuneError::Unopened)) for
     ///   every candidate breaks it. On
