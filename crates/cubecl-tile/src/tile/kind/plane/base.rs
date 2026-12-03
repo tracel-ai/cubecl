@@ -1174,44 +1174,20 @@ impl PlanePartition {
         #[comptime] m: usize,
         #[comptime] n: usize,
     ) -> Tile {
-        let window = &place.space;
-        let edges = comptime!(MatrixDimensions::operand(window, out));
-        let a0 = window.dimension_at(edges.row_split);
-        let a1 = window.dimension_at(edges.col_split);
-
-        // The contracted dimension is the one `out` lacks; `A` shares its rows, `B` its columns.
-        let (contracted, free) = comptime!(contracted_and_free(a0, a1, out));
-        let out_edges = comptime!(MatrixDimensions::edges(out));
-        let (ident, tiles) = comptime!(operand_role(free, out, out_edges, grid));
-        let (t0, t1) = comptime!(free_first(free == a0, tiles, 1));
-        // A fragment's edge along the free dimension as the window holds it: the instruction's, or
-        // fewer where the product's rows end inside one fragment and the rest read as zeros.
-        let rows_along_free = comptime!(
-            (match ident {
-                MatrixIdent::A => m,
-                MatrixIdent::B | MatrixIdent::Accumulator => n,
-            })
-            .min(window.extent(free) / tiles)
-        );
-        // Every dimension of the contraction: the edge of the group `contracted` leads.
-        let k = comptime!(contraction_edge(edges, window, contracted == a0));
-        let (e0, e1) = comptime!(free_first(free == a0, rows_along_free, k));
-        // A window listing the role's dimensions reversed (a weight `{n, k}`) loads col-major.
-        let layout = comptime!(operand_layout_in_order(
-            (ident == MatrixIdent::A) == (contracted == a1)
-        ));
+        let OperandFragments {
+            ident,
+            layout,
+            shape,
+            tiles: (t0, t1),
+            edges: (e0, e1),
+        } = comptime!(OperandFragments::of(&place.space, out, grid, m, n));
 
         let mut frags = Sequence::<PlaneTile>::new();
         #[unroll]
         for _i in 0..t0 {
             #[unroll]
             for _j in 0..t1 {
-                frags.push(PlaneTile::operand::<T>(
-                    form,
-                    ident,
-                    comptime!(MmaShape::new(m, n, k)),
-                    layout,
-                ));
+                frags.push(PlaneTile::operand::<T>(form, ident, shape, layout));
             }
         }
         Tile::from_parts(
@@ -1279,9 +1255,19 @@ impl PlanePartition {
                 comptime!(1usize)
             }
         };
+        // Codes one instruction deep decode in a lane run as each fragment loads, where the
+        // target's run is the instruction's own order and the window admits it.
+        let one_deep_run = match form {
+            Instruction::Mma { .. } => {
+                PlanePartition::loads_one_deep_run_in::<T>(src, acc, comptime!((grid, m, n)), load)
+            }
+            Instruction::Cmma | Instruction::Registers { .. } | Instruction::Wgmma => {
+                comptime!(false)
+            }
+        };
         let fill = comptime!(FragmentFill::of(
             form,
-            block_scaled || lane_runs > 1,
+            block_scaled || lane_runs > 1 || one_deep_run,
             scaled,
             packing,
             shared
@@ -1292,6 +1278,31 @@ impl PlanePartition {
             FragmentFill::AsItLies => frags.copy_from(src),
         }
         frags
+    }
+
+    /// [`loads_one_deep_run`] of the manual-mma fragments of `src` under `acc`'s contraction, a
+    /// `grid` of `m × n` accumulator fragments.
+    fn loads_one_deep_run_in<T: Numeric>(
+        src: &Tile,
+        acc: &Tile,
+        #[comptime] grid: ((usize, usize), usize, usize),
+        #[comptime] load: DeepLoad,
+    ) -> comptime_type!(bool) {
+        let (tiles, m, n) = grid;
+        let fragments = comptime!(OperandFragments::of(
+            &src.placement().space,
+            &acc.placement().space,
+            tiles,
+            m,
+            n
+        ));
+        loads_one_deep_run::<T>(
+            src,
+            comptime!(fragments.ident),
+            comptime!(fragments.layout),
+            comptime!(fragments.shape),
+            load,
+        )
     }
 
     /// `src` loaded into `frags` one fragment's window at a time, nothing landing on the way.
@@ -1572,6 +1583,55 @@ fn group_accumulator_grid_of_several(several: bool) -> Option<Instruction> {
         "PlanePartition: a plane group holds one accumulator"
     );
     None
+}
+
+/// How a window's operand fragments lie under a contraction: their role, layout, shape, count
+/// along the window's two matrix edges and each one's edges there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OperandFragments {
+    /// The fragments' role.
+    pub ident: MatrixIdent,
+    /// The layout the window lies in.
+    pub layout: MatrixLayout,
+    /// The shape one fragment covers.
+    pub shape: MmaShape,
+    /// Fragments along the window's leading and trailing matrix edges.
+    pub tiles: (usize, usize),
+    /// One fragment's extent along the window's leading and trailing matrix edges.
+    pub edges: (usize, usize),
+}
+
+impl OperandFragments {
+    /// The fragments of `window` under `out`'s contraction, a `grid` of `m × n` accumulator
+    /// fragments.
+    fn of(window: &Space, out: &Space, grid: (usize, usize), m: usize, n: usize) -> Self {
+        let edges = MatrixDimensions::operand(window, out);
+        let a0 = window.dimension_at(edges.row_split);
+        let a1 = window.dimension_at(edges.col_split);
+
+        // The contracted dimension is the one `out` lacks; `A` shares its rows, `B` its columns.
+        let (contracted, free) = contracted_and_free(a0, a1, out);
+        let out_edges = MatrixDimensions::edges(out);
+        let (ident, tiles) = operand_role(free, out, out_edges, grid);
+        // A fragment's edge along the free dimension as the window holds it: the instruction's, or
+        // fewer where the product's rows end inside one fragment and the rest read as zeros.
+        let rows_along_free = match ident {
+            MatrixIdent::A => m,
+            MatrixIdent::B | MatrixIdent::Accumulator => n,
+        }
+        .min(window.extent(free) / tiles);
+        // Every dimension of the contraction: the edge of the group `contracted` leads.
+        let k = contraction_edge(edges, window, contracted == a0);
+        // A window listing the role's dimensions reversed (a weight `{n, k}`) loads col-major.
+        let layout = operand_layout_in_order((ident == MatrixIdent::A) == (contracted == a1));
+        Self {
+            ident,
+            layout,
+            shape: MmaShape::new(m, n, k),
+            tiles: free_first(free == a0, tiles, 1),
+            edges: free_first(free == a0, rows_along_free, k),
+        }
+    }
 }
 
 /// How an operand reaches the fragments of a plane's partition.

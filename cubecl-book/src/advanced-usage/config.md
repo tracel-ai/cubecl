@@ -112,13 +112,23 @@ directory, and the debug data points to it (see
 it to find where kernel compilation time goes.
 
 **Register spills** (`refuse_register_spills`, default `false`): a kernel whose compiled code
-spills registers to scratch memory fails to compile with a register spill error. An autotune drops
-such a candidate, as it drops any candidate that fails to compile. A plain launch of the kernel
-fails, so it stays off by default: a kernel with no candidate that fits its registers would fail
-where it now runs slowly. HIP reports spills from the code object, and CUDA from the assembler's
-log, both for their LLVM and C++ backends. wgpu, Metal and the CPU runtime report none, so they
-never refuse a kernel. Autotune results measured with spills refused are stored apart from the
-others, so turning the option on retunes rather than serving a winner that spills.
+spills registers to scratch memory fails to compile with a register spill error, for every launch.
+An autotune drops such a candidate, as it drops any candidate that fails to compile. A plain launch
+of the kernel fails, so it stays off by default: a kernel with no candidate that fits its registers
+would fail where it now runs slowly. HIP reports spills from the code object, and CUDA from the
+assembler's log, both for their LLVM and C++ backends. wgpu, Metal and the CPU runtime report
+none, so they never refuse a kernel. Autotune results measured with spills refused are stored
+apart from the others, so turning the option on retunes rather than serving a winner that spills.
+
+**Register spills in races** (`refuse_register_spills_in_races`, default `true`): the same
+refusal, only for the launches of an autotune race that holds its device exclusively (the default
+device access of a tunable set). A race drops a candidate that spills, while every other launch of
+the kernel, a plain launch, a race sharing the device or a tune nested in a candidate, loads it as
+before. When a race measured no candidate and none ran with only its timing failed, the first
+candidate in plan order refused for spilling wins unmeasured, with a warning, and runs with its
+spills. This option does not store its autotune results apart: results
+stored before it existed, spilling winners included, are still served; only keys tuned from now on
+drop spilling candidates.
 
 **Example:**
 
@@ -240,6 +250,8 @@ CubeCL supports several environment variables to override configuration at runti
 - `CUBECL_TIME_PASSES`: Sets `compilation.time_passes`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_REFUSE_REGISTER_SPILLS`: Sets `compilation.refuse_register_spills`.
+  - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
+- `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`: Sets `compilation.refuse_register_spills_in_races`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_JIT_SYMBOLS`: The profiler symbol files of the `cpu` runtime (see
   [Profiling Kernels](./profiling.md)).

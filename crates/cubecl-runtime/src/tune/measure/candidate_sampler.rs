@@ -4,7 +4,7 @@ use cubecl_common::profile::ProfileDuration;
 use cubecl_environment::sync::{AtomicBool, Ordering};
 
 use crate::client::{Client, ProfileWindow};
-use crate::execution::{StreamMode, StreamModeOverride};
+use crate::execution::{StreamMode, StreamModeOverride, hold_for_races};
 use crate::server::{ProfileError, ServerError};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
 use crate::tune::measure::tune_fn::TuneFn;
@@ -183,7 +183,9 @@ impl<'c> CandidateSampler<'c> {
 
 impl CandidateSampler<'_> {
     /// [`hold`](Self::hold) under exclusive access: a hold that fails once `task` started is
-    /// `task`'s own panic, raised again.
+    /// `task`'s own panic, raised again. The races `task` runs are
+    /// [exclusive](crate::execution::LaunchPurpose::ExclusiveRace): no other launch loads a kernel
+    /// while the device is held, so the server may refuse theirs for spilling registers.
     fn hold_exclusively<'t, R: Send + 'static>(
         &self,
         task: impl FnOnce() -> R + Send + 't,
@@ -192,7 +194,7 @@ impl CandidateSampler<'_> {
         let running = &started;
         let held = self.client.exclusive(move || {
             running.store(true, Ordering::Relaxed);
-            task()
+            hold_for_races(task)
         });
         assert!(
             held.is_ok() || !started.load(Ordering::Relaxed),

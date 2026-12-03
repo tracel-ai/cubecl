@@ -39,10 +39,11 @@ pub struct MmaFragmentSpec {
     pub operands: MmaOperands,
 }
 
-/// How a fragment deeper than its instruction loads, which sets the order its registers hold `k`
+/// How a contraction loads its factors' fragments, which sets the order their registers hold `k`
 /// in. A contraction pairs the registers of its two factors, so both load the same way: lane runs
-/// where the contraction loads both out of memory and one out of global memory, a step at a time
-/// everywhere else ([`MmaData::mma`]).
+/// where the contraction loads both out of memory and one holds packed codes; lane runs where one
+/// lies in global memory, deeper than its instruction; a step at a time everywhere else
+/// ([`MmaData::mma`]).
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum DeepLoad {
     /// A step at a time, each in the instruction's own order: what `ldmatrix` reads out of shared
@@ -52,6 +53,10 @@ pub enum DeepLoad {
     /// Each unit's slots one contiguous run of `k`, which it reads in whole loads
     /// ([`load_lane_runs`]).
     LaneRuns,
+    /// [`LaneRuns`](Self::LaneRuns), and one instruction deep too where the target's run is the
+    /// instruction's own order and the window admits it ([`loads_one_deep_run`]): a factor of
+    /// packed codes decodes only in a lane run.
+    CodeRuns,
 }
 
 /// One role's register array, each role at its own width (`NL`/`NR`/`NA`), at the element the
@@ -1133,8 +1138,8 @@ fn loads_matrix<T: Numeric>() -> comptime_type!(bool) {
 }
 
 /// Operand `ident` of a fragment of `spec`, its window `edges`, out of `src`: as `load` says
-/// where the fragment is deeper than its instruction ([`load_deep`]), else as one fragment
-/// ([`load_fragment`]).
+/// where the fragment is deeper than its instruction or loads one lane run
+/// ([`loads_one_deep_run`], [`load_deep`]), else as one fragment ([`load_fragment`]).
 #[cube]
 fn load_operand<T: Numeric, N: Size>(
     src: &Tile,
@@ -1146,7 +1151,8 @@ fn load_operand<T: Numeric, N: Size>(
     #[comptime] load: DeepLoad,
 ) {
     let steps = lane_run_steps::<T>(spec.shape);
-    if comptime!(steps > 1) {
+    let one_deep_run = loads_one_deep_run::<T>(src, ident, spec.layout, spec.shape, load);
+    if comptime!(steps > 1 || one_deep_run) {
         load_deep(src, fragment, ident, spec, load)
     } else {
         load_fragment(
@@ -1164,7 +1170,7 @@ fn load_operand<T: Numeric, N: Size>(
     }
 }
 
-/// A fragment deeper than its instruction, out of `src`, as `load` says ([`load_in_steps`],
+/// A fragment deeper than its instruction, or one lane run, out of `src`, as `load` says ([`load_in_steps`],
 /// [`load_lane_runs`]).
 #[cube]
 fn load_deep<T: Numeric, N: Size>(
@@ -1176,7 +1182,9 @@ fn load_deep<T: Numeric, N: Size>(
 ) {
     match load {
         DeepLoad::Steps => load_in_steps(src, fragment, ident, spec),
-        DeepLoad::LaneRuns => load_lane_runs(src, fragment, ident, spec.layout, spec.shape),
+        DeepLoad::LaneRuns | DeepLoad::CodeRuns => {
+            load_lane_runs(src, fragment, ident, spec.layout, spec.shape, load)
+        }
     }
 }
 
