@@ -170,17 +170,68 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
 fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
-    let mma = contracts_through_mma(&*this);
-    let cmma = contracts_through_cmma(&*this);
-    let reversed = comptime!({
-        let lhs_side = Side::of(&lhs.placement().space, &this.placement().space);
-        let rhs_side = Side::of(&rhs.placement().space, &this.placement().space);
-        lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
-    });
+    let reversed = factors_reversed(&*this, lhs, rhs);
     if reversed {
         mma_in_order(this, rhs, lhs)
     } else {
         mma_in_order(this, lhs, rhs)
+    }
+}
+
+/// Whether this accumulator's contraction of `lhs · rhs` takes `rhs` as its instruction's `A`:
+/// the factor carrying the accumulator's rows fills `A`, whichever order they are handed over in.
+#[cube]
+fn factors_reversed(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(bool) {
+    let mma = contracts_through_mma(this);
+    let cmma = contracts_through_cmma(this);
+    comptime!({
+        let lhs_side = Side::of(&lhs.placement().space, &this.placement().space);
+        let rhs_side = Side::of(&rhs.placement().space, &this.placement().space);
+        lhs_side == Side::Rhs && (mma || cmma && rhs_side == Side::Lhs)
+    })
+}
+
+/// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
+/// [`mma`](Tile::mma) of them loads it into, at the element that contraction decodes it at; the
+/// factor as it is where the contraction loads no grid of its own (one fragment, or a walk of
+/// steps). What a kernel issues ahead of the contraction, handing `mma` the fragments of both
+/// factors after.
+#[cube]
+pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
+    let reversed = factors_reversed(this, lhs, rhs);
+    // As `mma_in_order` takes them: `a` fills the instruction's `A`.
+    let (a, b) = if comptime!(reversed) {
+        (rhs.clone(), lhs.clone())
+    } else {
+        (lhs.clone(), rhs.clone())
+    };
+    let in_a = comptime!((side == Side::Lhs) != reversed);
+    let (a_element, b_element) = read_elements(this, &a, &b);
+    let define!(A) = a_element;
+    let define!(B) = b_element;
+    let descent = Descent::of_tile(this, &a, &b);
+    match comptime!(descent) {
+        Descent::Cells(instruction) => {
+            let load = deep_load(&a, &b);
+            if in_a {
+                PlanePartition::operand::<A>(&a, this, instruction, load)
+            } else {
+                let keys = a.rhs_keys();
+                PlanePartition::operand::<B>(
+                    &b,
+                    this,
+                    comptime!(instruction.reading_keys(keys)),
+                    load,
+                )
+            }
+        }
+        Descent::Here | Descent::Steps(_) => {
+            if in_a {
+                a
+            } else {
+                b
+            }
+        }
     }
 }
 
@@ -198,28 +249,35 @@ fn decoded_against(mma: bool, own: (ElemType, bool), other: (ElemType, bool)) ->
 /// [`mma`](Tile::mma) with `lhs` filling the instruction's `A`.
 #[cube]
 fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
-    let stored = reads_codes_as_stored(&*this);
     let mma = contracts_through_mma(&*this);
     refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
-    let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
-    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
-    let (lhs_read, rhs_read) = comptime!({
-        let lhs = (lhs_read, lhs_packing.as_stored());
-        let rhs = (rhs_read, rhs_packing.as_stored());
-        (
-            decoded_against(mma, lhs, rhs),
-            decoded_against(mma, rhs, lhs),
-        )
-    });
-    let (lhs_element, rhs_element) = comptime!(if stored {
-        (lhs.element(), rhs.element())
-    } else {
-        (lhs_read, rhs_read)
-    });
+    let (lhs_element, rhs_element) = read_elements(&*this, lhs, rhs);
     let define!(Served) = this.element();
     let define!(Lhs) = lhs_element;
     let define!(Rhs) = rhs_element;
     Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs)
+}
+
+/// The elements this accumulator's contraction reads `lhs` and `rhs` at, `lhs` filling the
+/// instruction's `A`: their codes as stored where the instruction reads them so, else each
+/// factor's read element, a packed one decoded at the other's against a manual-mma instruction.
+#[cube]
+fn read_elements(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!((ElemType, ElemType)) {
+    let stored = reads_codes_as_stored(this);
+    let mma = contracts_through_mma(this);
+    let (lhs_read, rhs_read) = (lhs.read_element(), rhs.read_element());
+    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
+    comptime!({
+        let lhs_pair = (lhs_read, lhs_packing.as_stored());
+        let rhs_pair = (rhs_read, rhs_packing.as_stored());
+        match stored {
+            true => (lhs.element(), rhs.element()),
+            false => (
+                decoded_against(mma, lhs_pair, rhs_pair),
+                decoded_against(mma, rhs_pair, lhs_pair),
+            ),
+        }
+    })
 }
 
 /// Refuses factors out of place for an accumulator contracting through the manual-mma
@@ -412,7 +470,9 @@ fn cmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
 #[cube]
 fn manual_mma_depth(d: &MmaData, lhs: &Tile, #[comptime] out: &Space) -> comptime_type!(usize) {
     match &lhs.kind() {
-        TileKind::PlanePartition(_) => comptime!(lhs.placement().space.contracted_extent(out)),
+        TileKind::PlanePartition(_) => {
+            comptime!(lhs.placement().space.shape().contracted_extent(out.shape()))
+        }
         TileKind::PlaneTile(_)
         | TileKind::Memory(_)
         | TileKind::TmaGmem(_)
@@ -443,8 +503,17 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, shape);
     assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, shape);
     let steps = lane_run_steps::<EL>(shape);
+    let load = deep_load(lhs, rhs);
+    let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+        &lhs.placement().space,
+        &rhs.placement().space
+    ));
+    // A factor one instruction deep decodes its scales only in a lane run.
+    let lhs_run = loads_one_deep_run::<EL>(lhs, MatrixIdent::A, lhs_layout, shape, load);
+    let rhs_run = loads_one_deep_run::<ER>(rhs, MatrixIdent::B, rhs_layout, shape, load);
     let refuses = comptime!(form.is_none() && steps == 1);
-    refuse_factors_for_mma_where(lhs, rhs, refuses);
+    refuse_factor_for_mma_where(lhs, comptime!(refuses && !lhs_run));
+    refuse_factor_for_mma_where(rhs, comptime!(refuses && !rhs_run));
     flattened_k(lhs, rhs, out);
     d.mma::<E, EL, ER>(lhs, rhs, k)
 }
@@ -467,19 +536,12 @@ fn assert_block_scaled_in_memory<F: Numeric>(
     }
 }
 
-/// Refuses scaled factors into a manual-mma fragment where `refuses`.
+/// Refuses a scaled `factor` into a manual-mma fragment where `refuses`.
 #[cube]
-fn refuse_factors_for_mma_where(lhs: &Tile, rhs: &Tile, #[comptime] refuses: bool) {
+fn refuse_factor_for_mma_where(factor: &Tile, #[comptime] refuses: bool) {
     if refuses {
-        refuse_factors_for_mma(lhs, rhs)
+        factor.refuse_factor("PlaneTile::Mma")
     }
-}
-
-/// Refuses scaled factors into a manual-mma fragment.
-#[cube]
-fn refuse_factors_for_mma(lhs: &Tile, rhs: &Tile) {
-    lhs.refuse_factor("PlaneTile::Mma");
-    rhs.refuse_factor("PlaneTile::Mma");
 }
 
 /// [`PlaneTile::mma`] into a plane group's MMA accumulator.
@@ -527,8 +589,9 @@ fn strided_2d(
     let lhs_gathered = lhs.gathered();
     let rhs_gathered = rhs.gathered();
     let flat = comptime!({
-        let kc =
-            Space::merge(&[&lhs.placement().space, &rhs.placement().space]).contracted_extent(out);
+        let kc = Space::merge(&[&lhs.placement().space, &rhs.placement().space])
+            .shape()
+            .contracted_extent(out.shape());
         let dimensions = MatrixDimensions::accumulator(out, &lhs.placement().space);
         let cols = dimensions.cols(out);
         let rows = dimensions.rows(out);
@@ -585,10 +648,22 @@ fn read_col_major(factor: &Tile, #[comptime] window: MatrixLayout) -> comptime_t
 #[cube]
 fn flattened_k(lhs: &Tile, rhs: &Tile, #[comptime] out: &Space) {
     comptime!(assert!(
-        Space::contraction_agrees(&lhs.placement().space, &rhs.placement().space, out),
+        Shape::contraction_agrees(
+            lhs.placement().space.shape(),
+            rhs.placement().space.shape(),
+            out.shape()
+        ),
         "mma: the operands list their contracted dimensions in different orders ({:?} against {:?}), \
          so their `k` edges do not line up",
-        lhs.placement().space.difference(out),
-        rhs.placement().space.difference(out)
+        lhs.placement()
+            .space
+            .shape()
+            .difference(out.shape())
+            .collect::<Vec<_>>(),
+        rhs.placement()
+            .space
+            .shape()
+            .difference(out.shape())
+            .collect::<Vec<_>>()
     ));
 }

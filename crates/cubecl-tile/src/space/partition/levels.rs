@@ -431,7 +431,10 @@ mod tests {
         };
         assert_eq!((x, y, z), (4, 2, 3));
         assert_eq!(
-            partitioning.box_of(ComputeScope::Cube).extents(),
+            partitioning
+                .box_of(ComputeScope::Cube)
+                .extents()
+                .collect::<Vec<_>>(),
             vec![(B, 1), (M, 16), (N, 16), (K, 8)]
         );
     }
@@ -454,7 +457,10 @@ mod tests {
         };
         assert_eq!((x, y, z), (2, 1, 2));
         assert_eq!(
-            stacked.box_of(ComputeScope::Cube).extents(),
+            stacked
+                .box_of(ComputeScope::Cube)
+                .extents()
+                .collect::<Vec<_>>(),
             vec![(M, 16), (E, 4)]
         );
     }
@@ -481,7 +487,7 @@ mod tests {
         let groups = Coverage::Distribute(ComputeScope::PlaneGroup { planes: 4 });
         assert!(levels.iter().any(|level| level.coverage() == groups));
         let partitioning = Partitioning::new(Space::new(&[(M, 1024), (N, 1024), (K, 512)]), levels);
-        assert_eq!(partitioning.instances(groups), 2);
+        assert_eq!(partitioning.as_stated().instances(groups), 2);
         assert_eq!(partitioning.planes_per_cube(), 9);
     }
 
@@ -733,8 +739,8 @@ mod tests {
                 .launch_units(
                     &[M, N],
                     UnitCube {
-                        plane_width: 2,
-                        planes: 1,
+                        plane_unit_count: 2,
+                        plane_count: 1,
                     },
                 )
                 .build(),

@@ -103,6 +103,14 @@ impl Tile {
         matmul::dequantized(self, operand, element)
     }
 
+    /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
+    /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
+    /// handing `mma` both factors' fragments after. The factor as it is where the contraction
+    /// loads no grid of its own.
+    pub fn factor_fragments(&self, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
+        matmul::factor_fragments(self, lhs, rhs, side)
+    }
+
     /// `c += a · b`, added to what the accumulator or memory window holds. A packed factor is
     /// decoded into `f32`, unless the kernel [`dequantized`](Tile::dequantized) it at another
     /// element first, a manual-mma instruction decodes it at its other factor's element, or the
@@ -395,6 +403,15 @@ impl Tile {
     /// This operand's window at `from` on `dimension`, reading zero past `until` (both in
     /// elements), and the scales it carries that span `dimension` windowed with it. A `from` known
     /// at expansion to be 0 moves neither.
+    ///
+    /// # Assumptions
+    ///
+    /// No other dimension of the operand reads a monoid's identity past its edge but the sum's,
+    /// which is zero: a window reads one fill.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where another dimension breaks that Assumption.
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {
         navigation::within(self, dimension, from, until)
     }
@@ -1248,9 +1265,10 @@ impl Tile {
         scales::scale_coords(self, coords, values)
     }
 
-    /// The word of a packed tile holding the value at `coords`, as stored: the read half of
-    /// [`value_in_line`](Tile::value_in_line), which a register fetch issues ahead of the work
-    /// that hides it, leaving the field to [`scale_in_word`](Tile::scale_in_word).
+    /// The value at `coords` as stored, held in a word: the packed word holding it, or a plain
+    /// byte in the low byte of its own. The read half of [`value_in_line`](Tile::value_in_line),
+    /// which a register fetch issues ahead of the work that hides it, leaving the decode to
+    /// [`scale_in_word`](Tile::scale_in_word).
     #[allow(dead_code)] // Reached through its expand, from `Tile::fetch_decoded_from`.
     pub(crate) fn scale_word_at(&self, coords: &Coords<u32>, #[comptime] guard: Guard) -> u32 {
         scales::scale_word_at(self, coords, guard)

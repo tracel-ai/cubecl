@@ -56,8 +56,17 @@ impl GlobalOperand {
     }
 
     /// An operand whose values are handed to `sink` instead of stored, under the stated geometry.
-    /// Under [`Accumulate`](Write::Accumulate) the buffer must hold zero; under
-    /// [`Exclusive`](Write::Exclusive), anything: the first turn replaces it.
+    /// Under [`Exclusive`](Write::Exclusive) the buffer may hold anything: the first turn
+    /// replaces it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `spec` states no packing: a sink is written at the width it states.
+    /// - Under [`Accumulate`](Write::Accumulate), the buffer holds zero.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `spec` states a packing.
     pub fn sink<T: Numeric>(
         sink: ErasedTensor<T, WriteOnly>,
         geometry: RuntimeGeometry,
@@ -86,6 +95,14 @@ impl GlobalOperand {
     }
 
     /// An operand whose values come from `source` instead of memory, under the stated geometry.
+    ///
+    /// # Assumptions
+    ///
+    /// `spec` states no packing: a source is read at the width it states.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `spec` states a packing.
     pub fn source<T: Numeric>(
         source: ErasedTensor<T, ReadOnly>,
         geometry: RuntimeGeometry,
@@ -113,6 +130,17 @@ impl GlobalOperand {
     }
 
     /// This operand as a [`Tile`] at the top of `levels`.
+    ///
+    /// # Assumptions
+    ///
+    /// The spec's projection is valid at the operand's width, every axis it claims partitioned
+    /// ([`PhysicalAxisMap::disjoint`]) is, its paging is one a table resolves, its boundaries name
+    /// every coordinate dimension, and it clamps no line wider than one along the innermost
+    /// dimension. Each of these, broken, would read or write the wrong cells with no error.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the operand breaks one of those Assumptions.
     pub fn tile<T: Numeric>(self, #[comptime] levels: Vec<Level>) -> Tile {
         let place = comptime!(Placement::root(
             self.space.subspace(self.spec.dimensions()),
@@ -304,21 +332,33 @@ pub fn global(operand: GlobalOperand) -> Memory {
         )
         .unwrap_or_else(|why| panic!("GlobalOperand: {vector_size} values a load: {why}"))
     );
-    let parts = load.parts(spec.stored_tiles(), &projection);
+    let parts = load.as_stated().parts(spec.stored_tiles(), &projection);
     // A stated tile's extent is the statement's, not read off the buffer: the reads over it
     // divide by a constant.
-    let stated = comptime!(VectorTile::stated_extents(spec.stored_tiles(), &projection));
+    let stated = comptime!(
+        crate::layout::storage::vector_tile::StatedVectorTile::stated_extents(
+            spec.stored_tiles(),
+            &projection
+        )
+    );
     let mut physical_shape = Coords::<u32>::new();
     let mut physical_strides = Coords::<u32>::new();
     #[unroll]
     for i in 0..rank {
         let part = comptime!(parts[i] as u32);
-        if comptime!(stated[i].is_some()) {
-            physical_shape.push(comptime!(stated[i].unwrap() as u32 / part));
+        let extent = if comptime!(stated[i].is_some()) {
+            comptime!(stated[i].unwrap() as u32).runtime()
         } else {
-            physical_shape.push(geometry.shape().at(i) / part);
-        }
-        physical_strides.push(geometry.strides().at(i) * part / comptime!(vector_size as u32));
+            geometry.shape().at(i)
+        };
+        let axis = axis_in_loads(
+            extent,
+            geometry.strides().at(i),
+            part,
+            comptime!(vector_size as u32),
+        );
+        physical_shape.push(axis.extent_part_count);
+        physical_strides.push(axis.stride_load_count);
     }
     let gmem_projection = projection.positional();
     // The product of the physical shape, so tiled (padded) operands get the logical extent.
@@ -459,7 +499,7 @@ fn direct_axis(
     #[comptime] pa: usize,
 ) -> (i32, u32, u32) {
     let dimension = space.dimension_at(pa);
-    let size = match space.extent_raw(dimension) {
+    let size = match space.shape().extent_raw(dimension) {
         Extent::Static(e) => (comptime!(e / load.extent_along(dimension)) as u32).runtime(),
         Extent::Dynamic => bound.at(pa),
     };
@@ -489,10 +529,10 @@ fn gathered_origin(
     #[comptime] pa: usize,
 ) -> (i32, u32) {
     let axis_map = projection.physical_axis(pa);
-    if axis_map.origin().is_some() {
+    if axis_map.as_stated().origin().is_some() {
         (
-            comptime!(axis_map.origin().unwrap() as i32).runtime(),
-            comptime!(axis_map.residue().unwrap() as u32).runtime(),
+            comptime!(axis_map.as_stated().origin().unwrap() as i32).runtime(),
+            comptime!(axis_map.as_stated().residue().unwrap() as u32).runtime(),
         )
     } else {
         offset_origin(projection, offsets, coefficients, pa)
@@ -513,7 +553,7 @@ fn offset_origin(
         Offset::Static(o) => comptime!(o as i32).runtime(),
         Offset::Dynamic => offsets.at(projection.dynamic_offset_index(pa).unwrap()),
     };
-    if !axis_map.is_rational() {
+    if !axis_map.as_stated().is_rational() {
         (offset, 0u32)
     } else {
         divided_origin(projection, offset, coefficients, pa)
@@ -529,7 +569,7 @@ fn divided_origin(
     coefficients: &Coords<u32>,
     #[comptime] pa: usize,
 ) -> (i32, u32) {
-    let divisor = match projection.physical_axis(pa).divisor() {
+    let divisor = match projection.physical_axis(pa).as_stated().divisor {
         Divisor::Static(d) => comptime!(d as i32).runtime(),
         Divisor::Dynamic { .. } => coefficients
             .at(projection.dynamic_divisor_index(pa).unwrap())
@@ -537,4 +577,106 @@ fn divided_origin(
     };
     let (start, residue) = floor_div_rem(offset, divisor);
     (start, residue.cast::<u32>())
+}
+
+/// One physical axis of a buffer read in loads, as [`axis_in_loads()`] counts it.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+#[expand(derive(Clone))]
+pub struct AxisInLoads {
+    /// The axis's extent, in the parts of it one load covers.
+    pub extent_part_count: u32,
+    /// The stride that steps the axis, in loads of `width` values.
+    pub stride_load_count: u32,
+}
+
+/// An axis of `extent` values stepped by `stride` values, read in loads of `width` values that
+/// each cover `part` of it: its extent and stride counted in loads.
+///
+/// # Assumptions
+///
+/// `part` and `width` are at least one.
+#[cube(harness)]
+fn axis_in_loads(
+    extent: u32,
+    stride: u32,
+    #[comptime] part: u32,
+    #[comptime] width: u32,
+) -> AxisInLoads {
+    AxisInLoads {
+        extent_part_count: extent.divided_by(part.runtime()),
+        stride_load_count: stride * part / width,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use crate::test_scope::test_scope;
+    use cubecl_runtime::TestRuntime;
+
+    /// A stated tile's extent, `64` cut in parts of `4`, as `global` hands it on.
+    #[cube]
+    fn stated_extent_in_parts() {
+        let axis = axis_in_loads(comptime!(64u32).runtime(), 1u32, 4u32, 4u32);
+        let constant = axis.extent_part_count.constant();
+        comptime!(assert_eq!(constant, Some(16)));
+    }
+
+    /// A stated tile's extent stays a constant where the kernel expands, which keeps the radices
+    /// of its pieces static and its reads dividing by a constant.
+    #[test]
+    fn a_stated_extent_stays_constant_in_parts() {
+        stated_extent_in_parts::expand(&test_scope());
+    }
+
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+
+    /// A checked operand masks what overhangs its edge.
+    #[test]
+    fn a_checked_operand_masks_its_overhang() {
+        let spec = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), None]);
+        assert_eq!(overhang_of(&spec), Overhang::Masked);
+    }
+
+    /// An unchecked operand fits its window.
+    #[test]
+    fn an_unchecked_operand_fits() {
+        assert_eq!(overhang_of(&TileSpec::direct(&[M, K])), Overhang::Fits);
+    }
+
+    /// A clamp cannot clamp a line wider than one along the innermost dimension.
+    #[test]
+    #[should_panic(expected = "Boundary::Clamp cannot clamp the vectorized innermost dimension")]
+    fn a_clamped_innermost_dimension_served_wide_panics() {
+        let spec = TileSpec::direct(&[M, K]).with_modes(&[None, Some(Boundary::Clamp)]);
+        check_operand(&Space::new(&[(M, 8), (K, 8)]), &spec, 4);
+    }
+
+    /// A plain innermost axis a load takes a line of counts lines one line apart.
+    #[test]
+    fn a_plain_innermost_axis_counts_lines() {
+        let axis = axis_in_loads::harness::<TestRuntime>(64, 1, 4, 4);
+        assert_eq!(
+            axis,
+            AxisInLoads {
+                extent_part_count: 16,
+                stride_load_count: 1
+            }
+        );
+    }
+
+    /// A coarser axis keeps its extent, its stride divided by the width.
+    #[test]
+    fn a_coarser_axis_strides_in_loads() {
+        let axis = axis_in_loads::harness::<TestRuntime>(8, 64, 1, 4);
+        assert_eq!(
+            axis,
+            AxisInLoads {
+                extent_part_count: 8,
+                stride_load_count: 16
+            }
+        );
+    }
 }

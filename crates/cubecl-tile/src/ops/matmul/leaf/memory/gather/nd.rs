@@ -31,7 +31,7 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     let lhs_check = comptime!(lhs_view.check());
     let rhs_check = comptime!(rhs_view.check());
 
-    let eligible = problem.block.scalars() <= config.budget;
+    let eligible = problem.block.scalars() <= config.budget_register_count;
     // A clamp guard can't be retired by the corner check; see `Tile::guard_provable`.
     let lhs_provable = lhs.guard_provable();
     let rhs_provable = rhs.guard_provable();
@@ -230,8 +230,8 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     // A small register block can still contract a large filter (e.g. a depthwise weight
     // gradient). Bound tap expansion separately while keeping the cells in registers.
     // See https://github.com/tracel-ai/burn/issues/6054.
-    let unroll_taps = unroll && taps <= config.budget;
-    let unroll_steps = unroll && kc <= config.budget && contracted_per_step == 1;
+    let unroll_taps = unroll && taps <= config.budget_register_count;
+    let unroll_steps = unroll && kc <= config.budget_register_count && contracted_per_step == 1;
 
     #[unroll(unroll_taps)]
     for tap in 0..taps {

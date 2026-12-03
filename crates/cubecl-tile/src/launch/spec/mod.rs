@@ -4,6 +4,7 @@
 pub(crate) mod base;
 pub(crate) mod boundary_policy;
 pub(crate) mod delivery;
+pub(crate) mod edges;
 
 pub use base::TileSpec;
 pub use boundary_policy::BoundaryPolicy;

@@ -2,8 +2,8 @@
 //! [`Partitioning`], whose loops hand out [`Region`]s; the [`Launcher`] reads the grid off the same
 //! levels.
 //!
-//! The space and how it is cut: [`Space`] and its [`Shape`], [`Levels`] stating
-//! [`Level`]s from the leaf up, [`Partitioning`] and its [`LevelTable`], the
+//! The space and how it is cut: [`Space`], [`Levels`] stating [`Level`]s from the leaf up,
+//! [`Partitioning`] and its [`LevelTable`], the
 //! [`PlaneOrder`] a launch's planes take, the [`BaseRegion`] and
 //! [`VectorRegion`] it counts in, and the [`Region`]s, [`Leaves`], [`Planes`], [`Walk`]s,
 //! [`Portion`]s and [`Coords`] its loops hand out.
@@ -132,6 +132,7 @@ pub use space::partition::level::Level;
 pub use space::partition::levels::Levels;
 pub use space::planes::Planes;
 pub use space::region::Region;
+pub use space::region::RegionExpand;
 pub use space::vector_region::VectorRegion;
 pub use space::walk::base::Walk;
 pub use stage::base::{FactorStage, StageOrder, StageSource, StageStorage};

@@ -1144,12 +1144,17 @@ pub trait Server:
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
     /// Enable collecting timestamps from the next kernel launched on the
-    /// stream, for a window that holds one launch.
+    /// stream.
     ///
     /// A window opened where the stream is also holds the host preparing that
-    /// launch, which an idle device counts as device time. A backend that can
-    /// stamp the launch itself overrides this; the default opens the window
-    /// where the stream is, as [`start_profile`](Self::start_profile) does.
+    /// launch, which an idle device counts as device time. Opened at the
+    /// launch, the window holds that kernel and everything after it on the
+    /// stream, the host gaps between later launches included.
+    ///
+    /// A backend that can stamp the launch itself overrides this, and a window
+    /// that sees no launch then runs from where it opened. The default opens
+    /// the window where the stream is, as [`start_profile`](Self::start_profile)
+    /// does.
     fn start_profile_at_launch(
         &mut self,
         stream_id: StreamId,
@@ -1827,6 +1832,22 @@ pub enum IoError {
         "Can't allocate {size} bytes: every page size the memory tracks still holds live allocations\n{backtrace}"
     )]
     PageSizesExhausted {
+        /// The size of the allocation in bytes.
+        size: u64,
+        /// The captured backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
+    /// An allocation needs a new page, and its pool already holds as many
+    /// pages as a memory location can number.
+    ///
+    /// A cleanup returns the pages nothing lives on, so reclaiming and
+    /// retrying is a reasonable response.
+    #[error(
+        "Can't allocate {size} bytes: its memory pool already holds the most pages a location can number\n{backtrace}"
+    )]
+    PagesExhausted {
         /// The size of the allocation in bytes.
         size: u64,
         /// The captured backtrace.

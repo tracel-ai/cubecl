@@ -459,6 +459,8 @@ pub struct TileTensorLaunch {
     scales: Vec<TileTensorLaunch>,
     index: Option<(Box<TileTensorLaunch>, Indexing)>,
     codebook: Option<Box<TileTensorLaunch>>,
+    /// The projection's dynamic coefficients and divisors, then its dynamic offsets: an Arrival
+    /// Usage each, handed to the kernel in order.
     runtime_map: (Vec<u32>, Vec<i32>),
 }
 
@@ -515,18 +517,13 @@ impl TileTensorLaunch {
         else {
             return Err(Decline::CodebookOfValuesNotIndices);
         };
-        let ValuesLaunch::Tensor { tensor, width } = &table.values else {
+        let Some(tensor) = table.plain_table() else {
             return Err(Decline::CodebookTableNotPlain);
         };
-        let plain = *width == 1
-            && tensor.shape().len() == 1
+        let one_axis = tensor.shape().len() == 1
             && table.spec.dimensions().len() == 1
-            && table.spec.packing().as_stored()
-            && table.spec.projection().is_direct()
-            && table.scales.is_empty()
-            && table.index.is_none()
             && table.codebook.is_none();
-        if !plain {
+        if !one_axis {
             return Err(Decline::CodebookTableNotPlain);
         }
         let entries = tensor.shape()[0];
@@ -539,8 +536,12 @@ impl TileTensorLaunch {
 
     /// These values read through their projection's runtime half: a value for each of its dynamic
     /// coefficients and divisors (`Scale::Dynamic`, `Divisor::Dynamic`), physical axis major, each
-    /// dimension's divisor last, and for each of its dynamic offsets (`Offset::Dynamic`). Only how
-    /// many there are is checked, as the kernel expands.
+    /// dimension's divisor last, and for each of its dynamic offsets (`Offset::Dynamic`).
+    ///
+    /// # Assumptions
+    ///
+    /// The lengths match the projection's dynamic terms; only that is checked, as the kernel
+    /// expands.
     pub fn runtime_map(mut self, coefficients: Vec<u32>, offsets: Vec<i32>) -> Self {
         self.runtime_map = (coefficients, offsets);
         self
@@ -655,7 +656,15 @@ impl TileTensorLaunch {
 }
 
 impl TileTensorLaunch {
-    /// A TMA tensor map as a tile tensor over `dimensions`: two, or three with `shape.batch` set.
+    /// A TMA tensor map as a tile tensor over `dimensions`.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimensions` are two, or three with `shape.batch` set.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimensions` and `shape.batch` break that Assumption.
     pub fn tensor_map(
         tensor_map: TensorMapArg<Tiled>,
         dimensions: &[Dimension],
@@ -707,6 +716,30 @@ impl TileTensorLaunch {
         &self.spec
     }
 
+    /// The tensor this launch reads where it can serve as a table: a tensor read one value a line
+    /// through a direct projection, its values as stored, under no scales and placed by no table.
+    fn plain_table(&self) -> Option<&TensorArg> {
+        let ValuesLaunch::Tensor { tensor, width } = &self.values else {
+            return None;
+        };
+        if *width != 1 {
+            return None;
+        }
+        if !self.spec.packing().as_stored() {
+            return None;
+        }
+        if !self.spec.projection().is_direct() {
+            return None;
+        }
+        if !self.scales.is_empty() {
+            return None;
+        }
+        if self.index.is_some() {
+            return None;
+        }
+        Some(tensor)
+    }
+
     /// A tensor map landing through `layout`, holding the element its descriptor moves, as `spec`
     /// reads it, under no scales.
     pub(crate) fn of_tensor_map(
@@ -755,16 +788,10 @@ impl TileTensorLaunch {
             self.index.is_none(),
             "TileTensorLaunch::indexed: a table already places these values' windows"
         );
-        let ValuesLaunch::Tensor { tensor, width } = &table.values else {
+        let Some(tensor) = table.plain_table() else {
             return Err(Decline::IndexTableNotU32);
         };
-        let plain_u32 = table.element == u32::elem_type_native()
-            && *width == 1
-            && table.spec.packing().as_stored()
-            && table.spec.projection().is_direct()
-            && table.scales.is_empty()
-            && table.index.is_none();
-        if !plain_u32 {
+        if table.element != u32::elem_type_native() {
             return Err(Decline::IndexTableNotU32);
         }
         let keys = table.spec.dimensions();
@@ -896,6 +923,8 @@ pub struct TileTensorCompilationArg {
     values: ValuesCompilationArg,
     spec: Arc<TileSpec>,
     element: ElemType,
+    /// The compilation arguments of the levels of scales: an Arrival Usage, in the order the
+    /// launch added them.
     scales: Vec<TileTensorCompilationArg>,
     index: Option<(Box<TileTensorCompilationArg>, Indexing)>,
     codebook: Option<Box<TileTensorCompilationArg>>,

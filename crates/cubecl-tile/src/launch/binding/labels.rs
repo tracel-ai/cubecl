@@ -140,7 +140,8 @@ fn kept_axes(
 ) -> (KeptPieces, AxisSteps) {
     let mut kept = KeptPieces::new();
     let mut axes = AxisSteps::new();
-    for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.axes()) {
+    for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.as_stated().axes())
+    {
         // A labelled dimension never drops out: the tile is shaped over it.
         if batches.contains(&dimension) && extent == 1 && !dimensions.contains(&dimension) {
             continue;

@@ -134,6 +134,7 @@ pub fn copy_cast_from(this: &mut Tile, src: &Tile) {
     let space = comptime!(this.placement().space.clone());
     let held = comptime!(this.placement().space.in_order_of(&src.placement().space));
     let holder = comptime!(this.placement().holder());
+    let elements = comptime!((this.element(), src.element()));
     match (this.kind_mut(), &src.kind()) {
         (TileKind::Memory(d), TileKind::PlaneTile(s)) => {
             s.store_cast_window::<Source, Served>(d, &held)
@@ -147,7 +148,7 @@ pub fn copy_cast_from(this: &mut Tile, src: &Tile) {
             .filled_by(holder)
             .fill_cast_from::<Served, Source>(s, &space),
         // The engine stores the box as it lies, so nothing casts on the way.
-        (TileKind::TmaGmem(d), TileKind::Memory(s)) => d.store_from::<Served>(s),
+        (TileKind::TmaGmem(d), TileKind::Memory(s)) => store_box_uncast::<Served>(d, s, elements),
         (TileKind::PlanePartition(d), TileKind::Memory(_)) => {
             d.fill_cast_from::<Served, Source>(src)
         }
@@ -157,6 +158,33 @@ pub fn copy_cast_from(this: &mut Tile, src: &Tile) {
              shared-memory box into a tensor map; nothing else casts"
         ),
     }
+}
+
+/// [`TmaData::store_from`] of `src`'s box into `this`, which the engine stores as it lies.
+///
+/// # Assumptions
+///
+/// The box holds the tensor map's element: `elements` are the map's then the box's, and they
+/// agree.
+///
+/// # Panics
+///
+/// As the kernel expands, where `elements` disagree: a box of another element must be cast into
+/// a staging box of the map's element first.
+#[cube]
+fn store_box_uncast<Served: Numeric>(
+    this: &mut TmaData,
+    src: &Memory,
+    #[comptime] elements: (ElemType, ElemType),
+) {
+    let (served, source) = elements;
+    comptime!(assert!(
+        served == source,
+        "Tile::copy_cast_from: a tensor map of {served:?} should be stored from a box of {served:?}, \
+         not {source:?}: the engine stores the box's bytes as they lie, so cast it into a staging \
+         box of {served:?} first"
+    ));
+    this.store_from::<Served>(src)
 }
 
 #[cube]

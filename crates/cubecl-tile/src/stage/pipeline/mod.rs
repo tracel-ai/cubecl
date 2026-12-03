@@ -6,6 +6,7 @@ pub(crate) mod payload;
 pub(crate) mod plan;
 pub(crate) mod schedule;
 pub(crate) mod slot;
+pub(crate) mod step_contractor;
 
 pub(crate) use base::*;
 pub(crate) use plan::*;

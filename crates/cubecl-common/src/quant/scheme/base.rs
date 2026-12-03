@@ -218,19 +218,26 @@ impl ScaleDtype {
         }
     }
 
-    /// Where a level stored as this dtype puts the largest of its scales under one block of the
-    /// level in the slot after it: that outer scale is the largest one divided by this value, and
-    /// every inner scale under it is stored relative to it.
+    /// Where a level stored as this dtype, over values of format `value`, puts the largest of its
+    /// scales under one block of the level in the slot after it: that outer scale is the largest
+    /// one divided by this value, and every inner scale under it is stored relative to it.
     ///
     /// A dtype narrower than f32's range puts it at its top, which leaves the most room below for
     /// the smaller ones. A dtype whose range reaches f32's puts it at one, so the outer scale is
     /// the largest one itself: at its top, the outer scale would go subnormal and the others
     /// would overflow. For [`ScaleDtype::UE8M0`] that also makes each stored scale a power of two
     /// at most one, the offset of its block below the largest.
-    pub fn largest_under_coarser(&self) -> f32 {
-        match self {
-            ScaleDtype::F16 | ScaleDtype::UE4M3 => self.max_representable(),
-            ScaleDtype::F32 | ScaleDtype::BF16 | ScaleDtype::UE8M0 => 1.0,
+    ///
+    /// [`ScaleDtype::UE8M0`] over [`QuantValue::E2M1`] values puts it at `2^6` instead. An FP8
+    /// matrix instruction takes such a value as `e2m1 · 2^d` in `e4m3`, `d` its block's offset,
+    /// which is exact for every `d` from `+6` (`6 · 2^6 = 384`, under `e4m3`'s 448) down to `-8`:
+    /// landing the largest block at `+6` keeps every block down to 14 below it exact, against 8
+    /// below it at one.
+    pub fn largest_under_coarser(&self, value: QuantValue) -> f32 {
+        match (self, value) {
+            (ScaleDtype::UE8M0, QuantValue::E2M1) => 64.0,
+            (ScaleDtype::F16 | ScaleDtype::UE4M3, _) => self.max_representable(),
+            (ScaleDtype::F32 | ScaleDtype::BF16 | ScaleDtype::UE8M0, _) => 1.0,
         }
     }
 
@@ -797,14 +804,29 @@ mod tests {
 
     #[test]
     fn a_narrow_block_dtype_lands_its_largest_scale_at_its_top() {
-        assert_eq!(ScaleDtype::UE4M3.largest_under_coarser(), 448.0);
+        assert_eq!(
+            ScaleDtype::UE4M3.largest_under_coarser(QuantValue::E2M1),
+            448.0
+        );
     }
 
     /// At its top, the coarser scale would go subnormal: `ue8m0` lands at one, the coarser scale
     /// being the largest block scale itself.
     #[test]
     fn a_block_dtype_reaching_f32s_range_lands_its_largest_scale_at_one() {
-        assert_eq!(ScaleDtype::UE8M0.largest_under_coarser(), 1.0);
+        assert_eq!(
+            ScaleDtype::UE8M0.largest_under_coarser(QuantValue::E4M3),
+            1.0
+        );
+    }
+
+    /// `e2m1 · 2^6` is still exact in `e4m3`, so `ue8m0` over `e2m1` lands its largest block there.
+    #[test]
+    fn ue8m0_over_e2m1_lands_its_largest_scale_at_six() {
+        assert_eq!(
+            ScaleDtype::UE8M0.largest_under_coarser(QuantValue::E2M1),
+            64.0
+        );
     }
 
     #[test]

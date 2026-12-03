@@ -51,7 +51,7 @@ fn launch_unit_matmul<O: Destination>(
         let sum = c_unit.register_accumulator::<f32>(
             &a_unit,
             &b_unit,
-            comptime!(SoftwareMatmul::new(BLOCK[0] * BLOCK[1])),
+            comptime!(SoftwareMatmul::with_register_budget(BLOCK[0] * BLOCK[1])),
             Semiring::SumProd,
         );
         for step in &unit {
@@ -113,16 +113,16 @@ const PROBLEMS: [Problem; 4] = [
 /// Cubes of one plane of one unit, a plane of two, and three planes of two.
 const CUBES: [UnitCube; 3] = [
     UnitCube {
-        plane_width: 1,
-        planes: 1,
+        plane_unit_count: 1,
+        plane_count: 1,
     },
     UnitCube {
-        plane_width: 2,
-        planes: 1,
+        plane_unit_count: 2,
+        plane_count: 1,
     },
     UnitCube {
-        plane_width: 2,
-        planes: 3,
+        plane_unit_count: 2,
+        plane_count: 3,
     },
 ];
 

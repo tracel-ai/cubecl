@@ -32,7 +32,12 @@ impl MatrixDimensions {
         // A dynamic dimension is not a number one.
         let row_split = (0..col_split)
             .rev()
-            .find(|&p| !matches!(space.extent_raw(space.dimension_at(p)), Extent::Static(1)))
+            .find(|&p| {
+                !matches!(
+                    space.shape().extent_raw(space.dimension_at(p)),
+                    Extent::Static(1)
+                )
+            })
             .unwrap_or(col_split.saturating_sub(1));
         MatrixDimensions {
             row_split,
@@ -84,7 +89,12 @@ impl MatrixDimensions {
     pub fn row_dimension(&self, space: &Space) -> usize {
         (self.row_split..self.col_split)
             .rev()
-            .find(|&p| !matches!(space.extent_raw(space.dimension_at(p)), Extent::Static(1)))
+            .find(|&p| {
+                !matches!(
+                    space.shape().extent_raw(space.dimension_at(p)),
+                    Extent::Static(1)
+                )
+            })
             .unwrap_or(self.col_split.saturating_sub(1))
     }
 

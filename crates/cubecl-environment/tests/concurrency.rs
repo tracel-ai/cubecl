@@ -1,10 +1,9 @@
 #![cfg(all(feature = "persistence", not(target_family = "wasm")))]
 //! What several writers on one cache root must not do to each other.
 //!
-//! A Turso `Connection` is `Sync` but refuses concurrent use at runtime with
-//! `Misuse("concurrent use forbidden")`, so each storage holds its own behind
-//! a mutex. These tests run enough work in parallel that a connection shared
-//! without one would be used twice at once.
+//! A database connection serves one call at a time, so each storage holds
+//! its own behind a mutex. These tests run enough work in parallel that a
+//! connection shared without one would be used twice at once.
 
 use cubecl_environment::persistence::{Namespace, Store, StoreOptions};
 

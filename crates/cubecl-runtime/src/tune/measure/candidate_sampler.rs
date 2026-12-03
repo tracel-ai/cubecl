@@ -1,15 +1,14 @@
 use alloc::string::ToString;
 use cubecl_common::profile::ProfileDuration;
-#[cfg(feature = "std")]
-use cubecl_environment::backtrace::BackTrace;
 
 use cubecl_environment::sync::{AtomicBool, Ordering};
 
-use crate::client::{Client, ProfileWindow};
-use crate::execution::{StreamMode, StreamModeOverride};
+use crate::client::{Client, ProfileWindow, Profiler, WindowStart};
+use crate::execution::{StreamMode, StreamModeOverride, hold_for_races};
 use crate::server::{ProfileError, ServerError};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
 use crate::tune::measure::tune_fn::TuneFn;
+use crate::tune::panic_containment::caught;
 use crate::tune::{AutotuneError, TuneDeviceAccess, TuneInputs, TuneStage};
 use alloc::boxed::Box;
 use core::any::Any;
@@ -184,7 +183,9 @@ impl<'c> CandidateSampler<'c> {
 
 impl CandidateSampler<'_> {
     /// [`hold`](Self::hold) under exclusive access: a hold that fails once `task` started is
-    /// `task`'s own panic, raised again.
+    /// `task`'s own panic, raised again. The races `task` runs are
+    /// [exclusive](crate::execution::LaunchPurpose::ExclusiveRace): no other launch loads a kernel
+    /// while the device is held, so the server may refuse theirs for spilling registers.
     fn hold_exclusively<'t, R: Send + 'static>(
         &self,
         task: impl FnOnce() -> R + Send + 't,
@@ -193,7 +194,7 @@ impl CandidateSampler<'_> {
         let running = &started;
         let held = self.client.exclusive(move || {
             running.store(true, Ordering::Relaxed);
-            task()
+            hold_for_races(task)
         });
         assert!(
             held.is_ok() || !started.load(Ordering::Relaxed),
@@ -254,7 +255,9 @@ impl CandidateSampler<'_> {
             func()
         };
         let profiled = match self.access {
-            TuneDeviceAccess::Exclusive => self.client.profile(func, name),
+            TuneDeviceAccess::Exclusive => {
+                Profiler::new(self.client).profile(WindowStart::AtLaunch, func, name)
+            }
             TuneDeviceAccess::Shared => profile_on_stream(self.client, func),
         };
         profiled.map_err(|error| {
@@ -285,24 +288,8 @@ fn logged(error: AutotuneError) -> AutotuneError {
     error
 }
 
-/// What `task` returns, or the panic it stopped on. Without `std` a panic is never caught.
-fn caught<R>(task: impl FnOnce() -> R) -> Result<R, ServerError> {
-    #[cfg(feature = "std")]
-    {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).map_err(|payload| {
-            ServerError::Generic {
-                reason: crate::panic_message::panic_message(&*payload),
-                backtrace: BackTrace::capture(),
-            }
-        })
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        Ok(task())
-    }
-}
-
-/// `func` timed between a window opened and closed on `client`'s calling stream, the window
+/// `func` timed on `client`'s calling stream to where it ends, from the first kernel it launches
+/// where the backend can stamp a launch and from where the stream is otherwise, the window
 /// abandoned where `func` unwinds.
 fn profile_on_stream<O>(
     client: &Client,
@@ -310,7 +297,7 @@ fn profile_on_stream<O>(
 ) -> Result<(O, ProfileDuration), ProfileError> {
     let mut open = OpenWindow {
         client,
-        window: Some(client.profile_start()?),
+        window: Some(Profiler::new(client).start(WindowStart::AtLaunch)?),
     };
     let out = func();
     let window = open.take();
@@ -343,16 +330,6 @@ impl Drop for OpenWindow<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn a_caught_panic_answers_with_its_message() {
-        let caught = caught(|| panic!("the block divides the vector"));
-
-        assert!(
-            matches!(caught, Err(ServerError::Generic { reason, .. }) if reason == "the block divides the vector")
-        );
-    }
 
     #[test]
     fn a_sample_the_candidate_rejected_keeps_its_rejection() {

@@ -602,22 +602,25 @@ fn a_relay_promises_nothing_about_what_its_cubes_write() {
     }
 }
 
-/// An `atomic_add` whose result is dropped observes no other cube, so the buffers beside it keep
-/// their promises.
+/// An `atomic_add` whose result is dropped observes no other cube, so the read-only buffers beside
+/// it keep their promises.
 #[test]
-fn a_dropped_atomic_add_keeps_the_promises() {
+fn a_dropped_atomic_add_keeps_the_read_only_promises() {
     let params = entry_params(tally_kernel(), "gfx1151");
     assert!(
         params[0].contains("noalias") && params[0].contains("readonly"),
         "the input:\n{params:#?}"
     );
-    assert!(params[1].contains("noalias"), "the output:\n{params:#?}");
+    assert!(
+        !params[1].contains("noalias"),
+        "the output is written, so it is promised nothing:\n{params:#?}"
+    );
 }
 
 /// A `Peer` buffer may be written by another device while the kernel runs, so it is promised
 /// nothing, and an atomic on it synchronizes at system scope and is not promised device-local
 /// memory, which would make a float add one that is not atomic across the link. The kernel's
-/// own buffers keep their promises.
+/// own read-only buffers keep their promises.
 #[test]
 fn a_peer_buffer_is_promised_nothing() {
     let params = entry_params(peer_tally_kernel(), "gfx1151");
@@ -629,7 +632,10 @@ fn a_peer_buffer_is_promised_nothing() {
         params[0].contains("noalias") && params[0].contains("readonly"),
         "the input:\n{params:#?}"
     );
-    assert!(params[1].contains("noalias"), "the output:\n{params:#?}");
+    assert!(
+        !params[1].contains("noalias"),
+        "the output is written, so it is promised nothing:\n{params:#?}"
+    );
     let module = module_of(peer_tally_kernel(), &GfxArch::parse("gfx1151"));
     let add = module
         .ir
@@ -749,14 +755,18 @@ fn a_unit_fence_lowers_to_the_syncscope_of_its_scope() {
     }
 }
 
+/// A kernel without atomics promises its read-only buffers, and nothing about the ones it writes.
 #[test]
-fn a_kernel_without_atomics_keeps_its_promises() {
+fn a_kernel_without_atomics_promises_only_what_it_reads() {
     let params = entry_params(scale_kernel(AddressType::U32), "gfx1151");
     assert!(
         params[0].contains("noalias") && params[0].contains("readonly"),
         "the input:\n{params:#?}"
     );
-    assert!(params[1].contains("noalias"), "the output:\n{params:#?}");
+    assert!(
+        !params[1].contains("noalias"),
+        "the output is written, so it is promised nothing:\n{params:#?}"
+    );
 }
 
 /// An `e2m1x2` cast compiles on a part with no fp4 conversion of its own, a Strix Halo's: the

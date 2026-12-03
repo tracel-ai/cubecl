@@ -21,11 +21,10 @@ const BATCH: usize = 1024;
 /// whatever [`BATCH`] allows.
 ///
 /// A transaction's pages sit in the write-ahead log until it commits, and the
-/// log index the engine shares between processes holds 262,144 frames, about
-/// 1 GiB of 4 KiB pages. A transaction past that can never be checkpointed:
-/// the index is marked overflowed and every later transaction on the file
-/// fails as busy. A compiled kernel runs to hundreds of kilobytes, so a batch
-/// of [`BATCH`] of them passes it alone; this keeps each one far below.
+/// log keeps the size its largest transaction grew it to until the next
+/// checkpoint truncates it. A compiled kernel runs to hundreds of kilobytes,
+/// so a batch of [`BATCH`] of them would grow the log by hundreds of
+/// megabytes; this keeps each one far below.
 const BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// What an [`import`] copied.
