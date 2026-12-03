@@ -3,8 +3,8 @@
 use crate::{prelude::*, shared::to_llvm::lower_by_target};
 use cubecl_core::ir::{
     dialect::matrix::{
-        CastOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp, MmaQuantizedOp,
-        MultiplyAccumulateOp, RegistersOp, StMatrixOp, StoreOp, WgmmaCommitGroupOp,
+        CastOp, FillOp, FromRegistersOp, LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp,
+        MmaQuantizedOp, MultiplyAccumulateOp, RegistersOp, StMatrixOp, StoreOp, WgmmaCommitGroupOp,
         WgmmaDescriptorOp, WgmmaFenceOp, WgmmaFenceOperandOp, WgmmaOp, WgmmaWaitGroupOp,
     },
     types::matrix::MatrixType,
@@ -66,6 +66,7 @@ dispatch_matrix_op!(MmaManualScaledOp, ["nvptx" Nvptx => crate::nvptx::matrix::m
 dispatch_matrix_op!(MmaQuantizedOp, ["amdgpu" AmdGpu => crate::amdgpu::matrix::mma_quantized]);
 // Only the AMDGPU lowering states which lane holds which cell of a fragment.
 dispatch_matrix_op!(RegistersOp, ["amdgpu" AmdGpu => crate::amdgpu::matrix::registers]);
+dispatch_matrix_op!(FromRegistersOp, ["amdgpu" AmdGpu => crate::amdgpu::matrix::from_registers]);
 dispatch_matrix_op!(LdMatrixOp, ld_matrix);
 dispatch_matrix_op!(StMatrixOp, st_matrix);
 

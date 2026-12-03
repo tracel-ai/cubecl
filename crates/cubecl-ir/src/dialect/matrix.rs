@@ -167,6 +167,27 @@ pub struct RegistersOp {
     pub registers: Value,
 }
 
+/// Write the cells a lane holds of a fragment from an array of registers, in the order the
+/// target's element positions place them: the inverse of [`RegistersOp`]. Only a compiler that
+/// states its fragment positions lowers it.
+///
+/// # Assumptions
+///
+/// - `registers` holds exactly the cells a lane holds of `matrix`.
+///
+/// # Guarantees
+///
+/// - The lane's `i`-th element of `matrix`, in the order of the target's element positions, is
+///   cell `i` of `registers`, counted across them.
+#[cube_op(name = "matrix.from_registers")]
+#[result_ty(none)]
+#[op_traits(CanMaterialize, HasSideEffects)]
+pub struct FromRegistersOp {
+    pub registers: Value,
+    #[operand(ptr_write)]
+    pub matrix: Value,
+}
+
 #[cube_op(name = "matrix.ldmatrix")]
 #[result_ty(none)]
 #[op_traits(CanMaterialize, HasSideEffects)]

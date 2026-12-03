@@ -57,7 +57,9 @@ use alloc::format;
 use cubecl_ir::{
     ElemType, ElementPositions, ExpandValue, FragmentPositions, Scope, VectorSize,
     attributes::ZeroAttr,
-    dialect::matrix::{LdMatrixOp, MmaManualOp, MmaManualScaledOp, RegistersOp, StMatrixOp},
+    dialect::matrix::{
+        FromRegistersOp, LdMatrixOp, MmaManualOp, MmaManualScaledOp, RegistersOp, StMatrixOp,
+    },
     ident,
     interfaces::{ScalarType, TypedExt},
     pliron::value::Value,
@@ -182,6 +184,29 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     pub fn to_registers<N: Size>(&self) -> Array<Vector<C::Scalar, N>> {
         unexpanded!()
     }
+
+    /// Write the cells this lane holds of the fragment from `registers`, `N` to a register, in
+    /// the order [`to_registers`](Self::to_registers) reads them: the inverse of it.
+    ///
+    /// # Assumptions
+    ///
+    /// - The target states which lane holds which cell of a fragment
+    ///   ([`FragmentPositions::AsElementPositions`]).
+    /// - `registers` holds every cell a lane holds of the fragment, as
+    ///   [`to_registers`](Self::to_registers) reads them.
+    ///
+    /// # Guarantees
+    ///
+    /// - The fragment's cell at `position_of_nth(lane, i)` is cell `i` of `registers`, counted
+    ///   across them.
+    ///
+    /// # Panics
+    ///
+    /// - At expansion, where the target hides its fragments' positions.
+    pub fn load_registers<N: Size>(&mut self, registers: &Array<Vector<C::Scalar, N>>) {
+        let _ = registers;
+        unexpanded!()
+    }
 }
 
 impl<C: CubeType, S: MatrixScope> MatrixExpand<C, S> {
@@ -244,6 +269,25 @@ impl<C: CubeType, S: MatrixScope> MatrixExpand<C, S> {
         let out = registers.__extract_list(scope);
         scope.register(&RegistersOp::new(scope.ctx_mut(), self.elem, out));
         registers
+    }
+
+    #[doc(hidden)]
+    pub fn __expand_load_registers_method<N: Size>(
+        &mut self,
+        scope: &Scope,
+        registers: &NativeExpand<Array<Vector<C::Scalar, N>>>,
+    ) where
+        C: CubePrimitive,
+    {
+        let mma = &scope.state().target_properties.mma;
+        assert_eq!(
+            mma.fragment_positions,
+            FragmentPositions::AsElementPositions,
+            "Matrix::load_registers: the target should state which lane holds which cell of a \
+             fragment"
+        );
+        let registers = registers.read_value(scope);
+        scope.register(&FromRegistersOp::new(scope.ctx_mut(), registers, self.elem));
     }
 
     #[doc(hidden)]

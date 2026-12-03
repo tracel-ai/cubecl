@@ -17,8 +17,8 @@ use cubecl_core::ir::{
     CoordinatePart, ElemType, ElementIndex,
     amd::{AmdMatrixCore, AmdMfma, AmdWmma},
     dialect::matrix::{
-        CastOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MultiplyAccumulateOp, RegistersOp,
-        StMatrixOp, StoreOp,
+        CastOp, FillOp, FromRegistersOp, LdMatrixOp, LoadOp, MmaManualOp, MultiplyAccumulateOp,
+        RegistersOp, StMatrixOp, StoreOp,
     },
     features::MmaConfig,
     types::{MatrixIdent, MatrixLayout, MatrixShape, matrix::MatrixType},
@@ -904,6 +904,40 @@ pub fn registers(
     let value = load_fragment(ctx, rw, matrix, frag_ty);
     let dense = gather_slots(ctx, rw, value, elems, step);
     store_fragment(ctx, rw, registers, dense);
+
+    rw.erase_operation(ctx, old_op);
+    Ok(())
+}
+
+/// The cells a lane holds of a fragment written from its registers, register cell `i` at the
+/// lane's element `i` of [`element_positions`](AmdMatrixCore::element_positions): the fragment's
+/// slot `i * step`, the inverse of [`registers`].
+pub fn from_registers(
+    op: &FromRegistersOp,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    operands_info: &OperandsInfo,
+) -> Result<()> {
+    let old_op = op.get_operation();
+    let matrix = op.matrix(ctx);
+    let registers = op.registers(ctx);
+
+    let ty = matrix_of(ctx, operands_info, matrix);
+    let (elems, step) = fragment_layout(ctx, &ty);
+    let (registers_ty, _) = registers_as_vector(ctx, operands_info, registers);
+    let held = registers_ty
+        .deref(ctx)
+        .downcast_ref::<LlvmVectorType>()
+        .map(|vector| vector.num_elements() as usize);
+    assert_eq!(
+        held,
+        Some(elems),
+        "the registers a fragment is written from should hold the {elems} cells its lane holds"
+    );
+
+    let dense = registers_value(ctx, rw, registers, registers_ty);
+    let spread = spread_slots(ctx, rw, dense, elems, step);
+    store_fragment(ctx, rw, matrix, spread);
 
     rw.erase_operation(ctx, old_op);
     Ok(())
