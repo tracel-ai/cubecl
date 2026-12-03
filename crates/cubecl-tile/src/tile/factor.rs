@@ -340,9 +340,11 @@ impl FactorExpand {
         self.scaled() && (self.kept_beside || self.innermost_word_field(scope).is_some())
     }
 
-    /// This factor's stage as `spec` shapes the values': the scales staged beside them, laid out
-    /// plain whatever the values' storage and contraction, since no instruction fragment-loads
-    /// them.
+    /// This factor's stage as `spec` shapes the values': the innermost scales staged beside them,
+    /// laid out plain whatever the values' storage and contraction, since no instruction
+    /// fragment-loads them; every coarser level as it is, unstaged, each one value over the
+    /// operand read at the origin, which the sum opened over the stage takes
+    /// ([`SumShare::OpenedInnermost`](crate::SumShare)).
     pub fn staged(&self, scope: &Scope, spec: &StageSpec) -> FactorExpand {
         let spec = StageSpec {
             request: StageRequest {
@@ -353,15 +355,16 @@ impl FactorExpand {
             },
             ..spec.clone()
         };
+        let staged = stage_one::expand(scope, &self.beside(), spec);
         FactorExpand {
-            scales: vec![stage_one::expand(scope, self.beside(), spec)],
+            scales: core::iter::once(staged).chain(self.coarser()).collect(),
             ..self.clone()
         }
     }
 
     /// Fill this factor's stage from `src`, the factor it stages windowed as the values are.
     pub fn fill_from(&self, scope: &Scope, src: &FactorExpand, meeting: &MeetingExpand) {
-        meeting.__expand_fill_method(scope, &mut self.beside().clone(), src.beside());
+        meeting.__expand_fill_method(scope, &mut self.beside(), &src.beside());
     }
 
     /// The scales as a slot plans them, beside the values they scale.
@@ -376,7 +379,7 @@ impl FactorExpand {
 
     /// Free the shared memory this factor's stage holds.
     pub fn free_stage(&self, scope: &Scope) {
-        self.beside().clone().__expand_free_stage_method(scope);
+        self.beside().__expand_free_stage_method(scope);
     }
 
     /// Each scale a value is read under, the innermost first, as a [`ScaleSplit`] reads it.
@@ -444,19 +447,19 @@ impl FactorExpand {
         )
     }
 
-    /// The scale tile staged beside the values, which are under it alone.
-    fn beside(&self) -> &TileExpand {
-        let mut scales = self.leaves();
-        let scale = scales
-            .next()
-            .expect("Factor: these values should carry a scale to stage beside them");
-        assert!(
-            scales.next().is_none(),
-            "Factor: values under words of block scales carry no other scale, since the \
-             block-scaled instruction that reads them holds one; take the coarser one out for the \
-             sum (`Tile::factor`)"
-        );
-        scale
+    /// The innermost scale tile, the one staged beside the values, read alone. A coarser level
+    /// stays where it lies ([`staged`](FactorExpand::staged)): a lane run or a step leaves it to
+    /// the sum, and a block-scaled instruction, which holds one scale, refuses values under one.
+    fn beside(&self) -> TileExpand {
+        self.innermost_tile()
+            .expect("Factor: these values should carry a scale to stage beside them")
+    }
+
+    /// Every level outside the innermost, each read alone, the innermost first.
+    fn coarser(&self) -> impl Iterator<Item = TileExpand> + '_ {
+        self.leaves()
+            .skip(1)
+            .map(|scale| scale.with_factor(FactorExpand::default()))
     }
 
     /// The innermost scale tile, which a write or a calibration fills.

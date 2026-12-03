@@ -701,6 +701,25 @@ mod tests {
         crate::tile::scales::check_sum_takes_owed_scales(false, plan.split.sends_to_sum(&levels));
     }
 
+    /// A stage of codes under words of block scales and a per-tensor scale, as its staging plans
+    /// it knowing no landing element: the words are the one level its decode keeps, beside the
+    /// codes, and the per-tensor scale is the sum's, so the stage owes it.
+    #[test]
+    fn codes_stage_keeps_its_block_words_and_owes_the_global() {
+        let words = ScaleLevel {
+            words: true,
+            ..block(ScaleDtype::UE4M3)
+        };
+        let levels = vec![words, global()];
+        let mut staged = request(levels.clone(), F16, SumShare::OpenedInnermost);
+        staged.site.into = None;
+        let plan = DecodePlan::of(&staged, &hidden());
+        assert_eq!(plan.split.kept_level_count, 1);
+        assert!(!plan.split.folds_whole_levels);
+        assert!(!plan.split.keeps(1, &levels[1]));
+        assert!(plan.split.sends_to_sum(&levels));
+    }
+
     /// Values a fill or a leaf decodes give the sum every level; codes a lane run or a step
     /// decodes give it the levels outside the innermost; codes a block-scaled instruction reads
     /// as stored, and a product held in fragments, give it nothing.
