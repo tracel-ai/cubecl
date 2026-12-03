@@ -339,7 +339,7 @@ impl PlaneTile {
         #[comptime] origin: (usize, usize),
     ) {
         match self {
-            PlaneTile::Cmma(d) => d.scale::<T>(scales, origin),
+            PlaneTile::Cmma(d) => scale_cmma::<T>(&*d, scales, origin),
             PlaneTile::Mma(d) => d.scale::<T>(scales, origin),
             PlaneTile::Registers(d) => d.scale::<T>(scales, origin),
             PlaneTile::Wgmma(_) => panic!(

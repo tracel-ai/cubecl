@@ -161,17 +161,11 @@ impl CmmaData {
     }
 
     /// This fragment, whose first cell lies at `origin` of the sum's window, with each cell under
-    /// its `scales`: in the registers its units hold its cells in where the target states which
-    /// unit holds which ([`scale_in_registers`](Self::scale_in_registers)), bounced through the
-    /// fragment's slot of the plane's scratch as [`mul_along`](Self::mul_along) bounces it where
-    /// it hides them, since such a fragment is not read cell by cell.
+    /// its `scales`, bounced through the fragment's slot of the plane's scratch as
+    /// [`mul_along`](Self::mul_along) bounces it: a fragment whose positions the target hides is
+    /// not read cell by cell ([`scale_cmma`] picks).
     pub fn scale<T: Numeric>(&self, scales: &mut CellScales, #[comptime] origin: (usize, usize)) {
-        let target = comptime::target_properties().comptime();
-        if comptime!(target.mma.fragment_positions == FragmentPositions::AsElementPositions) {
-            self.scale_in_registers::<T>(scales, origin);
-        } else {
-            self.bounced::<T>(|| self.scale_spilled::<T>(scales, origin));
-        }
+        self.bounced::<T>(|| self.scale_spilled::<T>(scales, origin));
     }
 
     /// [`scale`](Self::scale) in the registers this fragment's units hold its cells in
@@ -776,6 +770,24 @@ mod held_fragment_tests {
     #[should_panic(expected = "Matrix::downcast: the fragment holds")]
     fn a_held_fragment_refuses_another_element() {
         fragment_stored_at::expand::<f16, f32>(&test_scope());
+    }
+}
+
+/// `fragment`, whose first cell lies at `origin` of the sum's window, with each cell under its
+/// `scales`: in its units' registers where the target states which unit holds which cell
+/// ([`CmmaData::scale_in_registers`]), bounced through scratch where it hides them
+/// ([`CmmaData::scale`]).
+#[cube]
+pub fn scale_cmma<T: Numeric>(
+    fragment: &CmmaData,
+    scales: &mut CellScales,
+    #[comptime] origin: (usize, usize),
+) {
+    let target = comptime::target_properties().comptime();
+    if comptime!(target.mma.fragment_positions == FragmentPositions::AsElementPositions) {
+        fragment.scale_in_registers::<T>(scales, origin);
+    } else {
+        fragment.scale::<T>(scales, origin);
     }
 }
 
