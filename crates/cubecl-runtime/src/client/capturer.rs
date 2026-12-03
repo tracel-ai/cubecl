@@ -178,8 +178,8 @@ impl GraphCapturer<'_> {
         self.record_once(work)
     }
 
-    /// [`prepare`](Self::prepare) a retry of the recording just refused on this stream for
-    /// keeping a buffer it placed as a temporary, and answer whether there was one (see
+    /// [`prepare`](Self::prepare) a retry of the recording just refused on this stream, and
+    /// answer whether there was one (see
     /// [`Server::graph_prepare_retry`](crate::server::Server::graph_prepare_retry)).
     fn prepare_retry(&self) -> Result<bool, ServerError> {
         on_stream(self.client, move |server, stream_id| {

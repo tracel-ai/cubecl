@@ -12,8 +12,8 @@ use cubecl::prelude::*;
 use super::{Bound, boundaries::Boundaries, derivation::Derivation, labels::Labels};
 use crate::BoundaryPolicy;
 use crate::{
-    Decline, DecodeInstructions, Delivery, Dimension, Extent, Field, Geometry, Launcher,
-    LineMisfit, Packing, Projection, Storage, StoragePartitioning, TileSpec, VectorTile,
+    Decline, DecodeInstructions, Dimension, Extent, Field, Geometry, Launcher, LineMisfit, Packing,
+    Projection, Storage, StoragePartitioning, TileSpec, VectorTile,
 };
 
 /// Typestate marker: the operand's dimensions are not yet stated.
@@ -36,8 +36,6 @@ pub struct ArgData<'a> {
     /// The stated policy; `None` derives one from the overhangs.
     pub boundary: Option<BoundaryPolicy>,
     pub packing: Packing,
-    /// Who moves the operand into a stage ([`delivery`](Arg::delivery)).
-    pub delivery: Delivery,
     /// Whether the labelled axes bind in stride order ([`in_stride_order`](Arg::in_stride_order)).
     pub in_stride_order: bool,
 }
@@ -121,13 +119,6 @@ impl<'a> Arg<'a, Labelled> {
         self
     }
 
-    /// Who moves this operand into a stage ([`SyncPerUnit`](Delivery::SyncPerUnit) unless
-    /// stated); the kernel is the same either way.
-    pub fn delivery(mut self, delivery: Delivery) -> Self {
-        self.data.delivery = delivery;
-        self
-    }
-
     /// The operand, bound, or the [`Decline`] saying why it cannot be.
     ///
     /// # Errors
@@ -183,7 +174,6 @@ impl<'a> Arg<'a, Unlabelled> {
                 vector_value_count: 1,
                 boundary: None,
                 packing: Packing::Plain,
-                delivery: Delivery::SyncPerUnit,
                 in_stride_order: false,
             },
             _state: PhantomData,
@@ -257,7 +247,6 @@ impl<'a> Arg<'a, Labelled> {
             packing,
             storage,
             stored_tiles,
-            data.delivery,
         );
         spec.servable()?;
         Ok(Derived { spec, geometry })

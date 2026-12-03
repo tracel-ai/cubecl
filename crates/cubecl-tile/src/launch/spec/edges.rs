@@ -1,10 +1,10 @@
 //! What decides how a launch reads an operand's edges ([`Edges`]).
 
 use crate::tile::kind::memory::base::BoundaryModes;
-use crate::{Boundary, Decline, Delivery, Issuer, Monoid, Packing, Storage};
+use crate::{Boundary, Decline, Monoid, Packing, Storage};
 
 /// The facts of an operand's spec that decide how a launch reads its edges: the mode of each
-/// coordinate dimension, and the packing, storage and delivery those edges are read through.
+/// coordinate dimension, and the packing and storage those edges are read through.
 #[derive(Clone, Copy, Debug)]
 pub struct Edges<'a> {
     /// The mode of each coordinate dimension, empty where every one is unchecked: a Position
@@ -12,7 +12,6 @@ pub struct Edges<'a> {
     pub modes: &'a [Option<Boundary>],
     pub packing: Packing,
     pub storage: Storage,
-    pub delivery: Delivery,
 }
 
 impl Edges<'_> {
@@ -23,9 +22,6 @@ impl Edges<'_> {
         // 0, which need not be the value 0, so it keeps the identity it states.
         let plain = matches!(self.packing, Packing::Plain);
         let modes = BoundaryModes { modes: self.modes };
-        for boundary in modes.filled_sum_as_zero(plain) {
-            self.delivery.reads_edge(boundary)?;
-        }
         let identity = self
             .modes
             .iter()
@@ -55,10 +51,7 @@ impl Edges<'_> {
         {
             return Err(Decline::CheckedInsideStorageTile { level });
         }
-        match self.delivery.issuer() {
-            Issuer::Unit => Ok(()),
-            Issuer::Cube => Err(Decline::TensorMovedAsTensorMap(self.delivery)),
-        }
+        Ok(())
     }
 
     /// The modes these edges take once `stated` replaces them, one entry per coordinate dimension:
@@ -104,7 +97,6 @@ mod tests {
             modes,
             packing: Packing::Plain,
             storage: Storage::Strided,
-            delivery: Delivery::SyncPerUnit,
         }
     }
 
@@ -135,21 +127,6 @@ mod tests {
         assert_eq!(
             edges(&kept).with_stated(&[None, MAX], 4),
             Ok(vec![None, MAX])
-        );
-    }
-
-    /// An engine that moves memory to memory fills past the edge with zero, never a max's
-    /// identity.
-    #[test]
-    fn an_identity_edge_moved_memory_to_memory_is_not_servable() {
-        let modes = [None, MAX];
-        let moved = Edges {
-            delivery: Delivery::AsyncPerUnit,
-            ..edges(&modes)
-        };
-        assert_eq!(
-            moved.servability(),
-            Err(Decline::IdentityEdgePastDelivery(Delivery::AsyncPerUnit))
         );
     }
 
@@ -189,35 +166,6 @@ mod tests {
         );
     }
 
-    /// A tensor map's copy engine also writes zero past the edge: an identity edge declines for
-    /// what it reads before the delivery is asked whether it moves a tensor.
-    #[test]
-    fn an_identity_edge_through_a_tensor_map_declines_for_its_fill() {
-        let modes = [None, MAX];
-        let mapped = Edges {
-            delivery: Delivery::Tma,
-            ..edges(&modes)
-        };
-        assert_eq!(
-            mapped.servability(),
-            Err(Decline::IdentityEdgePastDelivery(Delivery::Tma))
-        );
-    }
-
-    /// A tensor map's delivery moves no tensor.
-    #[test]
-    fn a_tensor_moved_as_a_tensor_map_is_not_servable() {
-        let modes = [None, None];
-        let mapped = Edges {
-            delivery: Delivery::Tma,
-            ..edges(&modes)
-        };
-        assert_eq!(
-            mapped.servability(),
-            Err(Decline::TensorMovedAsTensorMap(Delivery::Tma))
-        );
-    }
-
     /// A check added on the innermost dimension of a line wider than one could cut the line.
     #[test]
     fn a_check_added_on_a_wide_lines_innermost_dimension_is_declined() {
@@ -253,16 +201,5 @@ mod tests {
             packed.servability(),
             Err(Decline::IdentityEdgeOfPackedValues)
         );
-    }
-
-    /// The sum's identity reads zero, so a delivery moving memory to memory fills it.
-    #[test]
-    fn a_memory_to_memory_delivery_fills_a_sum_identity_edge() {
-        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
-        let moved = Edges {
-            delivery: Delivery::AsyncPerUnit,
-            ..edges(&modes)
-        };
-        assert_eq!(moved.servability(), Ok(()));
     }
 }

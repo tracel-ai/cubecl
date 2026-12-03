@@ -11,7 +11,7 @@ use cubecl::ir::{DeviceProperties, ElemType, FloatKind, TargetProperties};
 use hashbrown::{Equivalent, HashMap};
 
 use super::instruction::{FragmentSource, Instruction, OpenedBy, ShapedInstruction};
-use crate::launch::{Delivery, VectorRequirement};
+use crate::launch::{CopyEngine, VectorRequirement};
 use crate::{ComputeScope, Scratch, StageStorage};
 
 /// The Step of a product a Scope holds: `m × n × k` of fragments loaded from `lhs` and `rhs`,
@@ -115,7 +115,7 @@ impl ProductStep {
     pub fn stage_storage(
         &self,
         stated: StageStorage,
-        delivery: Delivery,
+        delivery: CopyEngine,
         device: &DeviceProperties,
         target: &TargetProperties,
     ) -> Option<StageStorage> {
@@ -464,7 +464,7 @@ mod tests {
         step: ProductStep,
         device: &DeviceProperties,
         chunks: RowChunks,
-        delivery: Delivery,
+        delivery: CopyEngine,
     ) -> Option<StageStorage> {
         step.stage_storage(tiled(chunks), delivery, device, &sum_is_next_a())
     }
@@ -473,7 +473,7 @@ mod tests {
     /// M2's `8 × 8 × 8` and an `sm_80`'s `16 × 16 × 16`.
     #[test]
     fn a_fragment_api_step_pads_a_swizzled_stage() {
-        let sync = Delivery::SyncPerUnit;
+        let sync = CopyEngine::Units;
         assert_eq!(
             staged(step([8, 8, 8]), &metal(), RowChunks::Swizzled, sync),
             Some(tiled(RowChunks::Padded))
@@ -488,7 +488,7 @@ mod tests {
     /// `16 × 8 × 16`, whoever fills it.
     #[test]
     fn a_transported_step_keeps_a_swizzled_stage() {
-        for delivery in [Delivery::SyncPerUnit, Delivery::Tma] {
+        for delivery in [CopyEngine::Units, CopyEngine::Tma] {
             assert_eq!(
                 staged(step([16, 8, 16]), &cuda(), RowChunks::Swizzled, delivery),
                 Some(tiled(RowChunks::Swizzled)),
@@ -506,12 +506,17 @@ mod tests {
                 step([16, 16, 16]),
                 &cuda(),
                 RowChunks::Swizzled,
-                Delivery::Tma
+                CopyEngine::Tma
             ),
             Some(tiled(RowChunks::InOrder))
         );
         assert_eq!(
-            staged(step([16, 8, 16]), &cuda(), RowChunks::Padded, Delivery::Tma),
+            staged(
+                step([16, 8, 16]),
+                &cuda(),
+                RowChunks::Padded,
+                CopyEngine::Tma
+            ),
             Some(tiled(RowChunks::InOrder))
         );
     }
@@ -519,7 +524,7 @@ mod tests {
     /// A stage in order, or no tiled one, stays as it is.
     #[test]
     fn a_stage_in_order_stays_as_it_is() {
-        let sync = Delivery::SyncPerUnit;
+        let sync = CopyEngine::Units;
         assert_eq!(
             staged(step([8, 8, 8]), &metal(), RowChunks::InOrder, sync),
             Some(tiled(RowChunks::InOrder))
@@ -538,7 +543,7 @@ mod tests {
                 step([16, 16, 16]),
                 &plain(),
                 RowChunks::Swizzled,
-                Delivery::SyncPerUnit
+                CopyEngine::Units
             ),
             None
         );

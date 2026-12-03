@@ -2,7 +2,9 @@
 
 pub(crate) mod async_stage;
 pub(crate) mod base;
+pub(crate) mod engines;
 pub(crate) mod payload;
+pub(crate) mod pipelining;
 pub(crate) mod plan;
 pub(crate) mod schedule;
 pub(crate) mod slot;

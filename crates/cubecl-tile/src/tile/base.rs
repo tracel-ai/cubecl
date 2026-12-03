@@ -366,7 +366,7 @@ impl Tile {
     }
 
     /// Who moves this operand's bytes into a stage. Panics on a plane fragment.
-    pub fn delivery(&self) -> comptime_type!(Delivery) {
+    pub fn delivery(&self) -> comptime_type!(CopyEngine) {
         queries::delivery(self)
     }
 
@@ -540,7 +540,7 @@ impl Tile {
     /// at this tile's place in its nest: what a bulk store moves out whole
     /// ([`copy_from`](Tile::copy_from) into a tile a tensor map backs), and what an accumulator
     /// drains into first, as it would into this tile. It starts on
-    /// [`Delivery::TMA_STAGE_ALIGNMENT`], which a launch sizing its shared memory counts.
+    /// [`CopyEngine::TMA_STAGE_ALIGNMENT`], which a launch sizing its shared memory counts.
     pub fn smem_box(&self) -> Tile {
         allocation::smem_box(self)
     }
@@ -856,14 +856,14 @@ impl Tile {
     }
 
     /// How a register fetch holds this stage's fill from `src`, unless it cannot.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn register_fetch(&self, src: &Tile) -> comptime_type!(Option<FetchedFill>) {
         pipeline::register_fetch(self, src)
     }
 
     /// 32-bit registers one unit holds between the fetch and the store of this stage's fill from
-    /// `src`, counted as [`Prefetch`] counts them for a caller that plans before expanding.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    /// `src`, counted as a caller that plans before expanding counts them.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn register_fetched_registers(&self, src: &Tile) -> comptime_type!(Option<usize>) {
         pipeline::register_fetched_registers(self, src)
     }
@@ -918,15 +918,15 @@ impl Tile {
     /// Loads of `src` the decoding fill of this stage deals one unit, where a register fetch can
     /// hold them: a packed source read by the units, its loads landing whole destination lines,
     /// dealt to a known count of units. `None` elsewhere.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn decoded_fetch_turns(&self, src: &Tile) -> comptime_type!(Option<usize>) {
         scaled::decoded_fetch_turns(self, src)
     }
 
     /// 32-bit registers one unit holds between [`fetch_decoded_from`](Tile::fetch_decoded_from)
-    /// and [`store_decoded`](Tile::store_decoded) ([`Prefetch::decoded_registers`]). `None` where
+    /// and [`store_decoded`](Tile::store_decoded). `None` where
     /// [`decoded_fetch_turns`](Tile::decoded_fetch_turns) is.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn decoded_fetched_registers(&self, src: &Tile) -> comptime_type!(Option<usize>) {
         scaled::decoded_fetched_registers(self, src)
     }
@@ -1016,7 +1016,7 @@ impl Tile {
 
     /// Whether this stage is filled from `src` by copying its lines as they lie, so that a fetch
     /// can hold them in registers: not decoded, converted or rewidened by the fill.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn fetches_straight_from(&self, src: &Tile) -> comptime_type!(bool) {
         queries::fetches_straight_from(self, src)
     }
@@ -1345,7 +1345,7 @@ impl Tile {
 
     /// Scalars of this stage one unit holds in registers across a contraction; none for a tile
     /// that is not a memory window or whose share is unknown.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         access::fetched_scalars(self)
     }

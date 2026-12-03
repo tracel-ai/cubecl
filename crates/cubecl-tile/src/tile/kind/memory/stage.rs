@@ -323,7 +323,7 @@ pub fn smem_backed<T: Numeric>(
                 copy: fill,
                 storage: WindowStorage::Stored(Storage::Strided),
                 // Read as a source, a stage is copied out by the units that read it.
-                delivery: Delivery::SyncPerUnit,
+                delivery: CopyEngine::Units,
             }),
             comptime!(SplitShare::Whole),
             source,

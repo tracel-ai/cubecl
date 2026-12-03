@@ -404,7 +404,7 @@ pub fn global(operand: GlobalOperand) -> Memory {
             write,
             copy: Level::copied_by_cube(spec.units()),
             storage: WindowStorage::Stored(spec.storage()),
-            delivery: spec.delivered_by(),
+            delivery: CopyEngine::Units,
         }),
         split_share,
         ComptimeOption::new_None(),
@@ -432,7 +432,7 @@ fn check_operand(space: &Space, spec: &TileSpec, vector_size: usize) {
     projection.validate_composition(|dimension| space.extent(dimension));
     let paged = spec
         .paging()
-        .map(|paging| paging.validate(projection, spec.stored_tiles(), spec.delivered_by()));
+        .map(|paging| paging.validate(projection, spec.stored_tiles()));
     if let Some(Err(decline)) = paged {
         panic!("GlobalOperand: {decline}");
     }

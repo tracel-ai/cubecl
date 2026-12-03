@@ -282,7 +282,12 @@ pub fn decoded_fetched_registers(this: &Tile, src: &Tile) -> comptime_type!(Opti
                 unreachable!("Tile::decoded_fetched_registers: a decoding fetch is packed")
             }
         };
-        Prefetch::decoded_registers(turns, load.values(), bits, load.values() / per_load)
+        crate::stage::transport::decoded_registers(
+            turns,
+            load.values(),
+            bits,
+            load.values() / per_load,
+        )
     }))
 }
 

@@ -823,9 +823,10 @@ impl Client {
     /// into a buffer only while nothing else holds it: they sit on room every graph of the
     /// stream overwrites, so which ones a run allocates is its own business. A recording can
     /// still place a buffer it keeps as a temporary — one allocated just before an output of its
-    /// size takes the output's room — and is then refused. The work then runs once more as a
-    /// planning run placed by the refused recording's allocations, and is recorded again, up to
-    /// three recordings in all.
+    /// size takes the output's room — and is then refused. So is a recording whose launches
+    /// build more distinct infos (shapes and scalars) than its last planning run did, since the
+    /// window allocates nothing. The work then runs once more as a planning run placed by the
+    /// refused recording's allocations, and is recorded again, up to three recordings in all.
     ///
     /// A tune first met in a planning run measures its candidates on inputs nothing wrote, so a
     /// kernel whose speed depends on its data is better tuned before the capture. A temporary

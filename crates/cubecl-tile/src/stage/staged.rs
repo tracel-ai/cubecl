@@ -242,7 +242,7 @@ fn smem_stored<S: Numeric>(
     // A box lands where the descriptor's swizzle span starts.
     let (packing, alignment) = match &operand.kind() {
         TileKind::Memory(g) => comptime!((g.store().packing(), None)),
-        TileKind::TmaGmem(t) => comptime!((t.packing(), Some(Delivery::TMA_STAGE_ALIGNMENT))),
+        TileKind::TmaGmem(t) => comptime!((t.packing(), Some(CopyEngine::TMA_STAGE_ALIGNMENT))),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Memory::smem_stored: a fragment is not a stage source")
         }

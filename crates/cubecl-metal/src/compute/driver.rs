@@ -14,10 +14,10 @@ use crate::memory::{MetalResource, MetalStorage};
 use cubecl_common::bytes::Bytes;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
 use cubecl_server::id::KernelId;
+use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
-use cubecl_server::metadata_cache::MetadataInfoCache;
-use cubecl_server::server::{Handle, IoError, LaunchError};
+use cubecl_server::server::{IoError, LaunchError};
 use cubecl_server::storage::{
     BytesResource, BytesStorage, PinnedMemoryAllocController, PinnedMemoryResource,
 };
@@ -46,8 +46,8 @@ impl DeviceStream for MetalStream {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&mut self) -> &mut InfoMemory<MetalStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> QueueRef {

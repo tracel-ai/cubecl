@@ -11,7 +11,32 @@ use crate::*;
 /// Most 32-bit registers of both operands' stages one unit may hold beside an accumulator: a
 /// quarter of the 256 a unit addresses on the GPUs this was measured on, the 128 halves a stage
 /// was first held at.
+///
+/// Read only where one stage is in flight, to batch a fill's loads ahead of its stores
+/// ([`fits_registers`]), and where a stage laid along a run holds its blocks in registers
+/// between loads and stores: a fixed budget the Lowering holds whatever the Pipelining chose,
+/// short of issuing every load as early as the Pipelining allows. A budget read from the device's
+/// registers, and the accumulator's share of them, replaces it.
 pub const MOST_FETCHED_REGISTERS: usize = 64;
+
+/// 32-bit registers a unit holds of a fill copying its source's lines as they lie: `turns`
+/// loads of `width` values of `bits` bits each.
+pub(crate) fn straight_registers(turns: usize, width: usize, bits: usize) -> usize {
+    (turns * width * bits).div_ceil(u32::BITS as usize)
+}
+
+/// 32-bit registers a unit holds of a fill decoding a packed source: each of `turns` loads of
+/// `width` values of `bits` bits as the words it is stored in, and the word of the block scale
+/// each of the lines of `line` values it lands is decoded under.
+pub(crate) fn decoded_registers(turns: usize, width: usize, bits: usize, line: usize) -> usize {
+    turns * ((width * bits).div_ceil(u32::BITS as usize) + width / line)
+}
+
+/// Whether `registers` 32-bit registers a unit, counting the lines it fetches and not the
+/// addresses it keeps, fit [`MOST_FETCHED_REGISTERS`].
+pub(crate) fn fits_registers(registers: usize) -> bool {
+    registers <= MOST_FETCHED_REGISTERS
+}
 
 /// The turns one unit takes over this stage's lines, unless its shape is not static or its
 /// fill does not state the units it deals them to.
@@ -115,5 +140,25 @@ pub fn store_fetched<T: Numeric, W: Size>(this: &mut Memory, fetched: &Array<Vec
         if lines.takes_turn(t) {
             store_line::<T, W>(d, &layout, lines.copied_line(t), fetched[t]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A straight fill holds its loads whole; a decoding fill holds their words and a scale word
+    /// per landed line.
+    #[test]
+    fn a_fill_holds_its_loads_in_registers() {
+        assert_eq!(straight_registers(2, 8, 16), 8);
+        assert_eq!(decoded_registers(2, 8, 4, 4), 2 * (1 + 2));
+    }
+
+    /// A fill is held up to its register budget, and refused past it.
+    #[test]
+    fn a_fill_fits_up_to_its_budget() {
+        assert!(fits_registers(MOST_FETCHED_REGISTERS));
+        assert!(!fits_registers(MOST_FETCHED_REGISTERS + 1));
     }
 }

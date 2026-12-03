@@ -414,6 +414,42 @@ fn hip_graph_small_buffers_kept_per_graph_take_no_page_of_their_own() {
     graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own::<HipRuntime>();
 }
 
+/// See [`graph_sharing::an_info_miss_only_the_recording_makes_seals`].
+#[test]
+fn hip_graph_info_miss_only_the_recording_makes_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_info_miss_only_the_recording_makes_seals::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_graphs_info_survives_cleanup_and_eviction`].
+#[test]
+fn hip_graph_info_survives_cleanup_and_eviction() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_graphs_info_survives_cleanup_and_eviction::<HipRuntime>();
+}
+
+/// See [`graph_sharing::graphs_share_info_pages`].
+#[test]
+fn hip_graph_graphs_share_info_pages() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::graphs_share_info_pages::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools`].
+#[test]
+fn hip_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools::<HipRuntime>(
+    );
+}
+
+/// See [`graph_sharing::a_recording_missing_past_its_headroom_seals_on_a_retry`].
+#[test]
+fn hip_graph_recording_missing_past_its_headroom_seals_on_a_retry() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_missing_past_its_headroom_seals_on_a_retry::<HipRuntime>();
+}
+
 /// See [`graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals`].
 #[test]
 fn hip_graph_recording_allocating_a_temporary_its_plan_did_not_seals() {

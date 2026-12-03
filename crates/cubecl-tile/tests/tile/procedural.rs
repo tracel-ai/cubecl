@@ -13,6 +13,7 @@ use cubecl_tile::procedural::Recipe;
 use cubecl_tile::procedural::RecipeCoords;
 use cubecl_tile::procedural::RecipeExpand;
 use cubecl_tile::procedural::Sum;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -113,8 +114,14 @@ fn sum_kernel_staged<E: Float>(
     .tile::<E>();
     let output = output.tile_mut(&space);
     let walk = source.over(&level);
-    let mut stages = Stages::smem_single(&walk, &source, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_single(
+        &walk,
+        &source,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut output_region = output.at(region);
         slot.consume(|staged| {
             output_region.copy_from(staged);

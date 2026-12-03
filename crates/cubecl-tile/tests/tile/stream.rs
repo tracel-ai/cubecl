@@ -29,6 +29,7 @@ use cubecl_tile::kind::Boundary;
 use cubecl_tile::launch::AccumulateArg;
 use cubecl_tile::launch::AccumulateArgLaunch;
 use cubecl_tile::launch::BoundaryPolicy;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -339,9 +340,14 @@ fn stream_matmul_staged_rhs<E: Numeric>(
             Semiring::SumProd,
         );
         let cells = region.over(&inner).range(from, steps);
-        let mut stages =
-            Stages::smem_single(&cells, &b_region, StageStorage::STRIDED, 1usize, None);
-        stages.pipelined(cells, |slot, cell| {
+        let mut stages = Stages::smem_single(
+            &cells,
+            &b_region,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(cells, |slot, cell| {
             let mut acc_cell = acc.at(cell);
             let a_cell = a_region.at(cell);
             slot.consume(|b_s| {

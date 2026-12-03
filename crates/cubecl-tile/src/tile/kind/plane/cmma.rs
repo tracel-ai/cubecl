@@ -649,7 +649,7 @@ mod fragment_drain_tests {
             write,
             copy: Level::copied_by_cube(0),
             storage: WindowStorage::Stored(Storage::Strided),
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
         }
     }
 
