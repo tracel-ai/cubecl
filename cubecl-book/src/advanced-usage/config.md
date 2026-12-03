@@ -123,9 +123,10 @@ apart from the others, so turning the option on retunes rather than serving a wi
 **Register spills in races** (`refuse_register_spills_in_races`, default `true`): the same
 refusal, only for the launches of an autotune race that holds its device exclusively (the default
 device access of a tunable set). A race drops a candidate that spills, while every other launch of
-the kernel, a plain launch or a race sharing the device, loads it as before. When every candidate
-a race ran was refused for spilling, the first of them in plan order wins unmeasured, with a
-warning, and runs with its spills. This option does not store its autotune results apart: results
+the kernel, a plain launch, a race sharing the device or a tune nested in a candidate, loads it as
+before. When a race measured no candidate and none ran with only its timing failed, the first
+candidate in plan order refused for spilling wins unmeasured, with a warning, and runs with its
+spills. This option does not store its autotune results apart: results
 stored before it existed, spilling winners included, are still served; only keys tuned from now on
 drop spilling candidates.
 

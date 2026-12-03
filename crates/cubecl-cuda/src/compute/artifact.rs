@@ -1,6 +1,8 @@
 //! The half of CUDA's compilation any thread can do: from a kernel to the
 //! PTX, and from the PTX to the machine code `cuModuleLoadData` reads.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::compiler::{CudaBackend, CudaCompilationOptions, CudaCompiler, CudaRepresentation};
 use crate::compute::events::driver_error;
 use crate::install::{cccl_include_path, include_path};
@@ -119,14 +121,17 @@ fn report_in_assembler_log(log: &str) -> Option<SpillReport> {
         })
 }
 
-/// Warns that the assembler's `log` reports no spill, when the configuration refuses spills,
-/// everywhere or in races: a driver that changed the log's format, or wrote none, never has a
-/// kernel refused.
+/// Warns, once a process, that the assembler's `log` reports no spill, when the configuration
+/// refuses spills, everywhere or in races: a driver that changed the log's format, or wrote none,
+/// never has a kernel refused. Races refuse spills by default, so the warning would otherwise
+/// repeat for every kernel such a driver assembles.
 fn warn_on_unreported_spills(log: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
     let compilation = &CubeClRuntimeConfig::get().compilation;
     let refusing =
         compilation.refuse_register_spills || compilation.refuse_register_spills_in_races;
-    if refusing && report_in_assembler_log(log).is_none() {
+    if refusing && report_in_assembler_log(log).is_none() && !WARNED.swap(true, Ordering::Relaxed) {
         log::warn!(
             "The CUDA assembler's log reports no register spill, so no kernel it assembled is \
              refused for spilling:\n{log}"

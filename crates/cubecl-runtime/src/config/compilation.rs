@@ -77,9 +77,10 @@ pub struct CompilationConfig {
     /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, only for the
     /// launches of an autotune race that holds its device to itself
     /// ([`TuneDeviceAccess::Exclusive`](crate::tune::TuneDeviceAccess::Exclusive)). A race then
-    /// drops a candidate that spills, while every other launch of the kernel loads it. When every
-    /// candidate a race ran was refused for spilling, the first of them in plan order wins
-    /// unmeasured, and runs with its spills. On by default. Set by
+    /// drops a candidate that spills, while every other launch of the kernel loads it, a tune
+    /// nested in a candidate included. When a race measured no candidate and none ran with only
+    /// its timing failed, the first candidate in plan order refused for spilling wins unmeasured,
+    /// and runs with its spills. On by default. Set by
     /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
     ///
     /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its

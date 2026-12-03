@@ -106,7 +106,8 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// `id` is `kernel`'s, with what the launch adds to it: the launch already
     /// built the kernel's id, and building it again on every launch costs. A
     /// kernel already loaded, with nothing queued, costs one lookup and a
-    /// clone of what was loaded; `id` is only cloned to compile. The first
+    /// clone of what was loaded, and a read of the launch's purpose when its
+    /// compiler reported a spill; `id` is only cloned to compile. The first
     /// time the work's launch loads it, it is recorded as the work's.
     ///
     /// # Errors
@@ -114,6 +115,11 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// The validation, compilation or load of `kernel` that failed, now or
     /// when it was queued. The failure is reported once and not kept, so the
     /// next launch of the kernel tries again.
+    ///
+    /// [`CompilationError::RegisterSpill`] for a launch that refuses spills,
+    /// when `kernel`'s compiler reported one: kept with the kernel once it
+    /// loaded, so every such launch of it is refused, while every other
+    /// launch loads it.
     pub fn load(
         &mut self,
         kernel: &dyn CubeKernel,
@@ -139,16 +145,16 @@ impl<T: CompilationTarget> KernelLoader<T> {
         let refusal = self.spill_refusal;
         let loaded = self.loaded.get_mut(id)?;
         // Loaded by a launch that accepted its spills, it is refused to a
-        // race that does not. Only a kernel that spills reads the launch's
-        // purpose here.
+        // launch that does not. Only a kernel that spills reads the launch's
+        // purpose here, on every launch of it.
         if let Some(report) = loaded.spill
             && refusal.refuses(LaunchPurpose::running())
         {
             return Some(Err(spill_refused(kernel, report).into()));
         }
-        // The per-launch fast path: once the work launched the kernel, a
-        // launch reads this flag and nothing else, neither the launch's
-        // purpose nor the store. A race's launch leaves it unset, for the
+        // The per-launch fast path: once the work launched a kernel that
+        // does not spill, a launch reads this flag and nothing else, neither
+        // the launch's purpose nor the store. A race's launch leaves it unset, for the
         // work's first to record.
         if !loaded.recorded && LaunchPurpose::running().is_works() {
             loaded.recorded = true;
@@ -476,8 +482,9 @@ struct JobOutcome<T: CompilationTarget> {
 
 /// A kernel a [`KernelLoader`] holds loaded, whether the work launched it
 /// since — until it has, each launch of it reads the launch's purpose, and
-/// after, none does — and what its compiler reported of its spills, where it
-/// spills and some launch may refuse it.
+/// after, only a launch of a kernel with a spill report does — and what its
+/// compiler reported of its spills, where it spills and some launch may
+/// refuse it.
 #[derive(Debug)]
 struct LoadedKernel<L> {
     kernel: L,
@@ -1991,6 +1998,12 @@ mod tests {
 
         let mut loader = KernelLoader::new(Fake::default());
         loader.parallelism = parallelism;
+        // Whatever the process's configuration says: a test refuses spills
+        // only where it says so.
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        };
         let number = LOADERS.fetch_add(1, Ordering::Relaxed);
         let storage = MemoryStorage::new(&alloc::format!("work-launches-{number}"));
         let store = || {
