@@ -59,7 +59,7 @@ pub trait Payload<Me: CubeType>: CubeType {
     fn free(&self);
 
     /// These operands, each one staged moved by the engine the Lowering chooses for its stage of
-    /// `level` as `request` asks ([`CopyEngine::for_stage`]).
+    /// `level` as `request` asks ([`CopyEngine::for_move`]).
     fn moved_by_lowering(&self, #[comptime] level: Level, #[comptime] request: StageRequest) -> Me;
 
     /// Whether every unit can hold its share of this slot's fill from `src` in registers between
@@ -126,7 +126,7 @@ pub fn bring_if_refilled(
 }
 
 /// `operand` moved into its stage of `level`, asked as `request`, by the engine the Lowering
-/// chooses for it ([`CopyEngine::for_stage`]).
+/// chooses for it ([`CopyEngine::for_move`]).
 #[cube]
 pub fn moved_by_lowering(
     operand: &Tile,

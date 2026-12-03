@@ -321,10 +321,19 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     let size!(WP) = line_words;
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
     let unit = UNIT_POS_PLANE;
-    let offered = loads_words_as_matrix();
     let shared = src.is_shared();
     let gathered = src.gathered();
-    let method = comptime!(words_load_method(io, ident, offered && shared && !gathered));
+    let target = comptime::target_properties().comptime();
+    let chosen = fragment_move_engine(
+        comptime!(words_source(shared, gathered, line_words)),
+        comptime!(MoveDestination {
+            memory: MemoryKind::OperandFragment,
+            space: space.clone(),
+            line_bits: target.mma.register_size_bits as usize,
+            element: WORD_CELL,
+        }),
+    );
+    let engine = comptime!(engine_under_io(chosen, io, ident));
     let window = comptime!(CodesWindow {
         form,
         ident,
@@ -333,9 +342,12 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
         line_words,
         per_word,
     });
-    match method {
-        LoadMethod::LoadMatrix => load_block_scaled_ldmatrix(src, &words, values, &def, window),
-        LoadMethod::Manual => load_block_scaled_words(src, &words, values, &def, unit, window),
+    match engine {
+        CopyEngine::LoadMatrix => load_block_scaled_ldmatrix(src, &words, values, &def, window),
+        CopyEngine::Units => load_block_scaled_words(src, &words, values, &def, unit, window),
+        CopyEngine::AsyncCopy | CopyEngine::Tma => comptime!(panic!(
+            "MmaData::load_block_scaled: a fragment should be loaded by the units or by `ldmatrix`"
+        )),
     }
     load_block_scales::<NS>(src, scales, &def, unit, form, ident, &space, dimensions, k);
 }
@@ -357,13 +369,19 @@ struct CodesWindow {
     pub per_word: usize,
 }
 
-/// How a block-scaled operand's words load: as `io` has the role load where `ldmatrix_serves`
-/// them, a word at a time otherwise.
-fn words_load_method(io: MmaIo, ident: MatrixIdent, ldmatrix_serves: bool) -> LoadMethod {
-    if ldmatrix_serves {
-        io.load_method(ident)
-    } else {
-        LoadMethod::Manual
+/// The cell a block-scaled operand's words move through `ldmatrix` as: pairs of 16-bit cells.
+const WORD_CELL: ElemType = ElemType::Float(FloatKind::F16);
+
+/// A block-scaled operand's words, out of a window `shared` or not, `gathered` or not, read
+/// `line_words` words a line, as a fragment load reads them: as they are stored.
+fn words_source(shared: bool, gathered: bool, line_words: usize) -> MoveSource {
+    MoveSource {
+        memory: memory_of_window(shared),
+        fill: MoveFill::AsStored,
+        line_bits: line_words * u32::BITS as usize,
+        edge: None,
+        lies_in_order: !gathered,
+        tensor_map: None,
     }
 }
 
@@ -552,25 +570,6 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
     for i in 0..registers {
         values[i] = Vector::<C, NV>::reinterpret(regs[i].extract(0usize));
     }
-}
-
-/// Whether the device offers `ldmatrix`, which moves 16-bit cells: words of codes move as pairs of
-/// them. Read off its properties at expansion.
-#[cube]
-fn loads_words_as_matrix() -> comptime_type!(bool) {
-    intrinsic!(|scope| {
-        scope
-            .state()
-            .device_properties
-            .as_ref()
-            .is_some_and(|properties| {
-                properties
-                    .features
-                    .matmul
-                    .ldmatrix
-                    .contains(&ElemType::Float(FloatKind::F16))
-            })
-    })
 }
 
 /// `acc += lhs · rhs` over two block-scaled operand fragments via

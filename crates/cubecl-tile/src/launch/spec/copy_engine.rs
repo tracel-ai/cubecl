@@ -1,21 +1,24 @@
-//! Which engine moves an operand's bytes into a stage ([`CopyEngine`]), chosen by the Lowering
-//! alone ([`CopyEngine::for_stage`]). Each engine states what it is ([`Engine`]): who issues one
-//! move ([`Issuer`]), the route a line takes ([`Route`]), and what the device must have; when what
-//! it moved has landed ([`Landing`]) follows from those. Each engine is one file under
-//! `stage/engine/`, which states its [`Engine`] and makes its move, and [`CopyEngine::engine`] is
-//! the one place an engine is matched on for what it states.
+//! Which engine moves an operand's bytes from where they lie to where they are read
+//! ([`CopyEngine`]), chosen by the Lowering alone, once per move ([`CopyEngine::for_move`]): a
+//! move's route is its source's memory and its destination's ([`MemoryKind`]). Each engine states
+//! what it is ([`Engine`]): the routes it serves, who issues one move ([`Issuer`]), the route a
+//! line takes ([`Route`]), and what the device must have; when what it moved has landed
+//! ([`Landing`]) follows from those. Each engine is stated in the file of its move: the stage
+//! engines under `stage/engine/`, `ldmatrix` beside its load. [`CopyEngine::engine`] is the one
+//! place an engine is matched on for what it states.
 
-use cubecl::ir::{DeviceProperties, OpaqueType};
+use cubecl::ir::{DeviceProperties, ElemType, OpaqueType};
 
 use crate::stage::{ASYNC_PER_UNIT, SYNC_PER_UNIT, TMA};
+use crate::tile::kind::plane::LOAD_MATRIX;
 use crate::{Boundary, Decline, Dimension, Rendezvous, Space};
 
-/// The engine that moves an operand's bytes into a stage filled from it: a choice of the
-/// Lowering's ([`for_stage`](CopyEngine::for_stage)), never of its caller's.
+/// The engine that moves an operand's bytes from its source to its destination: a choice of the
+/// Lowering's ([`for_move`](CopyEngine::for_move)), never of its caller's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum CopyEngine {
-    /// Every unit loads its own lines and stores them, through its registers: landed when the fill
-    /// returns, and a line can be decoded on its way.
+    /// Every unit loads its own lines and stores them, through its registers: landed when the move
+    /// returns, and a line can be decoded on its way. Serves every route.
     #[default]
     Units,
     /// Every unit hands its own lines to the copy engine (`cp.async`), memory to memory: they land
@@ -24,14 +27,32 @@ pub enum CopyEngine {
     /// One unit hands the stage's box to the TMA engine through a tensor map
     /// (`cp.async.bulk.tensor`): it lands after the fill returns, counted in bytes.
     Tma,
+    /// The plane moves a fragment out of shared memory together (`ldmatrix`), each unit naming
+    /// the row it fetches for the others: landed when the load returns.
+    LoadMatrix,
 }
 
-/// What a fill does to an operand's values on their way into its stage.
+/// The memory a move reads from or writes to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum StageFill {
+pub enum MemoryKind {
+    /// A buffer the launch binds.
+    Global,
+    /// A cube's shared memory: a stage.
+    Shared,
+    /// A unit's registers, one line each ([`StageStorage::Lines`](crate::StageStorage::Lines)).
+    Registers,
+    /// A plane's registers holding an operand of a matrix instruction.
+    OperandFragment,
+    /// A plane's registers holding the sum of a matrix instruction.
+    AccumulatorFragment,
+}
+
+/// What a move does to an operand's values on their way to its destination.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MoveFill {
     /// Copies them as they are stored: values, or the words packed values are stored in.
     AsStored,
-    /// Converts each value to the stage's element.
+    /// Converts each value to the destination's element.
     Converted,
     /// Decodes them, from scales, a codebook or packed fields, into values `value_bits` wide.
     Decoded { value_bits: usize },
@@ -52,31 +73,47 @@ pub struct TensorMapFacts {
     pub stored_tiles: Vec<(Dimension, usize)>,
 }
 
-/// What the Lowering reads of a stage's source to choose the engine that fills it
-/// ([`CopyEngine::for_stage`]).
+/// What the Lowering reads of a move's source to choose the engine that moves it
+/// ([`CopyEngine::for_move`]).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct StagedSource {
-    /// What the fill does to the source's values.
-    pub fill: StageFill,
+pub struct MoveSource {
+    /// The memory the source lies in.
+    pub memory: MemoryKind,
+    /// What the move does to the source's values.
+    pub fill: MoveFill,
     /// The bits one line of the source holds.
     pub line_bits: usize,
-    /// How the source reads past its edge where it is checked: an identity edge is read only
-    /// through registers.
+    /// How the source reads past its edge where it is checked, or past the cells it holds where it
+    /// is short of the destination: an identity edge is read only through registers.
     pub edge: Option<Boundary>,
-    /// The box one fill moves.
-    pub stage: Space,
-    /// Whether the fill moves each source line whole into one line of the stage, as it lies:
-    /// a direct, ungathered source served at the stage's own width.
-    pub moves_whole_lines: bool,
+    /// Whether the source's lines are read where they lie, in order: a direct, ungathered window
+    /// read through no index.
+    pub lies_in_order: bool,
     /// The facts a tensor map over the source would be built from; `None` where the source
     /// cannot be bound as one.
     pub tensor_map: Option<TensorMapFacts>,
 }
 
-/// What an engine states about itself: everything a stage, its slot and the Lowering choosing an
-/// engine ask of it. One per engine, in the engine's own file.
+/// What the Lowering reads of a move's destination to choose the engine that moves into it
+/// ([`CopyEngine::for_move`]).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct MoveDestination {
+    /// The memory the destination lies in.
+    pub memory: MemoryKind,
+    /// The cells one move covers: a stage's box, or the window a fragment is loaded out of.
+    pub space: Space,
+    /// The bits one line of the destination holds: a stage's line, or a fragment's register.
+    pub line_bits: usize,
+    /// The element the destination holds.
+    pub element: ElemType,
+}
+
+/// What an engine states about itself: everything a move, its stage and the Lowering choosing an
+/// engine ask of it. One per engine, in the file of its move.
 #[derive(Clone, Copy, Debug)]
 pub struct Engine {
+    /// The (source, destination) memories it moves between.
+    pub routes: &'static [(MemoryKind, MemoryKind)],
     /// Who issues one move.
     pub issuer: Issuer,
     /// The route a line takes.
@@ -84,8 +121,18 @@ pub struct Engine {
     /// Whether a device has the engine. A landing after the fill returns also needs the barrier
     /// it lands on, which [`CopyEngine::runs_on`] asks for every engine.
     pub present: fn(&DeviceProperties) -> bool,
+    /// Whether a device moves values of an element through it.
+    pub moves_element: fn(&DeviceProperties, ElemType) -> bool,
     /// The line lengths it moves whole, in bytes; `None` for any.
     pub line_bytes: Option<&'static [usize]>,
+    /// Whether it reads the source's lines where they lie, in order
+    /// ([`MoveSource::lies_in_order`]).
+    pub reads_in_order: bool,
+    /// Whether each source line lands as one destination line, so both hold as many bits.
+    pub keeps_line_width: bool,
+    /// Whether it moves a box a tensor map over the source describes
+    /// ([`MoveSource::tensor_map`]).
+    pub reads_tensor_map: bool,
     /// The most cells a box it moves holds along one dimension; `None` for no bound.
     pub box_edge: Option<usize>,
     /// The byte alignment a stage it lands in starts on; `0` for none.
@@ -99,23 +146,28 @@ pub struct Engine {
 pub enum Issuer {
     /// Each unit moves its own lines.
     Unit,
+    /// The plane moves one fragment together.
+    Plane,
     /// One elected unit moves the whole stage of the cube that owns it.
     Cube,
 }
 
-/// The route a line takes from its source to its stage.
+/// The route a line takes from its source to its destination.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Route {
     /// Through a unit's registers, where it can be decoded, padded, scanned or summed.
     Registers,
     /// Memory to memory, as it lies, without a unit touching it.
     MemoryToMemory,
+    /// Into the plane's registers as it lies, each unit receiving cells of rows another unit
+    /// named.
+    AcrossPlane,
 }
 
-/// When what an engine moved has landed in its stage.
+/// When what an engine moved has landed in its destination.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Landing {
-    /// When the fill returns: the units wrote the stage themselves.
+    /// When the move returns: the units, or the plane, wrote the destination themselves.
     OnReturn,
     /// After the fill returns, once each unit's committed copies arrive on the slot's barrier.
     Arrivals,
@@ -125,13 +177,14 @@ pub enum Landing {
 }
 
 impl Engine {
-    /// When what this engine moved has landed: when the fill returns where the units wrote it
-    /// themselves; after, on what the slot's barrier counts, where it went memory to memory: each
-    /// unit's arrivals where every unit issued, the bytes the one issuer announced otherwise.
+    /// When what this engine moved has landed: when the move returns where the units or the plane
+    /// wrote it themselves; after, on what the slot's barrier counts, where it went memory to
+    /// memory: each unit's arrivals where every unit issued, the bytes the one issuer announced
+    /// otherwise.
     pub fn landing(&self) -> Landing {
         match (self.route, self.issuer) {
-            (Route::Registers, _) => Landing::OnReturn,
-            (Route::MemoryToMemory, Issuer::Unit) => Landing::Arrivals,
+            (Route::Registers | Route::AcrossPlane, _) => Landing::OnReturn,
+            (Route::MemoryToMemory, Issuer::Unit | Issuer::Plane) => Landing::Arrivals,
             (Route::MemoryToMemory, Issuer::Cube) => Landing::Bytes,
         }
     }
@@ -144,41 +197,40 @@ impl CopyEngine {
     /// counts what aligning a stage to it can cost.
     pub const TMA_STAGE_ALIGNMENT: usize = TMA.stage_alignment;
 
-    /// The engine the Lowering fills a stage of `source` with on `device`, the first that holds
-    /// of: the units for a fill that converts or decodes, or a source whose edge reads a monoid's
-    /// identity, which only a unit's registers can land; the TMA engine where the device has it
-    /// and one box of the tensor map lands the stage as it is stored; the copy engine where the
-    /// device has it and it moves the source's lines whole, as they lie; the units.
-    ///
-    /// # Assumptions
-    ///
-    /// - `source.stage` is the box one fill moves.
+    /// The engines a move may take, in the order the Lowering prefers them: the units last, as
+    /// they serve every move.
+    const PREFERENCE: [CopyEngine; 4] = [
+        CopyEngine::Tma,
+        CopyEngine::AsyncCopy,
+        CopyEngine::LoadMatrix,
+        CopyEngine::Units,
+    ];
+
+    /// The engine the Lowering moves `source` into `destination` with on `device`, the first of
+    /// TMA, the copy engine, `ldmatrix` and the units that serves the move: one whose routes hold
+    /// the move's memories, which the device has for the destination's element, that only a unit's
+    /// registers convert, decode or read a monoid's identity past an edge through, that moves the
+    /// source's lines whole, that reads them in order where it asks for it, at the destination's
+    /// width where it keeps it, and that lands one box of the source's tensor map where it moves
+    /// one.
     ///
     /// # Guarantees
     ///
-    /// - [`Units`](CopyEngine::Units) for every fill but [`AsStored`](StageFill::AsStored), and
-    ///   for every identity edge.
+    /// - [`Units`](CopyEngine::Units) for every fill but [`AsStored`](MoveFill::AsStored), for
+    ///   every identity edge, and for every move into registers.
     /// - An engine that [`runs_on`](Self::runs_on) `device`.
     /// - [`Tma`](CopyEngine::Tma) only where `source.tensor_map` is stated.
-    pub fn for_stage(device: &DeviceProperties, source: &StagedSource) -> CopyEngine {
-        if source.fill != StageFill::AsStored || !Self::reads_edge_past_registers(source.edge) {
-            return CopyEngine::Units;
-        }
-        if source
-            .tensor_map
-            .as_ref()
-            .is_some_and(|facts| facts.lands(&source.stage))
-            && CopyEngine::Tma.runs_on(device).is_ok()
-        {
-            return CopyEngine::Tma;
-        }
-        if source.moves_whole_lines
-            && CopyEngine::AsyncCopy.runs_on(device).is_ok()
-            && CopyEngine::AsyncCopy.moves_lines(source.line_bits).is_ok()
-        {
-            return CopyEngine::AsyncCopy;
-        }
-        CopyEngine::Units
+    /// - [`LoadMatrix`](CopyEngine::LoadMatrix) only from shared memory into an operand fragment,
+    ///   past no edge.
+    pub fn for_move(
+        device: &DeviceProperties,
+        source: &MoveSource,
+        destination: &MoveDestination,
+    ) -> CopyEngine {
+        Self::PREFERENCE
+            .into_iter()
+            .find(|engine| engine.serves(device, source, destination))
+            .unwrap_or(CopyEngine::Units)
     }
 
     /// Whether this engine moves `stage` in one transfer, and why not where it cannot.
@@ -250,17 +302,7 @@ impl CopyEngine {
             CopyEngine::Units => &SYNC_PER_UNIT,
             CopyEngine::AsyncCopy => &ASYNC_PER_UNIT,
             CopyEngine::Tma => &TMA,
-        }
-    }
-
-    /// Whether this engine fills a stage from an operand whose edge reads as `boundary` says: an
-    /// engine moving memory to memory fills past the edge with zero, never a monoid's identity.
-    pub(crate) fn reads_edge(self, boundary: Boundary) -> Result<(), Decline> {
-        match (self.route(), boundary) {
-            (Route::MemoryToMemory, Boundary::Identity(_)) => {
-                Err(Decline::IdentityEdgePastDelivery(self))
-            }
-            (Route::Registers, _) | (_, Boundary::Zero | Boundary::Clamp) => Ok(()),
+            CopyEngine::LoadMatrix => &LOAD_MATRIX,
         }
     }
 
@@ -274,7 +316,7 @@ impl CopyEngine {
         self.engine().route
     }
 
-    /// When what this engine moved has landed in the stage ([`Engine::landing`]).
+    /// When what this engine moved has landed ([`Engine::landing`]).
     pub(crate) fn landing(self) -> Landing {
         self.engine().landing()
     }
@@ -288,10 +330,49 @@ impl CopyEngine {
         }
     }
 
-    /// Whether an engine moving memory to memory fills past an edge that reads as `edge`: every
-    /// edge but a monoid's identity, which it would fill with zero.
-    fn reads_edge_past_registers(edge: Option<Boundary>) -> bool {
-        edge.is_none_or(|boundary| CopyEngine::AsyncCopy.reads_edge(boundary).is_ok())
+    /// Whether this engine moves `source` into `destination` on `device`, as
+    /// [`for_move`](Self::for_move) states.
+    fn serves(
+        self,
+        device: &DeviceProperties,
+        source: &MoveSource,
+        destination: &MoveDestination,
+    ) -> bool {
+        let engine = self.engine();
+        engine.routes.contains(&(source.memory, destination.memory))
+            && self.runs_on(device).is_ok()
+            && (engine.moves_element)(device, destination.element)
+            && self.passes_values(source.fill)
+            && source.edge.is_none_or(|edge| self.fills_past(edge))
+            && self.moves_lines(source.line_bits).is_ok()
+            && (!engine.reads_in_order || source.lies_in_order)
+            && (!engine.keeps_line_width || source.line_bits == destination.line_bits)
+            && (!engine.reads_tensor_map || Self::box_lands(source, destination))
+    }
+
+    /// Whether this engine fills a destination past a source edge that reads as `boundary` says:
+    /// through a unit's registers whatever it reads; memory to memory with zero, never a monoid's
+    /// identity; across the plane not at all, as `ldmatrix` reads every row it is handed.
+    fn fills_past(self, boundary: Boundary) -> bool {
+        match (self.route(), boundary) {
+            (Route::Registers, _) | (Route::MemoryToMemory, Boundary::Zero | Boundary::Clamp) => {
+                true
+            }
+            (Route::MemoryToMemory, Boundary::Identity(_)) | (Route::AcrossPlane, _) => false,
+        }
+    }
+
+    /// Whether this engine moves values `fill` changes: only through a unit's registers.
+    fn passes_values(self, fill: MoveFill) -> bool {
+        fill == MoveFill::AsStored || self.route() == Route::Registers
+    }
+
+    /// Whether one box of a tensor map over `source` lands `destination`.
+    fn box_lands(source: &MoveSource, destination: &MoveDestination) -> bool {
+        source
+            .tensor_map
+            .as_ref()
+            .is_some_and(|facts| facts.lands(&destination.space))
     }
 
     /// Whether `device` has what this engine's landing waits on: a barrier, unless the copy has
@@ -312,7 +393,8 @@ mod tests {
     use crate::Monoid;
     use cubecl::ir::features::Tma;
     use cubecl::ir::{
-        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, VectorSize, features::Features,
+        DeviceIdentity, FloatKind, HardwareProperties, MemoryDeviceProperties, VectorSize,
+        features::Features,
     };
     use cubecl::profile::TimingMethod;
 
@@ -350,30 +432,37 @@ mod tests {
         )
     }
 
-    /// [`bare`] with both engines and the barrier their copies land on.
+    const HALF: ElemType = ElemType::Float(FloatKind::F16);
+
+    /// [`bare`] with both stage engines, the barrier their copies land on, and `ldmatrix` for
+    /// halves.
     fn engines() -> DeviceProperties {
         let mut device = bare();
         device.features.copy_async = true;
         device.features.tma.insert(Tma::Base);
         device.features.types.opaque.insert(OpaqueType::Barrier);
+        device.features.matmul.ldmatrix.insert(HALF);
         device
     }
 
     /// Who issues a move decides who meets on the slot's barrier: every unit, or the one that
-    /// announced the box's bytes.
+    /// announced the box's bytes; `ldmatrix` is the plane's.
     #[test]
     fn the_units_issue_their_own_lines_and_tma_the_whole_stage() {
         for engine in [CopyEngine::Units, CopyEngine::AsyncCopy] {
             assert_eq!(engine.issuer(), Issuer::Unit, "{engine:?}");
         }
         assert_eq!(CopyEngine::Tma.issuer(), Issuer::Cube);
+        assert_eq!(CopyEngine::LoadMatrix.issuer(), Issuer::Plane);
     }
 
-    /// A line through the registers lands with the fill; one moved memory to memory lands on
-    /// each unit's arrivals where every unit issued, on the announced bytes where one did.
+    /// A line through the registers, or across the plane, lands with the move; one moved memory to
+    /// memory lands on each unit's arrivals where every unit issued, on the announced bytes where
+    /// one did.
     #[test]
     fn the_landing_follows_from_the_path_and_the_issuer() {
         assert_eq!(CopyEngine::Units.landing(), Landing::OnReturn);
+        assert_eq!(CopyEngine::LoadMatrix.landing(), Landing::OnReturn);
         assert_eq!(CopyEngine::AsyncCopy.landing(), Landing::Arrivals);
         assert_eq!(CopyEngine::Tma.landing(), Landing::Bytes);
         assert_eq!(CopyEngine::Units.rendezvous(), Rendezvous::Cube);
@@ -405,19 +494,17 @@ mod tests {
         );
     }
 
-    /// A stage filled through the registers reads the identity past the edge as the operand does;
-    /// an engine moving memory to memory can only zero it.
+    /// A destination filled through the registers reads the identity past the edge as the operand
+    /// does; an engine moving memory to memory can only zero it, and `ldmatrix` fills nothing.
     #[test]
     fn an_identity_edge_is_filled_only_through_the_registers() {
         let identity = Boundary::Identity(Monoid::Max);
-        assert_eq!(CopyEngine::Units.reads_edge(identity), Ok(()));
+        assert!(CopyEngine::Units.fills_past(identity));
         for engine in [CopyEngine::AsyncCopy, CopyEngine::Tma] {
-            assert_eq!(
-                engine.reads_edge(identity),
-                Err(Decline::IdentityEdgePastDelivery(engine))
-            );
-            assert_eq!(engine.reads_edge(Boundary::Zero), Ok(()));
+            assert!(!engine.fills_past(identity), "{engine:?}");
+            assert!(engine.fills_past(Boundary::Zero), "{engine:?}");
         }
+        assert!(!CopyEngine::LoadMatrix.fills_past(Boundary::Zero));
     }
 
     /// A line the copy engine cannot move whole would be split into copies it does not make.
@@ -438,17 +525,32 @@ mod tests {
     const M: Dimension = Dimension(0);
     const K: Dimension = Dimension(1);
 
-    /// A plain `f16` source of `[64, 32]` stages, in lines of 16 bytes, as it is stored, its
-    /// edges unchecked, bound as a tensor map that lands it.
-    fn source() -> StagedSource {
-        StagedSource {
-            fill: StageFill::AsStored,
+    /// A plain `f16` source in global memory, in lines of 16 bytes that lie in order, moved as it
+    /// is stored, its edges unchecked, bound as a tensor map that lands [`stage`].
+    fn source() -> MoveSource {
+        MoveSource {
+            memory: MemoryKind::Global,
+            fill: MoveFill::AsStored,
             line_bits: 128,
             edge: None,
-            stage: Space::new(&[(M, 64), (K, 32)]),
-            moves_whole_lines: true,
+            lies_in_order: true,
             tensor_map: Some(facts()),
         }
+    }
+
+    /// A `[64, 32]` stage of `f16` in lines of 16 bytes.
+    fn stage() -> MoveDestination {
+        MoveDestination {
+            memory: MemoryKind::Shared,
+            space: Space::new(&[(M, 64), (K, 32)]),
+            line_bits: 128,
+            element: HALF,
+        }
+    }
+
+    /// The engine the Lowering fills [`stage`] out of `source` with on `device`.
+    fn staged(device: &DeviceProperties, source: &MoveSource) -> CopyEngine {
+        CopyEngine::for_move(device, source, &stage())
     }
 
     /// A binding a box lands as it is stored.
@@ -463,8 +565,8 @@ mod tests {
     }
 
     /// [`source`] bound as a tensor, not a tensor map.
-    fn tensor() -> StagedSource {
-        StagedSource {
+    fn tensor() -> MoveSource {
+        MoveSource {
             tensor_map: None,
             ..source()
         }
@@ -474,44 +576,32 @@ mod tests {
     /// engine the device has.
     #[test]
     fn a_converting_fill_takes_the_units_on_a_tma_device() {
-        for fill in [StageFill::Converted, StageFill::Decoded { value_bits: 16 }] {
-            let filled = StagedSource { fill, ..source() };
-            assert_eq!(
-                CopyEngine::for_stage(&engines(), &filled),
-                CopyEngine::Units
-            );
+        for fill in [MoveFill::Converted, MoveFill::Decoded { value_bits: 16 }] {
+            let filled = MoveSource { fill, ..source() };
+            assert_eq!(staged(&engines(), &filled), CopyEngine::Units);
         }
     }
 
     /// An engine moving memory to memory fills past the edge with zero, never an identity.
     #[test]
     fn an_identity_edge_takes_the_units() {
-        let identity = StagedSource {
+        let identity = MoveSource {
             edge: Some(Boundary::Identity(Monoid::Max)),
             ..source()
         };
-        assert_eq!(
-            CopyEngine::for_stage(&engines(), &identity),
-            CopyEngine::Units
-        );
-        let zero = StagedSource {
+        assert_eq!(staged(&engines(), &identity), CopyEngine::Units);
+        let zero = MoveSource {
             edge: Some(Boundary::Zero),
             ..source()
         };
-        assert_eq!(CopyEngine::for_stage(&engines(), &zero), CopyEngine::Tma);
+        assert_eq!(staged(&engines(), &zero), CopyEngine::Tma);
     }
 
     /// The TMA engine where one box lands the stage, the copy engine where only a tensor is bound.
     #[test]
     fn tma_where_a_box_lands_and_async_copy_for_a_tensor() {
-        assert_eq!(
-            CopyEngine::for_stage(&engines(), &source()),
-            CopyEngine::Tma
-        );
-        assert_eq!(
-            CopyEngine::for_stage(&engines(), &tensor()),
-            CopyEngine::AsyncCopy
-        );
+        assert_eq!(staged(&engines(), &source()), CopyEngine::Tma);
+        assert_eq!(staged(&engines(), &tensor()), CopyEngine::AsyncCopy);
     }
 
     /// Each condition a box lands under, broken, leaves the copy engine.
@@ -540,22 +630,22 @@ mod tests {
             },
         ];
         for facts in broken {
-            let mapped = StagedSource {
+            let mapped = MoveSource {
                 tensor_map: Some(facts.clone()),
                 ..source()
             };
             assert_eq!(
-                CopyEngine::for_stage(&engines(), &mapped),
+                staged(&engines(), &mapped),
                 CopyEngine::AsyncCopy,
                 "{facts:?}"
             );
         }
-        let wide = StagedSource {
-            stage: Space::new(&[(M, 512), (K, 32)]),
-            ..source()
+        let wide = MoveDestination {
+            space: Space::new(&[(M, 512), (K, 32)]),
+            ..stage()
         };
         assert_eq!(
-            CopyEngine::for_stage(&engines(), &wide),
+            CopyEngine::for_move(&engines(), &source(), &wide),
             CopyEngine::AsyncCopy
         );
     }
@@ -564,17 +654,132 @@ mod tests {
     /// out of as they lie; any other source takes the units.
     #[test]
     fn the_copy_engine_takes_only_lines_it_moves_whole() {
-        let short = StagedSource {
+        let short = MoveSource {
             line_bits: 16,
             ..tensor()
         };
-        assert_eq!(CopyEngine::for_stage(&engines(), &short), CopyEngine::Units);
-        let reshaped = StagedSource {
-            moves_whole_lines: false,
+        assert_eq!(staged(&engines(), &short), CopyEngine::Units);
+        let gathered = MoveSource {
+            lies_in_order: false,
             ..tensor()
         };
+        assert_eq!(staged(&engines(), &gathered), CopyEngine::Units);
+        let relined = MoveDestination {
+            line_bits: 64,
+            ..stage()
+        };
         assert_eq!(
-            CopyEngine::for_stage(&engines(), &reshaped),
+            CopyEngine::for_move(&engines(), &tensor(), &relined),
+            CopyEngine::Units
+        );
+    }
+
+    /// Only the units write a unit's registers or read a stage into another: the stage engines
+    /// read global memory and write shared memory.
+    #[test]
+    fn a_move_off_the_stage_route_takes_the_units() {
+        let lines = MoveDestination {
+            memory: MemoryKind::Registers,
+            ..stage()
+        };
+        assert_eq!(
+            CopyEngine::for_move(&engines(), &tensor(), &lines),
+            CopyEngine::Units
+        );
+        let restaged = MoveSource {
+            memory: MemoryKind::Shared,
+            ..tensor()
+        };
+        assert_eq!(staged(&engines(), &restaged), CopyEngine::Units);
+    }
+
+    /// A stage of `f16` in lines of 16 bytes, its window covering the fragment.
+    fn window() -> MoveSource {
+        MoveSource {
+            memory: MemoryKind::Shared,
+            tensor_map: None,
+            ..source()
+        }
+    }
+
+    /// An `A` or `B` fragment of `f16` held in 32-bit registers.
+    fn operand() -> MoveDestination {
+        MoveDestination {
+            memory: MemoryKind::OperandFragment,
+            space: Space::new(&[(M, 16), (K, 16)]),
+            line_bits: 32,
+            element: HALF,
+        }
+    }
+
+    /// `ldmatrix` loads an operand fragment of halves out of a stage that holds them in order, in
+    /// lines that divide its 16-byte row, on a device that offers it for halves.
+    #[test]
+    fn ldmatrix_loads_an_operand_out_of_a_stage() {
+        for line_bits in [16, 32, 64, 128] {
+            let lines = MoveSource {
+                line_bits,
+                ..window()
+            };
+            assert_eq!(
+                CopyEngine::for_move(&engines(), &lines, &operand()),
+                CopyEngine::LoadMatrix,
+                "{line_bits}"
+            );
+        }
+    }
+
+    /// Each condition `ldmatrix` loads under, broken, leaves the units' reads.
+    #[test]
+    fn a_fragment_ldmatrix_cannot_read_takes_the_units() {
+        let sources = [
+            MoveSource {
+                memory: MemoryKind::Global,
+                ..window()
+            },
+            MoveSource {
+                lies_in_order: false,
+                ..window()
+            },
+            MoveSource {
+                fill: MoveFill::Decoded { value_bits: 16 },
+                ..window()
+            },
+            MoveSource {
+                edge: Some(Boundary::Zero),
+                ..window()
+            },
+            MoveSource {
+                line_bits: 256,
+                ..window()
+            },
+        ];
+        for source in sources {
+            assert_eq!(
+                CopyEngine::for_move(&engines(), &source, &operand()),
+                CopyEngine::Units,
+                "{source:?}"
+            );
+        }
+        let destinations = [
+            MoveDestination {
+                memory: MemoryKind::AccumulatorFragment,
+                ..operand()
+            },
+            MoveDestination {
+                element: ElemType::Float(FloatKind::F32),
+                ..operand()
+            },
+        ];
+        for destination in destinations {
+            assert_eq!(
+                CopyEngine::for_move(&engines(), &window(), &destination),
+                CopyEngine::Units,
+                "{destination:?}"
+            );
+        }
+        assert_eq!(
+            CopyEngine::for_move(&bare(), &window(), &operand()),
             CopyEngine::Units
         );
     }
@@ -583,14 +788,14 @@ mod tests {
     #[test]
     fn a_device_lacking_every_feature_fills_by_the_units() {
         let fills = [
-            StageFill::AsStored,
-            StageFill::Converted,
-            StageFill::Decoded { value_bits: 8 },
+            MoveFill::AsStored,
+            MoveFill::Converted,
+            MoveFill::Decoded { value_bits: 8 },
         ];
         for fill in fills {
             for bound in [source(), tensor()] {
-                let filled = StagedSource { fill, ..bound };
-                assert_eq!(CopyEngine::for_stage(&bare(), &filled), CopyEngine::Units);
+                let filled = MoveSource { fill, ..bound };
+                assert_eq!(staged(&bare(), &filled), CopyEngine::Units);
             }
         }
     }

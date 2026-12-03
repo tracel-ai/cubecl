@@ -12,10 +12,15 @@ use crate::*;
 /// and a stage starts on the span a 128-byte swizzle repeats over, which the engine keys off the
 /// address, so a stage's first row takes the first key as the fragment reading it does.
 pub const TMA: Engine = Engine {
+    routes: &[(MemoryKind::Global, MemoryKind::Shared)],
     issuer: Issuer::Cube,
     route: Route::MemoryToMemory,
     present: |device: &DeviceProperties| device.features.tma.contains(Tma::Base),
+    moves_element: |_, _| true,
     line_bytes: None,
+    reads_in_order: false,
+    keeps_line_width: false,
+    reads_tensor_map: true,
     box_edge: Some(256),
     stage_alignment: 1024,
 };

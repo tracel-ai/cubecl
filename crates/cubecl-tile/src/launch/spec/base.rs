@@ -10,7 +10,7 @@ use crate::{
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
 /// how its values sit in words and how its buffer is stored. Which engine moves it into a stage is
-/// the Lowering's to choose ([`CopyEngine::for_stage`](crate::launch::CopyEngine::for_stage)).
+/// the Lowering's to choose ([`CopyEngine::for_move`](crate::launch::CopyEngine::for_move)).
 ///
 /// # Assumptions
 ///

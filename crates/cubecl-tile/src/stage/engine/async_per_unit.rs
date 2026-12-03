@@ -25,12 +25,18 @@ use crate::*;
 /// The widths of one copy the engine takes, in bytes: `cp.async` moves 4, 8 or 16.
 const COPY_BYTES: [usize; 3] = [4, 8, 16];
 
-/// What the copy engine states.
+/// What the copy engine states: it reads global memory and writes shared memory, each source line
+/// whole into one line of the stage.
 pub const ASYNC_PER_UNIT: Engine = Engine {
+    routes: &[(MemoryKind::Global, MemoryKind::Shared)],
     issuer: Issuer::Unit,
     route: Route::MemoryToMemory,
     present: |device: &DeviceProperties| device.features.copy_async,
+    moves_element: |_, _| true,
     line_bytes: Some(&COPY_BYTES),
+    reads_in_order: true,
+    keeps_line_width: true,
+    reads_tensor_map: false,
     box_edge: None,
     stage_alignment: 0,
 };

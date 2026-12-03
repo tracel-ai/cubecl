@@ -24,6 +24,9 @@ pub fn move_lines<I2: Numeric, W: Size>(
         CopyEngine::Tma => comptime!(panic!(
             "move_lines: a tensor map's box should be moved whole, by one unit"
         )),
+        CopyEngine::LoadMatrix => comptime!(panic!(
+            "move_lines: `ldmatrix` should load a fragment, never fill a stage"
+        )),
     }
 }
 
