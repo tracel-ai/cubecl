@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_that_read_a_refused_launchs_output_is_refused_for_spilling() {
+    fn a_profile_that_read_the_output_of_a_refused_launch_is_refused_for_spilling() {
         let error = ProfileError::from(ServerError::Unwritten {
             failure: 1,
             claimed: 1,
