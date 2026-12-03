@@ -21,7 +21,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3, e5m2};
 
 use crate::tile::uncut;
-use cubecl_tile::kind::{DecodeInstructions, Field};
+use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::*;
 use half::f16;
@@ -442,48 +442,19 @@ fn four_bit_fields_unpack_on_read() {
     check_integer_fields_unpack(QuantValue::Q4S, 8, 32);
 }
 
-/// Eight `e2m1` codes per word, reinterpreted rather than sign-extended.
+/// Eight `e2m1` codes per word, reinterpreted rather than sign-extended, as an operand bound at
+/// launch reads them on this device: through its own `e2m1x2` conversion where it has one, from
+/// their bits as `f16` pairs where it would emulate one, from their bits elsewhere.
 ///
 /// The field of `nvfp4` and `mxfp4`. Its bits are an index into the format's sixteen values, not a
 /// small integer, so reading it as one would answer plausible nonsense (`0b0111` is `6.0`, and as
-/// a signed nibble `7`). Nothing states a scheme: the packing names the field, which decodes.
+/// a signed nibble `7`). Nothing states a scheme: the packing names the field, which decodes. Every
+/// decode of its bits, whatever this device reads, is held to every code by the crate's own
+/// round trip.
 #[test]
 fn fp4_codes_unpack_on_read() {
     let client = cubecl::test_device().client();
     check_fp4_codes_unpack(&client, Field::from(QuantValue::E2M1));
-}
-
-/// The same codes as an operand bound at launch reads them on this device ([`Field::read_on`]):
-/// through its own `e2m1x2` conversion where it has one, placed from their bits where it would
-/// emulate one.
-#[test]
-fn fp4_codes_unpack_as_the_device_reads_them() {
-    let client = cubecl::test_device().client();
-    let field = Field::from(QuantValue::E2M1).read_on(&client);
-    if field == Field::from(QuantValue::E2M1) {
-        ValidationResult::Skipped(
-            "the device reads e2m1 as the plain field, which fp4_codes_unpack_on_read checks"
-                .to_string(),
-        )
-        .enforce();
-        return;
-    }
-    check_fp4_codes_unpack(&client, field);
-}
-
-/// The same codes placed from their bits as `f16` and lifted, on every device: the decode a
-/// device that emulates `e2m1x2` reads, held to every code whichever device runs the suite.
-#[test]
-fn fp4_codes_unpack_placed() {
-    let client = cubecl::test_device().client();
-    check_fp4_codes_unpack(
-        &client,
-        Field::Placed {
-            value: QuantValue::E2M1,
-            lifted: true,
-            instructions: DecodeInstructions::default(),
-        },
-    );
 }
 
 /// Every `e2m1` code, packed eight to a word, unpacked through `field` and checked against the
@@ -1384,48 +1355,14 @@ fn words_of_bytes(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// **An 8-bit float field unpacks on read.** `e4m3` and `e5m2` codes four to a word, decoded
-/// through the format rather than sign-extended.
+/// through the format rather than sign-extended, as an operand bound at launch reads them on this
+/// device: from their bits as `f16` pairs where it would emulate the conversion, through the
+/// format's decoder elsewhere.
 #[test]
 fn fp8_fields_unpack_on_read() {
     let client = cubecl::test_device().client();
     for value in [QuantValue::E4M3, QuantValue::E5M2] {
         check_fp8_codes_unpack(&client, value, Field::from(value));
-    }
-}
-
-/// The same codes placed from their bits as `f16` and lifted, the decode a device that emulates
-/// the format's conversion reads, held to every code on each device that reads them placed.
-/// Placed, a small code is an `f16` subnormal (e4m3's 2^-9 is 2^-17 before its lift), which a
-/// device may flush to zero, as CI's software Vulkan does; such a device converts the codes
-/// instead ([`Field::read_on`]).
-#[test]
-fn fp8_codes_unpack_placed() {
-    let client = cubecl::test_device().client();
-    for value in [QuantValue::E4M3, QuantValue::E5M2] {
-        let placed = Field::Placed {
-            value,
-            lifted: true,
-            instructions: DecodeInstructions::of(client.features()),
-        };
-        if Field::from(value).read_on(&client) != placed {
-            ValidationResult::Skipped(format!(
-                "{value:?}: this device converts the codes, it never reads them placed"
-            ))
-            .enforce();
-            continue;
-        }
-        check_fp8_codes_unpack(&client, value, placed);
-    }
-}
-
-/// The same codes as an operand bound at launch reads them on this device ([`Field::read_on`]):
-/// placed from their bits where it would emulate the conversion, through the format's decoder
-/// elsewhere.
-#[test]
-fn fp8_codes_unpack_as_the_device_reads_them() {
-    let client = cubecl::test_device().client();
-    for value in [QuantValue::E4M3, QuantValue::E5M2] {
-        check_fp8_codes_unpack(&client, value, Field::from(value).read_on(&client));
     }
 }
 

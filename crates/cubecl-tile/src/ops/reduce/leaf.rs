@@ -23,8 +23,8 @@ pub fn register_data<Acc: Numeric, In: Numeric>(
     ));
 
     let size!(V) = input.vector_size();
-    // A sum reads its input placed: an `e2m1` value decoded without its lift, which the line's
-    // scale carries, one multiply a line rather than one a value.
+    // A sum reads its input as its decoder plans: an `e2m1` value placed, decoded without its
+    // lift, which the line's scale carries, one multiply a line rather than one a value.
     if comptime!(monoid == Monoid::Sum) {
         register_data_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
@@ -32,7 +32,7 @@ pub fn register_data<Acc: Numeric, In: Numeric>(
     }
 }
 
-/// [`register_data`] reading its input placed.
+/// [`register_data`] reading its input as its decoder plans.
 #[cube]
 fn register_data_placed<Acc: Numeric, In: Numeric, V: Size>(
     acc: &mut RegisterData,
@@ -40,16 +40,22 @@ fn register_data_placed<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] acc_space: &Space,
     #[comptime] monoid: Monoid,
 ) {
-    let placed = input.placed();
-    let lift = placed_lift(&placed);
+    let codes = summed_codes(input);
+    let placed = input.read_as(codes);
+    let lift = f32::new(comptime!(2f64.powi(codes.lift_log2())));
     register_data_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
 }
 
-/// The lift a value of the `placed` tile is read without, which its line's scale carries.
+/// How a sum reads `input`'s codes: as the decoder of a read under every level of its scales
+/// plans them, placed wherever it multiplies, the lift left to the line's scale.
 #[cube]
-fn placed_lift(placed: &Tile) -> f32 {
-    let packing = placed.packing();
-    f32::new(comptime!(packing.lift()))
+fn summed_codes(input: &Tile) -> comptime_type!(CodeDecode) {
+    let decoder = input.decoder(comptime!(DecodeSite {
+        into: None,
+        share: SumShare::Nothing,
+    }));
+    let plan = decoder.plan();
+    comptime!(plan.codes)
 }
 
 #[cube]
@@ -119,7 +125,7 @@ pub fn memory<Acc: Numeric, In: Numeric>(
     }
 }
 
-/// [`memory`] reading its input placed.
+/// [`memory`] reading its input as its decoder plans.
 #[cube]
 fn memory_placed<Acc: Numeric, In: Numeric, V: Size>(
     acc: &mut Memory,
@@ -127,8 +133,9 @@ fn memory_placed<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] acc_space: &Space,
     #[comptime] monoid: Monoid,
 ) {
-    let placed = input.placed();
-    let lift = placed_lift(&placed);
+    let codes = summed_codes(input);
+    let placed = input.read_as(codes);
+    let lift = f32::new(comptime!(2f64.powi(codes.lift_log2())));
     memory_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
 }
 

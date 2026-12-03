@@ -12,8 +12,8 @@ use cubecl::prelude::*;
 use super::{Bound, boundaries::Boundaries, derivation::Derivation, labels::Labels};
 use crate::BoundaryPolicy;
 use crate::{
-    Decline, Delivery, Dimension, Extent, Field, Geometry, Launcher, LineMisfit, Packing,
-    Projection, Storage, StoragePartitioning, TileSpec, VectorTile,
+    Decline, DecodeInstructions, Delivery, Dimension, Extent, Field, Geometry, Launcher,
+    LineMisfit, Packing, Projection, Storage, StoragePartitioning, TileSpec, VectorTile,
 };
 
 /// Typestate marker: the operand's dimensions are not yet stated.
@@ -200,9 +200,11 @@ impl<'a> Arg<'a, Unlabelled> {
 
 impl<'a> Arg<'a, Labelled> {
     /// The derivation both builds share, looked up where an earlier launch already made it
-    /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address.
+    /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address, and no fact
+    /// of the device, whose decode instructions the spec takes after.
     fn realize(self) -> Result<(Bound, Geometry), Decline> {
-        let packing = self.data.packing.read_on(self.data.launch.client());
+        let packing = self.data.packing;
+        let instructions = DecodeInstructions::of(self.data.launch.client().features());
         let stored = self
             .data
             .binding
@@ -218,12 +220,12 @@ impl<'a> Arg<'a, Labelled> {
             binding.tiling = derived.geometry.tiling();
             (binding.into_tensor_arg(), element)
         });
-        let bound = Bound::new(tensor, self.data.vector_value_count, derived.spec);
+        let spec = derived.spec.read_with(instructions);
+        let bound = Bound::new(tensor, self.data.vector_value_count, spec);
         Ok((bound, derived.geometry))
     }
 
-    /// The derivation itself, its packing read on the device as `packing` and its buffer stored as
-    /// `stored`.
+    /// The derivation itself, its values stored as `packing` and its buffer as `stored`.
     fn derive(&self, packing: Packing, stored: Tiling) -> Result<Derived, Decline> {
         let data = &self.data;
         let launch = data.launch;

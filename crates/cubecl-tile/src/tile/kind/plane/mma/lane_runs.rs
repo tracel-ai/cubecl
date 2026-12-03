@@ -648,38 +648,24 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     ));
     let size!(WP) = comptime!(values / E2M1_PER_WORD);
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
-    // The codes as the device reads them ([`Field::read_on`]): cast as `e2m1x2` only where the
-    // device converts them, decoded from the word's bits everywhere else. Each value is whole,
-    // since its block's scale is all this run multiplies it by.
-    let packing = src.packing();
-    let field = comptime!(match packing {
-        Packing::Packed {
-            field:
-                Field::Placed {
-                    value,
-                    instructions,
-                    ..
-                },
-        } => Field::Placed {
-            value,
-            lifted: true,
-            instructions,
-        },
-        Packing::Packed { field } => field,
-        Packing::Plain | Packing::Words { .. } =>
-            panic!("MmaData::load: an `e2m1` run reads packed words"),
-    });
+    // The codes as the device reads them, lifted: cast as `e2m1x2` only where the device
+    // converts them, decoded from the word's bits everywhere else. Each value is whole, since its
+    // block's scale is all this run multiplies it by, in `T`.
+    let into = elem_type_of::<T>();
+    let decoder = src.decoder(comptime!(DecodeSite {
+        into: Some(into),
+        share: SumShare::OpenedInnermost,
+    }));
     let first = LaneRun::first(run);
     #[unroll]
     for held_row in 0..run.rows_per_unit() {
         let at = LaneRun::window_row(run, held_row);
-        let mut scales = Array::<T>::new(run.len / scale_read);
+        let mut scales = Array::<f32>::new(run.len / scale_read);
         #[unroll]
         for b in 0..(run.len / scale_read) {
             let col = first + comptime!((b * scale_read) as u32);
             let coords = TileMatrix::value_coords(at, col, 0usize, &space, dimensions, 1usize);
-            scales[b] =
-                T::cast_from(factor.at_coords(&coords, space.clone(), comptime!(Guard::Checked)));
+            scales[b] = factor.at_coords(&coords, space.clone(), comptime!(Guard::Checked));
         }
         #[unroll]
         for l in 0..(run.len / values) {
@@ -689,11 +675,9 @@ fn load_e2m1_run<T: Numeric, N: Size>(
             #[unroll]
             for w in 0..comptime!(values / E2M1_PER_WORD) {
                 let word = comptime!(l * values + w * E2M1_PER_WORD);
-                let codes = unpack_line::<T, Const<1>, Const<8>>(
-                    Vector::new(line.extract(w)),
-                    comptime!(field),
-                );
-                let decoded = codes * Vector::<T, Const<8>>::new(scales[word / scale_read]);
+                let codes =
+                    decoder.decode_words::<T, Const<1>, Const<8>>(Vector::new(line.extract(w)));
+                let decoded = decoder.scaled(codes, scales[word / scale_read]);
                 #[unroll]
                 for p in 0..comptime!(E2M1_PER_WORD / run.cells_per_register) {
                     let mut vector = Vector::<T, N>::empty();

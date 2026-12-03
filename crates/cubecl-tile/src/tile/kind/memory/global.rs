@@ -377,6 +377,7 @@ pub fn global(operand: GlobalOperand) -> Memory {
             backing,
             comptime!(vector_size),
             comptime!(packing),
+            spec.decode_instructions(),
             spec.stored_tiles().to_vec(),
         ),
         BufferLayout {

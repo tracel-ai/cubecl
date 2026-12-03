@@ -40,6 +40,7 @@ use crate::tile::kind::memory::view::projected;
 use crate::tile::kind::procedural::memory_values;
 use crate::tile::kind::procedural::memory_values::MemoryValues;
 use crate::tile::navigation;
+use crate::tile::packing::decoder;
 use crate::tile::queries;
 use crate::tile::scales;
 use crate::tile::slices;
@@ -594,7 +595,7 @@ impl Tile {
     }
 
     /// [`dequantize_from`](Tile::dequantize_from) into a stage a contraction reads: of `src`'s
-    /// scales, only the levels its decode keeps ([`scale_split`](Tile::scale_split)), the rest
+    /// scales, only the levels its decode keeps ([`DecodePlan`]), the rest
     /// left to the sum the stage feeds, which takes them as it opens.
     pub(crate) fn dequantize_stage_from(&mut self, src: &Tile) {
         copy::dequantize_stage_from(self, src)
@@ -1112,6 +1113,16 @@ impl Tile {
         queries::packing(self)
     }
 
+    /// The instructions of the device this tile's values are read on.
+    pub(crate) fn decode_instructions(&self) -> comptime_type!(DecodeInstructions) {
+        queries::decode_instructions(self)
+    }
+
+    /// How each of this tile's codes reads back, under none of its scales.
+    pub(crate) fn codes(&self) -> comptime_type!(CodeDecode) {
+        queries::codes(self)
+    }
+
     /// Whether this tile evaluates values from coordinates instead of a backing buffer.
     pub(crate) fn is_procedural(&self) -> comptime_type!(bool) {
         queries::is_procedural(self)
@@ -1457,7 +1468,7 @@ impl Tile {
     }
 
     /// The factor a leaf reads these values under: every level of their scales but those the sum
-    /// takes ([`scale_split`](Tile::scale_split)) where it contracts them at `contracted_at`, and
+    /// takes ([`DecodePlan`]) where it contracts them at `contracted_at`, and
     /// the part of their lift it does not carry. `None` where the sum takes no level, as a sum in
     /// memory does.
     pub(crate) fn reader(
@@ -1481,7 +1492,7 @@ impl Tile {
     }
 
     /// This sum, opened over `lhs · rhs`, carrying every level of their scales their splits send
-    /// to the sum ([`scale_split`](Tile::scale_split)), and the part of their lift it carries.
+    /// to the sum ([`DecodePlan`]), and the part of their lift it carries.
     /// The drain applies them once a cell.
     pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
         scales::with_operand_scales(self, lhs, rhs)
@@ -1499,23 +1510,44 @@ impl Tile {
         scales::with_kept_scales(self, split)
     }
 
-    /// How these values' scales are split between a decode that lands them in `stage`, read as
-    /// `products` says, and the sum they are contracted into ([`ScaleSplit::of`]). The fill of a
-    /// stage, a leaf's read and the opening of the sum all compute it here.
-    pub(crate) fn scale_split(
-        &self,
-        #[comptime] stage: Option<ElemType>,
-        #[comptime] products: ProductsRead,
-    ) -> comptime_type!(ScaleSplit) {
-        scales::scale_split(self, stage, products)
+    /// These values with their codes read as `codes`: the codes a reader's [`Decoder`] plan
+    /// serves, short of their lift where its multiply carries it. Any tile that holds no codes
+    /// in memory as it is.
+    pub(crate) fn read_as(&self, #[comptime] codes: CodeDecode) -> Tile {
+        scales::read_as(self, codes)
     }
 
-    /// These values read placed: an `e2m1` field the device emulates decoded without its lift,
-    /// which the factor this tile is read under carries instead ([`reader`](Tile::reader)), one
-    /// multiply a reader rather than one a value. What a leaf that applies the factor to every
-    /// value it reads takes; any other tile as it is.
-    pub(crate) fn placed(&self) -> Tile {
-        scales::placed(self)
+    /// The decoder of these values where `site` reads them ([`DecodePlan`]).
+    pub(crate) fn decoder(&self, #[comptime] site: DecodeSite) -> Decoder {
+        decoder::decoder_of(self, site)
+    }
+
+    /// [`decoder`](Tile::decoder) of a fill that lands `line_values` values a line out of each
+    /// of these values' loads, which may look whole words of codes up among their products.
+    pub(crate) fn load_decoder(
+        &self,
+        #[comptime] site: DecodeSite,
+        #[comptime] line_values: usize,
+    ) -> Decoder {
+        decoder::load_decoder_of(self, site, line_values)
+    }
+
+    /// The decoder of these values' own fields, under none of their scales: what a read of a
+    /// scale, or of values held as stored, decodes with.
+    pub(crate) fn field_decoder(&self) -> Decoder {
+        decoder::field_decoder_of(self)
+    }
+
+    /// These values with their codes read as their decoder plans where `site` reads them
+    /// ([`read_as`](Tile::read_as)).
+    pub(crate) fn planned(&self, #[comptime] site: DecodeSite) -> Tile {
+        decoder::planned(self, site)
+    }
+
+    /// These values read on a device of `instructions`: what a stage takes from the operand it
+    /// stages.
+    pub(crate) fn read_with(&self, #[comptime] instructions: DecodeInstructions) -> Tile {
+        scales::read_with(self, instructions)
     }
 
     /// This tile's values read as `packing` says, the same memory: what a stage of

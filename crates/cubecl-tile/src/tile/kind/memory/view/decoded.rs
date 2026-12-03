@@ -108,6 +108,7 @@ fn read_packed_line<O: Float, W: Size>(
             unreachable!("Tile::decoded serves plain values as they lie"),
     });
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word()));
+    let codes = window.codes();
     let width = W::value();
     let load = window.vector_tile();
     comptime!(assert!(
@@ -148,7 +149,7 @@ fn read_packed_line<O: Float, W: Size>(
         let word = words.read(load.index(&at, &space)).extract(0usize);
         let word =
             Vector::<u32, Const<1>>::new(word_fields(word, start.shift_bits, fields, per_word));
-        insert_word::<W, NF>(&mut values, word, mem, w, fields, field, looks_up);
+        insert_word::<W, NF>(&mut values, word, mem, w, fields, codes, looks_up);
     }
     if comptime!(scaled) {
         values *= Vector::<f32, W>::cast_from(window.carried_scales().at_coords(
@@ -222,8 +223,9 @@ fn word_fields(
     }
 }
 
-/// Insert the `fields` fields of `word`, word `w` of a line, into `values`: each looked up in
-/// the codebook of `mem` where it `looks_up`, as the numbers they are where not.
+/// Insert the `fields` fields of `word`, word `w` of a line, decoded as `codes`, into `values`:
+/// each looked up in the codebook of `mem` where it `looks_up`, as the numbers they are where
+/// not.
 #[cube]
 fn insert_word<W: Size, NF: Size>(
     values: &mut Vector<f32, W>,
@@ -231,13 +233,13 @@ fn insert_word<W: Size, NF: Size>(
     mem: &Memory,
     #[comptime] w: usize,
     #[comptime] fields: usize,
-    #[comptime] field: Field,
+    #[comptime] codes: CodeDecode,
     #[comptime] looks_up: bool,
 ) {
     if looks_up {
-        insert_entries::<W, NF>(values, word, mem, w, fields, field);
+        insert_entries::<W, NF>(values, word, mem, w, fields, codes);
     } else {
-        insert_fields::<W, NF>(values, word, w, fields, field);
+        insert_fields::<W, NF>(values, word, w, fields, codes);
     }
 }
 
@@ -250,9 +252,9 @@ fn insert_entries<W: Size, NF: Size>(
     mem: &Memory,
     #[comptime] w: usize,
     #[comptime] fields: usize,
-    #[comptime] field: Field,
+    #[comptime] codes: CodeDecode,
 ) {
-    let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
+    let indices = unpack_line::<u32, Const<1>, NF>(word, codes);
     #[unroll]
     for j in 0..fields {
         values.insert(w * fields + j, mem.codebook().entry(indices.extract(j)));
@@ -267,9 +269,9 @@ fn insert_fields<W: Size, NF: Size>(
     word: Vector<u32, Const<1>>,
     #[comptime] w: usize,
     #[comptime] fields: usize,
-    #[comptime] field: Field,
+    #[comptime] codes: CodeDecode,
 ) {
-    let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
+    let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, codes);
     #[unroll]
     for j in 0..fields {
         values.insert(w * fields + j, fields_of_word.extract(j));

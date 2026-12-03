@@ -4,21 +4,23 @@
 extern crate cubecl as test_cubecl;
 
 use cubecl::prelude::*;
-use test_cubecl::e2m1x2;
-use test_cubecl::ir::features::TypeUsage;
 use test_cubecl::ir::{FloatKind, types::Fp8Format};
-use test_cubecl::post_processing::fp4::E2M1_F16_LIFT;
-use test_cubecl::post_processing::minifloat::fp8_f16_lift;
 use test_cubecl::quant::scheme::QuantValue;
 
-use super::Field;
-use super::decode::DecodeInstructions;
+use super::code::{CodeDecode, Minifloat};
+use super::decode::{CodePlacement, Conversion, DecodeInstructions};
 use super::view::{pack_line, unpack_line};
+use super::{Field, Packing};
 
-/// Two words of `field`'s codes packed from `values` and unpacked into `out`.
+/// Two words of `field`'s codes packed from `values` and unpacked into `out`, decoded as `codes`.
 #[allow(clippy::needless_range_loop)]
 #[cube(launch_unchecked)]
-fn round_trip(values: &[f32], out: &mut [f32], #[comptime] field: Field) {
+fn round_trip(
+    values: &[f32],
+    out: &mut [f32],
+    #[comptime] field: Field,
+    #[comptime] codes: CodeDecode,
+) {
     let size!(NF) = 2 * field.per_word();
     let mut line = Vector::<f32, NF>::empty();
     #[unroll]
@@ -26,7 +28,7 @@ fn round_trip(values: &[f32], out: &mut [f32], #[comptime] field: Field) {
         line.insert(i, values[i]);
     }
     let words = pack_line::<Const<2>, NF>(line, field);
-    let back = unpack_line::<f32, Const<2>, NF>(words, field);
+    let back = unpack_line::<f32, Const<2>, NF>(words, codes);
     #[unroll]
     for i in 0..NF::value() {
         out[i] = back.extract(i);
@@ -52,16 +54,8 @@ fn on_grid(field: Field) -> Vec<f32> {
         Field::Quant(QuantValue::Q8S) => vec![-128.0, -1.0, 0.0, 1.0, 37.0, 127.0, -77.0, 5.0],
         Field::Quant(QuantValue::Q4S) => (-8..8).map(|v| v as f32).collect(),
         Field::Quant(QuantValue::Q2S) => vec![-2.0, -1.0, 0.0, 1.0],
-        Field::Quant(QuantValue::E2M1) | Field::ConvertedE2M1 => e2m1,
-        Field::Placed {
-            value: QuantValue::E2M1,
-            ..
-        } => e2m1,
+        Field::Quant(QuantValue::E2M1) => e2m1,
         Field::Quant(QuantValue::E4M3) | Field::Fp8(Fp8Format::E4M3) => e4m3,
-        Field::Placed {
-            value: QuantValue::E4M3,
-            ..
-        } => e4m3,
         Field::Quant(QuantValue::E5M2) => {
             vec![
                 0.0,
@@ -100,29 +94,11 @@ fn on_grid(field: Field) -> Vec<f32> {
     }
 }
 
-/// What a value of `field` reads back as: itself, or a lift short of it where it is read placed.
-fn lift(field: Field) -> f32 {
-    match field {
-        Field::Placed {
-            value: QuantValue::E2M1,
-            lifted: false,
-            ..
-        } => E2M1_F16_LIFT as f32,
-        Field::Placed {
-            value: QuantValue::E4M3,
-            lifted: false,
-            ..
-        } => fp8_f16_lift(Fp8Format::E4M3) as f32,
-        _ => 1.0,
-    }
-}
-
 /// `unpack_line(pack_line(x)) == x` for every field, two words of it.
 #[test]
 fn every_field_reads_back_what_it_packs() {
     let client = test_cubecl::test_device().client();
-    let converts = e2m1x2::supported_uses(&client).contains(TypeUsage::Conversion);
-    let mut fields = vec![
+    let fields = vec![
         Field::Quant(QuantValue::Q8S),
         Field::Quant(QuantValue::Q4S),
         Field::Quant(QuantValue::Q2S),
@@ -136,19 +112,35 @@ fn every_field_reads_back_what_it_packs() {
         Field::Float(FloatKind::BF16),
         Field::Index { bits: 4 },
     ];
-    for value in [QuantValue::E2M1, QuantValue::E4M3] {
-        for lifted in [true, false] {
-            fields.push(Field::Placed {
-                value,
-                lifted,
-                instructions: DecodeInstructions::default(),
-            });
+    let device = DecodeInstructions::of(client.features());
+    // Each field as this device reads it, and every float code through every decode of its bits.
+    let mut decodes: Vec<(Field, CodeDecode)> = fields
+        .into_iter()
+        .map(|field| (field, CodeDecode::of(Packing::Packed { field }, device)))
+        .collect();
+    for (value, format) in [
+        (QuantValue::E2M1, Minifloat::E2M1),
+        (QuantValue::E4M3, Minifloat::E4M3),
+    ] {
+        decodes.push((Field::Quant(value), CodeDecode::FromBits(format)));
+        for placement in [CodePlacement::Paired, CodePlacement::Consecutive] {
+            for lifted in [true, false] {
+                let codes = CodeDecode::HalfPairs {
+                    format,
+                    placement,
+                    lifted,
+                };
+                decodes.push((Field::Quant(value), codes));
+            }
         }
     }
-    if converts {
-        fields.push(Field::ConvertedE2M1);
+    if device.conversions.e2m1x2 == Conversion::Native {
+        decodes.push((
+            Field::Quant(QuantValue::E2M1),
+            CodeDecode::Cast(Minifloat::E2M1),
+        ));
     }
-    for field in fields {
+    for (field, codes) in decodes {
         let count = 2 * field.per_word();
         let values: Vec<f32> = on_grid(field).into_iter().cycle().take(count).collect();
         let input = client.create_from_slice(f32::as_bytes(&values));
@@ -161,15 +153,17 @@ fn every_field_reads_back_what_it_packs() {
                 BufferArg::from_raw_parts(input, count),
                 BufferArg::from_raw_parts(output.clone(), count),
                 field,
+                codes,
             )
         };
         let got = client.read_one_unchecked(output);
         let got = f32::from_bytes(&got);
+        let lift = 2f32.powi(codes.lift_log2());
         for (i, (&want, &have)) in values.iter().zip(got).enumerate() {
             assert_eq!(
-                have * lift(field),
+                have * lift,
                 want,
-                "{field:?}: value {i} reads back {have}, packed from {want}"
+                "{field:?} as {codes:?}: value {i} reads back {have}, packed from {want}"
             );
         }
     }

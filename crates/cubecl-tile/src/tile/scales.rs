@@ -122,7 +122,8 @@ pub fn reader(
         }
         // A tile read placed carries its values' lift in its factor: one multiply of the coarse
         // levels, met once, and every value read under the factor even where it has no scale.
-        let lift = this.__expand_packing_method(scope).lift() * 2f64.powi(-split.sum_lift_log2);
+        let lift_log2 = this.__expand_codes_method(scope).lift_log2() - split.sum_lift_log2;
+        let lift = 2f64.powi(lift_log2);
         let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
         FactorReaderExpand {
             coarse,
@@ -176,35 +177,15 @@ fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f
     MulExpand::__expand_mul_method(coarse, scope, lift)
 }
 
-/// [`Tile::scale_split`].
-#[cube]
-pub fn scale_split(
-    this: &Tile,
-    #[comptime] stage: Option<ElemType>,
-    #[comptime] products: ProductsRead,
-) -> comptime_type!(ScaleSplit) {
-    intrinsic!(|scope| split_of(this, scope, stage, products))
-}
-
-/// [`scale_split`] as the kernel expands.
-fn split_of(
-    this: &TileExpand,
-    scope: &Scope,
-    stage: Option<ElemType>,
-    products: ProductsRead,
-) -> ScaleSplit {
-    let levels = this.carried_scales().scale_levels(scope);
-    let field = match this.__expand_packing_method(scope) {
-        Packing::Packed { field } => Some(field),
-        Packing::Plain | Packing::Words { .. } => None,
+/// The split of these values' scales between a decode that lands them in `stage` and the sum
+/// they are contracted into, as their [`Decoder`] plans it: the fill of a stage, a leaf's read and
+/// the opening of the sum all take it from there.
+fn split_of(this: &TileExpand, scope: &Scope, stage: Option<ElemType>) -> ScaleSplit {
+    let site = DecodeSite {
+        into: stage,
+        share: SumShare::Opened,
     };
-    ScaleSplit::of(
-        &levels,
-        field,
-        stage,
-        products,
-        &scope.state().target_properties,
-    )
+    Decoder::of(this, scope, site, None).plan().split
 }
 
 /// [`Tile::with_kept_scales`].
@@ -251,7 +232,7 @@ fn opened_split(operand: &TileExpand, scope: &Scope, other: &TileExpand) -> Opti
     let element = source.element(fragment_source::expand(scope, other));
     match source {
         FragmentSource::Values(_) | FragmentSource::Landed(_) | FragmentSource::Decoded => {
-            Some(split_of(operand, scope, element, ProductsRead::Decoded))
+            Some(split_of(operand, scope, element))
         }
         FragmentSource::Codes { .. }
         | FragmentSource::StoredCodes(_)
@@ -263,7 +244,7 @@ fn opened_split(operand: &TileExpand, scope: &Scope, other: &TileExpand) -> Opti
 /// the sum's opening computes it; every level kept where the sum takes none (`None`).
 fn sum_split(this: &TileExpand, scope: &Scope, contracted_at: Option<ElemType>) -> ScaleSplit {
     match contracted_at {
-        Some(stage) => split_of(this, scope, Some(stage), ProductsRead::Decoded),
+        Some(stage) => split_of(this, scope, Some(stage)),
         None => ScaleSplit::whole(this.carried_scales().depth(), ProductsRead::Decoded),
     }
 }
@@ -281,13 +262,25 @@ pub fn served_as(this: &Tile, #[comptime] packing: Packing) -> Tile {
     })
 }
 
-/// [`Tile::placed`].
+/// [`Tile::read_as`].
 #[cube]
-pub fn placed(this: &Tile) -> Tile {
+pub fn read_as(this: &Tile, #[comptime] codes: CodeDecode) -> Tile {
     intrinsic!(|_| {
         let mut out = this.clone();
         if let TileKindExpand::Memory(memory) = out.kind_mut() {
-            memory.store_mut().serve_placed();
+            memory.store_mut().set_read_as(codes);
+        }
+        out
+    })
+}
+
+/// [`Tile::read_with`].
+#[cube]
+pub fn read_with(this: &Tile, #[comptime] instructions: DecodeInstructions) -> Tile {
+    intrinsic!(|_| {
+        let mut out = this.clone();
+        if let TileKindExpand::Memory(memory) = out.kind_mut() {
+            memory.store_mut().set_decode_instructions(instructions);
         }
         out
     })
@@ -418,7 +411,7 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
 /// as [`Tile::dequantize_stage_from`] splits them.
 fn stage_fill_owes_sum(operand: &TileExpand, scope: &Scope, element: ElemType) -> bool {
     let levels = operand.carried_scales().scale_levels(scope);
-    split_of(operand, scope, Some(element), ProductsRead::Decoded).sends_to_sum(&levels)
+    split_of(operand, scope, Some(element)).sends_to_sum(&levels)
 }
 
 /// [`Tile::refuse_scales_the_sum_drops`].
@@ -697,30 +690,18 @@ fn plain_byte_at(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) ->
 #[cube]
 pub fn scale_in_word<S: Numeric>(this: &Tile, word: u32, coords: &Coords<u32>) -> S {
     let packing = this.packing();
+    let decoder = this.field_decoder();
     match comptime!(packing) {
-        Packing::Packed { field } => field_in_word::<S>(this, word, coords, field),
-        Packing::Plain => {
-            let define!(Served) = this.element();
-            S::cast_from(Served::reinterpret(u8::cast_from(word)))
+        Packing::Packed { field } => {
+            let per_word = comptime!(field.per_word() as u32);
+            let position = position_in_load(this, coords);
+            decoder.decode_field::<S>(word, position % per_word)
         }
+        Packing::Plain => decoder.decode_field::<S>(word, 0u32.runtime()),
         Packing::Words { .. } => {
             panic!("Tile::scale_in_word: a tile holding whole words is read as its words")
         }
     }
-}
-
-/// [`scale_in_word`] of a tile packing its values into words as `field`: the field at `coords`.
-#[cube]
-fn field_in_word<S: Numeric>(
-    this: &Tile,
-    word: u32,
-    coords: &Coords<u32>,
-    #[comptime] field: Field,
-) -> S {
-    let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
-    let position = position_in_load(this, coords);
-    let shifted = word >> ((position % per_word) * bits);
-    unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
 }
 
 /// The one value at `coords` of a tile that serves lines: the load holding it, read whole, and
@@ -777,7 +758,7 @@ fn packed_value_in_line<S: Numeric>(
     let load = this.vector_tile();
     let width = comptime!(load.values());
     let packing = this.packing();
-    let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
+    let per_word = comptime!(field.per_word() as u32);
     let words_wide = comptime!(packing.physical(width));
     let size!(WP) = words_wide;
     let words = this.nd_words::<WP>(guard).read(load.index(coords, &space));
@@ -786,8 +767,8 @@ fn packed_value_in_line<S: Numeric>(
     } else {
         words.extract(0usize)
     };
-    let shifted = word >> ((position % per_word) * bits);
-    unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
+    this.field_decoder()
+        .decode_field::<S>(word, position % per_word)
 }
 
 #[cfg(test)]

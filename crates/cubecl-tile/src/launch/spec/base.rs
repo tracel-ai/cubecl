@@ -6,7 +6,8 @@ use cubecl::zspace::SmallVec;
 use super::edges::Edges;
 use crate::Delivery;
 use crate::{
-    Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
+    Boundary, BoundaryPolicy, Decline, DecodeInstructions, Dimension, Field, Packing, Paging,
+    Projection, Storage,
 };
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
@@ -27,6 +28,9 @@ pub struct TileSpec {
     units: usize,
     /// How this operand's values sit in its binding.
     packing: Packing,
+    /// The instructions of the device the operand is read on, which decide how its codes decode
+    /// ([`DecodeInstructions`]); every code decoded from its bits until a launch binds it.
+    instructions: DecodeInstructions,
     /// What this operand's storage tiles are to the windows it is read through.
     storage: Storage,
     /// How the buffer is stored: its stated storage tiles, finest first, as its
@@ -51,6 +55,7 @@ impl TileSpec {
             boundaries: SmallVec::new(),
             units: 0,
             packing: Packing::Plain,
+            instructions: DecodeInstructions::default(),
             storage: Storage::Strided,
             stored_tiles: Vec::new(),
             delivery: Delivery::SyncPerUnit,
@@ -228,6 +233,7 @@ impl TileSpec {
             boundaries,
             units,
             packing,
+            instructions: DecodeInstructions::default(),
             storage,
             stored_tiles,
             delivery,
@@ -238,6 +244,17 @@ impl TileSpec {
     /// How this operand's values sit in its binding.
     pub(crate) fn packing(&self) -> Packing {
         self.packing
+    }
+
+    /// The instructions of the device this operand is read on.
+    pub(crate) fn decode_instructions(&self) -> DecodeInstructions {
+        self.instructions
+    }
+
+    /// This spec read on a device of `instructions`.
+    pub(crate) fn read_with(mut self, instructions: DecodeInstructions) -> Self {
+        self.instructions = instructions;
+        self
     }
 
     /// The launch's units per cube, `0` when unknown.

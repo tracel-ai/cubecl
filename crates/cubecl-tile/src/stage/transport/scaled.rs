@@ -1,25 +1,19 @@
 //! The decoding copy through a table or scales ([`Tile::lookup`], [`Tile::mul`]).
 
-use cubecl::e2m1;
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
-use cubecl::quant::scheme::QuantValue;
-
-use crate::kind::Field;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::*;
 
-/// Where the lines of a decoded load land: the `load` it reads over `space`, its values stored
-/// as `stored_as`, and the window over `dst` they are written into, in `lands`.
+/// Where the lines of a decoded load land: the `load` it reads over `space`, and the window over
+/// `dst` they are written into, in `lands`.
 #[derive(Clone, Debug)]
 struct DecodedLanding {
     pub load: VectorTile,
     pub space: Space,
     pub dst: Space,
     pub lands: VectorTile,
-    pub stored_as: Packing,
 }
 
 #[cube]
@@ -114,8 +108,8 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     let mut out = this.nd_mut::<O, VW>();
-    let split = decoded_split::<O>(src, &load, vw, for_sum);
-    let kept = src.with_kept_scales(split);
+    let decoder = fill_decoder::<O>(src, vw, for_sum);
+    let kept = src.with_kept_scales(comptime!(decoder.plan().split));
     // The loads dealt to the units that fill, as a straight fill's lines are.
     for load in Walk::copy(&fill, comptime!(loads).runtime()) {
         decode_load_into::<S, O, I, WP, VW>(
@@ -125,48 +119,28 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
             load.coord(COPIED_LINE_DIMENSION) as u32,
             &dst,
             lands.clone(),
-            split.multiply,
+            &decoder,
         );
     }
 }
 
-/// How a fill decoding `src` into `O`, its loads `load` landing `vw` values a line, splits its
-/// scales: as [`Tile::scale_split`] does where the stage feeds a sum (`for_sum`), every level
-/// kept elsewhere, multiplied in `f32` or through products as the load reads.
+/// The decoder of a fill decoding `src` into `O`, `vw` values a line: its scales split with the
+/// sum it feeds (`for_sum`), every level kept elsewhere.
 #[cube]
-fn decoded_split<O: Numeric>(
+fn fill_decoder<O: Numeric>(
     src: &Tile,
-    #[comptime] load: &VectorTile,
     #[comptime] vw: usize,
     #[comptime] for_sum: bool,
-) -> comptime_type!(ScaleSplit) {
-    let stored_as = src.packing();
-    let mem = src.mem("Tile::dequantize_from");
-    let through_products = reads_products::<O>(
-        comptime!(LoadDecode {
-            stored_as,
-            loaded: load.values(),
-            line: vw,
-        }),
-        mem,
-    );
-    let products = comptime!(match through_products {
-        true => ProductsRead::Table,
-        false => ProductsRead::Decoded,
+) -> Decoder {
+    let into = elem_type_of::<O>();
+    let site = comptime!(DecodeSite {
+        into: Some(into),
+        share: match for_sum {
+            true => SumShare::Opened,
+            false => SumShare::Nothing,
+        },
     });
-    // A table of codes is looked up whole, so its values are never multiplied in the stage.
-    let looks_up = mem.codebook().present();
-    let element = elem_type_of::<O>();
-    let stage = comptime!(match looks_up {
-        true => None,
-        false => Some(element),
-    });
-    let split = src.scale_split(stage, products);
-    let levels = src.factor_levels();
-    comptime!(match for_sum {
-        true => split,
-        false => ScaleSplit::whole(levels, products),
-    })
+    src.load_decoder(site, vw)
 }
 
 /// This source's `line`-th load, read out of `stored`, decoded under its table and scales
@@ -179,11 +153,10 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     line: u32,
     #[comptime] dst: &Space,
     #[comptime] lands: VectorTile,
-    #[comptime] multiply: ScaleMultiply,
+    decoder: &Decoder,
 ) {
     let load = this.vector_tile();
     let (sw, vw) = comptime!((load.values(), lands.values()));
-    let stored_as = this.packing();
     let space = comptime!(this.placement().space.clone());
     let mem = this.mem("Tile::dequantize_from");
     let start = load.start(line, &space);
@@ -195,17 +168,17 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         space: space.clone(),
         dst: dst.clone(),
         lands: lands.clone(),
-        stored_as,
     });
     #[unroll]
     for s in 0..scales {
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
-        let decode = ScaledDecode::under::<O>(
-            this.carried_scales()
-                .at_coords(&first, space.clone(), comptime!(Guard::Checked)),
-            multiply,
-        );
+        let decode = decoder.under::<O>(this.carried_scales().at_coords(
+            &first,
+            space.clone(),
+            comptime!(Guard::Checked),
+        ));
         write_decoded_lines::<S, O, I, WP, VW>(
+            decoder,
             &decode,
             held,
             out,
@@ -232,119 +205,13 @@ fn scales_per_load(this: &Tile, #[comptime] lands: VectorTile) -> comptime_type!
     })
 }
 
-/// What a load's decode reads at compile time.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct LoadDecode {
-    /// How the load's values are stored.
-    pub stored_as: Packing,
-    /// Its values.
-    pub loaded: usize,
-    /// The values of one destination line.
-    pub line: usize,
-}
-
-impl LoadDecode {
-    /// Whether the load's values are `e2m1` codes read from their own bits, not the device's
-    /// conversion, in whole words of the load and of its lines.
-    fn holds_e2m1_words(self) -> bool {
-        let read_from_bits = matches!(
-            self.stored_as,
-            Packing::Packed {
-                field: Field::Quant(QuantValue::E2M1)
-                    | Field::Placed {
-                        value: QuantValue::E2M1,
-                        ..
-                    }
-            }
-        );
-        read_from_bits
-            && self.loaded.is_multiple_of(E2M1_CODES_PER_WORD)
-            && self.line.is_multiple_of(E2M1_CODES_PER_WORD)
-    }
-}
-
-/// Whether a load decodes into `O`, 8 bits a value, by looking each of its codes up in their
-/// products with its scale ([`ScaledDecode`]): the codes index no table of their own.
-#[cube]
-fn reads_products<O: Numeric>(#[comptime] load: LoadDecode, mem: &Memory) -> comptime_type!(bool) {
-    let into_fp8 = is_fp8::<O>();
-    comptime!(into_fp8 && load.holds_e2m1_words() && !mem.codebook().present())
-}
-
-/// The values under one scale as their codes decode: the scale, multiplied in as `multiply`
-/// says, and, for `e2m1` codes decoded into an 8-bit float, the product of every magnitude a code
-/// holds with it, which a code's value is looked up in rather than multiplied. Every value is the
-/// same whichever way it is made: its exact product, rounded once.
-#[derive(CubeType, Clone)]
-struct ScaledDecode {
-    pub scale: f32,
-    /// The products of the magnitudes of codes 0 to 3, a byte each; zero where the values are
-    /// multiplied.
-    pub products_low: u32,
-    /// Those of codes 4 to 7.
-    pub products_high: u32,
-    #[cube(comptime)]
-    pub multiply: ScaleMultiply,
-}
-
-#[cube]
-impl ScaledDecode {
-    fn under<O: Numeric>(scale: f32, #[comptime] multiply: ScaleMultiply) -> ScaledDecode {
-        let (products_low, products_high) = if comptime!(multiply == ScaleMultiply::Products) {
-            e2m1_products_scaled_by::<O>(scale)
-        } else {
-            (0u32.runtime(), 0u32.runtime())
-        };
-        ScaledDecode {
-            scale,
-            products_low,
-            products_high,
-            multiply,
-        }
-    }
-
-    /// The `VW` values of `held` from `offset` on.
-    fn line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
-        &self,
-        held: Vector<I, WP>,
-        #[comptime] offset: usize,
-        mem: &Memory,
-        #[comptime] stored_as: Packing,
-    ) -> Vector<O, VW> {
-        match comptime!(self.multiply) {
-            ScaleMultiply::Products => self.looked_up::<O, I, WP, VW>(held, offset),
-            multiply => {
-                decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale, multiply)
-            }
-        }
-    }
-
-    /// The `VW` values of `e2m1` codes of `held` from `offset` on, eight a word.
-    fn looked_up<O: Numeric, I: Numeric, WP: Size, VW: Size>(
-        &self,
-        held: Vector<I, WP>,
-        #[comptime] offset: usize,
-    ) -> Vector<O, VW> {
-        let width = VW::value();
-        let size!(VB) = comptime!(width / FP8_PER_WORD);
-        let mut bytes = Vector::<u32, VB>::empty();
-        #[unroll]
-        for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
-            let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
-            let (low, high) = e2m1_word_looked_up(word, self.products_low, self.products_high);
-            bytes.insert(2 * w, low);
-            bytes.insert(2 * w + 1, high);
-        }
-        Vector::<O, VW>::reinterpret(bytes)
-    }
-}
-
-/// Decode the `count` destination lines of `held` from its `first`-th on into `out` as `decode`
-/// says, `held` being the load `landed` reads starting at `start`, and `out` the window it lands
-/// in.
+/// Decode the `count` destination lines of `held` from its `first`-th on into `out` with
+/// `decoder` under `decode`, `held` being the load `landed` reads starting at `start`, and `out`
+/// the window it lands in.
 #[allow(clippy::too_many_arguments)]
 #[cube]
 fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    decoder: &Decoder,
     decode: &ScaledDecode,
     held: Vector<I, WP>,
     out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
@@ -365,7 +232,7 @@ fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         );
         out.write(
             landed.lands.index(&to, &landed.dst),
-            decode.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as),
+            decoder.decode_values::<S, O, I, WP, VW>(held, offset, decode, mem),
         );
     }
 }
@@ -539,11 +406,11 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let per_load = this.decoded_scales_per_load(src);
     let space = comptime!(src.placement().space.clone());
     let dst = comptime!(this.placement().space.clone());
-    let stored_as = src.packing();
     // The block scales the fetch held, kept by the decode or taken by the sum with every
     // level outside them; then every kept level outside the block scales, one value a region,
     // as `Factor::at_coords` multiplies them in after the innermost.
-    let split = decoded_split::<O>(src, &load, vw, true);
+    let decoder = fill_decoder::<O>(src, vw, true);
+    let split = comptime!(decoder.plan().split);
     let inner = src.carried_scales().innermost_scale();
     let kept = src.with_kept_scales(split);
     let keeps_inner = comptime!(split.kept_level_count > 0 || split.folds_whole_levels);
@@ -564,7 +431,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         space: space.clone(),
         dst: dst.clone(),
         lands: lands.clone(),
-        stored_as,
     });
     #[unroll]
     for t in 0..turns {
@@ -576,7 +442,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
                 &inner,
                 &lines,
                 coarse,
-                comptime!(split.multiply),
+                &decoder,
                 keeps_inner,
                 mem,
                 t,
@@ -598,7 +464,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     inner: &Tile,
     lines: &Walk,
     coarse: f32,
-    #[comptime] multiply: ScaleMultiply,
+    decoder: &Decoder,
     #[comptime] keeps_inner: bool,
     mem: &Memory,
     #[comptime] t: usize,
@@ -621,8 +487,9 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         } else {
             coarse
         };
-        let decode = ScaledDecode::under::<O>(scale, multiply);
+        let decode = decoder.under::<O>(scale);
         write_decoded_lines::<S, O, I, WP, VW>(
+            decoder,
             &decode,
             held,
             out,
@@ -707,156 +574,4 @@ pub fn check_scaled_copy(
          one line lies under several scales; take the float side one value a line, or omit \
          {along:?} from the scales"
     );
-}
-
-/// The `VW` values of `held` that `line` names, decoded and multiplied by `scale` as `multiply`
-/// says. Read placed: an `e2m1` value decoded without its lift, its codes landing in lanes as
-/// the device's instructions place them ([`CodePlacement`]).
-///
-/// Multiplied in `f32` by the scale and the whole lift and rounded to `O` once ([`ScaleMultiply::Wide`],
-/// and alone where there is no scale): the lift times a scale is past a half's range where its
-/// product with the value is not. Multiplied in `O` by the scale times `2^p`
-/// ([`ScaleMultiply::Narrow`]), every product exact, the rest of the lift left to the sum.
-#[cube]
-fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
-    held: Vector<I, WP>,
-    #[comptime] offset: usize,
-    mem: &Memory,
-    #[comptime] stored_as: Packing,
-    scale: f32,
-    #[comptime] multiply: ScaleMultiply,
-) -> Vector<O, VW> {
-    let packing = stored_as.placed();
-    let values = values_at::<S, I, WP, VW>(held, offset, packing);
-    match comptime!(multiply) {
-        ScaleMultiply::Narrow { scale_lift_log2 } => {
-            let lift = comptime!(2f32.powi(scale_lift_log2));
-            Vector::<O, VW>::cast_from(values) * Vector::<O, VW>::cast_from(scale * lift)
-        }
-        ScaleMultiply::Unscaled | ScaleMultiply::Wide | ScaleMultiply::Products => {
-            let lift = comptime!(packing.lift() as f32);
-            Vector::<O, VW>::cast_from(
-                Vector::<f32, VW>::cast_from(mem.codebook().entries(values))
-                    * Vector::<f32, VW>::cast_from(scale * lift),
-            )
-        }
-    }
-}
-
-/// `e2m1` codes a packed word holds.
-const E2M1_CODES_PER_WORD: usize = 8;
-/// Values of an 8-bit float a word holds.
-const FP8_PER_WORD: usize = 4;
-/// The magnitude of each `e2m1` code of a word, its sign, and the codes a byte apart they lie in.
-const CODE_MAGNITUDES: u32 = 0x0707_0707;
-const CODE_SIGNS: u32 = 0x0808_0808;
-const CODE_BITS: u32 = 4;
-/// Which of two words' bytes make the first and the second half of them interleaved.
-const INTERLEAVED_LOW: u32 = 0x0501_0400;
-const INTERLEAVED_HIGH: u32 = 0x0703_0602;
-
-/// The products of the eight magnitudes of an `e2m1` code with `scale`, as `O`, 8 bits each: those
-/// of codes 0 to 3 in the first word, 4 to 7 in the second.
-#[cube(harness)]
-fn e2m1_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32) {
-    (
-        e2m1_products_from::<O>(scale, 0usize),
-        e2m1_products_from::<O>(scale, FP8_PER_WORD),
-    )
-}
-
-/// [`e2m1_products_scaled_by`] of the four codes from `first` on.
-#[cube]
-fn e2m1_products_from<O: Numeric>(scale: f32, #[comptime] first: usize) -> u32 {
-    let size!(W) = FP8_PER_WORD;
-    let mut magnitudes = Vector::<f32, W>::empty();
-    #[unroll]
-    for code in 0..FP8_PER_WORD {
-        let magnitude = comptime!(e2m1::from_bits((first + code) as u8).to_f32());
-        magnitudes.insert(code, magnitude.runtime());
-    }
-    let products = Vector::<O, W>::cast_from(magnitudes * Vector::cast_from(scale));
-    Vector::<u32, Const<1>>::reinterpret(products).extract(0usize)
-}
-
-/// The eight `e2m1` codes of `word`, the low nibble first, each as the byte that its magnitude's
-/// product is, `products_low`'s for 0 to 3 and `products_high`'s for 4 to 7, under the code's sign:
-/// codes 0 to 3 in the first word and 4 to 7 in the second.
-#[cube(harness)]
-fn e2m1_word_looked_up(word: u32, products_low: u32, products_high: u32) -> (u32, u32) {
-    let (low, high) = (products_low, products_high);
-    let odd = word >> CODE_BITS;
-    // The even codes' bytes and the odd ones', each with its sign at the byte's top.
-    let even_bytes =
-        byte_permute(low, high, word & CODE_MAGNITUDES) | (word & CODE_SIGNS) << CODE_BITS;
-    let odd_bytes =
-        byte_permute(low, high, odd & CODE_MAGNITUDES) | (odd & CODE_SIGNS) << CODE_BITS;
-    (
-        byte_permute(even_bytes, odd_bytes, INTERLEAVED_LOW.runtime()),
-        byte_permute(even_bytes, odd_bytes, INTERLEAVED_HIGH.runtime()),
-    )
-}
-
-/// Whether `O` is an 8-bit float.
-#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
-#[cube]
-fn is_fp8<O: Numeric>() -> comptime_type!(bool) {
-    intrinsic!(|scope| matches!(
-        O::elem_type(scope),
-        ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2)
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    extern crate cubecl as cubecl_runtime;
-    use cubecl_runtime::TestRuntime;
-
-    fn e2m1_load(loaded: usize, line: usize) -> LoadDecode {
-        LoadDecode {
-            stored_as: Packing::Packed {
-                field: Field::Quant(QuantValue::E2M1),
-            },
-            loaded,
-            line,
-        }
-    }
-
-    #[test]
-    fn a_load_of_whole_e2m1_words_holds_them() {
-        assert!(e2m1_load(16, 8).holds_e2m1_words());
-    }
-
-    #[test]
-    fn a_line_of_part_of_an_e2m1_word_holds_no_whole_words() {
-        assert!(!e2m1_load(16, 4).holds_e2m1_words());
-    }
-
-    #[test]
-    fn a_load_of_part_of_an_e2m1_word_holds_no_whole_words() {
-        assert!(!e2m1_load(4, 4).holds_e2m1_words());
-    }
-
-    #[test]
-    fn plain_values_hold_no_e2m1_words() {
-        let plain = LoadDecode {
-            stored_as: Packing::Plain,
-            ..e2m1_load(16, 8)
-        };
-        assert!(!plain.holds_e2m1_words());
-    }
-
-    /// The sixteen `e2m1` codes of two words, each looked up in bytes that name its magnitude.
-    #[test]
-    fn every_e2m1_code_is_its_magnitudes_byte_under_its_sign() {
-        for (w, word) in [0x76543210u32, 0xFEDCBA98u32].into_iter().enumerate() {
-            let (low, high) =
-                e2m1_word_looked_up::harness::<TestRuntime>(word, 0x13121110, 0x17161514);
-            let got: Vec<u8> = [low, high].iter().flat_map(|b| b.to_le_bytes()).collect();
-            let sign = (w as u8) << 7;
-            let want: Vec<u8> = (0..8).map(|code| (0x10 + code) | sign).collect();
-            assert_eq!(got, want, "word {word:#010x}");
-        }
-    }
 }

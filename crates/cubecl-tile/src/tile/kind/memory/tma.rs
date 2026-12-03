@@ -32,6 +32,9 @@ pub struct TmaData {
     /// How the values sit in the cells the descriptor moves.
     #[cube(comptime)]
     packing: Packing,
+    /// The instructions of the device the cells are read on, which a stage it fills takes.
+    #[cube(comptime)]
+    instructions: DecodeInstructions,
     /// The cells a line of a stage it fills holds ([`TileTensorLaunch::served_wide`]).
     #[cube(comptime)]
     width: usize,
@@ -71,6 +74,7 @@ impl TmaData {
             bound,
             units: spec.units(),
             packing: spec.packing(),
+            instructions: spec.decode_instructions(),
             width,
             projection: spec.projection().clone(),
             writable,
@@ -90,6 +94,11 @@ impl TmaData {
     /// How the values sit in the cells the descriptor moves.
     pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(self.packing)
+    }
+
+    /// The instructions of the device the cells are read on.
+    pub fn decode_instructions(&self) -> comptime_type!(DecodeInstructions) {
+        comptime!(self.instructions)
     }
 
     /// The cells a line of a stage it fills holds.
@@ -171,6 +180,7 @@ impl TmaData {
             bound: self.bound.clone(),
             units: self.units,
             packing: self.packing,
+            instructions: self.instructions,
             width: self.width,
             projection: comptime!(self.projection.clone()),
             writable: self.writable,
@@ -238,6 +248,11 @@ impl TmaDataExpand {
     /// How the values sit in the cells the descriptor moves, readable as the kernel expands.
     pub fn packing(&self) -> Packing {
         self.packing
+    }
+
+    /// The instructions of the device the cells are read on, readable as the kernel expands.
+    pub fn decode_instructions(&self) -> DecodeInstructions {
+        self.instructions
     }
 
     /// The cells a line of a stage it fills holds, readable as the kernel expands.

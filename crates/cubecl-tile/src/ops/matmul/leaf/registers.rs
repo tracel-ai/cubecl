@@ -304,8 +304,11 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
             let n = g * columns + j;
             let pos = (n as u32, k_line);
             // In `E`, so an integer operand doesn't round the scale or wrap.
-            let values =
-                values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
+            let values = values_at::<E, ER, RL, L>(
+                held,
+                j * contracted_per_step,
+                comptime!(CodeDecode::Plain),
+            );
             let values = scaled_where::<E, L>(values, rhs_scales, pos, !scale_sum);
             #[unroll(unroll)]
             for i in 0..mr {

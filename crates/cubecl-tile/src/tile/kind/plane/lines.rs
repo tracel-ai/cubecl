@@ -1,7 +1,10 @@
 //! A tile the plane holds in its units: loaded once, coalesced, and shared by shuffle.
 //! Unit `t` holds line `t`, so the box must not hold more lines than the plane has units.
 
-use cubecl::{ir::ElemType, prelude::*};
+use cubecl::{
+    ir::{ElemType, FloatKind},
+    prelude::*,
+};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
@@ -47,6 +50,9 @@ pub struct Lines {
     /// The slot one value occupies in a word.
     #[cube(comptime)]
     field: Field,
+    /// The instructions of the device the operand is read on.
+    #[cube(comptime)]
+    instructions: DecodeInstructions,
     /// Words one line holds.
     #[cube(comptime)]
     words: usize,
@@ -69,6 +75,7 @@ impl Lines {
         ));
         let (strides, lines) = comptime!(Lines::line_strides(&loaded, &projection));
         let packing = operand.packing();
+        let instructions = operand.decode_instructions();
         let served = comptime!(operand.element());
         let field = comptime!(match packing {
             Packing::Packed { field } => field,
@@ -105,6 +112,7 @@ impl Lines {
             lines,
             projection,
             field,
+            instructions,
             words,
             read,
         }
@@ -124,6 +132,19 @@ impl Lines {
     /// How the operand these lines stage is packed, as they hold it.
     pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(Packing::Packed { field: self.field })
+    }
+
+    /// The instructions of the device the operand these lines stage is read on.
+    pub fn decode_instructions(&self) -> comptime_type!(DecodeInstructions) {
+        comptime!(self.instructions)
+    }
+
+    /// How each code these lines hold reads back.
+    pub fn codes(&self) -> comptime_type!(CodeDecode) {
+        comptime!(CodeDecode::of(
+            Packing::Packed { field: self.field },
+            self.instructions
+        ))
     }
 
     /// Load from `src`, the box's memory window: unit `t` reads line `t`.
@@ -174,6 +195,7 @@ impl Lines {
             lines: comptime!(self.lines),
             projection: comptime!(self.projection.clone()),
             field: comptime!(self.field),
+            instructions: comptime!(self.instructions),
             words: comptime!(self.words),
             read: comptime!(self.read),
         }
@@ -197,12 +219,9 @@ impl Lines {
             UnitRead::Shuffle => self.shuffled_word(line, place.word),
             UnitRead::PlaneShared => self.window_word(line, place.word),
         };
-        let only = self.field_shifted_down(held, place.field);
-        unpack_line::<E, Const<1>, Const<1>>(
-            Vector::<u32, Const<1>>::new(only),
-            comptime!(self.field),
-        )
-        .extract(0usize)
+        let codes = self.codes();
+        let plan = comptime!(DecodePlan::of_field(codes, ElemType::Float(FloatKind::F32)));
+        Decoder::new(plan).decode_field::<E>(held, place.field)
     }
 }
 
@@ -285,18 +304,6 @@ impl Lines {
                 window[(line.times(comptime!(words as u32)).plus(word)) as usize]
             }
             ComptimeOption::None => panic!("Lines: no window was opened"),
-        }
-    }
-
-    /// `held` with its field `field` shifted down to its lowest bits, where a word holds several.
-    fn field_shifted_down(&self, held: u32, field: u32) -> u32 {
-        // Shift the wanted field down first: decoding the whole word costs `per_word` decodes.
-        let per_word = comptime!(self.field.per_word());
-        let bits = comptime!(self.field.size_bits() as u32);
-        if per_word > 1 {
-            held >> field.times(bits)
-        } else {
-            held
         }
     }
 

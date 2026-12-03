@@ -79,13 +79,21 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     let unroll = comptime!(mr * nr * this.vector_size() <= config.budget_register_count);
     let component_fanout = config.component_fanout;
 
-    // Every value this block reads is read under its factor, so an `e2m1` operand is read
-    // placed, its lift carried by the factor: one multiply a scale, not one a value.
-    let (lhs, rhs) = (lhs.placed(), rhs.placed());
     // Each operand is contracted at the element the sum's opening reads it at.
     let (lhs_source, rhs_source) = (lhs.fragment_source(), rhs.fragment_source());
     let lhs_at = comptime!(lhs_source.element(rhs_source));
     let rhs_at = comptime!(rhs_source.element(lhs_source));
+    // Every value this block reads is read under its factor, so an `e2m1` operand is read as
+    // its decoder plans, placed where the factor multiplies, its lift carried by the factor: one
+    // multiply a scale, not one a value.
+    let lhs = lhs.planned(comptime!(DecodeSite {
+        into: lhs_at,
+        share: SumShare::Opened,
+    }));
+    let rhs = rhs.planned(comptime!(DecodeSite {
+        into: rhs_at,
+        share: SumShare::Opened,
+    }));
     let lhs_mat = lhs.matrix_packed::<EL, L>(lhs_dimensions, 0usize);
     let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, 0usize);
     let lhs_scales = lhs.reader(

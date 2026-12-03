@@ -511,7 +511,7 @@ impl Nvfp4 {
                 u32::elem_type_native(),
             )
             .gathered(along_k(N))
-            .packed(Field::Quant(QuantValue::E2M1).read_on(&client))
+            .packed(Field::Quant(QuantValue::E2M1))
             .vectorize(words * 8)
             .build()
             .unwrap();

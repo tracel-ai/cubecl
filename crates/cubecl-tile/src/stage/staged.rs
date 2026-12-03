@@ -99,7 +99,9 @@ fn stage_memory<S: Numeric>(
         storage: request.storage.ordered_for_fragments(&factor, &target.mma),
         ..request.clone()
     });
-    let stage = stage_memory_as_served::<S>(operand, level, ordered, owner, element, decodes);
+    let instructions = operand.decode_instructions();
+    let stage = stage_memory_as_served::<S>(operand, level, ordered, owner, element, decodes)
+        .read_with(instructions);
     // Words are served as stored, so their stage holds them as they lie, still words.
     match comptime!(packing) {
         Packing::Words { .. } => stage.served_as(packing),

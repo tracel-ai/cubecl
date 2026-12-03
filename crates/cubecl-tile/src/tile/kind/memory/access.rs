@@ -520,7 +520,7 @@ pub fn unpacked<T: Numeric, WP: Size, W: Size, C: Coordinates + 'static, L: Tile
     let packing = this.packing();
     match comptime!(packing) {
         Packing::Plain | Packing::Words { .. } => this.masked::<T, W, C, L>(layout, guard),
-        Packing::Packed { field } => unpacked_fields::<T, WP, W, C, L>(this, layout, field, guard),
+        Packing::Packed { field: _ } => unpacked_fields::<T, WP, W, C, L>(this, layout, guard),
     }
 }
 
@@ -541,19 +541,19 @@ pub fn packed<T: Numeric, W: Size, C: Coordinates + 'static, L: TileLayout<C>>(
     }
 }
 
-/// [`unpacked`](Memory::unpacked) for a packed store: its words read through `layout`,
-/// each `field` of them a value.
+/// [`unpacked`](Memory::unpacked) for a packed store: its words read through `layout`, each
+/// field of them a value, decoded as the store reads its codes.
 #[cube]
 fn unpacked_fields<T: Numeric, WP: Size, W: Size, C: Coordinates + 'static, L: TileLayout<C>>(
     this: &Memory,
     layout: L,
-    #[comptime] field: Field,
     #[comptime] guard: Guard,
 ) -> Masked<'_, Vector<T, W>, C> {
     let words = this
         .window_view_storage::<u32, WP>(comptime!(Guard::Checked))
         .view(layout);
-    let values = PackedView::<WP, T, W, C>::new(words, comptime!(field));
+    let codes = this.store().codes();
+    let values = PackedView::<WP, T, W, C>::new(words, codes);
     this.edged::<T, W, C>(
         values.view(),
         comptime!(guard.checks() && this.access().overhang.masks()),

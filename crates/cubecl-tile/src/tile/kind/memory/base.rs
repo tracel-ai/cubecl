@@ -125,6 +125,14 @@ pub struct Store {
     /// How the buffer's values sit in it, from [`TileSpec::packed`].
     #[cube(comptime)]
     packing: Packing,
+    /// The instructions of the device the values are read on ([`TileSpec`]'s), which decide how
+    /// their codes decode.
+    #[cube(comptime)]
+    instructions: DecodeInstructions,
+    /// How a reader serves the codes in place of the way the device decodes them, where it
+    /// carries their lift itself ([`Tile::read_as`]).
+    #[cube(comptime)]
+    read_as: Option<CodeDecode>,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
     /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
@@ -1107,29 +1115,39 @@ impl MemoryExpand {
 
 #[cube]
 impl Store {
-    /// A store of `backing`'s values, `vector_size` a line, sitting in it by `packing`, its
-    /// buffer stored in `stored_tiles`, finest first.
+    /// A store of `backing`'s values, `vector_size` a line, sitting in it by `packing` and read
+    /// on a device of `instructions`, its buffer stored in `stored_tiles`, finest first.
     pub fn new(
         backing: Backing,
         #[comptime] vector_size: usize,
         #[comptime] packing: Packing,
+        #[comptime] instructions: DecodeInstructions,
         #[comptime] stored_tiles: Vec<(Dimension, usize)>,
     ) -> Store {
         Store {
             backing,
             vector_size,
             packing,
+            instructions,
+            read_as: None,
             stored_tiles,
         }
     }
 
-    /// A store whose buffer is laid down in rows, stored in no tiles: every stage.
+    /// A store whose buffer is laid down in rows, stored in no tiles: every stage. It takes the
+    /// instructions of the operand it stages when staged ([`Tile::read_with`]).
     pub fn untiled(
         backing: Backing,
         #[comptime] vector_size: usize,
         #[comptime] packing: Packing,
     ) -> Store {
-        Store::new(backing, vector_size, packing, comptime!(Vec::new()))
+        Store::new(
+            backing,
+            vector_size,
+            packing,
+            comptime!(DecodeInstructions::default()),
+            comptime!(Vec::new()),
+        )
     }
 
     /// Physical line size of the destination, `1` when unvectorized.
@@ -1140,6 +1158,20 @@ impl Store {
     /// How the buffer's values sit in it.
     pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(self.packing)
+    }
+
+    /// The instructions of the device the values are read on.
+    pub fn decode_instructions(&self) -> comptime_type!(DecodeInstructions) {
+        comptime!(self.instructions)
+    }
+
+    /// How each of the buffer's codes reads back: as its reader serves them where it stated
+    /// that, as the device decodes them elsewhere.
+    pub fn codes(&self) -> comptime_type!(CodeDecode) {
+        comptime!(
+            self.read_as
+                .unwrap_or_else(|| CodeDecode::of(self.packing, self.instructions))
+        )
     }
 
     /// The buffer's stated storage tiles, finest first; empty for a plain buffer and every stage.
@@ -1268,6 +1300,17 @@ impl StoreExpand {
         self.packing
     }
 
+    /// The instructions of the device the values are read on, readable as the kernel expands.
+    pub fn decode_instructions(&self) -> DecodeInstructions {
+        self.instructions
+    }
+
+    /// How each of the buffer's codes reads back, readable as the kernel expands.
+    pub fn codes(&self) -> CodeDecode {
+        self.read_as
+            .unwrap_or_else(|| CodeDecode::of(self.packing, self.instructions))
+    }
+
     /// The buffer's stated storage tiles, finest first, readable as the kernel expands.
     pub fn stored_tiles(&self) -> &[(Dimension, usize)] {
         &self.stored_tiles
@@ -1278,9 +1321,14 @@ impl StoreExpand {
         self.packing = packing;
     }
 
-    /// Serves the buffer's values placed ([`Packing::placed`]).
-    pub fn serve_placed(&mut self) {
-        self.packing = self.packing.placed();
+    /// Reads the buffer's values on a device of `instructions`.
+    pub fn set_decode_instructions(&mut self, instructions: DecodeInstructions) {
+        self.instructions = instructions;
+    }
+
+    /// Serves the buffer's codes decoded as `codes`.
+    pub fn set_read_as(&mut self, codes: CodeDecode) {
+        self.read_as = Some(codes);
     }
 }
 

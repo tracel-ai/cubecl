@@ -4,7 +4,7 @@
 use cubecl::ir::{ElemType, FragmentPositions, TargetProperties};
 use cubecl::quant::scheme::ScaleDtype;
 
-use crate::{Field, Packing, ScaleMultiply};
+use crate::{CodeDecode, ExactArithmetic, ScaleMultiply};
 
 /// One level of an operand's scales, as a split reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,17 +66,18 @@ pub struct ScaleSplit {
 }
 
 impl ScaleSplit {
-    /// The split of an operand's scale `levels`, innermost first, its values stored as `field`
-    /// (`None` for values stored plain), decoded into a stage of `stage` where its reader stated
-    /// one, read as `products` says, on `target`.
+    /// The split of an operand's scale `levels`, innermost first, its values decoded as `codes`,
+    /// into a stage of `stage` where its reader stated one, on a device of `arithmetic`, read as
+    /// `products` says, on `target`.
     ///
     /// A level one value over the operand is folded into a decode that multiplies in `f32` or
     /// looks products up only where the target hides which unit holds a fragment's cell, so a
     /// sum would reach its cells through scratch alone. Everywhere else the sum takes it.
     pub fn of(
         levels: &[ScaleLevel],
-        field: Option<Field>,
+        codes: CodeDecode,
         stage: Option<ElemType>,
+        arithmetic: ExactArithmetic,
         products: ProductsRead,
         target: &TargetProperties,
     ) -> Self {
@@ -84,7 +85,7 @@ impl ScaleSplit {
             .iter()
             .rposition(|level| !level.whole)
             .map_or(0, |outermost| outermost + 1);
-        let multiply = ScaleSplit::multiply_of(&levels[..kept], field, stage, products);
+        let multiply = ScaleSplit::multiply_of(&levels[..kept], codes, stage, arithmetic, products);
         let folds = !matches!(multiply, ScaleMultiply::Narrow { .. })
             && target.mma.fragment_positions == FragmentPositions::Hidden
             && !levels.first().is_some_and(|level| level.words);
@@ -92,7 +93,22 @@ impl ScaleSplit {
             kept_level_count: kept,
             folds_whole_levels: folds,
             multiply,
-            sum_lift_log2: ScaleSplit::sum_lift_log2_of(multiply, field),
+            sum_lift_log2: ScaleSplit::sum_lift_log2_of(multiply, codes),
+        }
+    }
+
+    /// The split of an operand of `level_count` levels whose reader holds only the innermost,
+    /// as lane runs and steps load it: the decode multiplies it in the landing element by the
+    /// scale alone, exact where their refusals keep it, and the sum takes nothing.
+    pub fn innermost(level_count: usize) -> Self {
+        ScaleSplit {
+            kept_level_count: level_count,
+            folds_whole_levels: false,
+            multiply: match level_count {
+                0 => ScaleMultiply::Unscaled,
+                _ => ScaleMultiply::Narrow { scale_lift_log2: 0 },
+            },
+            sum_lift_log2: 0,
         }
     }
 
@@ -130,8 +146,9 @@ impl ScaleSplit {
     /// How the decode multiplies its `kept` levels in.
     fn multiply_of(
         kept: &[ScaleLevel],
-        field: Option<Field>,
+        codes: CodeDecode,
         stage: Option<ElemType>,
+        arithmetic: ExactArithmetic,
         products: ProductsRead,
     ) -> ScaleMultiply {
         if kept.is_empty() {
@@ -140,10 +157,10 @@ impl ScaleSplit {
         if products == ProductsRead::Table {
             return ScaleMultiply::Products;
         }
-        let narrow = match (kept, field, stage) {
-            ([level], Some(field), Some(stage)) => level
+        let narrow = match (kept, stage) {
+            ([level], Some(stage)) => level
                 .dtype
-                .and_then(|dtype| field.narrow_scale_lift(dtype, stage)),
+                .and_then(|dtype| codes.narrow_scale_lift(dtype, stage, arithmetic)),
             _ => None,
         };
         narrow.map_or(ScaleMultiply::Wide, |scale_lift_log2| {
@@ -151,11 +168,12 @@ impl ScaleSplit {
         })
     }
 
-    /// The part of the lift of values stored as `field` that the sum carries under `multiply`.
-    fn sum_lift_log2_of(multiply: ScaleMultiply, field: Option<Field>) -> i32 {
-        let lift = field.map_or(1.0, |field| Packing::Packed { field }.placed().lift());
+    /// The part of the lift of values decoded as `codes` that the sum carries under `multiply`.
+    fn sum_lift_log2_of(multiply: ScaleMultiply, codes: CodeDecode) -> i32 {
         match multiply {
-            ScaleMultiply::Narrow { scale_lift_log2 } => lift.log2() as i32 - scale_lift_log2,
+            ScaleMultiply::Narrow { scale_lift_log2 } => {
+                codes.placed().lift_log2() - scale_lift_log2
+            }
             ScaleMultiply::Unscaled | ScaleMultiply::Products | ScaleMultiply::Wide => 0,
         }
     }
@@ -164,9 +182,8 @@ impl ScaleSplit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DecodeInstructions;
+    use crate::{CodePlacement, Minifloat};
     use cubecl::ir::FloatKind;
-    use cubecl::quant::scheme::QuantValue;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -180,15 +197,15 @@ mod tests {
         target
     }
 
-    fn nvfp4(narrow_multiply: bool) -> Field {
-        Field::Placed {
-            value: QuantValue::E2M1,
-            lifted: true,
-            instructions: DecodeInstructions {
-                narrow_multiply,
-                ..DecodeInstructions::default()
-            },
-        }
+    const NVFP4: CodeDecode = CodeDecode::HalfPairs {
+        format: Minifloat::E2M1,
+        placement: CodePlacement::Paired,
+        lifted: true,
+    };
+    const Q8S: CodeDecode = CodeDecode::SignExtended { bits: 8 };
+
+    fn arithmetic(f16: bool) -> ExactArithmetic {
+        ExactArithmetic { f16, bf16: false }
     }
 
     fn block(dtype: ScaleDtype) -> ScaleLevel {
@@ -212,8 +229,9 @@ mod tests {
         let levels = [block(ScaleDtype::UE4M3), global()];
         let split = ScaleSplit::of(
             &levels,
-            Some(nvfp4(true)),
+            NVFP4,
             Some(F16),
+            arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
         );
@@ -234,8 +252,9 @@ mod tests {
         let levels = [block(ScaleDtype::UE8M0), global()];
         let split = ScaleSplit::of(
             &levels,
-            Some(nvfp4(true)),
+            NVFP4,
             Some(F16),
+            arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
         );
@@ -249,8 +268,9 @@ mod tests {
         let levels = [block(ScaleDtype::UE8M0), global()];
         let split = ScaleSplit::of(
             &levels,
-            Some(nvfp4(true)),
+            NVFP4,
             Some(F16),
+            arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
         );
@@ -263,8 +283,9 @@ mod tests {
         let levels = [global()];
         let split = ScaleSplit::of(
             &levels,
-            Some(Field::from(QuantValue::Q8S)),
+            Q8S,
             None,
+            arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
         );
@@ -276,8 +297,9 @@ mod tests {
     fn split_without_narrow_multiply_keeps_wide() {
         let split = ScaleSplit::of(
             &[block(ScaleDtype::UE4M3)],
-            Some(nvfp4(false)),
+            NVFP4,
             Some(F16),
+            arithmetic(false),
             ProductsRead::Decoded,
             &stated(),
         );
@@ -288,8 +310,9 @@ mod tests {
     fn split_without_a_stated_stage_keeps_wide() {
         let split = ScaleSplit::of(
             &[block(ScaleDtype::UE4M3)],
-            Some(nvfp4(true)),
+            NVFP4,
             None,
+            arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
         );
@@ -300,8 +323,9 @@ mod tests {
     fn split_products_keeps_todays_table() {
         let split = ScaleSplit::of(
             &[block(ScaleDtype::UE4M3), global()],
-            Some(nvfp4(true)),
+            NVFP4,
             Some(F16),
+            arithmetic(true),
             ProductsRead::Table,
             &hidden(),
         );
@@ -314,8 +338,9 @@ mod tests {
         let levels = [global()];
         let split = ScaleSplit::of(
             &levels,
-            Some(Field::from(QuantValue::Q8S)),
+            Q8S,
             None,
+            arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
         );
@@ -331,8 +356,9 @@ mod tests {
         };
         let split = ScaleSplit::of(
             &[words, global()],
-            Some(Field::from(QuantValue::E2M1)),
+            CodeDecode::FromBits(Minifloat::E2M1),
             None,
+            arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
         );
@@ -344,7 +370,14 @@ mod tests {
     #[test]
     fn split_keeps_whole_levels_inside_a_varying_one() {
         let levels = [global(), block(ScaleDtype::UE4M3), global()];
-        let split = ScaleSplit::of(&levels, None, None, ProductsRead::Decoded, &stated());
+        let split = ScaleSplit::of(
+            &levels,
+            CodeDecode::Plain,
+            None,
+            arithmetic(true),
+            ProductsRead::Decoded,
+            &stated(),
+        );
         assert_eq!(split.kept_level_count, 2);
         assert!(split.keeps(0, &levels[0]) && !split.keeps(2, &levels[2]));
     }
@@ -355,24 +388,27 @@ mod tests {
         let levels = [block(ScaleDtype::UE4M3), global()];
         let narrow = ScaleSplit::of(
             &levels,
-            Some(nvfp4(true)),
+            NVFP4,
             Some(F16),
+            arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
         );
         assert!(narrow.sends_to_sum(&levels));
         let folded = ScaleSplit::of(
             &levels,
-            Some(nvfp4(false)),
+            NVFP4,
             Some(F16),
+            arithmetic(false),
             ProductsRead::Decoded,
             &hidden(),
         );
         assert!(!folded.sends_to_sum(&levels));
         let stated = ScaleSplit::of(
             &levels,
-            Some(nvfp4(false)),
+            NVFP4,
             Some(F16),
+            arithmetic(false),
             ProductsRead::Decoded,
             &stated(),
         );

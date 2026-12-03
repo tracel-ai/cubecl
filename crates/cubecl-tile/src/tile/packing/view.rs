@@ -18,55 +18,52 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::{e2m1x2, e4m3, e5m2};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
-use crate::{CodePlacement, Field, FieldDecode, Packing};
+use crate::{CodeDecode, CodePlacement, Field, Minifloat, Packing};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,
 };
 
-/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits.
+/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits,
+/// each decoded as `codes` says.
 #[cube(harness)]
 pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] field: Field,
+    #[comptime] codes: CodeDecode,
 ) -> Vector<F, NF> {
-    match field.decode() {
-        FieldDecode::SignExtended => unpack_int_line::<F, NQ, NF>(words, field),
-        FieldDecode::Unsigned => unpack_index_line::<F, NQ, NF>(words, field),
-        FieldDecode::Reinterpreted => unpack_fp4_line::<F, NQ, NF>(words),
-        FieldDecode::Converted => {
-            unpack_e2m1_line::<F, NQ, NF>(words, comptime!(FieldDecode::Converted))
-        }
-        FieldDecode::Placed { lifted, placement } => unpack_e2m1_line::<F, NQ, NF>(
-            words,
-            comptime!(FieldDecode::Placed { lifted, placement }),
-        ),
-        FieldDecode::Byte(format) => unpack_byte_line::<F, NQ, NF>(words, format),
-        FieldDecode::ConvertedByte(format) => {
-            unpack_converted_byte_line::<F, NQ, NF>(words, format)
-        }
-        FieldDecode::PlacedByte { format, lifted } => {
+    match codes {
+        CodeDecode::SignExtended { bits } => unpack_int_line::<F, NQ, NF>(words, bits),
+        CodeDecode::Indexed { bits } => unpack_index_line::<F, NQ, NF>(words, bits),
+        CodeDecode::FromBits(Minifloat::E2M1) => unpack_fp4_line::<F, NQ, NF>(words),
+        CodeDecode::FromBits(format) => unpack_byte_line::<F, NQ, NF>(words, format),
+        CodeDecode::Cast(Minifloat::E2M1)
+        | CodeDecode::HalfPairs {
+            format: Minifloat::E2M1,
+            ..
+        } => unpack_e2m1_line::<F, NQ, NF>(words, codes),
+        CodeDecode::Cast(format) => unpack_converted_byte_line::<F, NQ, NF>(words, format),
+        CodeDecode::HalfPairs { format, lifted, .. } => {
             unpack_placed_byte_line::<F, NQ, NF>(words, format, lifted)
         }
-        FieldDecode::Bits(kind) => unpack_float_line::<F, NQ, NF>(words, kind),
+        CodeDecode::FloatBits(kind) => unpack_float_line::<F, NQ, NF>(words, kind),
+        CodeDecode::Plain => panic!("unpack_line: a plain value is served as stored, not unpacked"),
     }
 }
 
-/// The `NF` values starting at `offset` of one stored line, read as `packing` lays them.
+/// The `NF` values starting at `offset` of one stored line, decoded as `codes` says: cast one by
+/// one where they are served as stored, unpacked out of their words where they are packed.
 #[cube(harness)]
 pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
-    #[comptime] packing: Packing,
+    #[comptime] codes: CodeDecode,
 ) -> Vector<F, NF> {
     let nf = NF::value();
     let wp = WP::value();
-    match packing {
-        Packing::Plain | Packing::Words { .. } if comptime!(offset == 0 && wp == nf) => {
-            Vector::<F, NF>::cast_from(line)
-        }
-        Packing::Plain | Packing::Words { .. } => stored_values_at::<F, I, WP, NF>(line, offset),
-        Packing::Packed { field } => packed_values_at::<F, I, WP, NF>(line, offset, field),
+    match codes {
+        CodeDecode::Plain if comptime!(offset == 0 && wp == nf) => Vector::<F, NF>::cast_from(line),
+        CodeDecode::Plain => stored_values_at::<F, I, WP, NF>(line, offset),
+        _ => packed_values_at::<F, I, WP, NF>(line, offset, codes),
     }
 }
 
@@ -85,15 +82,16 @@ fn stored_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     out
 }
 
-/// [`values_at`] of a line packing its values into words as `field`.
+/// [`values_at`] of a line packing its values into words, decoded as `codes`.
 #[cube]
 fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
-    #[comptime] field: Field,
+    #[comptime] codes: CodeDecode,
 ) -> Vector<F, NF> {
     let nf = NF::value();
-    let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
+    let bits = comptime!(codes.size_bits());
+    let per_word = comptime!(u32::BITS as usize / bits);
     let nq = comptime!((nf / per_word).max(1));
     let size!(NQ) = nq;
     let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
@@ -102,14 +100,14 @@ fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     for w in 0..nq {
         words.insert(w, u32::cast_from(line.extract(first + w)) >> shift);
     }
-    unpack_line::<F, NQ, NF>(words, field)
+    unpack_line::<F, NQ, NF>(words, codes)
 }
 
 /// Pack `NF` values into one line of `NQ` words, the mirror of `unpack_line`: each value as
 /// the code its field stores, the first in each word's low bits. Each value already lies on the
 /// field's grid, so a code reads back as the value it packs: an integer already rounded and in
 /// range, a float code already clamped to the format's range, a scale already rounded to its
-/// dtype. A placed float code is written as the value it stands for, as any float code is.
+/// dtype.
 #[cube(harness)]
 pub fn pack_line<NQ: Size, NF: Size>(
     values: Vector<f32, NF>,
@@ -194,20 +192,24 @@ fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
 /// Each of `values` as the code `field` stores it, in the low bits: what [`pack_line`] packs.
 #[cube(harness)]
 fn codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] field: Field) -> Vector<u32, NF> {
-    match field.decode() {
+    match field {
+        Field::Quant(QuantValue::E2M1) => float_to_e2m1_bits::<f32, NF>(values),
+        Field::Quant(QuantValue::E4M3) => f32_to_fp8_bits::<NF>(values, Fp8Format::E4M3),
+        Field::Quant(QuantValue::E5M2) => f32_to_fp8_bits::<NF>(values, Fp8Format::E5M2),
+        Field::Quant(
+            value @ (QuantValue::F32
+            | QuantValue::F16
+            | QuantValue::BF16
+            | QuantValue::Index8
+            | QuantValue::Index4
+            | QuantValue::Index2),
+        ) => codes_of::<NF>(values, comptime!(Field::from(value))),
         // Two's complement; the field keeps the low bits.
-        FieldDecode::SignExtended => {
-            Vector::<u32, NF>::reinterpret(Vector::<i32, NF>::cast_from(values))
-        }
-        FieldDecode::Unsigned => Vector::<u32, NF>::cast_from(values),
-        FieldDecode::Reinterpreted | FieldDecode::Converted | FieldDecode::Placed { .. } => {
-            float_to_e2m1_bits::<f32, NF>(values)
-        }
-        FieldDecode::Byte(Fp8Format::UE8M0) => f32_to_ue8m0_bits::<NF>(values),
-        FieldDecode::Byte(format)
-        | FieldDecode::PlacedByte { format, .. }
-        | FieldDecode::ConvertedByte(format) => f32_to_fp8_bits::<NF>(values, format),
-        FieldDecode::Bits(kind) => float_codes_of::<NF>(values, kind),
+        Field::Quant(_) => Vector::<u32, NF>::reinterpret(Vector::<i32, NF>::cast_from(values)),
+        Field::Index { .. } => Vector::<u32, NF>::cast_from(values),
+        Field::Fp8(Fp8Format::UE8M0) => f32_to_ue8m0_bits::<NF>(values),
+        Field::Fp8(format) => f32_to_fp8_bits::<NF>(values, format),
+        Field::Float(kind) => float_codes_of::<NF>(values, kind),
     }
 }
 
@@ -252,9 +254,8 @@ fn fields_per_word(nq: usize, nf: usize, bits: usize) -> usize {
 #[cube]
 fn unpack_int_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] field: Field,
+    #[comptime] bits: usize,
 ) -> Vector<F, NF> {
-    let bits = field.size_bits();
     let nq = NQ::value();
     let nf = NF::value();
     let factor = comptime!(fields_per_word(nq, nf, bits));
@@ -281,9 +282,8 @@ fn unpack_int_line<F: Numeric, NQ: Size, NF: Size>(
 #[cube]
 fn unpack_index_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] field: Field,
+    #[comptime] bits: usize,
 ) -> Vector<F, NF> {
-    let bits = field.size_bits();
     let nq = NQ::value();
     let nf = NF::value();
     let factor = comptime!(fields_per_word(nq, nf, bits));
@@ -333,7 +333,7 @@ fn unpack_fp4_line<F: Numeric, NQ: Size, NF: Size>(words: Vector<u32, NQ>) -> Ve
     out
 }
 
-/// The `e2m1` fields, eight a word, `decode` saying how a word becomes them: cast as four
+/// The `e2m1` fields, eight a word, `codes` saying how a word becomes them: cast as four
 /// `e2m1x2` on a device that converts them, the compiler choosing how; or, on a device that
 /// emulates the conversion, decoded from the word's bits as `f16` pairs, lifted to their values or
 /// placed, each [`E2M1_F16_LIFT`](cubecl::post_processing::fp4::E2M1_F16_LIFT) short of its value,
@@ -342,7 +342,7 @@ fn unpack_fp4_line<F: Numeric, NQ: Size, NF: Size>(words: Vector<u32, NQ>) -> Ve
 #[cube]
 fn unpack_e2m1_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] decode: FieldDecode,
+    #[comptime] codes: CodeDecode,
 ) -> Vector<F, NF> {
     let nq = NQ::value();
     let nf = NF::value();
@@ -352,20 +352,22 @@ fn unpack_e2m1_line<F: Numeric, NQ: Size, NF: Size>(
     #[unroll]
     for w in 0..words.vector_size() {
         let word = Vector::<u32, Const<1>>::new(words.extract(w));
-        let values = match decode {
-            FieldDecode::Placed { lifted: true, .. } => {
+        let values = match codes {
+            CodeDecode::HalfPairs { lifted: true, .. } => {
                 Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16::<Const<1>, Const<8>>(word))
             }
-            FieldDecode::Placed {
+            CodeDecode::HalfPairs {
                 lifted: false,
                 placement: CodePlacement::Paired,
+                ..
             } => Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16_placed::<Const<1>, Const<8>>(
                 word,
             )),
             // Byte permutes the device runs itself: the same values in the same lanes.
-            FieldDecode::Placed {
+            CodeDecode::HalfPairs {
                 lifted: false,
                 placement: CodePlacement::Consecutive,
+                ..
             } => Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16_consecutive::<
                 Const<1>,
                 Const<8>,
@@ -387,7 +389,7 @@ fn unpack_e2m1_line<F: Numeric, NQ: Size, NF: Size>(
 #[cube]
 fn unpack_converted_byte_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] format: Fp8Format,
+    #[comptime] format: Minifloat,
 ) -> Vector<F, NF> {
     let nq = NQ::value();
     let nf = NF::value();
@@ -398,10 +400,10 @@ fn unpack_converted_byte_line<F: Numeric, NQ: Size, NF: Size>(
     for w in 0..words.vector_size() {
         let word = words.extract(w);
         let values = match format {
-            Fp8Format::E4M3 => {
+            Minifloat::E4M3 => {
                 Vector::<F, Const<4>>::cast_from(Vector::<e4m3, Const<4>>::reinterpret(word))
             }
-            Fp8Format::E5M2 => {
+            Minifloat::E5M2 => {
                 Vector::<F, Const<4>>::cast_from(Vector::<e5m2, Const<4>>::reinterpret(word))
             }
             other => {
@@ -420,8 +422,13 @@ fn unpack_converted_byte_line<F: Numeric, NQ: Size, NF: Size>(
 #[cube]
 fn unpack_byte_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] format: Fp8Format,
+    #[comptime] format: Minifloat,
 ) -> Vector<F, NF> {
+    let format = comptime!(
+        format
+            .fp8()
+            .expect("unpack_byte_line: a byte code is an 8-bit float")
+    );
     let nq = NQ::value();
     let nf = NF::value();
     let fields = comptime!(fields_per_word(nq, nf, 8));
@@ -452,9 +459,14 @@ fn unpack_byte_line<F: Numeric, NQ: Size, NF: Size>(
 #[cube]
 fn unpack_placed_byte_line<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
-    #[comptime] format: Fp8Format,
+    #[comptime] format: Minifloat,
     #[comptime] lifted: bool,
 ) -> Vector<F, NF> {
+    let format = comptime!(
+        format
+            .fp8()
+            .expect("unpack_placed_byte_line: a byte code is an 8-bit float")
+    );
     let nq = NQ::value();
     let nf = NF::value();
     let fields = comptime!(fields_per_word(nq, nf, 8));
@@ -549,17 +561,17 @@ fn unpack_float_line<F: Numeric, NQ: Size, NF: Size>(
 pub struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> {
     words: View<'a, Vector<u32, NQ>, C>,
     #[cube(comptime)]
-    field: Field,
+    codes: CodeDecode,
     #[cube(comptime)]
     _ty: PhantomData<(F, NF)>,
 }
 
 #[cube]
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
-    pub fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
+    pub fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] codes: CodeDecode) -> Self {
         PackedView::<'a, NQ, F, NF, C> {
             words,
-            field,
+            codes,
             _ty: PhantomData,
         }
     }
@@ -591,7 +603,7 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         scope: &Scope,
         words: NativeExpand<Vector<u32, NQ>>,
     ) -> NativeExpand<Vector<F, NF>> {
-        unpack_line::expand::<F, NQ, NF>(scope, words, self.field)
+        unpack_line::expand::<F, NQ, NF>(scope, words, self.codes)
     }
 }
 
@@ -605,7 +617,7 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> VectorizedExp
 {
     fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
         self.words.__expand_vector_size_method(scope)
-            * (u32::BITS as usize / self.field.size_bits())
+            * (u32::BITS as usize / self.codes.size_bits())
     }
 }
 
@@ -803,14 +815,19 @@ mod tests {
 
     #[test]
     fn a_signed_integer_field_unpacks_sign_extended() {
-        let values =
-            unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0x7000_82F1], Q4S);
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(
+            &[0x7000_82F1],
+            CodeDecode::SignExtended { bits: 4 },
+        );
         assert_eq!(values, [1.0, -1.0, 2.0, -8.0, 0.0, 0.0, 0.0, 7.0]);
     }
 
     #[test]
     fn an_index_field_unpacks_unsigned() {
-        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(&[0xF1], INDEX4);
+        let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(
+            &[0xF1],
+            CodeDecode::Indexed { bits: 4 },
+        );
         assert_eq!(values, [1.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
@@ -819,7 +836,7 @@ mod tests {
     fn an_e2m1_field_unpacks_to_its_values() {
         let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<8>>(
             &[0xA7],
-            Field::Quant(QuantValue::E2M1),
+            CodeDecode::FromBits(Minifloat::E2M1),
         );
         assert_eq!(values, [6.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
@@ -829,7 +846,7 @@ mod tests {
     fn an_fp8_field_unpacks_to_its_values() {
         let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<4>>(
             &[0x00B8_4038],
-            Field::Fp8(Fp8Format::E4M3),
+            CodeDecode::FromBits(Minifloat::E4M3),
         );
         assert_eq!(values, [1.0, 2.0, -1.0, 0.0]);
     }
@@ -838,7 +855,7 @@ mod tests {
     fn a_half_field_unpacks_to_its_values() {
         let values = unpack_line::harness::<TestRuntime, f32, Const<1>, Const<2>>(
             &[0xC000_3C00],
-            Field::Float(FloatKind::F16),
+            CodeDecode::FloatBits(FloatKind::F16),
         );
         assert_eq!(values, [1.0, -2.0]);
     }
@@ -848,7 +865,7 @@ mod tests {
         let values = values_at::harness::<TestRuntime, f32, u32, Const<4>, Const<2>>(
             &[1, 2, 3, 4],
             2,
-            Packing::Plain,
+            CodeDecode::Plain,
         );
         assert_eq!(values, [3.0, 4.0]);
     }
@@ -858,7 +875,7 @@ mod tests {
         let values = values_at::harness::<TestRuntime, f32, u32, Const<1>, Const<2>>(
             &[0x0403_0201],
             2,
-            Packing::Packed { field: Q8S },
+            CodeDecode::SignExtended { bits: 8 },
         );
         assert_eq!(values, [3.0, 4.0]);
     }

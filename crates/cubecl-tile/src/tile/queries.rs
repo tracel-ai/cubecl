@@ -343,6 +343,33 @@ pub fn staged_element(
 }
 
 #[cube]
+pub fn decode_instructions(this: &Tile) -> comptime_type!(DecodeInstructions) {
+    match &this.kind() {
+        TileKind::Memory(d) => d.store().decode_instructions(),
+        TileKind::Lines(c) => c.decode_instructions(),
+        TileKind::TmaGmem(t) => t.decode_instructions(),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {
+            comptime!(DecodeInstructions::default())
+        }
+    }
+}
+
+#[cube]
+pub fn codes(this: &Tile) -> comptime_type!(CodeDecode) {
+    match &this.kind() {
+        TileKind::Memory(d) => d.store().codes(),
+        TileKind::Lines(c) => c.codes(),
+        TileKind::TmaGmem(t) => {
+            let (packing, instructions) = (t.packing(), t.decode_instructions());
+            comptime!(CodeDecode::of(packing, instructions))
+        }
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::Procedural(_) => {
+            comptime!(CodeDecode::Plain)
+        }
+    }
+}
+
+#[cube]
 pub fn packing(this: &Tile) -> comptime_type!(Packing) {
     match &this.kind() {
         TileKind::Memory(d) => d.packing(),

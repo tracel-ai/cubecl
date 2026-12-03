@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Every input [`Arg::realize`](super::Arg) derives an operand's spec and settled geometry from:
-/// the operand as labelled, its packing as read on the device, its buffer's stored tiling, and the
+/// the operand as labelled, its packing as stored, its buffer's stored tiling, and the
 /// launch's partitioning, real extents and cube. The tensor's address is left out, since the
 /// derivation never reads it.
 ///
@@ -62,14 +62,12 @@ pub struct DerivationView<'a> {
 /// operands over a bounded set of launches, a prompt's lengths aside, which this bounds.
 const KEPT: usize = 4096;
 
-/// The derivations made so far, across every client: a derivation reads the device only through
-/// the packing, which its key holds as read.
+/// The derivations made so far, across every client: a derivation reads no fact of the device.
 static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decline>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl Derivation {
-    /// The derivation `data` asks for, its packing read as `packing` and its buffer stored as
-    /// `stored`.
+    /// The derivation `data` asks for, its values stored as `packing` and its buffer as `stored`.
     pub fn view<'a>(data: &'a ArgData<'a>, packing: Packing, stored: Tiling) -> DerivationView<'a> {
         DerivationView {
             geometry: &data.geometry,
