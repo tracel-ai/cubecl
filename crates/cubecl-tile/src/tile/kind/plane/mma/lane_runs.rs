@@ -32,7 +32,7 @@
 
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
-    ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
+    ir::{ElemType, FloatKind, TargetProperties},
     prelude::*,
 };
 
@@ -247,9 +247,9 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// It can where the fragment is deeper than its instruction, or one instruction deep where the
 /// contraction holds packed codes (`load`, [`DeepLoad::CodeRuns`]), a 16-bit one whose shape is
 /// the target's [`LaneMap`]; its window runs along `k`; and it is plain, or `e2m1` codes under
-/// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
-/// of two, a unit's run of them whole words and whole loads. A coarser level is the product's to
-/// apply to the accumulator.
+/// one level of block scales, a unit's run of them whole words and whole loads. Every level
+/// outside the block scales is one value over the operand, which the sum takes, with the part of
+/// the codes' lift the decode leaves ([`SumShare::OpenedInnermost`]).
 #[cube]
 pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
@@ -264,7 +264,7 @@ pub fn lane_runs_decline<T: Numeric>(
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
-    let scales = src.innermost_factor().inner_fp8();
+    let kept = lane_run_split::<T>(src).kept_level_count;
     let one_step = comptime!(load == DeepLoad::CodeRuns);
     // Values of `k` a unit's run holds, which a packed run reads in whole words and whole loads.
     let run = comptime!(map.map_or(0, |map| map.values_per_unit(depth) * (k / depth)));
@@ -275,11 +275,8 @@ pub fn lane_runs_decline<T: Numeric>(
         MatrixIdent::Accumulator => false,
     });
     let e2m1 = comptime!(matches!(packing, Packing::Packed { field } if field.holds_e2m1()));
-    // Packed as fields or read one apiece alike: what makes the product exact is the scales'
-    // format.
-    let exact_scales = comptime!(matches!(scales, Some(Fp8Format::E4M3 | Fp8Format::UE8M0)));
-    // A plain window loads as it lies; a packed or scaled one is refused unless it decodes
-    // exactly.
+    // A plain window loads as it lies; a packed or scaled one is refused unless its decode keeps
+    // the block scales alone.
     let plain = comptime!(packing.as_stored() && levels == 0);
     // Each refusal, in the order they are checked: the first that holds is the one named.
     comptime!(first_refusal([
@@ -301,9 +298,9 @@ pub fn lane_runs_decline<T: Numeric>(
             "a packed or scaled window loads in lane runs only as e2m1 codes",
         ),
         (
-            !plain && (levels != 1 || !exact_scales),
-            "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
-                 whose product with a code is exact in 16 bits",
+            !plain && kept != 1,
+            "e2m1 codes load in lane runs under one level of block scales, every level outside \
+                 it one value over the operand, which the sum takes",
         ),
         (
             !plain && !run.is_multiple_of(E2M1_PER_WORD),
@@ -315,6 +312,26 @@ pub fn lane_runs_decline<T: Numeric>(
             "a unit's run of e2m1 codes reads whole loads, and this window's load reaches past it",
         ),
     ]))
+}
+
+/// How a lane run splits `src`'s scales, decoding its codes into `T`: the innermost level kept,
+/// every level outside it and the lift its decode leaves taken by the sum.
+#[cube]
+pub(crate) fn lane_run_split<T: Numeric>(src: &Tile) -> comptime_type!(ScaleSplit) {
+    let decoder = src.decoder(lane_run_site::<T>());
+    let plan = decoder.plan();
+    comptime!(plan.split)
+}
+
+/// Where a lane run or a step reads its codes: into `T`, the sum taking every level outside the
+/// innermost.
+#[cube]
+pub(crate) fn lane_run_site<T: Numeric>() -> comptime_type!(DecodeSite) {
+    let into = elem_type_of::<T>();
+    comptime!(DecodeSite {
+        into: Some(into),
+        share: SumShare::OpenedInnermost,
+    })
 }
 
 /// Values one load of `src` reads where it holds packed codes, whose run reads whole loads; `1` for
@@ -603,8 +620,8 @@ fn load_plain_run<T: Numeric, N: Size>(
 }
 
 /// [`load_lane_runs()`] of `e2m1` codes under one level of block scales: the run read as the stored
-/// words it is, each word decoded to eight values and multiplied by its block's scale in `T`,
-/// exact under [`lane_runs_decline()`]'s conditions.
+/// words it is, each word decoded to eight values under its block's scale as its decoder plans:
+/// in `T` where every product is exact, in `f32` rounded once elsewhere.
 #[cube]
 fn load_e2m1_run<T: Numeric, N: Size>(
     src: &Tile,
@@ -648,14 +665,10 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     ));
     let size!(WP) = comptime!(values / E2M1_PER_WORD);
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
-    // The codes as the device reads them, lifted: cast as `e2m1x2` only where the device
-    // converts them, decoded from the word's bits everywhere else. Each value is whole, since its
-    // block's scale is all this run multiplies it by, in `T`.
-    let into = elem_type_of::<T>();
-    let decoder = src.decoder(comptime!(DecodeSite {
-        into: Some(into),
-        share: SumShare::OpenedInnermost,
-    }));
+    // The codes as the device reads them: cast as `e2m1x2` only where the device converts them,
+    // decoded from the word's bits everywhere else, under their block's scale as the plan
+    // multiplies it in; the sum takes the rest of the lift and every level outside.
+    let decoder = src.decoder(lane_run_site::<T>());
     let first = LaneRun::first(run);
     #[unroll]
     for held_row in 0..run.rows_per_unit() {

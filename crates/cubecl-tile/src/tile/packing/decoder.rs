@@ -18,10 +18,33 @@ pub enum SumShare {
     /// at hand: a stage fill or register store for a sum, a leaf's read, a fragment's landing.
     Opened,
     /// The reader holds only the innermost level of the values' scales, as lane runs and steps
-    /// load them: nothing past it folds into the decode.
+    /// load them: the sum takes every level outside it and the lift the decode leaves, and
+    /// nothing folds into the decode.
     OpenedInnermost,
     /// No sum takes anything: the decode keeps every level.
     Nothing,
+}
+
+impl SumShare {
+    /// The share a sum opened over an operand of `source` takes, contracted against an operand
+    /// of `other`, as the reader of that source asks its decoder for: every level a fill or a
+    /// leaf decodes; the levels outside the innermost, and the lift, from codes a lane run or a
+    /// step decodes as each fragment loads. `None` where nothing of the operand is decoded for the
+    /// sum to take from: codes a block-scaled instruction reads as stored, against codes, and a
+    /// product held in fragments.
+    pub fn of_source(source: FragmentSource, other: FragmentSource) -> Option<SumShare> {
+        match (source, other) {
+            (
+                FragmentSource::Values(_) | FragmentSource::Landed(_) | FragmentSource::Decoded,
+                _,
+            ) => Some(SumShare::Opened),
+            (FragmentSource::Codes { .. }, FragmentSource::Codes { .. })
+            | (FragmentSource::Fragments { .. }, _) => None,
+            (FragmentSource::Codes { .. } | FragmentSource::StoredCodes(_), _) => {
+                Some(SumShare::OpenedInnermost)
+            }
+        }
+    }
 }
 
 /// Where a reader's decoded values land, and what a sum takes of their scales: all a reader
@@ -68,14 +91,13 @@ impl DecodePlan {
     /// The plan of the decode `request` asks for, on `target`.
     ///
     /// - The split keeps every level where no sum takes any; it is [`ScaleSplit::of`]'s where an
-    ///   opened sum does, as the sum's opening computes it; under a table, which is looked up
-    ///   whole, it names no landing element, so it is never narrow. Where the reader holds the
-    ///   innermost level alone, the decode multiplies it in the landing element, exact as lane
-    ///   runs' and steps' refusals keep it, and the sum takes nothing.
+    ///   opened sum does, as the sum's opening computes it, folding nothing where the reader holds
+    ///   the innermost level alone; under a table, which is looked up whole, it names no landing
+    ///   element, so it is never narrow.
     /// - The products are read where `e2m1` codes decoded from their bits land in an 8-bit float
     ///   under no table, a load holding whole words of them.
     /// - The codes are placed, their lift left to the decode's multiply, wherever it multiplies;
-    ///   lifted where it does not, and where the reader holds the innermost level alone.
+    ///   lifted where it does not.
     ///
     /// # Assumptions
     ///
@@ -107,18 +129,17 @@ impl DecodePlan {
         let levels = &request.levels;
         let split = match request.site.share {
             SumShare::Nothing => ScaleSplit::whole(levels.len(), read),
-            SumShare::Opened => ScaleSplit::of(
+            share @ (SumShare::Opened | SumShare::OpenedInnermost) => ScaleSplit::of(
                 levels,
                 served,
                 into,
                 request.instructions.exact_arithmetic,
                 read,
                 target,
+                share,
             ),
-            SumShare::OpenedInnermost => ScaleSplit::innermost(levels.len()),
         };
-        let lifted = request.site.share == SumShare::OpenedInnermost
-            || (split.multiply == ScaleMultiply::Unscaled && split.sum_lift_log2 == 0);
+        let lifted = split.multiply == ScaleMultiply::Unscaled && split.sum_lift_log2 == 0;
         DecodePlan {
             codes: match lifted {
                 true => served,
@@ -572,19 +593,88 @@ mod tests {
         assert_eq!(plan.codes, pairs(false));
     }
 
-    /// Codes a reader holds the innermost scales of alone are read lifted and multiplied in the
-    /// landing element, the sum taking nothing.
+    /// Codes a lane run reads under their innermost scales alone: NVFP4 into `f16` is placed and
+    /// multiplied in `f16` times `2^7`, the global and `2^7` of the lift left to the sum; on a
+    /// target that hides fragment positions, where an opened fill would fold the global into a
+    /// wide decode, the lane run folds nothing.
     #[test]
-    fn plan_opened_innermost_multiplies_in_the_element() {
-        let levels = vec![block(ScaleDtype::UE4M3)];
-        let plan = DecodePlan::of(&request(levels, F16, SumShare::OpenedInnermost), &hidden());
-        assert_eq!(plan.codes, pairs(true));
+    fn plan_opened_innermost_never_folds() {
+        let levels = vec![block(ScaleDtype::UE4M3), global()];
+        let plan = DecodePlan::of(
+            &request(levels.clone(), F16, SumShare::OpenedInnermost),
+            &hidden(),
+        );
+        assert_eq!(plan.codes, pairs(false));
+        assert_eq!(
+            plan.split,
+            ScaleSplit {
+                kept_level_count: 1,
+                folds_whole_levels: false,
+                multiply: ScaleMultiply::Narrow { scale_lift_log2: 7 },
+                sum_lift_log2: 7,
+            }
+        );
+        let mxfp4 = vec![block(ScaleDtype::UE8M0), global()];
+        let opened = DecodePlan::of(&request(mxfp4.clone(), F16, SumShare::Opened), &hidden());
+        let innermost = DecodePlan::of(&request(mxfp4, F16, SumShare::OpenedInnermost), &hidden());
+        assert!(opened.split.folds_whole_levels);
+        assert!(!innermost.split.folds_whole_levels);
+        assert_eq!(innermost.split.multiply, ScaleMultiply::Wide);
+    }
+
+    /// Codes the device converts are cast, already their values: NVFP4 into `f16` is multiplied
+    /// in `f16` by the scale alone, the sum taking nothing of a lift.
+    #[test]
+    fn plan_nvfp4_converted_into_f16_is_narrow_0() {
+        let mut cast = request(vec![block(ScaleDtype::UE4M3)], F16, SumShare::Opened);
+        cast.instructions.conversions.e2m1x2 = Conversion::Native;
+        let plan = DecodePlan::of(&cast, &hidden());
+        assert_eq!(plan.codes, CodeDecode::Cast(Minifloat::E2M1));
         assert_eq!(
             plan.split.multiply,
             ScaleMultiply::Narrow { scale_lift_log2: 0 }
         );
         assert_eq!(plan.split.sum_lift_log2, 0);
-        assert!(!plan.split.folds_whole_levels);
+    }
+
+    /// A lane run's stage owes the sum its global and part of the lift, so a sum taking none
+    /// refuses it rather than leave its values `2^7` short.
+    #[test]
+    #[should_panic(expected = "the sum should take every scale")]
+    fn lane_run_stage_into_a_sum_taking_none_is_refused() {
+        let levels = vec![block(ScaleDtype::UE4M3), global()];
+        let plan = DecodePlan::of(
+            &request(levels.clone(), F16, SumShare::OpenedInnermost),
+            &stated(),
+        );
+        assert!(plan.split.sends_to_sum(&levels));
+        crate::tile::scales::check_sum_takes_owed_scales(false, plan.split.sends_to_sum(&levels));
+    }
+
+    /// Values a fill or a leaf decodes give the sum every level; codes a lane run or a step
+    /// decodes give it the levels outside the innermost; codes a block-scaled instruction reads
+    /// as stored, and a product held in fragments, give it nothing.
+    #[test]
+    fn share_of_every_source() {
+        let codes = FragmentSource::Codes {
+            code: QuantValue::E2M1,
+            scales: None,
+        };
+        let values = FragmentSource::Values(F16);
+        assert_eq!(SumShare::of_source(values, codes), Some(SumShare::Opened));
+        assert_eq!(
+            SumShare::of_source(FragmentSource::Decoded, values),
+            Some(SumShare::Opened)
+        );
+        assert_eq!(
+            SumShare::of_source(codes, values),
+            Some(SumShare::OpenedInnermost)
+        );
+        assert_eq!(
+            SumShare::of_source(FragmentSource::StoredCodes(QuantValue::E2M1), values),
+            Some(SumShare::OpenedInnermost)
+        );
+        assert_eq!(SumShare::of_source(codes, codes), None);
     }
 
     /// Into an 8-bit float, a load of whole words looks its codes up; the split is the one it

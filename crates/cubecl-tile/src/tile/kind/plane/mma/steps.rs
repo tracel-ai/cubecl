@@ -13,8 +13,7 @@
 
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
-    e2m1x2, e4m3,
-    ir::types::Fp8Format,
+    ir::{ElemType, FloatKind, types::Fp8Format},
     prelude::*,
 };
 
@@ -49,6 +48,7 @@ pub fn steps_decline<T: Numeric>(
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
+    let kept = super::lane_runs::lane_run_split::<T>(src).kept_level_count;
     let word_field = src.innermost_factor().word_field();
     let e2m1_weight = comptime!(
         ident == MatrixIdent::B
@@ -69,9 +69,10 @@ pub fn steps_decline<T: Numeric>(
         ),
         (
             !plain
-                && (!e2m1_weight || levels != 1 || word_field != Some(Field::Fp8(Fp8Format::E4M3))),
+                && (!e2m1_weight || kept != 1 || word_field != Some(Field::Fp8(Fp8Format::E4M3))),
             "a packed window loads a step at a time only as a B of e2m1 codes along `k` \
-                 under words of e4m3 block scales",
+                 under words of e4m3 block scales, every level outside them one value over the \
+                 operand, which the sum takes",
         ),
         (
             !plain && !k.is_multiple_of(E2M1_SCALE_BLOCK * SCALES_PER_WORD),
@@ -153,6 +154,22 @@ fn load_plain_steps<T: Numeric, N: Size>(
     }
 }
 
+/// The plan of a read of `src`'s words of `e4m3` block scales, four a word, as the device decodes
+/// them, under none of their own scales.
+#[cube]
+fn e4m3_words_plan(src: &Tile) -> comptime_type!(DecodePlan) {
+    let instructions = src.decode_instructions();
+    comptime!(DecodePlan::of_field(
+        CodeDecode::of(
+            Packing::Packed {
+                field: Field::Fp8(Fp8Format::E4M3)
+            },
+            instructions
+        ),
+        ElemType::Float(FloatKind::F32)
+    ))
+}
+
 /// Every step of a `B` of `e2m1` codes under words of block scales, decoded into the
 /// instruction's registers: the unit reads its column's codes and scale words for the whole
 /// window once, then decodes one byte of codes a register.
@@ -200,9 +217,10 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
         codes[l] = words.read(load.index(&at, &space));
     }
     let scale_words = comptime!(k / (E2M1_SCALE_BLOCK * SCALES_PER_WORD));
-    // Each word's four scales converted at once, the device's pair conversion taking two a
-    // call, rather than a field selected and converted for every step it serves.
-    let mut scales = Array::<Vector<T, Const<4>>>::new(scale_words);
+    // Each word's four scales decoded at once, the device's conversion taking several a call,
+    // rather than a field selected and decoded for every step it serves.
+    let scales_decoder = Decoder::new(e4m3_words_plan(src));
+    let mut scales = Array::<Vector<f32, Const<4>>>::new(scale_words);
     #[unroll]
     for w in 0..scale_words {
         let at = TileMatrix::value_coords(
@@ -214,8 +232,11 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
             1usize,
         );
         let word = factor.word_at(&at, space.clone());
-        scales[w] = Vector::<T, Const<4>>::cast_from(Vector::<e4m3, Const<4>>::reinterpret(word));
+        scales[w] = scales_decoder.decode_words::<f32, Const<1>, Const<4>>(Vector::new(word));
     }
+    // The codes as the device reads them, under their block's scale as the plan multiplies it
+    // in; the sum takes the rest of the lift and every level outside.
+    let decoder = src.decoder(super::lane_runs::lane_run_site::<T>());
 
     #[unroll]
     for s in 0..comptime!(k / E2M1_SCALE_BLOCK) {
@@ -224,9 +245,8 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
         for i in 0..2usize {
             let word = 2 * s + i;
             let line = codes[word / per_line].extract(word % per_line);
-            let pair = Vector::<e2m1x2, Const<4>>::reinterpret(line >> shift).extract(0usize);
-            let decoded = Vector::<T, Const<2>>::cast_from(Vector::<e2m1x2, Const<1>>::new(pair))
-                * Vector::<T, Const<2>>::new(scale);
+            let pair = decoder.decode_words::<T, Const<1>, Const<2>>(Vector::new(line >> shift));
+            let decoded = decoder.scaled(pair, scale);
             let mut cells = Vector::<T, N>::empty();
             cells.insert(0usize, decoded.extract(0usize));
             cells.insert(1usize, decoded.extract(1usize));

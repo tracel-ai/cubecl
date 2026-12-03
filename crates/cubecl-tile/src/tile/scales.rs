@@ -180,11 +180,13 @@ fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f
 /// The split of these values' scales between a decode that lands them in `stage` and the sum
 /// they are contracted into, as their [`Decoder`] plans it: the fill of a stage, a leaf's read and
 /// the opening of the sum all take it from there.
-fn split_of(this: &TileExpand, scope: &Scope, stage: Option<ElemType>) -> ScaleSplit {
-    let site = DecodeSite {
-        into: stage,
-        share: SumShare::Opened,
-    };
+fn split_of(
+    this: &TileExpand,
+    scope: &Scope,
+    stage: Option<ElemType>,
+    share: SumShare,
+) -> ScaleSplit {
+    let site = DecodeSite { into: stage, share };
     Decoder::of(this, scope, site, None).plan().split
 }
 
@@ -223,28 +225,22 @@ pub fn with_operand_scales(sum: &Tile, lhs: &Tile, rhs: &Tile) -> Tile {
     })
 }
 
-/// The split of `operand`'s scales a sum opened over it and `other` takes its part of: values
-/// a fill decodes or a leaf reads under their scales, contracted at the element their fragments
-/// meet `other`'s at. `None` for codes a block-scaled instruction or a lane run reads under their
-/// innermost scales alone, and for a product held in fragments.
+/// The split of `operand`'s scales a sum opened over it and `other` takes its part of, as the
+/// reader of its source plans it ([`SumShare::of_source`]), contracted at the element their
+/// fragments meet `other`'s at. `None` for codes a block-scaled instruction reads as stored, and
+/// for a product held in fragments.
 fn opened_split(operand: &TileExpand, scope: &Scope, other: &TileExpand) -> Option<ScaleSplit> {
     let source = fragment_source::expand(scope, operand);
-    let element = source.element(fragment_source::expand(scope, other));
-    match source {
-        FragmentSource::Values(_) | FragmentSource::Landed(_) | FragmentSource::Decoded => {
-            Some(split_of(operand, scope, element))
-        }
-        FragmentSource::Codes { .. }
-        | FragmentSource::StoredCodes(_)
-        | FragmentSource::Fragments { .. } => None,
-    }
+    let other = fragment_source::expand(scope, other);
+    let share = SumShare::of_source(source, other)?;
+    Some(split_of(operand, scope, source.element(other), share))
 }
 
 /// The split of these values a leaf reads where its sum contracts them at `contracted_at`, as
 /// the sum's opening computes it; every level kept where the sum takes none (`None`).
 fn sum_split(this: &TileExpand, scope: &Scope, contracted_at: Option<ElemType>) -> ScaleSplit {
     match contracted_at {
-        Some(stage) => split_of(this, scope, Some(stage)),
+        Some(stage) => split_of(this, scope, Some(stage), SumShare::Opened),
         None => ScaleSplit::whole(this.carried_scales().depth(), ProductsRead::Decoded),
     }
 }
@@ -395,11 +391,16 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
             *stage.carried_scales_mut() = operand.carried_scales().staged(scope, &spec);
         }
         // A fill that decodes the operand under a split sending part of its scales to the sum
-        // marks the stage, which a contraction into a sum that takes none refuses.
+        // marks the stage, which a contraction into a sum that takes none refuses; so does a
+        // stage of codes whose lane runs or steps leave the sum the levels outside the innermost.
         let packing = stage.__expand_packing_method(scope);
-        if operand.__expand_decodes_into_method(scope, packing)
-            && stage_fill_owes_sum(operand, scope, stage.element())
-        {
+        let owes = match operand.__expand_decodes_into_method(scope, packing) {
+            true => stage_fill_owes_sum(operand, scope, stage.element()),
+            false => {
+                operand.__expand_scales_beside_method(scope) && codes_stage_owes_sum(operand, scope)
+            }
+        };
+        if owes {
             let owing = stage.carried_scales().clone().owing_sum();
             *stage.carried_scales_mut() = owing;
         }
@@ -411,7 +412,15 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
 /// as [`Tile::dequantize_stage_from`] splits them.
 fn stage_fill_owes_sum(operand: &TileExpand, scope: &Scope, element: ElemType) -> bool {
     let levels = operand.carried_scales().scale_levels(scope);
-    split_of(operand, scope, Some(element)).sends_to_sum(&levels)
+    split_of(operand, scope, Some(element), SumShare::Opened).sends_to_sum(&levels)
+}
+
+/// Whether a stage of `operand`'s codes, its block scales kept beside them, leaves the sum the
+/// levels outside the innermost, as a lane run or a step splits them; the element they land in is
+/// the other operand's, which the stage does not know, so only the levels count, not the lift.
+fn codes_stage_owes_sum(operand: &TileExpand, scope: &Scope) -> bool {
+    let levels = operand.carried_scales().scale_levels(scope);
+    split_of(operand, scope, None, SumShare::OpenedInnermost).sends_to_sum(&levels)
 }
 
 /// [`Tile::refuse_scales_the_sum_drops`].

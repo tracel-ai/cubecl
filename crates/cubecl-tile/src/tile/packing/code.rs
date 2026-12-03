@@ -215,9 +215,9 @@ impl CodeDecode {
 
     /// The `p` a scale of `scale` is multiplied into these codes by, times `2^p`, in `into` with
     /// every product exact ([`ScaleMultiply::Narrow`](crate::ScaleMultiply::Narrow)): `e2m1`
-    /// codes decoded as `f16` pairs, into `f16` on a device whose `f16` arithmetic is native. The
-    /// exact `p` nearest the codes' lift as placed. `None` for every other decode, scale or
-    /// element, or where no `p` is exact.
+    /// codes decoded as `f16` pairs or cast by the device, into `f16` on a device whose `f16`
+    /// arithmetic is native. The exact `p` nearest the codes' lift as placed, none for a cast
+    /// code. `None` for every other decode, scale or element, or where no `p` is exact.
     ///
     /// # Guarantees
     ///
@@ -230,10 +230,11 @@ impl CodeDecode {
         into: ElemType,
         arithmetic: ExactArithmetic,
     ) -> Option<i32> {
-        let CodeDecode::HalfPairs {
+        let (CodeDecode::HalfPairs {
             format: Minifloat::E2M1,
             ..
-        } = self
+        }
+        | CodeDecode::Cast(Minifloat::E2M1)) = self
         else {
             return None;
         };
@@ -386,6 +387,10 @@ mod tests {
         assert_eq!(
             CodeDecode::FromBits(Minifloat::E2M1).narrow_scale_lift(ScaleDtype::UE4M3, f16, native),
             None
+        );
+        assert_eq!(
+            CodeDecode::Cast(Minifloat::E2M1).narrow_scale_lift(ScaleDtype::UE4M3, f16, native),
+            Some(0)
         );
     }
 }

@@ -4,7 +4,7 @@
 use cubecl::ir::{ElemType, FragmentPositions, TargetProperties};
 use cubecl::quant::scheme::ScaleDtype;
 
-use crate::{CodeDecode, ExactArithmetic, ScaleMultiply};
+use crate::{CodeDecode, ExactArithmetic, ScaleMultiply, SumShare};
 
 /// One level of an operand's scales, as a split reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,11 +68,12 @@ pub struct ScaleSplit {
 impl ScaleSplit {
     /// The split of an operand's scale `levels`, innermost first, its values decoded as `codes`,
     /// into a stage of `stage` where its reader stated one, on a device of `arithmetic`, read as
-    /// `products` says, on `target`.
+    /// `products` says, on `target`, the sum taking its part as `share` says.
     ///
     /// A level one value over the operand is folded into a decode that multiplies in `f32` or
     /// looks products up only where the target hides which unit holds a fragment's cell, so a
-    /// sum would reach its cells through scratch alone. Everywhere else the sum takes it.
+    /// sum would reach its cells through scratch alone, and only where the reader holds every
+    /// level ([`SumShare::Opened`]). Everywhere else the sum takes it.
     pub fn of(
         levels: &[ScaleLevel],
         codes: CodeDecode,
@@ -80,13 +81,15 @@ impl ScaleSplit {
         arithmetic: ExactArithmetic,
         products: ProductsRead,
         target: &TargetProperties,
+        share: SumShare,
     ) -> Self {
         let kept = levels
             .iter()
             .rposition(|level| !level.whole)
             .map_or(0, |outermost| outermost + 1);
         let multiply = ScaleSplit::multiply_of(&levels[..kept], codes, stage, arithmetic, products);
-        let folds = !matches!(multiply, ScaleMultiply::Narrow { .. })
+        let folds = share == SumShare::Opened
+            && !matches!(multiply, ScaleMultiply::Narrow { .. })
             && target.mma.fragment_positions == FragmentPositions::Hidden
             && !levels.first().is_some_and(|level| level.words);
         ScaleSplit {
@@ -94,21 +97,6 @@ impl ScaleSplit {
             folds_whole_levels: folds,
             multiply,
             sum_lift_log2: ScaleSplit::sum_lift_log2_of(multiply, codes),
-        }
-    }
-
-    /// The split of an operand of `level_count` levels whose reader holds only the innermost,
-    /// as lane runs and steps load it: the decode multiplies it in the landing element by the
-    /// scale alone, exact where their refusals keep it, and the sum takes nothing.
-    pub fn innermost(level_count: usize) -> Self {
-        ScaleSplit {
-            kept_level_count: level_count,
-            folds_whole_levels: false,
-            multiply: match level_count {
-                0 => ScaleMultiply::Unscaled,
-                _ => ScaleMultiply::Narrow { scale_lift_log2: 0 },
-            },
-            sum_lift_log2: 0,
         }
     }
 
@@ -234,6 +222,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
+            SumShare::Opened,
         );
         assert_eq!(
             split,
@@ -257,6 +246,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Wide);
         assert!(split.keeps(1, &levels[1]));
@@ -273,6 +263,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Wide);
         assert!(!split.keeps(1, &levels[1]));
@@ -288,6 +279,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Unscaled);
         assert!(split.keeps(0, &levels[0]));
@@ -302,6 +294,7 @@ mod tests {
             arithmetic(false),
             ProductsRead::Decoded,
             &stated(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Wide);
     }
@@ -315,6 +308,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Wide);
     }
@@ -328,6 +322,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Table,
             &hidden(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Products);
         assert!(split.folds_whole_levels);
@@ -343,6 +338,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
+            SumShare::Opened,
         );
         assert_eq!(split.multiply, ScaleMultiply::Unscaled);
         assert!(!split.keeps(0, &levels[0]));
@@ -361,6 +357,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
+            SumShare::Opened,
         );
         assert!(!split.folds_whole_levels);
     }
@@ -377,6 +374,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &stated(),
+            SumShare::Opened,
         );
         assert_eq!(split.kept_level_count, 2);
         assert!(split.keeps(0, &levels[0]) && !split.keeps(2, &levels[2]));
@@ -393,6 +391,7 @@ mod tests {
             arithmetic(true),
             ProductsRead::Decoded,
             &hidden(),
+            SumShare::Opened,
         );
         assert!(narrow.sends_to_sum(&levels));
         let folded = ScaleSplit::of(
@@ -402,6 +401,7 @@ mod tests {
             arithmetic(false),
             ProductsRead::Decoded,
             &hidden(),
+            SumShare::Opened,
         );
         assert!(!folded.sends_to_sum(&levels));
         let stated = ScaleSplit::of(
@@ -411,6 +411,7 @@ mod tests {
             arithmetic(false),
             ProductsRead::Decoded,
             &stated(),
+            SumShare::Opened,
         );
         assert!(stated.sends_to_sum(&levels));
         assert!(!ScaleSplit::whole(levels.len(), ProductsRead::Decoded).sends_to_sum(&levels));
