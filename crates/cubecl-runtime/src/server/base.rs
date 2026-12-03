@@ -1147,12 +1147,17 @@ pub trait Server:
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
     /// Enable collecting timestamps from the next kernel launched on the
-    /// stream, for a window that holds one launch.
+    /// stream.
     ///
     /// A window opened where the stream is also holds the host preparing that
-    /// launch, which an idle device counts as device time. A backend that can
-    /// stamp the launch itself overrides this; the default opens the window
-    /// where the stream is, as [`start_profile`](Self::start_profile) does.
+    /// launch, which an idle device counts as device time. Opened at the
+    /// launch, the window holds that kernel and everything after it on the
+    /// stream, the host gaps between later launches included.
+    ///
+    /// A backend that can stamp the launch itself overrides this, and a window
+    /// that sees no launch then runs from where it opened. The default opens
+    /// the window where the stream is, as [`start_profile`](Self::start_profile)
+    /// does.
     fn start_profile_at_launch(
         &mut self,
         stream_id: StreamId,

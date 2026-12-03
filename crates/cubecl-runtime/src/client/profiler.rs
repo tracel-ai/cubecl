@@ -26,8 +26,9 @@ pub struct ProfileWindow {
 pub enum WindowStart {
     /// Where the stream is: everything the closure enqueues is in the window.
     Now,
-    /// At the next kernel launched, for a window around one launch: the host
-    /// preparing that launch stays out of it. See [`Server::start_profile_at_launch`].
+    /// At the next kernel launched: the host preparing that launch stays out of the window, and
+    /// everything after it, later launches and the host gaps between them included, is in it.
+    /// See [`Server::start_profile_at_launch`].
     AtLaunch,
 }
 
@@ -42,11 +43,11 @@ impl<'a> Profiler<'a> {
         Self { client }
     }
 
-    /// A window opened where the stream is.
-    pub fn start(&self) -> Result<ProfileWindow, ProfileError> {
+    /// A window that opens where `start` says.
+    pub fn start(&self, start: WindowStart) -> Result<ProfileWindow, ProfileError> {
         let stream_id = self.client.stream_id();
         let token = on_stream(self.client, move |server, stream_id| {
-            server.start_profile(stream_id)
+            start_window(server, stream_id, start)
         })
         .map_err(|err| ProfileError::from(&err))?;
         Ok(ProfileWindow { stream_id, token })

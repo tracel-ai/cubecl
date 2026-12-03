@@ -1103,7 +1103,7 @@ impl Client {
     ///
     /// When the stream refuses a window, such as while it records a graph.
     pub fn profile_start(&self) -> Result<ProfileWindow, ProfileError> {
-        Profiler::new(self).start()
+        Profiler::new(self).start(WindowStart::Now)
     }
 
     /// Close `window` at the current position of the stream it was opened on.
