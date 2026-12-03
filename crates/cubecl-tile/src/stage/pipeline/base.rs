@@ -387,8 +387,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         #[comptime] pipelining: Pipelining,
     ) -> Stages<P> {
         let level = walk.level();
-        let sources =
-            sources.moved_by_lowering(comptime!(level.clone()), comptime!(request.clone()));
+        let sources = sources.moved_by_lowering(comptime!(level.clone()), request.clone());
         let operands = sources.operands();
         let owner = walk.stage_owner();
         let plan = comptime!(StagePlan::new(
@@ -403,22 +402,22 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
             request,
             owner: plan.owner(),
         });
-        let in_flight = comptime!(pipelining.stage_count());
+        let in_flight = pipelining.stage_count();
         // Every slot's barriers are declared before any slot's data: the barriers stay in use to
         // the end, while the data is what `free` hands to what the kernel declares after the walk,
         // which takes it only as one run. A ring the units fill takes no more slots than it has
         // stages in flight, so it meets on the first of these.
-        let meetings = Stages::<P>::meetings(comptime!(plan.clone()), in_flight);
+        let meetings = Stages::<P>::meetings(plan.clone(), in_flight);
         // Later slots share buffers the first slot owns, so it is built first, and the ring is
         // sized by what it holds.
         let first = sources.staged(&sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
-        let ring = Stages::<P>::ring_of(&first, &sources, comptime!(plan.clone()), in_flight);
+        let ring = Stages::<P>::ring_of(&first, &sources, plan.clone(), in_flight);
         let slots = Stages::<P>::slots_over(
             &sources,
             &first,
             &meetings,
-            comptime!(plan.clone()),
-            comptime!(spec.clone()),
+            plan.clone(),
+            spec.clone(),
             ring.slot_count,
         );
         Stages::wrap(slots, sources.clone(), ring, plan.fillers())
