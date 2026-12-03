@@ -174,9 +174,7 @@ fn lane_run_instruction(client: &cubecl::client::Client) -> Option<(usize, usize
                     && (config.m, config.n, config.k) == (m, n, 16)
             })
     };
-    let (m, n) = LaneMap::try_from(&*client.target_properties())
-        .ok()?
-        .edges();
+    let (m, n) = LaneMap::try_from(client.target_properties()).ok()?.edges();
     offers(m as u32, n as u32).then_some((m, n))
 }
 
@@ -888,7 +886,7 @@ fn the_lane_run_map_is_the_devices_layout() {
     }
     let (_, n) = fragment_edges(&client, First::Activation);
     let quads = n == 8;
-    let map = LaneMap::try_from(&*client.target_properties())
+    let map = LaneMap::try_from(client.target_properties())
         .expect("a device offering a lane-run instruction states its lane map");
     let offered = |depth: u32| {
         client
@@ -929,11 +927,8 @@ fn the_lane_run_map_is_the_devices_layout() {
         let got = u32::from_bytes(&bytes);
         for unit in 0..32u32 {
             let (g, q) = (unit / 4, unit % 4);
-            // The part of `k` the unit holds where the plane's halves split it.
-            let part = match cells < depth {
-                true => (unit / 16) * cells as u32,
-                false => 0,
-            };
+            // Units past the sixteen rows hold the next part of `k` where a part is short of it.
+            let part = (unit / 16) * cells as u32 % depth as u32;
             for e in 0..cells {
                 let (register, cell) = (e / 2, (e % 2) as u32);
                 let at = (unit as usize * cells + e) * 2;
