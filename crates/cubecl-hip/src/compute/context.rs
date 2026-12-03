@@ -106,13 +106,13 @@ impl HipContext {
 
         let cube_dim = kernel.cube_dim;
 
+        // Every argument is ready: a window waiting for this launch starts here.
+        self.profiler.launching(stream.sys);
+
         // SAFETY: `kernel.func` is a valid function handle from a loaded module.
         // `stream.sys` is a valid HIP stream. `bindings` contains valid device pointers
         // for all kernel arguments. The dispatch and cube dimensions are validated by
         // the caller.
-        // Every argument is ready: a window waiting for this launch starts here.
-        self.profiler.launching(stream.sys);
-
         unsafe {
             let status = cubecl_hip_sys::hipModuleLaunchKernel(
                 kernel.func,
