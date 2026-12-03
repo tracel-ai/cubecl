@@ -305,8 +305,13 @@ impl StepContractor for WholeStagesExpand {
 #[test]
 fn a_walk_of_steps_staging_both_operands_contracts_each_stage_whole() {
     let client = cubecl::test_device().client();
+    // Sixteen units, the most a cube of the CPU runtime holds: the test reads only the expansion.
+    let boxed = Box {
+        units: 16,
+        ..Box::SMALL
+    };
     for depth in [1, 2, 3] {
-        let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, Box::SMALL);
+        let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, boxed);
         let kernel = ir_ring_both_steps::create_dummy_kernel(
             Stub::Rdna4.properties(),
             Arc::new(TargetProperties::default()),
