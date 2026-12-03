@@ -150,16 +150,18 @@ impl CodeDecode {
         }
     }
 
-    /// A packed `e4m3` or `e5m2` code converted as `conversion` says: decoded from its bits as
-    /// `pairs` places them where the device would emulate the conversion, in `f32` elsewhere.
+    /// A packed `e4m3` or `e5m2` code converted as `conversion` says: cast where the device
+    /// converts it, decoded from its bits as `pairs` places them where it would emulate the
+    /// conversion, in `f32` elsewhere.
     fn of_packed_fp8(
         format: Minifloat,
         conversion: Conversion,
         pairs: impl Fn(Minifloat) -> CodeDecode,
     ) -> Self {
         match conversion {
+            Conversion::Native => CodeDecode::Cast(format),
             Conversion::Emulated => pairs(format),
-            Conversion::Native | Conversion::Absent => CodeDecode::FromBits(format),
+            Conversion::Absent => CodeDecode::FromBits(format),
         }
     }
 
@@ -238,9 +240,10 @@ impl CodeDecode {
 
     /// The `p` a scale of `scale` is multiplied into these codes by, times `2^p`, in `into` with
     /// every product exact ([`ScaleMultiply::Narrow`](crate::ScaleMultiply::Narrow)): `e2m1`
-    /// codes decoded as `f16` pairs or cast by the device, into `f16` on a device whose `f16`
-    /// arithmetic is native. The exact `p` nearest the codes' lift as placed, none for a cast
-    /// code. `None` for every other decode, scale or element, or where no `p` is exact.
+    /// codes decoded as `f16` pairs or cast by the device, into `f16` or `bf16` on a device whose
+    /// arithmetic in it is native. The exact `p` nearest the codes' lift as placed, none for a
+    /// cast code: the whole lift into `bf16`, whose exponent reaches every product. `None` for
+    /// every other decode, scale or element, or where no `p` is exact.
     ///
     /// # Guarantees
     ///
@@ -261,7 +264,11 @@ impl CodeDecode {
         else {
             return None;
         };
-        let exact = into == ElemType::Float(FloatKind::F16) && arithmetic.f16;
+        let exact = match into {
+            ElemType::Float(FloatKind::F16) => arithmetic.f16,
+            ElemType::Float(FloatKind::BF16) => arithmetic.bf16,
+            _ => false,
+        };
         if !exact {
             return None;
         }
@@ -320,9 +327,9 @@ mod tests {
         );
     }
 
-    /// A packed `e4m3` code is decoded as `f16` pairs where the device would emulate its
-    /// conversion, from its bits elsewhere; an 8-bit float field is cast where the device
-    /// converts it.
+    /// A packed `e4m3` code is cast where the device converts it, decoded as `f16` pairs where it
+    /// would emulate the conversion, from its bits where it has none; so is an 8-bit float field,
+    /// but as itself where the device would emulate the conversion.
     #[test]
     fn code_decode_of_8_bit_floats() {
         let packed_e4m3 = Field::Quant(QuantValue::E4M3);
@@ -332,6 +339,10 @@ mod tests {
         );
         assert_eq!(
             packed(packed_e4m3, Conversion::Native),
+            CodeDecode::Cast(Minifloat::E4M3)
+        );
+        assert_eq!(
+            packed(packed_e4m3, Conversion::Absent),
             CodeDecode::FromBits(Minifloat::E4M3)
         );
         let fp8 = Field::Fp8(Fp8Format::E4M3);
@@ -402,7 +413,8 @@ mod tests {
     }
 
     /// NVFP4's `ue4m3` scale is multiplied into placed `e2m1` codes in `f16` times `2^7`, only
-    /// where `f16` arithmetic is native and only into `f16`; a `ue8m0` scale never is.
+    /// where `f16` arithmetic is native; in `bf16` times the whole `2^14`, only where `bf16`
+    /// arithmetic is; a `ue8m0` scale never into `f16`.
     #[test]
     fn narrow_scale_lift_of_e2m1_pairs() {
         let f16 = ElemType::Float(FloatKind::F16);
@@ -430,6 +442,19 @@ mod tests {
         assert_eq!(
             CodeDecode::Cast(Minifloat::E2M1).narrow_scale_lift(ScaleDtype::UE4M3, f16, native),
             Some(0)
+        );
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        assert_eq!(
+            codes.narrow_scale_lift(ScaleDtype::UE4M3, bf16, native),
+            Some(14)
+        );
+        let f16_only = ExactArithmetic {
+            f16: true,
+            bf16: false,
+        };
+        assert_eq!(
+            codes.narrow_scale_lift(ScaleDtype::UE4M3, bf16, f16_only),
+            None
         );
     }
 }

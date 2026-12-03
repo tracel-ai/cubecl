@@ -596,6 +596,24 @@ mod tests {
         assert!(!plan.split.keeps(1, &levels[1]));
     }
 
+    /// NVFP4 into `bf16` with native `bf16` arithmetic: the scale times the whole lift is a
+    /// `bf16`, so the decode carries it all and the sum takes only the global.
+    #[test]
+    fn plan_nvfp4_placed_into_bf16_is_narrow_14() {
+        let levels = vec![block(ScaleDtype::UE4M3), global()];
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let plan = DecodePlan::of(&request(levels.clone(), bf16, SumShare::Opened), &hidden());
+        assert_eq!(plan.codes, pairs(false));
+        assert_eq!(
+            plan.split.multiply,
+            ScaleMultiply::Narrow {
+                scale_lift_log2: 14
+            }
+        );
+        assert_eq!(plan.split.sum_lift_log2, 0);
+        assert!(plan.split.sends_to_sum(&levels));
+    }
+
     /// MXFP4's power-of-two scale fits no power of two in `f16`: placed, multiplied in `f32` by
     /// the scale and the whole lift, the sum carrying none of it.
     #[test]
