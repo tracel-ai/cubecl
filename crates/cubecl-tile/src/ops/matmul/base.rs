@@ -503,8 +503,17 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, shape);
     assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, shape);
     let steps = lane_run_steps::<EL>(shape);
+    let load = deep_load(lhs, rhs);
+    let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+        &lhs.placement().space,
+        &rhs.placement().space
+    ));
+    // A factor one instruction deep decodes its scales only in a lane run.
+    let lhs_run = loads_one_deep_run::<EL>(lhs, MatrixIdent::A, lhs_layout, shape, load);
+    let rhs_run = loads_one_deep_run::<ER>(rhs, MatrixIdent::B, rhs_layout, shape, load);
     let refuses = comptime!(form.is_none() && steps == 1);
-    refuse_factors_for_mma_where(lhs, rhs, refuses);
+    refuse_factor_for_mma_where(lhs, comptime!(refuses && !lhs_run));
+    refuse_factor_for_mma_where(rhs, comptime!(refuses && !rhs_run));
     flattened_k(lhs, rhs, out);
     d.mma::<E, EL, ER>(lhs, rhs, k)
 }
@@ -527,19 +536,12 @@ fn assert_block_scaled_in_memory<F: Numeric>(
     }
 }
 
-/// Refuses scaled factors into a manual-mma fragment where `refuses`.
+/// Refuses a scaled `factor` into a manual-mma fragment where `refuses`.
 #[cube]
-fn refuse_factors_for_mma_where(lhs: &Tile, rhs: &Tile, #[comptime] refuses: bool) {
+fn refuse_factor_for_mma_where(factor: &Tile, #[comptime] refuses: bool) {
     if refuses {
-        refuse_factors_for_mma(lhs, rhs)
+        factor.refuse_factor("PlaneTile::Mma")
     }
-}
-
-/// Refuses scaled factors into a manual-mma fragment.
-#[cube]
-fn refuse_factors_for_mma(lhs: &Tile, rhs: &Tile) {
-    lhs.refuse_factor("PlaneTile::Mma");
-    rhs.refuse_factor("PlaneTile::Mma");
 }
 
 /// [`PlaneTile::mma`] into a plane group's MMA accumulator.
