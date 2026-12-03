@@ -4,6 +4,7 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{prelude::*, zspace::shape};
 use cubecl_tile::layout::{PhysicalAxisMap, Scale};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::RowChunks;
 use cubecl_tile::*;
 use cubecl_tile::{kind::Boundary, launch::BoundaryPolicy};
@@ -44,8 +45,15 @@ fn conv_dense_stage_kernel<E: Numeric>(
         let (input, weight, out) = (input.at(&cube), weight.at(&cube), out.at(&cube));
         let acc = out.accumulator::<E>(&input, &weight, Semiring::SumProd);
         let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &input, &weight, storage.clone(), 1usize, None);
-        stages.pipelined(walk, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &input,
+            &weight,
+            storage.clone(),
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, region| {
             let mut acc_r = acc.at(region);
             slot.consume(|i, w| {
                 // A stage taller than one block holds a block per plane, each contracting its own.

@@ -19,6 +19,7 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
 use cubecl_tile::layout::PhysicalAxisMap;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, FragmentSource, Instruction, Levels, Partitioning, Projection, Scratch, Semiring,
     SoftwareMatmul, Space, StageStorage, Stages, Tile, TileSpec, TileTensor, TileTensorLaunch,
@@ -134,8 +135,15 @@ fn plane_attention<E: Float>(
             let mut q_s = q_p.stage_for(&walk, StageStorage::STRIDED, None);
             q_s.copy_from(&q_p);
             sync_plane();
-            let mut stages = Stages::smem(&walk, &k_p, &v_p, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem(
+                &walk,
+                &k_p,
+                &v_p,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|k_s, v_s| {
                     let logits = score.accumulator::<f32>(&q_s, k_s, Semiring::SumProd);
@@ -256,8 +264,15 @@ fn register_plane_attention<E: Float>(
                 .at(&plane)
                 .accumulator::<f32>(&logits, &v_p, Semiring::SumProd);
             let mut softmax = OnlineSoftmax::<f32>::along(&logits, S).with_headroom(headroom);
-            let mut stages = Stages::smem(&walk, &k_p, &v_p, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem(
+                &walk,
+                &k_p,
+                &v_p,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|k_s, v_s| {
                     let mut logits = logits.clone();
@@ -358,8 +373,15 @@ fn cut_plane_attention<E: Float>(
                 out.at(&plane)
                     .accumulator::<f32>(&logits.cast::<E>(), &v_p, Semiring::SumProd);
             let mut softmax = OnlineSoftmax::<f32>::along(&logits, S);
-            let mut stages = Stages::smem(&walk, &k_p, &v_p, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem(
+                &walk,
+                &k_p,
+                &v_p,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|k_s, v_s| {
                     let mut logits = logits.clone();

@@ -43,6 +43,7 @@ mod relay;
 mod routed;
 mod row_chunks;
 mod scaled;
+mod schedule_ir;
 mod separable;
 mod smem_accumulation;
 mod softmax_gradient;

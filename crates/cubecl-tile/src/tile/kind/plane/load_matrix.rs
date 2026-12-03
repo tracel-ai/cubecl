@@ -1,9 +1,10 @@
-//! The `ldmatrix` transport of the manual-mma encoding: a unit hands the instruction its row's
-//! address, where the window's layout arranges it, so padded and swizzled stages alike are
-//! read in 16-byte rows rather than a cell at a time.
+//! The `ldmatrix` transport of the manual-mma encoding ([`CopyEngine::LoadMatrix`]): a unit hands
+//! the instruction its row's address, where the window's layout arranges it, so padded and
+//! swizzled stages alike are read in 16-byte rows rather than a cell at a time.
 
 use cubecl::{
     cmma::{LdMatrixForm, MatrixIdent, MatrixLayout, MmaDefinition},
+    ir::DeviceProperties,
     prelude::*,
 };
 
@@ -13,6 +14,28 @@ use crate::*;
 
 /// Bytes one row of an `ldmatrix` 8×8 matrix holds, which one unit addresses.
 pub const LDMATRIX_ROW_BYTES: usize = 16;
+
+/// The lengths of a line `ldmatrix` reads whole, in bytes: one that divides the 16-byte row a
+/// unit addresses, of 16-bit cells.
+const LINE_BYTES: [usize; 4] = [2, 4, 8, 16];
+
+/// What `ldmatrix` states: it reads shared memory into an operand fragment, 16-bit cells of lines
+/// that lie in order, every row it is handed, on a device that offers it for the element.
+pub const LOAD_MATRIX: Engine = Engine {
+    routes: &[(MemoryKind::Shared, MemoryKind::OperandFragment)],
+    issuer: Issuer::Plane,
+    route: Route::AcrossPlane,
+    present: |device: &DeviceProperties| !device.features.matmul.ldmatrix.is_empty(),
+    moves_element: |device: &DeviceProperties, element: ElemType| {
+        element.size() == 2 && device.features.matmul.ldmatrix.contains(&element)
+    },
+    line_bytes: Some(&LINE_BYTES),
+    reads_in_order: true,
+    keeps_line_width: false,
+    reads_tensor_map: false,
+    box_edge: None,
+    stage_alignment: 0,
+};
 
 /// The row of an 8×8 matrix one unit of an `ldmatrix` addresses.
 #[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]

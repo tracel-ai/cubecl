@@ -30,7 +30,7 @@ pub fn consume_async<S: AsyncStage>(this: &mut Stages<OperandPair>, walk: &Walk,
          these stage {staged:?}"
     ));
     comptime!(assert!(
-        this.fillers() > 0 && lhs == Delivery::Tma && rhs == Delivery::Tma,
+        this.fillers() > 0 && lhs == CopyEngine::Tma && rhs == CopyEngine::Tma,
         "Stages::consume_async: reads that outlast their consume see a stage only the TMA \
          engine filled, beside planes of their own that wait for its release; these stages \
          are filled by {} plane(s) of their own, their sources delivered {lhs:?} and {rhs:?}",

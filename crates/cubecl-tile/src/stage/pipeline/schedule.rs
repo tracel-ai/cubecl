@@ -5,6 +5,7 @@ use cubecl::frontend::branch::{if_else_expand, if_expand};
 use cubecl::ir::Scope;
 use cubecl::prelude::*;
 
+use super::base::{FetchBuffers, RingShape};
 use super::payload::base::{Payload, PayloadExpand};
 use crate::*;
 
@@ -25,12 +26,44 @@ pub trait StagesFill {
     fn place(&mut self, scope: &Scope, slot: usize, region: &RegionExpand);
 }
 
-pub fn expand_pipelined<T: CubeType, F>(
-    this: &mut StagesExpand<T>,
-    scope: &Scope,
-    walk: WalkExpand,
-    compute: F,
-) where
+/// How stages walk their regions, at expand level: the schedule their ring takes
+/// ([`Stages::walk`]).
+pub trait StagesWalk<T: CubeType> {
+    /// Walk `walk`'s regions, `compute` consuming each from its slot.
+    fn walk<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
+    where
+        F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand);
+}
+
+impl StagesWalk<Tile> for StagesExpand<Tile> {
+    fn walk<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
+    where
+        F: FnMut(&Scope, &mut SlotExpand<Tile>, &RegionExpand),
+    {
+        in_slots(self, scope, walk, compute)
+    }
+}
+
+impl StagesWalk<OperandPair> for StagesExpand<OperandPair> {
+    fn walk<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
+    where
+        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
+    {
+        let ring = self.__expand_ring_method(scope);
+        match (ring.held, ring.in_flight) {
+            (true, _) => held_in_registers(self, scope, walk, compute),
+            (false, 1) if self.__expand_fills_through_registers_method(scope) => {
+                filled_through_registers(self, scope, walk, compute)
+            }
+            (false, _) => in_slots(self, scope, walk, compute),
+        }
+    }
+}
+
+/// Every waiting stage in a slot of its own: each filled `in_flight - 1` regions ahead of the
+/// region that reads it.
+fn in_slots<T: CubeType, F>(this: &mut StagesExpand<T>, scope: &Scope, walk: WalkExpand, compute: F)
+where
     StagesExpand<T>: StagesFill,
     F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
 {
@@ -54,204 +87,51 @@ enum Reach {
     InsideRuns,
 }
 
-/// Where a walk's next stage waits while the previous one is contracted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Prefetch {
-    /// In its own slot, filled before the previous contraction.
-    InSlots,
-    /// In registers, loaded before the contraction and stored after. A fill that copies its
-    /// source's lines as they lie holds them; a fill that decodes a packed source holds its words
-    /// and the word of the block scale each line lands under, and decodes at the store, where its
-    /// block scales are packed words and every coarser scale is one value across the stage. Takes
-    /// [`InSlots`](Prefetch::InSlots) where the registers cannot hold the fill: fixed operands,
-    /// scales kept beside their values, filler planes, a source an engine moves, a depth past 2, a
-    /// fill that converts, rewidens, gathers or packs its source or masks its stage, a
-    /// decoding fill whose scales are not held as words, a stage whose per-unit share is unknown,
-    /// and loads past [`fits_registers`](Prefetch::fits_registers).
-    InRegisters,
-    /// One slot, the operand the stages read where it lies loaded a step ahead of the
-    /// contraction reading it: each region's staged operand is fetched into registers, the first
-    /// step's operand loaded beside it, and the stage stored and decoded once both are issued;
-    /// each step then contracts while the next step's operand loads. Takes
-    /// [`InSlots`](Prefetch::InSlots) where it cannot lead: both operands staged, a depth past 1,
-    /// filler planes, fixed operands, a staged operand whose registers cannot hold its fill (the
-    /// cases [`InRegisters`](Prefetch::InRegisters) lists), and a walk that contracts its stages
-    /// whole ([`Stages::walk`]).
-    StepAhead,
-}
-
-impl Prefetch {
-    /// Loads one of `units` units takes of a stage of `elements` values read `width` at a time.
-    ///
-    /// # Assumptions
-    ///
-    /// - `units` is a known count, above zero.
-    ///
-    /// # Panics
-    ///
-    /// - Where `units` is zero, which deals the lines to no known count of units.
-    pub fn turns(elements: usize, units: usize, width: usize) -> usize {
-        Level::copied_by_cube(units)
-            .copy_turns(elements.div_ceil(width))
-            .expect(
-                "Prefetch::turns: a register prefetch should deal its lines to a known count of \
-                 units",
-            )
-    }
-
-    /// 32-bit registers a unit holds of a fill copying its source's lines as they lie: `turns`
-    /// loads of `width` values of `bits` bits each.
-    pub fn straight_registers(turns: usize, width: usize, bits: usize) -> usize {
-        (turns * width * bits).div_ceil(u32::BITS as usize)
-    }
-
-    /// 32-bit registers a unit holds of a fill decoding a packed source: each of `turns` loads of
-    /// `width` values of `bits` bits as the words it is stored in, and the word of the block scale
-    /// each of the lines of `line` values it lands is decoded under.
-    pub fn decoded_registers(turns: usize, width: usize, bits: usize, line: usize) -> usize {
-        turns * ((width * bits).div_ceil(u32::BITS as usize) + width / line)
-    }
-
-    /// Whether a register prefetch holding `registers` 32-bit registers a unit, over both
-    /// operands, is accepted.
-    ///
-    /// # Assumptions
-    ///
-    /// - `registers` counts the lines a unit fetches, not the addresses it keeps across the
-    ///   contraction.
-    ///
-    /// # Guarantees
-    ///
-    /// - Accepts at most a quarter of the 256 registers a unit addresses.
-    pub fn fits_registers(registers: usize) -> bool {
-        registers <= MOST_FETCHED_REGISTERS
-    }
-}
-
-pub fn expand_walk<F>(
-    this: &mut StagesExpand<OperandPair>,
-    scope: &Scope,
-    walk: WalkExpand,
-    prefetch: Prefetch,
-    compute: F,
-) where
-    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-{
-    match prefetch {
-        Prefetch::InSlots | Prefetch::StepAhead => {
-            pipelined_through_registers(this, scope, walk, compute)
-        }
-        Prefetch::InRegisters => this.__expand_prefetched_method(scope, walk, compute),
-    }
-}
-
 pub fn expand_walk_steps(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: WalkExpand,
-    prefetch: Prefetch,
     mut contractor: BoxedStepContractor<'_>,
 ) {
-    match prefetch {
-        Prefetch::StepAhead if this.__expand_leads_steps_method(scope) => {
-            steps_ahead(this, scope, walk, contractor)
-        }
-        _ => expand_walk(this, scope, walk, prefetch, move |scope, slot, region| {
+    let in_flight = this.__expand_ring_method(scope).in_flight;
+    let loads_ahead = this.__expand_reads_one_where_it_lies_method(scope);
+    match in_flight > 1 && loads_ahead {
+        true => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
+            contract_steps_ahead(scope, &mut contractor, slot, region)
+        }),
+        false => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
             contractor.contract_stage(scope, slot, region)
         }),
     }
 }
 
-/// Each region: the staged operand fetched into registers and step 0's unstaged operand loaded,
-/// the stage stored and published once both are issued, then each of the contractor's steps
-/// contracted while the next one's unstaged operand loads.
-fn steps_ahead(
-    this: &mut StagesExpand<OperandPair>,
+/// Contract the stage `slot` holds for `region` step by step, each step's operand read where it
+/// lies loaded while the step before it is contracted.
+fn contract_steps_ahead(
     scope: &Scope,
-    walk: WalkExpand,
-    mut contractor: BoxedStepContractor<'_>,
+    contractor: &mut BoxedStepContractor<'_>,
+    slot: &mut SlotExpand<OperandPair>,
+    region: &RegionExpand,
 ) {
-    define_scalar!(Lhs);
-    define_scalar!(Rhs);
-    let (lhs_element, rhs_element) = this.__expand_fetched_elements_method(scope);
-    let _lhs = scope.define_type::<Lhs>(lhs_element);
-    let _rhs = scope.define_type::<Rhs>(rhs_element);
-    let (mut lhs, mut rhs, mut lhs_scales, mut rhs_scales) =
-        this.__expand_fetch_buffers_method::<Lhs, Rhs>(scope);
-    let total = walk.__expand_total_method(scope);
-    let mut body = |scope: &Scope, index: NativeExpand<usize>| {
-        let region = walk.__expand_region_method(scope, index);
-        let sources = this.sources().clone();
-        this.__expand_fetch_method::<Lhs, Rhs>(
-            scope,
-            FIRST_SLOT,
-            &sources,
-            &region,
-            &mut lhs,
-            &mut rhs,
-            &mut lhs_scales,
-            &mut rhs_scales,
-        );
-        let steps = contractor.steps(scope, &region);
-        let placed = this.placed_slot(scope, FIRST_SLOT, &region).data().clone();
-        let mut held = Some(contractor.load(scope, &placed.lhs, &placed.rhs, &region, 0));
-        // Step 0's loads and the fetch stay ahead of the decode the store runs.
-        schedule_barrier::expand(scope);
-        // One slot: every unit has read the last region's stage before any overwrites it.
-        this.publish(scope, FIRST_SLOT);
-        this.__expand_store_method::<Lhs, Rhs>(
-            scope,
-            FIRST_SLOT,
-            &sources,
-            &region,
-            &lhs,
-            &rhs,
-            &lhs_scales,
-            &rhs_scales,
-        );
-        this.publish(scope, FIRST_SLOT);
-        let slot = this.placed_slot(scope, FIRST_SLOT, &region);
-        slot.__expand_consume_method(scope, |scope, lhs, rhs| {
-            for step in 0..steps {
-                let current = held
-                    .take()
-                    .expect("steps_ahead: each step should hold what its load read");
-                contractor.contract(scope, lhs, rhs, &region, step, current);
-                held =
-                    (step + 1 < steps).then(|| contractor.load(scope, lhs, rhs, &region, step + 1));
-                // Each step's contraction and the next step's loads stay in their step.
-                schedule_barrier::expand(scope);
-            }
-        });
-    };
-    run_laps(
-        scope,
-        0usize.into_expand(scope),
-        total,
-        walk.unroll(),
-        &mut body,
-    );
+    let steps = contractor.steps(scope, region);
+    let placed = slot.data().clone();
+    let mut held = Some(contractor.load(scope, &placed.lhs, &placed.rhs, region, 0));
+    slot.__expand_consume_method(scope, |scope, lhs, rhs| {
+        for step in 0..steps {
+            let current = held
+                .take()
+                .expect("contract_steps_ahead: each step should hold what its load read");
+            contractor.contract(scope, lhs, rhs, region, step, current);
+            held = (step + 1 < steps).then(|| contractor.load(scope, lhs, rhs, region, step + 1));
+            // Each step's contraction and the next step's loads stay in their step.
+            schedule_barrier::expand(scope);
+        }
+    });
 }
 
-/// [`pipelined`](Stages::pipelined), each slot filled through registers where every unit can
-/// hold its share of both operands' fill ([`Stages::fills_through_registers`]): all of a
-/// unit's loads of a slot issue before its first store.
-fn pipelined_through_registers<F>(
-    this: &mut StagesExpand<OperandPair>,
-    scope: &Scope,
-    walk: WalkExpand,
-    compute: F,
-) where
-    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-{
-    if this.__expand_fills_through_registers_method(scope) {
-        filled_through_registers(this, scope, walk, compute)
-    } else {
-        this.__expand_pipelined_method(scope, walk, compute)
-    }
-}
-
-/// [`pipelined_through_registers`] of stages each of whose fills passes through registers.
+/// [`in_slots`] of one slot whose every fill passes through registers, where every unit can
+/// hold its share of both operands' fill ([`Stages::fills_through_registers`]): all of a unit's
+/// loads of a slot issue before its first store.
 fn filled_through_registers<F>(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
@@ -281,7 +161,15 @@ fn filled_through_registers<F>(
     )
 }
 
-pub fn expand_prefetched<F>(
+/// One unit's register buffers of a register-held ring, one set per waiting stage.
+type HeldBuffers<Lhs, Rhs> = Vec<<FetchBuffers<Lhs, Rhs> as CubeType>::ExpandType>;
+
+/// The waiting stages held in registers: region `i`'s contraction issued once region
+/// `i + in_flight - 1`'s loads are, into register buffer `(i + in_flight - 1) mod B` of `B`
+/// buffers, then region `i + 1` stored out of buffer `(i + 1) mod B` into its slot,
+/// `(i + 1) mod S` of the `S` slots, once the contraction is done. A lap runs `lcm(S, B)` regions,
+/// so every buffer and slot is known as it expands.
+fn held_in_registers<F>(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: WalkExpand,
@@ -289,21 +177,9 @@ pub fn expand_prefetched<F>(
 ) where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    if this.__expand_prefetches_in_registers_method(scope) {
-        prefetched(this, scope, walk, compute)
-    } else {
-        this.__expand_pipelined_method(scope, walk, compute)
-    }
-}
-
-/// [`expand_prefetched`] of stages whose next stage is prefetched into registers.
-fn prefetched<F>(this: &mut StagesExpand<OperandPair>, scope: &Scope, walk: WalkExpand, compute: F)
-where
-    F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-{
     let total = walk.__expand_total_method(scope);
     prime(this, scope, &walk, &total);
-    prefetching_laps(this, scope, walk, total, compute);
+    held_laps(this, scope, walk, total, compute);
 }
 
 /// Fill and publish the first region before any contraction.
@@ -321,61 +197,128 @@ fn prime(
     });
 }
 
-/// The laps whose every region has a next one to fetch, run with no branch around the fetch,
-/// so what it computes that no lap changes (each unit's place in the stage) leaves the loop.
-/// How many ran.
+/// Where a held ring's region `i`, the `j`th of its lap, takes its loads from and stores into:
+/// the region `ahead` past `i` fetched into buffer `fetched` for slot `fetched_slot`, region
+/// `i + 1` stored out of buffer `stored` into slot `stored_slot`, region `i` read from slot
+/// `read_slot`.
+#[derive(Clone, Copy, Debug)]
+struct HeldStep {
+    ahead: usize,
+    fetched: usize,
+    fetched_slot: usize,
+    stored: usize,
+    stored_slot: usize,
+    read_slot: usize,
+}
+
+impl HeldStep {
+    /// The `j`th region of a lap over `ring`.
+    fn of(j: usize, ring: RingShape) -> Self {
+        let (buffers, slots) = (ring.register_buffer_count(), ring.slot_count);
+        let ahead = ring.in_flight - 1;
+        HeldStep {
+            ahead,
+            fetched: (j + ahead) % buffers,
+            fetched_slot: (j + ahead) % slots,
+            stored: (j + 1) % buffers,
+            stored_slot: (j + 1) % slots,
+            read_slot: j % slots,
+        }
+    }
+
+    /// Regions a lap over `ring` runs: every buffer and slot comes round whole in it.
+    fn lap(ring: RingShape) -> usize {
+        let (buffers, slots) = (ring.register_buffer_count(), ring.slot_count);
+        buffers * slots / gcd(buffers, slots)
+    }
+}
+
+/// The greatest common divisor of `a` and `b`.
+fn gcd(a: usize, b: usize) -> usize {
+    match b {
+        0 => a,
+        _ => gcd(b, a % b),
+    }
+}
+
+/// The region `ahead` past `index`.
+fn region_ahead(scope: &Scope, index: &NativeExpand<usize>, ahead: usize) -> NativeExpand<usize> {
+    index.__expand_plus_method(scope, ahead.into_expand(scope))
+}
+
+/// The laps whose every region has the one `in_flight - 1` ahead to fetch, run with no branch
+/// around the fetch, so what it computes that no lap changes (each unit's place in the stage)
+/// leaves the loop. How many ran.
 #[allow(clippy::too_many_arguments)]
-fn steady_prefetching_laps<Lhs: Numeric, Rhs: Numeric, F>(
+fn steady_held_laps<Lhs: Numeric, Rhs: Numeric, F>(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: &WalkExpand,
     total: NativeExpand<usize>,
-    lhs: &mut <Array<Vector<Lhs, super::base::FL>> as CubeType>::ExpandType,
-    rhs: &mut <Array<Vector<Rhs, super::base::FR>> as CubeType>::ExpandType,
-    scales: &mut [<Array<u32> as CubeType>::ExpandType; 2],
+    buffers: &mut HeldBuffers<Lhs, Rhs>,
     compute: &mut F,
 ) -> NativeExpand<usize>
 where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    // The laps whose every region has a next one to fetch: no branch around the fetch, so what
-    // it computes that no lap changes (each unit's place in the stage) leaves the loop. Over a
-    // run ([`Walk::run`]) they leave its last region to the last laps and fetch unchecked.
-    let depth = this.depth();
+    // Over a run ([`Walk::run`]) the steady laps leave its last region to the last laps and
+    // fetch unchecked.
+    let ring = this.__expand_ring_method(scope);
+    let lap = HeldStep::lap(ring);
     let (held_back, sources) = match walk.run() {
         None => (0, this.sources().clone()),
         Some(_) => (1, this.sources().__expand_inside_runs_method(scope)),
     };
-    let steady = steady_laps(scope, total, 1 + held_back, depth);
-    let mut steady_body = |scope: &Scope, lap: NativeExpand<usize>| {
-        for j in 0..depth {
-            let target = slot_after(j, depth);
-            let region_idx = lap
-                .__expand_times_method(scope, depth.into_expand(scope))
+    let steady = steady_laps(scope, total, ring.in_flight - 1 + held_back, lap);
+    let mut steady_body = |scope: &Scope, lap_index: NativeExpand<usize>| {
+        for j in 0..lap {
+            let step = HeldStep::of(j, ring);
+            let region_idx = lap_index
+                .__expand_times_method(scope, lap.into_expand(scope))
                 .__expand_plus_method(scope, j.into_expand(scope));
-            let next = region_idx.__expand_plus_method(scope, 1usize.into_expand(scope));
+            let next = region_ahead(scope, &region_idx, step.ahead);
             let upcoming = walk.__expand_region_method(scope, next);
-            let [lhs_scales, rhs_scales] = scales;
+            let (lhs, rhs, lhs_scales, rhs_scales) = &mut buffers[step.fetched];
             this.__expand_fetch_method(
-                scope, target, &sources, &upcoming, lhs, rhs, lhs_scales, rhs_scales,
+                scope,
+                step.fetched_slot,
+                &sources,
+                &upcoming,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
             );
             // The fetch's loads stay ahead of the contraction they are meant to hide behind:
             // a scheduler would otherwise sink each to its first use, after the contraction.
             schedule_barrier::expand(scope);
             let region = walk.__expand_region_method(scope, region_idx);
-            let slot = this.placed_slot(scope, j, &region);
+            let slot = this.placed_slot(scope, step.read_slot, &region);
             compute(scope, slot, &region);
             // Nor does the store's decode rise into the contraction, where it would wait on
             // the loads the contraction hides.
             schedule_barrier::expand(scope);
             // One slot: every unit has read it before any overwrites it.
-            if depth == 1 {
+            if ring.slot_count == 1 {
                 this.publish(scope, FIRST_SLOT);
             }
+            // Two in flight store the region they fetched; more store one fetched earlier.
+            let stored = match step.ahead {
+                1 => upcoming,
+                _ => walk.__expand_region_method(scope, region_ahead(scope, &region_idx, 1)),
+            };
+            let (lhs, rhs, lhs_scales, rhs_scales) = &buffers[step.stored];
             this.__expand_store_method(
-                scope, target, &sources, &upcoming, lhs, rhs, lhs_scales, rhs_scales,
+                scope,
+                step.stored_slot,
+                &sources,
+                &stored,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
             );
-            this.publish(scope, target);
+            this.publish(scope, step.stored_slot);
         }
     };
     run_laps(
@@ -388,8 +331,40 @@ where
     steady
 }
 
-/// Each lap fetches the next region into registers, contracts, then stores into the freed slot.
-fn prefetching_laps<F>(
+/// Fetch the regions past the first that wait in registers before the first contraction: each
+/// region `r` of `1..in_flight - 1` into buffer `r`, where the walk holds it.
+fn fetch_ahead<Lhs: Numeric, Rhs: Numeric>(
+    this: &mut StagesExpand<OperandPair>,
+    scope: &Scope,
+    walk: &WalkExpand,
+    total: &NativeExpand<usize>,
+    buffers: &mut HeldBuffers<Lhs, Rhs>,
+) {
+    let ring = this.__expand_ring_method(scope);
+    // Buffer `r` waits for region `r`: the walk's first fetch, of region `in_flight - 1`, takes
+    // buffer 0.
+    for (region, (lhs, rhs, lhs_scales, rhs_scales)) in buffers.iter_mut().enumerate().skip(1) {
+        let in_walk = region.into_expand(scope).__expand_lt_method(scope, total);
+        if_expand(scope, in_walk, |scope| {
+            let upcoming = walk.__expand_region_method(scope, region.into_expand(scope));
+            let sources = this.sources().clone();
+            this.__expand_fetch_method(
+                scope,
+                region % ring.slot_count,
+                &sources,
+                &upcoming,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
+            );
+        });
+    }
+}
+
+/// Each region fetches the one `in_flight - 1` ahead into registers, contracts, then stores the
+/// next one into its slot.
+fn held_laps<F>(
     this: &mut StagesExpand<OperandPair>,
     scope: &Scope,
     walk: WalkExpand,
@@ -398,13 +373,12 @@ fn prefetching_laps<F>(
 ) where
     F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
 {
-    // Reached only past the guard in `prefetched`; a caller reaching it another way meets the
-    // same rule here rather than a fetch that cannot hold its fill.
+    let ring = this.__expand_ring_method(scope);
     assert!(
-        this.__expand_prefetches_in_registers_method(scope),
-        "Stages: a register-staged walk on stages that prefetch into their slots"
+        ring.held,
+        "Stages: a register-held walk on stages that wait in their slots"
     );
-    let depth = this.depth();
+    let lap = HeldStep::lap(ring);
     // The registers a fetch holds a region in are at the elements the sources hold, or the
     // words a decoded source is stored in.
     define_scalar!(Lhs);
@@ -412,71 +386,87 @@ fn prefetching_laps<F>(
     let (lhs_element, rhs_element) = this.__expand_fetched_elements_method(scope);
     let _lhs = scope.define_type::<Lhs>(lhs_element);
     let _rhs = scope.define_type::<Rhs>(rhs_element);
-    let (mut lhs, mut rhs, lhs_scales, rhs_scales) =
-        this.__expand_fetch_buffers_method::<Lhs, Rhs>(scope);
-    let mut scales = [lhs_scales, rhs_scales];
-    let steady = steady_prefetching_laps(
-        this,
-        scope,
-        &walk,
-        total,
-        &mut lhs,
-        &mut rhs,
-        &mut scales,
-        &mut compute,
-    );
+    let mut buffers: HeldBuffers<Lhs, Rhs> = (0..ring.register_buffer_count())
+        .map(|_| this.__expand_fetch_buffers_method::<Lhs, Rhs>(scope))
+        .collect();
+    fetch_ahead(this, scope, &walk, &total, &mut buffers);
+    let steady = steady_held_laps(this, scope, &walk, total, &mut buffers, &mut compute);
     // The last laps, where the walk runs out under them.
-    let mut body = |scope: &Scope, lap: NativeExpand<usize>| {
-        for j in 0..depth {
-            let target = slot_after(j, depth);
-            let region_idx = lap
-                .__expand_times_method(scope, depth.into_expand(scope))
+    let mut body = |scope: &Scope, lap_index: NativeExpand<usize>| {
+        for j in 0..lap {
+            let step = HeldStep::of(j, ring);
+            let region_idx = lap_index
+                .__expand_times_method(scope, lap.into_expand(scope))
                 .__expand_plus_method(scope, j.into_expand(scope));
-            let next = region_idx.__expand_plus_method(scope, 1usize.into_expand(scope));
+            let next = region_ahead(scope, &region_idx, step.ahead);
             let in_walk = region_idx.__expand_lt_method(scope, &total);
             if_expand(scope, in_walk, |scope| {
-                let prefetching = next.__expand_lt_method(scope, &total);
-                let [lhs_scales, rhs_scales] = &mut scales;
-                if_expand(scope, prefetching, |scope| {
+                let fetching = next.__expand_lt_method(scope, &total);
+                // Two in flight store the region they fetched, under the same guard.
+                let storing = match step.ahead {
+                    1 => fetching,
+                    _ => region_ahead(scope, &region_idx, 1).__expand_lt_method(scope, &total),
+                };
+                let (lhs, rhs, lhs_scales, rhs_scales) = &mut buffers[step.fetched];
+                if_expand(scope, fetching, |scope| {
                     let upcoming = walk.__expand_region_method(scope, next);
                     let sources = this.sources().clone();
                     this.__expand_fetch_method(
-                        scope, target, &sources, &upcoming, &mut lhs, &mut rhs, lhs_scales,
+                        scope,
+                        step.fetched_slot,
+                        &sources,
+                        &upcoming,
+                        lhs,
+                        rhs,
+                        lhs_scales,
                         rhs_scales,
                     );
                 });
                 schedule_barrier::expand(scope);
                 let region = walk.__expand_region_method(scope, region_idx);
-                let slot = this.placed_slot(scope, j, &region);
+                let slot = this.placed_slot(scope, step.read_slot, &region);
                 compute(scope, slot, &region);
                 schedule_barrier::expand(scope);
-                if_expand(scope, prefetching, |scope| {
+                let (lhs, rhs, lhs_scales, rhs_scales) = &buffers[step.stored];
+                if_expand(scope, storing, |scope| {
                     // One slot: every unit must finish reading before any overwrites it.
-                    if depth == 1 {
+                    if ring.slot_count == 1 {
                         this.publish(scope, FIRST_SLOT);
                     }
-                    // The region the fetch read, named again: the decode of a decoded source
-                    // reads its table and places its lines off it.
-                    let upcoming = walk.__expand_region_method(scope, next);
+                    // The region stored, named again: the decode of a decoded source reads its
+                    // table and places its lines off it. Two in flight store the one fetched.
+                    let stored = match step.ahead {
+                        1 => next,
+                        _ => region_ahead(scope, &region_idx, 1),
+                    };
+                    let upcoming = walk.__expand_region_method(scope, stored);
                     let sources = this.sources().clone();
                     this.__expand_store_method(
-                        scope, target, &sources, &upcoming, &lhs, &rhs, lhs_scales, rhs_scales,
+                        scope,
+                        step.stored_slot,
+                        &sources,
+                        &upcoming,
+                        lhs,
+                        rhs,
+                        lhs_scales,
+                        rhs_scales,
                     );
-                    this.publish(scope, target);
+                    this.publish(scope, step.stored_slot);
                 });
             });
         }
     };
-    // One lap is left whenever the walk holds a region (`ceil(t / d) - floor((t - 1) / d)`),
-    // none when it holds nothing, and the body guards every region it names: it runs once,
-    // straight, rather than as a loop around a copy of the contraction. The region a run's
-    // steady laps leave may make it two.
-    match walk.run() {
-        None => body(scope, steady),
-        Some(_) => run_laps(
+    // With two in flight and no run, one lap is left whenever the walk holds a region
+    // (`ceil(t / l) - floor((t - 1) / l)`), none when it holds nothing, and the body guards every
+    // region it names: it runs once, straight, rather than as a loop around a copy of the
+    // contraction. The region a run's steady laps leave, or more regions in flight, may make it
+    // more.
+    match (walk.run(), ring.in_flight) {
+        (None, 2) => body(scope, steady),
+        _ => run_laps(
             scope,
             steady,
-            lap_count(scope, &total, depth),
+            lap_count(scope, &total, lap),
             walk.unroll(),
             &mut body,
         ),
@@ -804,31 +794,64 @@ mod shared {
 mod tests {
     use super::*;
 
-    /// A unit of 128 takes two turns over 1024 values read 4 at a time.
-    #[test]
-    fn a_unit_takes_its_share_of_the_lines() {
-        assert_eq!(Prefetch::turns(1024, 128, 4), 2);
+    fn ring(in_flight: usize, slot_count: usize) -> RingShape {
+        RingShape {
+            in_flight,
+            slot_count,
+            held: true,
+        }
     }
 
-    /// A count of units the walk does not know deals no turns.
+    /// Two in flight over two slots: the region fetched is the one stored, into the slot the
+    /// lap does not read.
     #[test]
-    #[should_panic(expected = "known count of units")]
-    fn turns_need_a_known_count_of_units() {
-        Prefetch::turns(1024, 0, 4);
+    fn two_in_flight_store_what_they_fetch_into_the_other_slot() {
+        let ring = ring(2, 2);
+        assert_eq!(HeldStep::lap(ring), 2);
+        for j in 0..2 {
+            let step = HeldStep::of(j, ring);
+            assert_eq!((step.fetched, step.stored), (0, 0));
+            assert_eq!(step.fetched_slot, step.stored_slot);
+            assert_ne!(step.stored_slot, step.read_slot);
+        }
     }
 
-    /// A straight fill holds its loads whole; a decoding fill holds their words and a scale word
-    /// per landed line.
+    /// Three in flight over two slots hold two buffers: each region stores the buffer the region
+    /// before it fetched into, never the one it fetches into.
     #[test]
-    fn a_fill_holds_its_loads_in_registers() {
-        assert_eq!(Prefetch::straight_registers(2, 8, 16), 8);
-        assert_eq!(Prefetch::decoded_registers(2, 8, 4, 4), 2 * (1 + 2));
+    fn three_in_flight_store_the_buffer_fetched_a_region_earlier() {
+        let ring = ring(3, 2);
+        let lap = HeldStep::lap(ring);
+        assert_eq!(lap, 2);
+        for j in 0..lap {
+            let step = HeldStep::of(j, ring);
+            assert_ne!(step.fetched, step.stored);
+            let before = HeldStep::of((j + lap - 1) % lap, ring);
+            assert_eq!(before.fetched, step.stored);
+        }
     }
 
-    /// A prefetch is accepted up to its register budget, and refused past it.
+    /// A lap brings every buffer and slot round whole: four in flight over two slots run six
+    /// regions a lap.
     #[test]
-    fn a_prefetch_fits_up_to_its_budget() {
-        assert!(Prefetch::fits_registers(MOST_FETCHED_REGISTERS));
-        assert!(!Prefetch::fits_registers(MOST_FETCHED_REGISTERS + 1));
+    fn a_lap_brings_every_buffer_and_slot_round() {
+        assert_eq!(HeldStep::lap(ring(4, 2)), 6);
+        assert_eq!(HeldStep::lap(ring(4, 1)), 3);
+        assert_eq!(HeldStep::lap(ring(2, 1)), 1);
+    }
+
+    /// A stage is stored into the slot it was fetched for, `in_flight - 2` regions later.
+    #[test]
+    fn a_stage_lands_in_the_slot_it_was_fetched_for() {
+        for (in_flight, slots) in [(2, 1), (2, 2), (3, 1), (3, 2), (4, 2)] {
+            let ring = ring(in_flight, slots);
+            let lap = HeldStep::lap(ring);
+            for j in 0..lap {
+                let fetch = HeldStep::of(j, ring);
+                let store = HeldStep::of((j + in_flight - 2) % lap, ring);
+                assert_eq!(fetch.fetched_slot, store.stored_slot, "{ring:?} {j}");
+                assert_eq!(fetch.fetched, store.stored, "{ring:?} {j}");
+            }
+        }
     }
 }

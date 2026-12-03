@@ -59,9 +59,17 @@ pub struct EventProfiler<A: EventApi> {
 
 /// A window that has opened and not yet closed.
 struct Open<A: EventApi> {
+    /// Where the window runs from: where it opened, until the launch it waits for moves it there.
     start: Mark<A>,
-    /// The stream whose next launch records `start`, until one does.
-    waits_for_launch: Option<A::Stream>,
+    /// The launch the window waits for, until one comes.
+    launch: Option<LaunchStart<A>>,
+}
+
+/// The start a window takes at the next kernel launched on a stream.
+struct LaunchStart<A: EventApi> {
+    stream: A::Stream,
+    /// Recorded by that launch, and the window's start from then on.
+    mark: Mark<A>,
 }
 
 /// A point on one of the device's streams, which a [`span`](EventProfiler::span) runs from or to.
@@ -160,7 +168,7 @@ impl<A: EventApi> EventProfiler<A> {
 
         Ok(self.opened(Open {
             start,
-            waits_for_launch: None,
+            launch: None,
         }))
     }
 
@@ -172,18 +180,28 @@ impl<A: EventApi> EventProfiler<A> {
     /// window opened before the preparation charges it to the kernel: a launch
     /// timed alone on an idle device read its own host latency as device time.
     /// The backend records the start right before it launches
-    /// ([`launching`](Self::launching)); a window closed with no launch in it
-    /// records its start as it closes, and reads empty.
+    /// ([`launching`](Self::launching)). A window closed with no launch in it
+    /// runs from where it opened, as one [`start`](Self::start) opens does:
+    /// work that launches no kernel is measured rather than read as free.
     ///
     /// # Errors
     ///
-    /// [`ServerError`] when the device refuses an event. No window is opened.
+    /// [`ServerError`] when the device refuses an event or the stream will not
+    /// record one. No window is opened.
     pub fn start_at_launch(&mut self, stream: A::Stream) -> Result<ProfilingToken, ServerError> {
         let start = self.mark()?;
+        start.record(stream)?;
+        let at_launch = Mark {
+            event: Arc::new(self.pool.acquire()?),
+            anchor: start.anchor.clone(),
+        };
 
         Ok(self.opened(Open {
             start,
-            waits_for_launch: Some(stream),
+            launch: Some(LaunchStart {
+                stream,
+                mark: at_launch,
+            }),
         }))
     }
 
@@ -194,12 +212,12 @@ impl<A: EventApi> EventProfiler<A> {
     pub fn launching(&mut self, stream: A::Stream) {
         for state in self.open.values_mut() {
             let Ok(open) = state else { continue };
-            if open.waits_for_launch != Some(stream) {
+            let Some(launch) = open.launch.take_if(|launch| launch.stream == stream) else {
                 continue;
-            }
-            open.waits_for_launch = None;
-            if let Err(err) = open.start.record(stream) {
-                *state = Err(profile_error(err));
+            };
+            match launch.mark.record(stream) {
+                Ok(()) => open.start = launch.mark,
+                Err(err) => *state = Err(profile_error(err)),
             }
         }
     }
@@ -235,10 +253,7 @@ impl<A: EventApi> EventProfiler<A> {
         stream: A::Stream,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
-        let Open {
-            start,
-            waits_for_launch,
-        } = match self.open.remove(&token) {
+        let Open { start, .. } = match self.open.remove(&token) {
             Some(state) => state?,
             None => {
                 return Err(ProfileError::NotRegistered {
@@ -246,11 +261,6 @@ impl<A: EventApi> EventProfiler<A> {
                 });
             }
         };
-        if waits_for_launch.is_some() {
-            // No launch came: the window is empty, and starts where it ends.
-            start.record(stream).map_err(profile_error)?;
-        }
-
         // Under the start's anchor: refreshing one here waits on the device before the end is
         // recorded, and an idle device charges that wait to the window.
         let end = Mark {
@@ -524,5 +534,42 @@ mod tests {
         recorded_at(&reached, compute, 9);
 
         assert_eq!(read(EventProfiler::span(&reached, &end)), Duration::ZERO);
+    }
+
+    /// A window opened at launch on `stream` at `opened_at`, with a kernel launched on
+    /// `launched_on` at `launched_at`, closed at `closed_at`.
+    fn window_at_launch(
+        stream: u8,
+        opened_at: u64,
+        (launched_on, launched_at): (u8, u64),
+        closed_at: u64,
+    ) -> Duration {
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = opened_at;
+        let token = profiler.start_at_launch(stream).unwrap();
+        CLOCK.lock()[launched_on as usize] = launched_at;
+        profiler.launching(launched_on);
+        CLOCK.lock()[stream as usize] = closed_at;
+        read(profiler.stop(stream, token).unwrap())
+    }
+
+    #[test]
+    fn a_window_at_launch_runs_from_the_launch() {
+        let stream = 5;
+
+        assert_eq!(
+            window_at_launch(stream, 2, (stream, 10), 15),
+            Duration::from_micros(5)
+        );
+    }
+
+    #[test]
+    fn a_window_at_launch_with_no_launch_on_its_stream_runs_from_where_it_opened() {
+        let (stream, other) = (6, 7);
+
+        assert_eq!(
+            window_at_launch(stream, 2, (other, 10), 15),
+            Duration::from_micros(13)
+        );
     }
 }
