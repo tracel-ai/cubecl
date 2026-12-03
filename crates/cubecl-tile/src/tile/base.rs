@@ -1487,6 +1487,13 @@ impl Tile {
         scales::with_operand_scales(self, lhs, rhs)
     }
 
+    /// Refuses, as the kernel expands, a contraction of `lhs · rhs` into this sum where it takes
+    /// none of the scales their fills or reads leave to the sum ([`ScaleSplit`]): such a scale
+    /// would be lost.
+    pub(crate) fn refuse_scales_the_sum_drops(&self, lhs: &Tile, rhs: &Tile) {
+        scales::refuse_scales_the_sum_drops(self, lhs, rhs)
+    }
+
     /// These values under the levels of their scales `split` keeps for their decode alone.
     pub(crate) fn with_kept_scales(&self, #[comptime] split: ScaleSplit) -> Tile {
         scales::with_kept_scales(self, split)

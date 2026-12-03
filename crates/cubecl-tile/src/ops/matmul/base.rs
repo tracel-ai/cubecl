@@ -170,6 +170,7 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
 fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    this.refuse_scales_the_sum_drops(lhs, rhs);
     let reversed = factors_reversed(&*this, lhs, rhs);
     if reversed {
         mma_in_order(this, rhs, lhs)

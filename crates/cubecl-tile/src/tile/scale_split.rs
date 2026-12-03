@@ -112,6 +112,16 @@ impl ScaleSplit {
         }
     }
 
+    /// Whether the sum takes anything of an operand whose scales are `levels` under this split:
+    /// a level, or part of the lift.
+    pub fn sends_to_sum(&self, levels: &[ScaleLevel]) -> bool {
+        self.sum_lift_log2 != 0
+            || levels
+                .iter()
+                .enumerate()
+                .any(|(index, level)| !self.keeps(index, level))
+    }
+
     /// Whether the decode keeps the `index`-th level, innermost first, which is `level`.
     pub fn keeps(&self, index: usize, level: &ScaleLevel) -> bool {
         index < self.kept_level_count || (self.folds_whole_levels && level.whole)
@@ -337,6 +347,37 @@ mod tests {
         let split = ScaleSplit::of(&levels, None, None, ProductsRead::Decoded, &stated());
         assert_eq!(split.kept_level_count, 2);
         assert!(split.keeps(0, &levels[0]) && !split.keeps(2, &levels[2]));
+    }
+
+    /// Narrow sends the global and part of the lift; a whole split and a fold send nothing.
+    #[test]
+    fn sends_to_sum_names_what_the_sum_must_take() {
+        let levels = [block(ScaleDtype::UE4M3), global()];
+        let narrow = ScaleSplit::of(
+            &levels,
+            Some(nvfp4(true)),
+            Some(F16),
+            ProductsRead::Decoded,
+            &hidden(),
+        );
+        assert!(narrow.sends_to_sum(&levels));
+        let folded = ScaleSplit::of(
+            &levels,
+            Some(nvfp4(false)),
+            Some(F16),
+            ProductsRead::Decoded,
+            &hidden(),
+        );
+        assert!(!folded.sends_to_sum(&levels));
+        let stated = ScaleSplit::of(
+            &levels,
+            Some(nvfp4(false)),
+            Some(F16),
+            ProductsRead::Decoded,
+            &stated(),
+        );
+        assert!(stated.sends_to_sum(&levels));
+        assert!(!ScaleSplit::whole(levels.len(), ProductsRead::Decoded).sends_to_sum(&levels));
     }
 
     #[test]

@@ -30,6 +30,12 @@ pub struct FactorExpand {
     /// The element a stage holds the values in once its fill decodes them under these scales,
     /// where the reader stated it ([`Tile::decoded_into`](crate::Tile::decoded_into)).
     decoded_into: Option<ElemType>,
+    /// Whether these are a stage's, whose fill leaves part of the scales of the values it decodes
+    /// to the sum the stage is contracted into ([`ScaleSplit`]).
+    owes_sum: bool,
+    /// Whether these are a sum's, opened taking the part of its operands' scales their splits
+    /// leave it ([`Tile::with_operand_scales`](crate::Tile::with_operand_scales)).
+    takes_operand_splits: bool,
 }
 
 #[cube]
@@ -232,6 +238,33 @@ impl FactorExpand {
     /// stated it ([`Tile::decoded_into`](crate::Tile::decoded_into)).
     pub fn decoded_element(&self) -> Option<ElemType> {
         self.decoded_into
+    }
+
+    /// This factor, a stage's whose fill leaves part of its values' scales to the sum.
+    pub fn owing_sum(self) -> Self {
+        FactorExpand {
+            owes_sum: true,
+            ..self
+        }
+    }
+
+    /// Whether a stage's fill leaves part of its values' scales to the sum ([`owing_sum`](Self::owing_sum)).
+    pub fn owes_sum(&self) -> bool {
+        self.owes_sum
+    }
+
+    /// This factor, a sum's that takes its operands' sum-side scales.
+    pub fn taking_operand_splits(self) -> Self {
+        FactorExpand {
+            takes_operand_splits: true,
+            ..self
+        }
+    }
+
+    /// Whether a sum takes its operands' sum-side scales
+    /// ([`taking_operand_splits`](Self::taking_operand_splits)).
+    pub fn takes_operand_splits(&self) -> bool {
+        self.takes_operand_splits
     }
 
     /// This factor, its scales kept beside the values by a stage.

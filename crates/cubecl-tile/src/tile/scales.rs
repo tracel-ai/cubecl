@@ -236,6 +236,8 @@ pub fn with_operand_scales(sum: &Tile, lhs: &Tile, rhs: &Tile) -> Tile {
             let lift = Procedural::__expand_power_of_two_tile(scope, lift_log2);
             out = mul::expand(scope, &out, &lift);
         }
+        let taking = out.carried_scales().clone().taking_operand_splits();
+        *out.carried_scales_mut() = taking;
         out
     })
 }
@@ -399,8 +401,56 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
         if operand.__expand_scales_beside_method(scope) {
             *stage.carried_scales_mut() = operand.carried_scales().staged(scope, &spec);
         }
+        // A fill that decodes the operand under a split sending part of its scales to the sum
+        // marks the stage, which a contraction into a sum that takes none refuses.
+        let packing = stage.__expand_packing_method(scope);
+        if operand.__expand_decodes_into_method(scope, packing)
+            && stage_fill_owes_sum(operand, scope, stage.element())
+        {
+            let owing = stage.carried_scales().clone().owing_sum();
+            *stage.carried_scales_mut() = owing;
+        }
         stage
     })
+}
+
+/// Whether a stage fill decoding `operand` into `element` leaves part of its scales to the sum,
+/// as [`Tile::dequantize_stage_from`] splits them.
+fn stage_fill_owes_sum(operand: &TileExpand, scope: &Scope, element: ElemType) -> bool {
+    let levels = operand.carried_scales().scale_levels(scope);
+    split_of(operand, scope, Some(element), ProductsRead::Decoded).sends_to_sum(&levels)
+}
+
+/// [`Tile::refuse_scales_the_sum_drops`].
+#[cube]
+pub fn refuse_scales_the_sum_drops(this: &Tile, lhs: &Tile, rhs: &Tile) {
+    intrinsic!(|scope| {
+        let takes = this.carried_scales().takes_operand_splits();
+        // A sum in memory reads its operands under every level ([`Tile::reader`]); a sum its
+        // planes hold reads them under the split.
+        let reads_split = !matches!(this.kind(), TileKindExpand::Memory(_));
+        for (operand, other) in [(lhs, rhs), (rhs, lhs)] {
+            let read_split = reads_split
+                && opened_split(operand, scope, other).is_some_and(|split| {
+                    split.sends_to_sum(&operand.carried_scales().scale_levels(scope))
+                });
+            check_sum_takes_owed_scales(takes, operand.carried_scales().owes_sum() || read_split);
+        }
+    })
+}
+
+/// Refuses a contraction into a sum that takes no operand's sum-side scales (`takes`) of an
+/// operand whose decode or read leaves part of its scales to the sum (`owes`).
+pub(crate) fn check_sum_takes_owed_scales(takes: bool, owes: bool) {
+    assert!(
+        takes || !owes,
+        "Tile::mma: the sum should take every scale its operands' decode leaves to it, and this \
+         sum, opened by `stage_accumulator`, `placed_accumulator` or `held_factor_accumulator`, \
+         or a window in memory, takes none, while an operand's fill or read leaves it a level \
+         one value over the operand or part of its lift ([`ScaleSplit`]); open the sum with \
+         `accumulator` or `rescaled_accumulator`, or bind the operand's outer scale on the sum \
+         itself"
+    );
 }
 
 /// [`Tile::fill_scales_from`].
@@ -738,4 +788,29 @@ fn packed_value_in_line<S: Numeric>(
     };
     let shifted = word >> ((position % per_word) * bits);
     unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_sum_takes_owed_scales;
+
+    /// A sum opened taking its operands' sum-side scales takes what a fill leaves it.
+    #[test]
+    fn a_sum_taking_operand_splits_takes_an_owing_operand() {
+        check_sum_takes_owed_scales(true, true);
+    }
+
+    /// A sum taking none contracts an operand whose decode keeps every level.
+    #[test]
+    fn a_sum_taking_none_takes_an_operand_owing_nothing() {
+        check_sum_takes_owed_scales(false, false);
+    }
+
+    /// A stage accumulator, or a window in memory, refuses an operand whose fill or read leaves
+    /// it a scale it would lose.
+    #[test]
+    #[should_panic(expected = "the sum should take every scale")]
+    fn a_sum_taking_none_refuses_an_owing_operand() {
+        check_sum_takes_owed_scales(false, true);
+    }
 }
