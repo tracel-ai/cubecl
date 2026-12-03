@@ -263,7 +263,7 @@ impl AsMutExpand for CellScalesExpand {
 #[cfg(test)]
 mod tests {
     use cubecl::frontend::IntoExpand;
-    use cubecl::ir::Scope;
+    use cubecl::ir::{ConstantValue, Scope};
 
     use super::*;
     use crate::test_scope::test_scope;
@@ -298,6 +298,36 @@ mod tests {
             cells.__expand_push_method(scope, cell(scope, place));
         }
         cells
+    }
+
+    /// The part of a decoded operand's lift a split leaves the sum is a procedural scale: the
+    /// drain reads it at every cell as its value, `2^7` for NVFP4 into `f16`.
+    #[test]
+    fn a_procedural_scale_reads_as_its_value_at_a_cell() {
+        let scope = test_scope();
+        let sum = Space::new(&[(ROW, 4), (COL, 8)]);
+        let lift = Procedural::__expand_power_of_two_tile(&scope, 7);
+        let value = scale_of_cell::expand(
+            &scope,
+            &lift,
+            1u32.into_expand(&scope),
+            2u32.into_expand(&scope),
+            &sum,
+            MatrixDimensions::trailing(&sum),
+        );
+        assert_eq!(value.expand.as_const(), Some(ConstantValue::Float(128.0)));
+    }
+
+    /// A sum opened carrying the lift tile reads its scales for its cells, as the drain does.
+    #[test]
+    fn a_sum_carrying_a_procedural_scale_reads_its_cells_scales() {
+        let scope = test_scope();
+        let sum = Space::new(&[(ROW, 4), (COL, 8)]);
+        let values = Tile::__expand_shared::<f32>(&scope, sum.clone(), StageStorage::STRIDED);
+        let lift = Procedural::__expand_power_of_two_tile(&scope, 7);
+        let scaled = values.__expand_mul_method(&scope, &lift);
+        let dimensions = MatrixDimensions::trailing(&sum);
+        CellScalesExpand::new(&scope, scaled.carried_scales(), sum, dimensions);
     }
 
     #[test]

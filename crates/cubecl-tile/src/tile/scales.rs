@@ -571,14 +571,14 @@ pub fn refuse_codebook(this: &TileExpand, site: &str) {
 
 #[cube]
 pub fn scale_at<S: Numeric>(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> S {
+    let space = comptime!(this.placement().space.clone());
     match &this.kind() {
         TileKind::Lines(lines) => lines.read::<S>(coords),
         TileKind::Memory(_) => value_in_line::<S>(this, coords, guard),
-        TileKind::PlaneTile(_)
-        | TileKind::PlanePartition(_)
-        | TileKind::TmaGmem(_)
-        | TileKind::Procedural(_) => {
-            panic!("Tile::scale_at: a scale is read from memory or from the plane's units")
+        // A recipe's scale is its value at the coordinates, as the lift a split leaves the sum is.
+        TileKind::Procedural(recipe) => recipe.evaluate::<S>(coords, &space),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::TmaGmem(_) => {
+            panic!("Tile::scale_at: a scale is read from memory, a plane's units or a recipe")
         }
     }
 }

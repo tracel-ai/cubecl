@@ -855,3 +855,67 @@ fn fp8_format(scope: &Scope, scale: &TileExpand) -> Option<Fp8Format> {
         Packing::Words { .. } => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cubecl::frontend::IntoExpand;
+    use cubecl::ir::{ConstantValue, Scope};
+
+    use super::*;
+    use crate::test_scope::test_scope;
+
+    const ROW: Dimension = Dimension(0);
+    const COL: Dimension = Dimension(1);
+
+    fn sum() -> Space {
+        Space::new(&[(ROW, 4), (COL, 8)])
+    }
+
+    /// A sum over [`sum`] carrying the lift tile `2^7` a split leaves it, outside `inner` where
+    /// one is given.
+    fn lifted_sum(scope: &Scope, inner: Option<&[(Dimension, usize)]>) -> TileExpand {
+        let mut values = Tile::__expand_shared::<f32>(scope, sum(), StageStorage::STRIDED);
+        if let Some(inner) = inner {
+            let scale =
+                Tile::__expand_shared::<f32>(scope, Space::new(inner), StageStorage::STRIDED);
+            values = values.__expand_mul_method(scope, &scale);
+        }
+        let lift = Procedural::__expand_power_of_two_tile(scope, 7);
+        values.__expand_mul_method(scope, &lift)
+    }
+
+    /// `whole` multiplies from one, which the expansion does not fold: it reads the lift
+    /// without refusing it.
+    #[test]
+    fn whole_reads_a_procedural_scale() {
+        let scope = test_scope();
+        let factor = lifted_sum(&scope, None).carried_scales().clone();
+
+        factor.product_of_wholes(&scope);
+    }
+
+    #[test]
+    fn at_coords_reads_a_procedural_scale_as_its_value() {
+        let scope = test_scope();
+        let factor = lifted_sum(&scope, None).carried_scales().clone();
+        let mut coords = Coords::<u32>::__expand_new(&scope);
+        coords.__expand_push_method(&scope, 1u32.into_expand(&scope));
+        coords.__expand_push_method(&scope, 2u32.into_expand(&scope));
+
+        let value = factor.product_at(&scope, &coords, &sum(), Guard::Checked);
+
+        assert_eq!(value.expand.as_const(), Some(ConstantValue::Float(128.0)));
+    }
+
+    /// `coarse` multiplies from one, which the expansion does not fold: it reads the lift
+    /// outside the innermost scale without refusing it.
+    #[test]
+    fn coarse_reads_a_procedural_outer_scale() {
+        let scope = test_scope();
+        let factor = lifted_sum(&scope, Some(&[(COL, 8)]))
+            .carried_scales()
+            .clone();
+
+        factor.coarse(&scope);
+    }
+}
