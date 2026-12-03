@@ -135,7 +135,7 @@ impl Compiler for CudaCompiler {
                     ptx_version: options.ptx_version,
                     // Same flag the C++ backend reads, and it has to be: the server pushes the
                     // launch parameters from it, so both halves have to agree on the shape.
-                    grid_constants: options.cpp.supports_features.grid_constants,
+                    grid_constants: options.cpp.supports_features.info_by_value,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {
