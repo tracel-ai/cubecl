@@ -1,11 +1,15 @@
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::CopyLayout;
 use cubecl_server::server::IoError;
-use cubecl_server::storage::{StorageAllocator, StorageHandle, StorageId, StorageUtilization};
+use cubecl_server::storage::{
+    HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 
 /// A slice of a Metal buffer: what a storage handle resolves to.
 ///
@@ -82,6 +86,8 @@ pub struct MetalStorage {
     buffers: HashMap<StorageId, Retained<ProtocolObject<dyn MTLBuffer>>>,
     /// The bytes `buffers` holds.
     allocated: u64,
+    /// Host memory wrapped in place, which the device does not hold.
+    imports: HashMap<StorageId, Retained<ProtocolObject<dyn MTLBuffer>>>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
 }
 
@@ -93,6 +99,7 @@ impl MetalStorage {
         Self {
             buffers: HashMap::new(),
             allocated: 0,
+            imports: HashMap::new(),
             device,
         }
     }
@@ -105,6 +112,7 @@ impl StorageAllocator for MetalStorage {
         let buffer = self
             .buffers
             .get(&handle.id)
+            .or_else(|| self.imports.get(&handle.id))
             .expect("the handle should name a live allocation of this storage");
         MetalResource {
             buffer: buffer.clone(),
@@ -141,10 +149,46 @@ impl StorageAllocator for MetalStorage {
         ))
     }
 
+    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+        let memory = host.memory().clone();
+        let start = memory.as_ptr().wrapping_add(host.offset() as usize);
+        let length = host.len() as usize;
+        // Metal releases the block once it frees the buffer, and a command buffer that binds the
+        // buffer keeps it until that work completes, so the memory outlives every read of it.
+        let deallocator = block2::RcBlock::new(move |_: NonNull<c_void>, _: usize| {
+            let _ = &memory;
+        });
+        // SAFETY: `HostRange` guarantees the range is page aligned and written by no other
+        // owner, and the block keeps it alive as long as the buffer.
+        let buffer = unsafe {
+            (*self.device).newBufferWithBytesNoCopy_length_options_deallocator(
+                NonNull::new_unchecked(start as *mut c_void),
+                length,
+                MTLResourceOptions::StorageModeShared,
+                Some(&deallocator),
+            )
+        }
+        .ok_or_else(|| IoError::HostMemoryRefused {
+            reason: format!("Metal refused to wrap {length} bytes of host memory").into(),
+            backtrace: BackTrace::capture(),
+        })?;
+
+        let id = StorageId::new();
+        self.imports.insert(id, buffer);
+        Ok(StorageHandle::new(
+            id,
+            StorageUtilization {
+                offset_bytes: 0,
+                size_bytes: length as u64,
+            },
+        ))
+    }
+
     fn deallocate(&mut self, id: StorageId) {
         if let Some(buffer) = self.buffers.remove(&id) {
             self.allocated -= buffer.length() as u64;
         }
+        self.imports.remove(&id);
     }
 
     fn flush(&mut self) {
