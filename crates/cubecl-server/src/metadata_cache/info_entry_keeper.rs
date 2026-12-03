@@ -383,7 +383,10 @@ mod tests {
         for _ in 0..8 {
             pass(&mut keeper, 0..40);
         }
-        assert!(keeper.grower.capacity_count() > 4, "the cycle grew the cache");
+        assert!(
+            keeper.grower.capacity_count() > 4,
+            "the cycle grew the cache"
+        );
         let pinned: Vec<u64> = (100..110).collect();
         capture(&mut keeper, &pinned);
 
