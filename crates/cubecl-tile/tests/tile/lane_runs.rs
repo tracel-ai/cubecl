@@ -3,7 +3,8 @@
 //! served loads, and the contraction issues one instruction after another into the accumulator.
 //!
 //! Two operands a decode reads that way: a plain 16-bit one, and `e2m1` codes under one level of
-//! `e4m3` block scales, decoded and scaled in registers where the instruction reads them. The
+//! block scales, `e4m3` (NVFP4) or `ue8m0` (MXFP4), decoded and scaled in registers where the
+//! instruction reads them; a per-tensor scale above them is the sum's. The
 //! kernel names neither: the leaf's depth is the whole statement. Out of a stage in shared memory
 //! the same fragment loads a step at a time instead, each step in the instruction's own order.
 //!
@@ -43,7 +44,7 @@ const KI: Dimension = Dimension(4);
 const WINDOW: usize = 128;
 /// Values one scale covers along `k`: NVFP4's block.
 const BLOCK: usize = 16;
-/// `e4m3` scales one word of them holds.
+/// Byte scales one word of them holds.
 const SCALES_PER_WORD: usize = 4;
 
 /// What the kernel reads out of a stage in shared memory rather than straight from its tensor.
@@ -78,11 +79,22 @@ enum First {
     Weight,
 }
 
+/// Who multiplies the sum by the scales `b` carries above its block scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outer {
+    /// The kernel: it takes them out of `b` (`Tile::factor`) and multiplies the drained sum by
+    /// them, so the fragments read `b` under its block scales alone.
+    Factored,
+    /// The accumulator: opened over `b` with every level, it takes the levels its lane runs or
+    /// steps leave it, with the part of the codes' lift their decode leaves.
+    LeftToSum,
+}
+
 /// `c = a · b`, a leaf of `WINDOW` along `k` at a time, through the manual-mma instruction the
 /// accumulator picks for an operand decoded as it loads, `b`
 /// dequantized at `decoded` into the fragments it meets. An operand under block scales carries
-/// them; a per-tensor scale above them leaves `b` for the sum (`Tile::factor`). Each operand read
-/// straight, or out of a stage in shared memory as `staged` says.
+/// them; a per-tensor scale above them is taken out by the kernel or left to the sum as `outer`
+/// says. Each operand read straight, or out of a stage in shared memory as `staged` says.
 #[cube(launch)]
 fn lane_run_matmul(
     a: &TileTensor<'_>,
@@ -93,10 +105,16 @@ fn lane_run_matmul(
     #[comptime] staged: Staged,
     #[comptime] decoded: ElemType,
     #[comptime] first: First,
+    #[comptime] outer: Outer,
 ) {
     let a = a.tile(&space);
     let mut c = c.tile_mut(&space);
-    let (b, b_global) = b.tile(&space).factor();
+    let b_whole = b.tile(&space);
+    let (b_inner, b_global) = b_whole.factor();
+    let b = match outer {
+        Outer::Factored => b_inner,
+        Outer::LeftToSum => b_whole,
+    };
     // `b` decodes as its fragments load, so the accumulator picks the manual mma, which decodes in
     // its registers.
     let acc = match first {
@@ -154,7 +172,10 @@ fn lane_run_matmul(
             });
         }
     }
-    c.dequantize_from(&acc.mul(&b_global));
+    match outer {
+        Outer::Factored => c.dequantize_from(&acc.mul(&b_global)),
+        Outer::LeftToSum => c.dequantize_from(&acc),
+    }
 }
 
 /// The `m × n` of the 16-bit, 16-deep instruction the device lays lane runs out on, as its
@@ -215,11 +236,24 @@ fn assert_product(
     want: impl Fn(usize, usize) -> f32,
     what: &str,
 ) {
+    assert_product_near(got, rows, n, want, |_| 1.0, what)
+}
+
+/// [`assert_product`], each column's error measured against its own `magnitude` where the value
+/// is smaller: a column under scales far from one is held to its own scale, not to one.
+fn assert_product_near(
+    got: &HostData,
+    rows: usize,
+    n: usize,
+    want: impl Fn(usize, usize) -> f32,
+    magnitude: impl Fn(usize) -> f32,
+    what: &str,
+) {
     for i in 0..rows {
         for j in 0..n {
             let (have, want) = (got.get_f32(&[i, j]), want(i, j));
             assert!(
-                (have - want).abs() <= 1e-3 * want.abs().max(1.0),
+                (have - want).abs() <= 1e-3 * want.abs().max(magnitude(j)),
                 "{what}, element ({i}, {j}): got {have}, want {want}"
             );
         }
@@ -286,6 +320,7 @@ fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
         Staged::Nothing,
         f16::elem_type_native(),
         first,
+        Outer::Factored,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -307,12 +342,74 @@ fn fragment_edges(client: &cubecl::client::Client, first: First) -> (usize, usiz
     }
 }
 
-/// `a · (b ⊗ s)` with `b` NVFP4: `e2m1` codes eight to a word along `k`, `e4m3` scales four to a
-/// word, one every sixteen codes. `k` is spelled as the two digits a block makes of it,
-/// `(KB, KI)`, so the scales are the operand omitting `KI`. [`Nvfp4::new`] is one window read
-/// straight by one column of fragments; each setter names what a case varies.
+/// The block scales an FP4 weight's codes carry, one a block of `k`: NVFP4's or MXFP4's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BlockScales {
+    /// NVFP4: `e4m3` scales, one every sixteen codes.
+    Ue4m3,
+    /// MXFP4: `ue8m0` scales, one every thirty-two codes, each a power of two.
+    Ue8m0,
+}
+
+impl BlockScales {
+    /// Values one scale covers along `k`.
+    fn block(self) -> usize {
+        match self {
+            BlockScales::Ue4m3 => BLOCK,
+            BlockScales::Ue8m0 => 2 * BLOCK,
+        }
+    }
+
+    /// The format the scale bytes are stored in.
+    fn format(self) -> Fp8Format {
+        match self {
+            BlockScales::Ue4m3 => Fp8Format::E4M3,
+            BlockScales::Ue8m0 => Fp8Format::UE8M0,
+        }
+    }
+
+    /// The scale of block `block` of column `column`, exact in its format. NVFP4's is a power of
+    /// two times one of `e4m3`'s mantissas; MXFP4's is far from one, near `2^-20` in even columns
+    /// and near `2^12` in odd ones, where a 16-bit multiply would leave the range it is exact in.
+    fn value(self, column: usize, block: usize, blocks: usize) -> f32 {
+        match self {
+            BlockScales::Ue4m3 => {
+                let i = column * blocks + block;
+                (1 + i % 8) as f32 * 2f32.powi((i % 5) as i32 - 3)
+            }
+            BlockScales::Ue8m0 => 2f32.powi(self.column_log2(column) - (block % 3) as i32),
+        }
+    }
+
+    /// The magnitude of a column's scales, which the product's error is measured against.
+    fn magnitude(self, column: usize) -> f32 {
+        match self {
+            BlockScales::Ue4m3 => 1.0,
+            BlockScales::Ue8m0 => 2f32.powi(self.column_log2(column)),
+        }
+    }
+
+    fn column_log2(self, column: usize) -> i32 {
+        [-20, 12][column % 2]
+    }
+
+    /// `value`'s byte in the scales' format.
+    fn bits(self, value: f32) -> u8 {
+        match self {
+            BlockScales::Ue4m3 => e4m3::from_f32(value).to_bits(),
+            BlockScales::Ue8m0 => (value.log2().round() as i32 + 127) as u8,
+        }
+    }
+}
+
+/// `a · (b ⊗ s)` with `b` FP4: `e2m1` codes eight to a word along `k`, byte scales four to a word,
+/// one every block of codes. `k` is spelled as the two digits a block makes of it, `(KB, KI)`, so
+/// the scales are the operand omitting `KI`. [`Fp4::nvfp4`] and [`Fp4::mxfp4`] are one window
+/// read straight by one column of fragments; each setter names what a case varies.
 #[derive(Clone, Copy, Debug)]
-struct Nvfp4 {
+struct Fp4 {
+    /// The block scales and the block they cover.
+    scales: BlockScales,
     /// The product's rows; `None` is a whole fragment's. Fewer overhang the fragment, its units
     /// past the edge reading its last row again into accumulator rows the store drops.
     rows: Option<usize>,
@@ -329,6 +426,8 @@ struct Nvfp4 {
     staged: Staged,
     /// A per-tensor scale the weight carries above its block scales.
     global: Option<f32>,
+    /// Who multiplies the sum by the per-tensor scale.
+    outer: Outer,
     /// The factor handed over first: the weight first decodes its codes into the instruction's
     /// `A`, and its columns are the fragment's rows.
     first: First,
@@ -339,9 +438,10 @@ struct Nvfp4 {
     window: usize,
 }
 
-impl Nvfp4 {
-    fn new(k: usize) -> Self {
+impl Fp4 {
+    fn nvfp4(k: usize) -> Self {
         Self {
+            scales: BlockScales::Ue4m3,
             rows: None,
             k,
             width_a: 8,
@@ -349,9 +449,17 @@ impl Nvfp4 {
             columns: 1,
             staged: Staged::Nothing,
             global: None,
+            outer: Outer::Factored,
             first: First::Activation,
             weight_rows: None,
             window: WINDOW,
+        }
+    }
+
+    fn mxfp4(k: usize) -> Self {
+        Self {
+            scales: BlockScales::Ue8m0,
+            ..Self::nvfp4(k)
         }
     }
 
@@ -385,6 +493,16 @@ impl Nvfp4 {
         }
     }
 
+    /// The per-tensor scale `global`, left to the sum the accumulator opens over the weight
+    /// rather than taken out by the kernel.
+    fn global_left_to_sum(self, global: f32) -> Self {
+        Self {
+            global: Some(global),
+            outer: Outer::LeftToSum,
+            ..self
+        }
+    }
+
     fn weight_first(self) -> Self {
         Self {
             first: First::Weight,
@@ -402,7 +520,8 @@ impl Nvfp4 {
     /// Launch the product and compare every element with the reference. A staged weight's scales
     /// are words of four, which its stage keeps beside the codes.
     fn check(self) {
-        let Nvfp4 {
+        let Fp4 {
+            scales,
             rows,
             k,
             width_a,
@@ -410,10 +529,12 @@ impl Nvfp4 {
             columns,
             staged,
             global,
+            outer,
             first,
             weight_rows,
             window,
         } = self;
+        let block = scales.block();
         let client = cubecl::test_device().client();
         if skip_without_instruction(&client) {
             return;
@@ -425,15 +546,15 @@ impl Nvfp4 {
             .enforce();
             return;
         }
-        let blocks = k / BLOCK;
+        let blocks = k / block;
         let (fragment_rows, fragment_cols) = fragment_edges(&client, first);
         let rows = rows.unwrap_or(fragment_rows);
         let n = weight_rows.unwrap_or(fragment_cols * columns);
         let leaf = Levels::leaf(&[
             (M, fragment_rows),
             (N, fragment_cols),
-            (KB, window / BLOCK),
-            (KI, BLOCK),
+            (KB, window / block),
+            (KI, block),
         ])
         .walk_every(&[M]);
         // More than one column of fragments: a level below the walk steps them, `k` held whole.
@@ -444,7 +565,7 @@ impl Nvfp4 {
         let launcher = implied(
             &client,
             Partitioning::new(
-                Space::new(&[(M, rows), (N, n), (KB, blocks), (KI, BLOCK)]),
+                Space::new(&[(M, rows), (N, n), (KB, blocks), (KI, block)]),
                 leaf.walk_every(&[N, KB, KI]).build(),
             ),
             Form::Static,
@@ -454,9 +575,8 @@ impl Nvfp4 {
         let codes: Vec<u8> = (0..n * k)
             .map(|i| ((i * 5 + 3 * (i / k)) % 16) as u8)
             .collect();
-        // Scales exact in `e4m3`: a power of two times one of its mantissas.
         let scale_values: Vec<f32> = (0..n * blocks)
-            .map(|i| (1 + i % 8) as f32 * 2f32.powi((i % 5) as i32 - 3))
+            .map(|i| scales.value(i / blocks, i % blocks, blocks))
             .collect();
         let pack = |bytes: Vec<u8>, per_word: usize| -> Vec<u32> {
             let bits = 32 / per_word;
@@ -469,10 +589,7 @@ impl Nvfp4 {
                 })
                 .collect()
         };
-        let scale_bytes: Vec<u8> = scale_values
-            .iter()
-            .map(|&s| e4m3::from_f32(s).to_bits())
-            .collect();
+        let scale_bytes: Vec<u8> = scale_values.iter().map(|&s| scales.bits(s)).collect();
         let half: Vec<f16> = a.iter().map(|&v| f16::from_f32(v)).collect();
         let tensor = |bytes: Bytes, shape: Vec<usize>, dtype: ElemType| {
             TensorHandle::new_contiguous(shape, client.create(bytes), dtype).binding()
@@ -482,7 +599,7 @@ impl Nvfp4 {
                 &[rows, KB, KI],
                 &[
                     PhysicalAxisMap::of(rows),
-                    PhysicalAxisMap::disjoint(&[(KB, BLOCK), (KI, 1)]),
+                    PhysicalAxisMap::disjoint(&[(KB, block), (KI, 1)]),
                 ],
             )
         };
@@ -490,7 +607,7 @@ impl Nvfp4 {
             .arg(
                 tensor(
                     Bytes::from_elems(half),
-                    vec![rows, blocks, BLOCK],
+                    vec![rows, blocks, block],
                     f16::elem_type_native(),
                 ),
                 f16::elem_type_native(),
@@ -536,7 +653,7 @@ impl Nvfp4 {
                         PhysicalAxisMap::of(KB).over(SCALES_PER_WORD),
                     ],
                 ))
-                .words(Field::Fp8(Fp8Format::E4M3))
+                .words(Field::Fp8(scales.format()))
                 .build(),
             Staged::Nothing
             | Staged::Activation
@@ -547,7 +664,7 @@ impl Nvfp4 {
                     u32::elem_type_native(),
                 )
                 .dimensions(&[N, KB])
-                .packed(Field::Fp8(Fp8Format::E4M3))
+                .packed(Field::Fp8(scales.format()))
                 .vectorize(SCALES_PER_WORD)
                 .build(),
         }
@@ -597,23 +714,25 @@ impl Nvfp4 {
             staged,
             f16::elem_type_native(),
             first,
+            outer,
         );
         let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
         let decoded = |code: u8| e2m1::from_bits(code).to_f32();
-        assert_product(
+        assert_product_near(
             &got,
             rows,
             n,
             |i, j| {
                 (0..k)
                     .map(|l| {
-                        a[i * k + l] * decoded(codes[j * k + l]) * scale_values[(j * k + l) / BLOCK]
+                        a[i * k + l] * decoded(codes[j * k + l]) * scale_values[(j * k + l) / block]
                     })
                     .sum::<f32>()
                     * global.unwrap_or(1.0)
             },
+            |j| scales.magnitude(j),
             &format!(
-                "nvfp4, {rows} rows, k = {k}, a served {width_a} wide{}, codes {words} words a \
+                "{scales:?} fp4, {rows} rows, k = {k}, a served {width_a} wide{}, codes {words} words a \
                  load, {columns} column fragments{}, {first:?} first",
                 match staged {
                     Staged::Nothing => "",
@@ -629,7 +748,10 @@ impl Nvfp4 {
                 },
                 match global {
                     None => "",
-                    Some(_) => ", under a per-tensor scale",
+                    Some(_) => match outer {
+                        Outer::Factored => ", under a per-tensor scale the kernel takes out",
+                        Outer::LeftToSum => ", under a per-tensor scale left to the sum",
+                    },
                 }
             ),
         );
@@ -708,6 +830,7 @@ fn check_plain_split(k: usize, width: usize) {
         Staged::Nothing,
         f16::elem_type_native(),
         First::Activation,
+        Outer::Factored,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -744,52 +867,52 @@ fn a_walk_of_plain_windows_contracts_in_lane_runs() {
 /// line holds no more than one block, since a block is a digit of `k` of its own.
 #[test]
 fn an_nvfp4_window_contracts_in_lane_runs() {
-    Nvfp4::new(WINDOW).check();
+    Fp4::nvfp4(WINDOW).check();
 }
 
 /// Several NVFP4 windows, and codes read a word a load.
 #[test]
 fn a_walk_of_nvfp4_windows_contracts_in_lane_runs() {
-    Nvfp4::new(3 * WINDOW).check();
-    Nvfp4::new(WINDOW).width_a(4).words(1).check();
-    Nvfp4::new(2 * WINDOW).width_a(1).words(1).check();
+    Fp4::nvfp4(3 * WINDOW).check();
+    Fp4::nvfp4(WINDOW).width_a(4).words(1).check();
+    Fp4::nvfp4(2 * WINDOW).width_a(1).words(1).check();
 }
 
 /// Two and four fragments of columns on one plane, each contracting the one `a` the plane loads
 /// for all of them.
 #[test]
 fn column_fragments_share_one_lane_run_of_a() {
-    Nvfp4::new(2 * WINDOW).columns(2).check();
-    Nvfp4::new(WINDOW).columns(4).check();
+    Fp4::nvfp4(2 * WINDOW).columns(2).check();
+    Fp4::nvfp4(WINDOW).columns(4).check();
 }
 
 /// Fewer rows than a fragment's, one fragment and a grid of them: the units past the product's
 /// rows read its last row again, into accumulator rows that drain nowhere.
 #[test]
 fn a_product_of_fewer_rows_overhangs_its_fragments() {
-    Nvfp4::new(2 * WINDOW).rows(3).check();
-    Nvfp4::new(2 * WINDOW).rows(3).columns(2).check();
-    Nvfp4::new(WINDOW).rows(9).columns(4).check();
+    Fp4::nvfp4(2 * WINDOW).rows(3).check();
+    Fp4::nvfp4(2 * WINDOW).rows(3).columns(2).check();
+    Fp4::nvfp4(WINDOW).rows(9).columns(4).check();
 }
 
 /// The activation out of a stage in shared memory, which holds the product's rows alone: the
 /// units covering rows past them read its last row again rather than past the stage.
 #[test]
 fn a_staged_activation_of_fewer_rows_than_a_fragment_contracts_in_lane_runs() {
-    Nvfp4::new(2 * WINDOW)
+    Fp4::nvfp4(2 * WINDOW)
         .rows(1)
         .staged(Staged::Activation)
         .check();
-    Nvfp4::new(2 * WINDOW)
+    Fp4::nvfp4(2 * WINDOW)
         .rows(3)
         .columns(2)
         .staged(Staged::Activation)
         .check();
-    Nvfp4::new(WINDOW)
+    Fp4::nvfp4(WINDOW)
         .rows(9)
         .staged(Staged::Activation)
         .check();
-    Nvfp4::new(WINDOW).staged(Staged::Activation).check();
+    Fp4::nvfp4(WINDOW).staged(Staged::Activation).check();
 }
 
 /// **A weight staged as it is stored decodes at the kernel's element a step at a time.** Out of
@@ -797,9 +920,9 @@ fn a_staged_activation_of_fewer_rows_than_a_fragment_contracts_in_lane_runs() {
 /// instruction's own order, decoding its codes under their scale words as it loads.
 #[test]
 fn a_staged_nvfp4_weight_dequantizes_a_step_at_a_time() {
-    Nvfp4::new(WINDOW).staged(Staged::Both).check();
-    Nvfp4::new(3 * WINDOW).staged(Staged::Both).check();
-    Nvfp4::new(2 * WINDOW)
+    Fp4::nvfp4(WINDOW).staged(Staged::Both).check();
+    Fp4::nvfp4(3 * WINDOW).staged(Staged::Both).check();
+    Fp4::nvfp4(2 * WINDOW)
         .rows(3)
         .columns(2)
         .staged(Staged::Both)
@@ -811,12 +934,12 @@ fn a_staged_nvfp4_weight_dequantizes_a_step_at_a_time() {
 /// both in lane runs, as they would straight from the tensor.
 #[test]
 fn a_staged_nvfp4_weight_under_kept_byte_scales_contracts_in_lane_runs() {
-    Nvfp4::new(WINDOW).staged(Staged::BothKept).check();
-    Nvfp4::new(2 * WINDOW)
+    Fp4::nvfp4(WINDOW).staged(Staged::BothKept).check();
+    Fp4::nvfp4(2 * WINDOW)
         .columns(2)
         .staged(Staged::BothKept)
         .check();
-    Nvfp4::new(2 * WINDOW)
+    Fp4::nvfp4(2 * WINDOW)
         .rows(3)
         .columns(2)
         .staged(Staged::BothKept)
@@ -832,8 +955,8 @@ fn a_tiled_stage_of_an_nvfp4_weight_under_kept_byte_scales_contracts_in_lane_run
     let block = fragment_edges(&client, First::Activation);
     for chunks in [RowChunks::InOrder, RowChunks::Swizzled] {
         let staged = Staged::BothKeptTiled { chunks, block };
-        Nvfp4::new(WINDOW).staged(staged).check();
-        Nvfp4::new(2 * WINDOW).columns(2).staged(staged).check();
+        Fp4::nvfp4(WINDOW).staged(staged).check();
+        Fp4::nvfp4(2 * WINDOW).columns(2).staged(staged).check();
     }
 }
 
@@ -842,11 +965,67 @@ fn a_tiled_stage_of_an_nvfp4_weight_under_kept_byte_scales_contracts_in_lane_run
 /// `Tile::factor` and multiplies the sum once, the weight read straight or out of a stage.
 #[test]
 fn a_per_tensor_scale_above_lane_runs_scales_the_sum() {
-    Nvfp4::new(2 * WINDOW).global(0.375).check();
-    Nvfp4::new(WINDOW).rows(3).columns(2).global(1.5).check();
-    Nvfp4::new(WINDOW)
+    Fp4::nvfp4(2 * WINDOW).global(0.375).check();
+    Fp4::nvfp4(WINDOW).rows(3).columns(2).global(1.5).check();
+    Fp4::nvfp4(WINDOW)
         .staged(Staged::Both)
         .global(0.375)
+        .check();
+}
+
+/// **A per-tensor scale the kernel leaves on the weight is the sum's.** The accumulator opened
+/// over the weight under both levels takes the per-tensor scale, and the part of the codes' lift
+/// their decode leaves, while the lane runs decode the codes under their `e4m3` block scales
+/// alone: read straight, out of a stage that keeps the byte scales beside the codes, and with the
+/// weight handed over first.
+#[test]
+fn a_per_tensor_scale_left_on_an_nvfp4_weight_scales_the_sum_of_its_lane_runs() {
+    Fp4::nvfp4(2 * WINDOW).global_left_to_sum(0.37).check();
+    Fp4::nvfp4(WINDOW)
+        .rows(3)
+        .columns(2)
+        .global_left_to_sum(3.5)
+        .check();
+    Fp4::nvfp4(2 * WINDOW)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .global_left_to_sum(0.37)
+        .check();
+    Fp4::nvfp4(WINDOW)
+        .weight_first()
+        .global_left_to_sum(3.5)
+        .check();
+}
+
+/// **A per-tensor scale left on a weight staged as it is stored is the sum's.** Out of shared
+/// memory the weight's fragments decode a step at a time under their scale words alone, and the
+/// sum takes the per-tensor scale and the lift the decode leaves.
+#[test]
+fn a_per_tensor_scale_left_on_a_staged_nvfp4_weight_scales_the_sum_of_its_steps() {
+    Fp4::nvfp4(WINDOW)
+        .staged(Staged::Both)
+        .global_left_to_sum(0.37)
+        .check();
+    Fp4::nvfp4(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::Both)
+        .global_left_to_sum(3.5)
+        .check();
+}
+
+/// **MXFP4 codes under scales far from one contract exactly in lane runs.** Each code is
+/// multiplied by its `ue8m0` block scale, near `2^-20` in some columns and `2^12` in others, in
+/// `f32` and rounded once into the fragment's element, read straight, a word a load, and out of a
+/// stage that keeps the byte scales beside the codes.
+#[test]
+fn mxfp4_codes_under_scales_far_from_one_contract_in_lane_runs() {
+    Fp4::mxfp4(2 * WINDOW).columns(2).check();
+    Fp4::mxfp4(WINDOW).width_a(4).words(1).columns(2).check();
+    Fp4::mxfp4(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::BothKept)
         .check();
 }
 
@@ -966,13 +1145,13 @@ fn a_plain_weight_handed_first_contracts_in_lane_runs() {
 /// decode a step at a time, which reads a `B` alone and refuses it.
 #[test]
 fn an_nvfp4_weight_handed_first_decodes_into_the_left_operand() {
-    let weight = Nvfp4::new(2 * WINDOW).weight_first();
+    let weight = Fp4::nvfp4(2 * WINDOW).weight_first();
     weight.check();
-    Nvfp4::new(WINDOW).weight_first().columns(2).check();
+    Fp4::nvfp4(WINDOW).weight_first().columns(2).check();
     weight.rows(3).check();
     weight.staged(Staged::Activation).check();
     weight.columns(2).staged(Staged::BothKept).check();
-    Nvfp4::new(WINDOW).weight_first().global(0.375).check();
+    Fp4::nvfp4(WINDOW).weight_first().global(0.375).check();
 }
 
 /// A weight of fewer rows than its fragment's sixteen, handed over first: the units past them
@@ -980,13 +1159,13 @@ fn an_nvfp4_weight_handed_first_decodes_into_the_left_operand() {
 /// of stages under byte scales kept beside the codes.
 #[test]
 fn a_short_nvfp4_weight_handed_first_overhangs_the_left_operand() {
-    Nvfp4::new(2 * WINDOW).weight_first().weight_rows(5).check();
-    Nvfp4::new(WINDOW)
+    Fp4::nvfp4(2 * WINDOW).weight_first().weight_rows(5).check();
+    Fp4::nvfp4(WINDOW)
         .weight_first()
         .rows(1)
         .weight_rows(1)
         .check();
-    Nvfp4::new(2 * WINDOW)
+    Fp4::nvfp4(2 * WINDOW)
         .weight_first()
         .rows(3)
         .weight_rows(11)
