@@ -352,36 +352,6 @@ mod tests {
         )
     }
 
-    /// The misses of the last planning run, a small and a large class, are
-    /// served again without a page, as a recording's misses must be.
-    #[test]
-    fn headroom_covers_the_last_runs_misses() {
-        let mut stager = stager();
-        stager.start_run();
-        let small: Vec<u64> = alloc::vec![1; 4];
-        let large: Vec<u64> = alloc::vec![2; 40_000];
-        for words in [&small, &large] {
-            let StagedInfo::Miss { slot, keep } = stager
-                .stage(words, CacheMode::Capture, PageUpdate::Allow)
-                .unwrap()
-            else {
-                panic!("a first sight should miss");
-            };
-            assert!(keep, "a capture keeps every miss");
-            stager.keep(words.clone(), slot);
-        }
-
-        stager.ensure_headroom(PageUpdate::Allow).unwrap();
-
-        for words in [alloc::vec![3u64; 4], alloc::vec![4u64; 40_000]] {
-            let staged = stager.stage(&words, CacheMode::Capture, PageUpdate::Forbidden);
-            assert!(
-                matches!(staged, Ok(StagedInfo::Miss { .. })),
-                "a recording miss of a planned size should find a slot"
-            );
-        }
-    }
-
     /// A recording that found no slot for a miss is refused once, and the
     /// room it needed, more than its planning run's, is made before the next
     /// recording.

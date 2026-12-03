@@ -214,20 +214,13 @@ mod tests {
         }
     }
 
+    /// Outside a capture an info is cached up to the size bound, and not at
+    /// all with no start entries; a capture caches every info.
     #[test]
-    fn normal_mode_gates_on_size() {
+    fn only_a_capture_caches_past_the_size_bound_or_with_no_entries() {
         assert!(policy(8).should_cache(CacheMode::Normal, 64));
         assert!(!policy(8).should_cache(CacheMode::Normal, 65));
-    }
-
-    #[test]
-    fn capture_mode_caches_any_size() {
-        assert!(policy(8).should_cache(CacheMode::Capture, 10_000));
-    }
-
-    #[test]
-    fn zero_start_entries_disables_caching_outside_a_capture() {
         assert!(!policy(0).should_cache(CacheMode::Normal, 8));
-        assert!(policy(0).should_cache(CacheMode::Capture, 8));
+        assert!(policy(0).should_cache(CacheMode::Capture, 10_000));
     }
 }

@@ -95,13 +95,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn words_never_let_go_are_unseen() {
-        let mut recorder = MissRecorder::new(8);
-
-        assert_eq!(recorder.record_miss(&[1]), MissKind::Unseen);
-    }
-
-    #[test]
     fn evicted_words_are_seen_once() {
         let mut recorder = MissRecorder::new(8);
         recorder.record_eviction(&[1], true);

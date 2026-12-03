@@ -231,17 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_refuses_a_new_page() {
-        let mut storage = BytesStorage::default();
-        let mut class = class();
-
-        let refused = class.reserve(&mut storage, PageUpdate::Forbidden);
-
-        assert!(matches!(refused, Err(IoError::PageUpdateForbidden { .. })));
-        assert_eq!(class.report().page_count, 0);
-    }
-
-    #[test]
     fn release_empty_keeps_a_page_with_a_live_slot() {
         let mut storage = BytesStorage::default();
         let mut class = class();

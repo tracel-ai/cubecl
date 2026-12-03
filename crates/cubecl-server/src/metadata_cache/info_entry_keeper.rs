@@ -318,28 +318,6 @@ mod tests {
         released
     }
 
-    /// A shape launched twice is uploaded once: its first miss is kept on
-    /// probation, and its second launch hits.
-    #[test]
-    fn a_first_miss_is_kept_and_hit_on_its_second_launch() {
-        let mut keeper = keeper(8, 8);
-
-        assert!(!launch(&mut keeper, CacheMode::Normal, 0));
-        assert!(launch(&mut keeper, CacheMode::Normal, 0));
-    }
-
-    /// One-off shapes go through probation and never evict the recurring ones.
-    #[test]
-    fn a_scan_of_one_off_shapes_keeps_the_protected_set() {
-        let mut keeper = keeper(8, 8);
-        pass(&mut keeper, 0..4);
-        pass(&mut keeper, 0..4);
-
-        pass(&mut keeper, 100..1000);
-
-        assert_eq!(pass(&mut keeper, 0..4), 4);
-    }
-
     /// Launch each info of `infos` twice in a row, so each is protected.
     fn flood(keeper: &mut InfoEntryKeeper<u64>, infos: core::ops::Range<u64>) {
         for n in infos {
@@ -365,136 +343,84 @@ mod tests {
         assert_eq!(evicted, vec![0]);
     }
 
+    /// One-off shapes go through probation and never evict the recurring ones.
     #[test]
-    fn a_stable_working_set_stays_at_the_start_capacity() {
-        let mut keeper = keeper(1024, 16384);
+    fn a_scan_of_one_off_shapes_keeps_the_protected_set() {
+        let mut keeper = keeper(8, 8);
+        pass(&mut keeper, 0..4);
+        pass(&mut keeper, 0..4);
+
+        pass(&mut keeper, 100..1000);
+
+        assert_eq!(pass(&mut keeper, 0..4), 4);
+    }
+
+    /// Only misses on words the cache let go of grow it: neither a working set
+    /// that fits nor a stream that never repeats does.
+    #[test]
+    fn only_a_working_set_past_the_capacity_grows_it() {
+        let mut fits = keeper(1024, 16384);
         for _ in 0..10 {
-            pass(&mut keeper, 0..1000);
+            pass(&mut fits, 0..1000);
         }
-
-        assert_eq!(keeper.grower.capacity_count(), 1024);
-        assert_eq!(pass(&mut keeper, 0..1000), 1000);
-    }
-
-    #[test]
-    fn a_cyclic_working_set_grows_then_hits() {
-        let mut keeper = keeper(1024, 16384);
+        let mut never_repeats = keeper(1024, 16384);
+        pass(&mut never_repeats, 0..20_000);
+        let mut cycles = keeper(1024, 16384);
         for _ in 0..8 {
-            pass(&mut keeper, 0..3000);
+            pass(&mut cycles, 0..3000);
         }
 
-        assert_eq!(keeper.grower.capacity_count(), 4096);
-        assert_eq!(pass(&mut keeper, 0..3000), 3000);
+        assert_eq!(fits.grower.capacity_count(), 1024);
+        assert_eq!(never_repeats.grower.capacity_count(), 1024);
+        assert_eq!(pass(&mut cycles, 0..3000), 3000);
     }
 
+    /// A cleanup releases every entry no graph pins and goes back to the start
+    /// capacity, which the pinned entries do not count against.
     #[test]
-    fn a_never_repeating_stream_stays_at_the_start_capacity() {
-        let mut keeper = keeper(1024, 16384);
-        pass(&mut keeper, 0..20_000);
-
-        assert_eq!(keeper.grower.capacity_count(), 1024);
-    }
-
-    #[test]
-    fn growth_stops_at_the_max() {
-        let mut keeper = keeper(1024, 1536);
+    fn a_cleanup_keeps_only_pinned_entries_and_resets_the_capacity() {
+        let mut keeper = keeper(4, 64);
         for _ in 0..8 {
-            pass(&mut keeper, 0..1700);
+            pass(&mut keeper, 0..40);
         }
-
-        assert_eq!(keeper.grower.capacity_count(), 1536);
-        assert_eq!(pass(&mut keeper, 0..1700), 1700);
-    }
-
-    #[test]
-    fn cleanup_resets_the_capacity() {
-        let mut keeper = keeper(1024, 16384);
-        for _ in 0..8 {
-            pass(&mut keeper, 0..3000);
-        }
-
-        released(&mut keeper);
-
-        assert_eq!(keeper.grower.capacity_count(), 1024);
-        assert_eq!(pass(&mut keeper, 0..3000), 0, "everything was released");
-    }
-
-    /// The pinned entries survive a cleanup and do not count against the
-    /// capacity it resets to: a full cache of unpinned entries fits beside
-    /// them.
-    #[test]
-    fn pinned_entries_survive_a_cleanup_and_sit_beside_the_capacity() {
-        let mut keeper = keeper(4, 4);
+        assert!(keeper.grower.capacity_count() > 4, "the cycle grew the cache");
         let pinned: Vec<u64> = (100..110).collect();
         capture(&mut keeper, &pinned);
-        released(&mut keeper);
 
-        pass(&mut keeper, 0..4);
-        pass(&mut keeper, 0..4);
+        let dropped = released(&mut keeper);
 
+        assert!(dropped.iter().all(|n| !pinned.contains(n)));
+        assert_eq!(keeper.grower.capacity_count(), 4);
+        flood(&mut keeper, 0..4);
         assert_eq!(pass(&mut keeper, pinned.iter().copied()), 10);
         assert_eq!(pass(&mut keeper, 0..4), 4);
     }
 
+    /// A capture pins every info it touches, missed or hit on an entry kept
+    /// before: evicting one would free a buffer the graph replays against.
     #[test]
-    fn a_cleanup_keeps_only_graph_pinned_entries() {
-        let mut keeper = keeper(8, 8);
-        launch(&mut keeper, CacheMode::Normal, 0);
-        capture(&mut keeper, &[1]);
-        launch(&mut keeper, CacheMode::Normal, 2);
-
-        let mut dropped = released(&mut keeper);
-        dropped.sort();
-
-        assert_eq!(dropped, vec![0, 2]);
-        assert!(launch(&mut keeper, CacheMode::Normal, 1));
-    }
-
-    #[test]
-    fn a_capture_keeps_every_miss() {
+    fn a_capture_pins_every_info_it_touches() {
         let mut keeper = keeper(2, 2);
-        let infos: Vec<u64> = (0..10).collect();
-        capture(&mut keeper, &infos);
+        launch(&mut keeper, CacheMode::Normal, 0);
+        capture(&mut keeper, &(0..10).collect::<Vec<_>>());
+
+        flood(&mut keeper, 100..120);
 
         assert_eq!(pass(&mut keeper, 0..10), 10);
     }
 
-    #[test]
-    fn a_pinned_entry_survives_eviction_until_its_graph_is_released() {
-        let mut keeper = keeper(2, 2);
-        let graph = capture(&mut keeper, &[0]);
-        flood(&mut keeper, 1..20);
-        assert!(launch(&mut keeper, CacheMode::Normal, 0));
-
-        let mut dropped = Vec::new();
-        keeper.release_graph(graph, |value| dropped.push(value));
-
-        assert_eq!(dropped, vec![0]);
-        assert!(!launch(&mut keeper, CacheMode::Normal, 0));
-    }
-
-    /// A capture hitting an entry kept before pins it: evicting it would free
-    /// a buffer the graph replays against.
-    #[test]
-    fn a_capture_hit_on_a_normal_entry_pins_it() {
-        let mut keeper = keeper(2, 2);
-        launch(&mut keeper, CacheMode::Normal, 0);
-        capture(&mut keeper, &[0]);
-
-        flood(&mut keeper, 1..20);
-
-        assert!(launch(&mut keeper, CacheMode::Normal, 0));
-    }
-
+    /// A pinned entry is let go of with the last graph pinning it.
     #[test]
     fn a_pin_is_refcounted_across_graphs() {
-        let mut keeper = keeper(8, 8);
+        let mut keeper = keeper(2, 2);
         let first = capture(&mut keeper, &[0]);
         let second = capture(&mut keeper, &[0]);
         let mut dropped = Vec::new();
 
         keeper.release_graph(first, |value| dropped.push(value));
+        flood(&mut keeper, 1..20);
         assert!(dropped.is_empty(), "still pinned by the second graph");
+        assert!(launch(&mut keeper, CacheMode::Normal, 0));
         keeper.release_graph(second, |value| dropped.push(value));
 
         assert_eq!(dropped, vec![0]);

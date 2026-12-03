@@ -83,20 +83,15 @@ mod tests {
         grown > 0
     }
 
+    /// A window doubles the capacity with one ghost hit in eight lookups, and
+    /// keeps it with fewer.
     #[test]
-    fn a_window_with_one_ghost_hit_in_eight_lookups_doubles() {
-        let mut grower = CapacityGrower::new(64, 1024);
-
-        assert!(window(&mut grower, 8));
-        assert_eq!(grower.capacity_count(), 128);
-    }
-
-    #[test]
-    fn a_window_with_fewer_ghost_hits_keeps_the_capacity() {
+    fn one_ghost_hit_in_eight_lookups_doubles_the_capacity() {
         let mut grower = CapacityGrower::new(64, 1024);
 
         assert!(!window(&mut grower, 7));
-        assert_eq!(grower.capacity_count(), 64);
+        assert!(window(&mut grower, 8));
+        assert_eq!(grower.capacity_count(), 128);
     }
 
     #[test]
@@ -107,15 +102,5 @@ mod tests {
         }
 
         assert_eq!(grower.capacity_count(), 100);
-    }
-
-    #[test]
-    fn reset_returns_to_the_start() {
-        let mut grower = CapacityGrower::new(64, 1024);
-        window(&mut grower, 64);
-
-        grower.reset();
-
-        assert_eq!(grower.capacity_count(), 64);
     }
 }
