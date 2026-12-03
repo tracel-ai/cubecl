@@ -85,6 +85,7 @@ pub mod kind {
     pub use crate::tile::kind::memory::view::masked::Masked;
     pub use crate::tile::kind::memory::view::masked_mut::MaskedMut;
     pub use crate::tile::packing::base::Field;
+    pub use crate::tile::packing::decode::{CodePlacement, DecodeInstructions};
 }
 
 /// Tiles whose values are computed from their coordinates.

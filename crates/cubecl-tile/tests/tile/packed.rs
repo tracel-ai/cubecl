@@ -21,7 +21,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3, e5m2};
 
 use crate::tile::uncut;
-use cubecl_tile::kind::Field;
+use cubecl_tile::kind::{DecodeInstructions, Field};
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::*;
 use half::f16;
@@ -481,6 +481,7 @@ fn fp4_codes_unpack_placed() {
         Field::Placed {
             value: QuantValue::E2M1,
             lifted: true,
+            instructions: DecodeInstructions::default(),
         },
     );
 }
@@ -1404,6 +1405,7 @@ fn fp8_codes_unpack_placed() {
         let placed = Field::Placed {
             value,
             lifted: true,
+            instructions: DecodeInstructions::of(client.features()),
         };
         if Field::from(value).read_on(&client) != placed {
             ValidationResult::Skipped(format!(

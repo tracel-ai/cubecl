@@ -12,6 +12,7 @@ use test_cubecl::post_processing::minifloat::fp8_f16_lift;
 use test_cubecl::quant::scheme::QuantValue;
 
 use super::Field;
+use super::decode::DecodeInstructions;
 use super::view::{pack_line, unpack_line};
 
 /// Two words of `field`'s codes packed from `values` and unpacked into `out`.
@@ -105,10 +106,12 @@ fn lift(field: Field) -> f32 {
         Field::Placed {
             value: QuantValue::E2M1,
             lifted: false,
+            ..
         } => E2M1_F16_LIFT as f32,
         Field::Placed {
             value: QuantValue::E4M3,
             lifted: false,
+            ..
         } => fp8_f16_lift(Fp8Format::E4M3) as f32,
         _ => 1.0,
     }
@@ -135,7 +138,11 @@ fn every_field_reads_back_what_it_packs() {
     ];
     for value in [QuantValue::E2M1, QuantValue::E4M3] {
         for lifted in [true, false] {
-            fields.push(Field::Placed { value, lifted });
+            fields.push(Field::Placed {
+                value,
+                lifted,
+                instructions: DecodeInstructions::default(),
+            });
         }
     }
     if converts {

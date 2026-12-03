@@ -11,6 +11,8 @@ use cubecl::prelude::Scalar;
 use cubecl::quant::scheme::QuantValue;
 use cubecl::quant::scheme::ScaleDtype;
 
+use crate::tile::packing::decode::{CodePlacement, DecodeInstructions};
+
 /// How an operand's values sit in memory.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Packing {
@@ -54,10 +56,11 @@ pub enum Field {
     /// decoded as `f16` pairs from its bits, lifted to its values, or, where `lifted` is false,
     /// each placed `lift` short of its value for a reader whose factor carries the
     /// lift (a tile read placed). What [`read_on`](Field::read_on) makes of `Quant(value)` there,
-    /// lifted.
+    /// lifted, with the `instructions` the device decodes it with.
     Placed {
         value: QuantValue,
         lifted: bool,
+        instructions: DecodeInstructions,
     },
 }
 
@@ -157,6 +160,7 @@ impl Field {
             Field::Quant(value) if emulated => Field::Placed {
                 value,
                 lifted: true,
+                instructions: DecodeInstructions::of(client.features()),
             },
             Field::Quant(QuantValue::E2M1) if converts => Field::ConvertedE2M1,
             Field::Fp8(format) if converted_as.is_some() && !emulated => {
@@ -211,12 +215,12 @@ impl Field {
 }
 
 /// The values of a small float format: its mantissa bits, and the exponents of its smallest and
-/// largest normal values.
+/// largest normal values. Its subnormals step by `2^(lowest_exponent - mantissa_bits)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct MinifloatRange {
-    mantissa_bits: i32,
-    lowest_exponent: i32,
-    highest_exponent: i32,
+    pub mantissa_bits: i32,
+    pub lowest_exponent: i32,
+    pub highest_exponent: i32,
 }
 
 impl MinifloatRange {
@@ -253,6 +257,50 @@ impl MinifloatRange {
         }
     }
 
+    /// A scale dtype's: `ue4m3` reaches `2^-9` through its subnormals, `ue8m0` holds every power
+    /// of two in `2^-127..=2^127`; `None` for a whole float.
+    fn of_scale(dtype: ScaleDtype) -> Option<Self> {
+        match dtype {
+            ScaleDtype::UE4M3 => Some(Self::new(3, -6, 8)),
+            ScaleDtype::UE8M0 => Some(Self::new(0, -127, 127)),
+            ScaleDtype::F32 | ScaleDtype::F16 | ScaleDtype::BF16 => None,
+        }
+    }
+
+    /// This format's values times `2^by`.
+    fn shifted(self, by: i32) -> Self {
+        Self::new(
+            self.mantissa_bits,
+            self.lowest_exponent + by,
+            self.highest_exponent + by,
+        )
+    }
+
+    /// The largest `p` such that every value `g` of `scale`, its subnormals included, times
+    /// `2^p` is a value of `stage`, and so is every product of one of this format's values with
+    /// it: what a value of this format is multiplied by in `stage` with no rounding. `None` where
+    /// no `p` keeps both.
+    fn exact_scale_lift(self, scale: Self, stage: Self) -> Option<i32> {
+        let products = self.product(scale);
+        (EXPONENT_SEARCH_LOW..=EXPONENT_SEARCH_HIGH)
+            .rev()
+            .find(|&p| scale.shifted(p).within(stage) && products.shifted(p).within(stage))
+    }
+
+    /// A format holding every product of a value of this one with one of `other`: their
+    /// significands' bits together, from the product of the finest steps to that of the largest
+    /// values.
+    fn product(self, other: Self) -> Self {
+        let mantissa_bits = self.mantissa_bits + other.mantissa_bits + 1;
+        let finest =
+            self.lowest_exponent - self.mantissa_bits + other.lowest_exponent - other.mantissa_bits;
+        Self::new(
+            mantissa_bits,
+            finest + mantissa_bits,
+            self.highest_exponent + other.highest_exponent + 1,
+        )
+    }
+
     const fn new(mantissa_bits: i32, lowest_exponent: i32, highest_exponent: i32) -> Self {
         Self {
             mantissa_bits,
@@ -277,14 +325,54 @@ impl MinifloatRange {
     }
 }
 
+/// The powers of two [`MinifloatRange::exact_scale_lift`] looks among, past every exponent a
+/// format of the tree reaches.
+const EXPONENT_SEARCH_LOW: i32 = -256;
+const EXPONENT_SEARCH_HIGH: i32 = 256;
+
 impl Field {
+    /// The `p` a scale of `scale` is multiplied into this field's values by, times `2^p`, in a
+    /// stage of `stage` with every product exact ([`ScaleMultiply::Narrow`]): an `e2m1` code
+    /// placed on a device that computes in `f16` natively, into an `f16` stage. `None` for every
+    /// other field, scale or stage, or where no `p` is exact.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every scale `g`, subnormals included, times `2^p` is an `f16`, and so is every placed
+    ///   value times it: the product is the exact value under the scale, short of `2^(lift - p)`.
+    pub(crate) fn narrow_scale_lift(self, scale: ScaleDtype, stage: ElemType) -> Option<i32> {
+        let Field::Placed {
+            value: QuantValue::E2M1,
+            instructions,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let f16 = ElemType::Float(FloatKind::F16);
+        if !instructions.narrow_multiply || stage != f16 {
+            return None;
+        }
+        let lift_log2 = E2M1_F16_LIFT.log2() as i32;
+        let placed = MinifloatRange::of_value(QuantValue::E2M1)?.shifted(-lift_log2);
+        placed.exact_scale_lift(
+            MinifloatRange::of_scale(scale)?,
+            MinifloatRange::of_element(f16)?,
+        )
+    }
+
     /// This field read placed ([`Tile::placed`](crate::Tile::placed)): a float code decoded
     /// from its bits, its lift left to the reader's factor; every other field as it is.
     fn placed(self) -> Field {
         match self {
-            Field::Placed { value, .. } => Field::Placed {
+            Field::Placed {
+                value,
+                instructions,
+                ..
+            } => Field::Placed {
                 value,
                 lifted: false,
+                instructions,
             },
             other => other,
         }
@@ -294,7 +382,7 @@ impl Field {
     /// format's [`fp8_f16_lift`] for an `e4m3` or `e5m2` one, one for every value read as itself.
     fn lift(self) -> f64 {
         match self.decode() {
-            FieldDecode::Placed { lifted: false } => E2M1_F16_LIFT,
+            FieldDecode::Placed { lifted: false, .. } => E2M1_F16_LIFT,
             FieldDecode::PlacedByte {
                 format,
                 lifted: false,
@@ -385,8 +473,15 @@ impl Field {
             Field::Index { .. } => FieldDecode::Unsigned,
             Field::ConvertedE2M1 => FieldDecode::Converted,
             // A placed code is the field it was, decoded from its bits instead.
-            Field::Placed { value, lifted } => match Field::Quant(value).decode() {
-                FieldDecode::Reinterpreted => FieldDecode::Placed { lifted },
+            Field::Placed {
+                value,
+                lifted,
+                instructions,
+            } => match Field::Quant(value).decode() {
+                FieldDecode::Reinterpreted => FieldDecode::Placed {
+                    lifted,
+                    placement: instructions.placement,
+                },
                 FieldDecode::Byte(format) => FieldDecode::PlacedByte { format, lifted },
                 other => {
                     panic!("Field::Placed: {value:?} reads back as {other:?}, not a float code")
@@ -408,8 +503,11 @@ pub enum FieldDecode {
     /// A 4-bit float code the device converts: a word cast as four `e2m1x2`.
     Converted,
     /// A 4-bit float code decoded from its bits as `f16` pairs, lifted to its value or placed
-    /// [`E2M1_F16_LIFT`] short of it.
-    Placed { lifted: bool },
+    /// [`E2M1_F16_LIFT`] short of it, its codes landing in lanes as `placement` says.
+    Placed {
+        lifted: bool,
+        placement: CodePlacement,
+    },
     /// An 8-bit float code decoded from its bits as `f16` pairs, lifted to its value or placed
     /// [`fp8_f16_lift`] short of it.
     PlacedByte { format: Fp8Format, lifted: bool },
@@ -518,10 +616,62 @@ impl Packing {
 #[cfg(test)]
 mod tests {
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::QuantValue;
+    use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 
     const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
     const E5M2: ElemType = ElemType::Float(FloatKind::E5M2);
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    fn placed_e2m1(narrow_multiply: bool) -> super::Field {
+        super::Field::Placed {
+            value: QuantValue::E2M1,
+            lifted: true,
+            instructions: super::DecodeInstructions {
+                narrow_multiply,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A `ue4m3` scale times `2^7` reaches `448 * 128 = 57344`, an `f16`, and its finest
+    /// subnormal `2^-2`; the finest placed product, `2^-15 * 2^-9 * 2^7`, is `2^-17`,
+    /// above `f16`'s `2^-24`. At `p = 8` the largest scale overflows `f16`.
+    #[test]
+    fn exact_scale_lift_of_nvfp4_into_f16_is_7() {
+        assert_eq!(
+            placed_e2m1(true).narrow_scale_lift(ScaleDtype::UE4M3, F16),
+            Some(7)
+        );
+    }
+
+    /// A `ue8m0` scale spans `2^-127..=2^127`, which no power of two fits in `f16`.
+    #[test]
+    fn exact_scale_lift_of_ue8m0_into_f16_is_none() {
+        assert_eq!(
+            placed_e2m1(true).narrow_scale_lift(ScaleDtype::UE8M0, F16),
+            None
+        );
+    }
+
+    /// The scale is multiplied in `f16` only where the device computes in it natively, and only
+    /// into an `f16` stage.
+    #[test]
+    fn exact_scale_lift_needs_native_f16_and_an_f16_stage() {
+        assert_eq!(
+            placed_e2m1(false).narrow_scale_lift(ScaleDtype::UE4M3, F16),
+            None
+        );
+        assert_eq!(
+            placed_e2m1(true)
+                .narrow_scale_lift(ScaleDtype::UE4M3, ElemType::Float(FloatKind::BF16)),
+            None
+        );
+        assert_eq!(
+            super::Field::from(QuantValue::E2M1).narrow_scale_lift(ScaleDtype::UE4M3, F16),
+            None
+        );
+    }
 
     /// `e2m1`'s values are `e4m3` and `e5m2` ones.
     #[test]
@@ -659,7 +809,11 @@ mod tests {
     /// An `e2m1` code is one however a device reads it: converted, placed, or from its bits.
     #[test]
     fn every_read_of_an_e2m1_code_holds_e2m1() {
-        let placed = |value, lifted| Field::Placed { value, lifted };
+        let placed = |value, lifted| Field::Placed {
+            value,
+            lifted,
+            instructions: DecodeInstructions::default(),
+        };
         for field in [
             Field::from(QuantValue::E2M1),
             Field::ConvertedE2M1,
@@ -686,6 +840,7 @@ mod tests {
         let placed = |value| Field::Placed {
             value,
             lifted: true,
+            instructions: DecodeInstructions::default(),
         };
         for (value, lift) in [
             (QuantValue::E2M1, 16384.0),
@@ -705,7 +860,10 @@ mod tests {
         );
         assert_eq!(
             placed(QuantValue::E2M1).decode(),
-            FieldDecode::Placed { lifted: true }
+            FieldDecode::Placed {
+                lifted: true,
+                placement: CodePlacement::Paired,
+            }
         );
     }
 }

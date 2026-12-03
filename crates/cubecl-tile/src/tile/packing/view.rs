@@ -6,7 +6,9 @@ use std::marker::PhantomData;
 use cubecl::ir::FloatKind;
 use cubecl::ir::VectorSize;
 use cubecl::ir::types::Fp8Format;
-use cubecl::post_processing::fp4::{e2m1_words_to_f16, e2m1_words_to_f16_placed};
+use cubecl::post_processing::fp4::{
+    e2m1_words_to_f16, e2m1_words_to_f16_consecutive, e2m1_words_to_f16_placed,
+};
 use cubecl::post_processing::minifloat::{
     f32_to_fp8_bits, f32_to_ue8m0_bits, fp8_bits_to_f32, fp8_words_to_f16, fp8_words_to_f16_placed,
     ue8m0_bits_to_f32,
@@ -16,7 +18,7 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::{e2m1x2, e4m3, e5m2};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
-use crate::{Field, FieldDecode, Packing};
+use crate::{CodePlacement, Field, FieldDecode, Packing};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,
@@ -35,9 +37,10 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
         FieldDecode::Converted => {
             unpack_e2m1_line::<F, NQ, NF>(words, comptime!(FieldDecode::Converted))
         }
-        FieldDecode::Placed { lifted } => {
-            unpack_e2m1_line::<F, NQ, NF>(words, comptime!(FieldDecode::Placed { lifted }))
-        }
+        FieldDecode::Placed { lifted, placement } => unpack_e2m1_line::<F, NQ, NF>(
+            words,
+            comptime!(FieldDecode::Placed { lifted, placement }),
+        ),
         FieldDecode::Byte(format) => unpack_byte_line::<F, NQ, NF>(words, format),
         FieldDecode::ConvertedByte(format) => {
             unpack_converted_byte_line::<F, NQ, NF>(words, format)
@@ -350,12 +353,23 @@ fn unpack_e2m1_line<F: Numeric, NQ: Size, NF: Size>(
     for w in 0..words.vector_size() {
         let word = Vector::<u32, Const<1>>::new(words.extract(w));
         let values = match decode {
-            FieldDecode::Placed { lifted: true } => {
+            FieldDecode::Placed { lifted: true, .. } => {
                 Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16::<Const<1>, Const<8>>(word))
             }
-            FieldDecode::Placed { lifted: false } => Vector::<F, Const<8>>::cast_from(
-                e2m1_words_to_f16_placed::<Const<1>, Const<8>>(word),
-            ),
+            FieldDecode::Placed {
+                lifted: false,
+                placement: CodePlacement::Paired,
+            } => Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16_placed::<Const<1>, Const<8>>(
+                word,
+            )),
+            // Byte permutes the device runs itself: the same values in the same lanes.
+            FieldDecode::Placed {
+                lifted: false,
+                placement: CodePlacement::Consecutive,
+            } => Vector::<F, Const<8>>::cast_from(e2m1_words_to_f16_consecutive::<
+                Const<1>,
+                Const<8>,
+            >(word)),
             _ => Vector::<F, Const<8>>::cast_from(Vector::<e2m1x2, Const<4>>::reinterpret(
                 words.extract(w),
             )),

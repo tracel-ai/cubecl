@@ -654,10 +654,16 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     let packing = src.packing();
     let field = comptime!(match packing {
         Packing::Packed {
-            field: Field::Placed { value, .. },
+            field:
+                Field::Placed {
+                    value,
+                    instructions,
+                    ..
+                },
         } => Field::Placed {
             value,
             lifted: true,
+            instructions,
         },
         Packing::Packed { field } => field,
         Packing::Plain | Packing::Words { .. } =>
