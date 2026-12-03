@@ -1298,9 +1298,9 @@ impl PlanePartition {
         ));
         loads_one_deep_run::<T>(
             src,
-            comptime!(fragments.ident),
-            comptime!(fragments.layout),
-            comptime!(fragments.shape),
+            fragments.ident,
+            fragments.layout,
+            fragments.shape,
             load,
         )
     }

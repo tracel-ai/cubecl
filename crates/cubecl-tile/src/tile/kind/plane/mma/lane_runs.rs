@@ -518,7 +518,7 @@ impl LaneRun {
 fn lane_part(unit: u32, #[comptime] map: LaneMap) -> u32 {
     let units_per_row = comptime!(map.units_per_row as u32);
     let rows_spanned = comptime!(map.rows_spanned as u32);
-    match comptime!(map.order) {
+    match map.order {
         LaneOrder::PartsFirst => unit % units_per_row,
         LaneOrder::RowsFirst => unit / rows_spanned % units_per_row,
     }
@@ -531,7 +531,7 @@ fn lane_part(unit: u32, #[comptime] map: LaneMap) -> u32 {
 fn lane_row(unit: u32, #[comptime] map: LaneMap) -> u32 {
     let units_per_row = comptime!(map.units_per_row as u32);
     let rows_spanned = comptime!(map.rows_spanned as u32);
-    match comptime!(map.order) {
+    match map.order {
         LaneOrder::PartsFirst => unit / units_per_row % rows_spanned,
         LaneOrder::RowsFirst => unit % rows_spanned,
     }
