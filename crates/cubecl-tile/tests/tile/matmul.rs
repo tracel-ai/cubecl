@@ -8,10 +8,11 @@ use crate::support::{
     skip_unless_plane_holds,
 };
 use cubecl::{ir::ElemType, prelude::*, std::tensor::TensorHandle, zspace::shape};
+use cubecl_tile::stage::Pipelining;
 
 use cubecl_tile::launch::Grid;
 use cubecl_tile::space::CubeOrder;
-use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands};
+use cubecl_tile::stage::{RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use half::f16;
@@ -219,8 +220,15 @@ fn contract_staged(
         c_w.zero();
     }
     let walk = owned.over(&steps);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -230,7 +238,8 @@ fn contract_staged(
     });
 }
 
-/// [`matmul_smem_ring`] under either of the ring's schedules ([`Prefetch`]).
+/// [`matmul_smem_ring`] with `depth` stages in flight, its waiting stages where the Lowering puts
+/// them.
 #[cube(launch)]
 fn matmul_smem_ring_scheduled(
     a: &TileTensor<'_>,
@@ -240,7 +249,6 @@ fn matmul_smem_ring_scheduled(
     #[comptime] cubes: Level,
     #[comptime] steps: Level,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] unrolled: bool,
     #[comptime] streamed: bool,
 ) {
@@ -259,19 +267,24 @@ fn matmul_smem_ring_scheduled(
             true => cube.over(&steps).unrolled(),
             false => cube.over(&steps),
         };
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, depth, None);
-        if comptime!(schedule == Prefetch::InRegisters) {
-            // A fallback to the slots would pass these tests too, so say where the stage waits:
-            // a walk of one region holds its operands fixed, which the slots fill once, and a
-            // ring deeper than two slots waits in them as well.
-            let in_registers = stages.prefetches_in_registers();
-            comptime!(assert_eq!(
-                in_registers,
-                streamed && depth <= 2,
-                "where a plain SyncPerUnit pair at depth {depth} waits"
-            ));
-        }
-        stages.walk(walk, schedule, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
+        // A fallback to the slots would pass these tests too, so say where the stages wait: the
+        // units hold every stage behind the one contracted in registers, but where a walk of one
+        // region holds its operands fixed, which the slots fill once.
+        let ring = stages.ring();
+        comptime!(assert_eq!(
+            ring.held,
+            streamed && depth >= 2,
+            "where a pair the units fill waits with {depth} stages in flight"
+        ));
+        stages.walk(walk, |slot, region| {
             let c_r = c.at(region);
             slot.consume(|a_s, b_s| {
                 contract_on_the_last_unit(&c_r, a_s, b_s);
@@ -307,8 +320,15 @@ fn matmul_smem_ring_accumulate(
     let b = b.tile(&space);
     let c = c.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -335,9 +355,16 @@ fn matmul_smem_ring_staging(
     let mut c = c.tile_mut(&space);
     c.zero();
     let walk = space.over(&level);
-    let mut stages =
-        Stages::smem_staging(&walk, &a, &b, staged, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_staging(
+        &walk,
+        &a,
+        &b,
+        staged,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -373,10 +400,10 @@ fn matmul_padded_rhs_stage(
         &b,
         StageStorage::STRIDED,
         comptime!(Some(width)),
-        1usize,
+        Pipelining::SINGLE,
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -418,10 +445,10 @@ fn matmul_padded_lhs_stage_two_levels(
             &a_o,
             StageStorage::STRIDED,
             comptime!(Some(width)),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, region| {
+        stages.walk(walk, |slot, region| {
             let mut c_r = c_o
                 .at(region)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -451,8 +478,15 @@ fn matmul_two_levels_smem_then_in_place(
     let mut c = c.tile_mut(&space);
     c.zero();
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &a, &b, storage, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let c_o = c.at(region);
         slot.consume(|a_s, b_s| {
             for cell in region.over(&inner) {
@@ -488,13 +522,27 @@ fn matmul_two_levels_smem_then_smem(
         c_w.zero();
     }
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &a, &b, storage.clone(), depth_outer, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage.clone(),
+        comptime!(crate::support::in_flight(depth_outer)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let c_o = c.at(region);
         slot.consume(|a_s, b_s| {
             let cells = region.over(&inner);
-            let mut inner_ring = Stages::smem(&cells, a_s, b_s, storage.clone(), depth_inner, None);
-            inner_ring.pipelined(cells, |slot, cell| {
+            let mut inner_ring = Stages::smem(
+                &cells,
+                a_s,
+                b_s,
+                storage.clone(),
+                comptime!(crate::support::in_flight(depth_inner)),
+                None,
+            );
+            inner_ring.walk(cells, |slot, cell| {
                 let mut c_r = c_o
                     .at(cell)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -582,8 +630,15 @@ fn block_matmul_two_levels_smem_below<E: Numeric>(
         let a_o = a.at(&outer);
         let b_o = b.at(&outer);
         let walk = outer.over(&inner).unrolled();
-        let mut stages = Stages::smem(&walk, &a_o, &b_o, StageStorage::STRIDED, 1usize, None);
-        stages.pipelined(walk, |slot, cell| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a_o,
+            &b_o,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, cell| {
             let mut acc_r = acc_o.at(cell);
             slot.consume(|a_s, b_s| {
                 acc_r.mma(a_s, b_s);
@@ -614,8 +669,15 @@ fn cmma_matmul_k_walk<E: Numeric>(
     let c = c.tile_mut(&space);
     let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, storage, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
             acc_r.mma(a_s, b_s);
@@ -658,10 +720,10 @@ fn cmma_matmul_two_levels_planes<E: Numeric>(
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&inner) {
@@ -708,10 +770,10 @@ fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
@@ -762,10 +824,10 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
@@ -820,10 +882,10 @@ fn cmma_matmul_five_levels<E: Numeric>(
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
@@ -1063,7 +1125,7 @@ impl Binding {
 }
 
 /// Drives [`matmul_smem_ring_scheduled`] for `C = A @ B` over `tiling`, whose last level is the
-/// walk it stages, `depth` regions in flight under `schedule`, on a cube of `units` units reading
+/// walk it stages, `depth` regions in flight, on a cube of `units` units reading
 /// every operand in lines `width` wide, bound as `binding` says.
 #[allow(clippy::too_many_arguments)]
 fn check_matmul_scheduled(
@@ -1072,7 +1134,6 @@ fn check_matmul_scheduled(
     k: usize,
     tiling: Levels,
     depth: usize,
-    schedule: Prefetch,
     units: u32,
     width: usize,
     unrolled: bool,
@@ -1112,15 +1173,14 @@ fn check_matmul_scheduled(
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
         depth,
-        schedule,
         unrolled,
         streamed,
     );
     assert_tiled_matmul(&client, c.handle(), m, n, k, tile_edge);
 }
 
-/// The register-staged schedule against the one it splits, over one slot and two (all it takes),
-/// over a `K` walk of four regions a cube and of one: the last region prefetches nothing, and a
+/// One stage in flight, and two and three held in registers, over a `K` walk of four regions a
+/// cube and of one: the last region prefetches nothing, and a
 /// walk of one region is its prologue alone. Read in scalars and in lines four wide, on one unit,
 /// on a few units of one plane, and on a cube of 70 units over stages of 256 elements, whose lines
 /// they do not divide: every unit fills its share and the last one contracts, so a missing or
@@ -1154,31 +1214,28 @@ fn a_register_staged_ring_matches_a_slot_ahead_ring() {
             continue;
         }
         for k in ks {
-            for depth in [1, 2] {
-                for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
-                    check_matmul_scheduled(
-                        edge,
-                        edge,
-                        k,
-                        tiling(leaf),
-                        depth,
-                        schedule,
-                        units,
-                        width,
-                        false,
-                        binding,
-                    );
-                }
+            for depth in [1, 2, 3] {
+                check_matmul_scheduled(
+                    edge,
+                    edge,
+                    k,
+                    tiling(leaf),
+                    depth,
+                    units,
+                    width,
+                    false,
+                    binding,
+                );
             }
         }
     }
 }
 
-/// Every walk of one to seven regions under both schedules, at every depth each takes, walked at
-/// runtime and unrolled: a ring runs the laps whose every region has the one ahead of it to fill
-/// with no branch around the fill, then the laps where the walk runs out with it. Walks shorter
-/// than the ring, one region past it, and ones whose last laps are two all land here; a register
-/// ring three deep prefetches into its slots.
+/// Every walk of one to seven regions with one to four stages in flight, walked at runtime and
+/// unrolled: a ring runs the laps whose every region has the one ahead of it to fill with no
+/// branch around the fill, then the laps where the walk runs out with it. Walks shorter than the
+/// ring, one region past it, and ones whose last laps are two all land here, and past two in
+/// flight a lap brings several register buffers round.
 #[test]
 fn every_walk_length_matches_the_whole_under_both_schedules() {
     let tiling = || {
@@ -1186,27 +1243,20 @@ fn every_walk_length_matches_the_whole_under_both_schedules() {
             .walk_every(&[K])
             .cubes(&[M, N])
     };
-    let schedules: [(Prefetch, &[usize]); 2] = [
-        (Prefetch::InSlots, &[1, 2, 3]),
-        (Prefetch::InRegisters, &[1, 2, 3]),
-    ];
     for regions in 1..=7 {
-        for (schedule, depths) in schedules {
-            for &depth in depths {
-                for unrolled in [false, true] {
-                    check_matmul_scheduled(
-                        8,
-                        8,
-                        4 * regions,
-                        tiling(),
-                        depth,
-                        schedule,
-                        3,
-                        1,
-                        unrolled,
-                        Binding::Launch,
-                    );
-                }
+        for depth in 1..=4 {
+            for unrolled in [false, true] {
+                check_matmul_scheduled(
+                    8,
+                    8,
+                    4 * regions,
+                    tiling(),
+                    depth,
+                    3,
+                    1,
+                    unrolled,
+                    Binding::Launch,
+                );
             }
         }
     }
@@ -2670,8 +2720,15 @@ fn plane_staged_matmul<E: Numeric>(
                 Semiring::SumProd,
             );
             let walk = plane.walk();
-            let mut stages = Stages::smem(&walk, &a_p, &b_p, StageStorage::STRIDED, depth, None);
-            stages.pipelined(walk, |slot, step| {
+            let mut stages = Stages::smem(
+                &walk,
+                &a_p,
+                &b_p,
+                StageStorage::STRIDED,
+                comptime!(crate::support::in_flight(depth)),
+                None,
+            );
+            stages.walk(walk, |slot, step| {
                 let mut acc_s = acc.at(step);
                 slot.consume(|a_s, b_s| {
                     acc_s.mma(a_s, b_s);
@@ -3622,8 +3679,15 @@ fn staged_matmul_on_either_sum<E: Numeric>(
         None => c.accumulator::<E>(&a, &b, Semiring::SumProd),
     };
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, storage, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
             acc_r.mma(a_s, b_s);

@@ -7,6 +7,7 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Levels, Partitioning, Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile,
     TileSpec, TileTensor, TileTensorLaunch,
@@ -113,9 +114,14 @@ fn by_plane_fragments(
             let scores = Tile::stage_accumulator::<f32>(&walk, comptime!(vec![Q, S]), &query_s);
             let window = Tile::scratch::<f32>(&walk, comptime!(vec![Q, S]), StageStorage::STRIDED);
             let (bias_p, weights_p) = (bias.at(&plane), weights.at(&plane));
-            let mut stages =
-                Stages::smem_single(&walk, &key.at(&plane), StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem_single(
+                &walk,
+                &key.at(&plane),
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|key_s| {
                     let mut score = scores.clone();

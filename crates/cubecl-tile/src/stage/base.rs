@@ -1,6 +1,6 @@
 //! Where a stage lives and how it lays its cells out ([`StageStorage`]).
 
-use crate::launch::Delivery;
+use crate::launch::CopyEngine;
 use crate::{ChunkSwizzle, Decline, Dimension, Instruction, LineBytes, Space, StageForm};
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::{MmaProperties, StridedRunRead};
@@ -86,7 +86,7 @@ impl StageOrder {
     ///
     /// - The source's order for a stage its fill does not copy as it lies
     ///   ([`StageSource::copied_as_it_lies`]), or that any delivery but the units' own loads and
-    ///   stores ([`Delivery::SyncPerUnit`]) fills: a copy engine moves each source line whole.
+    ///   stores ([`CopyEngine::Units`]) fills: a copy engine moves each source line whole.
     /// - The source's order for a stage whose blocks hold more than one value of a Dimension
     ///   besides the contracted and the innermost ones: the run a lane holds may then cross
     ///   several Dimensions, which lie apart once one of them is moved.
@@ -99,7 +99,7 @@ impl StageOrder {
         chunks: RowChunks,
         mma: &MmaProperties,
     ) -> Self {
-        if stage.delivery != Delivery::SyncPerUnit || !stage.source.copied_as_it_lies() {
+        if stage.delivery != CopyEngine::Units || !stage.source.copied_as_it_lies() {
             return StageOrder::AsSource;
         }
         let space = &stage.space;
@@ -149,7 +149,7 @@ pub struct FactorStage {
     /// The values one line of the operand's source holds.
     pub vector_value_count: usize,
     /// Who moves the operand's bytes into the stage.
-    pub delivery: Delivery,
+    pub delivery: CopyEngine,
     /// What the stage's fill does with the operand's values.
     pub source: StageSource,
 }
@@ -205,13 +205,13 @@ impl RowChunks {
     /// rows off a pointer and a stride (cmma) reads no swizzled row, so a swizzle becomes the
     /// other arrangement that keeps rows on distinct banks, padding; a TMA box lands rows dense,
     /// so padding becomes rows in order.
-    fn read_by(self, instruction: Instruction, delivery: Delivery) -> Self {
+    fn read_by(self, instruction: Instruction, delivery: CopyEngine) -> Self {
         let read = match (self, instruction) {
             (Self::Swizzled, Instruction::Cmma) => Self::Padded,
             (chunks, _) => chunks,
         };
         match (read, delivery) {
-            (Self::Padded, Delivery::Tma) => Self::InOrder,
+            (Self::Padded, CopyEngine::Tma) => Self::InOrder,
             (chunks, _) => chunks,
         }
     }
@@ -242,7 +242,7 @@ impl StageStorage {
     ///
     /// - The storage keeps its kind, its block and its order: only a tiled stage's row chunks
     ///   change.
-    pub fn read_by(self, instruction: Instruction, delivery: Delivery) -> Self {
+    pub fn read_by(self, instruction: Instruction, delivery: CopyEngine) -> Self {
         match self {
             Self::Tiled {
                 block,
@@ -487,7 +487,7 @@ mod tests {
 
     /// A row-major rhs `[k, n]` of `f16` in 8-wide lines copied as it lies, stated `contracted`
     /// and moved in by `delivery`.
-    fn rhs(contracted: Option<Dimension>, delivery: Delivery) -> FactorStage {
+    fn rhs(contracted: Option<Dimension>, delivery: CopyEngine) -> FactorStage {
         FactorStage {
             space: Space::new(&[(K, 16), (N, 32)]),
             contracted,
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// The deliveries a host fills a factor's stage by, the units' own and a copy engine's.
-    const DELIVERIES: [Delivery; 2] = [Delivery::SyncPerUnit, Delivery::AsyncPerUnit];
+    const DELIVERIES: [CopyEngine; 2] = [CopyEngine::Units, CopyEngine::AsyncCopy];
 
     /// On a default target, a stage stating `contracted` is laid out as stated.
     fn assert_laid_out_as_stated(contracted: Option<Dimension>) {
@@ -621,7 +621,7 @@ mod tests {
     /// rows padded, its fill storing a whole 16-byte chunk of eight `f16` at a time.
     #[test]
     fn a_row_major_rhs_is_laid_along_k_where_runs_read_element_wise() {
-        let stage = rhs(Some(K), Delivery::SyncPerUnit);
+        let stage = rhs(Some(K), CopyEngine::Units);
         let storage = tiled(RowChunks::InOrder).ordered_for_fragments(&stage, &element_wise());
         assert_eq!(
             storage,
@@ -641,7 +641,7 @@ mod tests {
     fn a_row_major_lhs_stays_as_source() {
         let stage = FactorStage {
             space: Space::new(&[(M, 16), (K, 16)]),
-            ..rhs(Some(K), Delivery::SyncPerUnit)
+            ..rhs(Some(K), CopyEngine::Units)
         };
         let storage = tiled(RowChunks::Padded).ordered_for_fragments(&stage, &element_wise());
         assert_eq!(storage.order(), StageOrder::AsSource);
@@ -651,7 +651,7 @@ mod tests {
     /// order on every target.
     #[test]
     fn a_stage_stating_no_contraction_stays_as_source_where_runs_read_element_wise() {
-        let stage = rhs(None, Delivery::SyncPerUnit);
+        let stage = rhs(None, CopyEngine::Units);
         let storage = tiled(RowChunks::Padded).ordered_for_fragments(&stage, &element_wise());
         assert_eq!(storage.order(), StageOrder::AsSource);
     }
@@ -664,7 +664,7 @@ mod tests {
         let order = |above: usize| {
             let stage = FactorStage {
                 space: Space::new(&[(ABOVE, above), (K, 16), (N, 64)]),
-                ..rhs(Some(K), Delivery::SyncPerUnit)
+                ..rhs(Some(K), CopyEngine::Units)
             };
             let storage = StageStorage::Tiled {
                 block: vec![(ABOVE, above), (K, 16), (N, 16)],
@@ -688,7 +688,7 @@ mod tests {
     /// A copy engine moves each source line whole, so it lays no stage in another order.
     #[test]
     fn a_stage_stays_as_source_under_a_copy_engine() {
-        for delivery in [Delivery::AsyncPerUnit, Delivery::Tma] {
+        for delivery in [CopyEngine::AsyncCopy, CopyEngine::Tma] {
             let stage = rhs(Some(K), delivery);
             let storage = tiled(RowChunks::Padded).ordered_for_fragments(&stage, &element_wise());
             assert_eq!(storage.order(), StageOrder::AsSource, "{delivery:?}");
@@ -698,7 +698,7 @@ mod tests {
     /// A swizzle permutes the chunks of the source's rows, so a swizzled stage keeps them.
     #[test]
     fn a_swizzled_stage_stays_as_source() {
-        let stage = rhs(Some(K), Delivery::SyncPerUnit);
+        let stage = rhs(Some(K), CopyEngine::Units);
         let storage = tiled(RowChunks::Swizzled).ordered_for_fragments(&stage, &element_wise());
         assert_eq!(storage, tiled(RowChunks::Swizzled));
     }
@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(StageOrder::stored_run(32, 1), None);
         let stage = FactorStage {
             space: Space::new(&[(K, 3), (N, 32)]),
-            ..rhs(Some(K), Delivery::SyncPerUnit)
+            ..rhs(Some(K), CopyEngine::Units)
         };
         let storage = StageStorage::Tiled {
             block: vec![(K, 3), (N, 16)],
@@ -737,7 +737,7 @@ mod tests {
     /// of the 32 rows of 16 `k` padded by a chunk, 24 `f16` a row.
     #[test]
     fn a_host_sizes_a_stage_laid_along_k_as_its_padded_rows() {
-        let stage = rhs(Some(K), Delivery::SyncPerUnit);
+        let stage = rhs(Some(K), CopyEngine::Units);
         let storage = tiled(RowChunks::InOrder);
         let laid = storage
             .clone()
