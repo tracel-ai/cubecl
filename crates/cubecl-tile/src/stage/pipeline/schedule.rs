@@ -93,12 +93,14 @@ pub fn expand_walk_steps(
     walk: WalkExpand,
     mut contractor: BoxedStepContractor<'_>,
 ) {
-    match this.__expand_ring_method(scope).in_flight {
-        1 => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
-            contractor.contract_stage(scope, slot, region)
-        }),
-        _ => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
+    let in_flight = this.__expand_ring_method(scope).in_flight;
+    let loads_ahead = this.__expand_reads_one_where_it_lies_method(scope);
+    match in_flight > 1 && loads_ahead {
+        true => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
             contract_steps_ahead(scope, &mut contractor, slot, region)
+        }),
+        false => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
+            contractor.contract_stage(scope, slot, region)
         }),
     }
 }

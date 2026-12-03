@@ -208,6 +208,122 @@ impl StepContractor for LeafStepsExpand {
     }
 }
 
+/// [`ir_ring_pair`] walked by [`walk_steps`](Stages::walk_steps), both operands staged.
+#[cube(launch, create_dummy_kernel)]
+fn ir_ring_both_steps(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] cubes: Level,
+    #[comptime] steps: Level,
+    #[comptime] depth: usize,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = c.tile_mut(&space);
+    for cube in space.over(&cubes) {
+        let a = a.at(&cube);
+        let b = b.at(&cube);
+        let c = c.at(&cube);
+        let walk = cube.over(&steps);
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, pipelining, None);
+        let contractor = WholeStages::new(&c);
+        stages.walk_steps(walk, contractor);
+    }
+}
+
+/// A stage contracted whole, and never step by step: the stages hold both operands, so no step
+/// has an operand read where it lies to load ahead.
+#[derive(CubeType)]
+#[allow(dead_code)] // Read through its expand, by the walk.
+struct WholeStages {
+    sum: Tile,
+}
+
+#[cube]
+impl WholeStages {
+    fn new(sum: &Tile) -> WholeStages {
+        WholeStages { sum: sum.clone() }
+    }
+
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    fn contract_whole(&self, stage: &Region, a: &Tile, b: &Tile) {
+        let mut sum = self
+            .sum
+            .at(stage)
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+        sum.mma(a, b);
+    }
+}
+
+const BOTH_STAGED: &str = "a walk staging both operands reads none where it lies";
+
+impl StepContractor for WholeStagesExpand {
+    fn contract_stage(
+        &mut self,
+        scope: &cubecl::ir::Scope,
+        slot: &mut cubecl_tile::stage::SlotExpand<cubecl_tile::stage::OperandPair>,
+        region: &RegionExpand,
+    ) {
+        slot.__expand_consume_method(scope, |scope, a, b| {
+            self.__expand_contract_whole_method(scope, region, a, b)
+        });
+    }
+
+    fn steps(&mut self, _scope: &cubecl::ir::Scope, _region: &RegionExpand) -> usize {
+        panic!("{BOTH_STAGED}")
+    }
+
+    fn load(
+        &mut self,
+        _scope: &cubecl::ir::Scope,
+        _lhs: &TileExpand,
+        _rhs: &TileExpand,
+        _region: &RegionExpand,
+        _step: usize,
+    ) -> TileExpand {
+        panic!("{BOTH_STAGED}")
+    }
+
+    fn contract(
+        &mut self,
+        _scope: &cubecl::ir::Scope,
+        _lhs: &TileExpand,
+        _rhs: &TileExpand,
+        _region: &RegionExpand,
+        _step: usize,
+        _held: TileExpand,
+    ) {
+        panic!("{BOTH_STAGED}")
+    }
+}
+
+/// A walk of steps over stages holding both operands contracts each stage whole however many
+/// are in flight: it has no operand read where it lies to load a step ahead.
+#[test]
+fn a_walk_of_steps_staging_both_operands_contracts_each_stage_whole() {
+    let client = cubecl::test_device().client();
+    for depth in [1, 2, 3] {
+        let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, Box::SMALL);
+        let kernel = ir_ring_both_steps::create_dummy_kernel(
+            Stub::Rdna4.properties(),
+            Arc::new(TargetProperties::default()),
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            a,
+            b,
+            c,
+            launcher.partitioning_arg(),
+            cubes,
+            steps,
+            depth,
+        );
+        kernel.define();
+    }
+}
+
 /// A device stub, by what the Lowering reads of it to choose an engine and a ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stub {

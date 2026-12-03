@@ -263,8 +263,9 @@ impl<T: CubeType> Stages<T> {
 
 impl Stages<OperandPair> {
     /// [`walk`](Stages::walk), `contractor` contracting each stage: step by step where more than
-    /// one stage is in flight, the operand the stages read where it lies loaded a step ahead of
-    /// the contraction reading it; whole where one is.
+    /// one stage is in flight and the stages hold one operand alone, the other, read where it
+    /// lies, loaded a step ahead of the contraction reading it; whole where one stage is in
+    /// flight or both operands are staged, as no step then has a load to issue ahead.
     pub fn walk_steps<C>(&mut self, _walk: Walk, _contractor: C) {
         unexpanded!()
     }
@@ -840,6 +841,14 @@ impl Stages<OperandPair> {
                 && self.fillers == 0
                 && matches!((lhs, rhs), (Some(l), Some(r)) if fits_registers(l + r))
         )
+    }
+
+    /// Whether the stages hold one operand alone, the other read where it lies: what a walk's
+    /// steps load a step ahead ([`walk_steps`](Stages::walk_steps)).
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    pub(crate) fn reads_one_where_it_lies(&self) -> comptime_type!(bool) {
+        let staged = self.slots.index(FIRST_SLOT);
+        comptime!(staged.data().staged != StagedOperands::Both)
     }
 
     /// The elements the registers of a register-staged fill hold each operand at.
