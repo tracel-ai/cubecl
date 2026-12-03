@@ -14,9 +14,9 @@ use cubecl_core::{
     cmma::{LdMatrixForm, MatrixLayout, StMatrixForm},
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
-        ComplexKind, ContiguousElements, DeviceIdentity, DeviceProperties, ElemType, FloatKind,
-        HardwareProperties, MemoryDeviceProperties, MmaProperties, OpaqueType, OperandFact,
-        PciVendor, PhysicalDevice, TargetProperties, Type, VectorSize,
+        ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
+        MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
+        TargetProperties, Type, VectorSize,
         features::{AtomicUsage, ComplexUsage, Plane, Tma, TypeUsage},
         nvidia::SmArch,
     },
@@ -27,7 +27,7 @@ use cubecl_cpp::{
     cuda::{
         self,
         arch::{CudaArchitecture, CudaToolkitVersion},
-        mma::{CudaCmmaCompiler, manual::contiguous_elements_cuda},
+        mma::CudaCmmaCompiler,
     },
     register_supported_types,
     shared::{
@@ -533,10 +533,7 @@ impl Runtime for CudaRuntime {
                 register_layout_a: MatrixLayout::RowMajor,
                 register_layout_b: MatrixLayout::ColMajor,
                 register_layout_acc: MatrixLayout::RowMajor,
-                contiguous_elements: ContiguousElements::new(contiguous_elements_cuda),
-                element_positions: OperandFact::new(|ctx, _, matrix| {
-                    Some(SmArch::element_positions(ctx, &matrix.deref(ctx)))
-                }),
+                lanes: MmaLanes::MmaSync,
                 ..MmaProperties::default()
             },
         }

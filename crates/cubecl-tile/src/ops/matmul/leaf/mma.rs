@@ -152,10 +152,10 @@ fn loaded_operand<T: Numeric>(
 }
 
 /// How a contraction loads its factors' fragments where they are deeper than its instruction:
-/// in lane runs where both are memory windows and either lies in global memory, where whole loads
-/// pay, or holds packed codes under scales that are not words, which only a lane run decodes as
-/// it loads; else a step at a time, which `ldmatrix` reads out of shared memory and a factor
-/// already in fragments holds.
+/// in lane runs where both are memory windows and either holds packed codes under scales that are
+/// not words, which only a lane run decodes as it loads, at any depth; in lane runs where either
+/// lies in global memory, where whole loads pay; else a step at a time, which `ldmatrix` reads out
+/// of shared memory and a factor already in fragments holds.
 #[cube]
 pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
     let (lhs_window, rhs_window) = (lhs.is_memory(), rhs.is_memory());
@@ -167,10 +167,14 @@ pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
         let decoded_in_runs = |packing: Packing, words: bool| !packing.as_stored() && !words;
         let packed_codes =
             decoded_in_runs(lhs_packing, lhs_words) || decoded_in_runs(rhs_packing, rhs_words);
-        if lhs_window && rhs_window && (!(lhs_shared && rhs_shared) || packed_codes) {
-            DeepLoad::LaneRuns
-        } else {
-            DeepLoad::Steps
+        match (
+            lhs_window && rhs_window,
+            packed_codes,
+            lhs_shared && rhs_shared,
+        ) {
+            (true, true, _) => DeepLoad::CodeRuns,
+            (true, false, false) => DeepLoad::LaneRuns,
+            _ => DeepLoad::Steps,
         }
     })
 }

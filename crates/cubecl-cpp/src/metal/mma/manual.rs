@@ -10,22 +10,18 @@
 //! device they run on.
 
 use cubecl_core::{
-    cmma::{MatrixIdent, MatrixLayout, MatrixShape, MatrixType},
+    cmma::{MatrixLayout, MatrixShape},
     ir::{
-        ContiguousElements, CoordinatePart, ElementIndex, ElementPositions, MmaProperties,
-        OperandFact, dialect::matrix::MmaManualOp, interfaces::TypedExt, prelude::*,
+        MmaLanes, MmaProperties, SIMDGROUP_CELLS_PER_LANE, dialect::matrix::MmaManualOp,
+        interfaces::TypedExt, prelude::*,
     },
 };
 use itertools::Itertools;
-use pliron::{context::Context, r#type::TypedHandle};
 
 use crate::{
     metal::{arch::MetalArchitecture, metal_op, supported_cmma_combinations_metal},
     shared::{CppValue, SupportedMmaCombinations, ty::TypeExtCPP},
 };
-
-/// The cells a lane holds of any operand: two adjacent columns of one row.
-const CELLS_PER_LANE: usize = 2;
 
 /// The manual MMA shapes and types: those of the simdgroup matrix, which one instruction runs
 /// either way.
@@ -41,34 +37,8 @@ pub fn mma_properties_metal() -> MmaProperties {
         register_layout_a: MatrixLayout::RowMajor,
         register_layout_b: MatrixLayout::RowMajor,
         register_layout_acc: MatrixLayout::RowMajor,
-        contiguous_elements: ContiguousElements::new(contiguous_elements_metal),
-        element_positions: OperandFact::new(|_, _, _| Some(element_positions_metal())),
+        lanes: MmaLanes::Simdgroup,
         ..MmaProperties::default()
-    }
-}
-
-/// A lane's cells sit side by side in a row, whatever the operand.
-fn contiguous_elements_metal(
-    _ctx: &Context,
-    _ident: MatrixIdent,
-    _matrix: TypedHandle<MatrixType>,
-) -> usize {
-    CELLS_PER_LANE
-}
-
-/// Where a lane's cells lie, whatever the operand (see the module documentation).
-fn element_positions_metal() -> ElementPositions {
-    let lane = CoordinatePart::of(ElementIndex::Lane);
-    ElementPositions {
-        row: vec![
-            lane.in_runs_of(16).spaced_by(4),
-            lane.in_runs_of(2).counted_over(4),
-        ],
-        col: vec![
-            lane.in_runs_of(8).counted_over(2).spaced_by(4),
-            lane.counted_over(2).spaced_by(CELLS_PER_LANE),
-            CoordinatePart::of(ElementIndex::Nth),
-        ],
     }
 }
 
@@ -98,7 +68,7 @@ metal_op!(MmaManualOp, |op, ctx| {
             registers.name(ctx)
         );
         out.push_str(
-            &(0..CELLS_PER_LANE)
+            &(0..SIMDGROUP_CELLS_PER_LANE)
                 .map(|cell| format!("{name}.thread_elements()[{cell}] = {cells}[{cell}];\n"))
                 .join(""),
         );
@@ -107,29 +77,10 @@ metal_op!(MmaManualOp, |op, ctx| {
     out.push_str("simdgroup_multiply_accumulate(mma_d, mma_a, mma_b, mma_c);\n");
     let cells_d = format!("reinterpret_cast<thread {elem_d}*>({})", frag_d.name(ctx));
     out.push_str(
-        &(0..CELLS_PER_LANE)
+        &(0..SIMDGROUP_CELLS_PER_LANE)
             .map(|cell| format!("{cells_d}[{cell}] = mma_d.thread_elements()[{cell}];\n"))
             .join(""),
     );
     out.push_str("}\n");
     out
 });
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_lanes_of_a_plane_hold_every_cell_once() {
-        const LANES: usize = 32;
-        let positions = element_positions_metal();
-        let mut held = [[0; 8]; 8];
-        for lane in 0..LANES {
-            for nth in 0..CELLS_PER_LANE {
-                let (row, col) = positions.of_nth(lane, nth);
-                held[row][col] += 1;
-            }
-        }
-        assert_eq!(held, [[1; 8]; 8]);
-    }
-}
