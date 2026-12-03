@@ -335,7 +335,7 @@ impl Decoder {
             }
             ScaleMultiply::Unscaled | ScaleMultiply::Wide | ScaleMultiply::Products => {
                 let lift = comptime!(2f32.powi(self.plan.codes.lift_log2()));
-                rounded_product::<S, O, V>(values, scale * lift)
+                rounded_product::<S, O, V>(values, Vector::new(scale * lift))
             }
         }
     }
@@ -382,14 +382,20 @@ pub struct ScaledDecode {
     pub products_high: u32,
 }
 
-/// `values` times `scale`, multiplied in `f32` and rounded to `O` once: exact in `f32` for every
-/// product of a stored value with its scales, so it is the exact product rounded once.
+/// `values` times `scales`, lane by lane, multiplied in `f32` and rounded to `O` once: the
+/// arithmetic of every decode that is not exact in its landing element, and of a sum's share of
+/// its operands' scales ([`CellScales::applied`](crate::CellScales)).
+///
+/// # Guarantees
+///
+/// - Each lane is rounded to `O` once, from its `f32` product: where that product is exact, as
+///   it is for every stored value under its scales, the lane is the exact product rounded once.
 #[cube(harness)]
 pub fn rounded_product<S: Numeric, O: Numeric, V: Size>(
     values: Vector<S, V>,
-    scale: f32,
+    scales: Vector<f32, V>,
 ) -> Vector<O, V> {
-    Vector::<O, V>::cast_from(Vector::<f32, V>::cast_from(values) * Vector::<f32, V>::new(scale))
+    Vector::<O, V>::cast_from(Vector::<f32, V>::cast_from(values) * scales)
 }
 
 /// `e2m1` codes a packed word holds.
@@ -730,9 +736,26 @@ mod tests {
         let scale = 1.0 + 0.4 * 2f32.powi(-10);
         let got = rounded_product::harness::<TestRuntime, half::f16, half::f16, Const<1>>(
             &[half::f16::from_f32(3.0)],
-            scale,
+            &[scale],
         );
         assert_eq!(got, [half::f16::from_f32(3.0 + 2f32.powi(-9))]);
+    }
+
+    /// Two scales applied to an `f16` cell as their `f32` product, rounded once: `2049 / 2048`
+    /// times itself, scale by scale in `f16`, rounds each factor away; as one product, the cell
+    /// moves by the step it reaches.
+    #[test]
+    fn rounded_product_of_two_scales_rounds_once() {
+        let scale = 1.0 + 2f32.powi(-11);
+        let product = scale * scale;
+        let cell = half::f16::from_f32(1024.0);
+        let got = rounded_product::harness::<TestRuntime, half::f16, half::f16, Const<1>>(
+            &[cell],
+            &[product],
+        );
+        let per_scale = (cell * half::f16::from_f32(scale)) * half::f16::from_f32(scale);
+        assert_eq!(got, [half::f16::from_f32(1024.0 * product)]);
+        assert_ne!(got, [per_scale]);
     }
 
     /// The sixteen `e2m1` codes of two words, each looked up in bytes that name its magnitude.

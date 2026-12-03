@@ -42,40 +42,42 @@ pub struct CellScalesExpand {
 
 #[cube]
 impl CellScales {
-    /// `line`, which holds `cells` a lane each, or one cell in every lane, under the scales.
+    /// `line`, which holds `cells` a lane each, or one cell in every lane, under the scales: their
+    /// product in `f32`, the line multiplied by it in `f32` and rounded to `T` once
+    /// ([`rounded_product`]).
     pub fn applied<T: Numeric, N: Size>(
         &mut self,
         line: Vector<T, N>,
         cells: &Sequence<HeldCell>,
     ) -> Vector<T, N> {
-        let mut scaled = line;
+        let mut product = Vector::<f32, N>::new(1.0);
         #[unroll]
         for s in 0..self.len() {
             let broadcasts = self.broadcasts(s, cells);
-            let mut scale = Vector::<T, N>::empty();
+            let mut scale = Vector::<f32, N>::empty();
             if broadcasts {
-                scale = Vector::cast_from(self.at(s, cells.index(0usize)));
+                scale = Vector::new(self.at(s, cells.index(0usize)));
             } else {
                 self.insert_each(&mut scale, s, cells);
             }
-            scaled *= scale;
+            product *= scale;
         }
-        scaled
+        rounded_product::<T, T, N>(line, product)
     }
 }
 
 #[cube]
 impl CellScales {
     /// Scale `s` of each of `cells` into its lane of `scale`.
-    fn insert_each<T: Numeric, N: Size>(
+    fn insert_each<N: Size>(
         &mut self,
-        scale: &mut Vector<T, N>,
+        scale: &mut Vector<f32, N>,
         #[comptime] s: usize,
         cells: &Sequence<HeldCell>,
     ) {
         #[unroll]
         for e in 0..cells.len() {
-            scale.insert(e, T::cast_from(self.at(s, cells.index(e))));
+            scale.insert(e, self.at(s, cells.index(e)));
         }
     }
 
