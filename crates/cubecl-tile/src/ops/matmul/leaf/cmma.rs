@@ -263,12 +263,15 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
     let size!(RUN) = run;
     let view = this.nd_packed::<S, SW>(comptime!(Guard::Checked));
     let acc_dimensions = comptime!(accumulator_dimensions(side, out, &space));
+    // The fragment contracts the landed values at `S`, the element the sum's opening reads them
+    // at too.
     let scales = this.reader(
         comptime!(MatrixDimensions::trailing(&space)),
         0usize,
         side,
         out.clone(),
         acc_dimensions,
+        comptime!(Some(elem_type_of::<S>())),
     );
     let lines = comptime!(load.as_stated().load_count(&space) as u32).runtime();
     let rank = space.rank();

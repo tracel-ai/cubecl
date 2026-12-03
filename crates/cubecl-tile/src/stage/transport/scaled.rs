@@ -23,7 +23,11 @@ struct DecodedLanding {
 }
 
 #[cube]
-pub fn copy_scaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
+pub fn copy_scaled_from<S: Numeric, R: Numeric>(
+    this: &mut Tile,
+    src: &Tile,
+    #[comptime] for_sum: bool,
+) {
     // It decodes in the unit that loads each line; an engine moving memory to memory lands the
     // bytes as they lie.
     let delivery = src.delivery();
@@ -36,9 +40,11 @@ pub fn copy_scaled_from<S: Numeric, R: Numeric>(this: &mut Tile, src: &Tile) {
     let sw = comptime!(load.values());
     let packing = src.packing();
     match comptime!(packing) {
-        Packing::Plain | Packing::Words { .. } => copy_decoded_from_values::<S, R>(this, src, sw),
+        Packing::Plain | Packing::Words { .. } => {
+            copy_decoded_from_values::<S, R>(this, src, sw, for_sum)
+        }
         Packing::Packed { field: _ } => {
-            copy_decoded_from_words::<S, R>(this, src, comptime!(packing.physical(sw)))
+            copy_decoded_from_words::<S, R>(this, src, comptime!(packing.physical(sw)), for_sum)
         }
     }
 }
@@ -49,9 +55,15 @@ fn copy_decoded_from_values<S: Numeric, R: Numeric>(
     this: &mut Tile,
     src: &Tile,
     #[comptime] sw: usize,
+    #[comptime] for_sum: bool,
 ) {
     let size!(SW) = sw;
-    copy_decoded::<S, R, R, SW>(this, src, src.nd_packed::<R, SW>(comptime!(Guard::Checked)));
+    copy_decoded::<S, R, R, SW>(
+        this,
+        src,
+        src.nd_packed::<R, SW>(comptime!(Guard::Checked)),
+        for_sum,
+    );
 }
 
 /// [`copy_decoded`] over the source's words as stored, `wp` a load.
@@ -60,18 +72,26 @@ fn copy_decoded_from_words<S: Numeric, R: Numeric>(
     this: &mut Tile,
     src: &Tile,
     #[comptime] wp: usize,
+    #[comptime] for_sum: bool,
 ) {
     let size!(WP) = wp;
-    copy_decoded::<S, R, u32, WP>(this, src, src.nd_words::<WP>(comptime!(Guard::Checked)));
+    copy_decoded::<S, R, u32, WP>(
+        this,
+        src,
+        src.nd_words::<WP>(comptime!(Guard::Checked)),
+        for_sum,
+    );
 }
 
 /// The copy, over `stored`: the source's loads as its buffer holds them, cyclically across
-/// the units that fill this tile.
+/// the units that fill this tile, under the levels of its scales its decode keeps where it feeds
+/// a sum (`for_sum`), under all of them elsewhere.
 #[cube]
 fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
     this: &mut Tile,
     src: &Tile,
     stored: Masked<'_, Vector<I, WP>, CoordsDyn>,
+    #[comptime] for_sum: bool,
 ) {
     let (load, lands) = (src.vector_tile(), this.vector_tile());
     let vw = comptime!(lands.values());
@@ -94,17 +114,59 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     let mut out = this.nd_mut::<O, VW>();
+    let split = decoded_split::<O>(src, &load, vw, for_sum);
+    let kept = src.with_kept_scales(split);
     // The loads dealt to the units that fill, as a straight fill's lines are.
     for load in Walk::copy(&fill, comptime!(loads).runtime()) {
         decode_load_into::<S, O, I, WP, VW>(
-            src,
+            &kept,
             &stored,
             &mut out,
             load.coord(COPIED_LINE_DIMENSION) as u32,
             &dst,
             lands.clone(),
+            split.multiply,
         );
     }
+}
+
+/// How a fill decoding `src` into `O`, its loads `load` landing `vw` values a line, splits its
+/// scales: as [`Tile::scale_split`] does where the stage feeds a sum (`for_sum`), every level
+/// kept elsewhere, multiplied in `f32` or through products as the load reads.
+#[cube]
+fn decoded_split<O: Numeric>(
+    src: &Tile,
+    #[comptime] load: &VectorTile,
+    #[comptime] vw: usize,
+    #[comptime] for_sum: bool,
+) -> comptime_type!(ScaleSplit) {
+    let stored_as = src.packing();
+    let mem = src.mem("Tile::dequantize_from");
+    let through_products = reads_products::<O>(
+        comptime!(LoadDecode {
+            stored_as,
+            loaded: load.values(),
+            line: vw,
+        }),
+        mem,
+    );
+    let products = comptime!(match through_products {
+        true => ProductsRead::Table,
+        false => ProductsRead::Decoded,
+    });
+    // A table of codes is looked up whole, so its values are never multiplied in the stage.
+    let looks_up = mem.codebook().present();
+    let element = elem_type_of::<O>();
+    let stage = comptime!(match looks_up {
+        true => None,
+        false => Some(element),
+    });
+    let split = src.scale_split(stage, products);
+    let levels = src.factor_levels();
+    comptime!(match for_sum {
+        true => split,
+        false => ScaleSplit::whole(levels, products),
+    })
 }
 
 /// This source's `line`-th load, read out of `stored`, decoded under its table and scales
@@ -117,6 +179,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     line: u32,
     #[comptime] dst: &Space,
     #[comptime] lands: VectorTile,
+    #[comptime] multiply: ScaleMultiply,
 ) {
     let load = this.vector_tile();
     let (sw, vw) = comptime!((load.values(), lands.values()));
@@ -125,14 +188,6 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let mem = this.mem("Tile::dequantize_from");
     let start = load.start(line, &space);
     let held = stored.read(load.index(&start, &space));
-    let through_products = reads_products::<O>(
-        comptime!(LoadDecode {
-            stored_as,
-            loaded: sw,
-            line: vw,
-        }),
-        mem,
-    );
     let scales = scales_per_load(this, lands.clone());
     let lines_under = comptime!(sw / vw / scales);
     let landed = comptime!(DecodedLanding {
@@ -148,9 +203,10 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         let decode = ScaledDecode::under::<O>(
             this.carried_scales()
                 .at_coords(&first, space.clone(), comptime!(Guard::Checked)),
-            through_products,
+            multiply,
         );
-        decode.write_lines::<S, O, I, WP, VW>(
+        write_decoded_lines::<S, O, I, WP, VW>(
+            &decode,
             held,
             out,
             &start,
@@ -215,10 +271,10 @@ fn reads_products<O: Numeric>(#[comptime] load: LoadDecode, mem: &Memory) -> com
     comptime!(into_fp8 && load.holds_e2m1_words() && !mem.codebook().present())
 }
 
-/// The values under one scale as their codes decode: the scale, and, for `e2m1` codes decoded into
-/// an 8-bit float, the product of every magnitude a code holds with it, which a code's value is
-/// looked up in rather than multiplied. Every value is the same whichever way it is made: its
-/// product in `f32`, rounded once.
+/// The values under one scale as their codes decode: the scale, multiplied in as `multiply`
+/// says, and, for `e2m1` codes decoded into an 8-bit float, the product of every magnitude a code
+/// holds with it, which a code's value is looked up in rather than multiplied. Every value is the
+/// same whichever way it is made: its exact product, rounded once.
 #[derive(CubeType, Clone)]
 struct ScaledDecode {
     pub scale: f32,
@@ -228,13 +284,13 @@ struct ScaledDecode {
     /// Those of codes 4 to 7.
     pub products_high: u32,
     #[cube(comptime)]
-    pub through_products: bool,
+    pub multiply: ScaleMultiply,
 }
 
 #[cube]
 impl ScaledDecode {
-    fn under<O: Numeric>(scale: f32, #[comptime] through_products: bool) -> ScaledDecode {
-        let (products_low, products_high) = if through_products {
+    fn under<O: Numeric>(scale: f32, #[comptime] multiply: ScaleMultiply) -> ScaledDecode {
+        let (products_low, products_high) = if comptime!(multiply == ScaleMultiply::Products) {
             e2m1_products_scaled_by::<O>(scale)
         } else {
             (0u32.runtime(), 0u32.runtime())
@@ -243,36 +299,7 @@ impl ScaledDecode {
             scale,
             products_low,
             products_high,
-            through_products,
-        }
-    }
-
-    /// Decode the `count` destination lines of `held` from its `first`-th on into `out`, `held`
-    /// being the load `landed` reads starting at `start`, and `out` the window it lands in.
-    #[allow(clippy::too_many_arguments)]
-    fn write_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
-        &self,
-        held: Vector<I, WP>,
-        out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
-        start: &Coords<u32>,
-        #[comptime] first: usize,
-        #[comptime] count: usize,
-        #[comptime] landed: &DecodedLanding,
-        mem: &Memory,
-    ) {
-        let vw = VW::value();
-        #[unroll]
-        for c in 0..count {
-            let offset = comptime!((first + c) * vw);
-            let to = landing(
-                &line_coords(start, &landed.load, offset, &landed.space),
-                &landed.space,
-                &landed.dst,
-            );
-            out.write(
-                landed.lands.index(&to, &landed.dst),
-                self.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as),
-            );
+            multiply,
         }
     }
 
@@ -284,10 +311,11 @@ impl ScaledDecode {
         mem: &Memory,
         #[comptime] stored_as: Packing,
     ) -> Vector<O, VW> {
-        if comptime!(self.through_products) {
-            self.looked_up::<O, I, WP, VW>(held, offset)
-        } else {
-            decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
+        match comptime!(self.multiply) {
+            ScaleMultiply::Products => self.looked_up::<O, I, WP, VW>(held, offset),
+            multiply => {
+                decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale, multiply)
+            }
         }
     }
 
@@ -308,6 +336,37 @@ impl ScaledDecode {
             bytes.insert(2 * w + 1, high);
         }
         Vector::<O, VW>::reinterpret(bytes)
+    }
+}
+
+/// Decode the `count` destination lines of `held` from its `first`-th on into `out` as `decode`
+/// says, `held` being the load `landed` reads starting at `start`, and `out` the window it lands
+/// in.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    decode: &ScaledDecode,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+    mem: &Memory,
+) {
+    let vw = VW::value();
+    #[unroll]
+    for c in 0..count {
+        let offset = comptime!((first + c) * vw);
+        let to = landing(
+            &line_coords(start, &landed.load, offset, &landed.space),
+            &landed.space,
+            &landed.dst,
+        );
+        out.write(
+            landed.lands.index(&to, &landed.dst),
+            decode.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as),
+        );
     }
 }
 
@@ -476,15 +535,19 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     scales: &Array<u32>,
 ) {
     let (load, lands) = (src.vector_tile(), this.vector_tile());
-    let (sw, vw) = comptime!((load.values(), lands.values()));
+    let vw = comptime!(lands.values());
     let per_load = this.decoded_scales_per_load(src);
     let space = comptime!(src.placement().space.clone());
     let dst = comptime!(this.placement().space.clone());
     let stored_as = src.packing();
-    // Every scale outside the block scales, one value a region, as `Factor::at_coords`
-    // multiplies them in after the innermost.
+    // The block scales the fetch held, kept by the decode or taken by the sum with every
+    // level outside them; then every kept level outside the block scales, one value a region,
+    // as `Factor::at_coords` multiplies them in after the innermost.
+    let split = decoded_split::<O>(src, &load, vw, true);
     let inner = src.carried_scales().innermost_scale();
-    let coarse = src.carried_scales().coarse();
+    let kept = src.with_kept_scales(split);
+    let keeps_inner = comptime!(split.kept_level_count > 0 || split.folds_whole_levels);
+    let coarse = kept.carried_scales().coarse();
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::store_decoded: a decoding fill fetched into registers should have a known share"
@@ -495,14 +558,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     let lines = Walk::copy(&fill, comptime!(loads).runtime());
     let mem = src.mem("Tile::store_decoded");
-    let through_products = reads_products::<O>(
-        comptime!(LoadDecode {
-            stored_as,
-            loaded: sw,
-            line: vw,
-        }),
-        mem,
-    );
     let mut out = this.nd_mut::<O, VW>();
     let landed = comptime!(DecodedLanding {
         load: load.clone(),
@@ -521,7 +576,8 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
                 &inner,
                 &lines,
                 coarse,
-                through_products,
+                comptime!(split.multiply),
+                keeps_inner,
                 mem,
                 t,
                 &landed,
@@ -532,8 +588,8 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 }
 
 /// [`store_decoded_lines`]'s turn `t` over `lines`: decode the load `raw` holds under the scales
-/// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`,
-/// where `landed` lands it.
+/// `inner` keeps, their words in `scales`, `per_load` a load, where the decode keeps them
+/// (`keeps_inner`), each times `coarse`, into `out`, where `landed` lands it.
 #[cube]
 fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     raw: &Array<Vector<I, WP>>,
@@ -542,7 +598,8 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     inner: &Tile,
     lines: &Walk,
     coarse: f32,
-    #[comptime] through_products: bool,
+    #[comptime] multiply: ScaleMultiply,
+    #[comptime] keeps_inner: bool,
     mem: &Memory,
     #[comptime] t: usize,
     #[comptime] landed: &DecodedLanding,
@@ -559,9 +616,14 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &line_coords(&start, &landed.load, s * lines_under * vw, &landed.space),
             &landed.space,
         );
-        let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
-        let decode = ScaledDecode::under::<O>(block * coarse, through_products);
-        decode.write_lines::<S, O, I, WP, VW>(
+        let scale = if comptime!(keeps_inner) {
+            inner.scale_in_word::<f32>(scales[t * per_load + s], &own) * coarse
+        } else {
+            coarse
+        };
+        let decode = ScaledDecode::under::<O>(scale, multiply);
+        write_decoded_lines::<S, O, I, WP, VW>(
+            &decode,
             held,
             out,
             &start,
@@ -647,10 +709,14 @@ pub fn check_scaled_copy(
     );
 }
 
-/// The `VW` values of `held` that `line` names, decoded and multiplied by `scale` in `f32`,
-/// rounded to `O` once. Read placed: an `e2m1` value decoded without its lift, which the scale
-/// carries, one multiply a line rather than one a value; the lift times a scale is past a half's
-/// range where its product with the value is not.
+/// The `VW` values of `held` that `line` names, decoded and multiplied by `scale` as `multiply`
+/// says. Read placed: an `e2m1` value decoded without its lift, its codes landing in lanes as
+/// the device's instructions place them ([`CodePlacement`]).
+///
+/// Multiplied in `f32` by the scale and the whole lift and rounded to `O` once ([`ScaleMultiply::Wide`],
+/// and alone where there is no scale): the lift times a scale is past a half's range where its
+/// product with the value is not. Multiplied in `O` by the scale times `2^p`
+/// ([`ScaleMultiply::Narrow`]), every product exact, the rest of the lift left to the sum.
 #[cube]
 fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     held: Vector<I, WP>,
@@ -658,13 +724,23 @@ fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     mem: &Memory,
     #[comptime] stored_as: Packing,
     scale: f32,
+    #[comptime] multiply: ScaleMultiply,
 ) -> Vector<O, VW> {
     let packing = stored_as.placed();
-    let lift = comptime!(packing.lift() as f32);
     let values = values_at::<S, I, WP, VW>(held, offset, packing);
-    let scaled = Vector::<f32, VW>::cast_from(mem.codebook().entries(values))
-        * Vector::<f32, VW>::cast_from(scale * lift);
-    Vector::<O, VW>::cast_from(scaled)
+    match comptime!(multiply) {
+        ScaleMultiply::Narrow { scale_lift_log2 } => {
+            let lift = comptime!(2f32.powi(scale_lift_log2));
+            Vector::<O, VW>::cast_from(values) * Vector::<O, VW>::cast_from(scale * lift)
+        }
+        ScaleMultiply::Unscaled | ScaleMultiply::Wide | ScaleMultiply::Products => {
+            let lift = comptime!(packing.lift() as f32);
+            Vector::<O, VW>::cast_from(
+                Vector::<f32, VW>::cast_from(mem.codebook().entries(values))
+                    * Vector::<f32, VW>::cast_from(scale * lift),
+            )
+        }
+    }
 }
 
 /// `e2m1` codes a packed word holds.

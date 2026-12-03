@@ -116,7 +116,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     let component_fanout = config.component_fanout;
 
     // Every value this nest reads is read under its factor, so an `e2m1` operand is read placed,
-    // its lift carried by the factor.
+    // its lift carried by the factor. A sum in memory takes no level of it.
     let (lhs, rhs) = (lhs.placed(), rhs.placed());
     for mat in 0..matrices {
         let lhs_mat = lhs.matrix_packed::<EL, L>(lhs_dimensions, mat);
@@ -127,6 +127,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
             comptime!(Side::Lhs),
             shape.space.clone(),
             shape.acc_dimensions,
+            comptime!(None),
         );
         let rhs_scales = rhs.reader(
             rhs_dimensions,
@@ -134,6 +135,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
             comptime!(Side::Rhs),
             shape.space.clone(),
             shape.acc_dimensions,
+            comptime!(None),
         );
         let mut acc_view =
             acc.matrix_accumulate::<E, A>(mat, shape.acc_dimensions, &shape.space, semiring.add());

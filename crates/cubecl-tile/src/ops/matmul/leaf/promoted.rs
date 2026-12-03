@@ -82,6 +82,10 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     // Every value this block reads is read under its factor, so an `e2m1` operand is read
     // placed, its lift carried by the factor: one multiply a scale, not one a value.
     let (lhs, rhs) = (lhs.placed(), rhs.placed());
+    // Each operand is contracted at the element the sum's opening reads it at.
+    let (lhs_source, rhs_source) = (lhs.fragment_source(), rhs.fragment_source());
+    let lhs_at = comptime!(lhs_source.element(rhs_source));
+    let rhs_at = comptime!(rhs_source.element(lhs_source));
     let lhs_mat = lhs.matrix_packed::<EL, L>(lhs_dimensions, 0usize);
     let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, 0usize);
     let lhs_scales = lhs.reader(
@@ -90,6 +94,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         comptime!(Side::Lhs),
         out.clone(),
         comptime!(acc_dimensions),
+        lhs_at,
     );
     let rhs_scales = rhs.reader(
         rhs_dimensions,
@@ -97,6 +102,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         comptime!(Side::Rhs),
         out.clone(),
         comptime!(acc_dimensions),
+        rhs_at,
     );
 
     let data = this.lines_mut::<T>();

@@ -161,10 +161,37 @@ impl CmmaData {
     }
 
     /// This fragment, whose first cell lies at `origin` of the sum's window, with each cell under
-    /// its `scales`, bounced through the fragment's slot of the plane's scratch as
-    /// [`mul_along`](Self::mul_along) bounces it: a cmma fragment is not read cell by cell.
+    /// its `scales`: in the registers its units hold its cells in where the target states which
+    /// unit holds which ([`scale_in_registers`](Self::scale_in_registers)), bounced through the
+    /// fragment's slot of the plane's scratch as [`mul_along`](Self::mul_along) bounces it where
+    /// it hides them, since such a fragment is not read cell by cell.
     pub fn scale<T: Numeric>(&self, scales: &mut CellScales, #[comptime] origin: (usize, usize)) {
-        self.bounced::<T>(|| self.scale_spilled::<T>(scales, origin));
+        let target = comptime::target_properties().comptime();
+        if comptime!(target.mma.fragment_positions == FragmentPositions::AsElementPositions) {
+            self.scale_in_registers::<T>(scales, origin);
+        } else {
+            self.bounced::<T>(|| self.scale_spilled::<T>(scales, origin));
+        }
+    }
+
+    /// [`scale`](Self::scale) in the registers this fragment's units hold its cells in
+    /// ([`Matrix::to_registers`]), written back where they were read
+    /// ([`Matrix::load_registers`]): no scratch and no barrier.
+    ///
+    /// # Assumptions
+    ///
+    /// - The target states its fragments' element positions
+    ///   ([`FragmentPositions::AsElementPositions`]).
+    ///
+    /// # Guarantees
+    ///
+    /// - The same cells under the same scales as the bounced scale.
+    pub fn scale_in_registers<T: Numeric>(
+        &self,
+        scales: &mut CellScales,
+        #[comptime] origin: (usize, usize),
+    ) {
+        scale_held_cells::<T>(self, scales, origin);
     }
 
     /// `self[i, :] *= factors[first + i]` for every slice `i` along the fragment's columns,
@@ -750,4 +777,57 @@ mod held_fragment_tests {
     fn a_held_fragment_refuses_another_element() {
         fragment_stored_at::expand::<f16, f32>(&test_scope());
     }
+}
+
+/// Each cell `fragment`'s unit holds, the fragment's first cell at `origin` of the sum's window,
+/// under its `scales`, multiplied in the unit's registers at the row and column the target's
+/// element positions give it, and written back into the fragment.
+///
+/// # Assumptions
+///
+/// - The target states its fragments' element positions, as [`Matrix::to_registers`] and
+///   [`Matrix::load_registers`] do.
+#[cube]
+fn scale_held_cells<T: Numeric>(
+    fragment: &CmmaData,
+    scales: &mut CellScales,
+    #[comptime] origin: (usize, usize),
+) {
+    let (m, n) = comptime!(fragment.shape);
+    // The depth names no cell of an accumulator.
+    let def = MmaDefinition::<T, T, T>::new(m, n, m);
+    register_acc_size::<T>(&def);
+    let layout = comptime!(fragment.layout);
+    let vector_size = def.vector_size(MatrixIdent::Accumulator);
+    let positions = def.element_positions(MatrixIdent::Accumulator);
+    let positions = comptime!(positions.expect(
+        "CmmaData::scale_in_registers: a target stating its fragments' positions should state \
+         its lanes' positions"
+    ));
+    let mut matrix = fragment.fragment.downcast::<T>();
+    let mut registers = matrix.to_registers::<NA>();
+    #[unroll]
+    for i in 0..registers.len() {
+        let mut cells = Sequence::<HeldCell>::new();
+        #[unroll]
+        for e in 0..vector_size {
+            let nth = comptime!(i * vector_size + e);
+            let (row, col) =
+                def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::Accumulator);
+            let (row, col) = laid_out(row, col, layout);
+            cells.push(HeldCell {
+                row: row + comptime!(origin.0 as u32),
+                col: col + comptime!(origin.1 as u32),
+                first_unit: comptime!({
+                    let (row, col) = match (positions.of_nth(0, nth), layout) {
+                        ((row, col), MatrixLayout::RowMajor) => (row, col),
+                        ((row, col), _) => (col, row),
+                    };
+                    Some((row + origin.0, col + origin.1))
+                }),
+            });
+        }
+        registers[i] = scales.applied::<T, NA>(registers[i], &cells);
+    }
+    matrix.load_registers::<NA>(&registers);
 }

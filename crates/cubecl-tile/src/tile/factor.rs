@@ -6,9 +6,9 @@
 use cubecl::frontend::{
     AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, PlaceExpand,
 };
-use cubecl::ir::{ExpandValue, Scope, types::Fp8Format};
+use cubecl::ir::{ExpandValue, FloatKind, Scope, types::Fp8Format};
 use cubecl::prelude::*;
-use cubecl::quant::scheme::QuantValue;
+use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
 use crate::stage::pipeline::payload::base::{StageOperand, StageRequest, StageSpec, stage_one};
@@ -345,6 +345,45 @@ impl FactorExpand {
     pub fn free_stage(&self, scope: &Scope) {
         self.beside().clone().__expand_free_stage_method(scope);
     }
+
+    /// Each scale a value is read under, the innermost first, as a [`ScaleSplit`] reads it.
+    pub fn scale_levels(&self, scope: &Scope) -> Vec<ScaleLevel> {
+        self.leaves()
+            .map(|scale| ScaleLevel {
+                whole: !addresses_any(scope, scale),
+                words: word_field(scope, scale).is_some(),
+                dtype: scale_dtype(scope, scale),
+            })
+            .collect()
+    }
+
+    /// These scales as `split` deals them: the levels the decode of the values keeps, which
+    /// keep this factor's marks, and the levels the sum takes. Each level is read alone, under
+    /// none of the scales it carried, which are levels of their own.
+    pub fn split_by(&self, scope: &Scope, split: &ScaleSplit) -> (FactorExpand, FactorExpand) {
+        let levels = self.scale_levels(scope);
+        let (kept, taken): (Vec<_>, Vec<_>) = self
+            .leaves()
+            .zip(&levels)
+            .enumerate()
+            .partition(|(index, (_, level))| split.keeps(*index, level));
+        let alone = |levels: Vec<(usize, (&TileExpand, &ScaleLevel))>| {
+            levels
+                .into_iter()
+                .map(|(_, (scale, _))| scale.with_factor(FactorExpand::default()))
+                .collect()
+        };
+        (
+            FactorExpand {
+                scales: alone(kept),
+                ..self.clone()
+            },
+            FactorExpand {
+                scales: alone(taken),
+                ..FactorExpand::default()
+            },
+        )
+    }
 }
 
 impl FactorExpand {
@@ -587,6 +626,23 @@ fn word_field(scope: &Scope, scale: &TileExpand) -> Option<Field> {
     match scale.__expand_packing_method(scope) {
         Packing::Words { field } => Some(field),
         Packing::Plain | Packing::Packed { .. } => None,
+    }
+}
+
+/// The dtype `scale` is stored as, where it is one a scheme names: an `e4m3` scale is a `ue4m3`
+/// one, its sign bit clear.
+fn scale_dtype(scope: &Scope, scale: &TileExpand) -> Option<ScaleDtype> {
+    match fp8_format(scope, scale) {
+        Some(Fp8Format::E4M3) => return Some(ScaleDtype::UE4M3),
+        Some(Fp8Format::UE8M0) => return Some(ScaleDtype::UE8M0),
+        Some(Fp8Format::E5M2) => return None,
+        None => {}
+    }
+    match (scale.__expand_packing_method(scope), scale.element()) {
+        (Packing::Plain, ElemType::Float(FloatKind::F32)) => Some(ScaleDtype::F32),
+        (Packing::Plain, ElemType::Float(FloatKind::F16)) => Some(ScaleDtype::F16),
+        (Packing::Plain, ElemType::Float(FloatKind::BF16)) => Some(ScaleDtype::BF16),
+        _ => None,
     }
 }
 

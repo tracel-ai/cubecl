@@ -34,6 +34,12 @@ impl Instruction {
     /// cells and a manual-mma fragment's are each unit's own registers. A cmma fragment hides
     /// which unit holds a cell, so it is scaled only through a round trip in shared memory, and a
     /// plane group's sum only once its MMAs land.
+    ///
+    /// Superseded by [`ScaleSplit`](crate::ScaleSplit), which the opening of a sum, the fill of
+    /// a stage and a leaf's read compute alike, and which sends a level to the sum from the
+    /// target's fragment positions, a cmma fragment whose positions the target states being
+    /// scaled in its registers too: kept for callers that still take a scale out of an operand
+    /// themselves.
     pub fn scales_its_sum_in_place(self) -> bool {
         match self {
             Self::Registers { .. } | Self::Mma { .. } => true,

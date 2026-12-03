@@ -593,6 +593,13 @@ impl Tile {
         copy::dequantize_from(self, src)
     }
 
+    /// [`dequantize_from`](Tile::dequantize_from) into a stage a contraction reads: of `src`'s
+    /// scales, only the levels its decode keeps ([`scale_split`](Tile::scale_split)), the rest
+    /// left to the sum the stage feeds, which takes them as it opens.
+    pub(crate) fn dequantize_stage_from(&mut self, src: &Tile) {
+        copy::dequantize_stage_from(self, src)
+    }
+
     /// Writes `src`'s numbers into this tile packed, under the block scales this tile carries,
     /// which it computes: the mirror of [`dequantize_from`](Tile::dequantize_from). The tile's
     /// packing says the format its values are written in, and its innermost scale tile the dtype
@@ -899,8 +906,12 @@ impl Tile {
     /// [`dequantize_from`](Tile::dequantize_from) a source in memory, read in the source's own
     /// loads ([`vector_tile`](Tile::vector_tile)), a run or a rectangle of its stored tiles. The
     /// source may carry extra dimensions only if each is one wide.
-    pub(crate) fn copy_scaled_from<S: Numeric, R: Numeric>(&mut self, src: &Tile) {
-        scaled::copy_scaled_from::<S, R>(self, src)
+    pub(crate) fn copy_scaled_from<S: Numeric, R: Numeric>(
+        &mut self,
+        src: &Tile,
+        #[comptime] for_sum: bool,
+    ) {
+        scaled::copy_scaled_from::<S, R>(self, src, for_sum)
     }
 
     /// Loads of `src` the decoding fill of this stage deals one unit, where a register fetch can
@@ -1445,7 +1456,10 @@ impl Tile {
         queries::factor_dependencies(self, factors, row, col)
     }
 
-    /// The factor a leaf reads these values under.
+    /// The factor a leaf reads these values under: every level of their scales but those the sum
+    /// takes ([`scale_split`](Tile::scale_split)) where it contracts them at `contracted_at`, and
+    /// the part of their lift it does not carry. `None` where the sum takes no level, as a sum in
+    /// memory does.
     pub(crate) fn reader(
         &self,
         #[comptime] dimensions: MatrixDimensions,
@@ -1453,8 +1467,40 @@ impl Tile {
         #[comptime] side: Side,
         #[comptime] out: Space,
         #[comptime] acc_dimensions: MatrixDimensions,
+        #[comptime] contracted_at: Option<ElemType>,
     ) -> FactorReader {
-        scales::reader(self, dimensions, matrix, side, out, acc_dimensions)
+        scales::reader(
+            self,
+            dimensions,
+            matrix,
+            side,
+            out,
+            acc_dimensions,
+            contracted_at,
+        )
+    }
+
+    /// This sum, opened over `lhs · rhs`, carrying every level of their scales their splits send
+    /// to the sum ([`scale_split`](Tile::scale_split)), and the part of their lift it carries.
+    /// The drain applies them once a cell.
+    pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs)
+    }
+
+    /// These values under the levels of their scales `split` keeps for their decode alone.
+    pub(crate) fn with_kept_scales(&self, #[comptime] split: ScaleSplit) -> Tile {
+        scales::with_kept_scales(self, split)
+    }
+
+    /// How these values' scales are split between a decode that lands them in `stage`, read as
+    /// `products` says, and the sum they are contracted into ([`ScaleSplit::of`]). The fill of a
+    /// stage, a leaf's read and the opening of the sum all compute it here.
+    pub(crate) fn scale_split(
+        &self,
+        #[comptime] stage: Option<ElemType>,
+        #[comptime] products: ProductsRead,
+    ) -> comptime_type!(ScaleSplit) {
+        scales::scale_split(self, stage, products)
     }
 
     /// These values read placed: an `e2m1` field the device emulates decoded without its lift,

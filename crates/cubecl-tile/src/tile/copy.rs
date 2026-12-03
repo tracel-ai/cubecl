@@ -35,15 +35,23 @@ pub fn copy_as_stored(this: &mut Tile, src: &Tile) {
 #[cube]
 pub fn dequantize_from(this: &mut Tile, src: &Tile) {
     intrinsic!(|scope| DequantizeOp::trace(scope, |scope| {
-        decode_from::expand(scope, this, src)
+        decode_from::expand(scope, this, src, false)
     }))
 }
 
-/// [`dequantize_from`](Tile::dequantize_from)'s decode, as tracing writes it inside the op.
 #[cube]
-pub fn decode_from(this: &mut Tile, src: &Tile) {
+pub fn dequantize_stage_from(this: &mut Tile, src: &Tile) {
+    intrinsic!(|scope| DequantizeOp::trace(scope, |scope| {
+        decode_from::expand(scope, this, src, true)
+    }))
+}
+
+/// [`dequantize_from`](Tile::dequantize_from)'s decode, as tracing writes it inside the op: of
+/// the scales a sum takes too where `for_sum` ([`dequantize_stage_from`](Tile::dequantize_stage_from)).
+#[cube]
+pub fn decode_from(this: &mut Tile, src: &Tile, #[comptime] for_sum: bool) {
     match &src.kind() {
-        TileKind::Memory(_) => decode_into_memory(this, src),
+        TileKind::Memory(_) => decode_into_memory(this, src, for_sum),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => src.drained_into(&this.clone()),
         TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => panic!(
             "Tile::dequantize_from: values are decoded from memory, and a sum from its \
@@ -54,7 +62,7 @@ pub fn decode_from(this: &mut Tile, src: &Tile) {
 
 /// [`decode_from`] of a source in memory.
 #[cube]
-fn decode_into_memory(this: &mut Tile, src: &Tile) {
+fn decode_into_memory(this: &mut Tile, src: &Tile, #[comptime] for_sum: bool) {
     let into_memory = this.is_memory();
     comptime!(assert!(
         into_memory,
@@ -63,7 +71,7 @@ fn decode_into_memory(this: &mut Tile, src: &Tile) {
     ));
     let define!(Served) = this.element();
     let define!(Source) = src.read_element();
-    this.copy_scaled_from::<Served, Source>(src);
+    this.copy_scaled_from::<Served, Source>(src, for_sum);
 }
 
 #[cube]

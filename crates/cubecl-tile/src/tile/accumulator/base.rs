@@ -936,7 +936,8 @@ fn drain_as_opened<A: Numeric, Out: Numeric>(this: &Tile, dest: &Tile) {
 }
 
 /// The sum the planes holding this output open over `lhs · rhs` under `semiring`, at `EA`,
-/// opened at zero in the instruction the tile layer picks for a sum opened by `opened_by`.
+/// opened at zero in the instruction the tile layer picks for a sum opened by `opened_by`,
+/// carrying the part of its operands' scales their splits send to it ([`ScaleSplit`]).
 #[cube]
 fn opened_accumulator<EA: Numeric>(
     this: &Tile,
@@ -966,7 +967,9 @@ fn opened_accumulator<EA: Numeric>(
         register_cells: None,
         accumulation: Accumulation::Contraction(semiring),
     });
-    accumulator_in::<EA>(&place, lhs, spec)
+    // The sum takes the levels of its operands' scales their decodes leave it, and the part of
+    // their lift it carries: the same split their fills and leaves compute.
+    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs)
 }
 
 /// The instruction a plane-held sum at `out` of `lhs · rhs`, summed in `EA`, contracts

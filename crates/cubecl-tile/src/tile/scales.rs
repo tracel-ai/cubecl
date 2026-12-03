@@ -97,6 +97,7 @@ pub fn reader(
     #[comptime] side: Side,
     #[comptime] out: Space,
     #[comptime] acc_dimensions: MatrixDimensions,
+    #[comptime] contracted_at: Option<ElemType>,
 ) -> FactorReader {
     intrinsic!(|scope| {
         refuse_codebook(this, "a leaf's read");
@@ -104,7 +105,10 @@ pub fn reader(
         // A line is the run of a load along the innermost dimension; a load stored across several
         // columns is read as their runs, each placed at its own column.
         let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
-        let factor = this.carried_scales().clone();
+        // The levels the sum takes, and the part of the lift it carries, are its own; the reader
+        // multiplies in the rest.
+        let split = sum_split(this, scope, contracted_at);
+        let (factor, _) = this.carried_scales().split_by(scope, &split);
         if let Some(inner) = factor.innermost_tile() {
             check_innermost_scales(
                 &inner,
@@ -118,7 +122,7 @@ pub fn reader(
         }
         // A tile read placed carries its values' lift in its factor: one multiply of the coarse
         // levels, met once, and every value read under the factor even where it has no scale.
-        let lift = this.__expand_packing_method(scope).lift();
+        let lift = this.__expand_packing_method(scope).lift() * 2f64.powi(-split.sum_lift_log2);
         let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
         FactorReaderExpand {
             coarse,
@@ -165,11 +169,101 @@ fn coarse_under_lift(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> Nat
     }
 }
 
-/// `coarse` times the values' `lift`.
+/// `coarse` times the values' `lift`, a power of two.
 fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
     let lift: NativeExpand<f32> =
-        cubecl::ir::ExpandValue::constant((lift as u64).into(), f32::elem_type(scope)).into();
+        cubecl::ir::ExpandValue::constant(lift.into(), f32::elem_type(scope)).into();
     MulExpand::__expand_mul_method(coarse, scope, lift)
+}
+
+/// [`Tile::scale_split`].
+#[cube]
+pub fn scale_split(
+    this: &Tile,
+    #[comptime] stage: Option<ElemType>,
+    #[comptime] products: ProductsRead,
+) -> comptime_type!(ScaleSplit) {
+    intrinsic!(|scope| split_of(this, scope, stage, products))
+}
+
+/// [`scale_split`] as the kernel expands.
+fn split_of(
+    this: &TileExpand,
+    scope: &Scope,
+    stage: Option<ElemType>,
+    products: ProductsRead,
+) -> ScaleSplit {
+    let levels = this.carried_scales().scale_levels(scope);
+    let field = match this.__expand_packing_method(scope) {
+        Packing::Packed { field } => Some(field),
+        Packing::Plain | Packing::Words { .. } => None,
+    };
+    ScaleSplit::of(
+        &levels,
+        field,
+        stage,
+        products,
+        &scope.state().target_properties,
+    )
+}
+
+/// [`Tile::with_kept_scales`].
+#[cube]
+pub fn with_kept_scales(this: &Tile, #[comptime] split: ScaleSplit) -> Tile {
+    intrinsic!(|scope| {
+        let (kept, _) = this.carried_scales().split_by(scope, &split);
+        this.with_factor(kept)
+    })
+}
+
+/// [`Tile::with_operand_scales`].
+#[cube]
+pub fn with_operand_scales(sum: &Tile, lhs: &Tile, rhs: &Tile) -> Tile {
+    intrinsic!(|scope| {
+        let mut out = sum.clone();
+        let mut lift_log2 = 0;
+        for (operand, other) in [(lhs, rhs), (rhs, lhs)] {
+            let Some(split) = opened_split(operand, scope, other) else {
+                continue;
+            };
+            let (_, taken) = operand.carried_scales().split_by(scope, &split);
+            for scale in taken.each_alone() {
+                out = mul::expand(scope, &out, &scale);
+            }
+            lift_log2 += split.sum_lift_log2;
+        }
+        if lift_log2 != 0 {
+            let lift = Procedural::__expand_power_of_two_tile(scope, lift_log2);
+            out = mul::expand(scope, &out, &lift);
+        }
+        out
+    })
+}
+
+/// The split of `operand`'s scales a sum opened over it and `other` takes its part of: values
+/// a fill decodes or a leaf reads under their scales, contracted at the element their fragments
+/// meet `other`'s at. `None` for codes a block-scaled instruction or a lane run reads under their
+/// innermost scales alone, and for a product held in fragments.
+fn opened_split(operand: &TileExpand, scope: &Scope, other: &TileExpand) -> Option<ScaleSplit> {
+    let source = fragment_source::expand(scope, operand);
+    let element = source.element(fragment_source::expand(scope, other));
+    match source {
+        FragmentSource::Values(_) | FragmentSource::Landed(_) | FragmentSource::Decoded => {
+            Some(split_of(operand, scope, element, ProductsRead::Decoded))
+        }
+        FragmentSource::Codes { .. }
+        | FragmentSource::StoredCodes(_)
+        | FragmentSource::Fragments { .. } => None,
+    }
+}
+
+/// The split of these values a leaf reads where its sum contracts them at `contracted_at`, as
+/// the sum's opening computes it; every level kept where the sum takes none (`None`).
+fn sum_split(this: &TileExpand, scope: &Scope, contracted_at: Option<ElemType>) -> ScaleSplit {
+    match contracted_at {
+        Some(stage) => split_of(this, scope, Some(stage), ProductsRead::Decoded),
+        None => ScaleSplit::whole(this.carried_scales().depth(), ProductsRead::Decoded),
+    }
 }
 
 /// [`Tile::served_as`].

@@ -243,7 +243,7 @@ impl Meeting {
         let space = comptime!(dst.placement().space.clone());
         let staged = dst.packing();
         if src.decodes_into(staged) {
-            dst.dequantize_from(src);
+            dst.dequantize_stage_from(src);
         } else {
             self.fill_with_scales(dst, src, &space);
         }
