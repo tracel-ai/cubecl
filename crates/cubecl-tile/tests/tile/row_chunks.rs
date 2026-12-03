@@ -50,7 +50,7 @@ enum Leaf {
 /// `c = a · b` over a walk along `K` whose every region is one stage of `outer`'s tile, read a
 /// fragment of `inner` at a time through the instruction the accumulator picks, the stage laid
 /// out as `storage`.
-#[cube(launch)]
+#[cube(launch, create_dummy_kernel)]
 fn staged_k_walk<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
@@ -399,6 +399,93 @@ fn check(case: Case) {
         .custom(expected)
         .generate_with_f32_host_data();
     crate::support::assert_equals_approx(&got, &expected, 1e-3).enforce()
+}
+
+/// The IR hash of [`staged_k_walk`] over a `16 × 16` product of `f16` 128 deep in 8-wide lines,
+/// cut to the `instruction` shape, expanded against `device` and `target`: its fragments read out
+/// of a stage 32 deep in order, or out of the global tiles where `global`.
+pub(crate) fn fragment_ir_hash(
+    device: std::sync::Arc<cubecl::ir::DeviceProperties>,
+    target: std::sync::Arc<cubecl::ir::TargetProperties>,
+    instruction: [usize; 3],
+    global: bool,
+) -> u64 {
+    let client = cubecl::test_device().client();
+    let [edge_m, edge_n, edge_k] = instruction;
+    let (mn, k, stage_k, v) = (16, 128, 32, 8);
+    let input = ElemType::Float(cubecl::ir::FloatKind::F16);
+    let sum = f32::elem_type_native();
+    let tensor = |shape| {
+        TestInput::builder(client.clone(), shape)
+            .dtype(input)
+            .zeros()
+            .generate_without_host_data()
+    };
+    let (a, b) = (tensor(shape![mn, k]), tensor(shape![k, mn]));
+    let out = TestInput::builder(client.clone(), shape![mn, mn])
+        .dtype(sum)
+        .zeros()
+        .generate_without_host_data();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, mn), (N, mn), (K, k)]),
+            Levels::leaf(&[(M, edge_m), (N, edge_n), (K, edge_k)])
+                .walk(&[(M, mn / edge_m), (N, mn / edge_n), (K, stage_k / edge_k)])
+                .walk_every(&[M, N, K])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let step = ProductStep {
+        shape: instruction,
+        holder: space::ComputeScope::Plane,
+        lhs: FragmentSource::Values(input),
+        rhs: FragmentSource::Values(input),
+        sum,
+    };
+    let storage = step
+        .stage_storage(
+            StageStorage::Tiled {
+                block: vec![(M, edge_m), (N, edge_n), (K, stage_k)],
+                chunks: RowChunks::InOrder,
+                order: StageOrder::AsSource,
+            },
+            CopyEngine::default(),
+            &device,
+            &target,
+        )
+        .expect("the stub offers the Step's instruction");
+    let bind = |binding, element, dimensions: &'static [Dimension], width| {
+        launcher
+            .arg(binding, element)
+            .dimensions(dimensions)
+            .vectorize(width)
+            .build()
+            .unwrap()
+    };
+    let staging = if global {
+        Staging::Global
+    } else {
+        Staging::Stage
+    };
+    let kernel = staged_k_walk::create_dummy_kernel(
+        device,
+        target,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        bind(a.binding(), input, &[M, K], v).arg(),
+        bind(b.binding(), input, &[K, N], v).arg(),
+        bind(out.binding(), sum, &[M, N], 1).arg(),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        launcher.partitioning().level(1),
+        storage,
+        1,
+        staging,
+        sum,
+    );
+    super::schedule_ir::ir_hash(&kernel, "staged_k_walk")
 }
 
 /// A 64-byte row (32 `f16` of `K`), the block the cmma transport conflicts on, swizzled or padded:

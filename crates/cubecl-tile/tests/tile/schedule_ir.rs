@@ -3,7 +3,10 @@
 //! compared with the one recorded. A change that reshapes the schedules without meaning to change
 //! a kernel keeps every hash; one that changes a kernel on purpose says which, and why, in
 //! [`ROWS`]: each row names the hash the schedules expanded it to before stages in flight were
-//! counted apart from the copy engine ([`BASELINE`]), and whether it keeps it.
+//! counted apart from the copy engine ([`BASELINE`]), and whether it keeps it. The fragment rows
+//! pin how a manual mma loads its fragments, through `ldmatrix` or each unit's own reads, on a
+//! CUDA-like and an RDNA4-like stub ([`FragmentStub`]), recorded before the copy engine was
+//! chosen per move.
 //!
 //! The devices are stubs: what the Lowering reads to choose a copy engine and a ring (an async
 //! copy engine, a TMA engine and the barrier their copies land on, the shared memory a cube
@@ -18,10 +21,11 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
 use cubecl::ir::features::{MmaConfig, Tma};
 use cubecl::ir::{
-    DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties, OpaqueType,
-    TargetProperties, VectorSize,
+    DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties, MmaLanes,
+    MmaProperties, OpaqueType, TargetProperties, VectorSize,
 };
 use cubecl::prelude::*;
 use cubecl::profile::TimingMethod;
@@ -279,6 +283,63 @@ impl Stub {
     }
 }
 
+/// A device and target stub a manual mma's fragment loads expand against: the [`Stub::Rdna4`]
+/// device with no copy engine, offering only the manual mma of its shape over halves summed in
+/// `f32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FragmentStub {
+    /// A `16 × 8 × 16` mma over the `mma.sync` lanes, and `ldmatrix` for halves.
+    Cuda,
+    /// A `16 × 16 × 16` mma over RDNA4's lanes, and no `ldmatrix`.
+    Rdna4,
+}
+
+impl FragmentStub {
+    /// The instruction shape the stub offers, `m × n × k`.
+    pub(crate) fn shape(self) -> [usize; 3] {
+        match self {
+            FragmentStub::Cuda => [16, 8, 16],
+            FragmentStub::Rdna4 => [16, 16, 16],
+        }
+    }
+
+    /// The properties a kernel expands against.
+    pub(crate) fn properties(self) -> Arc<DeviceProperties> {
+        let mut device = (*Stub::Rdna4.properties()).clone();
+        let matmul = &mut device.features.matmul;
+        let (f16, f32) = (f16::elem_type_native(), f32::elem_type_native());
+        let [m, n, k] = self.shape().map(|edge| edge as u32);
+        matmul.cmma.clear();
+        matmul.mma.clear();
+        matmul.ldmatrix.clear();
+        matmul.ldmatrix_forms.clear();
+        matmul.mma.insert(MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f32,
+            m,
+            n,
+            k,
+        });
+        if self == FragmentStub::Cuda {
+            matmul.ldmatrix.insert(f16);
+        }
+        Arc::new(device)
+    }
+
+    /// The target a kernel expands for.
+    pub(crate) fn target(self) -> Arc<TargetProperties> {
+        let mma = match self {
+            FragmentStub::Cuda => MmaProperties {
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
+            },
+            FragmentStub::Rdna4 => AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        };
+        Arc::new(TargetProperties { mma })
+    }
+}
+
 /// The hash of `kernel`'s IR, its entrypoint's name (which hashes its comptime arguments) cut
 /// back to `base`, the kernel function's own name.
 pub(crate) fn ir_hash(kernel: &impl CubeKernel, base: &str) -> u64 {
@@ -449,6 +510,10 @@ enum Kernel {
     /// An NVFP4 weight decoded by the fill beside an `f16` activation
     /// ([`super::scaled::staged_stepped_ir_hash`]).
     Decoded,
+    /// A manual mma's fragments loaded on `stub`, out of a stage or, where `global`, out of the
+    /// global tiles ([`super::row_chunks::fragment_ir_hash`]); the row's own stub and stages in
+    /// flight are not read.
+    Fragment { stub: FragmentStub, global: bool },
 }
 
 /// What a row's IR is to the baseline's ([`BASELINE`]).
@@ -490,6 +555,12 @@ impl Row {
             Kernel::Pair(boxed) => ring_pair_hash(self.stub, boxed, self.in_flight),
             Kernel::Steps(boxed) => ring_steps_hash(self.stub, boxed, self.in_flight),
             Kernel::Decoded => super::scaled::staged_stepped_ir_hash(self.stub, self.in_flight),
+            Kernel::Fragment { stub, global } => super::row_chunks::fragment_ir_hash(
+                stub.properties(),
+                stub.target(),
+                stub.shape(),
+                global,
+            ),
         }
     }
 }
@@ -653,7 +724,40 @@ const ROWS: &[Row] = &[
         2,
         Expect::Kept,
     ),
+    row(
+        "fragments_cuda_stage",
+        fragments(FragmentStub::Cuda, false),
+        Stub::Rdna4,
+        1,
+        Expect::Kept,
+    ),
+    row(
+        "fragments_cuda_global",
+        fragments(FragmentStub::Cuda, true),
+        Stub::Rdna4,
+        1,
+        Expect::Kept,
+    ),
+    row(
+        "fragments_rdna4_stage",
+        fragments(FragmentStub::Rdna4, false),
+        Stub::Rdna4,
+        1,
+        Expect::Kept,
+    ),
+    row(
+        "fragments_rdna4_global",
+        fragments(FragmentStub::Rdna4, true),
+        Stub::Rdna4,
+        1,
+        Expect::Kept,
+    ),
 ];
+
+/// The fragment loads of `stub`, out of a stage or, where `global`, the global tiles.
+const fn fragments(stub: FragmentStub, global: bool) -> Kernel {
+    Kernel::Fragment { stub, global }
+}
 
 /// The hash each row's IR had before stages in flight were counted apart from the copy engine
 /// (an entrypoint's generic arguments kept, its hash cut), under the schedule each named: `slots` a stage in a slot of its own, `registers` the next
@@ -682,6 +786,10 @@ const BASELINE: &[(&str, u64)] = &[
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0x6599c1c8e60912ec),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),
+    ("fragments_cuda_stage", 0xd8bce204f2e44b81),
+    ("fragments_cuda_global", 0xb5dc1bf483cf993a),
+    ("fragments_rdna4_stage", 0xb6b7c631ebe715c3),
+    ("fragments_rdna4_global", 0x8db31d39d287830c),
 ];
 
 /// The hash each row's IR has now, by name.
@@ -708,6 +816,10 @@ const RECORDED: &[(&str, u64)] = &[
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0xdf5b51ed6e57d634),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),
+    ("fragments_cuda_stage", 0xd8bce204f2e44b81),
+    ("fragments_cuda_global", 0xb5dc1bf483cf993a),
+    ("fragments_rdna4_stage", 0xb6b7c631ebe715c3),
+    ("fragments_rdna4_global", 0x8db31d39d287830c),
 ];
 
 /// The hash `table` holds for `name`.
