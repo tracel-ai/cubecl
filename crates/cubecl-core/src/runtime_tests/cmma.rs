@@ -639,6 +639,86 @@ pub fn test_simple_1_typed<R: Runtime, I: Float + CubeElement, A: Float + CubeEl
 }
 
 #[cube(launch)]
+/// `out = lhs · rhs` with `A` and `B` as views of shared memory filled after the views are made, so
+/// a view read where it is made rather than at the multiply sees the memory before the fill.
+pub fn kernel_views(
+    lhs: &[f16],
+    rhs: &[f16],
+    out: &mut [f32],
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+) {
+    let mut stage_a = Shared::<[f16]>::new_slice(m * k);
+    let mut stage_b = Shared::<[f16]>::new_slice(k * n);
+    let a = cmma::MatrixView::new(stage_a.as_slice(), k as u32, cmma::MatrixLayout::RowMajor);
+    let b = cmma::MatrixView::new(stage_b.as_slice(), k as u32, cmma::MatrixLayout::ColMajor);
+    let mut i = UNIT_POS as usize;
+    while i < m * k {
+        stage_a[i] = lhs[i];
+        i += CUBE_DIM as usize;
+    }
+    let mut i = UNIT_POS as usize;
+    while i < k * n {
+        stage_b[i] = rhs[i];
+        i += CUBE_DIM as usize;
+    }
+    sync_cube();
+    let c = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        m,
+        n,
+        k,
+        cmma::MatrixLayout::Undefined,
+        0.0,
+    );
+    cmma::execute(&a, &b, &c, &c);
+    cmma::store(out, &c, n as u32, cmma::MatrixLayout::RowMajor);
+}
+
+/// [`kernel_views`] at the device's first `f16 · f16 → f32` shape, on small integers whose sums
+/// are exact.
+pub fn test_views<R: Runtime>(client: Client, cube_dimensions: CubeDim) {
+    let f16_type = ElemType::Float(FloatKind::F16);
+    let Some(config) = client.features().matmul.cmma.iter().copied().find(|c| {
+        c.a_type == f16_type && c.b_type == f16_type && c.cd_type == ElemType::Float(FloatKind::F32)
+    }) else {
+        println!("Unsupported, skipping");
+        return;
+    };
+    println!("Running config {config:?}");
+    let (m, n, k) = (config.m as usize, config.n as usize, config.k as usize);
+    let lhs: Vec<f16> = (0..m * k).map(|i| f16::from_f32((i % 7) as f32)).collect();
+    let rhs: Vec<f16> = (0..k * n).map(|i| f16::from_f32((i % 5) as f32)).collect();
+    let expected: Vec<f32> = (0..m * n)
+        .map(|cell| {
+            let (row, col) = (cell / n, cell % n);
+            (0..k)
+                .map(|i| lhs[row * k + i].to_f32() * rhs[col * k + i].to_f32())
+                .sum()
+        })
+        .collect();
+
+    let lhs_handle = client.create_from_slice(f16::as_bytes(&lhs));
+    let rhs_handle = client.create_from_slice(f16::as_bytes(&rhs));
+    let out = client.empty(core::mem::size_of::<f32>() * m * n);
+    kernel_views::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        cube_dimensions,
+        unsafe { BufferArg::from_raw_parts(lhs_handle, m * k) },
+        unsafe { BufferArg::from_raw_parts(rhs_handle, k * n) },
+        unsafe { BufferArg::from_raw_parts(out.clone(), m * n) },
+        m,
+        n,
+        k,
+    );
+
+    let actual = client.read_one_unchecked(out);
+    assert_eq!(f32::from_bytes(&actual), expected.as_slice());
+}
+
+#[cube(launch)]
 /// [`kernel_simple_m16n16k16_gmem`] with every fragment kept at a dummy type, then named at an
 /// element the kernel defines before the product.
 pub fn kernel_downcast(lhs: &[f16], rhs: &[f16], out: &mut [f32]) {
@@ -3244,6 +3324,13 @@ macro_rules! testgen_cmma {
                 TestRuntime,
                 half::f16,
             >(client, cube_dimensions);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_cmma_views() {
+            let client = TestRuntime::client(&Default::default());
+            let cube_dimensions = cube_dim::<TestRuntime>(&client);
+            cubecl_core::runtime_tests::cmma::test_views::<TestRuntime>(client, cube_dimensions);
         }
 
         #[$crate::runtime_tests::test_log::test]
