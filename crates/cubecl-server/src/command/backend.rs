@@ -7,10 +7,10 @@
 
 use crate::allocator::Pitch;
 use crate::id::KernelId;
+use crate::info_memory::InfoMemory;
 use crate::memory_management::drop_queue::{PendingDropQueue, StreamSyncer};
 use crate::memory_management::{ManagedMemoryBinding, MemoryManagement};
-use crate::metadata_cache::MetadataInfoCache;
-use crate::server::{Handle, IoError, LaunchError, ServerError};
+use crate::server::{IoError, LaunchError, ServerError};
 use crate::storage::StorageAllocator;
 use crate::stream::{EventStreamBackend, StreamCapture};
 use cubecl_common::bytes::Bytes;
@@ -45,8 +45,8 @@ pub trait DeviceStream {
     /// Where this stream sits in the graph-capture lifecycle.
     fn capturing(&mut self) -> &mut StreamCapture;
 
-    /// The per-launch metadata buffers this stream reuses.
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle>;
+    /// The device memory this stream's launches read their info from, on a storage of its own.
+    fn info_memory(&mut self) -> &mut InfoMemory<Self::DeviceStorage>;
 
     /// A cheap, copyable identifier for this stream.
     ///

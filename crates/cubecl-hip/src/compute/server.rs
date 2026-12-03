@@ -31,7 +31,6 @@ use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
 use cubecl_server::device::AmdDevice;
-use cubecl_server::metadata_cache::Lookup;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -889,7 +888,7 @@ impl HipServer {
             resources, info, ..
         } = bindings;
 
-        let info_handle = info_buffer(&mut command, info.data)?;
+        let info_resource = command.info_resource(info.data)?;
 
         // Resolving is also where a discarded launch's deferred allocations get their
         // device backing, so this can fail on a device the measured plan does
@@ -912,7 +911,7 @@ impl HipServer {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        resources.push(command.resource(info_handle.binding())?);
+        resources.push(info_resource);
         if launch_mode == LaunchMode::Resolve {
             return Ok(());
         }
@@ -921,35 +920,6 @@ impl HipServer {
         command.hold_peers(peers);
 
         Ok(())
-    }
-}
-
-/// Build — or reuse from the cache — the device buffer holding a launch's info
-/// words.
-///
-/// The info is read-only metadata with no tensor pointers in it, so sharing a
-/// buffer across launches — of different kernels, even — is sound, and it is
-/// what lets a stable-shape decode allocate and copy nothing inside a capture
-/// window. The cache's [`lookup`] makes every decision; the capture lifecycle
-/// drives its mode, so during a capture every buffer is kept and none evicted.
-///
-/// `words` is taken by value so a miss hands them to the cache as the key
-/// without cloning, and the buffer's bytes always equal the key's, so a hit is
-/// byte-identical to what the miss would have built.
-///
-/// [`lookup`]: cubecl_server::metadata_cache::MetadataInfoCache::lookup
-fn info_buffer(command: &mut Command<'_>, words: Vec<u64>) -> Result<Handle, ServerError> {
-    let stream = command.stream();
-    let mode = stream.capturing.cache_mode();
-    match stream.info_cache.lookup(mode, &words) {
-        Lookup::Hit(handle) => Ok(handle),
-        Lookup::Build { store } => {
-            let handle = command.create_metadata(bytemuck::cast_slice(&words))?;
-            if store {
-                command.stream().info_cache.store(words, handle.clone());
-            }
-            Ok(handle)
-        }
     }
 }
 

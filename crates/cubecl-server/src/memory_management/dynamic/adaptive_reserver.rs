@@ -53,7 +53,7 @@ const MIN_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 /// with a pool per size.
 ///
 /// What a workload allocates decides which pool serves it: zero-sized
-/// allocations and the metadata churn have a pool each, and everything else
+/// allocations and the small ones have a pool each, and everything else
 /// is carved from the [arena](ArenaReserver), whose pages follow the largest
 /// allocation served so far.
 ///
@@ -63,19 +63,18 @@ pub struct AdaptiveReserver {
     /// Zero-sized allocations, which cannot take an offset into a page (on
     /// wgpu at least).
     tiny: ExclusiveSliceReserver,
-    /// Kernel metadata — shapes, strides, scalars — churns thousands of tiny
-    /// slices. Kept off the arena's pages so they neither fragment them nor
-    /// count toward their size.
+    /// Small allocations, which churn by the thousand. Kept off the arena's
+    /// pages so they neither fragment them nor count toward their size.
     small: PagedSliceReserver,
     /// The small allocations kept apart from the room the stream's graphs share
     /// on `small`, as the separate arena keeps the larger ones apart from the
-    /// arena's: the metadata a graph keeps, and small work outside a capture
-    /// once graphs pin every page of `small`.
+    /// arena's: the small outputs and inputs a graph keeps, and small work
+    /// outside a capture once graphs pin every page of `small`.
     small_separate: PagedSliceReserver,
     /// Everything else.
     arena: ArenaReserver,
-    /// What outlives a graph capture — its outputs, the metadata its graph
-    /// keeps — apart from the arena, whose pages the stream's graphs share
+    /// What outlives a graph capture — its outputs — apart from the arena,
+    /// whose pages the stream's graphs share
     /// (see [`AllocationKind::GraphOutput`]), and work outside a capture its
     /// pages fit, once a graph guards an arena page. No graph's
     /// replay writes its free room, so they pack together whatever pages
@@ -181,8 +180,7 @@ impl AdaptiveReserver {
     ///
     /// A capture's temporaries share the room on pinned pages of the arena or
     /// of the small pool, by size. What [`AllocationKind::GraphOutput`] asks
-    /// for, the metadata a capture's info cache keeps for every graph among it,
-    /// goes to the separate arena or the small separate pool, since a buffer
+    /// for goes to the separate arena or the small separate pool, since a buffer
     /// kept past its capture must never sit where another graph's replay
     /// writes.
     ///
