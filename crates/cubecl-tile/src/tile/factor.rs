@@ -710,12 +710,10 @@ impl FactorReader {
             comptime!(self.values.clone()),
             comptime!(Guard::Checked),
         );
-        // Multiplied in `f32`, rounded to `E` once: a placed `e2m1` value is a lift short,
-        // which the factor carries, and the lift times a scale is past a half's range where its
-        // product with the value is not.
-        let scaled =
-            Vector::<f32, V>::cast_from(value) * Vector::<f32, V>::cast_from(scale * self.coarse);
-        Vector::<E, V>::cast_from(scaled)
+        // A placed value's lift is already in `coarse` ([`Tile::reader`]), so the decoder adds
+        // none: its values are taken as they are served.
+        let decoder = Decoder::new(comptime!(Packing::Plain), comptime!(DecodeSite::Registers));
+        decoder.scaled::<E, E, V>(value, scale * self.coarse)
     }
 }
 
