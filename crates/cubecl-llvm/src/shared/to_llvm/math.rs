@@ -1,4 +1,4 @@
-use crate::prelude::*;
+use crate::{prelude::*, shared::to_llvm::lower_by_target};
 use cubecl_core::ir::dialect::{
     bitwise::*,
     cmp::{FMaxNanOp, FMaxOp, FMinNanOp, FMinOp, SMaxOp, SMinOp, UMaxOp, UMinOp},
@@ -410,7 +410,26 @@ lower_float_bin_arith!(FAddOp => llvm::FAddOp, fma_contraction);
 lower_float_bin_arith!(FSubOp => llvm::FSubOp, fma_contraction);
 lower_float_bin_arith!(FMulOp => llvm::FMulOp, fma_contraction);
 lower_float_bin_arith!(FDivOp => llvm::FDivOp, no_fast_math);
-lower_float_bin_arith!(FRemOp => llvm::FRemOp, no_fast_math);
+lower_by_target!(FRemOp,
+    ["nvptx" Nvptx => crate::nvptx::math::remainder],
+    |op: &FRemOp, ctx, rewriter, _| lower_remainder(op, ctx, rewriter)
+);
+
+pub(crate) fn lower_remainder(
+    op: &FRemOp,
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+) -> Result<()> {
+    let rem = llvm::FRemOp::new_with_fast_math_flags(
+        ctx,
+        op.lhs(ctx),
+        op.rhs(ctx),
+        FastmathFlagsAttr::default(),
+    );
+    let result = insert(ctx, rewriter, &rem);
+    rewriter.replace_operation_with_values(ctx, op.get_operation(), vec![result]);
+    Ok(())
+}
 
 macro_rules! lower_binary_intrinsic_arith {
     ($cube_op:ty => $llvm_op:expr) => {

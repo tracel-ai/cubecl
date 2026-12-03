@@ -133,11 +133,48 @@ impl LowerOp for PowiOp {
 }
 
 #[cube]
-fn f_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
-    lhs - rhs * (lhs / rhs).floor()
+fn f_mod_floor<F: Float, N: Size>(
+    lhs: Vector<F, N>,
+    rhs: Vector<F, N>,
+    #[comptime] native_rem: bool,
+) -> Vector<F, N> {
+    if native_rem {
+        let rem = lhs % rhs;
+        let zero = Vector::<F, N>::zero();
+        let signs_differ = rem.less_than(&zero).not_equal(&rhs.less_than(&zero));
+        let adjust = rem.not_equal(&zero).vec_and(signs_differ);
+        select_many(adjust, rem + rhs, rem)
+    } else {
+        lhs - rhs * (lhs / rhs).floor()
+    }
 }
 
-lower_binary_math_arith!(FModFloorOp => f_mod_floor);
+#[op_interface_impl]
+impl LowerOp for FModFloorOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        define_scalar!(F);
+        define_size!(N);
+        let ctx = scope.ctx();
+        let lhs = self.lhs(ctx);
+        let rhs = self.rhs(ctx);
+        scope.register_value_type::<F, N>(lhs);
+
+        let native_rem = {
+            #[cfg(feature = "nvptx")]
+            {
+                ctx.target() == LlvmTarget::Nvptx && lhs.scalar_ty(ctx).is_float32(ctx)
+            }
+            #[cfg(not(feature = "nvptx"))]
+            {
+                false
+            }
+        };
+        vec![
+            f_mod_floor::expand::<F, N>(scope, lhs.into(), rhs.into(), native_rem)
+                .read_value(scope),
+        ]
+    }
+}
 
 #[cube]
 fn s_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Vector<I, N> {

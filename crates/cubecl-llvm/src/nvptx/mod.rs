@@ -7,6 +7,7 @@ pub mod builtins;
 pub mod codegen;
 pub(crate) mod inline_asm;
 pub mod libdevice;
+pub(crate) mod math;
 pub mod matrix;
 pub(crate) mod native_decode;
 #[cfg(test)]
