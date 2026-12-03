@@ -10,20 +10,26 @@
 //! own order.
 //!
 //! The map is read off the target's 16-bit instruction ([`LaneMap`]), adjacent cells of `k` a
-//! register vector: a pair on NVIDIA, eight on RDNA3. On NVIDIA's `m16n8k16` unit `u` holds the
-//! cells of quad `u % 4` along `k`, its first pair from the instruction's first eight values of
-//! `k` and its second from the last eight. On RDNA3's `16 × 16`, sixteen or thirty-two deep, unit
-//! `u` holds every value of `k` of its row, the plane's two halves holding the same rows.
+//! register vector: a pair on NVIDIA, eight on RDNA3 and RDNA4. On NVIDIA's `m16n8k16` unit `u`
+//! holds the cells of quad `u % 4` along `k`, its first pair from the instruction's first eight
+//! values of `k` and its second from the last eight. On RDNA3's `16 × 16`, sixteen or thirty-two
+//! deep, unit `u` holds every value of `k` of its row, the plane's two halves holding the same
+//! rows. On RDNA4's `16 × 16`, sixteen or thirty-two deep, unit `u` holds half `u / 16` of the
+//! `k` of row `u % 16`, in order, so one instruction's own order is already a lane run there.
 //! [`LaneMap::new`] admits the targets whose layout is one of these, and the component test
 //! checks the map on every unit.
+//!
+//! A contraction of packed codes loads both factors in lane runs even one instruction deep
+//! ([`DeepLoad::CodeRuns`](super::DeepLoad::CodeRuns)): only a lane run decodes a word of codes in
+//! registers, and the two factors then agree on the order of `k` whatever the instruction's own.
 //!
 //! A window of fewer rows than the units cover leaves the accumulator's cells past its rows
 //! holding whatever those units read: the rows a store drops, and that a fused consumer of the
 //! accumulator masks as it masks any cell past the product's edge.
 
 use cubecl::{
-    cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
-    ir::{TargetProperties, types::Fp8Format},
+    cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
+    ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
     prelude::*,
 };
 
@@ -34,10 +40,10 @@ use crate::*;
 pub const E2M1_PER_WORD: usize = 8;
 
 /// How a target's 16-bit manual-mma instruction lays `k` out across a plane's units: unit `u`
-/// holds part `u % units_per_row` of the instruction's `k` along row
-/// `(u / units_per_row) % rows_spanned` of an `A`, and `rows_spanned` further on where it holds a
-/// second, or along that column of a `B`. Units past `units_per_row × rows_spanned` hold what the
-/// first ones do.
+/// holds one of `units_per_row` parts of the instruction's `k` along one of `rows_spanned` rows
+/// of an `A`, and `rows_spanned` further on where it holds a second, or along that column of a
+/// `B`; which part and which row its [`LaneOrder`] says. Units past
+/// `units_per_row × rows_spanned` hold what the first ones do.
 ///
 /// Public so a host choosing the instruction a packed operand decodes into, before any kernel
 /// expands, reads the layout the lane runs load in (its `TryFrom<&TargetProperties>`).
@@ -53,6 +59,19 @@ pub struct LaneMap {
     rows_spanned: usize,
     /// Rows of the window one `A` unit holds; a `B` unit holds one column.
     rows_per_a_unit: usize,
+    /// Whether the units sharing a row, or those sharing a part of `k`, lie next to each other.
+    order: LaneOrder,
+}
+
+/// Which of its row and its part of `k` a unit's place in the plane counts first.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LaneOrder {
+    /// Unit `u` holds part `u % units_per_row` of row `(u / units_per_row) % rows_spanned`: the
+    /// units sharing a row lie next to each other.
+    PartsFirst,
+    /// Unit `u` holds row `u % rows_spanned` and part `u / rows_spanned`: the plane holds every
+    /// row once a part.
+    RowsFirst,
 }
 
 /// NVIDIA's `m16n8k16`: unit `u` holds quad `u % 4` of `k`, an `A`'s rows `u / 4` and
@@ -63,6 +82,7 @@ pub const NVIDIA_M16N8K16: LaneMap = LaneMap {
     units_per_row: 4,
     rows_spanned: 8,
     rows_per_a_unit: 2,
+    order: LaneOrder::PartsFirst,
 };
 
 /// RDNA3's `16 × 16`, sixteen or thirty-two deep: unit `u` holds every value of `k` along row
@@ -74,6 +94,18 @@ pub const RDNA3_16X16: LaneMap = LaneMap {
     units_per_row: 1,
     rows_spanned: 16,
     rows_per_a_unit: 1,
+    order: LaneOrder::PartsFirst,
+};
+
+/// RDNA4's `16 × 16`, sixteen or thirty-two deep: unit `u` holds half `u / 16` of the `k` along
+/// row `u % 16` of an `A`, or that column of a `B`, in order, every cell held once.
+pub const RDNA4_16X16: LaneMap = LaneMap {
+    edges: (16, 16),
+    depths: &[16, 32],
+    units_per_row: 2,
+    rows_spanned: 16,
+    rows_per_a_unit: 1,
+    order: LaneOrder::RowsFirst,
 };
 
 impl LaneMap {
@@ -89,6 +121,12 @@ impl LaneMap {
     /// The depths along `k` it lays out, shallowest first.
     pub fn depths(&self) -> &'static [usize] {
         self.depths
+    }
+
+    /// Values of `k` one unit holds of one `depth`-deep instruction: the run a fragment that deep
+    /// has each unit read, decode and scale.
+    pub fn values_per_unit(&self, depth: usize) -> usize {
+        self.slots_per_unit(depth)
     }
 }
 
@@ -108,8 +146,10 @@ impl TryFrom<&TargetProperties> for LaneMap {
     type Error = &'static str;
 
     /// The lane map `target` lays its 16-bit instruction out in: a 32-unit plane of 32-bit
-    /// registers, `A` along its rows and `B` along its columns, every cell held once (NVIDIA's
-    /// `m16n8k16`) or by both halves of the plane (RDNA3's `16 × 16`). The duplication says which.
+    /// registers, `A` along its rows and `B` along its columns, every cell held by both halves of
+    /// the plane (RDNA3's `16 × 16`) or once: the plane's second half starting the columns of a
+    /// `16 × 16` `B` over again where each half holds its own part of `k` (RDNA4's), NVIDIA's
+    /// `m16n8k16` otherwise.
     ///
     /// # Errors
     ///
@@ -121,14 +161,30 @@ impl TryFrom<&TargetProperties> for LaneMap {
             && mma.register_layout_a == MatrixLayout::RowMajor
             && mma.register_layout_b == MatrixLayout::ColMajor;
         let refused = "the target lays out no 16-bit instruction lane runs read: NVIDIA's \
-                       m16n8k16 or RDNA3's 16x16";
+                       m16n8k16, RDNA3's 16x16 or RDNA4's 16x16";
         match (mma.register_copy_count_a, mma.register_copy_count_b) {
             _ if !laid_out => Err(refused),
+            (1, 1) if halves_split_k(target) => Ok(RDNA4_16X16),
             (1, 1) => Ok(NVIDIA_M16N8K16),
             (2, 2) => Ok(RDNA3_16X16),
             _ => Err(refused),
         }
     }
+}
+
+/// Whether the second half of `target`'s plane holds the first column of a 16-bit `16 × 16 × 16`
+/// `B` again, each half its own part of `k`, as its stated element positions place it: RDNA4's
+/// layout, where NVIDIA's `m16n8k16` gives unit 16 a column of its own.
+fn halves_split_k(target: &TargetProperties) -> bool {
+    let shape = MatrixShape::from((16, 16, 16));
+    let half = ElemType::Float(FloatKind::F16);
+    target
+        .mma
+        .element_positions_of(MatrixIdent::B, shape, half)
+        .is_some_and(|positions| {
+            let (row, col) = positions.of_nth(LaneMap::PLANE_UNITS / 2, 0);
+            col == 0 && row > 0
+        })
 }
 
 #[cube]
@@ -195,8 +251,9 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// Why `src`, a window of an `m × n × k` fragment of `T` in role `ident`, cannot load in lane
 /// runs; `None` where it can.
 ///
-/// It can where the fragment is deeper than its instruction, a 16-bit one whose shape is the
-/// target's [`LaneMap`]; its window runs along `k`; and it is plain, or `e2m1` codes under
+/// It can where the fragment is deeper than its instruction, or one instruction deep where the
+/// contraction holds packed codes (`load`, [`DeepLoad::CodeRuns`]), a 16-bit one whose shape is
+/// the target's [`LaneMap`]; its window runs along `k`; and it is plain, or `e2m1` codes under
 /// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
 /// of two. A coarser level is the product's to apply to the accumulator.
 #[cube]
@@ -205,6 +262,7 @@ pub fn lane_runs_decline<T: Numeric>(
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
     #[comptime] shape: MmaShape,
+    #[comptime] load: DeepLoad,
 ) -> comptime_type!(Option<&'static str>) {
     let k = shape.k;
     let depth = instruction_depth::<T>(shape);
@@ -213,6 +271,7 @@ pub fn lane_runs_decline<T: Numeric>(
     let packing = src.packing();
     let levels = src.factor_levels();
     let scales = src.innermost_factor().inner_fp8();
+    let one_step = comptime!(load == DeepLoad::CodeRuns);
     let along_k = comptime!(match ident {
         MatrixIdent::A => layout == MatrixLayout::RowMajor,
         MatrixIdent::B => layout == MatrixLayout::ColMajor,
@@ -228,13 +287,13 @@ pub fn lane_runs_decline<T: Numeric>(
     // Each refusal, in the order they are checked: the first that holds is the one named.
     comptime!(first_refusal([
         (
-            k <= depth,
+            k <= depth && !one_step,
             "the fragment is one instruction deep, which keeps the instruction's own order",
         ),
         (
             bytes != 2 || map.is_none(),
-            "lane runs read a 16-bit m16n8k16 or RDNA3 16x16 layout, which this target or \
-                 element is not",
+            "lane runs read a 16-bit m16n8k16, RDNA3 16x16 or RDNA4 16x16 layout, which this \
+                 target or element is not",
         ),
         (
             !along_k,
@@ -368,8 +427,17 @@ impl LaneRun {
 
     /// The first value of `k` of this unit's run: its part of the instruction's `k`.
     fn first(#[comptime] run: LaneRun) -> u32 {
+        LaneRun::unit_part(run) * comptime!(run.len as u32)
+    }
+
+    /// The part of the instruction's `k` this unit holds, as its target's [`LaneOrder`] counts it.
+    fn unit_part(#[comptime] run: LaneRun) -> u32 {
         let units_per_row = comptime!(run.map.units_per_row as u32);
-        (UNIT_POS_PLANE % units_per_row) * comptime!(run.len as u32)
+        let rows_spanned = comptime!(run.map.rows_spanned as u32);
+        match comptime!(run.map.order) {
+            LaneOrder::PartsFirst => UNIT_POS_PLANE % units_per_row,
+            LaneOrder::RowsFirst => (UNIT_POS_PLANE / rows_spanned) % units_per_row,
+        }
     }
 
     /// The window row this unit reads for its held row `held_row`. Past a short window's rows the
@@ -386,8 +454,18 @@ impl LaneRun {
     }
 
     /// The first row this unit holds: its group of units sharing a row, wrapped onto the rows the
-    /// units span where the plane's later units hold what its first ones do.
+    /// units span where the plane's later units hold what its first ones do, or its place among
+    /// the rows where the plane counts them first.
     fn unit_row(#[comptime] run: LaneRun) -> u32 {
+        let rows_spanned = comptime!(run.map.rows_spanned as u32);
+        match comptime!(run.map.order) {
+            LaneOrder::PartsFirst => LaneRun::row_of_parts_first(run),
+            LaneOrder::RowsFirst => UNIT_POS_PLANE % rows_spanned,
+        }
+    }
+
+    /// [`unit_row`](LaneRun::unit_row) where the units sharing a row lie next to each other.
+    fn row_of_parts_first(#[comptime] run: LaneRun) -> u32 {
         let row = UNIT_POS_PLANE / comptime!(run.map.units_per_row as u32);
         if run.map.duplicated() {
             row % comptime!(run.map.rows_spanned as u32)
@@ -397,8 +475,9 @@ impl LaneRun {
     }
 }
 
-/// Load `fragment`, an `m × n × k` fragment of role `ident` deeper than its instruction, from
-/// `src` in lane runs: each unit reads its run along each of its rows of the window.
+/// Load `fragment`, an `m × n × k` fragment of role `ident` deeper than its instruction, or one
+/// instruction deep where `load` is [`DeepLoad::CodeRuns`], from `src` in lane runs: each unit
+/// reads its run along each of its rows of the window.
 #[cube]
 pub fn load_lane_runs<T: Numeric, N: Size>(
     src: &Tile,
@@ -406,8 +485,9 @@ pub fn load_lane_runs<T: Numeric, N: Size>(
     #[comptime] ident: MatrixIdent,
     #[comptime] layout: MatrixLayout,
     #[comptime] shape: MmaShape,
+    #[comptime] load: DeepLoad,
 ) {
-    let decline = lane_runs_decline::<T>(src, ident, layout, shape);
+    let decline = lane_runs_decline::<T>(src, ident, layout, shape, load);
     comptime!(if let Some(why) = decline {
         panic!("MmaData::load: a fragment deeper than its instruction loads in lane runs: {why}")
     });
@@ -622,6 +702,8 @@ mod tests {
             (NVIDIA_M16N8K16, MatrixIdent::B, 2, 2),
             (RDNA3_16X16, MatrixIdent::A, 2, 8),
             (RDNA3_16X16, MatrixIdent::B, 2, 8),
+            (RDNA4_16X16, MatrixIdent::A, 1, 8),
+            (RDNA4_16X16, MatrixIdent::B, 1, 8),
         ] {
             let run = two_steps(map, ident, registers_per_step, cells_per_register);
             let mut registers: Vec<_> = (0..run.rows_per_unit())
@@ -663,5 +745,37 @@ mod tests {
         assert_eq!(run(RDNA3_16X16, MatrixIdent::B, 16).covered_rows(), 16);
         assert!(run(RDNA3_16X16, MatrixIdent::B, 8).short());
         assert!(!run(NVIDIA_M16N8K16, MatrixIdent::B, 8).short());
+        assert_eq!(run(RDNA4_16X16, MatrixIdent::A, 16).covered_rows(), 16);
+    }
+
+    /// A target that holds each `16 × 16` cell once is RDNA4's where its plane's second half starts
+    /// the columns of a `B` over again, NVIDIA's `m16n8k16` where it holds columns of its own.
+    #[test]
+    fn a_target_holding_each_cell_once_is_told_apart_by_its_positions() {
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+        let rdna4 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        };
+        let rdna3 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
+        };
+        let nvidia = TargetProperties {
+            mma: cubecl::ir::MmaProperties {
+                lanes: cubecl::ir::MmaLanes::MmaSync,
+                ..Default::default()
+            },
+        };
+        assert_eq!(LaneMap::try_from(&rdna4), Ok(RDNA4_16X16));
+        assert_eq!(LaneMap::try_from(&rdna3), Ok(RDNA3_16X16));
+        assert_eq!(LaneMap::try_from(&nvidia), Ok(NVIDIA_M16N8K16));
+    }
+
+    /// On RDNA4 one instruction's own order is a lane run: unit `u` holds the run of half `u / 16`
+    /// of `k` along row `u % 16`, eight values of a sixteen-deep instruction.
+    #[test]
+    fn an_rdna4_unit_holds_half_of_k_along_its_row() {
+        assert_eq!(RDNA4_16X16.values_per_unit(16), 8);
+        assert_eq!(RDNA4_16X16.values_per_unit(32), 16);
+        assert!(!RDNA4_16X16.duplicated());
     }
 }

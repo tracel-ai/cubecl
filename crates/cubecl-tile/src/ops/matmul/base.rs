@@ -503,7 +503,9 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, shape);
     assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, shape);
     let steps = lane_run_steps::<EL>(shape);
-    let refuses = comptime!(form.is_none() && steps == 1);
+    let load = deep_load(lhs, rhs);
+    // Codes one instruction deep decode in lane runs as they load, as deeper ones do.
+    let refuses = comptime!(form.is_none() && steps == 1 && load != DeepLoad::CodeRuns);
     refuse_factors_for_mma_where(lhs, rhs, refuses);
     flattened_k(lhs, rhs, out);
     d.mma::<E, EL, ER>(lhs, rhs, k)

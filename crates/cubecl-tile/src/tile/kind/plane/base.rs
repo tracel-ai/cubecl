@@ -1279,9 +1279,10 @@ impl PlanePartition {
                 comptime!(1usize)
             }
         };
+        // Codes decode in lane runs as each fragment loads, one instruction deep too.
         let fill = comptime!(FragmentFill::of(
             form,
-            block_scaled || lane_runs > 1,
+            block_scaled || lane_runs > 1 || load == DeepLoad::CodeRuns,
             scaled,
             packing,
             shared

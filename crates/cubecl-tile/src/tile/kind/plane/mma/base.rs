@@ -41,8 +41,9 @@ pub struct MmaFragmentSpec {
 
 /// How a fragment deeper than its instruction loads, which sets the order its registers hold `k`
 /// in. A contraction pairs the registers of its two factors, so both load the same way: lane runs
-/// where the contraction loads both out of memory and one out of global memory, a step at a time
-/// everywhere else ([`MmaData::mma`]).
+/// where the contraction loads both out of memory and one holds packed codes, at any depth; lane
+/// runs where one lies in global memory, deeper than its instruction; a step at a time everywhere
+/// else ([`MmaData::mma`]).
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum DeepLoad {
     /// A step at a time, each in the instruction's own order: what `ldmatrix` reads out of shared
@@ -52,6 +53,10 @@ pub enum DeepLoad {
     /// Each unit's slots one contiguous run of `k`, which it reads in whole loads
     /// ([`load_lane_runs`]).
     LaneRuns,
+    /// [`LaneRuns`](Self::LaneRuns) one instruction deep too: a factor of packed codes decodes
+    /// only in a lane run, and a lane run of one step need not be the instruction's own order,
+    /// so its partner loads in one as well.
+    CodeRuns,
 }
 
 /// One role's register array, each role at its own width (`NL`/`NR`/`NA`), at the element the
@@ -1146,7 +1151,7 @@ fn load_operand<T: Numeric, N: Size>(
     #[comptime] load: DeepLoad,
 ) {
     let steps = lane_run_steps::<T>(spec.shape);
-    if comptime!(steps > 1) {
+    if comptime!(steps > 1 || load == DeepLoad::CodeRuns) {
         load_deep(src, fragment, ident, spec, load)
     } else {
         load_fragment(
@@ -1176,7 +1181,9 @@ fn load_deep<T: Numeric, N: Size>(
 ) {
     match load {
         DeepLoad::Steps => load_in_steps(src, fragment, ident, spec),
-        DeepLoad::LaneRuns => load_lane_runs(src, fragment, ident, spec.layout, spec.shape),
+        DeepLoad::LaneRuns | DeepLoad::CodeRuns => {
+            load_lane_runs(src, fragment, ident, spec.layout, spec.shape, load)
+        }
     }
 }
 
