@@ -5,7 +5,9 @@ use crate::{
         ErrorGraph, FailureId, ManagedMemoryId, SharedMemoryBindings, release_or_leak,
     },
     server::{BufferBinding, ServerError},
-    stream::{FailureStore, Failures, StreamFactory, StreamMemory, StreamPool, base},
+    stream::{
+        FailureStore, Failures, StreamCapture, StreamFactory, StreamMemory, StreamPool, base,
+    },
 };
 use core::any::Any;
 use cubecl_environment::collections::HashMap;
@@ -53,6 +55,8 @@ pub trait EventStreamBackend: 'static {
     fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError>;
     /// Wait for the given event synching the CPU.
     fn wait_event_sync(event: Self::Event) -> Result<(), ServerError>;
+    /// Where `stream` is in the graph-capture lifecycle, and the memory its recording holds.
+    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture;
 }
 
 /// Manages multiple streams with synchronization logic based on shared bindings.
@@ -61,6 +65,9 @@ pub trait EventStreamBackend: 'static {
 /// when bindings (e.g., buffers) are shared across different streams.
 #[derive(Debug)]
 pub struct MultiStream<B: EventStreamBackend> {
+    /// Declared first, so it drops first: its thread is joined while the streams whose events
+    /// it waits on, and whose pinned memory it releases, still exist.
+    gc: GcThread<B>,
     /// The map of stream IDs to their corresponding stream wrappers.
     streams: StreamPool<EventStreamBackendWrapper<B>>,
     /// Every failure the device is still holding, and the write scope's
@@ -68,8 +75,7 @@ pub struct MultiStream<B: EventStreamBackend> {
     failures: Failures,
     /// The logger used by the server.
     pub logger: Arc<ServerLogger>,
-    max_streams: usize,
-    gc: GcThread<B>,
+    max_stream_count: usize,
     shared_bindings_pool: Vec<(ManagedMemoryId, StreamId, u64)>,
 }
 
@@ -154,16 +160,24 @@ impl<B: EventStreamBackend> StreamFactory for EventStreamBackendWrapper<B> {
     }
 }
 
+/// The thread that waits each [`GcTask`]'s event and then releases what it
+/// holds, joined when dropped.
+///
+/// Joined, not detached: its waits and releases call into the device's runtime,
+/// so it is done before the streams that fed it are, rather than racing whatever
+/// tears that runtime down after them, as a process exiting does.
 #[derive(Debug)]
 struct GcThread<B: EventStreamBackend> {
-    sender: SyncSender<GcTask<B>>,
+    /// `None` once dropped, which ends the thread's loop.
+    sender: Option<SyncSender<GcTask<B>>>,
+    thread: Option<cubecl_environment::thread::JoinHandle<()>>,
 }
 
 impl<B: EventStreamBackend> GcThread<B> {
     fn new() -> GcThread<B> {
         let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B>>(8);
 
-        cubecl_environment::thread::spawn(move || {
+        let thread = cubecl_environment::thread::spawn(move || {
             while let Ok(event) = recv.recv() {
                 match B::wait_event_sync(event.event) {
                     Ok(()) => core::mem::drop(event.to_drop),
@@ -172,15 +186,35 @@ impl<B: EventStreamBackend> GcThread<B> {
             }
         });
 
-        GcThread { sender }
+        GcThread {
+            sender: Some(sender),
+            thread: Some(thread),
+        }
     }
+
     fn register(&self, task: GcTask<B>) {
-        self.sender.send(task).unwrap()
+        self.sender
+            .as_ref()
+            .expect("the sender lives until the thread is dropped")
+            .send(task)
+            .unwrap()
     }
 }
 
-fn stream_index(stream_id: &StreamId, max_streams: usize) -> usize {
-    stream_id.value as usize % max_streams
+impl<B: EventStreamBackend> Drop for GcThread<B> {
+    fn drop(&mut self) {
+        // Closing the channel ends the loop once the queued tasks are released.
+        core::mem::drop(self.sender.take());
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::warn!("the stream garbage collector panicked");
+        }
+    }
+}
+
+fn stream_index(stream_id: &StreamId, max_stream_count: usize) -> usize {
+    stream_id.value as usize % max_stream_count
 }
 
 impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
@@ -241,7 +275,7 @@ impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
 
     /// Enqueue a task to be cleaned.
     pub fn gc(&mut self, gc: GcTask<B>) {
-        self.gc.sender.send(gc).unwrap();
+        self.gc.register(gc);
     }
 }
 
@@ -252,6 +286,11 @@ impl<'a, B: EventStreamBackend> Drop for ResolvedStreams<'a, B> {
         }
 
         let stream = self.streams.get_mut(&self.current);
+        let capture = B::capturing(&mut stream.stream);
+        if capture.is_recording() {
+            capture.retain_shared(&mut self.analysis.pinned);
+            return;
+        }
         let event_origin = B::flush(&mut stream.stream, self.failures);
 
         let stream_gc = &mut unsafe { self.streams.get_special(0) }.stream;
@@ -277,14 +316,14 @@ impl<B: EventStreamBackend> MultiStream<B> {
     }
 
     /// Creates an empty multi-stream.
-    pub fn new(logger: Arc<ServerLogger>, backend: B, max_streams: u8) -> Self {
+    pub fn new(logger: Arc<ServerLogger>, backend: B, max_stream_count: u8) -> Self {
         let wrapper = EventStreamBackendWrapper { backend };
         Self {
-            streams: StreamPool::new(wrapper, max_streams, 1),
+            gc: GcThread::new(),
+            streams: StreamPool::new(wrapper, max_stream_count, 1),
             failures: Failures::new(logger.clone()),
             logger,
-            max_streams: max_streams as usize,
-            gc: GcThread::new(),
+            max_stream_count: max_stream_count as usize,
             shared_bindings_pool: Vec::new(),
         }
     }
@@ -296,7 +335,7 @@ impl<B: EventStreamBackend> MultiStream<B> {
 
     /// Enqueue a task to be cleaned.
     pub fn gc(&mut self, gc: GcTask<B>) {
-        self.gc.sender.send(gc).unwrap();
+        self.gc.register(gc);
     }
 
     /// The backend stream on `stream_id`'s slot when that slot was ever
@@ -375,13 +414,13 @@ impl<B: EventStreamBackend> MultiStream<B> {
 
         // We only consider handles whose stream is different from the current stream.
         for handle in handles.filter(|handle| handle.stream != stream_id) {
-            let index = stream_index(&handle.stream, self.max_streams);
+            let index = stream_index(&handle.stream, self.max_stream_count);
             // SAFETY: `stream_index` keeps the index within the regular streams.
             let stream = unsafe { self.streams.get_or_create_index(index) }?;
             let cursor_handle = B::handle_cursor(&stream.stream, handle);
 
             self.shared_bindings_pool.push((
-                handle.memory.descriptor().id,
+                handle.memory.descriptor().id(),
                 handle.stream,
                 cursor_handle,
             ));
@@ -395,7 +434,7 @@ impl<B: EventStreamBackend> MultiStream<B> {
         let current = self.streams.get_mut(&stream_id);
 
         for (handle_id, stream, cursor) in self.shared_bindings_pool.iter() {
-            let index = stream_index(stream, self.max_streams);
+            let index = stream_index(stream, self.max_stream_count);
 
             if let Some(last_synced) = current.last_synced.get(&index) {
                 if last_synced < cursor {
@@ -490,7 +529,8 @@ impl<B: EventStreamBackend> core::fmt::Debug for StreamWrapper<B> {
 pub(crate) struct SharedBindingAnalysis {
     slices: HashMap<usize, Vec<ManagedMemoryId>>,
     /// Every cross-stream binding of the task, kept alive until the consumer
-    /// stream's work completes (released by the GC thread after its event).
+    /// stream's work completes (released by the GC thread after its event), or, on a
+    /// recording stream, for the life of the graph it seals into.
     ///
     /// The origin stream's pools consider a slice free once no handle/binding
     /// references its descriptor, but the consumer's kernel may still be
@@ -526,6 +566,7 @@ impl SharedBindingAnalysis {
 mod tests {
     use crate::server::Handle;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use cubecl_runtime::server::DeviceCaptures;
 
     use super::*;
 
@@ -555,7 +596,7 @@ mod tests {
 
         let mut expected = SharedBindingAnalysis::default();
         expected.shared(
-            binding_2.memory.descriptor().id,
+            binding_2.memory.descriptor().id(),
             ms.streams.stream_index(&binding_2.stream),
         );
 
@@ -582,7 +623,7 @@ mod tests {
 
         let mut expected = SharedBindingAnalysis::default();
         expected.shared(
-            binding_2.memory.descriptor().id,
+            binding_2.memory.descriptor().id(),
             ms.streams.stream_index(&binding_2.stream),
         );
 
@@ -711,6 +752,34 @@ mod tests {
         wait_until_free(&observer);
     }
 
+    #[test_log::test]
+    fn recording_stream_hands_cross_stream_binding_to_its_capture() {
+        let logger = Arc::new(ServerLogger::default());
+        let stream_1 = StreamId { value: 1 };
+        let stream_2 = StreamId { value: 2 };
+
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut ms = MultiStream::new(logger, GatedBackend { gate }, MAX_STREAMS);
+        ms.resolve(stream_1, [].into_iter()).unwrap();
+        ms.resolve(stream_2, [].into_iter()).unwrap();
+        let capture = &mut ms.streams.get_mut(&stream_2).stream.capturing;
+        capture.prepare(stream_2).unwrap();
+        capture.begin().unwrap();
+
+        let handle = Handle::new(service(), stream_1, 10);
+        let observer = handle.memory.clone();
+        let binding = handle.binding();
+        drop(ms.resolve(stream_2, [&binding].into_iter()).unwrap());
+        drop(binding);
+
+        let capture = &mut ms.streams.get_mut(&stream_2).stream.capturing;
+        capture.end(stream_2).unwrap();
+        let retained = capture.take_retained_shared();
+        assert!(!retained.is_empty(), "the capture holds the binding");
+        drop(retained);
+        assert!(observer.is_free(), "the GC thread held nothing of it");
+    }
+
     fn wait_until_free(observer: &crate::memory_management::ManagedMemoryHandle) {
         let start = std::time::Instant::now();
         while !observer.is_free() {
@@ -728,8 +797,10 @@ mod tests {
 
     struct TestBackend;
 
-    #[derive(Debug, Default)]
-    struct TestStream;
+    #[derive(Debug)]
+    struct TestStream {
+        capturing: StreamCapture,
+    }
 
     #[derive(Debug)]
     struct TestEvent {}
@@ -740,9 +811,10 @@ mod tests {
         gate: Arc<AtomicBool>,
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct GatedStream {
         gate: Arc<AtomicBool>,
+        capturing: StreamCapture,
     }
 
     #[derive(Debug)]
@@ -790,6 +862,7 @@ mod tests {
         fn create_stream(&self) -> Result<Self::Stream, ServerError> {
             Ok(GatedStream {
                 gate: self.gate.clone(),
+                capturing: StreamCapture::new(&DeviceCaptures::default()),
             })
         }
 
@@ -810,6 +883,10 @@ mod tests {
             Ok(())
         }
 
+        fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+            &mut stream.capturing
+        }
+
         fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {
             0
         }
@@ -820,7 +897,9 @@ mod tests {
         type Event = TestEvent;
 
         fn create_stream(&self) -> Result<Self::Stream, ServerError> {
-            Ok(TestStream)
+            Ok(TestStream {
+                capturing: StreamCapture::new(&DeviceCaptures::default()),
+            })
         }
 
         fn flush(_stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
@@ -833,6 +912,10 @@ mod tests {
 
         fn wait_event_sync(_event: Self::Event) -> Result<(), ServerError> {
             Ok(())
+        }
+
+        fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+            &mut stream.capturing
         }
 
         fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {

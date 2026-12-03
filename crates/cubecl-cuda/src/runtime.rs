@@ -1,6 +1,6 @@
 use crate::{
     compiler::{CudaBackend, CudaCompilationOptions},
-    compute::{CudaServer, context::CudaContext},
+    compute::{CudaServer, communication::Nccl, context::CudaContext},
     device::CudaDevice,
 };
 use cubecl_common::{
@@ -14,9 +14,9 @@ use cubecl_core::{
     cmma::{LdMatrixForm, MatrixLayout, StMatrixForm},
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
-        ComplexKind, ContiguousElements, DeviceIdentity, DeviceProperties, ElemType, FloatKind,
-        HardwareProperties, MemoryDeviceProperties, MmaProperties, OpaqueType, PciVendor,
-        PhysicalDevice, TargetProperties, Type, VectorSize,
+        ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
+        MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
+        TargetProperties, Type, VectorSize,
         features::{AtomicUsage, ComplexUsage, Plane, Tma, TypeUsage},
         nvidia::SmArch,
     },
@@ -27,7 +27,7 @@ use cubecl_cpp::{
     cuda::{
         self,
         arch::{CudaArchitecture, CudaToolkitVersion},
-        mma::{CudaCmmaCompiler, manual::contiguous_elements_cuda},
+        mma::CudaCmmaCompiler,
     },
     register_supported_types,
     shared::{
@@ -37,17 +37,22 @@ use cubecl_cpp::{
 };
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_llvm::shared::lowered_features::{GpuTarget, restrict_features};
-use cubecl_monitoring::{DeviceUtilization, UtilizationUnavailable, gpu_utilization::CardCounters};
+use cubecl_monitoring::{
+    DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
+    gpu_utilization::CardCounters,
+};
 use cubecl_server::{
     allocator::PitchedMemoryLayoutPolicy,
     config::{CubeClRuntimeConfig, RuntimeConfig},
     logging::ServerLogger,
-    runtime::Runtime,
+    runtime::{DeviceDescription, DeviceKind, Runtime},
+    server::DeviceTransport,
 };
 #[cfg(windows)]
 use cudarc::driver::sys::cuDeviceGetLuid;
 use cudarc::driver::sys::{
-    CUDA_VERSION, CUdevice, cuDeviceGetPCIBusId, cuDeviceTotalMem_v2, cuDriverGetVersion,
+    CUDA_VERSION, CUdevice, CUdevice_attribute, cuDeviceGetPCIBusId, cuDeviceTotalMem_v2,
+    cuDriverGetVersion,
 };
 use std::{ffi::CStr, mem::MaybeUninit, sync::Arc};
 
@@ -131,8 +136,11 @@ impl DeviceService for CudaServer {
                 .expect("the memory pools are sized against the device's capacity");
             bytes.assume_init() as u64
         };
+        // Pages are a quarter of the device by policy; `cuMemAlloc` itself
+        // serves a single buffer up to the whole device.
         let mem_properties = MemoryDeviceProperties::new(max_memory / 4, mem_alignment as u64)
-            .with_max_memory(max_memory);
+            .with_max_memory(max_memory)
+            .with_max_allocation_size(max_memory);
 
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
@@ -173,6 +181,12 @@ impl DeviceService for CudaServer {
                 get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap() as u32,
             );
             let num_tensor_cores = tensor_cores_per_sm(&arch);
+            // `None` rather than `Some(0)` where the driver reports no L2, as the field asks.
+            let last_level_cache_size =
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+                    .ok()
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .filter(|&bytes| bytes > 0);
 
             comp_opts.warp_size = warp_size as usize;
 
@@ -194,7 +208,8 @@ impl DeviceService for CudaServer {
                     Some(8)
                 },
                 num_cpu_cores: None,
-                last_level_cache_size: None,
+                num_cpu_physical_cores: None,
+                last_level_cache_size,
                 max_vector_size: VectorSize::MAX,
                 cube_mma_reserved_shared_memory: 0,
             }
@@ -217,6 +232,13 @@ impl DeviceService for CudaServer {
             },
         );
         register_supported_types(&mut device_props);
+        // SAFETY: as above, read-only queries of a valid device.
+        device_props.features.host_memory_import = unsafe {
+            use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
+            let supports = |attribute| get_attribute(device_ptr, attribute).is_ok_and(|on| on != 0);
+            supports(CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)
+                && supports(CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED)
+        };
         for kind in [ComplexKind::C32, ComplexKind::C64] {
             let ty = ElemType::Complex(kind);
             device_props.register_type_usage(ty, TypeUsage::Conversion | TypeUsage::Buffer);
@@ -225,14 +247,31 @@ impl DeviceService for CudaServer {
                 ComplexUsage::Core | ComplexUsage::Compare | ComplexUsage::Math,
             );
         }
+        // A 16-bit float's atomic load and store are plain volatile accesses, which every arch
+        // has; its exchange is not, since `atomicExch` has no 16-bit overload.
+        for kind in [FloatKind::F16, FloatKind::BF16] {
+            let ty = Type::atomic(ElemType::Float(kind));
+            device_props.register_atomic_type_usage(ty, AtomicUsage::LoadStore);
+            device_props.register_shared_atomic_type_usage(ty, AtomicUsage::LoadStore);
+        }
+        // Shared memory takes the scalar atomics: PTX's vector atomics (`.v2`, `.v4`, `.v8`)
+        // address global memory only.
         if arch_version >= 60 {
             device_props.register_atomic_type_usage(
+                Type::atomic(ElemType::Float(FloatKind::F64)),
+                AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
+            );
+            device_props.register_shared_atomic_type_usage(
                 Type::atomic(ElemType::Float(FloatKind::F64)),
                 AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
             );
         }
         if arch_version >= 70 {
             device_props.register_atomic_type_usage(
+                Type::atomic(ElemType::Float(FloatKind::F16)),
+                AtomicUsage::Add,
+            );
+            device_props.register_shared_atomic_type_usage(
                 Type::atomic(ElemType::Float(FloatKind::F16)),
                 AtomicUsage::Add,
             );
@@ -360,6 +399,7 @@ impl DeviceService for CudaServer {
         // major version. Try to keep this up to date with new arch major revisions if they also
         // implement it.
         if arch_major == 10 || arch_major == 11 || arch_major == 12 {
+            comp_opts.supports_features.byte_pair_conversion = true;
             device_props
                 .register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
             device_props.register_type_usage(
@@ -374,14 +414,19 @@ impl DeviceService for CudaServer {
                 ElemType::Float(FloatKind::E3M2),
                 TypeUsage::Conversion | TypeUsage::Buffer,
             );
-            device_props.register_type_usage(
-                ElemType::Float(FloatKind::UE8M0),
-                TypeUsage::Conversion | TypeUsage::Buffer,
-            );
 
             if CUDA_VERSION >= 12080 {
                 device_props.features.tma.insert(Tma::SwizzleAtomicity);
             }
+        } else {
+            // Before sm_100 the part converts no fp4 itself, and both compilers decode it in
+            // software: cuda_fp4.h's own path, cubecl-llvm's codec. Emulated, a packed reader
+            // decodes the word's bits as `f16` pairs rather than code by code.
+            device_props.register_type_usage(
+                ElemType::Float(FloatKind::E2M1x2),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+            device_props.register_emulated_conversion(ElemType::Float(FloatKind::E2M1x2));
         }
 
         device_props.features.memory_reinterpret = true;
@@ -440,14 +485,16 @@ impl DeviceService for CudaServer {
             logger,
             policy,
         );
-        // SAFETY: the call only tries to `dlopen` each candidate name.
-        utilities.server_comm_enabled = unsafe { cudarc::nccl::sys::is_culib_present() };
+        utilities.device_transport = DeviceTransport::configured(|| {
+            Nccl::new(arch_version).map(|nccl| {
+                nccl.transport(utilities.properties.features.types.elem.keys().copied())
+            })
+        });
 
         CudaServer::new(
             cuda_ctx,
             mem_properties,
             options.memory_config,
-            mem_alignment,
             device_id,
             utilities,
             captures,
@@ -464,9 +511,9 @@ fn tensor_cores_per_sm(arch: &CudaArchitecture) -> Option<u32> {
         return None;
     }
     match arch.version {
-        70 | 75 => Some(8),                           // Volta, Turing
-        80 | 86 | 89 | 90 | 91 | 92 | 100 => Some(4), // Ampere, Hopper, Blackwell
-        _ => None,                                    // Unknown or unsupported architecture
+        70 | 75 => Some(8),  // Volta, Turing
+        80..=130 => Some(4), // Ampere, Ada, Hopper, Blackwell (B200 sm_100, B300 sm_103, RTX 50 sm_120)
+        _ => None,           // Unknown or unsupported architecture
     }
 }
 
@@ -482,14 +529,12 @@ impl Runtime for CudaRuntime {
         TargetProperties {
             mma: MmaProperties {
                 register_size_bits: 32,
-                const_plane_size: 32,
+                const_plane_lane_count: 32,
                 register_layout_a: MatrixLayout::RowMajor,
                 register_layout_b: MatrixLayout::ColMajor,
                 register_layout_acc: MatrixLayout::RowMajor,
-                register_duplication_a: 1,
-                register_duplication_b: 1,
-                register_duplication_acc: 1,
-                contiguous_elements: ContiguousElements::new(contiguous_elements_cuda),
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
             },
         }
     }
@@ -514,7 +559,64 @@ impl Runtime for CudaRuntime {
     }
 
     fn utilization(device: &Self::Device) -> Result<DeviceUtilization, UtilizationUnavailable> {
-        CardCounters::read(Self::client(device).properties().identity.physical.as_ref())
+        CardCounters::utilization(Self::client(device).properties().identity.physical.as_ref())
+    }
+
+    fn temperature(device: &Self::Device) -> Result<DeviceTemperature, UtilizationUnavailable> {
+        CardCounters::temperature(Self::client(device).properties().identity.physical.as_ref())
+    }
+
+    fn power(device: &Self::Device) -> Result<DevicePower, UtilizationUnavailable> {
+        CardCounters::power(Self::client(device).properties().identity.physical.as_ref())
+    }
+
+    fn description(device: &Self::Device) -> Option<DeviceDescription> {
+        // SAFETY: the call only tries to `dlopen` each candidate name; past it,
+        // the driver is loaded and initializing it cannot panic.
+        if !unsafe { cudarc::driver::sys::is_culib_present() } {
+            return None;
+        }
+        cudarc::driver::result::init().ok()?;
+        let handle = cudarc::driver::result::device::get(device.index as i32).ok()?;
+        // SAFETY: `handle` is a valid device the driver just handed out.
+        let attribute = |attribute| unsafe {
+            cudarc::driver::result::device::get_attribute(handle, attribute).ok()
+        };
+
+        let probe = DeviceProbe::of(handle);
+        let kind = match attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED) {
+            Some(1) => DeviceKind::Integrated,
+            _ => DeviceKind::Discrete,
+        };
+        let mut description = DeviceDescription::new(probe.name, kind);
+        description.physical = Some(probe.physical);
+        // SAFETY: `handle` is a valid device, and `bytes` is only read after the call
+        // reported writing it.
+        description.max_memory = unsafe {
+            let mut bytes = MaybeUninit::uninit();
+            cuDeviceTotalMem_v2(bytes.as_mut_ptr(), handle)
+                .result()
+                .ok()
+                .map(|()| bytes.assume_init() as u64)
+        };
+        description.architecture = match (
+            attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
+            attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
+        ) {
+            (Some(major), Some(minor)) => {
+                Some(SmArch::new((major * 10 + minor) as u32, false).target_cpu())
+            }
+            _ => None,
+        };
+        // SAFETY: `version` outlives the call, and is only read after it reported writing it.
+        description.driver_version = unsafe {
+            let mut version = 0;
+            cuDriverGetVersion(&mut version).result().ok().map(|()| {
+                // `1000 * major + 10 * minor`, as `CUDA_VERSION`.
+                format!("{}.{}", version / 1000, (version % 1000) / 10)
+            })
+        };
+        Some(description)
     }
 }
 

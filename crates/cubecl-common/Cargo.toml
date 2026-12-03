@@ -11,6 +11,7 @@ license.workspace = true
 name = "cubecl-common"
 readme.workspace = true
 repository = "https://github.com/tracel-ai/cubecl/tree/main/crates/cubecl-common"
+rust-version.workspace = true
 version.workspace = true
 
 
@@ -25,7 +26,6 @@ hash = ["xxhash-rust"]
 serde = []
 shared-bytes = ["cubecl-environment/shared-bytes"]
 std = ["cubecl-environment/std"]
-tracing = ["cubecl-environment/tracing"]
 
 
 [dependencies]
@@ -61,6 +61,9 @@ xxhash-rust = { workspace = true, features = [
     "const_xxh3",
 ], optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(target_has_atomic = "ptr")'.dependencies]
 spin = { workspace = true, features = ["mutex", "spin_mutex"] }
 
@@ -78,6 +81,8 @@ cfg_aliases = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+rmp-serde = "1.3.1"
+serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
 

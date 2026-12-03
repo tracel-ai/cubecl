@@ -1,261 +1,246 @@
 #[cfg(persistence)]
-use cubecl_environment::persistence::{Namespace, Store, StoreOptions};
+use cubecl_environment::persistence::{Store, StoreError, StoreOptions};
 
-use crate::throughput::{ThroughputKey, ThroughputValue};
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
-use cubecl_environment::collections::HashMap;
-use cubecl_environment::sync::Mutex;
-use cubecl_ir::{DeviceIdentity, DeviceProperties};
-
-/// The namespace segment naming which generation of probes wrote a value.
 #[cfg(persistence)]
-const GENERATION: &str = "probe-v";
+use crate::config::CubeClRuntimeConfig;
+use crate::device::HardwareIdentity;
+#[cfg(persistence)]
+use crate::namespace_version::NamespaceVersion;
+use crate::throughput::{LinkKey, ThroughputKey, ThroughputValue};
+use alloc::sync::Arc;
+use alloc::{format, string::String, vec::Vec};
+use cubecl_environment::collections::HashMap;
+#[cfg(persistence)]
+use cubecl_environment::config::RuntimeConfig;
+use cubecl_environment::sync::Mutex;
+use cubecl_ir::DeviceProperties;
 
-static GLOBAL_CACHE: Mutex<Option<HashMap<String, Arc<Mutex<ThroughputCache>>>>> = Mutex::new(None);
+/// The root of every throughput table's namespace.
+pub const ROOT: &str = "throughput";
 
-/// Caches the [`ThroughputValue`] for a given [`ThroughputKey`].
+#[cfg(persistence)]
+static PROBES: NamespaceVersion =
+    NamespaceVersion::new(ROOT, "probe-v", crate::throughput::PROBE_VERSION);
+
+type Caches<K> = Mutex<Option<HashMap<String, Arc<Mutex<ThroughputCache<K>>>>>>;
+
+static GLOBAL_CACHE: Caches<ThroughputKey> = Mutex::new(None);
+
+static LINK_CACHE: Caches<LinkKey> = Mutex::new(None);
+
+/// A key of a [`ThroughputCache`]: one stored where the cache persists, hashed where it lives in
+/// memory.
+#[cfg(persistence)]
+pub trait ThroughputCacheKey: cubecl_environment::persistence::StoreKey + core::fmt::Debug {}
+#[cfg(persistence)]
+impl<K: cubecl_environment::persistence::StoreKey + core::fmt::Debug> ThroughputCacheKey for K {}
+
+/// A key of a [`ThroughputCache`]: one hashed, since this build keeps the cache in memory.
+#[cfg(not(persistence))]
+pub trait ThroughputCacheKey: core::hash::Hash + Eq + core::fmt::Debug {}
+#[cfg(not(persistence))]
+impl<K: core::hash::Hash + Eq + core::fmt::Debug> ThroughputCacheKey for K {}
+
+/// Caches the [`ThroughputValue`] measured for a key: a [`ThroughputKey`] for one device, a
+/// [`LinkKey`] for the devices a link joins.
 ///
-/// This cache is used to avoid recomputing throughput values for the same key.
-/// Stores on disk when std is available, otherwise stores in memory.
-pub struct ThroughputCache {
-    #[cfg(not(persistence))]
-    cache: HashMap<ThroughputKey, ThroughputValue>,
+/// # Guarantees
+///
+/// - A value is kept for the rest of the process, whether the configuration turns the throughput
+///   cache off or not, so a key is measured once a process.
+/// - With the throughput cache on, and where the build persists, a value is also stored on disk,
+///   and a later run reads it back.
+/// - An error is never kept, so a device that was full, or a link asked while it skipped
+///   communication, is measured the next time it is asked.
+pub struct ThroughputCache<K = ThroughputKey> {
+    /// Each value measured where no disk store is open, read and written by its key.
+    values: HashMap<K, ThroughputValue>,
+    /// The values on disk, read and written by their key, where the configuration leaves the
+    /// throughput cache on.
     #[cfg(persistence)]
-    cache: Store<ThroughputKey, ThroughputValue>,
+    stored: Option<Store<K, ThroughputValue>>,
+}
+
+impl ThroughputCache<LinkKey> {
+    /// Gets or creates the global cache for the link between `members`, in order, or `None` where
+    /// a member's place cannot be named.
+    ///
+    /// A link's rate moves with where its cards sit, which their hardware leaves out, so each is
+    /// named by its PCI address too. That address is local to the host, and a stored cache can
+    /// travel to another, so a stored one is also named for the host.
+    pub fn get_for_link(runtime: &str, members: &[&DeviceProperties]) -> Option<Arc<Mutex<Self>>> {
+        link_cache(runtime, members)
+    }
+}
+
+fn link_cache(
+    runtime: &str,
+    members: &[&DeviceProperties],
+) -> Option<Arc<Mutex<ThroughputCache<LinkKey>>>> {
+    let places = members
+        .iter()
+        .map(|properties| HardwareIdentity::name_in_slot(runtime, properties))
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(cached(&LINK_CACHE, link_name(&host_id()?, &places)))
+}
+
+/// The name of the cache on `host` for the link between cards named `places`, in order.
+fn link_name(host: &str, places: &[String]) -> String {
+    format!("link_{host}_{}", places.join("__"))
 }
 
 impl ThroughputCache {
-    /// Gets or creates the global `ThroughputCache` for one device.
+    /// The process's cache for devices of `runtime` with the hardware `properties` describes.
     pub fn get_for_device(runtime: &str, properties: &DeviceProperties) -> Arc<Mutex<Self>> {
-        let hardware = &properties.hardware;
-        let name = device_key(
-            runtime,
-            &properties.identity,
-            properties.memory.max_page_size,
-            hardware
-                .num_cpu_cores
-                .or(hardware.num_streaming_multiprocessors)
-                .unwrap_or(0),
-        );
-        let mut cache_map = GLOBAL_CACHE.lock();
-        let cache_map = cache_map.get_or_insert_with(HashMap::new);
+        cached(&GLOBAL_CACHE, device_name(runtime, properties))
+    }
+}
 
-        #[cfg(persistence)]
-        drop_earlier_generations();
+/// The name of the cache of a device of `runtime` reporting `properties`.
+fn device_name(runtime: &str, properties: &DeviceProperties) -> String {
+    // A memory ceiling moves with the installed capacity, which the identity leaves out.
+    HardwareIdentity::new(runtime, properties)
+        .name_with_memory_bytes(properties.memory.max_page_size)
+}
 
-        cache_map
-            .entry(name.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(Self::new(&name))))
-            .clone()
+fn cached<K: ThroughputCacheKey>(
+    caches: &Caches<K>,
+    name: String,
+) -> Arc<Mutex<ThroughputCache<K>>> {
+    let mut cache_map = caches.lock();
+    let cache_map = cache_map.get_or_insert_with(HashMap::new);
+
+    #[cfg(persistence)]
+    PROBES.drop_earlier();
+
+    cache_map
+        .entry(name.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(ThroughputCache::new(&name))))
+        .clone()
+}
+
+/// The host a stored cache was measured on, from the machine id systemd writes.
+#[cfg(all(persistence, std_io))]
+fn host_id() -> Option<String> {
+    let id = std::fs::read_to_string("/etc/machine-id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.into())
+}
+
+/// No host has a stored cache to name.
+#[cfg(all(persistence, not(std_io)))]
+fn host_id() -> Option<String> {
+    None
+}
+
+/// A cache that lives in memory never leaves the host.
+#[cfg(not(persistence))]
+fn host_id() -> Option<String> {
+    Some("local".into())
+}
+
+impl<K: ThroughputCacheKey> ThroughputCache<K> {
+    /// The cache named `name`: empty, or as an earlier run stored it where the configuration
+    /// leaves the throughput cache on.
+    pub(crate) fn new(#[cfg_attr(not(persistence), allow(unused_variables))] name: &str) -> Self {
+        Self {
+            values: HashMap::new(),
+            #[cfg(persistence)]
+            stored: (!CubeClRuntimeConfig::get().throughput.disable_cache)
+                .then(|| Store::new(StoreOptions::new().storage(PROBES.namespace(name)))),
+        }
     }
 
-    /// Creates a new `ThroughputCache` with the given name.
-    pub fn new(#[cfg_attr(not(persistence), allow(unused_variables))] name: &str) -> Self {
-        #[cfg(not(persistence))]
-        {
-            ThroughputCache {
-                cache: HashMap::new(),
-            }
-        }
-
-        #[cfg(persistence)]
-        {
-            Self {
-                cache: Store::new(StoreOptions::new().storage(namespace(name))),
-            }
-        }
-    }
-
-    /// Inserts a new [`ThroughputValue`] into the cache for the given [`ThroughputKey`].
+    /// Keeps `value` for `key`.
     ///
     /// Throughput measurements are nondeterministic, so a concurrent process (or an
     /// earlier run) may have recorded a different value for the same key; the cache
-    /// keeps the existing value in that case rather than failing.
-    pub fn insert(&mut self, key: ThroughputKey, value: ThroughputValue) {
+    /// keeps the existing value in that case rather than failing. A value the storage
+    /// refuses to write is still kept for the rest of the run.
+    pub(crate) fn insert(&mut self, key: K, value: ThroughputValue) {
         #[cfg(persistence)]
-        if let Err(err) = self.cache.insert(key, value) {
-            log::warn!("Concurrent throughput measurement, keeping the existing value: {err}");
+        if let Some(stored) = self.stored.as_mut() {
+            return stored.insert(key, value).unwrap_or_else(warn_unstored);
         }
 
-        #[cfg(not(persistence))]
-        self.cache.insert(key, value);
+        self.values.insert(key, value);
     }
 
-    /// Returns the [`ThroughputValue`] for the given [`ThroughputKey`], if it exists in the cache.
-    pub fn get(&self, key: &ThroughputKey) -> Option<&ThroughputValue> {
-        self.cache.get(key)
-    }
-}
+    /// The value measured for `key`, if the cache holds one.
+    pub(crate) fn get(&self, key: &K) -> Option<ThroughputValue> {
+        #[cfg(persistence)]
+        if let Some(value) = self.stored.as_ref().and_then(|stored| stored.get(key)) {
+            return Some(*value);
+        }
 
-/// The part, never the device index, which `CUDA_VISIBLE_DEVICES` makes 0 for
-/// whichever card was pinned. Two cards this cannot separate are one part, and
-/// share a peak.
-fn device_key(runtime: &str, identity: &DeviceIdentity, capacity: u64, parallelism: u32) -> String {
-    let DeviceIdentity {
-        name,
-        fingerprint,
-        physical: _,
-    } = identity;
-    // A namespace is a path, and a runtime names itself `wgpu<spirv>`.
-    let segment = |text: &str| text.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-
-    format!(
-        "{}_{}_{}_mem{capacity}_par{parallelism}",
-        segment(runtime),
-        segment(fingerprint),
-        segment(name)
-    )
-}
-
-/// Namespaces this build wrote under an earlier [`PROBE_VERSION`].
-///
-/// Only this crate version's, and only earlier: another version may belong to a
-/// cubecl still in use, and a later generation to a build running right now. A
-/// namespace with no generation at all predates them.
-#[cfg(persistence)]
-fn is_earlier_generation(candidate: &str, scope: &str, current: u32) -> bool {
-    let Some(device) = candidate.strip_prefix(scope) else {
-        return false;
-    };
-
-    let generation = device
-        .strip_prefix(GENERATION)
-        .and_then(|device| device.split('/').next())
-        .and_then(|generation| generation.parse::<u32>().ok())
-        .unwrap_or(0);
-
-    generation < current
-}
-
-#[cfg(persistence)]
-fn drop_earlier_generations() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-
-    static DROPPED: AtomicBool = AtomicBool::new(false);
-
-    if DROPPED.swap(true, Ordering::Relaxed) {
-        return;
+        self.values.get(key).copied()
     }
 
-    let scope = String::from(Namespace::scoped("throughput", "").as_str());
-    let current = crate::throughput::PROBE_VERSION;
-
-    for candidate in cubecl_environment::persistence::namespaces() {
-        if is_earlier_generation(&candidate, &scope, current) {
-            cubecl_environment::persistence::open(&candidate).purge();
+    /// An empty cache that keeps nothing on disk.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            values: HashMap::new(),
+            #[cfg(persistence)]
+            stored: None,
         }
     }
 }
 
+/// Logs a value the storage refused, which stays in memory for the rest of the run.
 #[cfg(persistence)]
-fn namespace(device_key: &str) -> Namespace {
-    Namespace::scoped(
-        "throughput",
-        format!(
-            "{GENERATION}{}/{device_key}",
-            crate::throughput::PROBE_VERSION
+fn warn_unstored<K: core::fmt::Debug>(err: StoreError<K, ThroughputValue>) {
+    match err {
+        StoreError::Backend { key, error } => log::warn!(
+            "Throughput measurement for key {key:?} could not be stored, it will be measured again next run: {error}"
         ),
-    )
+        err => log::warn!("Concurrent throughput measurement, keeping the existing value: {err}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::throughput::ThroughputMode;
     use alloc::string::ToString;
 
-    fn identity(name: &str, fingerprint: &str) -> DeviceIdentity {
-        DeviceIdentity {
-            name: name.to_string(),
-            fingerprint: fingerprint.to_string(),
-            physical: None,
-        }
-    }
-
-    /// Two cards in one machine were served each other's peaks: pinning either
-    /// makes it index 0, and the index was all that told them apart.
-    #[test]
-    fn two_parts_of_one_architecture_do_not_share_an_entry() {
-        let turing = |name: &str| identity(name, "ptx_sm75");
-
-        assert_ne!(
-            device_key("cuda", &turing("NVIDIA GeForce RTX 2060"), 6 << 30, 30),
-            device_key(
-                "cuda",
-                &turing("NVIDIA GeForce GTX 1660 SUPER"),
-                6 << 30,
-                22
-            ),
-        );
-    }
+    const LAUNCH: ThroughputKey = ThroughputKey {
+        mode: ThroughputMode::Launch,
+    };
 
     #[test]
-    fn a_machine_that_gains_memory_does_not_reuse_its_ceiling() {
-        let xeon = identity("Intel(R) Xeon(R) CPU E5-2620 v4 @ 2.10GHz", "cpu_x86_64");
+    fn a_value_is_kept() {
+        let mut cache = ThroughputCache::in_memory();
 
-        assert_ne!(
-            device_key("cpu", &xeon, 32 << 30, 16),
-            device_key("cpu", &xeon, 64 << 30, 16),
-        );
+        cache.insert(LAUNCH, ThroughputValue::ZERO);
+
+        assert_eq!(cache.get(&LAUNCH), Some(ThroughputValue::ZERO));
     }
 
-    #[test]
-    fn a_container_given_fewer_cores_does_not_reuse_the_host_ceiling() {
-        let xeon = identity("Intel(R) Xeon(R) CPU E5-2620 v4 @ 2.10GHz", "cpu_x86_64");
-
-        assert_ne!(
-            device_key("cpu", &xeon, 64 << 30, 16),
-            device_key("cpu", &xeon, 64 << 30, 4),
-        );
-    }
-
-    /// A device key is one segment of a path, so a runtime that names itself
-    /// `wgpu<spirv>` must not put brackets or a separator in it.
-    #[test]
-    fn a_device_key_is_one_path_segment() {
-        let key = device_key(
-            "wgpu<spirv>",
-            &identity("Intel(R) Arc(tm) B390 (PTL)", "spirv_32902_45184"),
-            1 << 31,
-            0,
-        );
-
-        assert!(
-            key.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "{key}"
-        );
-    }
-
-    /// A build drops what its own earlier probes wrote and nothing else:
-    /// another crate version may be in use, and a later probe version is
-    /// running right now.
     #[cfg(persistence)]
     #[test]
-    fn only_this_crate_version_s_earlier_probes_are_dropped() {
-        let stale = |ns: &str| is_earlier_generation(ns, "throughput/0.11.0/", 2);
+    fn a_value_is_kept_in_its_store() {
+        let mut cache = ThroughputCache {
+            stored: Some(Store::new(StoreOptions::new())),
+            ..ThroughputCache::in_memory()
+        };
 
-        assert!(stale("throughput/0.11.0/probe-v1/cuda_ptx_sm75_part"));
-        assert!(stale("throughput/0.11.0/cuda_dev0"));
+        cache.insert(LAUNCH, ThroughputValue::ZERO);
 
-        assert!(!stale("throughput/0.11.0/probe-v2/cuda_ptx_sm75_part"));
-        assert!(!stale("throughput/0.11.0/probe-v3/cuda_ptx_sm75_part"));
-        assert!(!stale("throughput/0.10.0/probe-v1/cuda_ptx_sm75_part"));
-        assert!(!stale("autotune/0.11.0/device-0-0-cpu/matmul"));
+        assert_eq!(cache.get(&LAUNCH), Some(ThroughputValue::ZERO));
     }
 
-    /// The crate version in the namespace does not move when a probe changes
-    /// what it measures inside a release, so the probes carry their own.
-    #[cfg(persistence)]
     #[test]
-    fn the_namespace_carries_the_probe_version() {
-        let generation = namespace("").as_str().to_string();
+    fn a_link_is_named_in_the_order_its_bytes_move() {
+        let (a, b) = (
+            "cuda_l4_pci0000830".to_string(),
+            "cuda_l4_pci0000860".to_string(),
+        );
 
-        assert!(
-            namespace("cuda_ptx_sm75_part")
-                .as_str()
-                .starts_with(&format!("{generation}/"))
+        assert_ne!(
+            link_name("host", &[a.clone(), b.clone()]),
+            link_name("host", &[b, a])
         );
     }
 }

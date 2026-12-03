@@ -1,7 +1,8 @@
 use cubecl::prelude::*;
 use cubecl_common::quant::scheme::*;
-use cubecl_common::{e4m3, e5m2};
 use cubecl_core as cubecl;
+use cubecl_core::ir::types::Fp8Format;
+use cubecl_core::post_processing::minifloat::fp8_bits_to_f32;
 
 /// Dequantize a vector of values, where `vector_size * num_quants` is a power of two.
 /// Unaligned values can't be dequantized in place.
@@ -10,8 +11,10 @@ use cubecl_core as cubecl;
 /// they combine is the caller's business, folded before the call. This is what keeps the
 /// primitive per-read arithmetic, serving equally a one-level read, a view multiplying the
 /// per-tensor scale in per read, or a tile handing every read one register.
-/// `table` is a lookup scheme's `2^bits`-entry table, and must be present exactly when
-/// `scheme.mode` is [`QuantMode::Lookup`].
+/// `table` is an index format's `2^bits`-entry table, and must be present exactly when
+/// `scheme.value` is an index format ([`QuantValue::is_index`]).
+///
+/// [`QuantValue::is_index`]: cubecl_common::quant::scheme::QuantValue::is_index
 #[cube]
 pub fn dequantize_aligned<Q: Scalar, S: CubePrimitive, F: Numeric, NQ: Size, NF: Size>(
     value: Vector<Q, NQ>,
@@ -28,11 +31,9 @@ pub fn dequantize_aligned<Q: Scalar, S: CubePrimitive, F: Numeric, NQ: Size, NF:
         }
     };
 
-    match scheme.mode {
-        // Lookup already resolved the field to its table entry in the unpack; both modes are one
-        // scale multiply from there.
-        QuantMode::Symmetric | QuantMode::Lookup => q_values * Vector::<F, NF>::cast_from(scale),
-    }
+    // An index format already resolved each field to its table entry in the unpack: every format
+    // is one scale multiply from here.
+    q_values * Vector::<F, NF>::cast_from(scale)
 }
 
 /// [`dequantize_aligned`] for a scale a caller folded in f32, forming the product there too and
@@ -65,7 +66,7 @@ pub fn multiply_global_scale<S: CubePrimitive>(global_scale: f32, scale: S) -> f
 }
 
 /// Unpack a set of values from u32, and convert to the specified floating point format.
-/// `table` decodes each field under [`QuantMode::Lookup`] and must be `None` otherwise
+/// `table` decodes each field of an index format and must be `None` otherwise
 /// ([`dequantize_aligned`] checks the pairing).
 #[cube]
 pub fn unpack_cast_u32<F: Numeric, NQ: Size, NF: Size>(
@@ -141,6 +142,13 @@ pub fn unpack_fields<F: Numeric, NF: Size>(
 /// The mask required for each packed value, taking into account the native packing required for
 /// `e2m1`.
 fn packing_mask(scheme: QuantScheme) -> u32 {
+    assert!(
+        !matches!(
+            scheme.value,
+            QuantValue::F32 | QuantValue::F16 | QuantValue::BF16
+        ),
+        "a float format is stored native, never packed in words"
+    );
     let bits = match scheme.value {
         QuantValue::E2M1 => 8, // Packed conversion
         other => other.size_bits(),
@@ -150,11 +158,8 @@ fn packing_mask(scheme: QuantScheme) -> u32 {
 
 /// Cast a masked-out value in the low `n` bits of a `u32` to the specified float type.
 /// With a `table` the value is an index and the cast is its lookup; otherwise sign conversion
-/// is applied for integer quantization before casting to the float type,
-/// while minifloats are simply truncated to `u8`, reinterpreted and then cast.
-/// `e2m1` decodes its packed pair in software ([`e2m1_packed_bits_to_float`]) rather than through
-/// the `e2m1x2` type: that cast lowers on CUDA alone, and this is the decoder every quantized read
-/// on every backend goes through.
+/// is applied for integer quantization and minifloats are decoded in software.
+/// fp8 does not go through its type, as WGSL has no scalar fp8.
 ///
 /// # Returns
 /// Two floating point numbers for `e2m1`, one for all other formats.
@@ -173,7 +178,7 @@ fn cast_masked<F: Numeric, N: Size>(
     }
 }
 
-/// The tableless arm of [`cast_masked`]: sign conversion for the integers, bit reinterpretation
+/// The tableless arm of [`cast_masked`]: sign conversion for the integers, software decode
 /// for the minifloats.
 #[cube]
 fn cast_masked_plain<F: Numeric, N: Size>(
@@ -181,9 +186,14 @@ fn cast_masked_plain<F: Numeric, N: Size>(
     #[comptime] scheme: QuantScheme,
 ) -> Vector<F, N> {
     match scheme.value {
-        // For minifloat we can assume if they're supported then u8 is supported
-        QuantValue::E5M2 => Vector::<F, N>::cast_from(e5m2::from_bits(value as u8)),
-        QuantValue::E4M3 => Vector::<F, N>::cast_from(e4m3::from_bits(value as u8)),
+        QuantValue::E5M2 => Vector::<F, N>::cast_from(fp8_bits_to_f32::<N>(
+            Vector::<u32, N>::new(value),
+            Fp8Format::E5M2,
+        )),
+        QuantValue::E4M3 => Vector::<F, N>::cast_from(fp8_bits_to_f32::<N>(
+            Vector::<u32, N>::new(value),
+            Fp8Format::E4M3,
+        )),
         QuantValue::E2M1 => crate::quant::fp4::e2m1_packed_bits_to_float::<F, N>(value),
         QuantValue::Q8F
         | QuantValue::Q4F
@@ -199,6 +209,16 @@ fn cast_masked_plain<F: Numeric, N: Size>(
             // SIMD backends instead of a compare/select chain.
             let signed_value = (value ^ sign_bit) as i32 - sign_bit as i32;
             Vector::<F, N>::cast_from(signed_value)
+        }
+        QuantValue::F32 | QuantValue::F16 | QuantValue::BF16 => {
+            comptime!(unreachable!(
+                "a float format is stored native, never packed in words"
+            ))
+        }
+        QuantValue::Index8 | QuantValue::Index4 | QuantValue::Index2 => {
+            comptime!(unreachable!(
+                "an index format decodes only through its table"
+            ))
         }
     }
 }
@@ -233,10 +253,11 @@ mod tests {
 
         for scheme in [
             QuantScheme::default(),
-            QuantScheme::default().per_block([32], ScaleDtype::F32),
-            QuantScheme::default()
-                .per_block([32], ScaleDtype::F32)
-                .per_tensor(ScaleDtype::F32),
+            QuantScheme::default().with_levels([BlockScale::per_block([32], ScaleDtype::F32)]),
+            QuantScheme::default().with_levels([
+                BlockScale::per_block([32], ScaleDtype::F32),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ]),
         ] {
             dequantize_aligned::expand::<f32, f32, f32, N1, N1>(
                 &scope,

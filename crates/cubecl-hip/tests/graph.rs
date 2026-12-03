@@ -5,11 +5,14 @@
 use cubecl_common::bytes::Bytes;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
-use cubecl_core::runtime_tests::capture_status;
+use cubecl_core::runtime_tests::{capture_status, graph_sharing, graph_streams};
 use cubecl_core::server::Handle;
+use cubecl_environment::stream::StreamId;
 use cubecl_hip::HipRuntime;
+use cubecl_server::client::Graph;
 use cubecl_server::runtime::Runtime;
-use std::sync::Mutex;
+use cubecl_server::storage::HOST_MEMORY_ALIGNMENT_BYTES;
+use std::sync::{Arc, Mutex};
 
 /// Graph capture holds the one cached client's stream for its whole window,
 /// so two captures must not overlap — exactly one
@@ -52,18 +55,9 @@ fn hip_graph_capture_replay() {
         );
     };
 
-    // Prepare starts the warmup run; it is mandatory before a capture.
-    client.graph_prepare().expect("graph_prepare");
-
-    // Warm up: compile the kernel and allocate every buffer, so capture stays
-    // on the warm path (no compile / alloc / sync mid-capture).
-    launch(&client);
-    let _ = client.read_one(output.clone()).unwrap();
-
-    // Record one launch into a graph instead of executing it.
-    client.start_capture().expect("start_capture");
-    launch(&client);
-    let graph = client.stop_capture().expect("stop_capture");
+    // Plan the launch (compiled, discarded), then record it into a graph
+    // instead of executing it.
+    let (graph, ()) = client.capture(|| launch(&client)).expect("capture");
 
     // Replay executes the recorded launch; the output is input + 1.
     unsafe { graph.replay() }.expect("replay enqueues");
@@ -83,7 +77,7 @@ fn hip_graph_capture_replay() {
 /// every later one fails. Nothing else catches this — instantiation succeeds, and the graph
 /// upload does not inspect memory nodes — so a caller that trusted `stop_capture` would only
 /// discover it on its second replay, far from the cause. So nothing is allocated while recording:
-/// warmup usually leaves the pools able to serve the recorded run, and this forces the case where
+/// the planning run leaves the pools able to serve the recorded run, and this forces the case where
 /// it does not by asking for a size the pools have never seen inside the window.
 #[test]
 fn hip_graph_capture_growing_the_pool_is_rejected() {
@@ -106,8 +100,7 @@ fn hip_graph_capture_growing_the_pool_is_rejected() {
 
     client.graph_prepare().expect("graph_prepare");
     launch(&client);
-    let _ = client.read_one(output.clone()).unwrap();
-
+    client.graph_end_run().expect("graph_end_run");
     client.start_capture().expect("start_capture");
     launch(&client);
     // Force the pool to grow mid-capture: this deliberately odd size has never been allocated on
@@ -146,14 +139,7 @@ fn hip_graph_input_rewrite() {
         );
     };
 
-    client.graph_prepare().expect("graph_prepare");
-
-    launch(&client);
-    let _ = client.read_one(output.clone()).unwrap();
-
-    client.start_capture().expect("start_capture");
-    launch(&client);
-    let graph = client.stop_capture().expect("stop_capture");
+    let (graph, ()) = client.capture(|| launch(&client)).expect("capture");
 
     unsafe { graph.replay() }.expect("replay enqueues");
     let out = client.read_one(output.clone()).unwrap();
@@ -209,26 +195,16 @@ fn hip_graph_intermediate_recycling() {
         );
     };
 
-    // Prepare: the warmup run below leaves the pools holding `tmp`.
-    client.graph_prepare().expect("graph_prepare");
-
-    // Warm up so `tmp` is compiled and allocated, then freed, so the capture
-    // run reuses its slice without a fresh allocation.
-    {
-        let tmp = client.empty(bytes);
-        run(&client, &tmp);
-        let _ = client.read_one(output.clone()).unwrap();
-    }
-
-    // Capture the two-kernel computation; `tmp` reuses the warm slice.
-    client.start_capture().expect("start_capture");
-    let tmp = client.empty(bytes);
-    run(&client, &tmp);
-    let graph = client.stop_capture().expect("stop_capture");
-
-    // Drop `tmp` — the graph still references its pointer, but the pool now
-    // thinks the slice is free — then reallocate over it with sentinel buffers.
-    drop(tmp);
+    // Capture the two-kernel computation. `tmp` is its temporary: allocated
+    // and dropped by every run, so the recorded run reuses the slice the
+    // planning runs left. The graph still references its pointer, but the pool
+    // now thinks the slice is free — so reallocate over it with sentinels.
+    let (graph, ()) = client
+        .capture(|| {
+            let tmp = client.empty(bytes);
+            run(&client, &tmp);
+        })
+        .expect("capture");
     let sentinels: Vec<Handle> = (0..8)
         .map(|_| client.create_from_slice(f32::as_bytes(&[999.0; 4])))
         .collect();
@@ -277,7 +253,7 @@ fn hip_graph_many_launches_dynamic_metadata() {
     const PASS_LAUNCHES: usize = 150; // > 2x the drop-queue flush threshold
 
     // One pass: ping-pong `dst = src + 1` between `a` and `b`. The identical
-    // sequence is run once as warmup and once recorded.
+    // sequence is planned (discarded) and then recorded.
     fn run_pass(client: &Client, a: &Handle, b: &Handle) {
         for i in 0..PASS_LAUNCHES {
             let (src, dst) = if i % 2 == 0 { (a, b) } else { (b, a) };
@@ -318,29 +294,16 @@ fn hip_graph_many_launches_dynamic_metadata() {
     let a = client.create_from_slice(f32::as_bytes(&vec![0.0f32; N]));
     let b = client.create_from_slice(f32::as_bytes(&vec![0.0f32; N]));
 
-    client.graph_prepare().expect("graph_prepare");
-    run_pass(&client, &a, &b);
+    // Plan and record the pass; neither the planning runs nor the recorded
+    // run execute it.
+    let (graph, ()) = client
+        .capture(|| run_pass(&client, &a, &b))
+        .expect("capture");
 
-    // The warmup executed normally (reads are still legal while prepared).
-    let (exp_a, exp_b) = simulate(0.0, 1);
-    assert_eq!(
-        f32::from_bytes(&client.read_one(a.clone()).unwrap()),
-        &exp_a[..]
-    );
-    assert_eq!(
-        f32::from_bytes(&client.read_one(b.clone()).unwrap()),
-        &exp_b[..]
-    );
-
-    // Record the identical sequence; recorded launches must not execute.
-    client.start_capture().expect("start_capture");
-    run_pass(&client, &a, &b);
-    let graph = client.stop_capture().expect("stop_capture");
-
-    // Warmup + 2 replays = 3 executed passes (the recorded pass ran 0 times).
+    // 2 replays = 2 executed passes.
     unsafe { graph.replay() }.expect("replay enqueues");
     unsafe { graph.replay() }.expect("replay enqueues");
-    let (exp_a, exp_b) = simulate(0.0, 3);
+    let (exp_a, exp_b) = simulate(0.0, 2);
     assert_eq!(
         f32::from_bytes(&client.read_one(a.clone()).unwrap()),
         &exp_a[..]
@@ -379,4 +342,274 @@ fn hip_graph_capture_is_seen_by_every_client_of_its_stream() {
 fn hip_graph_prepared_capture_ends_at_stop_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     capture_status::a_prepared_capture_ends_at_stop_capture::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_smaller_graph_fits_in_the_pages_a_larger_one_pinned`].
+#[test]
+fn hip_graph_smaller_graph_fits_in_the_pages_a_larger_one_pinned() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_smaller_graph_fits_in_the_pages_a_larger_one_pinned::<HipRuntime>();
+}
+
+/// See [`graph_sharing::graphs_sharing_pinned_pages_replay_in_any_order`].
+#[test]
+fn hip_graph_graphs_sharing_pinned_pages_replay_in_any_order() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::graphs_sharing_pinned_pages_replay_in_any_order::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_held_output_survives_another_graphs_replay`].
+#[test]
+fn hip_graph_held_output_survives_another_graphs_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_held_output_survives_another_graphs_replay::<HipRuntime>();
+}
+
+/// See [`graph_sharing::an_output_survives_an_earlier_graphs_replay`].
+#[test]
+fn hip_graph_output_survives_an_earlier_graphs_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_output_survives_an_earlier_graphs_replay::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_that_keeps_a_planned_temporary_does_not_seal`].
+#[test]
+fn hip_graph_recording_that_keeps_a_planned_temporary_does_not_seal() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_that_keeps_a_planned_temporary_does_not_seal::<HipRuntime>();
+}
+
+/// See [`graph_sharing::outputs_pack_apart_from_the_shared_room`].
+#[test]
+fn hip_graph_outputs_pack_apart_from_the_shared_room() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::outputs_pack_apart_from_the_shared_room::<HipRuntime>();
+}
+
+/// See [`capture_status::a_work_that_panics_leaves_no_capture`].
+#[test]
+fn hip_graph_work_that_panics_leaves_no_capture() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    capture_status::a_work_that_panics_leaves_no_capture::<HipRuntime>();
+}
+
+/// See [`graph_sharing::an_input_written_between_runs_survives_another_graphs_replay`].
+#[test]
+fn hip_graph_input_written_between_runs_survives_another_graphs_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_input_written_between_runs_survives_another_graphs_replay::<HipRuntime>();
+}
+
+/// See [`graph_sharing::inputs_kept_per_graph_take_no_page_of_their_own`].
+#[test]
+fn hip_graph_inputs_kept_per_graph_take_no_page_of_their_own() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::inputs_kept_per_graph_take_no_page_of_their_own::<HipRuntime>();
+}
+
+/// See [`graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own`].
+#[test]
+fn hip_graph_small_buffers_kept_per_graph_take_no_page_of_their_own() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals`].
+#[test]
+fn hip_graph_recording_allocating_a_temporary_its_plan_did_not_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals`].
+#[test]
+fn hip_graph_recording_skipping_a_temporary_its_plan_made_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals::<HipRuntime>();
+}
+
+/// See [`graph_streams::a_graph_holds_another_streams_input_until_it_drops`].
+#[test]
+fn hip_graph_holds_another_streams_input_until_it_drops() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_streams::a_graph_holds_another_streams_input_until_it_drops::<HipRuntime>();
+}
+
+fn host_floats(values: &[f32]) -> Arc<Bytes> {
+    let mut memory =
+        Bytes::zeroed_aligned(HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
+    memory[..values.len() * 4].copy_from_slice(f32::as_bytes(values));
+    Arc::new(memory)
+}
+
+fn add_one_on(client: &Client, input: &Handle, output: &Handle, n: usize) {
+    add_one::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new(client, n),
+        unsafe { BufferArg::from_raw_parts(input.clone(), n) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), n) },
+    );
+}
+
+/// Records `add_one` from `input` to `output`, after the planning run a recording takes.
+fn record_add_one(client: &Client, input: &Handle, output: &Handle, n: usize) {
+    client
+        .graph_prepare()
+        .expect("planning a recording should start");
+    add_one_on(client, input, output, n);
+    client.graph_end_run().expect("the planning run should end");
+    client.start_capture().expect("the recording should start");
+    add_one_on(client, input, output, n);
+}
+
+/// A graph reads imported host memory on every replay.
+#[test]
+fn hip_graph_reads_imported_host_memory() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = HipRuntime::client(&Default::default());
+    if !client.features().host_memory_import {
+        return;
+    }
+    let n = 4usize;
+    let memory = host_floats(&[1.0, 2.0, 3.0, 4.0]);
+    let input = client
+        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap();
+    let output = client.empty(n * core::mem::size_of::<f32>());
+
+    record_add_one(&client, &input, &output, n);
+    let graph = client.stop_capture().expect("the recording should seal");
+
+    for _ in 0..2 {
+        unsafe { graph.replay() }.expect("a replay should enqueue");
+        let out = client.read_one(output.clone()).unwrap();
+        assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+    }
+}
+
+/// A graph over memory another stream imported, recorded over more launches than the release
+/// queue holds.
+struct ImportOfAnotherStream {
+    pub client: Client,
+    pub importer: Client,
+    pub memory: Arc<Bytes>,
+    pub input: Handle,
+    pub output: Handle,
+    pub graph: Graph,
+}
+
+/// `None` on a device lacking the Feature.
+fn record_over_an_import_of_another_stream() -> Option<ImportOfAnotherStream> {
+    let mut client = HipRuntime::client(&Default::default());
+    if !client.features().host_memory_import {
+        return None;
+    }
+    let n = 4usize;
+    let memory = host_floats(&[1.0, 2.0, 3.0, 4.0]);
+    // Two streams named apart, so a single-stream policy cannot fold them into one.
+    let mut importer = client.clone();
+    // SAFETY: neither stream is used by anything else, and each is driven from this thread alone.
+    unsafe {
+        importer.set_stream(StreamId { value: 4_000_001 });
+        client.set_stream(StreamId { value: 4_000_002 });
+    }
+    let input = importer
+        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap();
+    let output = client.empty(n * core::mem::size_of::<f32>());
+    // A planning run over the import would leave its bindings to the GC thread, which no sync joins.
+    let planned = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
+
+    let launches = 10;
+    client
+        .graph_prepare()
+        .expect("planning a recording should start");
+    (0..launches).for_each(|_| add_one_on(&client, &planned, &output, n));
+    client.graph_end_run().expect("the planning run should end");
+    client.start_capture().expect("the recording should start");
+    (0..launches).for_each(|_| add_one_on(&client, &input, &output, n));
+    let graph = client.stop_capture().expect("the recording should seal");
+    Some(ImportOfAnotherStream {
+        client,
+        importer,
+        memory,
+        input,
+        output,
+        graph,
+    })
+}
+
+/// A graph reads memory another stream imported, over more launches than the release queue
+/// holds.
+#[test]
+fn hip_graph_reads_an_import_of_another_stream() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(recorded) = record_over_an_import_of_another_stream() else {
+        return;
+    };
+    unsafe { recorded.graph.replay() }.expect("a replay should enqueue");
+    let out = recorded.client.read_one(recorded.output).unwrap();
+    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}
+
+/// A graph keeps memory another stream imported while only the graph reads it, and lets go of it
+/// once the graph drops too.
+#[test]
+fn hip_graph_holds_an_import_of_another_stream_until_it_drops() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ImportOfAnotherStream {
+        client,
+        importer,
+        mut memory,
+        input,
+        output: _,
+        graph,
+    }) = record_over_an_import_of_another_stream()
+    else {
+        return;
+    };
+    // The release waits behind the stream that imported, so only its own cleanup retires it.
+    let release = || {
+        cubecl_environment::future::block_on(client.sync()).unwrap();
+        for _ in 0..2 {
+            cubecl_environment::future::block_on(importer.sync()).unwrap();
+            importer.memory_cleanup().unwrap();
+        }
+    };
+    drop(input);
+    release();
+    assert!(Arc::get_mut(&mut memory).is_none());
+
+    drop(graph);
+    release();
+    assert!(Arc::get_mut(&mut memory).is_some());
+}
+
+/// An import released just before a recording, its release likely still pending on the stream,
+/// leaves the recording intact.
+#[test]
+fn hip_graph_records_over_a_pending_import_release() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = HipRuntime::client(&Default::default());
+    if !client.features().host_memory_import {
+        return;
+    }
+    let n = 4usize;
+    let output = client.empty(n * core::mem::size_of::<f32>());
+    let released = host_floats(&[0.0; 4]);
+    let imported = client
+        .import_host_memory(&released, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap();
+    add_one_on(&client, &imported, &output, n);
+    drop((imported, released));
+    client.memory_cleanup().unwrap();
+
+    let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
+    record_add_one(&client, &input, &output, n);
+    let graph = client.stop_capture().expect("the recording should seal");
+
+    unsafe { graph.replay() }.expect("a replay should enqueue");
+    let out = client.read_one(output).unwrap();
+    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }

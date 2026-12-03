@@ -2,7 +2,12 @@ use cubecl_ir::{ConstantValue, Scope, types::scalar::BoolType};
 use pliron::r#type::TypeHandle;
 
 use crate::prelude::*;
-use crate::{ir::ElemType, prelude::Const};
+use crate::{
+    self as cubecl,
+    compute::{KernelBuilder, KernelLauncher},
+    ir::ElemType,
+    prelude::Const,
+};
 
 use super::{IntoRuntime, NativeAssign, NativeExpand};
 
@@ -42,7 +47,9 @@ impl CubePrimitive for bool {
         };
         value
     }
+}
 
+impl ConstantTyped for bool {
     fn __expand_as_type(scope: &Scope) -> TypeHandle {
         BoolType::get(scope.ctx()).into()
     }
@@ -63,3 +70,23 @@ impl IntoExpand for bool {
 }
 
 impl NativeAssign for bool {}
+
+#[cube]
+fn holds(word: u32) -> bool {
+    word != 0
+}
+
+/// A truth is launched as a `u32`, one where it holds, since a kernel has no scalar of truths.
+impl LaunchArg for bool {
+    type RuntimeArg = bool;
+    type CompilationArg = ();
+
+    fn register(arg: bool, launcher: &mut KernelLauncher) {
+        launcher.register_scalar(u32::from(arg));
+    }
+
+    fn expand(_: &(), builder: &mut KernelBuilder) -> NativeExpand<bool> {
+        let word = u32::expand_scalar(builder);
+        holds::expand(&builder.scope, word)
+    }
+}

@@ -10,7 +10,7 @@ use cubecl_core::{
 use cubecl_server::driver::DriverError;
 use cubecl_server::storage::PINNED_MEMORY_ALIGNMENT;
 use cubecl_server::{
-    config::{memory::CudaAllocator, streaming::StreamPriority},
+    config::streaming::StreamPriority,
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
@@ -63,10 +63,8 @@ impl StreamMemory for Stream {
 pub struct CudaStreamBackend {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
-    mem_alignment: usize,
     logger: Arc<ServerLogger>,
     priority: StreamPriority,
-    allocator: CudaAllocator,
     /// The device's captures, which every stream this creates takes its capture state from.
     captures: DeviceCaptures,
 }
@@ -139,7 +137,8 @@ impl EventStreamBackend for CudaStreamBackend {
     fn create_stream(&self) -> Result<Self::Stream, ServerError> {
         let stream = create_cuda_stream(self.priority)?;
 
-        let storage = GpuStorage::new(self.mem_alignment, stream, self.allocator);
+        // SAFETY: the backend never destroys a stream it created, so `stream` outlives the storage.
+        let storage = unsafe { GpuStorage::on_stream(stream) };
 
         let memory_management_gpu = MemoryManagement::from_configuration(
             storage,
@@ -177,16 +176,20 @@ impl EventStreamBackend for CudaStreamBackend {
     }
 
     fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
-        event.wait_async(stream.sys)
+        event.sync_device(stream.sys)
     }
 
     fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
-        event.wait_sync()
+        event.sync_host()
+    }
+
+    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+        &mut stream.capturing
     }
 
     fn handle_cursor(stream: &Self::Stream, binding: &BufferBinding) -> u64 {
         // The slice cursor the sync logic compares against the origin stream's `last_synced`
-        // to decide whether to wait. A freed/reallocated slice falls back to `u64::MAX`,
+        // to decide whether to wait. A binding never placed falls back to `u64::MAX`,
         // which conservatively forces a wait.
         stream
             .memory_management_gpu

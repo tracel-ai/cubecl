@@ -1,15 +1,29 @@
 //! Real kernels compiled to PTX without a device, checked on the assembly.
 
 use crate::shared::offline_kernels::{
-    ProductA, Wait, bf16_math_kernel, keep_largest_kernel, plane_moves_kernel, relay_kernel,
-    scale_kernel, strided_walk_kernel, tally_kernel, tile_product_kernel,
+    ProductA, Wait, bf16_math_kernel, byte_permutes_kernel, carried_sum_around_walk_kernel,
+    counted_walk_kernel, fence_poll_kernel, fence_send_kernel, fragment_registers_kernel,
+    keep_largest_kernel, keep_largest_rounds_kernel, mma_rounds_kernel, nested_calls_kernel,
+    nested_calls_with_source_kernel, plane_moves_kernel, relay_kernel, scale_kernel,
+    strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{PlironArtifact, PlironCompiler, PlironOptions, nvptx::ptx_version::PtxVersion};
 use cubecl_core::Compiler;
-use cubecl_core::ir::{AddressType, nvidia::SmArch};
+use cubecl_core::ir::{
+    AddressType, FragmentPositions, TargetProperties, nvidia::SmArch, settings::DebugInfo,
+};
+use cubecl_core::prelude::{MemoryOrder, SyncScope};
+use cubecl_core::runtime_tests::offline::SOURCE_PATH;
 use cubecl_runtime::kernel::CubeKernel;
 use std::ffi::CStr;
+
+/// A byte permute is one instruction past the one that packs its selectors into nibbles.
+#[test]
+fn a_byte_permute_is_a_prmt() {
+    let ptx = ptx_of(byte_permutes_kernel(), 60);
+    assert_eq!(ptx.matches("prmt.b32").count(), 2, "{ptx}");
+}
 
 #[test]
 fn a_1d_cube_reads_only_the_x_thread_id() {
@@ -23,6 +37,90 @@ fn a_1d_cube_reads_only_the_x_thread_id() {
         !ptx.contains("%tid.y") && !ptx.contains("%tid.z"),
         "an axis of one unit is zero, not a register:\n{ptx}"
     );
+}
+
+/// An `e2m1x2` cast compiles on a part with no fp4 conversion of its own, an L4's: the codec is
+/// integer work on the word and `f16` pairs, and no fp4 conversion instruction is emitted.
+#[test]
+fn fp4_casts_compile_to_the_software_codec() {
+    let ptx = ptx_of(crate::shared::offline_kernels::fp4_round_trip_kernel(), 89);
+    assert!(
+        !ptx.contains("e2m1"),
+        "no fp4 conversion instruction:\n{ptx}"
+    );
+    assert!(
+        ptx.contains("shr") || ptx.contains("bfe"),
+        "the codes are shifted out:\n{ptx}"
+    );
+}
+
+/// On a Blackwell part the decode is the part's own conversion, a pair an instruction; the
+/// encode stays the software codec, so no conversion to `e2m1x2` is emitted.
+#[test]
+fn fp4_decodes_on_the_part_where_it_converts() {
+    let ptx = ptx_of(crate::shared::offline_kernels::fp4_round_trip_kernel(), 120);
+    assert_eq!(
+        ptx.matches("cvt.rn.f16x2.e2m1x2").count(),
+        4,
+        "one conversion per pair of the word:\n{ptx}"
+    );
+    assert!(
+        !ptx.contains(".e2m1x2.f32"),
+        "the encode is the software codec:\n{ptx}"
+    );
+}
+
+/// From `sm_89` an `e4m3` decode is the part's own conversion, a pair an instruction; before
+/// it, the software codec.
+#[test]
+fn e4m3_decodes_on_the_part_where_it_converts() {
+    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 89);
+    assert_eq!(
+        ptx.matches("cvt.rn.f16x2.e4m3x2").count(),
+        2,
+        "one conversion per pair of the word:\n{ptx}"
+    );
+    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 80);
+    assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
+}
+
+/// From `sm_89` an `e4m3` encode from `f32` is the part's own conversion too, a pair an
+/// instruction, its pairs joined into the word; before it, the software codec.
+#[test]
+fn e4m3_encodes_on_the_part_where_it_converts() {
+    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_encode_kernel(), 89);
+    assert_eq!(
+        ptx.matches("cvt.rn.satfinite.e4m3x2.f32").count(),
+        2,
+        "one conversion per pair of the word:\n{ptx}"
+    );
+    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_encode_kernel(), 80);
+    assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
+}
+
+/// The fields of a buffer struct load at constant offsets from one struct address, not from an
+/// address of their own each.
+#[test]
+fn struct_fields_load_at_offsets_from_the_struct() {
+    let ptx = ptx_of(struct_fields_kernel(), 60);
+    let loads: Vec<&str> = ptx
+        .lines()
+        .filter(|line| line.contains("ld.global"))
+        .collect();
+    assert_eq!(loads.len(), 4, "one load per field:\n{ptx}");
+    fn base(line: &str) -> Option<&str> {
+        line.split('[').nth(1)?.split(['+', ']']).next()
+    }
+    assert!(
+        loads.iter().all(|line| base(line) == base(loads[0])),
+        "one address for the record:\n{ptx}"
+    );
+    for offset in ["+4]", "+8]", "+12]"] {
+        assert!(
+            loads.iter().any(|line| line.contains(offset)),
+            "a field at {offset}:\n{ptx}"
+        );
+    }
 }
 
 #[test]
@@ -62,7 +160,10 @@ fn bf16_is_native_where_the_part_has_it() {
 #[test]
 fn bf16_tiles_multiply_on_the_tensor_cores() {
     for (m, n, k) in [(16, 16, 16), (32, 8, 16), (8, 32, 16)] {
-        let ptx = ptx_of(tile_product_kernel::<half::bf16, f32>((m, n, k)), 80);
+        let ptx = ptx_of(
+            tile_product_kernel::<half::bf16, half::bf16, f32>((m, n, k)),
+            80,
+        );
         let mma = format!("wmma.mma.sync.aligned.row.col.m{m}n{n}k{k}.f32.bf16.bf16.f32");
         assert!(ptx.contains(&mma), "{ptx}");
     }
@@ -75,6 +176,53 @@ fn a_local_array_under_a_constant_loop_is_registers() {
     let ptx = ptx_of(keep_largest_kernel(64), 60);
     assert!(
         !ptx.contains("ld.local") && !ptx.contains("st.local"),
+        "the array is in local memory:\n{ptx}"
+    );
+}
+
+/// A constant loop around an array walk is not itself unrolled: its counter does not reach the
+/// index, so unrolling it would not make an index constant, and the walk inside is unrolled on
+/// its own.
+#[test]
+fn a_loop_around_an_array_walk_stays_a_loop() {
+    let ptx = ptx_of(keep_largest_rounds_kernel(64), 60);
+    assert!(
+        ptx.matches("ld.global").count() < 16,
+        "the rounds are unrolled:\n{ptx}"
+    );
+    assert!(
+        !ptx.contains("ld.local"),
+        "the array is in local memory:\n{ptx}"
+    );
+}
+
+/// A value the outer loop carries does not make the walk's counter vary with the outer loop, so
+/// only the inner walk is unrolled.
+#[test]
+fn a_carried_sum_does_not_unroll_the_loop_around_the_walk() {
+    let ptx = ptx_of(carried_sum_around_walk_kernel(), 60);
+    assert!(ptx.matches("add.f32").count() < 256, "{ptx}");
+}
+
+/// The registers of a manual `mma` are local arrays at constant indices, so a loop of many
+/// `mma` turns stays a loop with one instruction.
+#[test]
+fn a_loop_over_manual_mma_stays_a_loop() {
+    let ptx = ptx_of(mma_rounds_kernel(), 80);
+    assert!(ptx.matches("mma.sync").count() < 16, "{ptx}");
+    assert!(
+        !ptx.contains("ld.local"),
+        "the registers are in local memory:\n{ptx}"
+    );
+}
+
+/// A counter kept in a variable steps from turn to turn, so unrolling still makes the index a
+/// constant.
+#[test]
+fn a_counter_in_a_variable_still_unrolls() {
+    let ptx = ptx_of(counted_walk_kernel(), 60);
+    assert!(
+        !ptx.contains("ld.local"),
         "the array is in local memory:\n{ptx}"
     );
 }
@@ -125,6 +273,90 @@ fn loop_body(ptx: &str) -> Option<String> {
         let back_edge = format!("bra \t{label};");
         if let Some(end) = lines[start..].iter().position(|l| l.contains(&back_edge)) {
             return Some(lines[start..=start + end].join("\n"));
+        }
+    }
+    None
+}
+
+/// With debug data, the PTX has the `.file` and `.loc` directives, but its `.target` has no
+/// `debug`: with `debug`, the driver compiles the kernel for a debugger, which changes the
+/// optimization. `ptxas` rejects a `.file` directive with a source text, so full debug data gives
+/// NVPTX no text.
+#[test]
+fn debug_data_is_line_directives_only() {
+    for ptx in [
+        ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60),
+        ptx_of(nested_calls_with_source_kernel(), 60),
+    ] {
+        assert!(ptx.contains(".loc"), "no line table:\n{ptx}");
+        let target = ptx
+            .lines()
+            .find(|line| line.starts_with(".target"))
+            .unwrap_or_else(|| panic!("no `.target`:\n{ptx}"));
+        assert!(!target.contains("debug"), "{target}");
+        assert!(
+            ptx.lines()
+                .filter(|line| line.trim_start().starts_with(".file"))
+                .all(|line| !line.contains(" source ")),
+            "{ptx}"
+        );
+    }
+}
+
+/// `ptxas` cannot take the source text, so the `.file` directive gives the absolute path of the
+/// file on this computer: Nsight Compute and `cuda-gdb` then find it from any directory.
+#[test]
+fn the_file_directive_is_the_absolute_path() {
+    let ptx = ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60);
+    let path = ptx
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(".file\t1 \""))
+        .and_then(|rest| rest.split_once('"'))
+        .map_or_else(|| panic!("no `.file 1`:\n{ptx}"), |(path, _)| path);
+    assert!(path.ends_with(SOURCE_PATH), "{path}");
+    assert!(std::path::Path::new(path).is_absolute(), "{path}");
+    assert!(std::path::Path::new(path).is_file(), "{path}");
+}
+
+/// Each inlined `#[cube]` function is a `.loc` with `inlined_at` and the name of the function.
+/// `ptxas` copies the name to the cubin, and Nsight Compute shows it in the inline frames.
+#[test]
+fn inlined_functions_are_named_inline_frames() {
+    let ptx = ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60);
+    let labels: Vec<&str> = ptx
+        .lines()
+        .filter_map(|line| line.split_once("function_name ")?.1.split_once(','))
+        .map(|(label, _)| label)
+        .collect();
+    assert!(!labels.is_empty(), "no inline frame:\n{ptx}");
+    for name in ["doubled", "square_third"] {
+        let label = ptx_string_label(&ptx, name).unwrap_or_else(|| panic!("no `{name}`:\n{ptx}"));
+        assert!(
+            labels.contains(&label.as_str()),
+            "`{name}` is not a frame:\n{ptx}"
+        );
+    }
+}
+
+/// The label of the `.debug_str` string `text` in `ptx`. NVPTX writes each string as one
+/// `.b8` line for each byte, after its label.
+fn ptx_string_label(ptx: &str, text: &str) -> Option<String> {
+    let mut lines = ptx.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(label) = line.strip_suffix(':') else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        while let Some(byte) = lines
+            .peek()
+            .and_then(|line| line.trim_start().strip_prefix(".b8 "))
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<u8>().ok())
+        {
+            bytes.push(byte);
+            lines.next();
+        }
+        if bytes.last() == Some(&0) && bytes[..bytes.len() - 1] == *text.as_bytes() {
+            return Some(label.to_string());
         }
     }
     None
@@ -186,12 +418,12 @@ fn tf32_constant_casts_preserve_rounding() {
     );
 }
 
-/// A warpgroup MMA is one `wgmma.mma_async` between the fence and the group it is committed in,
+/// A plane group MMA is one `wgmma.mma_async` between the fence and the group it is committed in,
 /// reading the tiles the units staged after fencing the async proxy.
 #[test]
-fn a_warpgroup_product_is_one_async_mma() {
+fn a_plane_group_product_is_one_async_mma() {
     let ptx = ptx_of(
-        crate::shared::offline_kernels::warpgroup_product_kernel::<half::f16, f32>(
+        crate::shared::offline_kernels::plane_group_product_kernel::<half::f16, f32>(
             shape(64, 16),
             ProductA::Shared,
         ),
@@ -217,9 +449,9 @@ fn a_warpgroup_product_is_one_async_mma() {
 /// `A` in registers is four 32-bit registers per unit, and the 16-bit forms name only `B`'s
 /// transpose.
 #[test]
-fn a_warpgroup_product_takes_a_from_registers() {
+fn a_plane_group_product_takes_a_from_registers() {
     let ptx = ptx_of(
-        crate::shared::offline_kernels::warpgroup_product_kernel::<half::bf16, f32>(
+        crate::shared::offline_kernels::plane_group_product_kernel::<half::bf16, f32>(
             shape(32, 16),
             ProductA::Registers,
         ),
@@ -241,9 +473,9 @@ fn a_warpgroup_product_takes_a_from_registers() {
 
 /// The integer forms take neither the operand negation nor the transposes.
 #[test]
-fn an_integer_warpgroup_product_has_no_immediates() {
+fn an_integer_plane_group_product_has_no_immediates() {
     let ptx = ptx_of(
-        crate::shared::offline_kernels::warpgroup_product_kernel::<i8, i32>(
+        crate::shared::offline_kernels::plane_group_product_kernel::<i8, i32>(
             shape(32, 32),
             ProductA::Shared,
         ),
@@ -260,9 +492,9 @@ fn an_integer_warpgroup_product_has_no_immediates() {
 /// PTX wants every write to `A`'s registers ahead of the `wgmma.fence` before the MMA that reads
 /// them. Pinned by `fence_operand`, the compiler cannot sink them past it.
 #[test]
-fn the_registers_a_warpgroup_product_reads_are_written_before_its_fence() {
+fn the_registers_a_plane_group_product_reads_are_written_before_its_fence() {
     let ptx = ptx_of(
-        crate::shared::offline_kernels::warpgroup_product_kernel::<half::f16, f32>(
+        crate::shared::offline_kernels::plane_group_product_kernel::<half::f16, f32>(
             shape(32, 16),
             ProductA::Registers,
         ),
@@ -293,7 +525,7 @@ fn the_registers_a_warpgroup_product_reads_are_written_before_its_fence() {
     }
 }
 
-/// A `64 x n x k` warpgroup MMA.
+/// A `64 x n x k` plane group MMA.
 fn shape(n: usize, k: usize) -> cubecl_core::ir::types::MatrixShape {
     cubecl_core::ir::types::MatrixShape { m: 64, n, k }
 }
@@ -370,7 +602,7 @@ fn a_wait_counts_the_groups_on_the_shortest_path() {
     assert_eq!(bulk(WaitCase::MaybeEmptyInnerLoop), 0);
     // Each stage's wait lets the two newer stages run on.
     assert_eq!(bulk(WaitCase::Ring), 2);
-    // A warpgroup group is no bulk group.
+    // A plane group group is no bulk group.
     assert_eq!(bulk(WaitCase::OtherKind), 0);
     let ptx = ptx_of(group_waits_kernel(WaitCase::OtherKind), 90);
     assert_eq!(group_waits(&ptx, "wgmma.wait_group.sync.aligned"), [0]);
@@ -379,7 +611,7 @@ fn a_wait_counts_the_groups_on_the_shortest_path() {
 /// An MMA reads `n` rows of `B`, which a tile with fewer can't hold.
 #[test]
 fn a_tile_too_small_for_the_mma_is_rejected() {
-    let kernel = crate::shared::offline_kernels::warpgroup_short_tile_kernel();
+    let kernel = crate::shared::offline_kernels::plane_group_short_tile_kernel();
     let Err(err) = compile(kernel, 90) else {
         panic!("an 8-row tile of B compiled for a 64 x 16 MMA");
     };
@@ -431,6 +663,18 @@ fn a_tensor_map_is_a_grid_constant_parameter() {
     assert!(rest.contains("noalias"), "{rest}");
 }
 
+/// A cube barrier's end lowers to `mbarrier.inval`, ahead of the `init` that reuses its memory.
+#[test]
+fn an_ended_cube_barrier_is_invalidated_before_it_is_initialized_again() {
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::barrier_ended_then_reused_kernel(),
+        90,
+    );
+    let inval = ptx.find("mbarrier.inval.shared").expect(&ptx);
+    let reinit = ptx.rfind("mbarrier.init.shared").expect(&ptx);
+    assert!(inval < reinit, "{ptx}");
+}
+
 /// A tiled load completes on the barrier as a transaction: the units expect its bytes, arrive,
 /// and spin until the phase completes.
 #[test]
@@ -446,6 +690,16 @@ fn a_tma_load_completes_on_an_mbarrier() {
     assert!(ptx.contains("mbarrier.expect_tx"), "{ptx}");
     assert!(ptx.contains("mbarrier.arrive"), "{ptx}");
     assert!(ptx.contains("mbarrier.try_wait.shared::cta.b64"), "{ptx}");
+}
+
+/// A loop that loads a tile by TMA each lap stays a loop, a constant number of laps or not: its one
+/// copy is issued from the loop's body rather than once a lap unrolled.
+#[test]
+fn a_loop_issuing_tma_loads_stays_a_loop() {
+    let ptx = ptx_of(crate::shared::offline_kernels::tma_tile_laps_kernel(), 90);
+    let copies = ptx.matches("cp.async.bulk.tensor.2d").count();
+    assert_eq!(copies, 1, "the laps are unrolled:\n{ptx}");
+    assert!(loop_body(&ptx).is_some(), "no loop:\n{ptx}");
 }
 
 /// Each store is its own bulk group. The first store's wait lets the second's group run on,
@@ -487,7 +741,7 @@ fn a_tma_store_is_tracked_by_a_bulk_group() {
 #[test]
 fn a_pipelined_wait_lets_the_newest_stage_run() {
     let ptx = ptx_of(
-        crate::shared::offline_kernels::warpgroup_pipeline_kernel(),
+        crate::shared::offline_kernels::plane_group_pipeline_kernel(),
         90,
     );
     let body = loop_body(&ptx).unwrap_or_else(|| panic!("no loop:\n{ptx}"));
@@ -528,6 +782,64 @@ fn an_im2col_load_and_a_bulk_copy_share_a_barrier() {
     );
 }
 
+/// A unit's `copy_async` is the copy engine's `cp.async`, as the C++ backend issues it, and its
+/// commit arrives on the cube barrier the units then wait on.
+#[test]
+fn unit_async_copies_complete_on_the_barrier() {
+    for arch in [90, 120] {
+        let ptx = ptx_of(
+            crate::shared::offline_kernels::unit_async_copy_kernel(),
+            arch,
+        );
+        assert!(
+            ptx.contains("cp.async.cg.shared.global"),
+            "a 16-byte copy through L2 on sm_{arch}:\n{ptx}"
+        );
+        assert!(
+            ptx.contains("cp.async.mbarrier.arrive.shared"),
+            "the commit arrives on the barrier on sm_{arch}:\n{ptx}"
+        );
+    }
+}
+
+/// A manual FP8 `mma` lowers to the `m16n8k32` instruction on `e4m3` operands, accumulating in
+/// `f32`, on the parts that have it: Ada's and Blackwell's consumer ones.
+#[test]
+fn an_fp8_mma_is_the_m16n8k32_instruction() {
+    for arch in [89, 120] {
+        let ptx = ptx_of(crate::shared::offline_kernels::fp8_mma_kernel(), arch);
+        assert!(
+            ptx.contains("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"),
+            "sm_{arch}:\n{ptx}"
+        );
+    }
+}
+
+/// A manual `mma` whose B element differs from A's is refused as a compile error, as the C++
+/// backend's compile of it fails, rather than reaching instruction selection, which aborts.
+#[test]
+fn an_mma_of_mismatched_operands_is_a_compile_error() {
+    let Err(error) = compile(crate::shared::offline_kernels::mismatched_mma_kernel(), 120) else {
+        panic!("no instruction takes a 16-bit A and an f32 B");
+    };
+    assert!(
+        format!("{error:?}").contains("no `mma` instruction multiplies"),
+        "{error:?}"
+    );
+}
+
+/// A fragment copied into registers is refused as a compile error: `wmma` hides which lane holds
+/// a cell, so NVPTX has no lowering for the copy, even where a target claims to state it.
+#[test]
+fn a_fragment_copied_into_registers_is_a_compile_error() {
+    let mut target = TargetProperties::default();
+    target.mma.fragment_positions = FragmentPositions::AsElementPositions;
+    let Err(error) = compile(fragment_registers_kernel::<f32>(target, 32), 80) else {
+        panic!("NVPTX should not lower a fragment's registers");
+    };
+    assert!(format!("{error:?}").contains("RegistersOp"), "{error:?}");
+}
+
 /// `memcpy_async` copies synchronously: on a unit barrier there is nothing to wait for, and a
 /// cooperative copy splits the elements over the cube before its units meet on the `mbarrier`.
 #[test]
@@ -542,4 +854,59 @@ fn barrier_copies_are_synchronous() {
         !ptx.contains("cp.async"),
         "the copies are synchronous:\n{ptx}"
     );
+}
+
+/// A unit's fence at system scope is `fence.acq_rel.sys` ahead of the flag's system-scope store,
+/// and after the flag's system-scope load.
+#[test]
+fn a_unit_fence_is_a_system_fence_around_the_flag() {
+    let line_of = |ptx: &str, op: &str| {
+        ptx.lines()
+            .position(|line| line.contains(op))
+            .unwrap_or_else(|| panic!("{op}:\n{ptx}"))
+    };
+    let send = ptx_of(
+        fence_send_kernel(MemoryOrder::Release, SyncScope::System),
+        80,
+    );
+    let fence = line_of(&send, "fence.acq_rel.sys");
+    let flag = line_of(&send, "st.relaxed.sys.global");
+    assert!(fence < flag, "the flag follows the release:\n{send}");
+
+    let poll = ptx_of(
+        fence_poll_kernel(MemoryOrder::Acquire, SyncScope::System),
+        80,
+    );
+    let load = line_of(&poll, "ld.relaxed.sys.global");
+    let fence = line_of(&poll, "fence.acq_rel.sys");
+    assert!(load < fence, "the acquire follows the load:\n{poll}");
+}
+
+/// Each scope is the PTX fence of that scope, a unit's own scope emits no fence, and a fence is
+/// never a barrier.
+#[test]
+fn a_unit_fence_lowers_to_the_ptx_scope_of_its_scope() {
+    let table = [
+        (SyncScope::Unit, None),
+        (SyncScope::Plane, Some("fence.acq_rel.cta")),
+        (SyncScope::Cube, Some("fence.acq_rel.cta")),
+        (SyncScope::Device, Some("fence.acq_rel.gpu")),
+        (SyncScope::System, Some("fence.acq_rel.sys")),
+    ];
+    for (sync, fence) in table {
+        for ptx in [
+            ptx_of(fence_send_kernel(MemoryOrder::Release, sync), 80),
+            ptx_of(fence_poll_kernel(MemoryOrder::Acquire, sync), 80),
+            ptx_of(fence_send_kernel(MemoryOrder::AcqRel, sync), 80),
+        ] {
+            match fence {
+                Some(fence) => assert!(ptx.contains(fence), "{sync:?}:\n{ptx}"),
+                None => assert!(!ptx.contains("fence."), "{sync:?}:\n{ptx}"),
+            }
+            assert!(
+                !ptx.contains("bar.sync") && !ptx.contains("barrier.sync"),
+                "{sync:?}:\n{ptx}"
+            );
+        }
+    }
 }

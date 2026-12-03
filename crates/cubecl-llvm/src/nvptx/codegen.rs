@@ -11,15 +11,22 @@ use crate::{
     shared::{
         NvptxModule,
         buffer_params::{AtomicReads, annotate_buffer_params},
+        debug_info::{check_debug_info, convert_module},
         llvm_module::{EntryFunction, LlvmModule, TargetMachine, TargetSpec},
         llvm_options::{read_llvm_options, set_llvm_option},
         math_library::redirect_intrinsics,
     },
 };
-use cubecl_core::ir::{nvidia::SmArch, settings::Dim3};
-use llvm_sys::target_machine::{LLVMCodeGenFileType, LLVMRelocMode};
-use pliron_llvm::{llvm_sys::core::LLVMContext, to_llvm_ir};
-use std::{ffi::CStr, sync::Once};
+use cubecl_core::{
+    codegen::KernelDump,
+    ir::{
+        nvidia::SmArch,
+        settings::{DebugInfo, Dim3},
+    },
+};
+use llvm_sys::target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode};
+use pliron_llvm::llvm_sys::core::LLVMContext;
+use std::{ffi::CStr, fmt::Write, sync::Once};
 
 const TRIPLE: &CStr = c"nvptx64-nvidia-cuda";
 
@@ -37,6 +44,14 @@ static INIT_NVPTX: Once = Once::new();
 /// trade: a denormal lost in an atomic sum, for an atomic that is not a retry loop.
 const ALLOW_FTZ_ATOMICS: &CStr = c"nvptx-allow-ftz-atomics";
 
+/// The size a loop may grow to when LLVM unrolls it, raised from the `O3` default of 300 to what
+/// keeps a tile kernel's inner loops unrolled, as NVVM leaves them. At 300 the packed staged
+/// matmul keeps its fragment loops rolled, a quarter of NVRTC's `HMMA` per body, and runs a
+/// quarter slower; at 1000 it is within a few percent of NVRTC, and the float staged matmul on
+/// rows and tiles gains up to a tenth, with no family's fastest setting slower. LLVM holds it as
+/// global state, so it is set once with the target, and applies to every kernel compiled after.
+const UNROLL_THRESHOLD: (&CStr, &CStr) = (c"unroll-threshold", c"1000");
+
 fn init_nvptx() {
     INIT_NVPTX.call_once(|| unsafe {
         llvm_sys::target::LLVMInitializeNVPTXTargetInfo();
@@ -47,6 +62,8 @@ fn init_nvptx() {
         // An LLVM without the option still compiles correct kernels, with CAS-loop atomics;
         // `a_float_atomic_add_is_the_native_instruction` is what notices.
         let _ = set_llvm_option(ALLOW_FTZ_ATOMICS, c"true");
+        let (name, value) = UNROLL_THRESHOLD;
+        let _ = set_llvm_option(name, value);
     });
 }
 
@@ -79,6 +96,8 @@ pub struct NvptxEntry {
     pub io: Vec<BufferIOAttr>,
     /// The global buffers the kernel's atomics read.
     pub atomic_reads: AtomicReads,
+    /// The bindings of buffers in memory shared with peers.
+    pub peers: Vec<usize>,
     /// Metadata parameter layout.
     pub metadata: MetadataParams,
     /// The parameters that are tensor maps.
@@ -92,21 +111,23 @@ pub fn emit_ptx(
     arch: &SmArch,
     ptx_version: Option<PtxVersion>,
     entry: NvptxEntry,
+    debug_info: DebugInfo,
 ) -> Result<NvptxModule, String> {
+    let eff_arch = effective_arch(arch, ptx_version);
     let llvm_ctx = LLVMContext::default();
     let converted =
-        to_llvm_ir::convert_module(ctx, &llvm_ctx, module).map_err(|err| err.to_string())?;
+        convert_module(ctx, &llvm_ctx, module, debug_info, false).map_err(|err| err.to_string())?;
 
-    let module = LlvmModule::new(&converted.to_string())?;
-    finalize(&module, entrypoint, arch, &entry)?;
+    let ir = name_inlined_functions(directives_only(converted.to_string(), debug_info));
+    let module = LlvmModule::new(&ir)?;
+    check_debug_info(&module, entrypoint, debug_info);
+    finalize(&module, entrypoint, &eff_arch, &entry)?;
     let ir = module.print();
-    let ptx = compile(module, arch, ptx_version)?;
-
-    #[cfg(feature = "pliron-dump")]
-    if let Some(dir) = crate::cpu::jit::engine::ir_dump_path(entrypoint) {
-        let _ = std::fs::write(dir.join("nvptx.ll"), &ir);
-        let _ = std::fs::write(dir.join("nvptx.ptx"), &ptx);
-    }
+    // Written before the compile, so a kernel LLVM aborts on leaves its module behind.
+    let dump = KernelDump::new(entrypoint);
+    dump.write("nvptx.ll", || &ir);
+    let ptx = compile(module, &eff_arch, ptx_version)?;
+    dump.write("nvptx.ptx", || &ptx);
 
     Ok(NvptxModule {
         ptx: as_c_chars(&ptx),
@@ -115,6 +136,74 @@ pub fn emit_ptx(
         shared_memory_size: entry.shared_memory_size,
         io: entry.io,
     })
+}
+
+/// `ir` with the debug data of each compile unit as `DebugDirectivesOnly`: only the `.file` and
+/// `.loc` directives, as `nvcc -lineinfo` gives. With line tables or full debug data, NVPTX writes
+/// `.target <sm>, debug`, and the driver then compiles the kernel for a debugger, which changes the
+/// optimization. The LLVM C API cannot create this kind, so the IR text is changed.
+fn directives_only(ir: String, level: DebugInfo) -> String {
+    let kind = match level {
+        DebugInfo::None => return ir,
+        DebugInfo::LineTables => "emissionKind: LineTablesOnly",
+        DebugInfo::Full => "emissionKind: FullDebug",
+    };
+    ir.replace(kind, "emissionKind: DebugDirectivesOnly")
+}
+
+/// `ir` with a linkage name on each `DISubprogram` that has none: the inlined `#[cube]`
+/// functions. NVPTX gives each `.loc` with `inlined_at` the linkage name of its function as
+/// `function_name`, and `ptxas` copies it to the cubin. Without a linkage name, the name is
+/// empty, and the inline frames in Nsight Compute have no name. The linkage name is the name,
+/// because an inlined function has no symbol.
+fn name_inlined_functions(ir: String) -> String {
+    const NAME: &str = "DISubprogram(name: \"";
+    if !ir.contains(NAME) {
+        return ir;
+    }
+    let mut named = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        // The end of `name: "<name>"`, and the name.
+        let name = line.find(NAME).and_then(|start| {
+            let start = start + NAME.len();
+            let len = line[start..].find('"')?;
+            Some((start + len + 1, &line[start..start + len]))
+        });
+        match name {
+            Some((end, name)) if !line.contains("linkageName:") => {
+                named.push_str(&line[..end]);
+                let _ = write!(named, ", linkageName: \"{name}\"");
+                named.push_str(&line[end..]);
+            }
+            _ => named.push_str(line),
+        }
+    }
+    named
+}
+
+/// Minimum PTX ISA version required by LLVM for `arch_version` (`sm_103a` / `sm_121a` require PTX 8.8).
+fn min_ptx_for_arch(arch_version: u32) -> u32 {
+    match arch_version {
+        103 | 121 => 88,
+        101 | 120 => 87,
+        100 => 86,
+        90..=99 => 80,
+        _ => 63,
+    }
+}
+
+/// When `ptx_version` is older than the minimum PTX version LLVM requires for a minor capability
+/// (e.g. B300 `sm_103a` requires `ptx88`, while a CUDA 12.8 driver selects `ptx87`), step down to
+/// the major family target (`sm_100a`) instead of triggering an LLVM `report_fatal_error` abort.
+fn effective_arch(arch: &SmArch, ptx_version: Option<PtxVersion>) -> SmArch {
+    if let Some(ptx) = ptx_version
+        && ptx.number() < min_ptx_for_arch(arch.version())
+        && arch.version() > 90
+        && !arch.version().is_multiple_of(10)
+    {
+        return SmArch::new((arch.version() / 10) * 10, arch.tensor_cores());
+    }
+    *arch
 }
 
 /// Stamps the target and the entry point's calling convention and attributes on `module`.
@@ -143,6 +232,7 @@ fn finalize(
         &entry_fn,
         &entry.io,
         &entry.atomic_reads,
+        &entry.peers,
         entry.tensor_maps.bindings(),
         entry.metadata.count(),
     );
@@ -179,15 +269,17 @@ fn compile(
     init_nvptx();
     // Instruction selection reads `ALLOW_FTZ_ATOMICS`.
     let _options = read_llvm_options();
+    let eff_arch = effective_arch(arch, ptx_version);
 
     let features = ptx_version
         .map(PtxVersion::target_feature)
         .unwrap_or_default();
     let machine = TargetMachine::new(&TargetSpec {
         triple: TRIPLE,
-        cpu: &arch.target_cpu(),
+        cpu: &eff_arch.target_cpu(),
         features: &features,
         reloc: LLVMRelocMode::LLVMRelocDefault,
+        code_model: LLVMCodeModel::LLVMCodeModelDefault,
     })?;
     machine.set_data_layout(&module);
 
@@ -292,6 +384,45 @@ entry:
             ptx.contains(".version 9.3"),
             "an unknown version is ignored, not refused:\n{ptx}"
         );
+    }
+
+    #[test]
+    fn blackwell_b200_and_b300_reach_tensor_core_instructions() {
+        let ir = r#"
+declare i32 @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x1.b16(ptr addrspace(3))
+declare { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.f32.f32(<2 x half>, <2 x half>, <2 x half>, float, float, float, float)
+define void @k(ptr addrspace(1) %out, ptr addrspace(3) %tile, <2 x half> %a) {
+entry:
+  %b = call i32 @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x1.b16(ptr addrspace(3) %tile)
+  %bh = bitcast i32 %b to <2 x half>
+  %d = call { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.f32.f32(<2 x half> %a, <2 x half> %a, <2 x half> %bh, float 0.0, float 0.0, float 0.0, float 0.0)
+  %d0 = extractvalue { float, float, float, float } %d, 0
+  store float %d0, ptr addrspace(1) %out
+  ret void
+}
+"#;
+        // On CUDA 12.9+ / 13.x (ptx88+), B300 targets native `.target sm_103a`
+        for arch_ver in [100, 103] {
+            let ptx_version = PtxVersion::for_driver(12090);
+            let ptx = compile_to_ptx(ir, &SmArch::new(arch_ver, true), ptx_version).unwrap();
+            assert!(
+                ptx.contains(&format!(".target sm_{arch_ver}a")),
+                "sm_{arch_ver}a target missing:\n{ptx}"
+            );
+            assert!(
+                ptx.contains("ldmatrix.sync.aligned"),
+                "sm_{arch_ver}a ldmatrix:\n{ptx}"
+            );
+            assert!(
+                ptx.contains("mma.sync.aligned.m16n8k8"),
+                "sm_{arch_ver}a mma:\n{ptx}"
+            );
+        }
+        // On CUDA 12.8 (ptx87), B300 (103) gracefully targets `.target sm_100a` without aborting
+        let ptx_12_8 =
+            compile_to_ptx(ir, &SmArch::new(103, true), PtxVersion::for_driver(12080)).unwrap();
+        assert!(ptx_12_8.contains(".target sm_100a"), "{ptx_12_8}");
+        assert!(ptx_12_8.contains("mma.sync.aligned.m16n8k8"), "{ptx_12_8}");
     }
 
     fn compile_to_ptx(

@@ -2,11 +2,15 @@ use std::collections::HashMap;
 
 use darling::usage::{CollectLifetimes as _, CollectTypeParams as _, GenericsExt as _, Purpose};
 use inflections::case::to_snake_case;
-use proc_macro2::TokenStream;
+use proc_macro2::{Literal, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
-use syn::{Ident, TypeParamBound, parse_quote};
+use syn::{
+    FnArg, Ident, Receiver, ReceiverKind, Token, TypeParamBound, parse_quote, spanned::Spanned,
+};
 
 use crate::{
+    expression::Expression,
+    generate::statement::name_debug_var,
     parse::{
         kernel::{
             DefinedGeneric, ExecutionMode, KernelBody, KernelFn, Launch, anon_lifetime_to_static,
@@ -15,6 +19,7 @@ use crate::{
         signature::KernelReturns,
     },
     paths::{core_type, frontend_type, prelude_type},
+    statement::Statement,
 };
 
 impl ToTokens for ExecutionMode {
@@ -28,7 +33,44 @@ impl ToTokens for ExecutionMode {
 }
 
 impl KernelFn {
+    /// The file name of the function's source, for `include_str!`.
+    fn source_file(&self) -> Option<String> {
+        let src_file = self.args.src_file.as_ref().map(syn::LitStr::value);
+        src_file.or_else(|| {
+            let span: proc_macro::Span = self.span.unwrap();
+            let source_path = span.local_file();
+            let source_file = source_path.as_ref().and_then(|path| path.file_name());
+            source_file.map(|file| file.to_string_lossy().into())
+        })
+    }
+
+    /// Owned `self` needs to be read from a place if the receiver is a place expression
+    fn patch_self_place(&mut self) {
+        if let Some(FnArg::Receiver(
+            rec @ Receiver {
+                kind: ReceiverKind::Value,
+                ..
+            },
+        )) = &mut self.sig.receiver_arg
+            && let KernelBody::Block(block) = &mut self.body
+        {
+            let read_receiver = prelude_type("__expand_read_receiver");
+            rec.mutability = Some(Token![mut](rec.span()));
+            let tokens = quote![self = #read_receiver(scope, self)];
+            block.inner.insert(
+                0,
+                Statement::Expression {
+                    expression: Box::new(Expression::VerbatimTerminated { tokens }),
+                    terminated: true,
+                    span: Some(rec.span()),
+                },
+            );
+        }
+    }
+
     pub fn to_tokens_mut(&mut self) -> TokenStream {
+        self.patch_self_place();
+
         let attrs = &self.attrs;
         let vis = &self.vis;
         let sig = &self.sig;
@@ -49,32 +91,36 @@ impl KernelFn {
 
         let name = &self.full_name;
 
-        let cfg_debug = cfg!(debug_symbols) && !self.args.no_debug_symbols.is_present();
-        let (debug_source, debug_params) = if cfg_debug || self.args.debug_symbols.is_present() {
+        let (debug_source, debug_params) = if self.context.debug_symbols {
             let debug_source = frontend_type("debug_source_expand");
-            let cube_debug = frontend_type("CubeDebug");
-            let src_file = self.args.src_file.as_ref().map(|file| file.value());
-            let src_file = src_file.or_else(|| {
-                let span: proc_macro::Span = self.span.unwrap();
-                let source_path = span.local_file();
-                let source_file = source_path.as_ref().and_then(|path| path.file_name());
-                source_file.map(|file| file.to_string_lossy().into())
-            });
-            let source_text = match src_file {
-                Some(file) => quote![include_str!(#file)],
-                None => quote![""],
+            // Only full debug data embeds the source, so other builds don't carry every file.
+            let full = self.args.forces_full_debug_info();
+            let source_text = if let Some(file) = full.then(|| self.source_file()).flatten() {
+                quote![include_str!(#file)]
+            } else {
+                quote![""]
             };
 
+            // The file, line and column of the span, as for the expressions in the body. In a
+            // `macro_rules!` body, `file!()` and `line!()` give the invocation site instead.
+            let position = if proc_macro::is_available() {
+                let span = self.span.unwrap();
+                let (file, line, column) = (span.file(), span.line(), span.column());
+                let (line, column) = (
+                    Literal::usize_unsuffixed(line),
+                    Literal::usize_unsuffixed(column),
+                );
+                quote![#file, #source_text, #line, #column]
+            } else {
+                quote_spanned! {self.span=> file!(), #source_text, line!(), column!()}
+            };
             let debug_source = quote_spanned! {self.span=>
-                #debug_source(scope, #name, file!(), #source_text, line!(), column!())
+                let __cube_frame = #debug_source(scope, #name, #position);
             };
             let debug_params = sig
                 .runtime_params()
                 .map(|it| &it.name)
-                .map(|name| {
-                    let name_str = name.to_string();
-                    quote! [#cube_debug::set_debug_name(&#name, scope, #name_str);]
-                })
+                .map(|name| name_debug_var(&name.to_string(), &quote![#name]))
                 .collect();
             (debug_source, debug_params)
         } else {
@@ -99,7 +145,7 @@ impl KernelFn {
             #[allow(unused_mut)]
             #(#attrs)*
             #vis #sig {
-                #debug_source;
+                #debug_source
                 #(#debug_params)*
                 #imports;
                 #registers
@@ -115,9 +161,11 @@ impl KernelFn {
 fn trait_imports() -> TokenStream {
     let into_runtime = prelude_type("IntoRuntime");
     let assign = prelude_type("Assign");
+    let place_access = prelude_type("PlainPlaceAccess");
     quote! {
         use #into_runtime as _;
         use #assign as _;
+        use #place_access as _;
     }
 }
 
@@ -182,7 +230,11 @@ impl Launch {
             // it alone; anything else may be, so it takes the failure. The
             // compiled kernel's visibility analysis overrides this once the
             // kernel compiles — this declaration is the answer that survives
-            // compilation failing.
+            // compilation failing. What is written through `&` declares
+            // itself written as it registers: an atomic buffer and a tensor
+            // map (`KernelLauncher`). An argument type offering a write
+            // through `&` would break this; cubecl-tile's `TileTensor` writes
+            // only through `tile_mut(&mut self)` for that reason.
             let declared = match &input.ty {
                 syn::Type::Reference(r) if r.mutability.is_none() => {
                     quote![#io_attr::ReadOnly]
@@ -194,8 +246,11 @@ impl Launch {
             let ident = &input.name;
             let var = Ident::new(format!("comp_arg_{i}").as_str(), ident.span());
 
+            let name = ident.to_string();
+
             args.extend(quote! {#var,});
             defined.extend(quote! {
+                launcher.name_argument(#name);
                 launcher.declare_io(#declared);
                 let #var = <#ty as #launch_arg>::register(#ident, &mut launcher);
             });
@@ -275,7 +330,7 @@ impl Launch {
             let __name = <Self as #kernel_metadata>::id(self).entrypoint_name(&self.settings.kernel_name);
             let mut builder = #kernel_builder::new(self.settings.clone().kernel_name(__name));
             builder.runtime_properties(self.target_properties.as_ref().clone());
-            builder.device_properties(&self.device_properties);
+            builder.device_properties(self.device_properties.clone());
 
             #register_type
             #io_map
@@ -305,6 +360,29 @@ impl Launch {
     ///
     /// If a kernel has several matching bounds they are appended as suffixes in
     /// order.
+    /// The kernel's settings: the `settings` the launch was given, with the kernel's name and
+    /// what its attributes ask for.
+    fn kernel_settings(&self) -> TokenStream {
+        let kernel_source_name = self.kernel_entrypoint_name();
+        let debug_symbols = self
+            .args
+            .forces_full_debug_info()
+            .then(|| quote![.debug_symbols()]);
+        let cluster_dim = self
+            .args
+            .cluster_dim
+            .as_ref()
+            .map(|cluster_dim| quote![.cluster_dim(#cluster_dim.into())]);
+        let no_contraction = self
+            .args
+            .no_contraction
+            .is_present()
+            .then(|| quote![.no_contraction()]);
+        quote![
+            settings.kernel_name(#kernel_source_name) #debug_symbols #cluster_dim #no_contraction
+        ]
+    }
+
     fn kernel_entrypoint_name(&self) -> TokenStream {
         // This base name is always used; a suffix might be added
         // based on generics.
@@ -417,15 +495,7 @@ impl Launch {
             let info_ty = self.info_ty(&info_ty_name);
             let info_generics = generic_names.as_turbofish();
 
-            let kernel_source_name = self.kernel_entrypoint_name();
-            let mut settings = quote![settings.kernel_name(#kernel_source_name)];
-            let cfg_debug = cfg!(debug_symbols) && !self.args.no_debug_symbols.is_present();
-            if cfg_debug || self.args.debug_symbols.is_present() {
-                settings.extend(quote![.debug_symbols()]);
-            }
-            if let Some(cluster_dim) = &self.args.cluster_dim {
-                settings.extend(quote![.cluster_dim(#cluster_dim.into())]);
-            }
+            let settings = self.kernel_settings();
 
             quote! {
                 #[doc = #kernel_doc]
@@ -466,10 +536,13 @@ impl Launch {
                         let address_type = self.settings.address_type;
 
                         #kernel_id::new::<Self>()
-                            .address_type(address_type)
-                            .cube_dim(self.settings.cube_dim.clone())
-                            .mode(self.settings.execution_mode)
-                            .info(#info_ty_name #info_generics {
+                            .with_address_type(address_type)
+                            .with_cube_dim(self.settings.cube_dim.clone())
+                            .with_mode(self.settings.execution_mode)
+                            .with_debug_info(self.settings.debug_info)
+                            .with_float_contraction(self.settings.float_contraction)
+                            .with_narrow_bindings(self.settings.narrow_bindings)
+                            .with_info(#info_ty_name #info_generics {
                                 #(#info_names: self.#info_names.clone(),)*
                                 #phantom_data_init
                             })
@@ -507,16 +580,6 @@ impl Launch {
             .into_iter()
             .chain(args.clone())
             .collect::<Vec<_>>();
-
-        let kernel_source_name = self.kernel_entrypoint_name();
-        let mut settings = quote![settings.kernel_name(#kernel_source_name)];
-        let cfg_debug = cfg!(debug_symbols) && !self.args.no_debug_symbols.is_present();
-        if cfg_debug || self.args.debug_symbols.is_present() {
-            settings.extend(quote![.debug_symbols()]);
-        }
-        if let Some(cluster_dim) = &self.args.cluster_dim {
-            settings.extend(quote![.cluster_dim(#cluster_dim.into())]);
-        }
 
         let generics = &self.kernel_generics;
         let (type_generics_names, impl_generics, where_generics) =

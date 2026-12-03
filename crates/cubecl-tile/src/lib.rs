@@ -1,0 +1,145 @@
+//! The dimension-agnostic tile DSL engine: a [`Space`] cut into [`Level`]s forms a
+//! [`Partitioning`], whose loops hand out [`Region`]s; the [`Launcher`] reads the grid off the same
+//! levels.
+//!
+//! The space and how it is cut: [`Space`], [`Levels`] stating [`Level`]s from the leaf up,
+//! [`Partitioning`] and its [`LevelTable`], the
+//! [`PlaneOrder`] a launch's planes take, the [`BaseRegion`] and
+//! [`VectorRegion`] it counts in, and the [`Region`]s, [`Leaves`], [`Planes`], [`Walk`]s,
+//! [`Portion`]s and [`Coords`] its loops hand out.
+//!
+//! A launch: the [`Launcher`], an [`Arg`] building each operand into a
+//! [`Bound`] under its [`TileSpec`] and [`Vectorization`],
+//! the [`TileTensorLaunch`] it binds, and the [`TileTensor`] a kernel reads it through. A kernel
+//! hands its sums to a [`Destination`] launched as a
+//! [`DestinationLaunch`], reads its operands as a
+//! [`TileOperand`] such as [`Buffered`],
+//! [`TmaStored`] or [`StoredTileOperand`], and meets
+//! other cubes through [`LastArrival`] and [`Relay`].
+//!
+//! How an operand is laid out: its [`Projection`] and [`PhysicalAxisMap`]s,
+//! built by an [`AxesBuilder`]; its buffer's [`Geometry`] and
+//! [`RuntimeGeometry`], [`ElemAlignment`],
+//! [`StoragePartitioning`] and
+//! [`StorageLevels`], [`Stagger`] and
+//! [`Compaction`]; the [`VectorTile`] a unit moves, the
+//! [`MicroTile`] it reads, and the [`PageEntry`] a pool of pages is read at.
+//!
+//! In the kernel: the [`Tile`], viewed as [`Masked`], [`MaskedMut`]
+//! or [`Decoded`](kind::Decoded), served from a [`GlobalOperand`], computed by
+//! a [`Procedural`] recipe from its
+//! [`RecipeCoords`] or read as [`MemoryValues`](procedural::MemoryValues),
+//! cut into [`DimensionSlices`], summed into a [`PlanesOutput`](kind::PlanesOutput),
+//! [`SmemAccumulation`](kind::SmemAccumulation) or
+//! [`SmemSlotsAccumulation`](kind::SmemSlotsAccumulation), its lanes placed by a [`LaneMap`]; the
+//! [`Stages`] and [`Slot`]s a walk fills; an
+//! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax), its [`Rescale`](ops::softmax::Rescale) and its
+//! [`OnlineSoftmaxState`](ops::softmax::OnlineSoftmaxState); and
+//! the [`TopK`] and [`TopValues`] lists a reduction keeps.
+//!
+//! # Examples
+//!
+//! A space of 64 by 32 cut into leaves of 16 by 16, one cube for each:
+//!
+//! ```
+//! use cubecl_tile::{Dimension, Levels, Partitioning, Space};
+//!
+//! const M: Dimension = Dimension(0);
+//! const N: Dimension = Dimension(1);
+//!
+//! let space = Space::new(&[(M, 64), (N, 32)]);
+//! let levels = Levels::leaf(&[(M, 16), (N, 16)]).cubes(&[M, N]).build();
+//! let partitioning = Partitioning::new(space, levels);
+//! let cubecl_core::prelude::CubeCount::Static(x, y, z) = partitioning.cube_count() else {
+//!     unreachable!("a static space launches a static grid")
+//! };
+//! assert_eq!((x, y, z), (4, 2, 1));
+//! ```
+
+// `#[cube]` expands to `cubecl::` paths, which the language crate serves.
+extern crate cubecl_core as cubecl;
+
+pub(crate) mod algebra;
+mod comptime_only;
+pub mod dialect;
+pub mod launch;
+pub mod layout;
+mod nested;
+pub mod ops;
+pub mod space;
+pub mod stage;
+#[cfg(test)]
+mod test_scope;
+pub(crate) mod tile;
+
+/// What a [`Tile`] can be in the kernel.
+pub mod kind {
+    pub use crate::tile::accumulator::planes_output::PlanesOutput;
+    pub use crate::tile::accumulator::smem_accumulation::SmemAccumulation;
+    #[doc(hidden)]
+    pub use crate::tile::accumulator::smem_cyclic::SmemCyclicAccumulation;
+    pub use crate::tile::accumulator::smem_slots::SmemSlotsAccumulation;
+    pub use crate::tile::kind::memory::base::{Boundary, Schedule, Storage, Write};
+    pub use crate::tile::kind::memory::global::GlobalOperand;
+    pub use crate::tile::kind::memory::view::decoded::Decoded;
+    pub use crate::tile::kind::memory::view::masked::Masked;
+    pub use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+    pub use crate::tile::packing::base::Field;
+}
+
+/// Tiles whose values are computed from their coordinates.
+pub mod procedural {
+    pub use crate::tile::kind::procedural::affine::AffineCoordinate;
+    pub use crate::tile::kind::procedural::base::{Reads, Recipe, RecipeCoords, RecipeExpand};
+    pub use crate::tile::kind::procedural::constant::Constant;
+    pub use crate::tile::kind::procedural::kind::Procedural;
+    pub use crate::tile::kind::procedural::memory_values::{MemoryValues, MemoryValuesExpand};
+    pub use crate::tile::kind::procedural::normalization::{DivGuard, TapSupport};
+    pub use crate::tile::kind::procedural::phase::Phase;
+    pub use crate::tile::kind::procedural::separable::Factors;
+    pub use crate::tile::kind::procedural::sum::Sum;
+}
+
+pub(crate) use comptime_only::comptime_only;
+
+// Flat crate namespace for `use crate::*`.
+#[allow(unused_imports)]
+pub(crate) use {algebra::*, launch::*, layout::*, ops::*, space::*, stage::*, tile::*};
+
+pub use algebra::carrier::Carrier;
+pub use algebra::indexed::Indexed;
+pub use algebra::monoid::Monoid;
+pub use algebra::semiring::Semiring;
+pub use algebra::top_k::{TOP_K_UNROLL_BUDGET, TopK};
+pub use algebra::top_values::TopValues;
+pub use launch::arg::tensor::{TileTensor, TileTensorLaunch};
+pub use launch::base::Launcher;
+pub use launch::spec::TileSpec;
+pub use layout::projection::Projection;
+pub use layout::reads::{MicroTile, OperandReads};
+pub use layout::storage::Geometry;
+pub use ops::matmul::instruction::{
+    BlockScaledOperands, FragmentSource, Instruction, MmaOperands, ShapedInstruction,
+};
+pub use ops::matmul::software_matmul::SoftwareMatmul;
+pub use ops::matmul::step::{ProductStep, StepCost};
+pub use space::base::Space;
+pub use space::base_region::BaseRegion;
+pub use space::dimension::Dimension;
+pub use space::leaves::Leaves;
+pub use space::partition::base::Partitioning;
+pub use space::partition::level::Level;
+pub use space::partition::levels::Levels;
+pub use space::planes::Planes;
+pub use space::region::Region;
+pub use space::region::RegionExpand;
+pub use space::vector_region::VectorRegion;
+pub use space::walk::base::Walk;
+pub use stage::base::{FactorStage, StageOrder, StageSource, StageStorage};
+pub use stage::pipeline::base::Stages;
+pub use tile::accumulator::base::Scratch;
+pub use tile::base::{Tile, TileExpand};
+pub(crate) use tile::factor::{Factor, FactorExpand};
+pub use tile::index::Indexing;
+pub use tile::kind::plane::mma::lane_runs::LaneMap;
+pub use tile::slices::{DimensionSlices, DimensionSlicesExpand};

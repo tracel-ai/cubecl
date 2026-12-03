@@ -1,4 +1,4 @@
-use core::{any::TypeId, cell::RefCell};
+use core::cell::RefCell;
 
 use cubecl_ir::{
     attributes::EntrypointInterface,
@@ -9,18 +9,16 @@ use cubecl_ir::{
     prelude::*,
 };
 use pliron::{
-    basic_block::BasicBlock,
-    graph::HasLabel,
-    linked_list::ContainsLinkedList,
-    printable::Printable,
-    utils::table::{ISet, SmallSet},
+    basic_block::BasicBlock, graph::HasLabel, linked_list::ContainsLinkedList,
+    printable::Printable, utils::table::SmallSet,
 };
 use smallvec::SmallVec;
 
 use crate::analyses::dataflow_solver::{
-    AnalysisState, ChangeResult, DataflowSolver, SmallPtrVec, SolverWorkItem,
-    dead_code::{Executable, PredecessorState, is_region_or_callable_return},
-    value_uniformity::StrictUniformityLattice,
+    AnalysisId, AnalysisState, ChangeResult, DataflowSolver, SmallPtrVec, SolverWorkItem,
+    dead_code::{DeadCodeAnalysis, Executable, PredecessorState, is_region_or_callable_return},
+    sparse::SparseForward,
+    value_uniformity::{StrictUniformityLattice, StrictValueUniformity},
 };
 
 use super::{DataflowAnalysis, ProgramPoint};
@@ -28,8 +26,8 @@ use super::{DataflowAnalysis, ProgramPoint};
 pub struct BlockUniformity {
     anchor: Ptr<BasicBlock>,
     value: Uniformity,
-    dependents: RefCell<ISet<SolverWorkItem>>,
-    subscribers: RefCell<SmallSet<TypeId, 4>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
+    subscribers: RefCell<SmallSet<AnalysisId, 4>>,
 }
 
 impl Printable for BlockUniformity {
@@ -64,8 +62,8 @@ impl BlockUniformity {
         }
     }
 
-    pub fn block_content_subscribe<A: 'static>(&self) {
-        self.subscribers.borrow_mut().insert(TypeId::of::<A>());
+    pub fn block_content_subscribe(&self, analysis: AnalysisId) {
+        self.subscribers.borrow_mut().insert(analysis);
     }
 }
 
@@ -81,10 +79,8 @@ impl AnalysisState for BlockUniformity {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver) {
@@ -139,18 +135,21 @@ impl BlockUniformityAnalysis {
                 solver
                     .get_or_create::<BlockUniformity>(block)
                     .deref()
-                    .block_content_subscribe::<Self>();
+                    .block_content_subscribe(solver.analysis_id::<Self>());
             }
             self.visit(solver, ctx, ProgramPoint::after_op(ctx, op))?;
         }
 
         for region in op.regions(ctx) {
             for block in region.deref(ctx).iter(ctx) {
-                let executable = solver
-                    .get_or_create::<Executable>(ProgramPoint::at_block_start(ctx, block).into());
-                executable.deref().block_content_subscribe::<Self>();
+                let executable = solver.get_or_create::<Executable>(block.into());
+                executable
+                    .deref()
+                    .block_content_subscribe(solver.analysis_id::<Self>());
                 let uniformity = solver.get_or_create::<BlockUniformity>(block);
-                uniformity.deref().block_content_subscribe::<Self>();
+                uniformity
+                    .deref()
+                    .block_content_subscribe(solver.analysis_id::<Self>());
 
                 for op in block.deref(ctx).iter(ctx) {
                     self.initialize_recursively(solver, ctx, op)?;
@@ -203,13 +202,15 @@ impl BlockUniformityAnalysis {
         let mut operand_uniformity = SmallPtrVec::with_capacity(op.deref(ctx).get_num_operands());
         for operand in op.deref(ctx).operands() {
             let lattice = solver.get_or_create::<StrictUniformityLattice>(operand);
-            lattice.deref().use_def_subscribe::<Self>();
+            lattice
+                .deref()
+                .use_def_subscribe(solver.analysis_id::<Self>());
             operand_uniformity.push(lattice.deref().value().0);
         }
         let successors = branch.successor_regions(ctx, RegionPredecessor::Parent);
         let uniformity = branch.entry_successor_region_uniformity(ctx, &operand_uniformity);
         let successors =
-            Self::filter_successors(solver, ctx, op, successors.into_iter().zip(uniformity));
+            Self::filter_successors(solver, ctx, op, successors.into_iter(), uniformity);
 
         // Const-folded successors inherit uniformity
         if successors.len() == 1 {
@@ -235,15 +236,16 @@ impl BlockUniformityAnalysis {
         solver: &DataflowSolver,
         ctx: &Context,
         op: Ptr<Operation>,
-        successors: impl Iterator<Item = (RegionSuccessor, Uniformity)>,
+        successors: impl Iterator<Item = RegionSuccessor>,
+        uniformity: Uniformity,
     ) -> SmallVec<[(Option<Ptr<BasicBlock>>, Uniformity); 4]> {
         successors
-            .filter_map(|(successor, uniformity)| match successor {
+            .filter_map(|successor| match successor {
                 RegionSuccessor::Region(region) => {
                     let entry = region.deref(ctx).get_entry_block()?;
                     let executable = solver.get_or_create_for::<Self, Executable>(
                         ProgramPoint::after_op(ctx, op),
-                        ProgramPoint::at_block_start(ctx, entry).into(),
+                        entry.into(),
                     );
                     match executable.deref().is_live() {
                         true => Some((Some(entry), uniformity)),
@@ -274,13 +276,15 @@ impl BlockUniformityAnalysis {
         let mut operand_uniformity = SmallPtrVec::with_capacity(op.deref(ctx).get_num_operands());
         for operand in op.deref(ctx).operands() {
             let lattice = solver.get_or_create::<StrictUniformityLattice>(operand);
-            lattice.deref().use_def_subscribe::<Self>();
+            lattice
+                .deref()
+                .use_def_subscribe(solver.analysis_id::<Self>());
             operand_uniformity.push(lattice.deref().value().0);
         }
         let successors = term.all_successor_regions(ctx);
         let uniformity = term.successor_region_uniformity(ctx, &operand_uniformity);
         let successors =
-            Self::filter_successors(solver, ctx, op, successors.into_iter().zip(uniformity));
+            Self::filter_successors(solver, ctx, op, successors.into_iter(), uniformity);
 
         // Const-folded successors inherit uniformity
         if successors.len() == 1 {
@@ -342,6 +346,11 @@ impl BlockUniformityAnalysis {
 }
 
 impl DataflowAnalysis for BlockUniformityAnalysis {
+    fn on_load(&self, solver: &mut DataflowSolver) {
+        solver.ensure_loaded(DeadCodeAnalysis::default);
+        solver.ensure_loaded(SparseForward::<StrictValueUniformity>::default);
+    }
+
     fn initialize(
         &mut self,
         solver: &DataflowSolver,

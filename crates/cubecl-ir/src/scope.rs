@@ -3,8 +3,9 @@ use crate::{
     dialect::memory::StoreOp,
     interfaces::control_flow::{SymbolOpInterface, SymbolVisibility},
     rewrite::op_insertion_point_in_block,
+    settings::FloatContraction,
 };
-use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     any::{TypeId, type_name},
     cell::{Ref, RefCell, RefMut, UnsafeCell},
@@ -12,8 +13,9 @@ use core::{
     sync::atomic::Ordering,
 };
 use cubecl_common::format::type_name_sanitized;
-use cubecl_environment::{collections::HashMap, sync::Mutex};
+use cubecl_environment::collections::HashMap;
 use derive_more::{Eq, PartialEq};
+use derive_new::new;
 use pliron::{
     attribute::AttrObj,
     basic_block::BasicBlock,
@@ -28,10 +30,7 @@ use pliron::{
     context::{AuxDataIndex, Context},
     dict_key,
     identifier::Identifier,
-    irbuild::{
-        inserter::{IRInserter, Inserter, OpInsertionPoint},
-        listener::DummyListener,
-    },
+    irbuild::inserter::{IRInserter, Inserter, OpInsertionPoint},
     op::Op,
     operation::Operation,
     printable::Printable,
@@ -39,15 +38,16 @@ use pliron::{
     value::Value,
 };
 use portable_atomic::AtomicUsize;
-use spin::LazyLock;
 
 use crate::{
     AddressSpace, AddressType, DeviceProperties, ElemType, FastMath, TargetProperties, TypeHash,
     arena::DropBump,
     attributes::{
-        ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_TENSOR_MAP_BINDING, BoolAttr,
-        BufferBindingAttr, EntrypointAbiAttr, EntrypointInterface, FuncInterface, IndexAttr,
+        ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_PEER_BINDING, ATTR_TENSOR_MAP_BINDING,
+        BoolAttr, BufferBindingAttr, EntrypointAbiAttr, EntrypointInterface, FuncInterface,
+        IndexAttr, peer_buffer_positions,
     },
+    debug::{DebugState, LocationListener},
     dialect::{
         OperationPtrExt,
         branch::{IfOp, ReturnOp, YieldOp},
@@ -56,14 +56,14 @@ use crate::{
     },
     interfaces::{ScalarType, TypedExt},
     read_value,
-    settings::KernelSettings,
+    settings::{DebugInfo, KernelSettings},
     types::{PointerType, RuntimeArrayType, cuda::TensorMapType, scalar::BoolType},
 };
 
 pub type Types = HashMap<TypeId, ElemType>;
 pub type Sizes = HashMap<TypeId, usize>;
 
-pub type OpInserter = IRInserter<DummyListener>;
+pub type OpInserter = IRInserter<LocationListener>;
 
 /// SAFETY: This should be fine for parsing the AST, hopefully. There's just no good way to
 /// have both owned and borrowed contexts in scopes.
@@ -154,20 +154,32 @@ pub fn ident(name: impl Into<String>) -> Identifier {
     Identifier::try_new(name.into()).unwrap()
 }
 
+#[derive(new)]
 pub struct GlobalState {
+    #[new(default)]
     pub reference_arena: DropBump,
+    #[new(default)]
     pub errors: Vec<String>,
+    #[new(default)]
     pub warnings: Vec<String>,
 
     pub module: ModuleOp,
     pub module_inserter: OpInserter,
     pub entry_func: FuncOp,
+    #[new(default)]
     pub ident_unique_id: AtomicUsize,
+    #[new(default)]
     pub typemap: Types,
+    #[new(default)]
     pub sizemap: Sizes,
+    #[new(default)]
     pub modes: InstructionModes,
+    #[new(default)]
     pub target_properties: TargetProperties,
-    pub device_properties: Option<Rc<DeviceProperties>>,
+    #[new(default)]
+    pub device_properties: Option<Arc<DeviceProperties>>,
+    #[new(default)]
+    pub before_call_args_pos: Vec<OpInsertionPoint>,
 }
 
 unsafe impl Send for GlobalState {}
@@ -181,47 +193,66 @@ impl GlobalState {
 
 dict_key!(ADDRESS_TYPE_KEY, "kernel_address_type");
 
-static TY_IDENTS: LazyLock<Mutex<HashMap<TypeId, Identifier>>> = LazyLock::new(Default::default);
+std::thread_local! {
+    /// Each type's identifier as a key of a context's auxiliary data: its sanitized name, the
+    /// same on every thread. Kept per thread, so the threads of a batched compile never queue on
+    /// one lock for it: behind a global mutex, a 32-thread batch spent most of each kernel's
+    /// expansion waiting.
+    static TY_IDENTS: RefCell<HashMap<TypeId, Identifier>> = RefCell::new(HashMap::default());
+}
 
 fn ty_ident<T: 'static>() -> Identifier {
-    let mut idents = TY_IDENTS.lock();
-    let ident = idents
-        .entry(TypeId::of::<T>())
-        .or_insert_with(|| Identifier::try_from(type_name_sanitized::<T>()).unwrap());
-    ident.clone()
+    TY_IDENTS.with_borrow_mut(|idents| {
+        idents
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Identifier::try_from(type_name_sanitized::<T>()).unwrap())
+            .clone()
+    })
 }
 
 fn ty_key<T: 'static>(ctx: &Context) -> Option<AuxDataIndex> {
-    let mut idents = TY_IDENTS.lock();
-    let ident = idents
-        .entry(TypeId::of::<T>())
-        .or_insert_with(|| Identifier::try_from(type_name_sanitized::<T>()).unwrap());
-    ctx.aux_data_map.get(ident).copied()
+    ctx.aux_data_map.get(&ty_ident::<T>()).copied()
 }
 
 pub trait ContextExt {
     fn aux_ty<T: Send + 'static>(&self) -> &T;
+    fn try_aux_ty<T: Send + 'static>(&self) -> Option<&T>;
     fn aux_ty_mut<T: Send + 'static>(&mut self) -> &mut T;
+    fn try_aux_ty_mut<T: Send + 'static>(&mut self) -> Option<&mut T>;
     fn set_aux_ty<T: Send + 'static>(&mut self, value: T);
     fn set_address_type(&mut self, addr: AddressType);
     fn address_type(&self) -> AddressType;
+    /// Whether the kernel lets float multiply-adds fuse: allowed unless the kernel said
+    /// otherwise.
+    fn float_contraction(&self) -> FloatContraction {
+        self.try_aux_ty::<FloatContraction>()
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 impl ContextExt for Context {
     #[track_caller]
     fn aux_ty<T: Send + 'static>(&self) -> &T {
-        let key = ty_key::<T>(self)
+        self.try_aux_ty()
             .ok_or_else(|| format!("Key for {} should exist", type_name::<T>()))
-            .unwrap();
-        self.aux_data[key].downcast_ref().unwrap()
+            .unwrap()
+    }
+
+    fn try_aux_ty<T: Send + 'static>(&self) -> Option<&T> {
+        self.aux_data[ty_key::<T>(self)?].downcast_ref()
     }
 
     #[track_caller]
     fn aux_ty_mut<T: Send + 'static>(&mut self) -> &mut T {
-        let key = ty_key::<T>(self)
+        self.try_aux_ty_mut()
             .ok_or_else(|| format!("Key for {} should exist", type_name::<T>()))
-            .unwrap();
-        self.aux_data[key].downcast_mut().unwrap()
+            .unwrap()
+    }
+
+    fn try_aux_ty_mut<T: Send + 'static>(&mut self) -> Option<&mut T> {
+        let key = ty_key::<T>(self)?;
+        self.aux_data[key].downcast_mut()
     }
 
     fn set_aux_ty<T: Send + 'static>(&mut self, value: T) {
@@ -335,23 +366,11 @@ fn new_context(settings: KernelSettings) -> Rc<UnsafeCell<Context>> {
     entry_func.set_entrypoint_abi(&mut ctx, abi);
     module_inserter.append_op(&ctx, &entry_func);
 
-    let mut state = GlobalState {
-        reference_arena: Default::default(),
-        module,
-        module_inserter,
-        entry_func,
-        ident_unique_id: Default::default(),
-        typemap: Default::default(),
-        sizemap: Default::default(),
-        modes: Default::default(),
-        target_properties: Default::default(),
-        device_properties: Default::default(),
-        errors: Default::default(),
-        warnings: Default::default(),
-    };
+    let mut state = GlobalState::new(module, module_inserter, entry_func);
     settings.address_type.register(&mut state);
 
     ctx.set_aux_ty(state);
+    ctx.set_aux_ty(DebugState::new(settings.debug_info != DebugInfo::None));
     Rc::new(UnsafeCell::new(ctx))
 }
 
@@ -370,20 +389,7 @@ fn dummy_context() -> Rc<UnsafeCell<Context>> {
     let entry_func = FuncOp::new(&mut ctx, entry_name, entry_func_ty);
     module_inserter.append_op(&ctx, &entry_func);
 
-    let state = GlobalState {
-        reference_arena: Default::default(),
-        module,
-        module_inserter,
-        entry_func,
-        ident_unique_id: Default::default(),
-        typemap: Default::default(),
-        sizemap: Default::default(),
-        modes: Default::default(),
-        target_properties: Default::default(),
-        device_properties: Default::default(),
-        errors: Default::default(),
-        warnings: Default::default(),
-    };
+    let state = GlobalState::new(module, module_inserter, entry_func);
 
     ctx.set_aux_ty(state);
     Rc::new(UnsafeCell::new(ctx))
@@ -410,9 +416,10 @@ pub struct InstructionModes {
 }
 
 impl Scope {
-    /// Set the device properties.
-    pub fn device_properties(&self, properties: &DeviceProperties) {
-        self.state_mut().device_properties = Some(Rc::new(properties.clone()));
+    /// Set the device properties, shared with the client that holds them: a launch sets them
+    /// every time, so they are never copied.
+    pub fn device_properties(&self, properties: Arc<DeviceProperties>) {
+        self.state_mut().device_properties = Some(properties);
     }
 
     #[track_caller]
@@ -423,6 +430,13 @@ impl Scope {
     #[track_caller]
     pub fn state_mut(&self) -> &mut GlobalState {
         self.ctx_mut().aux_ty_mut()
+    }
+
+    /// The source location state, or `None` when this kernel records no locations.
+    pub fn debug_state(&self) -> Option<&mut DebugState> {
+        self.ctx_mut()
+            .try_aux_ty_mut::<DebugState>()
+            .filter(|debug| debug.is_enabled())
     }
 
     fn ident_id(&self) -> usize {
@@ -725,6 +739,32 @@ impl Scope {
         self.state_mut().register_type::<T>(elem);
     }
 
+    /// `T` names `elem` until the returned definition is dropped, which gives `T` back the
+    /// element it named before, if any: what a `define!` in a function re-entered on another
+    /// element leaves its outer call.
+    pub fn define_type<T: 'static>(&self, elem: ElemType) -> TypeDefinition<'_> {
+        let before = self.resolve_type::<T>();
+        self.register_type::<T>(elem);
+        TypeDefinition {
+            scope: self,
+            ty: TypeId::of::<T>(),
+            before,
+        }
+    }
+
+    /// `T` names `size` until the returned definition is dropped, which gives `T` back the size
+    /// it named before, if any: what a `size!` in a function re-entered on another size leaves
+    /// its outer call.
+    pub fn define_size<T: 'static>(&self, size: usize) -> SizeDefinition<'_> {
+        let before = self.resolve_size::<T>();
+        self.register_size::<T>(size);
+        SizeDefinition {
+            scope: self,
+            size: TypeId::of::<T>(),
+            before,
+        }
+    }
+
     /// Register the comptime size for the given generic size.
     pub fn register_size<T: 'static>(&self, size: usize) {
         let state = self.state_mut();
@@ -855,6 +895,23 @@ impl Scope {
         }
     }
 
+    pub fn start_call_args(&self) {
+        let point = self.inserter().get_insertion_point();
+        self.state_mut().before_call_args_pos.push(point);
+    }
+
+    pub fn end_call_args(&self) {
+        self.state_mut().before_call_args_pos.pop();
+    }
+
+    pub fn before_call_args_pos(&self) -> OpInsertionPoint {
+        self.state_mut()
+            .before_call_args_pos
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.inserter().get_insertion_point())
+    }
+
     // Adds a validation error.
     pub fn push_error(&self, msg: impl Into<String>) {
         self.state_mut().errors.push(msg.into());
@@ -897,6 +954,33 @@ impl Scope {
         );
 
         entry_func.get_entry_block(ctx).deref(ctx).get_argument(id)
+    }
+
+    /// Obtain the index-th buffer, in memory shared with peers (see [`ATTR_PEER_BINDING`]).
+    pub fn peer_global(&self, buffer_pos: usize, value_ty: TypeHandle) -> Value {
+        let value = self.global(buffer_pos, None, value_ty);
+        let entry_func = self.state().entry_func;
+        let ctx = self.ctx_mut();
+        let id = entry_func
+            .get_entry_block(ctx)
+            .deref(ctx)
+            .get_num_arguments()
+            - 1;
+        entry_func.set_arg_attr_unit(ctx, id, &ATTR_PEER_BINDING);
+        value
+    }
+
+    /// Whether `ptr` points into a buffer in memory shared with peers.
+    pub fn is_peer_pointer(&self, ptr: Value) -> bool {
+        let ctx = self.ctx();
+        let binding = match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
+            Some(PointerType {
+                address_space: AddressSpace::Global(binding),
+                ..
+            }) => *binding,
+            _ => return false,
+        };
+        peer_buffer_positions(ctx, self.state().entry_func).contains(&binding)
     }
 
     /// Obtain the index-th tensor map
@@ -973,4 +1057,34 @@ fn init_bool_flag(ctx: &mut Context, inserter: &mut dyn Inserter, name: &str) ->
     inserter.append_op(ctx, &flag);
     set_operation_result_name(ctx, flag.get_operation(), 0, Some(ident(name)));
     flag.get_result(ctx)
+}
+
+/// A type's definition for a block, made by [`Scope::define_type`].
+pub struct TypeDefinition<'a> {
+    scope: &'a Scope,
+    ty: TypeId,
+    before: Option<ElemType>,
+}
+
+impl Drop for TypeDefinition<'_> {
+    fn drop(&mut self) {
+        if let Some(before) = self.before {
+            self.scope.state_mut().typemap.insert(self.ty, before);
+        }
+    }
+}
+
+/// A size's definition for a block, made by [`Scope::define_size`].
+pub struct SizeDefinition<'a> {
+    scope: &'a Scope,
+    size: TypeId,
+    before: Option<usize>,
+}
+
+impl Drop for SizeDefinition<'_> {
+    fn drop(&mut self) {
+        if let Some(before) = self.before {
+            self.scope.state_mut().sizemap.insert(self.size, before);
+        }
+    }
 }

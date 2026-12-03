@@ -8,11 +8,14 @@ use crate::{BitSetExt, SparseBitSet, analyses::dataflow_solver::ChangeResult};
 pub mod alias_analysis;
 pub mod dataflow_solver;
 pub mod dominance;
+mod lazy_bitset;
 pub mod liveness;
 pub mod memory_ssa;
 pub mod pointer_source;
 pub mod slices;
 pub mod symbol_table;
+
+pub use lazy_bitset::LazyBitSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[allow(clippy::large_enum_variant)]
@@ -32,6 +35,10 @@ where
 }
 
 impl MaybeUninitBitset {
+    pub fn empty_init() -> Self {
+        Self::Initialized(Default::default())
+    }
+
     pub fn union(&self, other: &Self) -> Self {
         match (self, other) {
             (MaybeUninitBitset::Uninitialized, other)
@@ -51,6 +58,18 @@ impl MaybeUninitBitset {
             (MaybeUninitBitset::Uninitialized, other)
             | (other, MaybeUninitBitset::Uninitialized) => other.clone(),
             (MaybeUninitBitset::Initialized(this), MaybeUninitBitset::Initialized(other)) => {
+                MaybeUninitBitset::Initialized(this.intersection(other).into())
+            }
+        }
+    }
+
+    pub fn raw_intersection<Other>(&self, other: Other) -> Self
+    where
+        Other: BitSetInterface<Conf = <SparseBitSet as BitSetBase>::Conf>,
+    {
+        match self {
+            MaybeUninitBitset::Uninitialized => MaybeUninitBitset::Initialized(other.into()),
+            MaybeUninitBitset::Initialized(this) => {
                 MaybeUninitBitset::Initialized(this.intersection(other).into())
             }
         }
@@ -96,6 +115,22 @@ impl MaybeUninitBitset {
         match self {
             MaybeUninitBitset::Uninitialized => Box::new(iter::empty()),
             MaybeUninitBitset::Initialized(bit_set) => Box::new(bit_set.iter()),
+        }
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        matches!(self, MaybeUninitBitset::Initialized(_))
+    }
+
+    #[track_caller]
+    pub fn unwrap(&self) -> &SparseBitSet {
+        self.initialized().unwrap()
+    }
+
+    pub fn initialized(&self) -> Option<&SparseBitSet> {
+        match self {
+            MaybeUninitBitset::Uninitialized => None,
+            MaybeUninitBitset::Initialized(bit_set) => Some(bit_set),
         }
     }
 }

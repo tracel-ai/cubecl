@@ -1,6 +1,6 @@
 use super::shader::ComputeShader;
 use crate::compiler::wgsl::{
-    self, EnableFeaturesPass,
+    self, DeclareStructTypesPass, EnableFeaturesPass,
     builtin::{LowerBuiltinsPass, WorkgroupLayout},
     lower::LowerOpsWgslPass,
     metadata::declare_info,
@@ -8,8 +8,10 @@ use crate::compiler::wgsl::{
 };
 use cubecl_server::kernel::BufferIOAttr;
 
+use crate::compiler::contraction::warn_unkept_no_contraction;
 use cubecl_core::{
     WgpuCompilationOptions,
+    codegen::KernelDump,
     post_processing::{
         checked_io::{CheckedIo, CheckedIoPass},
         minifloat::{
@@ -27,15 +29,17 @@ use cubecl_ir::{
     pliron::{
         builtin::ops::{FuncOp, ModuleOp},
         operation::verify_operation,
-        opts::{dce::DCEPass, mem2reg::Mem2RegPass},
+        opts::dce::DCEPass,
+        printable::Printable,
     },
-    prelude::{AnalysisManager, NestedOpsPass, Op, OpPass, PMConfig, Pass, Passes},
-    rewrite::SimplifyOpsPass,
+    prelude::{AnalysisManager, NestedOpsPass, Op, OpPass, Pass, Passes},
+    rewrite::{CanonicalizePass, LowerOpsPass, SimplifyOpsPass},
     settings::Dim3,
 };
 use cubecl_opt::passes::{
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
-    sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass,
+    mem2reg::Mem2RegPass, sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass,
+    stack_move::RemoveStackMoves,
 };
 use cubecl_server::compiler::CompilationError;
 use cubecl_server::kernel;
@@ -107,42 +111,36 @@ impl WgslCompiler {
             });
         }
 
-        #[cfg(feature = "pliron-dump")]
-        let ir_printing_dir = kernel_dir_name(&value.settings.kernel_name);
+        let dump = KernelDump::new(&value.settings.kernel_name);
 
         let module = value.body.state().module;
         let entry_func = value.body.state().entry_func;
         let module_op = module.get_operation();
         let mut ctx = value.body.into_context().expect("Should be unique");
+        warn_unkept_no_contraction(
+            &ctx,
+            &value.settings.kernel_name,
+            "WGSL cannot keep the driver from fusing multiply-adds: the kernel's own products \
+             are kept apart, but the driver may still contract them",
+        );
         ctx.set_aux_ty(value.info);
         let cube_dim = value.settings.cube_dim;
         let layout = WorkgroupLayout::new(&ctx, module_op, &cube_dim);
         ctx.set_aux_ty(KernelInfo { cube_dim, layout });
         ctx.set_aux_ty(*compilation_options);
 
-        #[cfg(feature = "pliron-dump")]
-        if let Some(print_dir) = &ir_printing_dir {
-            use pliron::printable::Printable;
-            let str = std::format!("{}", module_op.disp(&ctx));
-            std::fs::write(print_dir.join("initial.plir"), &str).unwrap();
-        }
+        dump.write("initial.plir", || module_op.disp(&ctx).to_string());
 
         verify_operation(module_op, &ctx)?;
         types::check_fp8_lanes(&ctx, module_op)?;
 
-        let config = PMConfig {
-            #[cfg(feature = "pliron-dump")]
-            ir_printing_dir,
-            print_after_all: cfg!(feature = "pliron-dump"),
-            ..Default::default()
-        };
-
         let mut analyses = AnalysisManager::default();
-        analyses.set_config(config);
+        analyses.set_config(dump.pass_config());
 
         let mut passes = OpPass::<ModuleOp, Passes>::default();
         let mut func_passes = OpPass::<FuncOp, Passes>::default();
 
+        func_passes.add_pass(LowerOpsPass::default());
         func_passes.add_pass(SROAPass);
         func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
             value.settings.execution_mode,
@@ -167,6 +165,8 @@ impl WgslCompiler {
         func_passes.add_pass(SimpleCSEPass::without_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(DCEPass);
+        func_passes.add_pass(RemoveStackMoves);
+        func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);
 
         // SCCP/DCE may unlock more mem2reg opportunities, and vice versa. So we do a sandwich.
@@ -176,10 +176,12 @@ impl WgslCompiler {
         func_passes.add_pass(SCCPPass);
         func_passes.add_pass(SimpleCSEPass::with_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
+        func_passes.add_pass(CanonicalizePass::default());
         func_passes.add_pass(DCEPass);
 
         passes.add_pass(NestedOpsPass::new(func_passes));
         passes.add_pass(AnnotateGlobalVisibilityPass);
+        passes.add_pass(DeclareStructTypesPass);
         passes.add_pass(EnableFeaturesPass);
 
         passes.run(module_op, &mut ctx, &mut analyses)?;
@@ -201,24 +203,6 @@ impl WgslCompiler {
             shared_memory_size,
             ctx,
         })
-    }
-}
-
-#[cfg(feature = "pliron-dump")]
-pub fn kernel_dir_name(name: &str) -> Option<std::path::PathBuf> {
-    if let Ok(dir) = std::env::var("CUBECL_DEBUG_PLIRON") {
-        let path = sanitize_filename::sanitize_with_options(
-            name,
-            sanitize_filename::Options {
-                replacement: "_",
-                ..Default::default()
-            },
-        );
-        let dir = std::path::PathBuf::from(dir).join(&path);
-        std::fs::create_dir_all(&dir).unwrap();
-        Some(dir)
-    } else {
-        None
     }
 }
 

@@ -16,6 +16,23 @@
 //! [`stream::Failures`] and [`stream::ExecuteScope`] are the four pieces, and
 //! `ERROR_HANDLING.md` at the repository root is the argument for why they are
 //! shaped that way — read it before changing any of them.
+//!
+//! # Memory management
+//!
+//! A stream's device memory is a [`memory_management::MemoryManagement`],
+//! built from [`memory_management::MemoryManagementOptions`]; the failures
+//! its allocations carry are [`memory_management::FailureId`]s held in an
+//! [`memory_management::ErrorGraph`] and claimed per allocation by a
+//! [`memory_management::Taint`]. Host memory a copy still reads is kept by
+//! `memory_management::drop_queue::PendingDropQueue` until the device is done
+//! with it.
+//!
+//! # Host memory
+//!
+//! A runtime imports host memory through its [`storage::HostMemoryApi`], the driver's pinning
+//! calls: a [`storage::HostImports`] in each stream's storage imports a
+//! [`storage::HostRange`] for its device, and the runtime's [`storage::HostPins`] pins each
+//! memory once for all of them.
 
 #[cfg(feature = "std")]
 extern crate std;
@@ -30,10 +47,10 @@ pub use serde;
 // The runtime API, re-exported so `crate::server::Handle` and
 // `cubecl_server::server::Handle` both name the one type.
 pub use cubecl_runtime::benchmark;
+pub use cubecl_runtime::local_tuner;
 pub use cubecl_runtime::{
-    client, config, device, execution, id, launched, logging, runtime, throughput, tma, tune,
+    client, config, device, execution, id, logging, runtime, throughput, tma, tune,
 };
-pub use cubecl_runtime::{local_tuner, storage_id_type};
 
 /// Kernel related traits, and the compiled kernel a launch produces.
 pub mod kernel;
@@ -59,6 +76,9 @@ pub mod device_events;
 
 /// Compiler trait, and the compilation caches in front of one.
 pub mod compiler;
+
+pub mod prune;
+
 /// Simple system profiling using timestamps.
 pub mod timestamp_profiler;
 

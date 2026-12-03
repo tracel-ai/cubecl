@@ -1,6 +1,7 @@
+use crate::throughput::KernelSampler;
 use cubecl::prelude::*;
 use cubecl_core as cubecl;
-use cubecl_runtime::throughput::{KernelConfig, MemorySpec, ThroughputError, ThroughputKey};
+use cubecl_runtime::throughput::{MemorySpec, ThroughputError, ThroughputKey};
 
 use crate::throughput::{
     LaunchConfig,
@@ -25,7 +26,7 @@ pub fn build_kernel(
     key: ThroughputKey,
     config: LaunchConfig,
     spec: MemorySpec,
-) -> Result<KernelConfig, ThroughputError> {
+) -> Result<KernelSampler, ThroughputError> {
     let client = client.clone();
     let dtype = key.dtype();
 
@@ -43,7 +44,10 @@ pub fn build_kernel(
                 CubeCount::Static(probe.cube_count as u32, 1, 1),
                 config.cube_dim,
                 config.vector_size,
-                BufferArg::from_raw_parts(out_handle.clone(), probe.pool_lines),
+                BufferArg::from_raw_parts(
+                    out_handle.clone(),
+                    probe.pool_lines * config.vector_size,
+                ),
                 probe.window_lines,
                 iterations,
                 probe.blocked,
@@ -59,11 +63,11 @@ pub fn build_kernel(
     // Writes only, no `2 *`. That factor is the whole difference from the copy.
     let ops_count = probe.window_lines * config.vector_size;
 
-    Ok(KernelConfig {
+    Ok(KernelSampler::new(
         sample,
         ops_count,
-        min_iterations: probe.min_iterations(),
-    })
+        probe.min_iterations(),
+    ))
 }
 
 #[cube(launch_unchecked)]
@@ -86,7 +90,8 @@ pub fn memory_write_throughput<I: Numeric, N: Size>(
     // everywhere and writes once. `n_iter` is a scalar the kernel compiler
     // sees only at launch time, so it cannot fold the stores into a single
     // known-pattern fill, and the per-lane offset keeps the written line from
-    // being a uniform value even within one call.
+    // being a uniform value within one line; each store then offsets it by its
+    // own index, so no two neighbouring lines repeat (see the store).
     let seed = I::cast_from(n_iter);
     let mut line = Vector::<I, N>::empty();
     let lanes = line.vector_size();
@@ -106,8 +111,13 @@ pub fn memory_write_throughput<I: Numeric, N: Size>(
     // compiler is free to sink such a store out of the loop and perform it
     // once, leaving the probe reporting a bandwidth the hardware never moved.
     let mut start = 0;
+    // The cubes each cube has moved along the launch, once per walk of the
+    // buffer, so a line comes back only after a whole buffer of traffic (see
+    // `memory_probe::moved_pos`).
+    let mut moved = 0usize;
 
     for _ in 0..n_iter {
+        let pos = memory_probe::moved_pos(moved);
         for step in 0..steps {
             // Coalesced spreads one step's addresses across adjacent threads,
             // which is only fast where those threads share a real plane. A
@@ -116,7 +126,7 @@ pub fn memory_write_throughput<I: Numeric, N: Size>(
             let base = if blocked {
                 ABSOLUTE_POS * steps + step
             } else {
-                ABSOLUTE_POS + (step * stride)
+                pos + (step * stride)
             };
 
             if base < window {
@@ -125,13 +135,21 @@ pub fn memory_write_throughput<I: Numeric, N: Size>(
                     idx -= len;
                 }
 
-                output[idx] = line;
+                // Every line holds its own value. Lines that all repeat one
+                // value do not all reach memory: an RTX PRO 6000 reported
+                // 3.8 TB/s writing them on a 1.8 TB/s bus, and 1.65 TB/s once
+                // each line differed. A multiplicative hash of the index
+                // spreads neighbouring lines apart at the cost of one integer
+                // multiply, which the store's latency hides.
+                let scrambled = u32::cast_from(idx) * 2654435761u32;
+                output[idx] = line + Vector::cast_from(I::cast_from(scrambled));
             }
         }
 
         start += window;
         if start >= len {
             start -= len;
+            moved = memory_probe::moved_further(moved);
         }
     }
 }

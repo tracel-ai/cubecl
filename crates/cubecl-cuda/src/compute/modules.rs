@@ -4,11 +4,11 @@
 use crate::compiler::CudaBackend;
 use crate::compute::artifact::{CudaArtifact, CudaArtifactCompiler};
 use crate::compute::events::{driver_error, poisons_device};
-use cubecl_core::prelude::*;
+use cubecl_core::{ir::settings::DebugInfo, prelude::*};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
-    ArtifactId, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
 };
 use cubecl_server::kernel::BufferIOAttr;
 use cudarc::driver::sys::CUfunc_st;
@@ -52,8 +52,8 @@ impl CudaModules {
         Self {
             ptx_store: ArtifactStore::with_sources(
                 StoreNames {
-                    kernels: "cuda",
-                    sources: "cuda-second-line",
+                    kernels: ArtifactRoot::Cuda,
+                    sources: ArtifactRoot::CudaSources,
                 },
                 fingerprint,
             ),
@@ -90,40 +90,31 @@ impl CompilationTarget for CudaModules {
         dump_ptx(&id.kernel, &artifact.ptx);
 
         let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
-        // SAFETY: `cubin` is machine code a driver assembled for this device's architecture, and
-        // `ptx` a valid null-terminated PTX binary. `func_name` is a null-terminated `CString`
-        // matching the kernel entry point in the compiled module.
-        let func = unsafe {
-            // The machine code a compiling thread assembled. A stored environment may carry
-            // machine code from a newer driver than this one, which refuses it: the PTX is
-            // then assembled here instead.
-            let module = cudarc::driver::result::module::load_data(
-                artifact.cubin.as_ptr() as *const std::ffi::c_void
-            )
-            .or_else(|err| match poisons_device(err.0) {
-                true => Err(err),
-                false => cudarc::driver::result::module::load_data(
-                    artifact.ptx.as_ptr() as *const std::ffi::c_void
-                ),
-            })
-            .map_err(|err| match poisons_device(err.0) {
-                true => driver_error("cuModuleLoadData", err).into(),
-                false => CompilationError::Generic {
-                    reason: format!("Unable to load the PTX: {err}"),
-                    backtrace: BackTrace::capture(),
-                },
+        let line_info = id.kernel.debug_info() != DebugInfo::None;
+        // A stored environment may carry machine code from a newer driver than this one, which
+        // refuses it: the PTX is then assembled again here, and the spills of what it assembles
+        // are not checked again.
+        // SAFETY: both are machine code a driver assembled: the artifact's, and the one assembled
+        // again from its PTX.
+        let module = unsafe {
+            match load_cubin(&artifact.cubin) {
+                Err(err) if !poisons_device(err.0) => {
+                    load_cubin(&self.compiler.assemble(&artifact.ptx, line_info)?.cubin)
+                }
+                loaded => loaded,
+            }
+        }
+        .map_err(module_error)?;
+        // SAFETY: `module` is loaded, and `func_name` a null-terminated `CString` matching the
+        // kernel entry point in it.
+        let func = unsafe { cudarc::driver::result::module::get_function(module, func_name) }
+            .map_err(|err| CompilationError::Generic {
+                reason: format!("Unable to fetch the function from the module: {err:?}"),
+                backtrace: BackTrace::capture(),
             })?;
 
-            cudarc::driver::result::module::get_function(module, func_name).map_err(|err| {
-                CompilationError::Generic {
-                    reason: format!("Unable to fetch the function from the module: {err:?}"),
-                    backtrace: BackTrace::capture(),
-                }
-            })?
-        };
-
         Ok(CudaCompiledKernel {
-            cube_dim: id.kernel.cube_dim.into(),
+            cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,
             func,
             io: artifact.io.clone().map(Arc::from),
@@ -150,6 +141,30 @@ fn cache_namespace(
         (CudaBackend::Cpp, _) => format!("{fingerprint}-cpp"),
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
+    }
+}
+
+/// Loads the module of the machine code `cubin`. A driver older than the one that assembled it
+/// refuses it with an error.
+///
+/// # Safety
+///
+/// `cubin` is machine code a CUDA driver assembled, an ELF image whose header states its size.
+unsafe fn load_cubin(
+    cubin: &[u8],
+) -> Result<cudarc::driver::sys::CUmodule, cudarc::driver::DriverError> {
+    // SAFETY: the caller's contract.
+    unsafe { cudarc::driver::result::module::load_data(cubin.as_ptr().cast()) }
+}
+
+/// The error of a module that failed to load: the device's, when the failure poisoned it.
+fn module_error(err: cudarc::driver::DriverError) -> CompilationError {
+    match poisons_device(err.0) {
+        true => driver_error("cuModuleLoadData", err).into(),
+        false => CompilationError::Generic {
+            reason: format!("Unable to load the machine code: {err}"),
+            backtrace: BackTrace::capture(),
+        },
     }
 }
 

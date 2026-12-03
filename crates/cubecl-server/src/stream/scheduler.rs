@@ -1,10 +1,11 @@
 use crate::memory_management::relocation::{
-    RelocatableStream, RelocatingStreams, RelocationNeed, RelocationReason,
+    DeviceRelocator, RelocationNeed, RelocationReason, RelocationScope, StreamRelocator,
+    StreamsSubmitted,
 };
 use crate::{
     config::streaming::StreamingLogLevel,
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId},
+    memory_management::{ErrorGraph, FailureId, ManagedMemoryId},
     server::{BufferBinding, ServerError},
     stream::{FailureStore, Failures, StreamFactory, StreamMemory, StreamPool},
 };
@@ -54,8 +55,19 @@ pub struct SchedulerMultiStream<B: SchedulerStreamBackend> {
     strategy: SchedulerStrategy,
     /// Maximum number of tasks allowed per stream before execution is triggered.
     max_tasks: usize,
+    /// Queued writes into buffers another stream owns. A binding names only its owner, so
+    /// without this a later user would align with the owner and run before the write.
+    foreign_writes: Vec<ForeignWrite>,
     /// Server logger.
     pub logger: Arc<ServerLogger>,
+}
+
+#[derive(Debug)]
+struct ForeignWrite {
+    owner: StreamId,
+    memory: ManagedMemoryId,
+    writer: StreamId,
+    writer_index: usize,
 }
 
 /// Defines the scheduling strategy for task execution.
@@ -137,7 +149,7 @@ impl<B: SchedulerStreamBackend> StreamFactory for SchedulerPoolMarker<B> {
 #[derive(Debug)]
 pub struct SchedulerMultiStreamOptions {
     /// Maximum number of streams allowed in the pool.
-    pub max_streams: u8,
+    pub max_stream_count: u8,
     /// Maximum number of tasks per stream before execution is triggered.
     pub max_tasks: usize,
     /// The scheduling strategy to use.
@@ -152,58 +164,67 @@ pub struct SchedulerRelocation<'a, B: SchedulerStreamBackend> {
     stream_id: StreamId,
 }
 
-impl<B> RelocatingStreams for SchedulerRelocation<'_, B>
+impl<B> DeviceRelocator for SchedulerRelocation<'_, B>
 where
     B: SchedulerStreamBackend,
-    B::Stream: RelocatableStream,
+    B::Stream: StreamRelocator,
 {
-    fn recording(&mut self) -> bool {
-        self.scheduler.stream(&self.stream_id).recording()
+    fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
+        match scope {
+            RelocationScope::Stream => self.stream_need(),
+            RelocationScope::Device => RelocationNeed::of_device(
+                self.scheduler
+                    .streams()
+                    .map(|stream| stream.relocation_state().need),
+            ),
+        }
     }
 
-    fn has_outdated(&mut self) -> bool {
-        self.scheduler.stream(&self.stream_id).has_outdated()
-    }
-
-    fn relocation_need(&mut self) -> RelocationNeed {
-        self.scheduler.stream(&self.stream_id).relocation_need()
-    }
-
-    fn bytes_allocated(&mut self) -> u64 {
-        self.scheduler
-            .streams()
-            .map(RelocatableStream::bytes_allocated)
-            .sum()
-    }
-
-    fn finish(&mut self) {
+    fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
+        if self.relocation_need(RelocationScope::Device) == RelocationNeed::Recording {
+            return;
+        }
+        let stream_ids: Vec<_> = match scope {
+            RelocationScope::Stream => alloc::vec![self.stream_id],
+            RelocationScope::Device => self.scheduler.stream_ids().collect(),
+        };
         self.scheduler.flush_all();
-    }
-
-    fn relocate_memory(&mut self, reason: RelocationReason) {
-        let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
-        stream.relocate(reason, failures);
+        // SAFETY: `flush_all` just ran every stream's queued tasks and flushed
+        // each stream with the backend, which submits what it queued (and on
+        // the CPU, runs it); nothing is issued until the loop below returns,
+        // since the scheduler stays borrowed for the whole call.
+        let submitted = unsafe { StreamsSubmitted::new() };
+        for stream_id in stream_ids {
+            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+            stream.relocate(reason, &submitted, failures);
+        }
     }
 
     fn cleanup_memory(&mut self) {
         let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
         stream.cleanup_memory(failures);
     }
+}
 
-    fn device_has_outdated(&mut self) -> bool {
-        self.scheduler
-            .streams()
-            .any(RelocatableStream::has_outdated)
-    }
-
-    fn relocate_device_memory(&mut self, reason: RelocationReason) {
-        let stream_ids: Vec<_> = self.scheduler.stream_ids().collect();
-        for stream_id in stream_ids {
-            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
-            if stream.has_outdated() {
-                stream.relocate(reason, failures);
-            }
-        }
+impl<B> SchedulerRelocation<'_, B>
+where
+    B: SchedulerStreamBackend,
+    B::Stream: StreamRelocator,
+{
+    /// The relocating stream's need, resolved against the bytes every
+    /// stream's memory holds.
+    fn stream_need(&mut self) -> RelocationNeed {
+        let need = self
+            .scheduler
+            .stream(&self.stream_id)
+            .relocation_state()
+            .need;
+        need.resolve(|| {
+            self.scheduler
+                .streams()
+                .map(|stream| stream.relocation_state().allocated_bytes)
+                .sum()
+        })
     }
 }
 
@@ -215,10 +236,11 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
         options: SchedulerMultiStreamOptions,
     ) -> Self {
         Self {
-            pool: StreamPool::new(SchedulerPoolMarker { backend }, options.max_streams, 0),
+            pool: StreamPool::new(SchedulerPoolMarker { backend }, options.max_stream_count, 0),
             failures: Failures::new(logger.clone()),
             max_tasks: options.max_tasks,
             strategy: options.strategy,
+            foreign_writes: Vec::new(),
             logger,
         }
     }
@@ -278,10 +300,52 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
         }
     }
 
+    /// The streams a task using `binding` must follow: the one that owns it, and the one with a
+    /// queued write into it when that is another.
+    pub fn streams_to_align(&self, binding: &BufferBinding) -> impl Iterator<Item = StreamId> {
+        let id = binding.memory.descriptor().id();
+        let writer = self
+            .foreign_writes
+            .iter()
+            .find(|write| write.owner == binding.stream && write.memory == id)
+            .map(|write| write.writer);
+        core::iter::once(binding.stream).chain(writer)
+    }
+
+    /// Records that a task registered on `writer` writes `binding`, which a later user of the
+    /// binding then aligns with until `writer` executes. A write by the owner need not be
+    /// recorded: it already aligned with any pending writer, and executing that writer drops it.
+    fn record_write(&mut self, writer: StreamId, binding: &BufferBinding) {
+        let owner = binding.stream;
+        let memory = binding.memory.descriptor().id();
+        self.foreign_writes
+            .retain(|write| write.owner != owner || write.memory != memory);
+        if owner != writer {
+            let writer_index = self.pool.stream_index(&writer);
+            self.foreign_writes.push(ForeignWrite {
+                owner,
+                memory,
+                writer,
+                writer_index,
+            });
+        }
+    }
+
     /// Registers a task for execution on a specific stream, ensuring stream alignment.
-    pub fn register(&mut self, stream_id: StreamId, task: B::Task, args_streams: &[StreamId]) {
+    ///
+    /// `written` names the buffers the task writes, so a later user of one aligns with this task.
+    pub fn register(
+        &mut self,
+        stream_id: StreamId,
+        task: B::Task,
+        args_streams: &[StreamId],
+        written: &[BufferBinding],
+    ) {
         // Align streams to ensure dependencies are handled correctly.
         self.align_streams(stream_id, args_streams);
+        for binding in written {
+            self.record_write(stream_id, binding);
+        }
 
         // Get the stream for the given stream ID and add the task to its queue.
         let current = self.pool.get_mut(&stream_id);
@@ -340,6 +404,8 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
                 indices.push(index);
             }
         }
+        self.foreign_writes
+            .retain(|write| !indices.contains(&write.writer_index));
 
         // Create schedules for each stream to be executed, noting on the way
         // whether any of them refuses to have its tasks interleaved (see

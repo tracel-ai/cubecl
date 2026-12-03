@@ -2,7 +2,7 @@ use cubecl_ir::{dialect::BlockPtrExt, prelude::*};
 use pliron::{
     attribute::{AttrObj, attr_cast},
     builtin::attr_interfaces::MaterializableAttr,
-    irbuild::match_rewrite::apply_match_rewrite,
+    irbuild::match_rewrite::{RewriterOrder, apply_match_rewrite},
     linked_list::ContainsLinkedList,
     opts::constants::ConstFoldInterface,
     region::Region,
@@ -11,9 +11,9 @@ use smallvec::SmallVec;
 
 use crate::analyses::dataflow_solver::{
     DataflowSolver, SmallPtrVec, SolverConfig,
-    dead_code::DeadCodeAnalysis,
     sccp::{ConstantLattice, SparseConstantPropagationAnalysis},
 };
+use crate::passes::sink_broadcast::SinkBroadcast;
 
 fn const_value(solver: &DataflowSolver, value: Value) -> Option<AttrObj> {
     let lattice = solver.lookup_state::<ConstantLattice>(value)?;
@@ -106,7 +106,6 @@ fn rewrite(
 
 pub fn sccp(root_op: Ptr<Operation>, ctx: &mut Context) -> Result<IRStatus> {
     let mut solver = DataflowSolver::new(SolverConfig::default());
-    solver.load(DeadCodeAnalysis::default());
     solver.load(SparseConstantPropagationAnalysis::default());
     solver.initialize_and_run(ctx, root_op)?;
     rewrite(&solver, ctx, &root_op.regions(ctx))
@@ -123,8 +122,20 @@ impl Pass for SCCPPass {
         _analyses: &mut AnalysisManager,
     ) -> Result<PassResult> {
         let mut res = PassResult::default();
+        // A vector op on broadcasts alone only folds once it is scalar.
+        res.ir_changed |= apply_match_rewrite(
+            ctx,
+            &mut KeepLocation(&mut SinkBroadcast),
+            RewriterOrder::default(),
+            op,
+        )?;
         res.ir_changed |= sccp(op, ctx)?;
-        res.ir_changed |= apply_match_rewrite(ctx, &mut Canonicalize, Default::default(), op)?;
+        res.ir_changed |= apply_match_rewrite(
+            ctx,
+            &mut KeepLocation(&mut Canonicalize),
+            RewriterOrder::default(),
+            op,
+        )?;
         Ok(res)
     }
 }

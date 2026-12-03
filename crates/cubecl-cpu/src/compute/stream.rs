@@ -1,7 +1,9 @@
 use crate::compute::{
-    alloc_controller::CpuAllocController, schedule::ScheduleTask, threadpool::Threadpool,
+    alloc_controller::CpuAllocController,
+    relocation_copier::CpuRelocationCopier,
+    schedule::ScheduleTask,
+    threadpool::{Threadpool, completion_counter::LaunchProgress},
 };
-use crossbeam_utils::CachePadded;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::{
     MemoryConfiguration,
@@ -10,7 +12,7 @@ use cubecl_core::{
 };
 use cubecl_environment::stream::StreamId;
 use cubecl_server::memory_management::relocation::{
-    HostCopies, RelocatableStream, RelocationNeed, RelocationReason,
+    RelocationReason, StreamRelocationState, StreamRelocator, StreamsSubmitted,
 };
 use cubecl_server::memory_management::{Cleanup, PageUpdate};
 use cubecl_server::{
@@ -23,7 +25,7 @@ use cubecl_server::{
     stream::StreamMemory,
     timestamp_profiler::TimestampProfiler,
 };
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::Arc;
 
 pub struct CpuStream {
     pub(crate) memory_management: MemoryManagement<BytesStorage>,
@@ -36,8 +38,7 @@ pub struct CpuStream {
     pub(crate) shared_memory_management: MemoryManagement<BytesStorage>,
     pub(crate) timestamps: TimestampProfiler,
     threadpool: &'static spin::Mutex<Threadpool>,
-    next_counter_step: u64,
-    atomic_counter: Arc<CachePadded<AtomicU64>>,
+    progress: LaunchProgress,
 }
 
 impl StreamMemory for CpuStream {
@@ -57,27 +58,24 @@ impl StreamMemory for CpuStream {
     }
 }
 
-impl RelocatableStream for CpuStream {
-    /// Never: the CPU records no graphs.
-    fn recording(&self) -> bool {
-        false
+impl StreamRelocator for CpuStream {
+    /// Never recording: the CPU records no graphs.
+    fn relocation_state(&self) -> StreamRelocationState {
+        StreamRelocationState {
+            need: self.memory_management.relocation_need(),
+            allocated_bytes: self.memory_management.bytes_allocated(),
+        }
     }
 
-    fn has_outdated(&self) -> bool {
-        self.memory_management.has_outdated()
-    }
-
-    fn relocation_need(&self) -> RelocationNeed {
-        self.memory_management.relocation_need()
-    }
-
-    fn bytes_allocated(&self) -> u64 {
-        self.memory_management.bytes_allocated()
-    }
-
-    fn relocate(&mut self, reason: RelocationReason, failures: &mut ErrorGraph) {
+    fn relocate(
+        &mut self,
+        reason: RelocationReason,
+        submitted: &StreamsSubmitted,
+        failures: &mut ErrorGraph,
+    ) {
+        let mut copier = CpuRelocationCopier::new(&mut self.progress, submitted);
         self.memory_management
-            .relocate(&mut HostCopies, reason, failures);
+            .relocate(&mut copier, reason, failures);
     }
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
@@ -115,15 +113,12 @@ impl CpuStream {
             MemoryManagementOptions::new("Shared CPU"),
         );
         let threadpool = Threadpool::get();
-        let next_counter_step = 0;
-        let atomic_counter = Arc::new(CachePadded::new(AtomicU64::new(0)));
         Self {
             memory_management,
             shared_memory_management,
             timestamps: TimestampProfiler::default(),
             threadpool,
-            next_counter_step,
-            atomic_counter,
+            progress: LaunchProgress::default(),
         }
     }
 
@@ -138,7 +133,8 @@ impl CpuStream {
         match task {
             ScheduleTask::Write { data, mut buffer } => {
                 self.submit();
-                buffer.resource_mut().write().copy_from_slice(&data);
+                // The server refused data longer than the binding, so it fits.
+                buffer.resource_mut().write()[..data.len()].copy_from_slice(&data);
             }
             ScheduleTask::Execute {
                 pliron_engine,
@@ -157,7 +153,6 @@ impl CpuStream {
                 }
                 // No unit cap: the threadpool grows to fit any cube_dim, one
                 // worker per unit for barrier kernels.
-                let units = cube_dim.num_elems();
                 self.threadpool.lock().execute_data(
                     pliron_engine,
                     bindings,
@@ -165,10 +160,8 @@ impl CpuStream {
                     cube_count,
                     &mut self.shared_memory_management,
                     failures,
-                    self.next_counter_step,
-                    &self.atomic_counter,
+                    &mut self.progress,
                 );
-                self.next_counter_step += units as u64;
             }
         }
     }
@@ -180,23 +173,7 @@ impl CpuStream {
     /// scheduler aligning streams. Whatever is queued stays queued, for the
     /// flush of the stream that owns it.
     pub fn submit(&mut self) {
-        // Spin briefly, then yield between polls: the client is not pinned,
-        // and a pure spin parked on a worker's logical CPU keeps that worker
-        // off it until the next timer tick (~3 ms unit-start stalls).
-        const SPINS_BEFORE_YIELD: u32 = 1_000;
-        let mut spins = 0u32;
-        while self
-            .atomic_counter
-            .load(std::sync::atomic::Ordering::Acquire)
-            != self.next_counter_step
-        {
-            spins += 1;
-            if spins < SPINS_BEFORE_YIELD {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
+        self.progress.wait();
     }
 
     /// Wait for the queued work. A launch failure is not the flush's to
@@ -230,9 +207,7 @@ impl CpuStream {
         new: ManagedMemoryHandle,
         failures: &mut ErrorGraph,
     ) {
-        self.memory_management
-            .bind(reserved, new, 0, failures)
-            .unwrap();
+        self.memory_management.bind(reserved, new, 0, failures);
     }
 
     pub fn read_async(

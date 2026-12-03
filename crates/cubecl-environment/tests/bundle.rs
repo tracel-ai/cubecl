@@ -284,7 +284,7 @@ fn a_bundle_file_summarizes_its_namespaces() {
 
     let expected = cubecl_environment::environment::namespaces();
     let bundle = SqliteBundle::open(&bundle_path).unwrap();
-    assert_eq!(bundle.summary(), expected);
+    assert_eq!(bundle.summary().unwrap(), expected);
 }
 
 /// Merging cache roots dedupes on the primary key. The original file-copy
@@ -783,9 +783,9 @@ fn a_local_blob_replaces_a_stale_imported_one() {
 /// The shipping scenario: a bundle installed where it cannot be written to.
 ///
 /// A container image layer, a Nix store path and a macOS app bundle are all
-/// read-only *directories*. The engine never checkpoints on close, so an
-/// export that shipped the file without folding its WAL in would import zero
-/// entries here, and report success while doing it.
+/// read-only *directories*. An export that shipped the file without folding
+/// its WAL in would import zero entries here, and report success while doing
+/// it.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -883,10 +883,10 @@ fn a_bundle_installed_read_only_can_be_loaded_in_place() {
 /// A shipped bundle is one file with a rollback-journal header: nothing
 /// beside it, and nothing a reader has to create beside it.
 ///
-/// Turso is WAL-only and leaves a WAL header behind however the file was
-/// checkpointed, and `SQLite` reads that header as "build me a `-shm` first" —
-/// which fails in the read-only directory a bundle is usually installed into.
-/// The export rewrites the field once the WAL is folded in.
+/// A file in WAL mode says so in its header, and `SQLite` reads that header as
+/// "build me a `-shm` first" — which fails in the read-only directory a
+/// bundle is usually installed into. The export leaves WAL mode, folding the
+/// log in.
 #[test]
 #[serial_test::serial]
 fn a_shipped_bundle_is_a_single_rollback_journal_file() {
@@ -914,7 +914,7 @@ fn a_shipped_bundle_is_a_single_rollback_journal_file() {
     // cost the engine its own WAL.
     let expected = cubecl_environment::environment::namespaces();
     let opened = SqliteBundle::open(&bundle).unwrap();
-    assert_eq!(opened.summary(), expected);
+    assert_eq!(opened.summary().unwrap(), expected);
 
     // Importing it fills a cold root, which is what a shipped bundle is for.
     let cold = tempfile::tempdir().unwrap();
@@ -983,12 +983,9 @@ fn exporting_over_an_older_schema_bundle_replaces_it() {
 
     // Age the file: rewrite its schema version.
     {
-        use cubecl_environment::future::block_on;
-
-        let database =
-            block_on(turso::Builder::new_local(bundle_path.to_str().unwrap()).build()).unwrap();
-        let connection = database.connect().unwrap();
-        block_on(connection.execute("UPDATE meta SET v = '0' WHERE k = 'schema_version'", ()))
+        let connection = rusqlite::Connection::open(&bundle_path).unwrap();
+        connection
+            .execute("UPDATE meta SET v = '0' WHERE k = 'schema_version'", ())
             .unwrap();
     }
     assert!(matches!(

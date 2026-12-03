@@ -1,9 +1,19 @@
-use super::logger::{LogLevel, LoggerConfig};
+use super::debug_info::resolve_debug_info;
+use super::{LogLevel, LoggerConfig};
+use cubecl_ir::settings::DebugInfo;
 
-/// Configuration for compilation settings in `CubeCL`.
-#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+/// The debug data the cargo profile asks for: [`LineTables`](DebugInfo::LineTables) when the
+/// profile sets `debug`, as `dev` does by default, else [`None`](DebugInfo::None).
+pub const PROFILE_DEBUG_INFO: DebugInfo = if cfg!(cubecl_debug_info) {
+    DebugInfo::LineTables
+} else {
+    DebugInfo::None
+};
+
+/// How kernels compile: their bounds checks, debug data and dumps, and the threads they compile on.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CompilationConfig {
-    /// Logger configuration for compilation logs, using binary log levels.
+    /// Where the compilation log goes, and how much it says.
     #[serde(default)]
     pub logger: LoggerConfig<CompilationLogLevel>,
     /// Whether compiled kernels are cached in the active environment.
@@ -17,6 +27,27 @@ pub struct CompilationConfig {
     /// chooses by whether the host computes in f16 directly. Other runtimes ignore it.
     #[serde(default)]
     pub f16_evaluation: Option<F16Evaluation>,
+    /// Directory for compiler dumps. Each kernel writes its IR after every compiler pass, and
+    /// its final source, to a subdirectory named after the kernel. Set by `CUBECL_DEBUG_PLIRON`.
+    #[serde(default)]
+    #[cfg(feature = "std")]
+    pub dump_dir: Option<std::path::PathBuf>,
+    /// Log how long each compiler pass takes, at the `info` level. Set by `CUBECL_TIME_PASSES`.
+    #[serde(default)]
+    pub time_passes: bool,
+    /// The most debug data a kernel may carry. `None` keeps what the cargo profile and the kernel
+    /// ask for. It can only lower that level. Set by `CUBECL_DEBUG_INFO`.
+    #[serde(default)]
+    pub debug_info: Option<DebugInfo>,
+    /// The format of the debug data in SPIR-V kernels. Set by `CUBECL_SPIRV_DEBUG_FORMAT`.
+    #[serde(default)]
+    pub spirv_debug_format: SpirvDebugFormat,
+    /// A directory for the source text of kernels with full debug data. When no directory on this
+    /// computer has the source files of a kernel, cubecl writes the texts into this directory, and
+    /// the debug data points to them. `None` writes no files. Set by `CUBECL_SOURCE_CACHE`.
+    #[serde(default)]
+    #[cfg(feature = "std")]
+    pub source_cache: Option<std::path::PathBuf>,
     /// How many threads a server compiles a queue of kernels on — see
     /// [`LaunchMode::Queue`](crate::execution::LaunchMode::Queue). The
     /// queue itself is as long as what was queued; each thread takes the next
@@ -25,9 +56,76 @@ pub struct CompilationConfig {
     /// memory: a batch holds every queued kernel's artifacts until it ends.
     #[serde(default)]
     pub parallelism: Option<usize>,
+    /// Whether a kernel whose compiled code spills registers to scratch memory fails to compile
+    /// with [`CompilationError::RegisterSpill`](crate::compiler::CompilationError::RegisterSpill)
+    /// for every launch. An autotune then drops the candidate as it drops any that fails to
+    /// compile, and a launch of the kernel fails. Off by default: a kernel with no candidate that
+    /// fits in registers would fail where it now runs slowly, which
+    /// [`refuse_register_spills_in_races`](Self::refuse_register_spills_in_races) avoids. Set by
+    /// `CUBECL_REFUSE_REGISTER_SPILLS`.
+    ///
+    /// HIP reports spills for both of its backends, from the code object's metadata, and CUDA
+    /// for both of its backends, from the assembler's log. wgpu, Metal and the CPU runtime
+    /// report none, so they never refuse a kernel. A CUDA kernel whose stored machine code the
+    /// driver refuses is assembled again when it loads, and judged by the stored report.
+    ///
+    /// Autotune tunes measured with this option on are kept apart from those measured with it
+    /// off, so turning it on never serves a winner that spills.
+    #[serde(default)]
+    pub refuse_register_spills: bool,
+    /// Whether a kernel that spills registers fails to compile, as
+    /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, only for the
+    /// launches of an autotune race that holds its device to itself
+    /// ([`TuneDeviceAccess::Exclusive`](crate::tune::TuneDeviceAccess::Exclusive)). A race then
+    /// drops a candidate that spills, while every other launch of the kernel loads it, a tune
+    /// nested in a candidate included. When a race measured no candidate and none ran with only
+    /// its timing failed, the first candidate in plan order refused for spilling wins unmeasured,
+    /// and runs with its spills. On by default. Set by
+    /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
+    ///
+    /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its
+    /// tunes apart: a tune an earlier build stored with spills accepted, a spilling winner
+    /// included, is still served, and races only for the keys with no stored tune refuse spills.
+    #[serde(default = "refuse_register_spills_in_races_by_default")]
+    pub refuse_register_spills_in_races: bool,
+}
+
+/// Races refuse spilling candidates unless told otherwise: their launches are the only ones a
+/// refusal can fail, and a race falls back on a refused candidate when it has nothing else.
+fn refuse_register_spills_in_races_by_default() -> bool {
+    true
+}
+
+impl Default for CompilationConfig {
+    fn default() -> Self {
+        Self {
+            logger: Default::default(),
+            #[cfg(persistence)]
+            cache: Default::default(),
+            check_mode: Default::default(),
+            f16_evaluation: Default::default(),
+            #[cfg(feature = "std")]
+            dump_dir: Default::default(),
+            time_passes: Default::default(),
+            debug_info: Default::default(),
+            spirv_debug_format: Default::default(),
+            #[cfg(feature = "std")]
+            source_cache: Default::default(),
+            parallelism: Default::default(),
+            refuse_register_spills: Default::default(),
+            refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
+        }
+    }
 }
 
 impl CompilationConfig {
+    /// The debug data of a kernel that asks for `requested`: at least [`PROFILE_DEBUG_INFO`], at
+    /// most [`debug_info`](Self::debug_info).
+    #[must_use]
+    pub fn resolve_debug_info(&self, requested: DebugInfo) -> DebugInfo {
+        resolve_debug_info(requested, self.debug_info)
+    }
+
     /// How many threads compile at once: the configured count, or every core
     /// the process may run on. Never zero, and one without threads — on wasm
     /// too, whatever is configured, since it cannot spawn them.
@@ -35,7 +133,7 @@ impl CompilationConfig {
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
         let threads = self
             .parallelism
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+            .unwrap_or_else(|| cubecl_common::device_handle::ProcessCpus::get().parallelism());
         #[cfg(any(not(feature = "std"), target_family = "wasm"))]
         let threads = 1;
 
@@ -83,7 +181,23 @@ impl core::fmt::Display for F16Evaluation {
     }
 }
 
-/// Bounds checks options.
+/// The format of the debug data in SPIR-V kernels. A kernel without debug data ignores it.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SpirvDebugFormat {
+    /// `NonSemantic` when the device supports it, else `OpLine`.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Core `OpLine`: the line of the innermost `#[cube]` function only. All devices support it.
+    #[serde(rename = "op-line")]
+    OpLine,
+    /// `NonSemantic.Shader.DebugInfo.100`: each inlined `#[cube]` function is a separate frame.
+    /// A device without support gets `OpLine`.
+    #[serde(rename = "non-semantic")]
+    NonSemantic,
+}
+
+/// Which launches check their accesses against the bounds of what they read and write.
 #[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum BoundsCheckMode {
     #[serde(rename = "enforce")]
@@ -99,10 +213,10 @@ pub enum BoundsCheckMode {
     Auto,
 }
 
-/// Log levels for compilation in `CubeCL`.
+/// How much the compilation log says.
 #[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CompilationLogLevel {
-    /// Compilation logging is disabled.
+    /// No compilation log is written.
     #[default]
     #[serde(rename = "disabled")]
     Disabled,
@@ -117,3 +231,98 @@ pub enum CompilationLogLevel {
 }
 
 impl LogLevel for CompilationLogLevel {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_configured_limit_lowers_debug_data() {
+        let config = CompilationConfig {
+            debug_info: Some(DebugInfo::LineTables),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.resolve_debug_info(DebugInfo::Full),
+            DebugInfo::LineTables
+        );
+    }
+
+    #[test]
+    fn at_least_one_thread_compiles() {
+        let config = CompilationConfig {
+            parallelism: Some(0),
+            ..Default::default()
+        };
+
+        assert_eq!(config.parallelism(), 1);
+    }
+
+    #[test]
+    fn a_host_with_native_f16_rounds_per_operation() {
+        assert_eq!(
+            F16Evaluation::for_native_f16(true),
+            F16Evaluation::PerOperation
+        );
+    }
+
+    #[test]
+    fn a_host_without_native_f16_rounds_chains() {
+        assert_eq!(F16Evaluation::for_native_f16(false), F16Evaluation::Chain);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn register_spills_are_accepted_by_default() {
+        let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
+
+        assert!(!config.compilation.refuse_register_spills);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn races_refuse_register_spills_by_default() {
+        let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
+
+        assert!(config.compilation.refuse_register_spills_in_races);
+    }
+
+    #[test]
+    fn races_refuse_register_spills_in_a_default_config() {
+        assert!(CompilationConfig::default().refuse_register_spills_in_races);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn races_can_accept_register_spills() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nrefuse_register_spills_in_races = false").unwrap();
+
+        assert!(!config.compilation.refuse_register_spills_in_races);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn register_spills_can_be_refused() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nrefuse_register_spills = true").unwrap();
+
+        assert!(config.compilation.refuse_register_spills);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn display_writes_the_config_name() {
+        for mode in [
+            F16Evaluation::PerOperation,
+            F16Evaluation::Chain,
+            F16Evaluation::Accumulators,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&mode).unwrap(),
+                alloc::format!("\"{mode}\"")
+            );
+        }
+    }
+}

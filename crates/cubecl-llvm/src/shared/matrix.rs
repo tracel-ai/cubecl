@@ -1,16 +1,13 @@
 //! Target-specific matrix lowering.
 
 use crate::{prelude::*, shared::to_llvm::lower_by_target};
-use cubecl_core::{
-    ir::{
-        dialect::matrix::{
-            CastOp, ColIndexOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MultiplyAccumulateOp,
-            RowIndexOp, StMatrixOp, StoreOp, WgmmaCommitGroupOp, WgmmaDescriptorOp, WgmmaFenceOp,
-            WgmmaFenceOperandOp, WgmmaOp, WgmmaWaitGroupOp,
-        },
-        types::matrix::MatrixType,
+use cubecl_core::ir::{
+    dialect::matrix::{
+        CastOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp, MmaQuantizedOp,
+        MultiplyAccumulateOp, RegistersOp, StMatrixOp, StoreOp, WgmmaCommitGroupOp,
+        WgmmaDescriptorOp, WgmmaFenceOp, WgmmaFenceOperandOp, WgmmaOp, WgmmaWaitGroupOp,
     },
-    prelude::{polyfills, *},
+    types::matrix::MatrixType,
 };
 
 #[derive(Debug, Error)]
@@ -62,13 +59,17 @@ dispatch_matrix_op!(LoadOp, load);
 dispatch_matrix_op!(StoreOp, store);
 dispatch_matrix_op!(MultiplyAccumulateOp, multiply_accumulate);
 dispatch_matrix_op!(CastOp, cast);
-dispatch_matrix_op!(RowIndexOp, row_index);
-dispatch_matrix_op!(ColIndexOp, col_index);
 dispatch_matrix_op!(MmaManualOp, mma_manual);
+// The block-scaled `mma` is Blackwell's alone, so only NVPTX lowers it.
+dispatch_matrix_op!(MmaManualScaledOp, ["nvptx" Nvptx => crate::nvptx::matrix::mma_manual_scaled]);
+// The quantized `mma` lowers through each target's plain one; only AMDGPU has that lowering yet.
+dispatch_matrix_op!(MmaQuantizedOp, ["amdgpu" AmdGpu => crate::amdgpu::matrix::mma_quantized]);
+// Only the AMDGPU lowering states which lane holds which cell of a fragment.
+dispatch_matrix_op!(RegistersOp, ["amdgpu" AmdGpu => crate::amdgpu::matrix::registers]);
 dispatch_matrix_op!(LdMatrixOp, ld_matrix);
 dispatch_matrix_op!(StMatrixOp, st_matrix);
 
-/// Warpgroup MMA is Hopper's alone, so only NVPTX lowers it.
+/// Plane group MMA is Hopper's alone, so only NVPTX lowers it.
 macro_rules! dispatch_wgmma_op {
     ($cube_op:ty, $method:ident) => {
         dispatch_matrix_op!($cube_op, ["nvptx" Nvptx => crate::nvptx::wgmma::$method]);
@@ -81,35 +82,6 @@ dispatch_wgmma_op!(WgmmaFenceOp, fence);
 dispatch_wgmma_op!(WgmmaCommitGroupOp, commit_group);
 dispatch_wgmma_op!(WgmmaWaitGroupOp, wait_group);
 dispatch_wgmma_op!(WgmmaFenceOperandOp, fence_operand);
-
-/// NVPTX matrix coordinates use the shared MMA polyfills.
-macro_rules! lower_axis_index_polyfill {
-    ($cube_op:ty, $formula:path) => {
-        #[op_interface_impl]
-        impl LowerOp for $cube_op {
-            fn should_lower(&self, ctx: &Context) -> bool {
-                match ctx.target() {
-                    #[cfg(feature = "nvptx")]
-                    LlvmTarget::Nvptx => true,
-                    _ => false,
-                }
-            }
-
-            fn lower(&self, scope: &Scope) -> Vec<Value> {
-                let matrix = *self.matrix_ty(scope.ctx()).deref(scope.ctx());
-                let elems_per_reg = 32 / matrix.unpacked_elem_size_bits(scope.ctx());
-                let lane_id = self.lane_id(scope.ctx());
-                let i = self.i(scope.ctx());
-
-                let index = $formula(scope, lane_id.into(), i.into(), elems_per_reg, matrix.ident);
-                vec![index.value(scope)]
-            }
-        }
-    };
-}
-
-lower_axis_index_polyfill!(RowIndexOp, polyfills::mma::row_index::expand);
-lower_axis_index_polyfill!(ColIndexOp, polyfills::mma::col_index::expand);
 
 /// The cube array of registers `value` was converted from, or points at.
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
@@ -125,6 +97,14 @@ fn register_array(ctx: &Context, info: &OperandsInfo, value: Value) -> CubeArray
             .copied()
     })
     .expect("a manual matrix operand is an array of registers")
+}
+
+/// The element type of a matrix operand's scalar type.
+#[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+pub(crate) fn elem_type(ctx: &Context, ty: TypeHandle) -> cubecl_core::ir::ElemType {
+    pliron::r#type::type_cast::<dyn ScalarType>(&*ty.deref(ctx))
+        .expect("a matrix element is a scalar")
+        .elem_type(ctx)
 }
 
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
@@ -154,6 +134,12 @@ pub(crate) fn registers_value(
 ) -> Value {
     let ty = value.get_type(ctx);
     if ty.deref(ctx).is::<LlvmPointerType>() {
+        // GEP is needed to block promotion - promoting loads with differing types is illegal but
+        // currently not checked upstream so mem2reg incorrectly promotes.
+        use pliron_llvm::ops::GepIndex;
+        let i8 = IntegerType::get(ctx, 8, Signedness::Signless).to_handle();
+        let gep = llvm::GetElementPtrOp::new(ctx, value, vec![GepIndex::Constant(0)], i8);
+        let value = insert(ctx, rw, &gep);
         let op = llvm::LoadOp::new(ctx, value, vector_ty);
         return insert(ctx, rw, &op);
     }

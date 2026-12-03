@@ -2,7 +2,7 @@ use cubecl::prelude::*;
 use cubecl_core::{self as cubecl, ir::ElemType};
 use cubecl_runtime::{
     server::Handle,
-    throughput::{DEFAULT_WORKING_SET_BYTES, MemorySpec, ThroughputError},
+    throughput::{DEFAULT_WORKING_SET_BYTES, MemoryAccess, MemorySpec, ThroughputError},
 };
 
 use crate::throughput::LaunchConfig;
@@ -17,6 +17,13 @@ const POOL_WINDOWS: usize = 2;
 /// much of the device's allocation as leaves room for the pool around it.
 pub(crate) fn window_cap(max_alloc: u64) -> u64 {
     (DEFAULT_WORKING_SET_BYTES.min(max_alloc / POOL_WINDOWS as u64)).max(1)
+}
+
+/// The largest working set `access` is probed at on a device that allocates at most
+/// `max_alloc` at once: the largest window one buffer holds, times the buffers the access
+/// touches.
+pub(crate) fn working_set_cap(max_alloc: u64, access: MemoryAccess) -> u64 {
+    window_cap(max_alloc) * access.buffer_count()
 }
 
 /// The buffer geometry and launch shape a memory probe uses to move a working
@@ -113,7 +120,7 @@ impl MemoryProbe {
     /// kernel that moves little has little in flight, and that is precisely
     /// what limits it.
     fn sized(shape: DeviceShape, line_bytes: usize, spec: MemorySpec, blocked: bool) -> Self {
-        let buffers = spec.access.buffers() as usize;
+        let buffers = spec.access.buffer_count() as usize;
         let window_bytes = (spec.bytes.min(usize::MAX as u64) as usize) / buffers;
 
         let cap_lines = (window_cap(shape.max_alloc as u64) as usize / line_bytes).max(1);
@@ -183,7 +190,7 @@ pub fn prime(
             CubeCount::Static(config.cube_count as u32, 1, 1),
             config.cube_dim,
             config.vector_size,
-            BufferArg::from_raw_parts(handle.clone(), pool_lines),
+            BufferArg::from_raw_parts(handle.clone(), pool_lines * config.vector_size),
             pool_lines,
             dtype,
         );
@@ -206,6 +213,31 @@ fn prime_buffer<I: Numeric, N: Size>(
             output[idx] = Vector::<I, N>::empty();
         }
     }
+}
+
+/// This unit's position in a coalesced pass, its cube moved `moved` cubes along
+/// the launch.
+///
+/// A cube stays resident for every pass of its launch. At one position for all
+/// of them, the cubes resident at once come back to the same lines each time the
+/// passes have walked the buffer: their own slices of it, a set the last level
+/// cache holds when few cubes fit an SM. An RTX PRO 6000 read 6.2 TB/s on a
+/// 1.8 TB/s bus that way, from a kernel build that fit four 256-unit cubes an SM
+/// rather than six. Moved along once per walk, the resident cubes read other
+/// slices, and a line comes back only after a whole buffer of traffic. Every
+/// cube still covers each window once a pass.
+#[cube]
+pub fn moved_pos(moved: usize) -> usize {
+    let cube = (CUBE_POS + moved) % CUBE_COUNT;
+    cube * CUBE_DIM as usize + UNIT_POS as usize
+}
+
+/// `moved` one walk of the buffer further: by the launch's golden section, so
+/// the walks place the resident cubes as far from each other as they can before
+/// the slices start to repeat.
+#[cube]
+pub fn moved_further(moved: usize) -> usize {
+    (moved + CUBE_COUNT * 618 / 1000 + 1) % CUBE_COUNT
 }
 
 #[cfg(test)]

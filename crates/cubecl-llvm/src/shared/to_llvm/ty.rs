@@ -4,10 +4,11 @@ use cubecl_core::ir::AddressType;
 use cubecl_core::ir::types::{
     ArrayType, AtomicType,
     scalar::{
-        BFloat16Type, Float8E4M3Type, Float8E5M2Type, Float8E8M0Type, Float16Type, Float32Type,
-        Float64Type, FloatFlex32Type, TFloat32Type,
+        BFloat16Type, Float4E2M1Type, Float4E2M1x2Type, Float8E4M3Type, Float8E5M2Type,
+        Float8E8M0Type, Float16Type, Float32Type, Float64Type, FloatFlex32Type, TFloat32Type,
     },
 };
+use pliron_llvm::types::StructLayout;
 
 /// Index width in bits. The GPU targets follow the address type: a kernel whose buffers fit in
 /// 32-bit addressing does its index arithmetic in 32 bits, which on AMDGPU is one vector or
@@ -60,6 +61,10 @@ impl_cube_to_llvm_type!(BFloat16Type, self, ctx => BF16Type::get(ctx));
 impl_cube_to_llvm_type!(Float8E4M3Type, self, ctx => IntegerType::get(ctx, 8, Signedness::Signless));
 impl_cube_to_llvm_type!(Float8E5M2Type, self, ctx => IntegerType::get(ctx, 8, Signedness::Signless));
 impl_cube_to_llvm_type!(Float8E8M0Type, self, ctx => IntegerType::get(ctx, 8, Signedness::Signless));
+// A code, or a pair of them, in the byte that holds it: what a buffer stores and a reinterpret
+// reads, while every conversion is the software codec (`LowerFp4CastPass`).
+impl_cube_to_llvm_type!(Float4E2M1Type, self, ctx => IntegerType::get(ctx, 8, Signedness::Signless));
+impl_cube_to_llvm_type!(Float4E2M1x2Type, self, ctx => IntegerType::get(ctx, 8, Signedness::Signless));
 impl_cube_to_llvm_type!(CubePointerType, self, ctx => LlvmPointerType::get(ctx, 0));
 impl_cube_to_llvm_type!(CubeVectorType, self, ctx => LlvmVectorType::get(ctx, cube_type_to_llvm(ctx, self.inner), self.vectorization as u32, VectorTypeKind::Fixed));
 impl_cube_to_llvm_type!(AtomicType, self, ctx => cube_type_to_llvm(ctx, self.inner));
@@ -67,6 +72,51 @@ impl_cube_to_llvm_type!(ArrayType, self, ctx => {
     let inner = cube_type_to_llvm(ctx, self.inner);
     LlvmArrayType::get(ctx, inner, self.length as u64)
 });
+impl_cube_to_llvm_type!(CubeStructType, self, ctx => {
+    let i8 = IntegerType::get(ctx, 8, Signedness::Signless).to_handle();
+    let fields = struct_fields_explicit(ctx, self).into_iter().map(|field| match field {
+        LlvmStructField::Field(ty) => cube_type_to_llvm(ctx, ty),
+        LlvmStructField::Padding(size) => LlvmArrayType::get(ctx, i8, size).to_handle(),
+    });
+    LlvmStructType::get_unnamed(ctx, (fields.collect(), StructLayout::Packed))
+});
+
+/// Explicit padding needs to be skipped when offsetting into a struct field
+pub(crate) enum LlvmStructField {
+    Field(TypeHandle),
+    Padding(u64),
+}
+
+// LLVM struct layout is target specific, so we need to use packed and manual padding
+pub(crate) fn struct_fields_explicit(
+    ctx: &Context,
+    r#struct: &CubeStructType,
+) -> Vec<LlvmStructField> {
+    let mut fields = vec![];
+    for (i, field) in r#struct.fields.iter().enumerate() {
+        let next_offs = r#struct.fields.get(i + 1).map(|it| it.offset);
+        let next_offs = next_offs.unwrap_or(r#struct.size);
+        let field_end = field.offset + field.ty.size(ctx) as u64;
+        let padding = next_offs - field_end;
+        fields.push(LlvmStructField::Field(field.ty));
+        if padding > 0 {
+            fields.push(LlvmStructField::Padding(padding));
+        }
+    }
+    fields
+}
+
+pub(crate) fn padded_field_index(ctx: &Context, struct_ty: impl Typed, field: usize) -> usize {
+    let struct_ty = struct_ty.get_type(ctx).deref(ctx);
+    let struct_ty = struct_ty.downcast_ref::<CubeStructType>().unwrap();
+    let (padded_idx, _) = struct_fields_explicit(ctx, struct_ty)
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| matches!(field, LlvmStructField::Field(_)))
+        .nth(field)
+        .expect("Field idx is out of bounds");
+    padded_idx
+}
 
 pub fn cube_type_to_llvm(ctx: &Context, ty: TypeHandle) -> TypeHandle {
     type_cast::<dyn CubeToLLVMType>(&*ty.deref(ctx))
@@ -175,7 +225,5 @@ pub fn cube_pointee<T>(
 
 /// The size of what `ptr` points at, read off the cube pointer type it was converted from.
 pub fn pointee_size(ctx: &Context, info: &OperandsInfo, ptr: Value) -> Option<usize> {
-    cube_pointee(ctx, info, ptr, |inner| {
-        Some(type_cast::<dyn SizedType>(inner)?.size(ctx))
-    })
+    cube_pointee(ctx, info, ptr, |inner| inner.try_size(ctx))
 }

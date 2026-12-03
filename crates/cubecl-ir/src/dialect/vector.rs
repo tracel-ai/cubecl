@@ -10,6 +10,7 @@ use pliron::{
     utils::table::{HMap, SmallSet},
     verify_err,
 };
+use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use crate::{
@@ -133,16 +134,28 @@ pub enum CompositeConstructError {
 
 #[op_interface_impl]
 impl AliasingOp for CompositeExtractOp {
-    fn source_ptr(&self, ctx: &Context) -> Option<Value> {
+    fn source_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
         let aggregate = self.composite(ctx);
         let field = self.index(ctx).0;
         let aggregate_ty = aggregate.get_type(ctx).deref(ctx);
         let destruct = try_cast_ty!(aggregate_ty, ctx, dyn DestructurableTypeInterface);
         if destruct.type_at_index(ctx, &index_attr(field)).is_ptr(ctx) {
             let construct = aggregate.defining_op().expect("Should be construct");
-            Some(construct.operand(ctx, field))
+            smallvec![construct.operand(ctx, field)]
         } else {
-            None
+            smallvec![]
+        }
+    }
+
+    fn dest_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        let aggregate = self.composite(ctx);
+        let field = self.index(ctx).0;
+        let aggregate_ty = aggregate.get_type(ctx).deref(ctx);
+        let destruct = try_cast_ty!(aggregate_ty, ctx, dyn DestructurableTypeInterface);
+        if destruct.type_at_index(ctx, &index_attr(field)).is_ptr(ctx) {
+            smallvec![self.get_result(ctx)]
+        } else {
+            smallvec![]
         }
     }
 }
@@ -178,6 +191,26 @@ impl Verify for CompositeConstructOp {
     }
 }
 
+#[op_interface_impl]
+impl AliasingOp for CompositeConstructOp {
+    fn source_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        let ptrs = self.values(ctx).into_iter().filter(|it| it.is_ptr(ctx));
+        ptrs.collect()
+    }
+
+    fn dest_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        let res = self.get_result(ctx);
+        let mut out = smallvec![];
+        for r#use in res.uses(ctx) {
+            let Some(aliasing) = r#use.user_op().cast::<dyn AliasingOp>(ctx) else {
+                return smallvec![res];
+            };
+            out.extend(aliasing.dest_ptr(ctx));
+        }
+        out
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum CompositeOpError {
     #[error("[CompositeOp]: Index is out of range: index is {_0} but composite size is {_1}.")]
@@ -194,7 +227,8 @@ impl Verify for CompositeExtractOp {
         let destructurable = try_cast_ty!(ty, ctx, dyn DestructurableTypeInterface);
         let fields = destructurable.subelement_index_map(ctx).unwrap();
 
-        let loc = self.loc(ctx);
+        let operation = self.get_operation().deref(ctx);
+        let loc = operation.loc();
         let index = self.index(ctx).0;
         if index >= fields.len() {
             return verify_err!(loc, CompositeOpError::IndexOutOfRange(index, fields.len()));
@@ -252,7 +286,8 @@ impl Verify for CompositeInsertOp {
         let destructurable = try_cast_ty!(ty, ctx, dyn DestructurableTypeInterface);
         let fields = destructurable.subelement_index_map(ctx).unwrap();
 
-        let loc = self.loc(ctx);
+        let operation = self.get_operation().deref(ctx);
+        let loc = operation.loc();
         let index = self.index(ctx).0;
         if index >= fields.len() {
             return verify_err!(loc, CompositeOpError::IndexOutOfRange(index, fields.len()));
@@ -338,7 +373,8 @@ pub struct VectorBroadcastOp {
 
 impl Verify for VectorBroadcastOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        let loc = self.loc(ctx);
+        let operation = self.get_operation().deref(ctx);
+        let loc = operation.loc();
         let value_ty = self.input(ctx).get_type(ctx);
         let scalar_ty = self.get_result(ctx).scalar_ty(ctx);
         if scalar_ty != value_ty {
@@ -414,7 +450,8 @@ pub struct VectorInsertDynamicOp {
 
 impl Verify for VectorInsertDynamicOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        let loc = self.loc(ctx);
+        let operation = self.get_operation().deref(ctx);
+        let loc = operation.loc();
         let scalar_ty = self.vector(ctx).scalar_ty(ctx);
         let value_ty = self.value(ctx).get_type(ctx);
         if scalar_ty != value_ty {

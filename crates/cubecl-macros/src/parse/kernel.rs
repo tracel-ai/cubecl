@@ -16,7 +16,7 @@ use syn::{
     punctuated::Punctuated, visit_mut::VisitMut,
 };
 
-use super::desugar::Desugar;
+use super::{desugar::Desugar, harness::HarnessGate};
 
 #[derive(Default, FromMeta, Clone)]
 pub(crate) struct KernelArgs {
@@ -26,10 +26,14 @@ pub(crate) struct KernelArgs {
     // Force override because macro hygiene can cause weird issues
     pub no_debug_symbols: Flag,
     pub fast_math: Option<Expr>,
+    /// Round every float product and sum on its own, fusing no multiply-add.
+    pub no_contraction: Flag,
     pub debug: Flag,
     pub create_dummy_kernel: Flag,
     /// Generate expansion only, for expanding existing types
     pub expand_only: Flag,
+    /// Generate a harness, gated by `cfg(test)` unless another gate is given.
+    pub harness: Option<HarnessGate>,
     pub cluster_dim: Option<Expr>,
     pub src_file: Option<LitStr>,
     /// Base traits for a split expand trait
@@ -63,6 +67,18 @@ pub fn from_tokens<T: FromMeta>(tokens: TokenStream) -> syn::Result<T> {
 impl KernelArgs {
     pub fn is_launch(&self) -> bool {
         self.launch.is_present() || self.launch_unchecked.is_present()
+    }
+
+    /// Whether the expansion records source locations. The kernel settings decide at run time
+    /// whether they are kept.
+    pub fn captures_locations(&self) -> bool {
+        self.debug_symbols.is_present() || !self.no_debug_symbols.is_present()
+    }
+
+    /// Whether the kernel asks for full debug data, whatever the cargo profile.
+    pub fn forces_full_debug_info(&self) -> bool {
+        self.debug_symbols.is_present()
+            || (cfg!(debug_symbols) && !self.no_debug_symbols.is_present())
     }
 }
 
@@ -358,8 +374,7 @@ impl KernelFn {
         full_name: String,
         args: &KernelArgs,
     ) -> syn::Result<Self> {
-        let cfg_debug = cfg!(debug_symbols) && !args.no_debug_symbols.is_present();
-        let debug_symbols = cfg_debug || args.debug_symbols.is_present();
+        let debug_symbols = args.captures_locations();
 
         let span = Span::call_site();
         let sig = KernelSignature::from_signature(sig, args)?;
@@ -389,7 +404,7 @@ impl KernelFn {
         })
     }
 
-    /// We need to call `IntoMut::into_mut` on mutable owned inputs since their
+    /// We need to call `PlaceExpand::create_mut_place` on mutable owned inputs since their
     /// local variables need to be identified as mut, which is done at
     /// initialization.
     ///
@@ -399,19 +414,20 @@ impl KernelFn {
     /// need to adjust the mutability here.
     fn patch_mut_owned_inputs(block: &mut Block, sig: &KernelSignature) {
         let mut mappings = Vec::new();
-        let into_mut = frontend_type("IntoMut");
+        let place_expand = frontend_type("PlaceExpand");
 
         for s in sig.parameters.iter() {
             if s.mutability.is_some() {
                 let name = s.name.clone();
                 let expression = Expression::Verbatim {
                     tokens: quote! {
-                        let mut #name = #into_mut::into_mut(#name, scope);
+                        let mut #name = #place_expand::create_mut_place(#name, scope);
                     },
                 };
                 let stmt = Statement::Expression {
                     expression: Box::new(expression),
                     terminated: false,
+                    span: None,
                 };
                 mappings.push(stmt);
             }

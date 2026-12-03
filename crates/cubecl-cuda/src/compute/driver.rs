@@ -16,7 +16,7 @@ use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use cubecl_server::metadata_cache::MetadataInfoCache;
 use cubecl_server::server::{Handle, IoError, LaunchError, ServerError};
-use cubecl_server::storage::{ComputeStorage, PinnedMemoryAllocController};
+use cubecl_server::storage::{PinnedMemoryAllocController, StorageAllocator};
 use cubecl_server::stream::StreamCapture;
 use cudarc::driver::sys::{CUDA_MEMCPY2D_st, CUmemorytype, CUstream_st, cuMemcpy2DAsync_v2};
 use std::ffi::c_void;
@@ -57,7 +57,7 @@ impl DeviceStream for Stream {
 }
 
 /// CUDA, as the shared command sees it.
-pub(crate) struct Cuda;
+pub struct Cuda;
 
 impl Driver for Cuda {
     type Backend = CudaStreamBackend;
@@ -70,7 +70,7 @@ impl Driver for Cuda {
 
     unsafe fn pinned_bytes(
         binding: ManagedMemoryBinding,
-        resource: <PinnedMemoryStorage as ComputeStorage>::Resource,
+        resource: <PinnedMemoryStorage as StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
         let controller = Box::new(PinnedMemoryAllocController::init(binding, resource));
@@ -220,8 +220,8 @@ impl Driver for Cuda {
     fn wait_outside_streams(ctx: &mut CudaContext) -> Result<(), ServerError> {
         // Collectives and transfers run on streams of their own: one still
         // reading or writing an allocation has to finish before it moves.
-        Fence::new(ctx.comm_stream).wait_sync()?;
-        Fence::new(ctx.transfer_stream).wait_sync()
+        Fence::new(ctx.comm_stream).sync_host()?;
+        Fence::new(ctx.transfer_stream).sync_host()
     }
 }
 

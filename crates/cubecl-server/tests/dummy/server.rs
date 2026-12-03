@@ -1,10 +1,14 @@
 use super::DummyKernel;
-use cubecl_common::{bytes::Bytes, device::ServiceId, profile::ProfileDuration};
+use cubecl_common::{
+    bytes::Bytes,
+    device::{DeviceId, ServiceId},
+    profile::ProfileDuration,
+};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::{
-    AddressType, DeviceIdentity, DeviceProperties, ElemType, HardwareProperties,
+    AddressType, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
     MemoryDeviceProperties, TargetProperties, UIntKind, VectorSize,
     features::Features,
     metadata::Info,
@@ -22,14 +26,16 @@ use cubecl_server::{
         Claim, ErrorGraph, ManagedMemoryHandle, MemoryAllocationMode, MemoryManagement,
     },
     server::{
-        BufferBinding, CopyDescriptor, CubeCount, Handle, KernelArguments, KernelResource,
-        ProfileError, ProfilingToken, Server, ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, CubeCount,
+        DeviceTransport, Handle, KernelArguments, KernelResource, ProfileError, ProfilingToken,
+        Reduction, SendOutcome, SendReport, Server, ServerCommunication, ServerError,
+        ServerUtilities, TransportProvider,
     },
-    storage::{BytesResource, BytesStorage, ComputeStorage, ManagedResource},
+    storage::{BytesResource, BytesStorage, ManagedResource, StorageAllocator},
     timestamp_profiler::TimestampProfiler,
 };
 use cubecl_zspace::{Shape, Strides};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Makes `start_profile` fail while set, the way a real server refuses one
 /// inside a graph capture window. Process-wide, so tests that flip it run
@@ -37,8 +43,19 @@ use std::sync::Arc;
 pub static REFUSE_PROFILES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// Clears [`REFUSE_PROFILES`] when dropped, so a test that panics while profiles are refused
+/// leaves the next tests a server that profiles.
+pub struct ClearsRefusedProfiles;
+
+impl Drop for ClearsRefusedProfiles {
+    fn drop(&mut self) {
+        REFUSE_PROFILES.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Makes the server behave as a lost device while set: syncs report the poisoning and nothing
-/// can be profiled. Process-wide, so tests that flip it run `serial`.
+/// can be profiled. Process-wide, so tests that flip it run `serial`, and every other test on
+/// the dummy server is `serial` or `parallel`: an unmarked test runs beside a `serial` one.
 pub static POISONED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn poisoned() -> Option<ServerError> {
@@ -66,15 +83,92 @@ pub struct DummyServer<M = ()> {
     /// and a read, check or sync of one of them reports it. Nothing is queued
     /// and no call "drains" anything.
     failures: ErrorGraph,
+    next_timing: Option<CommunicationTiming>,
 }
 
-/// What a [`DummyServer`]'s marker has to be: nothing but a distinct type.
-pub trait Marker: Send + Sync + core::fmt::Debug + 'static {}
-impl<M: Send + Sync + core::fmt::Debug + 'static> Marker for M {}
+/// What a [`DummyServer`]'s marker has to be: a distinct type, and the transport its runtime
+/// claims between its devices.
+pub trait Marker: Send + Sync + core::fmt::Debug + 'static {
+    fn device_transport() -> Option<DeviceTransport> {
+        None
+    }
+}
+
+impl Marker for () {}
 
 /// A marker for a second dummy runtime, distinct from the default one.
 #[derive(Debug)]
 pub enum Other {}
+
+impl Marker for Other {}
+
+/// A marker for a dummy runtime one test has to itself: tests run in parallel, and a device-wide
+/// reading on a runtime they share counts the buffers of whichever test runs beside it.
+#[derive(Debug)]
+pub enum Isolated {}
+
+impl Marker for Isolated {}
+
+/// A marker for a dummy runtime that claims a transport reducing `f32`, so a collective reaches
+/// the checks that refuse it on the caller. Nothing behind it moves data: every send refuses, as
+/// one whose source was never written does, so every recv taints its destination.
+#[derive(Debug)]
+pub enum Transported {}
+
+impl Marker for Transported {
+    fn device_transport() -> Option<DeviceTransport> {
+        Some(DeviceTransport {
+            provider: TransportProvider::Nccl,
+            reduces: [ElemType::Float(FloatKind::F32)].into(),
+        })
+    }
+}
+
+/// A marker for a dummy runtime with [`Transported`]'s transport that one test has to itself, so
+/// the collective parts its devices receive are that test's alone.
+#[derive(Debug)]
+pub enum CountedTransport {}
+
+impl Marker for CountedTransport {
+    fn device_transport() -> Option<DeviceTransport> {
+        Transported::device_transport()
+    }
+}
+
+/// How many collective parts each dummy device has received.
+static COLLECTIVE_PARTS: Mutex<Vec<ServiceId>> = Mutex::new(Vec::new());
+
+/// How many collective parts each dummy device has been asked to time.
+static TIMED_PARTS: Mutex<Vec<ServiceId>> = Mutex::new(Vec::new());
+
+/// How many collective parts the dummy device of `service` has received.
+pub fn collective_parts(service: ServiceId) -> usize {
+    count(&COLLECTIVE_PARTS, service)
+}
+
+/// How many collective parts the dummy device of `service` has been asked to time.
+pub fn timed_collective_parts(service: ServiceId) -> usize {
+    count(&TIMED_PARTS, service)
+}
+
+fn count(received: &Mutex<Vec<ServiceId>>, service: ServiceId) -> usize {
+    received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|received| **received == service)
+        .count()
+}
+
+/// Sends every window `timing` asks for, each empty and at the current host time.
+fn measured_empty(timing: Option<CommunicationTiming>) {
+    let Some(mut timing) = timing else {
+        return;
+    };
+    let now = cubecl_common::profile::Instant::now();
+    timing.part_measured(ProfileDuration::new_system_time(now, now));
+    timing.wait_measured(ProfileDuration::new_system_time(now, now));
+}
 
 #[derive(Debug, Clone)]
 pub struct KernelTask {
@@ -126,7 +220,110 @@ impl KernelTask {
     }
 }
 
-impl<M: Marker> ServerCommunication for DummyServer<M> {}
+/// Only a runtime that claims a transport reaches these: the client refuses a transfer on any
+/// other before it is queued. A collective part is counted and moves nothing, and a timed one
+/// is measured as an empty window.
+impl<M: Marker> ServerCommunication for DummyServer<M> {
+    fn comm_init(&mut self, _device_ids: Vec<DeviceId>) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    fn time_next_communication(&mut self, timing: CommunicationTiming) {
+        self.next_timing = Some(timing);
+    }
+
+    fn sync_collective(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+        measured_empty(self.next_timing.take());
+        Ok(())
+    }
+
+    fn all_reduce(
+        &mut self,
+        _src: BufferBinding,
+        _dst: BufferBinding,
+        _reduction: Reduction,
+        _stream_id: StreamId,
+        _device_ids: Vec<DeviceId>,
+        _wait: ComputeWait,
+    ) -> Result<(), ServerError> {
+        self.count_collective_part()
+    }
+
+    fn all_gather(
+        &mut self,
+        _src: BufferBinding,
+        _dst: BufferBinding,
+        _stream_id: StreamId,
+        _device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        self.count_collective_part()
+    }
+
+    fn reduce_scatter(
+        &mut self,
+        _src: BufferBinding,
+        _dst: BufferBinding,
+        _reduction: Reduction,
+        _stream_id: StreamId,
+        _device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        self.count_collective_part()
+    }
+
+    fn broadcast(
+        &mut self,
+        _src: Option<BufferBinding>,
+        _dst: BufferBinding,
+        _stream_id: StreamId,
+        _root: DeviceId,
+        _device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        self.count_collective_part()
+    }
+
+    fn all_to_all(
+        &mut self,
+        _src: BufferBinding,
+        _dst: BufferBinding,
+        _stream_id: StreamId,
+        _device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        self.count_collective_part()
+    }
+
+    fn send(
+        &mut self,
+        _desc: CopyDescriptor,
+        _stream_id: StreamId,
+        _device_id_dst: DeviceId,
+        report: SendReport,
+    ) -> Result<(), ServerError> {
+        self.next_timing = None;
+        let refusal = ServerError::Generic {
+            reason: "the dummy source was never written".into(),
+            backtrace: BackTrace::capture(),
+        };
+        report.refused(refusal.clone());
+        Err(refusal)
+    }
+
+    fn recv(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+        _device_id_src: DeviceId,
+        outcome: SendOutcome,
+    ) -> Result<(), ServerError> {
+        self.next_timing = None;
+        let zeros = vec![0u8; handle.size() as usize];
+        self.bind_with_data(&zeros, handle.clone(), stream_id);
+        if let Err(error) = outcome.wait() {
+            self.taint(error.clone(), [&handle.binding()].into_iter());
+            return Err(error);
+        }
+        Ok(())
+    }
+}
 
 impl<M: Marker> Server for DummyServer<M> {
     fn logger(&self) -> Arc<ServerLogger> {
@@ -143,13 +340,13 @@ impl<M: Marker> Server for DummyServer<M> {
         size: u64,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        // Returned, as every backend's reservation does: the client attaches it to the buffer.
         let reserved = self
             .memory_management
             .reserve(size, PageUpdate::Allow, &mut self.failures)
-            .unwrap();
+            .map_err(ServerError::from)?;
         self.memory_management
-            .bind(reserved, memory.clone(), 0, &mut self.failures)
-            .unwrap();
+            .bind(reserved, memory, 0, &mut self.failures);
         Ok(())
     }
 
@@ -198,7 +395,7 @@ impl<M: Marker> Server for DummyServer<M> {
                 .memory_management
                 .get_storage(descriptor.handle.memory)
                 .unwrap();
-            let mut bytes = self.memory_management.storage().get(&storage_h).unwrap();
+            let mut bytes = self.memory_management.storage().get(&storage_h);
             bytes.write()[..data.len()].copy_from_slice(&data);
         }
     }
@@ -270,6 +467,7 @@ impl<M: Marker> Server for DummyServer<M> {
             .map(|res| match res {
                 KernelResource::Buffer(binding) => binding,
                 KernelResource::TensorMap(tensor_map) => tensor_map.binding,
+                KernelResource::Peer(_) => unreachable!("the dummy server shares no memory"),
             })
             .map(|b| {
                 self.memory_management
@@ -387,6 +585,7 @@ impl<M: Marker> DummyServer<M> {
             num_tensor_cores: None,
             min_tensor_cores_dim: None,
             num_cpu_cores: None,
+            num_cpu_physical_cores: None,
             last_level_cache_size: None,
             max_vector_size: VectorSize::MAX,
             cube_mma_reserved_shared_memory: 0,
@@ -407,7 +606,7 @@ impl<M: Marker> DummyServer<M> {
         let logger = Arc::new(ServerLogger::default());
 
         // No graph capture on this backend: nothing updates the captures.
-        let (utilities, _captures) = ServerUtilities::init(
+        let (mut utilities, _captures) = ServerUtilities::init(
             service,
             "dummy",
             props,
@@ -415,6 +614,7 @@ impl<M: Marker> DummyServer<M> {
             logger,
             ContiguousMemoryLayoutPolicy::new(4),
         );
+        utilities.device_transport = M::device_transport();
         let utilities = Arc::new(utilities);
 
         Self {
@@ -423,6 +623,7 @@ impl<M: Marker> DummyServer<M> {
             utilities,
             timestamps: TimestampProfiler::default(),
             failures: ErrorGraph::default(),
+            next_timing: None,
         }
     }
 
@@ -466,6 +667,22 @@ impl<M: Marker> DummyServer<M> {
     }
 
     /// Utility to create a new buffer and immediately copy contiguous data into it
+    fn count_collective_part(&mut self) -> Result<(), ServerError> {
+        let timing = self
+            .next_timing
+            .take()
+            .filter(|_| !REFUSE_PROFILES.load(core::sync::atomic::Ordering::Relaxed));
+        COLLECTIVE_PARTS
+            .lock()
+            .unwrap()
+            .push(self.utilities.service);
+        if timing.is_some() {
+            TIMED_PARTS.lock().unwrap().push(self.utilities.service);
+        }
+        measured_empty(timing);
+        Ok(())
+    }
+
     fn bind_with_data(&mut self, data: &[u8], handle: Handle, stream_id: StreamId) {
         let strides: Strides = [1].into();
         let shape: Shape = [data.len()].into();

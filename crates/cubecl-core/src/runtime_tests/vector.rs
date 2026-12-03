@@ -63,7 +63,7 @@ pub fn test_vector_index_assign<R: Runtime, F: Float + CubeElement>(client: Clie
                 CubeCount::new_single(),
                 CubeDim::new_single(),
                 vector_size,
-                BufferArg::from_raw_parts(handle.clone(), 1),
+                BufferArg::from_raw_parts(handle.clone(), vector_size),
             )
         }
 
@@ -98,7 +98,7 @@ pub fn test_vector_loop_unroll<R: Runtime, F: Float + CubeElement>(client: Clien
                 CubeCount::new_single(),
                 CubeDim::new_single(),
                 vector_size,
-                BufferArg::from_raw_parts(handle.clone(), 1),
+                BufferArg::from_raw_parts(handle.clone(), vector_size),
             )
         }
 
@@ -135,7 +135,7 @@ pub fn test_vector_self_operand_folds<R: Runtime, F: Float + CubeElement>(client
                 CubeCount::new_single(),
                 CubeDim::new_single(),
                 vector_size,
-                BufferArg::from_raw_parts(handle.clone(), 1),
+                BufferArg::from_raw_parts(handle.clone(), vector_size),
             )
         }
 
@@ -171,9 +171,9 @@ pub fn test_vector_conditional<R: Runtime, F: Float + CubeElement>(client: Clien
             CubeCount::new_single(),
             CubeDim::new_1d(1),
             vector_size,
-            BufferArg::from_raw_parts(input.clone(), 2),
+            BufferArg::from_raw_parts(input.clone(), 2 * vector_size),
             BufferArg::from_raw_parts(flag, 1),
-            BufferArg::from_raw_parts(output.clone(), 1),
+            BufferArg::from_raw_parts(output.clone(), vector_size),
         )
     }
     let actual = client.read_one_unchecked(output.clone());
@@ -187,9 +187,9 @@ pub fn test_vector_conditional<R: Runtime, F: Float + CubeElement>(client: Clien
             CubeCount::new_single(),
             CubeDim::new_1d(1),
             vector_size,
-            BufferArg::from_raw_parts(input, 2),
+            BufferArg::from_raw_parts(input, 2 * vector_size),
             BufferArg::from_raw_parts(flag, 1),
-            BufferArg::from_raw_parts(output.clone(), 1),
+            BufferArg::from_raw_parts(output.clone(), vector_size),
         )
     }
     let actual = client.read_one_unchecked(output);
@@ -227,7 +227,55 @@ pub fn test_vector_extract_dynamic<R: Runtime, F: Float + CubeElement>(client: C
                 CubeCount::new_single(),
                 CubeDim::new_single(),
                 vector_size,
-                BufferArg::from_raw_parts(input.clone(), 1),
+                BufferArg::from_raw_parts(input.clone(), vector_size),
+                BufferArg::from_raw_parts(index, 1),
+                BufferArg::from_raw_parts(output.clone(), 1),
+            )
+        }
+
+        let actual = client.read_one_unchecked(output);
+        let actual = F::from_bytes(&actual);
+
+        assert_eq!(actual[0], data[lane], "lane {lane}");
+    }
+}
+
+/// A dynamic lane of a vector in shared memory, past its first element and written before a
+/// barrier: a target reading the lane alone out of memory must find it at the element's place.
+#[cube(launch_unchecked)]
+pub fn kernel_vector_extract_dynamic_shared<F: Float, N: Size>(
+    input: &[Vector<F, N>],
+    index: &[u32],
+    output: &mut [F],
+) {
+    let mut stage = Shared::new_slice(2usize);
+    if UNIT_POS == 0 {
+        stage[0] = Vector::new(F::new(0.0));
+        stage[1] = input[0];
+    }
+    sync_cube();
+    if UNIT_POS == 0 {
+        output[0] = stage[1].extract_dynamic(usize::cast_from(index[0]));
+    }
+}
+
+pub fn test_vector_extract_dynamic_shared<R: Runtime, F: Float + CubeElement>(client: Client) {
+    let vector_size = 4usize;
+    let data = (0..vector_size as i64)
+        .map(|x| F::from_int(x + 1))
+        .collect::<Vec<_>>();
+    let input = client.create_from_slice(F::as_bytes(&data));
+
+    for lane in 0..vector_size {
+        let index = client.create_from_slice(u32::as_bytes(&[lane as u32]));
+        let output = client.create_from_slice(F::as_bytes(&[F::new(0.0)]));
+        unsafe {
+            kernel_vector_extract_dynamic_shared::launch_unchecked::<F>(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_single(),
+                vector_size,
+                BufferArg::from_raw_parts(input.clone(), vector_size),
                 BufferArg::from_raw_parts(index, 1),
                 BufferArg::from_raw_parts(output.clone(), 1),
             )
@@ -262,7 +310,7 @@ pub fn test_vector_insert_dynamic<R: Runtime, F: Float + CubeElement>(client: Cl
                 CubeDim::new_single(),
                 vector_size,
                 BufferArg::from_raw_parts(index, 1),
-                BufferArg::from_raw_parts(output.clone(), 1),
+                BufferArg::from_raw_parts(output.clone(), vector_size),
             )
         }
 
@@ -292,7 +340,7 @@ pub fn test_shared_memory<R: Runtime, F: Float + CubeElement>(client: Client) {
                 CubeCount::new_single(),
                 CubeDim::new_single(),
                 vector_size,
-                BufferArg::from_raw_parts(output.clone(), 1),
+                BufferArg::from_raw_parts(output.clone(), vector_size),
             )
         }
 
@@ -330,9 +378,9 @@ macro_rules! impl_vector_comparison {
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(1),
                         4,
-                        BufferArg::from_raw_parts(lhs, 1),
-                        BufferArg::from_raw_parts(rhs, 1),
-                        BufferArg::from_raw_parts(output.clone(), 1),
+                        BufferArg::from_raw_parts(lhs, 4),
+                        BufferArg::from_raw_parts(rhs, 4),
+                        BufferArg::from_raw_parts(output.clone(), 4),
                     )
                 };
 
@@ -401,6 +449,15 @@ macro_rules! testgen_vector {
         fn test_vector_extract_dynamic() {
             let client = TestRuntime::client(&Default::default());
             cubecl_core::runtime_tests::vector::test_vector_extract_dynamic::<
+                TestRuntime,
+                FloatType,
+            >(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_vector_extract_dynamic_shared() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::vector::test_vector_extract_dynamic_shared::<
                 TestRuntime,
                 FloatType,
             >(client);

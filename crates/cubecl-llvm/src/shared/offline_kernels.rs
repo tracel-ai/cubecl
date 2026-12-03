@@ -1,14 +1,16 @@
 //! Real kernels for the offline tests of both GPU targets: compiled from `#[cube]` without a
 //! device, so a test can assert on the instructions a lowering produces.
+#![cfg_attr(not(any(feature = "amdgpu", feature = "nvptx")), allow(dead_code))]
 
 use cubecl_core as cubecl;
-use cubecl_core::ir::{
-    DeviceIdentity, HardwareProperties, MemoryDeviceProperties, features::Features,
-    features::MmaConfig,
-};
+use cubecl_core::ir::{features::MmaConfig, settings::DebugInfo};
 use cubecl_core::prelude::*;
+use cubecl_core::runtime_tests::offline::{self, offline_device_properties};
 #[cfg(feature = "nvptx")]
-use cubecl_core::{ir::types::MatrixShape, prelude::barrier::Barrier};
+use cubecl_core::{
+    ir::types::MatrixShape,
+    prelude::barrier::{Barrier, copy_async},
+};
 use cubecl_runtime::kernel::CubeKernel;
 use half::bf16;
 #[cfg(feature = "nvptx")]
@@ -16,35 +18,7 @@ use half::f16;
 use std::sync::Arc;
 
 pub(crate) fn device_properties(plane_dim: u32) -> Arc<DeviceProperties> {
-    let hardware = HardwareProperties {
-        load_width: 128,
-        vector_register_count: None,
-        plane_size_min: plane_dim,
-        plane_size_max: plane_dim,
-        max_bindings: 32,
-        max_shared_memory_size: 65536,
-        max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
-        max_units_per_cube: 1024,
-        max_cube_dim: (1024, 1024, 1024),
-        num_streaming_multiprocessors: None,
-        num_tensor_cores: None,
-        min_tensor_cores_dim: None,
-        num_cpu_cores: None,
-        last_level_cache_size: None,
-        max_vector_size: VectorSize::MAX,
-        cube_mma_reserved_shared_memory: 0,
-    };
-    Arc::new(DeviceProperties::new(
-        Features::default(),
-        MemoryDeviceProperties::new(u64::MAX, 256),
-        hardware,
-        cubecl_core::profile::TimingMethod::Device,
-        DeviceIdentity {
-            name: "offline".to_string(),
-            fingerprint: "offline".to_string(),
-            physical: None,
-        },
-    ))
+    Arc::new(offline_device_properties(plane_dim))
 }
 
 #[cube(launch)]
@@ -57,6 +31,54 @@ fn scale(input: &[f32], output: &mut [f32]) {
 pub(crate) fn scale_kernel(address_type: AddressType) -> impl CubeKernel {
     let settings = KernelSettings::new(*CubeDim::new_1d(64), ExecutionMode::Checked, address_type);
     scale::Scale::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// [`scale_kernel`] at 32-bit addresses, its input marked as a narrow binding and its output not.
+pub(crate) fn narrow_input_scale_kernel() -> impl CubeKernel {
+    let mut settings = KernelSettings::new(
+        *CubeDim::new_1d(64),
+        ExecutionMode::Checked,
+        AddressType::U32,
+    );
+    settings.narrow_bindings.insert_position(0);
+    scale::Scale::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// A buffer struct: two coordinates and two indices, 16 bytes.
+#[derive(CubeType, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct Observation {
+    x: f32,
+    y: f32,
+    cam: u32,
+    point: u32,
+}
+
+#[cube(launch)]
+fn struct_fields(obs: &[Observation], output: &mut [f32]) {
+    let o = obs[ABSOLUTE_POS];
+    output[ABSOLUTE_POS] = o.x + o.y + f32::cast_from(o.cam + o.point);
+}
+
+pub(crate) fn struct_fields_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(64),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    struct_fields::StructFields::new(
         settings,
         device_properties(32),
         Arc::new(TargetProperties::default()),
@@ -130,6 +152,190 @@ pub(crate) fn keep_largest_kernel(k: usize) -> impl CubeKernel {
     )
 }
 
+/// Scales `n` values of each unit's own, held in a local array, once per input, every loop over
+/// the array unrolled: each index is a constant, so the array is vector registers, all of them
+/// live across the loop over the inputs.
+// Cube code indexes: it has no iterators to lower.
+#[cfg(feature = "amdgpu")]
+#[allow(clippy::needless_range_loop)]
+#[cube(launch)]
+fn scale_held(input: &[f32], output: &mut [f32], #[comptime] n: usize) {
+    let mut held = Array::<f32>::new(n);
+    #[unroll]
+    for i in 0..n {
+        held[i] = input[ABSOLUTE_POS * n + i];
+    }
+    for r in 0..input.len() {
+        let factor = input[r];
+        #[unroll]
+        for i in 0..n {
+            held[i] = held[i] * factor + held[(i + 1) % n];
+        }
+    }
+    #[unroll]
+    for i in 0..n {
+        output[ABSOLUTE_POS * n + i] = held[i];
+    }
+}
+
+#[cfg(feature = "amdgpu")]
+pub(crate) fn scale_held_kernel(n: usize) -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    scale_held::ScaleHeld::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        n,
+    )
+}
+
+/// Copies `n` inputs into a local array, then writes the one each unit's own input picks: an
+/// index known only when the kernel runs, so the array lives in scratch memory.
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn pick_held(input: &[u32], output: &mut [u32], #[comptime] n: usize) {
+    let mut held = Array::<u32>::new(n);
+    #[unroll]
+    for i in 0..n {
+        held[i] = input[i];
+    }
+    let picked = input[ABSOLUTE_POS] as usize % n;
+    output[ABSOLUTE_POS] = held[picked];
+}
+
+#[cfg(feature = "amdgpu")]
+pub(crate) fn pick_held_kernel(n: usize) -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    pick_held::PickHeld::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        n,
+    )
+}
+
+/// [`keep_largest`] repeated by a loop of 256 turns, whose counter indexes nothing.
+// Cube code indexes: it has no iterators to lower.
+#[cfg(feature = "nvptx")]
+#[allow(clippy::needless_range_loop)]
+#[cube(launch)]
+fn keep_largest_rounds(input: &[f32], output: &mut [f32], #[comptime] k: usize) {
+    let mut largest = Array::<f32>::new(k);
+    #[unroll]
+    for i in 0..k {
+        largest[i] = f32::min_value();
+    }
+    for _ in 0..256u32 {
+        for r in 0..input.len() {
+            let mut candidate = input[r];
+            for j in 0..k {
+                let keep = largest[j] > candidate;
+                let displaced = select(keep, candidate, largest[j]);
+                largest[j] = select(keep, largest[j], candidate);
+                candidate = displaced;
+            }
+        }
+    }
+    #[unroll]
+    for i in 0..k {
+        output[i] = largest[i];
+    }
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn keep_largest_rounds_kernel(k: usize) -> impl CubeKernel {
+    keep_largest_rounds::KeepLargestRounds::new(
+        walk_settings(),
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        k,
+    )
+}
+
+#[cfg(feature = "nvptx")]
+fn walk_settings() -> KernelSettings {
+    KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    )
+}
+
+/// A sum carried through a loop of 256 turns around a walk of a local array: the outer loop
+/// carries a value its inner counter does not depend on.
+// Cube code indexes: it has no iterators to lower.
+#[cfg(feature = "nvptx")]
+#[allow(clippy::needless_range_loop)]
+#[cube(launch)]
+fn carried_sum_around_walk(input: &[f32], output: &mut [f32]) {
+    let mut values = Array::<f32>::new(64usize);
+    #[unroll]
+    for i in 0..64usize {
+        values[i] = input[i];
+    }
+    let mut sum = 0.0f32;
+    for _ in 0..256u32 {
+        for j in 0..64usize {
+            sum += values[j];
+        }
+    }
+    output[UNIT_POS as usize] = sum;
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn carried_sum_around_walk_kernel() -> impl CubeKernel {
+    carried_sum_around_walk::CarriedSumAroundWalk::new(
+        walk_settings(),
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// Fills a local array with a counter kept in a variable, so the index is carried from turn to
+/// turn rather than being the loop's own counter.
+#[cfg(feature = "nvptx")]
+#[allow(
+    clippy::explicit_counter_loop,
+    reason = "Exercise a loop-carried counter separate from the loop index"
+)]
+#[cube(launch)]
+fn counted_walk(input: &[f32], output: &mut [f32]) {
+    let mut values = Array::<f32>::new(256usize);
+    let mut count = 0usize;
+    for _ in 0..256u32 {
+        values[count] = input[count];
+        count += 1;
+    }
+    output[UNIT_POS as usize] = values[0usize] + values[255usize];
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn counted_walk_kernel() -> impl CubeKernel {
+    counted_walk::CountedWalk::new(
+        walk_settings(),
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// How a cube waits for its turn on a relay's counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Wait {
@@ -190,12 +396,229 @@ pub(crate) fn relay_kernel(wait: Wait) -> impl CubeKernel {
     )
 }
 
+/// A word read as four `e2m1x2` and cast to eight `f16`, then the eight cast back: what a reader
+/// of a packed fp4 weight does.
+#[cfg(any(feature = "nvptx", feature = "amdgpu"))]
+#[cube(launch)]
+fn fp4_round_trip(words: &[u32], out: &mut [u32]) {
+    let codes = Vector::<cubecl_core::e2m1x2, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
+    let values = Vector::<half::f16, Const<8>>::cast_from(codes);
+    let encoded = Vector::<cubecl_core::e2m1x2, Const<4>>::cast_from(values);
+    out[ABSOLUTE_POS] = u32::reinterpret(encoded);
+}
+
+#[cfg(any(feature = "nvptx", feature = "amdgpu"))]
+pub(crate) fn fp4_round_trip_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    fp4_round_trip::Fp4RoundTrip::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// A word read as four `e4m3` scales and cast to four `f16`: what a reader of an NVFP4 weight's
+/// block scales does.
+#[cube(launch)]
+fn e4m3_decode(words: &[u32], out: &mut [Vector<half::f16, Const<4>>]) {
+    let scales = Vector::<cubecl_core::e4m3, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
+    out[ABSOLUTE_POS] = Vector::cast_from(scales);
+}
+
+pub(crate) fn e4m3_decode_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    e4m3_decode::E4m3Decode::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// Four `f32` cast to `e4m3` and stored as one word: what a stage of probabilities beside `e4m3`
+/// values holds.
+#[cube(launch)]
+fn e4m3_encode(values: &[Vector<f32, Const<4>>], out: &mut [u32]) {
+    let codes = Vector::<cubecl_core::e4m3, Const<4>>::cast_from(values[ABSOLUTE_POS]);
+    out[ABSOLUTE_POS] = u32::reinterpret(codes);
+}
+
+pub(crate) fn e4m3_encode_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    e4m3_encode::E4m3Encode::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// Scales `input` into `output` and counts the units into `tally`, dropping what the count was:
 /// an accumulation no cube waits on.
 #[cube(launch)]
 fn tally(input: &[f32], output: &mut [f32], tally: &[Atomic<u32>]) {
     output[ABSOLUTE_POS] = input[ABSOLUTE_POS] * 2.0;
     tally[0].fetch_add(1u32);
+}
+
+/// [`tally`] counting into a `Peer` buffer, which kernels on other devices reach while it runs.
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn peer_tally(input: &[f32], output: &mut [f32], tally: &Peer<[Atomic<u32>]>) {
+    output[ABSOLUTE_POS] = input[ABSOLUTE_POS] * 2.0;
+    sync_system();
+    tally[0].fetch_add(1u32);
+}
+
+#[cfg(feature = "amdgpu")]
+pub(crate) fn peer_tally_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    peer_tally::PeerTally::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        PeerCompilationArg,
+    )
+}
+
+/// Bytes permuted by selectors only known when it runs.
+#[cube(launch)]
+fn byte_permutes(low: &[u32], high: &[u32], selectors: &[u32], out: &mut [u32]) {
+    let unit = UNIT_POS as usize;
+    out[unit] = byte_permute(low[unit], high[unit], selectors[unit]);
+}
+
+pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    byte_permutes::BytePermutes::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// A store to global memory and one to shared memory ahead of a cube barrier, and a load of each
+/// past it.
+#[cube(launch)]
+fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
+    let mut handed = Shared::<[u32]>::new_slice(64usize);
+    let unit = UNIT_POS as usize;
+    stored[unit] = UNIT_POS;
+    handed[unit] = UNIT_POS;
+    sync_cube();
+    out[unit] = handed[63 - unit] + read[unit];
+}
+
+pub(crate) fn cube_meeting_kernel() -> impl CubeKernel {
+    // Two planes, or the barrier is a plane's own.
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(64),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    cube_meeting::CubeMeeting::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// Plain stores into a peer's `data`, a fence of `order` at `sync`, then a flag store: a hand-off
+/// with no barrier.
+#[cube(launch)]
+fn fence_send(
+    data: &mut Peer<[u32]>,
+    flag: &Peer<[Atomic<u32>]>,
+    #[comptime] order: MemoryOrder,
+    #[comptime] sync: SyncScope,
+) {
+    data[ABSOLUTE_POS] = ABSOLUTE_POS as u32;
+    fence(comptime![order], comptime![sync]);
+    flag[ABSOLUTE_POS].store(1u32);
+}
+
+pub(crate) fn fence_send_kernel(order: MemoryOrder, sync: SyncScope) -> impl CubeKernel {
+    fence_kernel(|settings| {
+        fence_send::FenceSend::new(
+            settings,
+            device_properties(32),
+            Arc::new(TargetProperties::default()),
+            PeerCompilationArg,
+            PeerCompilationArg,
+            order,
+            sync,
+        )
+    })
+}
+
+/// Polls a peer's flag, then fences with `order` at `sync` and reads the data it guards.
+#[cube(launch)]
+fn fence_poll(
+    flag: &Peer<[Atomic<u32>]>,
+    data: &Peer<[u32]>,
+    out: &mut [u32],
+    #[comptime] order: MemoryOrder,
+    #[comptime] sync: SyncScope,
+) {
+    while flag[ABSOLUTE_POS].load() == 0u32 {}
+    fence(comptime![order], comptime![sync]);
+    out[ABSOLUTE_POS] = data[ABSOLUTE_POS];
+}
+
+pub(crate) fn fence_poll_kernel(order: MemoryOrder, sync: SyncScope) -> impl CubeKernel {
+    fence_kernel(|settings| {
+        fence_poll::FencePoll::new(
+            settings,
+            device_properties(32),
+            Arc::new(TargetProperties::default()),
+            PeerCompilationArg,
+            PeerCompilationArg,
+            BufferCompilationArg { inplace: None },
+            order,
+            sync,
+        )
+    })
+}
+
+fn fence_kernel<K: CubeKernel>(build: impl FnOnce(KernelSettings) -> K) -> K {
+    build(KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    ))
 }
 
 pub(crate) fn tally_kernel() -> impl CubeKernel {
@@ -217,6 +640,7 @@ pub(crate) fn tally_kernel() -> impl CubeKernel {
 /// Walks a column in steps of 32 rows, one row per unit: how a matmul reads its weight along
 /// the reduced axis. A cube starts at its position split by a runtime count, so the start of
 /// every address holds a division by a value only known at launch.
+#[cfg(feature = "nvptx")]
 #[cube(launch)]
 fn strided_walk(
     input: &[f32],
@@ -235,6 +659,7 @@ fn strided_walk(
     output[ABSOLUTE_POS] = sum;
 }
 
+#[cfg(feature = "nvptx")]
 pub(crate) fn strided_walk_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(32),
@@ -307,6 +732,16 @@ pub(crate) fn tf32_round_constants_kernel() -> impl CubeKernel {
     )
 }
 
+/// `nested_calls` of `cubecl-core` at `level`: two inlined `#[cube]` functions.
+pub(crate) fn nested_calls_kernel(level: DebugInfo) -> impl CubeKernel {
+    offline::nested_calls_kernel(device_properties(32), level)
+}
+
+/// `nested_calls_with_source` of `cubecl-core`: full debug data with the text of its file.
+pub(crate) fn nested_calls_with_source_kernel() -> impl CubeKernel {
+    offline::nested_calls_with_source_kernel(device_properties(32))
+}
+
 /// `bf16` arithmetic, a comparison, a square root and a plane reduction, which the backend
 /// lowers as native `bfloat`.
 #[cube(launch)]
@@ -336,17 +771,17 @@ pub(crate) fn bf16_math_kernel() -> impl CubeKernel {
     )
 }
 
-/// One tile product of `I` operands accumulating in `A`.
+/// One tile product of `A` by `B` accumulating in `CD`.
 #[cube(launch)]
-fn tile_product<I: Float, A: Float>(
-    lhs: &[I],
-    rhs: &[I],
-    out: &mut [A],
+fn tile_product<A: Scalar, B: Scalar, CD: Numeric>(
+    lhs: &[A],
+    rhs: &[B],
+    out: &mut [CD],
     #[comptime] m: usize,
     #[comptime] n: usize,
     #[comptime] k: usize,
 ) {
-    let a = cmma::Matrix::<I>::from_slice(
+    let a = cmma::Matrix::<A>::from_slice(
         cmma::MatrixIdent::A,
         m,
         n,
@@ -355,7 +790,7 @@ fn tile_product<I: Float, A: Float>(
         lhs,
         k as u32,
     );
-    let b = cmma::Matrix::<I>::from_slice(
+    let b = cmma::Matrix::<B>::from_slice(
         cmma::MatrixIdent::B,
         m,
         n,
@@ -364,40 +799,600 @@ fn tile_product<I: Float, A: Float>(
         rhs,
         k as u32,
     );
-    let c = cmma::Matrix::<A>::from_value(
+    let c = cmma::Matrix::<CD>::from_value(
         cmma::MatrixIdent::Accumulator,
         m,
         n,
         k,
         cmma::MatrixLayout::Undefined,
-        A::from_int(0),
+        CD::from_int(0),
     );
     cmma::execute(&a, &b, &c, &c);
     cmma::store(out, &c, n as u32, cmma::MatrixLayout::RowMajor);
 }
 
-/// One `(m, n, k)` tile product of `I` operands accumulating in `A`.
-pub(crate) fn tile_product_kernel<
-    I: Float + cubecl_core::CubeElement,
-    A: Float + cubecl_core::CubeElement,
->(
-    (m, n, k): (usize, usize, usize),
+/// The side of the square tile [`fragment_registers`] multiplies, and its depth.
+const FRAGMENT_TILE: usize = 16;
+
+/// One `16 × 16 × 16` `f16` product summed in `CD`, whose sum each lane copies out of its
+/// fragment into its registers and writes out, its `cells` registers one after another.
+///
+/// - `lhs`: the `A` tile, row-major, `FRAGMENT_TILE` values a row.
+/// - `rhs`: the `B` tile, column-major, `FRAGMENT_TILE` values a column.
+/// - `out`: the lanes' registers, lane after lane, `cells` to a lane.
+#[cube(launch)]
+fn fragment_registers<CD: Numeric>(
+    lhs: &[half::f16],
+    rhs: &[half::f16],
+    out: &mut [CD],
+    #[comptime] cells: usize,
+) {
+    let a = cmma::Matrix::<half::f16>::from_slice(
+        cmma::MatrixIdent::A,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        cmma::MatrixLayout::RowMajor,
+        lhs,
+        FRAGMENT_TILE as u32,
+    );
+    let b = cmma::Matrix::<half::f16>::from_slice(
+        cmma::MatrixIdent::B,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        cmma::MatrixLayout::ColMajor,
+        rhs,
+        FRAGMENT_TILE as u32,
+    );
+    let c = cmma::Matrix::<CD>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        cmma::MatrixLayout::Undefined,
+        CD::from_int(0),
+    );
+    cmma::execute(&a, &b, &c, &c);
+    let registers = c.to_registers::<Const<1>>();
+    let first = UNIT_POS_PLANE as usize * cells;
+    #[unroll]
+    for i in 0..cells {
+        out[first + i] = registers[i].extract(0usize);
+    }
+}
+
+/// [`fragment_registers`] for one plane of `plane_dim` units, under `target`.
+pub fn fragment_registers_kernel<CD: Numeric + cubecl_core::CubeElement>(
+    target: TargetProperties,
+    plane_dim: u32,
 ) -> impl CubeKernel {
     let settings = KernelSettings::new(
-        *CubeDim::new_1d(32),
+        *CubeDim::new_1d(plane_dim),
         ExecutionMode::Unchecked,
         AddressType::U32,
     );
-    let mut props = (*device_properties(32)).clone();
+    let mut props = (*device_properties(plane_dim)).clone();
+    let half = half::f16::cube_type();
     props.features.matmul.cmma.insert(MmaConfig {
-        a_type: I::cube_type(),
-        b_type: I::cube_type(),
-        cd_type: A::cube_type(),
+        a_type: half,
+        b_type: half,
+        cd_type: CD::cube_type(),
+        m: FRAGMENT_TILE as u32,
+        n: FRAGMENT_TILE as u32,
+        k: FRAGMENT_TILE as u32,
+    });
+    let cells = FRAGMENT_TILE * FRAGMENT_TILE / plane_dim as usize;
+    fragment_registers::FragmentRegisters::<CD>::new(
+        settings,
+        Arc::new(props),
+        Arc::new(target),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        cells,
+    )
+}
+
+/// One `16 × 16 × 16` `f16` product summed in `f32`, its sum written row-major out of the
+/// registers its lanes hold it in, four cells a line: the code cubecl-tile's register drain emits
+/// into a destination bound four values a line. Where `holders` is 4, as on RDNA3 and CDNA, whose
+/// lanes each hold a column, each group of four lanes first transposes its blocks of four cells
+/// by a butterfly of plane shuffles; where it is 1, as on RDNA4, a lane holds its lines as they
+/// lie.
+///
+/// - `lhs`: the `A` tile, row-major, `FRAGMENT_TILE` values a row.
+/// - `rhs`: the `B` tile, column-major, `FRAGMENT_TILE` values a column.
+/// - `out`: the sum, row-major, four values a line.
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn register_lines(
+    lhs: &[half::f16],
+    rhs: &[half::f16],
+    out: &mut [Vector<f32, Const<4>>],
+    #[comptime] holders: usize,
+) {
+    let a = cmma::Matrix::<half::f16>::from_slice(
+        cmma::MatrixIdent::A,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        cmma::MatrixLayout::RowMajor,
+        lhs,
+        FRAGMENT_TILE as u32,
+    );
+    let b = cmma::Matrix::<half::f16>::from_slice(
+        cmma::MatrixIdent::B,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        cmma::MatrixLayout::ColMajor,
+        rhs,
+        FRAGMENT_TILE as u32,
+    );
+    let c = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        FRAGMENT_TILE,
+        cmma::MatrixLayout::Undefined,
+        0.0,
+    );
+    cmma::execute(&a, &b, &c, &c);
+    let def =
+        cmma::MmaDefinition::<f32, f32, f32>::new(FRAGMENT_TILE, FRAGMENT_TILE, FRAGMENT_TILE);
+    let size!(NC) = def.vector_size(cmma::MatrixIdent::Accumulator);
+    let run = def.vector_size(cmma::MatrixIdent::Accumulator);
+    let elems = def.elems_per_lane(cmma::MatrixIdent::Accumulator);
+    let registers = c.to_registers::<NC>();
+    let mut cells = Array::<f32>::new(elems);
+    #[unroll]
+    for i in 0..comptime!(elems / run) {
+        #[unroll]
+        for e in 0..run {
+            cells[i * run + e] = registers[i].extract(e);
+        }
+    }
+    #[unroll]
+    for bit in 0..comptime!(holders.trailing_zeros() as usize) {
+        let mask = 1usize << bit;
+        let upper = (UNIT_POS_PLANE / comptime!(mask as u32)) % 2 == 1;
+        #[unroll]
+        for pair in 0..comptime!(elems / 2) {
+            let low = (pair / mask) * 2 * mask + pair % mask;
+            let high = low + mask;
+            let sent = select(upper, cells[low], cells[high]);
+            let got = plane_shuffle_xor(sent, comptime!(mask as u32));
+            cells[low] = select(upper, got, cells[low]);
+            cells[high] = select(upper, cells[high], got);
+        }
+    }
+    let first_holder = UNIT_POS_PLANE / comptime!(holders as u32) * comptime!(holders as u32);
+    let place = UNIT_POS_PLANE % comptime!(holders as u32);
+    #[unroll]
+    for line in 0..comptime!(elems / 4) {
+        let (row, col) = def.position_of_nth(
+            first_holder,
+            (line * 4) as u32 + place,
+            cmma::MatrixIdent::Accumulator,
+        );
+        let mut value = Vector::<f32, Const<4>>::empty();
+        #[unroll]
+        for e in 0..4usize {
+            value.insert(e, cells[line * 4 + e]);
+        }
+        out[(row * comptime!((FRAGMENT_TILE / 4) as u32) + col / 4) as usize] = value;
+    }
+}
+
+/// [`register_lines`] for one plane of `arch`, under `target`.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn register_lines_kernel(
+    arch: &cubecl_core::ir::amd::GfxArch,
+    target: TargetProperties,
+) -> impl CubeKernel {
+    let plane_dim = arch
+        .plane_dim()
+        .expect("the architecture should have a known plane width");
+    let core = arch
+        .matrix_core()
+        .expect("the architecture should have matrix instructions");
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(plane_dim),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let mut props = (*device_properties(plane_dim)).clone();
+    let half = half::f16::cube_type();
+    props.features.matmul.cmma.insert(MmaConfig {
+        a_type: half,
+        b_type: half,
+        cd_type: f32::cube_type(),
+        m: FRAGMENT_TILE as u32,
+        n: FRAGMENT_TILE as u32,
+        k: FRAGMENT_TILE as u32,
+    });
+    let holders = match core.lane_names_row(cmma::MatrixIdent::Accumulator) {
+        true => 1,
+        false => 4,
+    };
+    register_lines::RegisterLines::new(
+        settings,
+        Arc::new(props),
+        Arc::new(target),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        holders,
+    )
+}
+
+/// Values of `k` between one column of the `B` stage of [`transposed_stage_product`] and the
+/// next: sixteen of `k` and one 16-byte chunk of padding, so each column starts on its own chunk.
+#[cfg(feature = "amdgpu")]
+const TRANSPOSED_STAGE_PITCH: usize = 24;
+
+/// One `16 × 16 × 16` `f16` product summed in `f32`, its `B` stored row-major `[k, n]` in 8-wide
+/// lines and staged with each column's `k` contiguous: each of the first eight units reads a block
+/// of four rows of one line, transposes it in registers and stores each of its eight columns as
+/// one 8-byte line of `k`, then the plane loads `B` column-major from the stage. The fill a stage
+/// laid along its run takes in cubecl-tile.
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn transposed_stage_product(
+    lhs: &[half::f16],
+    rhs: &[Vector<half::f16, Const<8>>],
+    out: &mut [f32],
+) {
+    let mut stage = Shared::<[half::f16]>::new_aligned_slice(16 * TRANSPOSED_STAGE_PITCH, 16usize);
+    let unit = UNIT_POS as usize;
+    if unit < 8 {
+        let k0 = (unit % 4) * 4;
+        let chunk = unit / 4;
+        let mut rows = Array::<Vector<half::f16, Const<8>>>::new(4usize);
+        #[unroll]
+        for r in 0..4usize {
+            rows[r] = rhs[(k0 + r) * 2 + chunk];
+        }
+        let lines = stage.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+        #[unroll]
+        for v in 0..8usize {
+            let mut column = Vector::<half::f16, Const<4>>::empty();
+            #[unroll]
+            for r in 0..4usize {
+                column.insert(r, rows[r].extract(v));
+            }
+            lines[((chunk * 8 + v) * TRANSPOSED_STAGE_PITCH + k0) / 4] = column;
+        }
+    }
+    sync_cube();
+    let a = cmma::Matrix::<half::f16>::from_slice(
+        cmma::MatrixIdent::A,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::RowMajor,
+        lhs,
+        16u32,
+    );
+    let b = cmma::Matrix::<half::f16>::from_slice(
+        cmma::MatrixIdent::B,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::ColMajor,
+        &stage,
+        TRANSPOSED_STAGE_PITCH as u32,
+    );
+    let c = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::Undefined,
+        0.0,
+    );
+    cmma::execute(&a, &b, &c, &c);
+    cmma::store(out, &c, 16u32, cmma::MatrixLayout::RowMajor);
+}
+
+/// [`transposed_stage_product`] for one plane of `arch`.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn transposed_stage_product_kernel(
+    arch: &cubecl_core::ir::amd::GfxArch,
+) -> impl CubeKernel {
+    let plane_dim = arch
+        .plane_dim()
+        .expect("the architecture has a known plane width");
+    let core = arch
+        .matrix_core()
+        .expect("the architecture has matrix instructions");
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(plane_dim),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let mut props = (*device_properties(plane_dim)).clone();
+    let half = half::f16::cube_type();
+    props.features.matmul.cmma.insert(MmaConfig {
+        a_type: half,
+        b_type: half,
+        cd_type: f32::cube_type(),
+        m: 16,
+        n: 16,
+        k: 16,
+    });
+    let target = TargetProperties {
+        mma: core.mma_properties(),
+    };
+    transposed_stage_product::TransposedStageProduct::new(
+        settings,
+        Arc::new(props),
+        Arc::new(target),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// Each lane of the plane loads the elements of role `ident` it holds of `def`'s tile into
+/// `registers`, from `source`, where a row is `row_stride` elements after the one before it and
+/// a column `col_stride`.
+#[cfg(feature = "amdgpu")]
+#[cube]
+fn plane_load_manual_registers<A: Scalar, B: Scalar, CD: Scalar, E: Scalar, N: Size>(
+    def: &cmma::MmaDefinition<A, B, CD>,
+    source: &[E],
+    row_stride: u32,
+    col_stride: u32,
+    registers: &mut Array<Vector<E, N>>,
+    #[comptime] ident: cmma::MatrixIdent,
+) {
+    let lane = UNIT_POS_PLANE;
+    let size = def.vector_size(ident);
+    let elems = def.elems_per_lane(ident);
+    let count = comptime!(elems / size);
+    #[unroll]
+    for i in 0..count {
+        let mut reg = Vector::empty();
+        #[unroll]
+        for j in 0..size {
+            let (row, col) = def.position_of_nth(lane, (i * size + j) as u32, ident);
+            reg.insert(j, source[(row * row_stride + col * col_stride) as usize]);
+        }
+        registers[i] = reg;
+    }
+}
+
+/// Each lane of the plane stores the sums it holds of `registers` into `destination`, where a
+/// row is `row_stride` elements after the one before it and a column `col_stride`.
+#[cfg(feature = "amdgpu")]
+#[cube]
+fn plane_store_manual_sums<A: Scalar, B: Scalar, CD: Scalar, N: Size>(
+    def: &cmma::MmaDefinition<A, B, CD>,
+    registers: &Array<Vector<CD, N>>,
+    destination: &mut [CD],
+    row_stride: u32,
+    col_stride: u32,
+) {
+    let lane = UNIT_POS_PLANE;
+    let size = def.vector_size(cmma::MatrixIdent::Accumulator);
+    let elems = def.elems_per_lane(cmma::MatrixIdent::Accumulator);
+    let count = comptime!(elems / size);
+    #[unroll]
+    for i in 0..count {
+        let reg = registers[i];
+        #[unroll]
+        for j in 0..size {
+            let nth = (i * size + j) as u32;
+            let (row, col) = def.position_of_nth(lane, nth, cmma::MatrixIdent::Accumulator);
+            destination[(row * row_stride + col * col_stride) as usize] = reg.extract(j);
+        }
+    }
+}
+
+/// Each lane of the plane zeroes the sums it holds.
+#[cfg(feature = "amdgpu")]
+#[cube]
+fn plane_zero_manual_sums<CD: Numeric, N: Size>(registers: &mut Array<Vector<CD, N>>) {
+    #[unroll]
+    for i in 0..registers.len() {
+        registers[i] = Vector::new(CD::from_int(0));
+    }
+}
+
+/// One tile product by one plane through the manual MMA API: the lanes load their registers of
+/// `A` and `B` at the positions the target names, multiply them into a zero accumulator, and
+/// store their sums into `out`, each operand addressed through its strides between rows and
+/// between columns.
+///
+/// Per plane, it reads the `m × k` elements of `A` and the `k × n` of `B`, and writes the
+/// `m × n` of `out`.
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn manual_product<A: Scalar, B: Scalar, CD: Numeric>(
+    lhs: &[A],
+    rhs: &[B],
+    out: &mut [CD],
+    a_rows: u32,
+    a_cols: u32,
+    b_rows: u32,
+    b_cols: u32,
+    out_rows: u32,
+    out_cols: u32,
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] k: usize,
+) {
+    let def = cmma::MmaDefinition::<A, B, CD>::new(m, n, k);
+    let size!(NA) = def.vector_size(cmma::MatrixIdent::A);
+    let size!(NB) = def.vector_size(cmma::MatrixIdent::B);
+    let size!(NC) = def.vector_size(cmma::MatrixIdent::Accumulator);
+    let mut registers_a = Array::<Vector<A, NA>>::new(def.vectors_per_lane(cmma::MatrixIdent::A));
+    let mut registers_b = Array::<Vector<B, NB>>::new(def.vectors_per_lane(cmma::MatrixIdent::B));
+    let mut registers_c =
+        Array::<Vector<CD, NC>>::new(def.vectors_per_lane(cmma::MatrixIdent::Accumulator));
+
+    plane_load_manual_registers(
+        &def,
+        lhs,
+        a_rows,
+        a_cols,
+        &mut registers_a,
+        cmma::MatrixIdent::A,
+    );
+    plane_load_manual_registers(
+        &def,
+        rhs,
+        b_rows,
+        b_cols,
+        &mut registers_b,
+        cmma::MatrixIdent::B,
+    );
+    plane_zero_manual_sums(&mut registers_c);
+    let registers_d = def.execute(&registers_a, &registers_b, &registers_c);
+    plane_store_manual_sums(&def, &registers_d, out, out_rows, out_cols);
+}
+
+/// The manual MMA register layout every backend gives CDNA, the one the HIP runtime hands its
+/// devices.
+#[cfg(feature = "amdgpu")]
+fn cdna_target_properties() -> TargetProperties {
+    use cubecl_core::ir::amd::{AmdMatrixCore, AmdMfma};
+    TargetProperties {
+        mma: AmdMatrixCore::Mfma(AmdMfma::Cdna3).mma_properties(),
+    }
+}
+
+/// The runtime tests' quantized tile product of `config` on CDNA: a cube of one 64-lane plane,
+/// on a device offering it.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn cdna_quantized_product_kernel<
+    A: Scalar + cubecl_core::CubeElement,
+    B: Scalar + cubecl_core::CubeElement,
+    S: Scalar + cubecl_core::CubeElement,
+>(
+    config: cubecl_core::ir::features::QuantizedMmaConfig,
+) -> impl CubeKernel {
+    use cubecl_core::runtime_tests::cmma::kernel_quantized_mma;
+    const PLANE_DIM: u32 = 64;
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(PLANE_DIM),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let mut props = (*device_properties(PLANE_DIM)).clone();
+    props.features.matmul.quantized_mma.insert(config);
+    let buffer = || BufferCompilationArg { inplace: None };
+    kernel_quantized_mma::KernelQuantizedMma::<A, B, S>::new(
+        settings,
+        Arc::new(props),
+        Arc::new(cdna_target_properties()),
+        buffer(),
+        buffer(),
+        buffer(),
+        buffer(),
+        buffer(),
+        buffer(),
+        // The six strides are runtime scalars.
+        (),
+        (),
+        (),
+        (),
+        (),
+        (),
+        config,
+    )
+}
+
+/// One `(m, n, k)` manual tile product on `core`: a cube of one plane of its wavefront's width,
+/// with the manual MMA register layout the HIP runtime hands its devices.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn manual_product_kernel<
+    A: Scalar + cubecl_core::CubeElement,
+    B: Scalar + cubecl_core::CubeElement,
+    CD: Numeric + cubecl_core::CubeElement,
+>(
+    core: cubecl_core::ir::amd::AmdMatrixCore,
+    (m, n, k): (usize, usize, usize),
+) -> impl CubeKernel {
+    use cubecl_core::ir::amd::AmdMatrixCore;
+    let plane_dim = match core {
+        AmdMatrixCore::Wmma(_) => 32,
+        AmdMatrixCore::Mfma(_) => 64,
+    };
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(plane_dim),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let mut props = (*device_properties(plane_dim)).clone();
+    props.features.matmul.mma.insert(MmaConfig {
+        a_type: A::cube_type(),
+        b_type: B::cube_type(),
+        cd_type: CD::cube_type(),
         m: m as u32,
         n: n as u32,
         k: k as u32,
     });
-    tile_product::TileProduct::<I, A>::new(
+    manual_product::ManualProduct::<A, B, CD>::new(
+        settings,
+        Arc::new(props),
+        Arc::new(TargetProperties {
+            mma: core.mma_properties(),
+        }),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        // The six strides are runtime scalars.
+        (),
+        (),
+        (),
+        (),
+        (),
+        (),
+        m,
+        n,
+        k,
+    )
+}
+
+/// One `(m, n, k)` tile product of `A` by `B` accumulating in `CD`.
+pub(crate) fn tile_product_kernel<
+    A: Scalar + cubecl_core::CubeElement,
+    B: Scalar + cubecl_core::CubeElement,
+    CD: Numeric + cubecl_core::CubeElement,
+>(
+    shape: (usize, usize, usize),
+) -> impl CubeKernel {
+    const PLANE_DIM: u32 = 32;
+    tile_product_in_plane::<A, B, CD>(shape, PLANE_DIM)
+}
+
+/// [`tile_product_kernel`] for one plane of `plane_dim` units, which is a whole cube.
+pub(crate) fn tile_product_in_plane<
+    A: Scalar + cubecl_core::CubeElement,
+    B: Scalar + cubecl_core::CubeElement,
+    CD: Numeric + cubecl_core::CubeElement,
+>(
+    (m, n, k): (usize, usize, usize),
+    plane_dim: u32,
+) -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(plane_dim),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let mut props = (*device_properties(plane_dim)).clone();
+    props.features.matmul.cmma.insert(MmaConfig {
+        a_type: A::cube_type(),
+        b_type: B::cube_type(),
+        cd_type: CD::cube_type(),
+        m: m as u32,
+        n: n as u32,
+        k: k as u32,
+    });
+    tile_product::TileProduct::<A, B, CD>::new(
         settings,
         Arc::new(props),
         Arc::new(TargetProperties::default()),
@@ -412,7 +1407,7 @@ pub(crate) fn tile_product_kernel<
 
 #[cfg(feature = "nvptx")]
 #[cube(launch)]
-fn warpgroup_product<I: Numeric, A: Numeric>(
+fn plane_group_product<I: Numeric, A: Numeric>(
     lhs: &[I],
     rhs: &[I],
     out: &mut [A],
@@ -471,7 +1466,7 @@ fn warpgroup_product<I: Numeric, A: Numeric>(
 /// unroll: each iteration waits for the previous stage's group, while its own runs on.
 #[cfg(feature = "nvptx")]
 #[cube(launch)]
-fn warpgroup_pipeline(input: &[f16], out: &mut [f32], stages: u32) {
+fn plane_group_pipeline(input: &[f16], out: &mut [f32], stages: u32) {
     let layout = comptime![wgmma::WgmmaTileLayout {
         major: wgmma::Major::K,
         swizzle: wgmma::Swizzle::B128,
@@ -506,7 +1501,7 @@ fn warpgroup_pipeline(input: &[f16], out: &mut [f32], stages: u32) {
 }
 
 #[cfg(feature = "nvptx")]
-pub(crate) fn warpgroup_pipeline_kernel() -> impl CubeKernel {
+pub(crate) fn plane_group_pipeline_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(128),
         ExecutionMode::Unchecked,
@@ -518,7 +1513,7 @@ pub(crate) fn warpgroup_pipeline_kernel() -> impl CubeKernel {
             .iter()
             .copied(),
     );
-    warpgroup_pipeline::WarpgroupPipeline::new(
+    plane_group_pipeline::PlaneGroupPipeline::new(
         settings,
         Arc::new(props),
         Arc::new(TargetProperties::default()),
@@ -531,7 +1526,7 @@ pub(crate) fn warpgroup_pipeline_kernel() -> impl CubeKernel {
 /// A `64 x 16` MMA whose `B` tile holds only 8 rows.
 #[cfg(feature = "nvptx")]
 #[cube(launch)]
-fn warpgroup_short_tile(out: &mut [f32]) {
+fn plane_group_short_tile(out: &mut [f32]) {
     let a_layout = comptime![wgmma::WgmmaTileLayout {
         major: wgmma::Major::K,
         swizzle: wgmma::Swizzle::None,
@@ -552,7 +1547,7 @@ fn warpgroup_short_tile(out: &mut [f32]) {
 }
 
 #[cfg(feature = "nvptx")]
-pub(crate) fn warpgroup_short_tile_kernel() -> impl CubeKernel {
+pub(crate) fn plane_group_short_tile_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(128),
         ExecutionMode::Unchecked,
@@ -564,7 +1559,7 @@ pub(crate) fn warpgroup_short_tile_kernel() -> impl CubeKernel {
             .iter()
             .copied(),
     );
-    warpgroup_short_tile::WarpgroupShortTile::new(
+    plane_group_short_tile::PlaneGroupShortTile::new(
         settings,
         Arc::new(props),
         Arc::new(TargetProperties::default()),
@@ -572,7 +1567,7 @@ pub(crate) fn warpgroup_short_tile_kernel() -> impl CubeKernel {
     )
 }
 
-/// Where [`warpgroup_product`] reads `A` from.
+/// Where [`plane_group_product`] reads `A` from.
 #[cfg(feature = "nvptx")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ProductA {
@@ -580,9 +1575,9 @@ pub(crate) enum ProductA {
     Registers,
 }
 
-/// One warpgroup MMA of `I` operands accumulating in `A`, `64 x n x k`.
+/// One plane group MMA of `I` operands accumulating in `A`, `64 x n x k`.
 #[cfg(feature = "nvptx")]
-pub(crate) fn warpgroup_product_kernel<
+pub(crate) fn plane_group_product_kernel<
     I: Numeric + cubecl_core::CubeElement,
     A: Numeric + cubecl_core::CubeElement,
 >(
@@ -611,7 +1606,7 @@ pub(crate) fn warpgroup_product_kernel<
             n_max: n as u32,
             k: k as u32,
         });
-    warpgroup_product::WarpgroupProduct::<I, A>::new(
+    plane_group_product::PlaneGroupProduct::<I, A>::new(
         settings,
         Arc::new(props),
         Arc::new(TargetProperties::default()),
@@ -666,6 +1661,41 @@ fn tma_tile_load(input: &TensorMap<f32, Tiled>, output: &mut [f32]) {
 #[cfg(feature = "nvptx")]
 pub(crate) fn tma_tile_load_kernel() -> impl CubeKernel {
     tma_tile_load::TmaTileLoad::new(
+        tma_settings(),
+        tma_properties(),
+        Arc::new(TargetProperties::default()),
+        (),
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// Tiles loaded by TMA lap after lap, a constant number of laps, one a lap into one stage, each
+/// summed into the output: the walk of a pipeline's filling plane.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn tma_tile_laps(input: &TensorMap<f32, Tiled>, output: &mut [f32]) {
+    let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    sync_async_proxy_shared();
+    let mut stage = Shared::<[f32]>::new_aligned_slice(32usize * 16, 128usize);
+    let mut sum = 0.0f32;
+
+    for lap in 0..8u32 {
+        let expected = select(UNIT_POS == 0, 32u32 * 16 * 4, 0);
+        if UNIT_POS == 0 {
+            barrier.tma_load_2d(input, stage.as_mut_slice(), 0, (lap * 16) as i32);
+        }
+        let token = barrier.arrive_and_expect_tx(1, expected);
+        barrier.wait(token);
+        sum += stage[UNIT_POS as usize];
+        sync_cube();
+    }
+
+    output[UNIT_POS as usize] = sum;
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn tma_tile_laps_kernel() -> impl CubeKernel {
+    tma_tile_laps::TmaTileLaps::new(
         tma_settings(),
         tma_properties(),
         Arc::new(TargetProperties::default()),
@@ -764,6 +1794,183 @@ pub(crate) fn barrier_copies_kernel() -> impl CubeKernel {
     )
 }
 
+/// A unit's `copy_async` of a 16-byte vector, committed on a cube barrier.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn unit_async_copy(input: &[Vector<f32, Const<4>>], output: &mut [Vector<f32, Const<4>>]) {
+    let mut stage = Shared::<[Vector<f32, Const<4>>]>::new_aligned_slice(32usize, 16usize);
+    let unit = UNIT_POS as usize;
+
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    sync_cube();
+    copy_async(&input[unit..unit + 1], &mut stage[unit..unit + 1], 4u32);
+    landed.commit_copy_async();
+    landed.arrive_and_wait();
+
+    output[unit] = stage[31 - unit];
+}
+
+/// A cube barrier ended and another initialized in its place, as a ring built in a loop does.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn barrier_ended_then_reused(output: &mut [u32]) {
+    let first = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    first.arrive_and_wait();
+    sync_cube();
+    if UNIT_POS == 0 {
+        first.invalidate();
+    }
+    let second = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    second.arrive_and_wait();
+    output[UNIT_POS as usize] = UNIT_POS;
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn barrier_ended_then_reused_kernel() -> impl CubeKernel {
+    barrier_ended_then_reused::BarrierEndedThenReused::new(
+        KernelSettings::new(
+            *CubeDim::new_1d(32),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ),
+        tma_properties(),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn unit_async_copy_kernel() -> impl CubeKernel {
+    unit_async_copy::UnitAsyncCopy::new(
+        KernelSettings::new(
+            *CubeDim::new_1d(32),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ),
+        tma_properties(),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// A manual `mma` of a 16-bit A by an `f32` B, a pairing no instruction takes.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn mismatched_mma(output: &mut [f32]) {
+    let def = cmma::MmaDefinition::<f16, f32, f32>::new(16usize, 8usize, 16usize);
+    let mut registers_a = Array::<Vector<f16, Const<2>>>::new(4usize);
+    let mut registers_b = Array::<Vector<f32, Const<1>>>::new(4usize);
+    let mut registers_c = Array::<Vector<f32, Const<2>>>::new(2usize);
+    #[unroll]
+    for i in 0..4usize {
+        registers_a[i] = Vector::new(f16::from_int(1));
+        registers_b[i] = Vector::new(1.0);
+    }
+    #[unroll]
+    for i in 0..2usize {
+        registers_c[i] = Vector::new(0.0);
+    }
+    let registers_d = def.execute(&registers_a, &registers_b, &registers_c);
+    output[UNIT_POS as usize] = registers_d[0].extract(0usize);
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn mismatched_mma_kernel() -> impl CubeKernel {
+    mismatched_mma::MismatchedMma::new(
+        KernelSettings::new(
+            *CubeDim::new_1d(32),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ),
+        tma_properties(),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// A manual FP8 `mma` of `m16n8k32`: an `e4m3` A by an `e4m3` B into `f32`, four codes to each
+/// of A's four registers and B's two, read from `a` and `b`.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn fp8_mma(
+    a: &[Vector<cubecl_core::e4m3, Const<4>>],
+    b: &[Vector<cubecl_core::e4m3, Const<4>>],
+    output: &mut [f32],
+) {
+    let def = cmma::MmaDefinition::<cubecl_core::e4m3, cubecl_core::e4m3, f32>::new(
+        16usize, 8usize, 32usize,
+    );
+    let mut registers_a = Array::<Vector<cubecl_core::e4m3, Const<4>>>::new(4usize);
+    let mut registers_b = Array::<Vector<cubecl_core::e4m3, Const<4>>>::new(2usize);
+    let mut registers_c = Array::<Vector<f32, Const<2>>>::new(2usize);
+    #[unroll]
+    for i in 0..4usize {
+        registers_a[i] = a[i];
+    }
+    #[unroll]
+    for i in 0..2usize {
+        registers_b[i] = b[i];
+        registers_c[i] = Vector::new(0.0);
+    }
+    let registers_d = def.execute(&registers_a, &registers_b, &registers_c);
+    output[UNIT_POS as usize] = registers_d[0].extract(0usize);
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn fp8_mma_kernel() -> impl CubeKernel {
+    fp8_mma::Fp8Mma::new(
+        KernelSettings::new(
+            *CubeDim::new_1d(32),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ),
+        tma_properties(),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+/// A manual `f16` `mma` repeated by a loop of 256 turns, whose registers sit in local arrays
+/// at constant indices.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn mma_rounds(output: &mut [f32]) {
+    let def = cmma::MmaDefinition::<f16, f16, f32>::new(16usize, 8usize, 16usize);
+    let mut registers_a = Array::<Vector<f16, Const<2>>>::new(4usize);
+    let mut registers_b = Array::<Vector<f16, Const<2>>>::new(2usize);
+    let mut registers_c = Array::<Vector<f32, Const<2>>>::new(2usize);
+    #[unroll]
+    for i in 0..4usize {
+        registers_a[i] = Vector::new(f16::from_int(1));
+    }
+    #[unroll]
+    for i in 0..2usize {
+        registers_b[i] = Vector::new(f16::from_int(1));
+        registers_c[i] = Vector::new(0.0);
+    }
+    for _ in 0..256u32 {
+        let registers_d = def.execute(&registers_a, &registers_b, &registers_c);
+        #[unroll]
+        for i in 0..2usize {
+            registers_c[i] = registers_d[i];
+        }
+    }
+    output[UNIT_POS as usize] = registers_c[0usize].extract(0usize);
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn mma_rounds_kernel() -> impl CubeKernel {
+    mma_rounds::MmaRounds::new(
+        walk_settings(),
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// How a kernel of [`group_waits`] commits and waits.
 #[cfg(feature = "nvptx")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -776,7 +1983,7 @@ pub(crate) enum WaitCase {
     TwoStoresPerIteration,
     /// The stores between a wait and the token it waits on are in a loop that may not run.
     MaybeEmptyInnerLoop,
-    /// A warpgroup MMA group committed after the store, which the store's wait doesn't count.
+    /// A plane group MMA group committed after the store, which the store's wait doesn't count.
     OtherKind,
     /// A store whose completion nothing waits on.
     Dropped,
@@ -792,7 +1999,7 @@ pub(crate) enum WaitCase {
 fn group_waits(output: &mut TensorMap<f32, Tiled>, count: u32, #[comptime] case: WaitCase) {
     let stage = Shared::<[f32]>::new_aligned_slice(32usize * 16, 128usize);
     let tile = stage.as_slice();
-    match comptime![case] {
+    match case {
         WaitCase::OneBranchStores => {
             let first = tma_store_2d(tile, output, 0, 0);
             if count > 1 {

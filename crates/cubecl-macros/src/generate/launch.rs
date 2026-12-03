@@ -23,6 +23,7 @@ impl ToTokens for Launch {
         let aliases = self.create_type_alias();
         let dummy = self.create_dummy_kernel();
         let kernel = self.kernel_definition();
+        let harness = self.harness();
         let mut func = self.func.clone();
         func.sig.name = format_ident!("expand");
         let func = func.to_tokens_mut();
@@ -40,6 +41,7 @@ impl ToTokens for Launch {
                 #launch
                 #launch_unchecked
                 #dummy
+                #harness
             }
         };
 
@@ -65,6 +67,7 @@ impl Launch {
                 self.func.sig.name
             );
             let generics = &self.launch_generics;
+            let where_clause = &generics.where_clause;
             let args = self.launch_args();
             let body = self.launch_body(ExecutionMode::Checked);
 
@@ -82,7 +85,7 @@ impl Launch {
                     __cube_dim: #cube_dim,
                     #address_type
                     #(#args),*
-                ) {
+                ) #where_clause {
                     #body
                     launcher.launch(__cube_count, __kernel, __client)
                 }
@@ -109,6 +112,7 @@ impl Launch {
                 self.func.sig.name
             );
             let generics = &self.kernel_generics;
+            let where_clause = &generics.where_clause;
             let args = self.launch_args();
             let body = self.launch_body(ExecutionMode::Unchecked);
 
@@ -126,7 +130,7 @@ impl Launch {
                     __cube_dim: #cube_dim,
                     #address_type
                     #(#args),*
-                ) {
+                ) #where_clause {
                     #body
                     launcher.launch(__cube_count, __kernel, __client)
                 }
@@ -142,7 +146,8 @@ impl Launch {
         let kernel_generics = kernel_generics.split_for_impl();
         let kernel_generics = kernel_generics.1.as_turbofish();
         let comptime_args = self.comptime_params().map(|it| &it.name);
-        let (setup, args) = self.launcher_setup(execution_mode, quote![__client.properties()]);
+        let (setup, args) =
+            self.launcher_setup(execution_mode, quote![__client.properties_shared()]);
 
         quote! {
             #setup
@@ -158,7 +163,7 @@ impl Launch {
     /// The statements every launch-shaped function opens with: `__settings`,
     /// a `launcher` whose scope has the generic types registered, and one
     /// `comp_arg_*` local per runtime argument. `device_properties` is the
-    /// `&DeviceProperties` expression the scope reads, since the real launch
+    /// `Arc<DeviceProperties>` expression the scope shares, since the real launch
     /// has a client and the dummy kernel has the properties in hand.
     ///
     /// Returned with the argument list the kernel's constructor takes, so the
@@ -189,6 +194,9 @@ impl Launch {
             });
 
             #registers
+            // Registering the buffers marked the ones small enough for 32-bit byte offsets,
+            // which the kernel compiles with and its id names.
+            __settings.narrow_bindings = launcher.settings.narrow_bindings;
         };
 
         (setup, args)
@@ -235,13 +243,13 @@ impl Launch {
             let target_properties = prelude_type("TargetProperties");
             let private = core_type("__private");
             let generics = &self.kernel_generics;
-            let (_, generic_names, _) = self.kernel_generics.split_for_impl();
+            let (_, generic_names, where_clause) = self.kernel_generics.split_for_impl();
 
             let kernel_name = self.kernel_name();
             let comptime_args = self.launch_args();
             let comptime_names = self.comptime_params().map(|it| &it.name);
             let (setup, args) =
-                self.launcher_setup(ExecutionMode::Checked, quote![&__device_properties]);
+                self.launcher_setup(ExecutionMode::Checked, quote![__device_properties.clone()]);
 
             let address_type = match self.args.address_type {
                 AddressType::Dynamic => quote![__address_type: #address_type,],
@@ -258,7 +266,7 @@ impl Launch {
                     __cube_dim: #cube_dim,
                     #address_type
                     #(#comptime_args),*
-                ) -> #kernel_name #generic_names {
+                ) -> #kernel_name #generic_names #where_clause {
                     // The same registration a launch does, so the kernel's
                     // compilation arguments, and with them its id, come out
                     // identical. The launcher has nothing to launch here, so

@@ -74,14 +74,14 @@ kernel moving far less than the top of it cannot reach the top of it.
 | -------------- | -------------- | ---------------------------- |
 | `wgpu`         | `WgpuRuntime`  | WGSL                         |
 | `vulkan`       | `WgpuRuntime`  | SPIR-V                       |
-| `metal`        | `WgpuRuntime`  | MSL (via wgpu)               |
+| `wgpu-msl`     | `WgpuRuntime`  | MSL (via wgpu)               |
 | `webgpu`       | `WgpuRuntime`  | WebGPU                       |
 | `cuda`         | `CudaRuntime`  | NVIDIA                       |
 | `hip` / `rocm` | `HipRuntime`   | AMD                          |
 | `cpu`          | `CpuRuntime`   | CPU (MLIR)                   |
-| `metal-native` | `MetalRuntime` | Apple (native Metal backend) |
+| `metal`        | `MetalRuntime` | Apple (native Metal backend) |
 
-The `wgpu`, `vulkan`, `metal` and `webgpu` features all run on `WgpuRuntime`;
+The `wgpu`, `vulkan`, `wgpu-msl` and `webgpu` features all run on `WgpuRuntime`;
 the feature only selects which compiler/adapter is used. Enabling more than one
 runtime backend at once simply runs the benchmark on each.
 
@@ -91,9 +91,10 @@ Peak throughput is cached per device, so repeated runs return the first
 measured value instantly. Toggle it with `CUBECL_THROUGHPUT_CACHE`:
 
 ```sh
-# force a fresh measurement (ignore and overwrite the cache)
+# measure fresh every run (the stored cache is neither read nor written)
 CUBECL_THROUGHPUT_CACHE=off cargo run --release -p throughput --example all
 ```
 
 Accepted values: `on` / `1` / `true` to enable (the default), `off` / `0` /
 `false` to disable.
+Disabled, each key is still measured only once per process.

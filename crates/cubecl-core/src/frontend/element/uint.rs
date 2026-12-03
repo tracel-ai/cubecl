@@ -6,7 +6,7 @@ use pliron::{
 
 use crate::prelude::*;
 
-use super::{IntoMut, IntoRuntime, NativeAssign, NativeExpand};
+use super::{IntoRuntime, NativeAssign, NativeExpand, PlaceExpand};
 
 macro_rules! declare_uint {
     ($primitive:ident, $kind: ident) => {
@@ -25,16 +25,22 @@ macro_rules! declare_uint {
             type Size = Const<1>;
             type WithScalar<S: Scalar> = S;
 
-            fn __expand_as_type(scope: &Scope) -> TypeHandle {
-                let width = UIntKind::$kind.size_bits() as u32;
-                IntegerType::get(scope.ctx(), width, Signedness::Unsigned).into()
-            }
-
             fn from_const_value(value: ConstantValue) -> Self {
                 let ConstantValue::UInt(value) = value else {
                     unreachable!()
                 };
                 value as $primitive
+            }
+        }
+        impl HostShareable for $primitive {
+            fn __expand_runtime_place(_: &Scope, field_ptr: ExpandValue) -> NativeExpand<Self> {
+                field_ptr.into()
+            }
+        }
+        impl ConstantTyped for $primitive {
+            fn __expand_as_type(scope: &Scope) -> TypeHandle {
+                let width = UIntKind::$kind.size_bits() as u32;
+                IntegerType::get(scope.ctx(), width, Signedness::Unsigned).into()
             }
         }
 
@@ -52,8 +58,11 @@ macro_rules! declare_uint {
             }
         }
 
-        impl IntoMut for $primitive {
-            fn into_mut(self, _scope: &Scope) -> Self {
+        impl PlaceExpand for $primitive {
+            fn create_mut_place(self, _scope: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _scope: &Scope) -> Self {
                 self
             }
         }
@@ -107,7 +116,8 @@ impl CubePrimitive for usize {
         };
         value as usize
     }
-
+}
+impl ConstantTyped for usize {
     fn __expand_as_type(scope: &Scope) -> TypeHandle {
         IndexType::get(scope.ctx()).into()
     }
@@ -127,8 +137,11 @@ impl IntoExpand for usize {
     }
 }
 
-impl IntoMut for usize {
-    fn into_mut(self, _scope: &Scope) -> Self {
+impl PlaceExpand for usize {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
         self
     }
 }
@@ -178,7 +191,8 @@ impl CubePrimitive for isize {
         };
         value as isize
     }
-
+}
+impl ConstantTyped for isize {
     fn __expand_as_type(scope: &Scope) -> TypeHandle {
         scope
             .resolve_type::<Self>()
@@ -201,8 +215,11 @@ impl IntoExpand for isize {
     }
 }
 
-impl IntoMut for isize {
-    fn into_mut(self, _scope: &Scope) -> Self {
+impl PlaceExpand for isize {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
         self
     }
 }

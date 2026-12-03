@@ -81,10 +81,17 @@ impl AutotuneKey {
             let ty = &it.ty;
             quote![#name: #ty]
         });
+        // An unanchored field takes its argument as is, in shorthand: `name: name` would be
+        // spanned on the caller's field, where clippy's `redundant_field_names` reports it.
         let field_inits = fields.iter().map(|field| {
             let name = field.ident.as_ref().unwrap();
-            let init = field_init(field, Member::Named(name.clone()));
-            quote![#name: #init]
+            match field.anchor {
+                Some(_) => {
+                    let init = field_init(field, Member::Named(name.clone()));
+                    quote![#name: #init]
+                }
+                None => quote![#name],
+            }
         });
 
         quote! {
@@ -126,7 +133,7 @@ impl AutotuneKey {
 }
 
 fn field_init(field: &AutotuneKeyField, member: Member) -> TokenStream {
-    let anchor_fn = tune_type("anchor");
+    let anchor_type = tune_type("Anchor");
     field
         .anchor
         .as_ref()
@@ -135,7 +142,7 @@ fn field_init(field: &AutotuneKeyField, member: Member) -> TokenStream {
             let min = anchor.min();
             let base = anchor.base();
 
-            quote![#anchor_fn(#member, #max, #min, #base)]
+            quote![#anchor_type { max: #max, min: #min, base: #base }.round(#member)]
         })
         .unwrap_or_else(|| member.to_token_stream())
 }

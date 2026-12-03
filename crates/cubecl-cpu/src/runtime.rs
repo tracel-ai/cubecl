@@ -17,11 +17,11 @@ use cubecl_server::{
     allocator::ContiguousMemoryLayoutPolicy,
     config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
     logging::ServerLogger,
-    runtime::{DeviceUtilization, Runtime, UtilizationUnavailable},
+    runtime::{DeviceDescription, DeviceKind, DeviceUtilization, Runtime, UtilizationUnavailable},
 };
 use cubecl_std::tensor::is_contiguous;
 use std::sync::Arc;
-use sysinfo::{CpuRefreshKind, System};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, System};
 
 #[derive(Default)]
 pub struct RuntimeOptions {
@@ -83,6 +83,7 @@ fn register_supported_types(props: &mut DeviceProperties) {
 
     for ty in supported_atomic_types {
         props.register_atomic_type_usage(Type::atomic(ty), AtomicUsage::all());
+        props.register_shared_atomic_type_usage(Type::atomic(ty), AtomicUsage::all());
     }
 }
 
@@ -209,6 +210,8 @@ impl DeviceService for CpuServer {
             max_shared_memory_size,
             max_cube_count,
             num_cpu_cores: Some(available_parallelism as u32),
+            num_cpu_physical_cores: affinity::physical_core_count(available_parallelism as usize)
+                .map(|count| count as u32),
             last_level_cache_size: affinity::llc_cache_size(),
             max_units_per_cube: available_parallelism,
             max_cube_dim,
@@ -262,9 +265,13 @@ impl DeviceService for CpuServer {
             ContiguousMemoryLayoutPolicy::new(ALIGNMENT as usize),
         );
         #[cfg(compilation_cache)]
-        let store = cubecl_server::compiler::ArtifactStore::new("cpu", &fingerprint);
+        let store = cubecl_server::compiler::ArtifactStore::new(
+            cubecl_server::compiler::ArtifactRoot::Cpu,
+            &fingerprint,
+        );
 
         CpuServer::new(
+            device_id,
             mem_properties,
             options.memory_config,
             f16_evaluation,
@@ -304,6 +311,18 @@ impl Runtime for CpuRuntime {
     fn utilization(_device: &Self::Device) -> Result<DeviceUtilization, UtilizationUnavailable> {
         ProcessorTimes::read_machine_wide()
     }
+
+    /// The host's processors, as the operating system and LLVM report them.
+    fn description(_device: &Self::Device) -> Option<DeviceDescription> {
+        let mut system = System::new();
+        system.refresh_cpu_list(CpuRefreshKind::nothing());
+        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let mut description = DeviceDescription::new(host_cpu_name(&system), DeviceKind::Cpu);
+        description.max_memory = Some(system.total_memory());
+        // The CPU LLVM tunes the kernels for, the host's own.
+        description.architecture = Some(cubecl_llvm::host_cpu_target().0);
+        Some(description)
+    }
 }
 
 #[cfg(test)]
@@ -320,5 +339,21 @@ mod tests {
         );
         // Emulated or not, f16 keeps every usage: kernels in f16 still run.
         assert_eq!(client.properties().type_usage(f16), TypeUsage::all());
+    }
+
+    /// The host is described from what the system and LLVM report, the same name the server
+    /// reports once it starts.
+    #[test]
+    fn the_host_is_described_without_a_server() {
+        let description = CpuRuntime::description(&CpuDevice).expect("the host is a device");
+
+        assert_eq!(description.kind, DeviceKind::Cpu);
+        assert!(description.max_memory.is_some_and(|bytes| bytes > 0));
+        assert!(description.architecture.is_some_and(|cpu| !cpu.is_empty()));
+        assert_eq!(description.physical, None, "a CPU is no card");
+        assert_eq!(
+            description.name,
+            CpuRuntime::client(&CpuDevice).properties().identity.name
+        );
     }
 }

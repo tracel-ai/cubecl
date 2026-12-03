@@ -9,7 +9,9 @@ extern crate self as cubecl_ir;
 pub mod features;
 
 mod address;
+mod element_positions;
 mod enum_set;
+mod mma_lanes;
 mod properties;
 mod runtime_properties;
 mod scope;
@@ -26,6 +28,7 @@ pub mod apfloat;
 pub mod arena;
 pub mod attributes;
 pub mod convert;
+pub mod debug;
 pub mod dialect;
 pub mod interfaces;
 pub mod metadata;
@@ -36,7 +39,9 @@ pub mod settings;
 pub mod types;
 
 pub use address::*;
+pub use element_positions::*;
 pub use enum_set::*;
+pub use mma_lanes::*;
 pub use properties::*;
 pub use runtime_properties::*;
 pub use scope::*;
@@ -73,9 +78,9 @@ pub mod prelude {
             match_rewrite::{MatchRewrite, MatchRewriter},
             rewriter::{IRRewriter, Rewriter},
         },
-        location::Located,
         op::{Op, op_cast, op_impls},
         operation::Operation,
+        parsable::StreamLocation,
         pass::*,
         result::Result,
         r#type::{Type, TypeHandle, Typed, TypedHandle, type_cast, type_impls},

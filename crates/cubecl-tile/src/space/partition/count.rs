@@ -1,0 +1,70 @@
+//! [`Count`]: how many tiles a level takes along one of its dimensions.
+
+use crate::{ComputeScope, Extent};
+
+/// How many tiles a level takes along one of its dimensions.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Count {
+    /// This many, stated: a walk's steps, or a scope's workers with one tile each.
+    Stated(usize),
+    /// Every tile the level above hands down; the one count whose tile can overhang.
+    All,
+    /// Every tile, distributed across this many workers in runs.
+    AllAcross(usize),
+    /// Tiles taken in turns by the units of one instance of `within`, `units` of them where the
+    /// launch states it: unit `w` of `n` takes tiles `w`, `w + n`, and on. `tiles` of them where
+    /// stated, every tile the level above hands down otherwise. A plane's units taking a stated
+    /// count ([`Levels::units_distributed`](crate::Levels)), or a copy's lines dealt to the units
+    /// of the scope holding its window ([`Level::copied_by`](crate::Level::copied_by)).
+    InTurns {
+        tiles: Option<usize>,
+        within: ComputeScope,
+        units: Option<usize>,
+    },
+}
+
+/// What a walk counts along one dimension of a level: a constant, or the extent handed down.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GridCount {
+    Const(usize),
+    Extent(usize),
+}
+
+impl Count {
+    /// The workers the tiles are distributed to, where that is a stated number.
+    pub fn stated(self) -> Option<usize> {
+        match self {
+            Count::Stated(n) | Count::AllAcross(n) => Some(n),
+            Count::All | Count::InTurns { .. } => None,
+        }
+    }
+
+    /// Tiles this count takes along a dimension of `extent`; a partial last tile counts.
+    pub fn tiles(self, extent: usize, tile: usize) -> usize {
+        match self {
+            Count::Stated(n) | Count::InTurns { tiles: Some(n), .. } => n,
+            Count::All | Count::AllAcross(_) | Count::InTurns { tiles: None, .. } => {
+                extent.div_ceil(tile)
+            }
+        }
+    }
+
+    /// [`tiles`](Count::tiles) where the host can prove it.
+    pub fn tiles_const(self, extent: Extent, tile: usize) -> Option<usize> {
+        match (self, extent) {
+            (Count::Stated(n) | Count::InTurns { tiles: Some(n), .. }, _) => Some(n),
+            (_, Extent::Static(extent)) => Some(self.tiles(extent, tile)),
+            (_, Extent::Dynamic) => None,
+        }
+    }
+
+    /// What a walk counts along a dimension stepped in `tile`.
+    pub fn grid(self, tile: usize) -> GridCount {
+        match self {
+            Count::Stated(n) | Count::InTurns { tiles: Some(n), .. } => GridCount::Const(n),
+            Count::All | Count::AllAcross(_) | Count::InTurns { tiles: None, .. } => {
+                GridCount::Extent(tile)
+            }
+        }
+    }
+}

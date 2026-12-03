@@ -3,12 +3,16 @@
 
 use crate::compiler::{HipBackend, HipCompilationOptions, HipCompiler, HipRepresentation};
 use crate::compute::status::checked;
-use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_cpp::formatter::format_cpp;
+use cubecl_core::{
+    ir::{DeviceProperties, settings::DebugInfo},
+    prelude::*,
+};
+use cubecl_cpp::{formatter::format_cpp, shared::signature::source_forbids_contraction};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_hip_sys::get_hip_include_path;
+use cubecl_llvm::amdgpu::code_object::CodeObject;
 use cubecl_server::compiler::{
-    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording,
+    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, SpillReport,
 };
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
@@ -39,7 +43,7 @@ impl HipArtifactCompiler {
 pub struct HipArtifact {
     pub entrypoint_name: String,
     pub shared_mem_bytes: usize,
-    pub binary: Vec<i8>,
+    pub binary: Vec<u8>,
     /// See [`HipCompiledKernel::io`](super::modules::HipCompiledKernel::io);
     /// defaulted for entries persisted before the field existed.
     #[serde(default)]
@@ -104,7 +108,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
 
     fn finalize(
         &self,
-        _id: &ArtifactId<Self::Variant>,
+        id: &ArtifactId<Self::Variant>,
         mut lowered: Self::Lowered,
     ) -> Result<Self::Artifact, LaunchError> {
         let io = lowered.io.take();
@@ -112,13 +116,17 @@ impl ArtifactCompiler for HipArtifactCompiler {
             // What the LLVM backend hands back is already a linked `ET_DYN`
             // code object, so no `hiprtc*` call belongs here.
             (_, Some(HipRepresentation::Llvm(module))) => {
-                (to_signed(&module.code_object), module.shared_memory_size)
+                (module.code_object.to_vec(), module.shared_memory_size)
             }
             // A precompiled kernel has no representation to read the size
             // from: it declares its shared memory statically, so the launch
             // reserves none.
             (HipBackend::Cpp, repr) => (
-                compile_to_binary(&lowered.source, &self.options.target)?,
+                compile_to_binary(
+                    &lowered.source,
+                    &self.options.target,
+                    id.kernel.debug_info() != DebugInfo::None,
+                )?,
                 repr.as_ref()
                     .map(|repr| repr.shared_memory_size())
                     .unwrap_or(0),
@@ -139,6 +147,11 @@ impl ArtifactCompiler for HipArtifactCompiler {
             binary,
             io,
         })
+    }
+
+    /// What the code object's HSA metadata reports, which both backends' code objects carry.
+    fn spill_report(artifact: &HipArtifact) -> Option<SpillReport> {
+        CodeObject::from_bytes(&artifact.binary).spill_report()
     }
 }
 
@@ -173,13 +186,19 @@ impl Drop for RtcProgram {
     }
 }
 
-/// Compile `source` to a device binary with HIP RTC.
+/// Compile `source` to a device binary with HIP RTC. With `line_tables`, the binary has the line
+/// tables of the `#line` directives in `source`, for rocprofiler. It does not change the
+/// optimization level.
 ///
 /// # Errors
 ///
 /// [`CompilationError::Generic`] carrying the compiler's own log, and the
 /// source that produced it, so a kernel the driver refuses says why.
-fn compile_to_binary(source: &str, target: &str) -> Result<Vec<i8>, CompilationError> {
+fn compile_to_binary(
+    source: &str,
+    target: &str,
+    line_tables: bool,
+) -> Result<Vec<u8>, CompilationError> {
     let source = CString::new(source).map_err(|err| CompilationError::Generic {
         reason: format!("The generated source is not a valid C string: {err}"),
         backtrace: BackTrace::capture(),
@@ -226,9 +245,12 @@ fn compile_to_binary(source: &str, target: &str) -> Result<Vec<i8>, CompilationE
     ];
     // Options built by hand, with no device probed, name no target: HIP RTC
     // then compiles for the calling thread's current device.
-    if !target.is_empty() {
-        options.push(target_option.as_ptr());
-    }
+    options.extend((!target.is_empty()).then_some(target_option.as_ptr()));
+    options.extend(line_tables.then_some(c"-gline-tables-only".as_ptr()));
+    // The source's pragma already asks for it; the option covers code the pragma can't reach,
+    // such as the headers it includes.
+    let contraction = source_forbids_contraction(&source.to_string_lossy());
+    options.extend(contraction.then_some(c"-ffp-contract=off".as_ptr()));
 
     // SAFETY: `program.0` is the handle created above, and `options` holds
     // null-terminated pointers that outlive the call.
@@ -252,8 +274,8 @@ fn compile_to_binary(source: &str, target: &str) -> Result<Vec<i8>, CompilationE
         let mut code_size: usize = 0;
         let status = cubecl_hip_sys::hiprtcGetCodeSize(program.0, &mut code_size);
         checked("hiprtcGetCodeSize", status)?;
-        let mut code = vec![0; code_size];
-        let status = cubecl_hip_sys::hiprtcGetCode(program.0, code.as_mut_ptr());
+        let mut code = vec![0u8; code_size];
+        let status = cubecl_hip_sys::hiprtcGetCode(program.0, code.as_mut_ptr().cast());
         checked("hiprtcGetCode", status)?;
         Ok(code)
     }
@@ -291,12 +313,4 @@ fn compilation_log(program: &RtcProgram) -> String {
         message += format!("\n    {line}").as_str();
     }
     message
-}
-
-/// A code object as the `c_char` slice the cache and `hipModuleLoadData` are written in.
-///
-/// `i8` and `u8` have the same layout, so this is the copy out of the compiler's buffer and
-/// nothing more.
-fn to_signed(bytes: &[u8]) -> Vec<i8> {
-    bytes.iter().map(|byte| *byte as i8).collect()
 }

@@ -8,6 +8,7 @@ license.workspace = true
 name = "cubecl"
 readme.workspace = true
 repository = "https://github.com/tracel-ai/cubecl"
+rust-version.workspace = true
 version.workspace = true
 
 
@@ -29,14 +30,22 @@ default = [
 ]
 std = [
     "cubecl-core/std",
+    "cubecl-server/std",
     "cubecl-cpu?/std",
     "cubecl-cuda?/std",
     "cubecl-hip?/std",
     "cubecl-metal?/std",
+    "cubecl-tile?/std",
     "cubecl-wgpu?/std",
 ]
 stdlib = ["cubecl-std"] # CubeCL standard library
+tile = ["stdlib", "cubecl-tile"] # The tile DSL
 template = ["cubecl-core/template"]
+# Warns on each `comptime!` the `#[cube]` macro doesn't need. A repo's CI turns it on for its own crates.
+warn-redundant-comptime = ["cubecl-core/warn-redundant-comptime"]
+# Warns on each lint a `#[cube]` function allows that the macro already allows on it. A repo's CI
+# turns it on for its own crates.
+warn-redundant-allow = ["cubecl-core/warn-redundant-allow"]
 
 exclusive-memory-only = ["cubecl-wgpu?/exclusive-memory-only"]
 
@@ -44,21 +53,18 @@ profile-tracy = ["cubecl-runtime/profile-tracy", "cubecl-wgpu?/profile-tracy"]
 
 persistence = [
     "cubecl-runtime/persistence",
+    "cubecl-server/persistence",
     "cubecl-cpu?/persistence",
     "cubecl-cuda?/persistence",
     "cubecl-hip?/persistence",
     "cubecl-metal?/persistence",
     "cubecl-wgpu?/persistence",
 ]
+# Deprecated: native persistence is always on SQLite now, so this only turns on
+# `persistence`. Kept so that manifests naming it still build.
+rusqlite = ["persistence"]
 tokio = ["cubecl-core/tokio"]
 
-tracing = [
-    "cubecl-core/tracing",
-    "cubecl-cuda?/tracing",
-    "cubecl-cpu?/tracing",
-    "cubecl-hip?/tracing",
-    "cubecl-wgpu?/tracing",
-]
 
 # Runtimes. A kernel library depends on this crate with none of them on and
 # compiles against no runtime at all; a binary turns on the ones it links.
@@ -70,8 +76,11 @@ hip = ["cubecl-hip"]
 # Compile HIP kernels with the C++ backend instead of the default LLVM one.
 hip-cpp = ["cubecl-hip?/cpp"]
 hip-rocwmma = ["cubecl-hip?/rocwmma"]
-metal = ["wgpu-msl"]
-metal-native = ["cubecl-metal"]
+# cubecl's own Metal runtime. `wgpu-msl` is wgpu compiling the same MSL.
+metal = ["cubecl-metal"]
+# The perf jitdump of the `cpu` runtime, for `CUBECL_JIT_SYMBOLS=perf`. Linux only.
+jitdump = ["cubecl-cpu?/jitdump"]
+# No effect, kept for compatibility: compiler dumps are always built. Set `CUBECL_DEBUG_PLIRON`.
 pliron-dump = [
     "cubecl-cuda?/pliron-dump",
     "cubecl-hip?/pliron-dump",
@@ -85,6 +94,13 @@ webgpu = ["wgpu"]
 wgpu = ["cubecl-wgpu"]
 wgpu-msl = ["wgpu", "cubecl-wgpu/msl"]
 wgpu-spirv = ["wgpu", "cubecl-wgpu/spirv"]
+# The wgpu runtime's sources of device utilization, on by default with it; see
+# `cubecl-wgpu`. With default features off, each can be turned back on alone.
+wgpu-monitoring = ["wgpu", "cubecl-wgpu/monitoring"]
+wgpu-monitoring-amdgpu-busy-percent = ["wgpu", "cubecl-wgpu/monitoring-amdgpu-busy-percent"]
+wgpu-monitoring-gpu-engine-counters = ["wgpu", "cubecl-wgpu/monitoring-gpu-engine-counters"]
+wgpu-monitoring-intel-idle-residency = ["wgpu", "cubecl-wgpu/monitoring-intel-idle-residency"]
+wgpu-monitoring-nvml = ["wgpu", "cubecl-wgpu/monitoring-nvml"]
 
 # The runtime tests run on: wgpu unless exactly one other runtime is enabled.
 test-runtime = ["wgpu"]
@@ -94,7 +110,10 @@ cubecl-core = { workspace = true }
 cubecl-environment = { workspace = true }
 cubecl-ir = { workspace = true }
 cubecl-runtime = { workspace = true }
+# For `prune`, which reads what the compilers stored beside the autotune answers.
+cubecl-server = { workspace = true }
 cubecl-std = { workspace = true, default-features = true, optional = true }
+cubecl-tile = { workspace = true, optional = true }
 half = { workspace = true }
 
 cubecl-cpu = { workspace = true, optional = true }
