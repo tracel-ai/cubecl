@@ -15,8 +15,8 @@ pub(crate) use transport::*;
 
 pub use base::{RowChunks, UnitRead};
 pub use pipeline::async_stage::{AsyncStage, AsyncStageExpand};
-pub use pipeline::base::Role;
+pub use pipeline::base::{RingShape, Role};
 pub use pipeline::payload::pair::{OperandPair, StagedOperands};
-pub use pipeline::schedule::Prefetch;
+pub use pipeline::pipelining::Pipelining;
 pub use pipeline::slot::{Slot, SlotExpand};
 pub use pipeline::step_contractor::{BoxedStepContractor, StepContractor};

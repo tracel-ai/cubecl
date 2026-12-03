@@ -337,7 +337,7 @@ pub fn fill_transposed<T: Numeric, SW: Size>(
     let held = comptime!(blocks.fetched_lines(&fill).filter(|&lines| {
         blocks.balanced(&fill)
             && Walk::copy_turns_written(&fill, Some(blocks.count))
-            && crate::stage::Prefetch::fits_registers(crate::stage::Prefetch::straight_registers(
+            && crate::stage::transport::fits_registers(crate::stage::transport::straight_registers(
                 lines, sw, bits,
             ))
     }));
@@ -370,7 +370,7 @@ pub fn fetches_transposed(
             && this.store().vector_size() == 1
             && this.projection().is_direct()
             && src.projection().is_direct()
-            && src.access().delivery == Delivery::SyncPerUnit
+            && src.access().delivery == CopyEngine::Units
             && RunBlocks::new(space, order, width, elem_bits, &fill)
                 .turns(&fill)
                 .is_some()

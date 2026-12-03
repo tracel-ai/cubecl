@@ -15,8 +15,8 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{ir::ElemType, prelude::*, zspace::shape};
-use cubecl_tile::launch::Delivery;
-use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands};
+use cubecl_tile::launch::CopyEngine;
+use cubecl_tile::stage::{RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use super::{Form, implied};
@@ -60,7 +60,6 @@ fn staged_k_walk<EA: Numeric>(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] staging: Staging,
     #[define(EA)] _sum: ElemType,
 ) {
@@ -86,7 +85,6 @@ fn staged_k_walk<EA: Numeric>(
             inner.clone(),
             storage,
             depth,
-            schedule,
             staging,
         );
     }
@@ -103,7 +101,6 @@ fn staged(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] staging: Staging,
 ) {
     if comptime!(staging == Staging::StageAfterSmallAllocation) {
@@ -114,13 +111,13 @@ fn staged(
             small[0] = 1u32;
         }
         sync_cube();
-        walk_stages(a, b, acc, walk, inner, storage, depth, schedule);
+        walk_stages(a, b, acc, walk, inner, storage, depth);
         sync_cube();
         if small[0] != 1u32 {
             acc.zero();
         }
     } else {
-        walk_stages(a, b, acc, walk, inner, storage, depth, schedule);
+        walk_stages(a, b, acc, walk, inner, storage, depth);
     }
 }
 
@@ -134,11 +131,19 @@ fn walk_stages(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
 ) {
     let staged = comptime!(StagedOperands::Both);
-    let mut stages = Stages::smem_factors(&walk, a, b, staged, K, storage, depth, None);
-    stages.walk(walk, schedule, |slot, region| {
+    let mut stages = Stages::smem_factors(
+        &walk,
+        a,
+        b,
+        staged,
+        K,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for fragment in region.over(&inner).unrolled() {
@@ -213,7 +218,6 @@ struct Case {
     lhs_transposed: bool,
     /// Stages in flight.
     depth: usize,
-    schedule: Prefetch,
     leaf: Leaf,
     /// Where the fragments are read from.
     staging: Staging,
@@ -233,7 +237,6 @@ impl Case {
         transposed: false,
         lhs_transposed: false,
         depth: 1,
-        schedule: Prefetch::InSlots,
         leaf: Leaf::Mma,
         staging: Staging::Stage,
         input: ElemType::Float(cubecl::ir::FloatKind::F16),
@@ -250,7 +253,6 @@ fn check(case: Case) {
         transposed,
         lhs_transposed,
         depth,
-        schedule,
         leaf,
         staging,
         input,
@@ -361,7 +363,7 @@ fn check(case: Case) {
                 chunks,
                 order: StageOrder::AsSource,
             },
-            Delivery::default(),
+            CopyEngine::default(),
             client.properties(),
             client.target_properties(),
         )
@@ -388,7 +390,6 @@ fn check(case: Case) {
         launcher.partitioning().level(1),
         storage,
         depth,
-        schedule,
         staging,
         f32::elem_type_native(),
     );
@@ -464,18 +465,17 @@ fn a_weight_stored_along_k_is_read_where_it_lies() {
     }
 }
 
-/// Two stages in flight, and the next held in registers across the contraction: both fills
-/// write an arranged stage where its reads look.
+/// Two and three stages in flight, the waiting ones held in registers across the contraction:
+/// every fill writes an arranged stage where its reads look.
 #[test]
 fn an_arranged_stage_is_filled_ahead_and_through_registers() {
     for chunks in [RowChunks::Swizzled, RowChunks::Padded] {
-        for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+        for depth in [2, 3] {
             for transposed in [false, true] {
                 check(Case {
                     chunks,
                     transposed,
-                    depth: 2,
-                    schedule,
+                    depth,
                     ..Case::DEFAULT
                 });
             }
@@ -505,12 +505,12 @@ fn the_fragment_api_reads_a_padded_stage() {
 fn an_arranged_stage_of_several_blocks_holds_the_product() {
     for chunks in [RowChunks::Swizzled, RowChunks::Padded] {
         for transposed in [false, true] {
-            for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+            for depth in [1, 2] {
                 check(Case {
                     chunks,
                     mn: 32,
                     transposed,
-                    schedule,
+                    depth,
                     ..Case::DEFAULT
                 });
             }
@@ -557,12 +557,11 @@ fn the_fragment_api_reads_a_padded_stage_of_several_blocks() {
 fn the_ldmatrix_transport_reads_every_arrangement() {
     for chunks in [RowChunks::InOrder, RowChunks::Swizzled, RowChunks::Padded] {
         for transposed in [false, true] {
-            for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+            for depth in [2, 3] {
                 check(Case {
                     chunks,
                     transposed,
-                    depth: 2,
-                    schedule,
+                    depth,
                     leaf: Leaf::Mma,
                     ..Case::DEFAULT
                 });
@@ -692,7 +691,7 @@ fn the_ldmatrix_transport_reads_bf16() {
 #[test]
 fn transposed_fill_lands_every_cell() {
     for mn in [16, 48] {
-        for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+        for depth in [1, 2] {
             for lhs_transposed in [false, true] {
                 for k_blocks in [1, 2] {
                     for v in [8, 4] {
@@ -702,7 +701,7 @@ fn transposed_fill_lands_every_cell() {
                             k_blocks,
                             v,
                             lhs_transposed,
-                            schedule,
+                            depth,
                             leaf: Leaf::Cmma,
                             ..Case::DEFAULT
                         });

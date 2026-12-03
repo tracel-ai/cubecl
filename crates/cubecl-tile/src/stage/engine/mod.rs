@@ -1,8 +1,8 @@
 //! The engines a stage is filled by, one file each: what the engine states about itself
 //! ([`Engine`](crate::launch::Engine)) and the move it makes.
 //!
-//! A new engine is a file here, its arm of [`Delivery`](crate::Delivery), and its arm wherever a
-//! fill is handed to an engine: [`Delivery::engine`](crate::Delivery) for what it states,
+//! A new engine is a file here, its arm of [`CopyEngine`](crate::CopyEngine), and its arm wherever a
+//! fill is handed to an engine: [`CopyEngine::engine`](crate::CopyEngine) for what it states,
 //! [`move_lines`] for the lines its units move, and the slot and the copy that hand one a box.
 
 pub(crate) mod async_per_unit;

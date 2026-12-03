@@ -1,12 +1,13 @@
 //! The comptime half of an operand ([`TileSpec`]) and the policies it carries: how its reads are
-//! bounds-checked ([`BoundaryPolicy`]) and who moves it into a stage ([`Delivery`]).
+//! bounds-checked ([`BoundaryPolicy`]), and which engine the Lowering moves it into a stage with
+//! ([`CopyEngine`]).
 
 pub(crate) mod base;
 pub(crate) mod boundary_policy;
-pub(crate) mod delivery;
+pub(crate) mod copy_engine;
 pub(crate) mod edges;
 
 pub use base::TileSpec;
 pub use boundary_policy::BoundaryPolicy;
-pub use delivery::Delivery;
-pub(crate) use delivery::{Engine, Issuer, Landing, Route};
+pub use copy_engine::{CopyEngine, StageFill, StagedSource, TensorMapFacts};
+pub(crate) use copy_engine::{Engine, Issuer, Landing, Route};

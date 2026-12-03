@@ -1,4 +1,4 @@
-//! [`Delivery::Tma`]: one elected unit hands the stage's whole box to the TMA engine through a
+//! [`CopyEngine::Tma`]: one elected unit hands the stage's whole box to the TMA engine through a
 //! tensor map (`cp.async.bulk.tensor`). The box lands after the fill returns, counted in bytes on
 //! a barrier the issuer announced them to, through the async proxy. The tensor map is the source's
 //! binding ([`TmaData`]), which knows how a box lands; who issues it, and how a copy waits for it,

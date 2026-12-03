@@ -28,6 +28,6 @@ pub use arg::tma::{TmaBox, TmaCoordinates, TmaLanding, TmaTerm};
 pub use base::Grid;
 pub use binding::{Arg, Bound, Labelled, Unbound, Unlabelled};
 pub use decline::Decline;
-pub use spec::{BoundaryPolicy, Delivery};
+pub use spec::{BoundaryPolicy, CopyEngine, StageFill, StagedSource, TensorMapFacts};
 pub(crate) use spec::{Engine, Issuer, Landing, Route};
 pub use vectorization::{MaskedExtent, VectorRequirement, Vectorization};

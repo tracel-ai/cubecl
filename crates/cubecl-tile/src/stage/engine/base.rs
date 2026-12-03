@@ -15,13 +15,13 @@ pub fn move_lines<I2: Numeric, W: Size>(
     s: &Masked<'_, Vector<I2, W>, CoordsDyn>,
     layout: &BufferLayout,
     total: usize,
-    #[comptime] delivery: Delivery,
+    #[comptime] delivery: CopyEngine,
     #[comptime] fill: Level,
 ) {
     match delivery {
-        Delivery::SyncPerUnit => sync_lines::<I2, W, W>(d, s, layout, total, fill, comptime!(None)),
-        Delivery::AsyncPerUnit => async_lines::<I2, W>(d, s, layout, total, fill),
-        Delivery::Tma => comptime!(panic!(
+        CopyEngine::Units => sync_lines::<I2, W, W>(d, s, layout, total, fill, comptime!(None)),
+        CopyEngine::AsyncCopy => async_lines::<I2, W>(d, s, layout, total, fill),
+        CopyEngine::Tma => comptime!(panic!(
             "move_lines: a tensor map's box should be moved whole, by one unit"
         )),
     }

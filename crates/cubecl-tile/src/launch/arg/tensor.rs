@@ -868,7 +868,6 @@ impl TileTensorLaunch {
             tensor.shape(),
             spec.projection(),
             spec.stored_tiles(),
-            spec.delivered_by(),
         )?;
         if !covering {
             check_paged_axes(&mut spec, &paging)?;

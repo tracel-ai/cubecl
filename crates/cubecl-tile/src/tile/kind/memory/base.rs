@@ -868,7 +868,7 @@ impl Memory {
 
     /// Scalars of this stage one unit holds in registers between fetch and store, unless its share
     /// is unknown.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         prefetch::fetched_scalars(self)
     }
@@ -947,7 +947,7 @@ impl Memory {
     /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
     /// transposed in registers and stored a line of the run a column. Every unit reads all of its
     /// blocks before it stores any where each takes as many, its turns are written out and their
-    /// lines fit the registers a prefetch may hold ([`Prefetch::fits_registers`](crate::stage::Prefetch::fits_registers)); block by block
+    /// lines fit the registers a prefetch may hold ([`MOST_FETCHED_REGISTERS`](crate::stage::transport::prefetch::MOST_FETCHED_REGISTERS)); block by block
     /// otherwise.
     pub fn fill_transposed<T: Numeric, SW: Size>(
         &mut self,
@@ -1299,7 +1299,7 @@ pub struct Access {
     pub storage: WindowStorage,
     /// Who moves this tile's lines into a stage filled from it. Stated by the operand's spec and
     /// carried down its windows; a stage copied onward is copied by its units.
-    pub delivery: Delivery,
+    pub delivery: CopyEngine,
 }
 
 /// What a write to a store does to the cell it lands on; stated by the binding operand. `Replace`

@@ -1,4 +1,4 @@
-//! [`Delivery::SyncPerUnit`]: every unit loads its own lines and stores them into the stage, so
+//! [`CopyEngine::Units`]: every unit loads its own lines and stores them into the stage, so
 //! they have landed when the fill returns, and a line can be decoded, padded, scanned or summed on
 //! its way. The units walk the stage in its own order: their reads go through the cache, which
 //! gathers a warp's lines from several rows back into whole transactions, and their writes stay

@@ -7,8 +7,8 @@ use crate::*;
 /// One operand as a slot plans it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct StageOperand {
-    /// Who moves this operand's bytes into its stage.
-    pub delivery: Delivery,
+    /// The engine that moves this operand's bytes into its stage.
+    pub delivery: CopyEngine,
     /// The dimensions the operand spans.
     pub space: Space,
     /// The keys of a table the operand has yet to read ([`Indexing`]): its window moves along
@@ -57,6 +57,17 @@ pub trait Payload<Me: CubeType>: CubeType {
 
     /// Free the shared memory this payload's stages hold, for what is declared after it to take.
     fn free(&self);
+
+    /// These operands, each one staged moved by the engine the Lowering chooses for its stage of
+    /// `level` as `request` asks ([`CopyEngine::for_stage`]).
+    fn moved_by_lowering(&self, #[comptime] level: Level, #[comptime] request: StageRequest) -> Me;
+
+    /// Whether every unit can hold its share of this slot's fill from `src` in registers between
+    /// the fill's loads and its stores, for every operand it stages.
+    fn holds_fill_in_registers(&self, src: &Me) -> comptime_type!(bool);
+
+    /// The bytes of shared memory this slot's stages take.
+    fn stage_bytes(&self) -> comptime_type!(usize);
 
     /// This payload as its reader takes it at `region`: what it stages, and `src`'s window of each
     /// operand `refills` reads in place ([`InPlace`](Refill::InPlace)).
@@ -112,4 +123,32 @@ pub fn bring_if_refilled(
     if refilled {
         meeting.fill(operand, &src.at(region));
     }
+}
+
+/// `operand` moved into its stage of `level`, asked as `request`, by the engine the Lowering
+/// chooses for it ([`CopyEngine::for_stage`]).
+#[cube]
+pub fn moved_by_lowering(
+    operand: &Tile,
+    #[comptime] level: &Level,
+    #[comptime] request: &StageRequest,
+) -> Tile {
+    intrinsic!(|scope| crate::stage::pipeline::engines::moved_by_lowering(
+        scope, operand, level, request
+    ))
+}
+
+/// The bytes of shared memory `stage` takes: its cells at the width each is stored.
+#[cube]
+pub fn stage_bytes_of(stage: &Tile) -> comptime_type!(usize) {
+    let cells = comptime!(stage.placement().space.cells());
+    let packing = stage.packing();
+    let element = comptime!(stage.element());
+    comptime!({
+        let bits = match packing {
+            Packing::Packed { field } => field.size_bits(),
+            Packing::Plain | Packing::Words { .. } => element.size_bits(),
+        };
+        (cells * bits).div_ceil(8)
+    })
 }

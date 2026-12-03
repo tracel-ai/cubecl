@@ -25,6 +25,7 @@ use cubecl::{
     prelude::*,
     zspace::shape,
 };
+use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::launch::AccumulateArg;
@@ -800,10 +801,10 @@ fn atomic_split_cmma<E: Numeric>(
             &a_cube,
             &b_cube,
             comptime!(StageStorage::STRIDED),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             let mut acc_s = acc.at(stage);
             slot.consume(|a_s, b_s| {
                 acc_s.mma(a_s, b_s);

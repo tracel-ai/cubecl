@@ -14,6 +14,7 @@ use cubecl::{
     prelude::*,
     zspace::shape,
 };
+use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::kind::Write;
@@ -467,10 +468,10 @@ fn fragment_matmul_into_a_short_window<E: Numeric>(
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             }),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             slot.consume(|a_stage, b_stage| {
                 let mut acc_stage = acc.at(stage);
                 acc_stage.mma(a_stage, b_stage);
@@ -625,10 +626,10 @@ fn fragment_matmul_into_a_window_listing_another_dimension<E: Numeric>(
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             }),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             slot.consume(|a_stage, b_stage| {
                 let mut acc_stage = acc.at(stage);
                 acc_stage.mma(a_stage, b_stage);

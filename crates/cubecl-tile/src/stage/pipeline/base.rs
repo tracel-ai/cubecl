@@ -1,6 +1,6 @@
-//! The buffered walk ([`Stages`]): `depth` [`Slot`]s driven as a circular software pipeline,
-//! `depth - 1` regions in flight while one computes; built, filled and consumed here, driven by
-//! the [`schedule`](super::schedule).
+//! The buffered walk ([`Stages`]): as many stages in flight as its [`Pipelining`] says, each
+//! waiting in a [`Slot`] or in the units' registers, as the Lowering chooses; built, filled and
+//! consumed here, driven by the [`schedule`](super::schedule).
 
 use cubecl::ir::Scope;
 use cubecl::prelude::*;
@@ -9,7 +9,7 @@ use cubecl::unexpanded;
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
-use super::schedule::{Prefetch, StagesFill};
+use super::schedule::{StagesFill, StagesWalk};
 use crate::stage::pipeline::async_stage;
 use crate::stage::pipeline::schedule;
 use crate::stage::transport::transposed::RunBlocks;
@@ -25,17 +25,25 @@ pub enum Role {
     Compute,
 }
 
-/// The `depth` slots of one buffered walk and the operands they are filled from.
+/// The slots of one buffered walk and the operands they are filled from.
 #[derive(CubeType)]
 pub struct Stages<T: CubeType> {
     slots: Sequence<Slot<T>>,
     sources: T,
+    /// The slots the stages take in shared memory.
     #[allow(dead_code)]
     #[cube(comptime)]
     depth: usize,
     /// Planes that only fill these slots.
     #[cube(comptime)]
     fillers: usize,
+    /// The stages in flight at once ([`Pipelining`]).
+    #[cube(comptime)]
+    in_flight: usize,
+    /// Whether the stages waiting behind the one contracted are held in the units' registers,
+    /// one register buffer each, rather than in slots.
+    #[cube(comptime)]
+    held: bool,
 }
 
 #[cube]
@@ -49,11 +57,21 @@ impl<T: CubeType> Stages<T> {
         }
     }
 
+    /// Where these stages wait and the slots they take in shared memory, as the Lowering laid
+    /// the ring out for the stages' [`Pipelining`] on the device the kernel expands for.
+    pub fn ring(&self) -> comptime_type!(RingShape) {
+        comptime!(RingShape {
+            in_flight: self.in_flight,
+            slot_count: self.depth,
+            held: self.held,
+        })
+    }
+
     /// Slot `index`, known at comptime.
     ///
     /// # Assumptions
     ///
-    /// `index` is below the ring's depth.
+    /// `index` is below the ring's slot count.
     ///
     /// # Panics
     ///
@@ -83,7 +101,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     ///
     /// # Assumptions
     ///
-    /// `slot` is below the ring's depth.
+    /// `slot` is below the ring's slot count.
     ///
     /// # Panics
     ///
@@ -97,8 +115,8 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
 
 #[cube]
 impl Stages<OperandPair> {
-    /// The `depth` slots staging both operands of a contraction into shared memory laid out as
-    /// `storage`, stating no Dimension it sums them along.
+    /// The stages of both operands of a contraction, `pipelining` of them in flight, in shared
+    /// memory laid out as `storage`, stating no Dimension it sums them along.
     ///
     /// A stage whose fill decodes its operand, from scales, a codebook or fields as wide as their
     /// word, holds the values at `decoded`, or at `f32` where `None`. An operand staged as it lies
@@ -108,11 +126,11 @@ impl Stages<OperandPair> {
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] storage: StageStorage,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
         let staged = comptime!(StagedOperands::Both);
-        Stages::smem_staging(walk, lhs, rhs, staged, storage, depth, decoded)
+        Stages::smem_staging(walk, lhs, rhs, staged, storage, pipelining, decoded)
     }
 
     /// [`smem`](Stages::smem) staging the operands `staged` names, the other read where it lies.
@@ -122,7 +140,7 @@ impl Stages<OperandPair> {
         rhs: &Tile,
         #[comptime] staged: StagedOperands,
         #[comptime] storage: StageStorage,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
         let request = comptime!(StageRequest {
@@ -131,7 +149,7 @@ impl Stages<OperandPair> {
             contracted: None,
             decoded,
         });
-        Stages::pair(walk, lhs, rhs, staged, request, depth)
+        Stages::pair(walk, lhs, rhs, staged, request, pipelining)
     }
 
     /// [`smem_staging`](Stages::smem_staging) for the factors of a contraction summed along
@@ -154,7 +172,7 @@ impl Stages<OperandPair> {
         #[comptime] staged: StagedOperands,
         #[comptime] contracted: Dimension,
         #[comptime] storage: StageStorage,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
         let request = comptime!(StageRequest {
@@ -163,7 +181,7 @@ impl Stages<OperandPair> {
             contracted: Some(contracted),
             decoded,
         });
-        Stages::pair(walk, lhs, rhs, staged, request, depth)
+        Stages::pair(walk, lhs, rhs, staged, request, pipelining)
     }
 }
 
@@ -174,7 +192,7 @@ impl Stages<Tile> {
         walk: &Walk,
         input: &Tile,
         #[comptime] storage: StageStorage,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<Tile> {
         let request = comptime!(StageRequest {
@@ -183,7 +201,7 @@ impl Stages<Tile> {
             contracted: None,
             decoded,
         });
-        Stages::new(walk, input, request, depth)
+        Stages::new(walk, input, request, pipelining)
     }
 
     /// [`smem_single`](Stages::smem_single) with the stage served in `width`-wide lines.
@@ -192,7 +210,7 @@ impl Stages<Tile> {
         input: &Tile,
         #[comptime] storage: StageStorage,
         #[comptime] width: Option<usize>,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<Tile> {
         let request = comptime!(StageRequest {
@@ -201,17 +219,7 @@ impl Stages<Tile> {
             contracted: None,
             decoded,
         });
-        Stages::new(walk, input, request, depth)
-    }
-}
-
-#[cube]
-impl Stages<OperandPair> {
-    /// Whether `prefetched` holds the next stage in registers; false in the
-    /// cases [`Prefetch::InRegisters`] lists.
-    pub fn prefetches_in_registers(&self) -> comptime_type!(bool) {
-        let fills = self.fills_through_registers();
-        comptime!(fills && self.depth <= 2)
+        Stages::new(walk, input, request, pipelining)
     }
 }
 
@@ -243,9 +251,9 @@ impl Stages<OperandPair> {
 }
 
 impl<T: CubeType> Stages<T> {
-    /// Walk `walk`'s regions, filling slots from the stages' sources and `compute` consuming each
-    /// through [`consume`](Slot::consume).
-    pub fn pipelined<F>(&mut self, _walk: Walk, _compute: F)
+    /// Walk `walk`'s regions, each stage's loads issued as early as the stages' [`Pipelining`]
+    /// allows and waited on just before `compute` consumes it through [`consume`](Slot::consume).
+    pub fn walk<F>(&mut self, _walk: Walk, _compute: F)
     where
         F: FnMut(&mut Slot<T>, &Region),
     {
@@ -254,20 +262,10 @@ impl<T: CubeType> Stages<T> {
 }
 
 impl Stages<OperandPair> {
-    /// Walk `walk`'s stages with the schedule `prefetch` selects, `compute` contracting each
-    /// stage whole. [`Prefetch::StepAhead`] takes [`InSlots`](Prefetch::InSlots) here: only a
-    /// walk contracting step by step ([`walk_steps`](Stages::walk_steps)) leads the steps.
-    pub fn walk<F>(&mut self, _walk: Walk, _prefetch: Prefetch, _compute: F)
-    where
-        F: FnMut(&mut Slot<OperandPair>, &Region),
-    {
-        unexpanded!()
-    }
-
-    /// Walk `walk`'s stages with the schedule `prefetch` selects, `contractor` contracting each
-    /// stage step by step where the schedule leads the steps ([`Prefetch::StepAhead`]), and whole
-    /// elsewhere.
-    pub fn walk_steps<C>(&mut self, _walk: Walk, _prefetch: Prefetch, _contractor: C) {
+    /// [`walk`](Stages::walk), `contractor` contracting each stage: step by step where more than
+    /// one stage is in flight, the operand the stages read where it lies loaded a step ahead of
+    /// the contraction reading it; whole where one is.
+    pub fn walk_steps<C>(&mut self, _walk: Walk, _contractor: C) {
         unexpanded!()
     }
 }
@@ -288,25 +286,95 @@ impl<T: CubeType> Stages<T> {
     fn wrap(
         slots: Sequence<Slot<T>>,
         sources: T,
-        #[comptime] depth: usize,
+        #[comptime] ring: RingShape,
         #[comptime] fillers: usize,
     ) -> Stages<T> {
         comptime!(assert!(
-            depth > 0,
+            ring.slot_count > 0,
             "Stages: a pipeline needs at least one slot"
         ));
         Stages::<T> {
             slots,
             sources,
-            depth,
+            depth: ring.slot_count,
             fillers,
+            in_flight: ring.in_flight,
+            held: ring.held,
         }
     }
 }
 
+/// Where a walk's stages wait and how many slots they take, as the Lowering lays the ring out
+/// ([`Stages::ring`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RingShape {
+    /// The stages in flight at once.
+    pub in_flight: usize,
+    /// The slots the stages take in shared memory.
+    pub slot_count: usize,
+    /// Whether the stages waiting behind the one contracted are held in the units' registers.
+    pub held: bool,
+}
+
+impl RingShape {
+    /// The register buffers the waiting stages are held in: none where they wait in slots.
+    pub fn register_buffer_count(&self) -> usize {
+        if self.held { self.in_flight - 1 } else { 0 }
+    }
+}
+
+impl RingShape {
+    /// The ring of `in_flight` stages whose every waiting stage takes a slot of its own.
+    pub(crate) fn in_slots(in_flight: usize) -> Self {
+        RingShape {
+            in_flight,
+            slot_count: in_flight,
+            held: false,
+        }
+    }
+
+    /// The ring of `in_flight` stages the units fill, one slot taking `stage_bytes` of a cube's
+    /// `shared_bytes` where the device states them, its waiting stages in registers where
+    /// `holds_in_registers`: `in_flight - 1` register buffers behind two slots where two fit, so
+    /// a slot is stored while the other is read, else one.
+    pub(crate) fn by_units(
+        in_flight: usize,
+        holds_in_registers: bool,
+        stage_bytes: usize,
+        shared_bytes: Option<usize>,
+    ) -> Self {
+        let two_fit = shared_bytes.is_none_or(|most| 2 * stage_bytes <= most);
+        match (in_flight > 1 && holds_in_registers, two_fit) {
+            (true, true) => RingShape {
+                in_flight,
+                slot_count: 2,
+                held: true,
+            },
+            (true, false) => RingShape {
+                in_flight,
+                slot_count: 1,
+                held: true,
+            },
+            (false, _) => RingShape::in_slots(in_flight),
+        }
+    }
+}
+
+/// The shared memory a cube of the device the kernel expands for holds, where it states one.
+#[cube]
+fn shared_memory_bytes() -> comptime_type!(Option<usize>) {
+    intrinsic!(|scope| scope
+        .state()
+        .device_properties
+        .as_ref()
+        .map(|device| device.hardware.max_shared_memory_size))
+}
+
 #[cube]
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
-    /// Build the `depth` slots staging `sources` into shared memory as `request` asks.
+    /// Build the slots staging `sources` into shared memory as `request` asks, `pipelining` of
+    /// the walk's stages in flight: each staged operand moved by the engine the Lowering chooses
+    /// for it, and the ring laid out by it.
     ///
     /// `request.width` overrides the stage's line width; the operand must then be scalar and
     /// unpacked.
@@ -315,8 +383,11 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         walk: &Walk,
         sources: &P,
         #[comptime] request: StageRequest,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
     ) -> Stages<P> {
+        let level = walk.level();
+        let sources =
+            sources.moved_by_lowering(comptime!(level.clone()), comptime!(request.clone()));
         let operands = sources.operands();
         let owner = walk.stage_owner();
         let plan = comptime!(StagePlan::new(
@@ -331,13 +402,57 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
             request,
             owner: plan.owner(),
         });
-
+        let in_flight = comptime!(pipelining.stage_count());
         // Every slot's barriers are declared before any slot's data: the barriers stay in use to
         // the end, while the data is what `free` hands to what the kernel declares after the walk,
-        // which takes it only as one run.
+        // which takes it only as one run. A ring the units fill takes no more slots than it has
+        // stages in flight, so it meets on the first of these.
+        let meetings = Stages::<P>::meetings(comptime!(plan.clone()), in_flight);
+        // Later slots share buffers the first slot owns, so it is built first, and the ring is
+        // sized by what it holds.
+        let first = sources.staged(&sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
+        let ring = Stages::<P>::ring_of(&first, &sources, comptime!(plan.clone()), in_flight);
+        let slots = Stages::<P>::slots_over(
+            &sources,
+            &first,
+            &meetings,
+            comptime!(plan.clone()),
+            comptime!(spec.clone()),
+            ring.slot_count,
+        );
+        Stages::wrap(slots, sources.clone(), ring, plan.fillers())
+    }
+
+    /// How the ring of `in_flight` stages whose first slot holds `first`, filled from `sources`
+    /// as `plan` says, is laid out: where the units fill every stage of more than one in flight
+    /// and hold each fill in registers, its waiting stages wait there; elsewhere in slots.
+    fn ring_of(
+        first: &P,
+        sources: &P,
+        #[comptime] plan: StagePlan,
+        #[comptime] in_flight: usize,
+    ) -> comptime_type!(RingShape) {
+        let by_units = comptime!(
+            in_flight > 1
+                && plan.sync() != Rendezvous::Barrier
+                && plan.fillers() == 0
+                && !plan.refills(FIRST_SLOT).contains(&Refill::Once)
+        );
+        if by_units {
+            let fetched = first.holds_fill_in_registers(sources);
+            let bytes = first.stage_bytes();
+            let shared = shared_memory_bytes();
+            comptime!(RingShape::by_units(in_flight, fetched, bytes, shared))
+        } else {
+            comptime!(RingShape::in_slots(in_flight))
+        }
+    }
+
+    /// The rendezvous of `count` slots as `plan` says.
+    fn meetings(#[comptime] plan: StagePlan, #[comptime] count: usize) -> Sequence<Meeting> {
         let mut meetings = Sequence::<Meeting>::new();
         #[unroll]
-        for _ in 0..depth {
+        for _ in 0..count {
             meetings.push(Meeting::new(
                 plan.sync(),
                 plan.collective_full(),
@@ -346,15 +461,26 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
                 plan.fillers(),
             ));
         }
-        // Later slots share buffers the first slot owns, so it is built first.
-        let first = sources.staged(sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
+        meetings
+    }
+
+    /// `count` slots staging `sources` as `spec` asks, the first holding `first`, which later
+    /// slots share buffers with where `plan` says, each meeting on its own of `meetings`.
+    fn slots_over(
+        sources: &P,
+        first: &P,
+        meetings: &Sequence<Meeting>,
+        #[comptime] plan: StagePlan,
+        #[comptime] spec: StageSpec,
+        #[comptime] count: usize,
+    ) -> Sequence<Slot<P>> {
         let mut slots = Sequence::<Slot<P>>::new();
         #[unroll]
-        for slot in 0..depth {
+        for slot in 0..count {
             let data = if comptime!(slot == FIRST_SLOT) {
                 first.clone()
             } else {
-                sources.staged(&first, spec.clone(), plan.refills(slot))
+                sources.staged(first, spec.clone(), plan.refills(slot))
             };
             slots.push(Slot::wrap(
                 data,
@@ -362,27 +488,28 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
                 plan.refills(slot),
             ));
         }
-        Stages::wrap(slots, sources.clone(), depth, plan.fillers())
+        slots
     }
 }
 
 #[cube]
 impl Stages<OperandPair> {
-    /// The `depth` slots staging the operands `staged` names as `request` asks.
+    /// The stages of the operands `staged` names as `request` asks, `pipelining` of them in
+    /// flight.
     fn pair(
         walk: &Walk,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] staged: StagedOperands,
         #[comptime] request: StageRequest,
-        #[comptime] depth: usize,
+        #[comptime] pipelining: Pipelining,
     ) -> Stages<OperandPair> {
         let sources = OperandPair {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
             staged,
         };
-        Stages::new(walk, &sources, request, depth)
+        Stages::new(walk, &sources, request, pipelining)
     }
 }
 
@@ -524,11 +651,10 @@ pub fn register_fetched_registers(this: &Tile, src: &Tile) -> comptime_type!(Opt
     let transposed = transposed_fetched_lines(this, src);
     comptime!(match fill {
         Some(FetchedFill::Straight) => straight.map(|scalars| {
-            Prefetch::straight_registers(scalars / width, width, src.element().size_bits())
+            straight_registers(scalars / width, width, src.element().size_bits())
         }),
-        Some(FetchedFill::Transposed) => transposed.map(|(lines, width)| {
-            Prefetch::straight_registers(lines, width, src.element().size_bits())
-        }),
+        Some(FetchedFill::Transposed) => transposed
+            .map(|(lines, width)| { straight_registers(lines, width, src.element().size_bits()) }),
         Some(FetchedFill::Decoded) => decoded,
         None => None,
     })
@@ -684,21 +810,24 @@ fn register_store_blocks<T: Numeric, W: Size>(this: &mut Tile, lines: &Array<Vec
 }
 
 /// The 32-bit registers a unit holds of `stage`'s fill from `src` between its loads and its
-/// stores, `None` where they cannot hold it: scales kept beside the values, a delivery that lands
-/// without the units, or a fill a register fetch does not hold.
+/// stores, `None` where they cannot hold it: scales kept beside the values, an engine that lands
+/// the fill without the units, or a fill a register fetch does not hold (one that converts,
+/// rewidens, gathers or packs its source or masks its stage, a decoding fill whose scales are not
+/// held as words, a stage whose per-unit share is unknown).
 #[cube]
-fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
+pub(crate) fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
     let beside = src.scales_beside();
-    let delivery = src.delivery();
+    let engine = src.delivery();
     let registers = stage.register_fetched_registers(src);
-    comptime!(registers.filter(|_| !beside && delivery.holds(Prefetch::InRegisters).is_ok()))
+    comptime!(registers.filter(|_| !beside && engine == CopyEngine::Units))
 }
 
 #[cube]
 impl Stages<OperandPair> {
     /// Whether every unit can hold its share of both operands' fill of a slot in registers
-    /// between the fill's loads and its stores: the cases [`Prefetch::InRegisters`] lists, but
-    /// for the depth.
+    /// between the fill's loads and its stores, within [`MOST_FETCHED_REGISTERS`]: what one
+    /// stage in flight batches its fill's loads ahead of its stores under.
+    #[allow(dead_code)] // Reached through its expand, from the walk.
     pub(crate) fn fills_through_registers(&self) -> comptime_type!(bool) {
         let staged = self.slots.index(FIRST_SLOT);
         let operands = comptime!(staged.data().staged);
@@ -709,30 +838,7 @@ impl Stages<OperandPair> {
             operands == StagedOperands::Both
                 && !fixed
                 && self.fillers == 0
-                && matches!((lhs, rhs), (Some(l), Some(r)) if Prefetch::fits_registers(l + r))
-        )
-    }
-
-    /// Whether a walk can load the operand these stages read where it lies a step ahead of the
-    /// contraction reading it, the staged operand's fill held in registers meanwhile: the cases
-    /// [`Prefetch::StepAhead`] lists.
-    #[allow(dead_code)] // Reached through its expand, from the step-ahead schedule.
-    pub(crate) fn leads_steps(&self) -> comptime_type!(bool) {
-        let staged = self.slots.index(FIRST_SLOT);
-        let operands = comptime!(staged.data().staged);
-        let fixed = staged.has_fixed();
-        let lhs = registers_holding_fill(&staged.data().lhs, &self.sources.lhs);
-        let rhs = registers_holding_fill(&staged.data().rhs, &self.sources.rhs);
-        let registers = comptime!(match operands {
-            StagedOperands::Lhs => lhs,
-            StagedOperands::Rhs => rhs,
-            StagedOperands::Both => None,
-        });
-        comptime!(
-            self.depth == 1
-                && !fixed
-                && self.fillers == 0
-                && registers.is_some_and(Prefetch::fits_registers)
+                && matches!((lhs, rhs), (Some(l), Some(r)) if fits_registers(l + r))
         )
     }
 
@@ -751,8 +857,8 @@ impl Stages<OperandPair> {
         comptime!((lhs, rhs))
     }
 
-    /// Registers holding one unit's fill of both operands across a contraction; only where
-    /// [`prefetches_in_registers`](Stages::prefetches_in_registers) holds.
+    /// Registers holding one unit's fill of both operands across a contraction; only where the
+    /// ring holds its waiting stages in registers, or batches a fill's loads.
     #[allow(dead_code)] // Reached through its expand, from `prefetched`.
     pub(crate) fn fetch_buffers<Lhs: Numeric, Rhs: Numeric>(&self) -> FetchBuffers<Lhs, Rhs> {
         let staged = self.slots.index(FIRST_SLOT);
@@ -871,13 +977,13 @@ impl Stages<OperandPair> {
 
 impl<T: CubeType> StagesExpand<T>
 where
-    StagesExpand<T>: StagesFill,
+    StagesExpand<T>: StagesFill + StagesWalk<T>,
 {
-    pub fn __expand_pipelined_method<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
+    pub fn __expand_walk_method<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
     where
         F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
     {
-        schedule::expand_pipelined::<T, F>(self, scope, walk, compute)
+        StagesWalk::walk(self, scope, walk, compute)
     }
 }
 
@@ -897,26 +1003,13 @@ impl StagesExpand<OperandPair> {
 }
 
 impl StagesExpand<OperandPair> {
-    pub fn __expand_walk_method<F>(
-        &mut self,
-        scope: &Scope,
-        walk: WalkExpand,
-        prefetch: Prefetch,
-        compute: F,
-    ) where
-        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-    {
-        schedule::expand_walk(self, scope, walk, prefetch, compute)
-    }
-
     pub fn __expand_walk_steps_method(
         &mut self,
         scope: &Scope,
         walk: WalkExpand,
-        prefetch: Prefetch,
         contractor: BoxedStepContractor<'_>,
     ) {
-        schedule::expand_walk_steps(self, scope, walk, prefetch, contractor)
+        schedule::expand_walk_steps(self, scope, walk, contractor)
     }
 }
 
@@ -947,24 +1040,6 @@ where
         region: &RegionExpand,
     ) -> &mut SlotExpand<T> {
         schedule::placed_slot::<T>(self, scope, slot, region)
-    }
-}
-
-impl StagesExpand<OperandPair> {
-    /// [`pipelined`](Stages::pipelined) with the next region's loads held in registers across the
-    /// current contraction: [`Prefetch::InRegisters`].
-    ///
-    /// Falls back to [`pipelined`](Stages::pipelined) in the cases
-    /// [`Prefetch::InRegisters`] lists.
-    pub(crate) fn __expand_prefetched_method<F>(
-        &mut self,
-        scope: &Scope,
-        walk: WalkExpand,
-        compute: F,
-    ) where
-        F: FnMut(&Scope, &mut SlotExpand<OperandPair>, &RegionExpand),
-    {
-        schedule::expand_prefetched::<F>(self, scope, walk, compute)
     }
 }
 

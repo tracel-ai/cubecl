@@ -63,15 +63,15 @@ pub fn mem_mut<'a>(this: &'a mut Tile, #[comptime] site: &str) -> &'a mut Memory
 }
 
 #[cube]
-pub fn delivery(this: &Tile) -> comptime_type!(Delivery) {
+pub fn delivery(this: &Tile) -> comptime_type!(CopyEngine) {
     match &this.kind() {
         TileKind::Memory(d) => comptime!(d.access().delivery),
-        TileKind::TmaGmem(_) => comptime!(Delivery::Tma),
+        TileKind::TmaGmem(_) => comptime!(CopyEngine::Tma),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::delivery: a resident fragment is not a stage source")
         }
         // A procedural tile's values, and a plane's own lines, are written by the units.
-        TileKind::Procedural(_) | TileKind::Lines(_) => comptime!(Delivery::SyncPerUnit),
+        TileKind::Procedural(_) | TileKind::Lines(_) => comptime!(CopyEngine::Units),
     }
 }
 

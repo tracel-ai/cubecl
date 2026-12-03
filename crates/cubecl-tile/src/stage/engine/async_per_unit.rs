@@ -1,4 +1,4 @@
-//! [`Delivery::AsyncPerUnit`]: each unit hands its lines to the copy engine (`cp.async`) rather
+//! [`CopyEngine::AsyncCopy`]: each unit hands its lines to the copy engine (`cp.async`) rather
 //! than loading and storing them, so they land in the stage without passing through its
 //! registers, after the fill has returned, on the arrivals the slot's barrier counts.
 //!

@@ -2,7 +2,8 @@
 //! `define()` for a set of stage configurations on stubbed devices, and a hash of its IR is
 //! compared with the one recorded. A change that reshapes the schedules without meaning to change
 //! a kernel keeps every hash; one that changes a kernel on purpose says which, and why, in
-//! [`RECORDED`].
+//! [`ROWS`]: each row names the hash the schedules expanded it to before stages in flight were
+//! counted apart from the copy engine ([`BASELINE`]), and whether it keeps it.
 //!
 //! The devices are stubs: what the Lowering reads to choose a copy engine and a ring (an async
 //! copy engine, a TMA engine and the barrier their copies land on, the shared memory a cube
@@ -11,7 +12,8 @@
 //! reads how the device converts its field, so the hashes hold for the device they were recorded
 //! on (a gfx1151 under HIP): the test is ignored by default and run with `--ignored` against a
 //! change to the schedules. `CUBECL_TILE_RECORD_IR=1` prints the table to
-//! record instead of checking it.
+//! record instead of checking it, `CUBECL_TILE_ROW=<name>` expands that row alone, and
+//! `CUBECL_TILE_DUMP_IR=<path>` writes the IR last hashed there, to diff against another tree's.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -24,8 +26,8 @@ use cubecl::ir::{
 use cubecl::prelude::*;
 use cubecl::profile::TimingMethod;
 use cubecl::zspace::shape;
-use cubecl_tile::launch::{Delivery, Grid};
-use cubecl_tile::stage::{Prefetch, StagedOperands, StepContractor};
+use cubecl_tile::launch::Grid;
+use cubecl_tile::stage::{StagedOperands, StepContractor};
 use cubecl_tile::*;
 
 use crate::support::TestInput;
@@ -38,8 +40,8 @@ const K: Dimension = Dimension(2);
 /// The software instruction the rings' leaves run.
 const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
-/// `c += a · b` over a walk of `K` whose regions are staged `depth` deep, the next stage waiting
-/// where `prefetch` says, each cube's box contracted whole out of each stage.
+/// `c += a · b` over a walk of `K`, `depth` of its stages in flight, each cube's box contracted
+/// whole out of each stage.
 #[cube(launch, create_dummy_kernel)]
 fn ir_ring_pair(
     a: &TileTensor<'_>,
@@ -49,7 +51,6 @@ fn ir_ring_pair(
     #[comptime] cubes: Level,
     #[comptime] steps: Level,
     #[comptime] depth: usize,
-    #[comptime] prefetch: Prefetch,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
@@ -59,8 +60,9 @@ fn ir_ring_pair(
         let b = b.at(&cube);
         let c = c.at(&cube);
         let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, depth, None);
-        stages.walk(walk, prefetch, |slot, region| {
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, pipelining, None);
+        stages.walk(walk, |slot, region| {
             let mut c_r = c
                 .at(region)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -83,7 +85,6 @@ fn ir_ring_steps(
     #[comptime] steps: Level,
     #[comptime] inner: Level,
     #[comptime] depth: usize,
-    #[comptime] prefetch: Prefetch,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
@@ -94,10 +95,18 @@ fn ir_ring_steps(
         let c = c.at(&cube);
         let walk = cube.over(&steps);
         let staged = comptime!(StagedOperands::Rhs);
-        let mut stages =
-            Stages::smem_staging(&walk, &a, &b, staged, StageStorage::STRIDED, depth, None);
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = Stages::smem_staging(
+            &walk,
+            &a,
+            &b,
+            staged,
+            StageStorage::STRIDED,
+            pipelining,
+            None,
+        );
         let contractor = LeafSteps::new(&c, inner.clone());
-        stages.walk_steps(walk, prefetch, contractor);
+        stages.walk_steps(walk, contractor);
     }
 }
 
@@ -275,29 +284,36 @@ impl Stub {
 pub(crate) fn ir_hash(kernel: &impl CubeKernel, base: &str) -> u64 {
     let text = kernel.define().body.to_string();
     let text = strip_entrypoint_suffix(&text, base);
+    if let Ok(path) = std::env::var("CUBECL_TILE_DUMP_IR") {
+        std::fs::write(path, &text).unwrap();
+    }
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
 }
 
-/// `text` with every `{base}_xxxxxxxx` (an entrypoint name) written `{base}`.
+/// `text` with every name that starts `{base}` and ends `_xxxxxxxx` (an entrypoint's, its generic
+/// arguments between) cut back to the name without those eight hex digits.
 fn strip_entrypoint_suffix(text: &str, base: &str) -> String {
-    let pattern = format!("{base}_");
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(&pattern) {
-        out.push_str(&rest[..at + base.len()]);
-        let after = &rest[at + pattern.len()..];
-        let hex = after
-            .chars()
-            .take(8)
-            .take_while(char::is_ascii_hexdigit)
-            .count();
-        rest = if hex == 8 {
-            &after[8..]
+    while let Some(at) = rest.find(base) {
+        let name_end = rest[at..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(rest.len(), |end| at + end);
+        let name = &rest[at..name_end];
+        let hashed = name.len() >= base.len() + 9
+            && name.as_bytes()[name.len() - 9] == b'_'
+            && name[name.len() - 8..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit());
+        out.push_str(&rest[..at]);
+        out.push_str(if hashed {
+            &name[..name.len() - 9]
         } else {
-            &rest[at + base.len()..]
-        };
+            name
+        });
+        rest = &rest[name_end..];
     }
     out.push_str(rest);
     out
@@ -335,21 +351,11 @@ impl Box {
     };
 }
 
-/// How a test binds the ring's staged operands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Binding {
-    /// As the launch binds them.
-    Derived,
-    /// Moved by the async copy engine, the caller says.
-    AsyncCopy,
-}
-
 /// The launch, the bound `a`, `b` and `c` of `boxed` in `f16`, the walk's cube and step levels and,
 /// for a step-wise contraction, the level of its steps (half a region deep).
 fn ring_operands(
     client: &Client,
     boxed: Box,
-    binding: Binding,
 ) -> (Launcher, [TileTensorLaunch; 3], Level, Level, Level) {
     let (edge, depth) = (boxed.edge, boxed.depth);
     let k = depth * boxed.regions;
@@ -373,24 +379,16 @@ fn ring_operands(
             .generate_without_host_data()
     };
     let (a, b, c) = (tensor(edge, k), tensor(k, edge), tensor(edge, edge));
-    let bind = |handle: &cubecl::std::tensor::TensorHandle, dims: &'static [Dimension], staged| {
-        let arg = launcher
+    let bind = |handle: &cubecl::std::tensor::TensorHandle, dims: &'static [Dimension]| {
+        launcher
             .arg(handle.clone().binding(), f16)
             .dimensions(dims)
-            .vectorize(boxed.width);
-        match (binding, staged) {
-            (Binding::AsyncCopy, true) => arg.delivery(Delivery::AsyncPerUnit),
-            _ => arg,
-        }
-        .build()
-        .unwrap()
-        .arg()
+            .vectorize(boxed.width)
+            .build()
+            .unwrap()
+            .arg()
     };
-    let args = [
-        bind(&a, &[M, K], true),
-        bind(&b, &[K, N], true),
-        bind(&c, &[M, N], false),
-    ];
+    let args = [bind(&a, &[M, K]), bind(&b, &[K, N]), bind(&c, &[M, N])];
     let partitioning = launcher.partitioning();
     let (cubes, steps, inner) = (
         partitioning.level(0),
@@ -400,16 +398,10 @@ fn ring_operands(
     (launcher, args, cubes, steps, inner)
 }
 
-/// The IR hash of [`ir_ring_pair`] over `boxed`, `depth` slots under `prefetch`, on `stub`.
-fn ring_pair_hash(
-    stub: Stub,
-    boxed: Box,
-    binding: Binding,
-    depth: usize,
-    prefetch: Prefetch,
-) -> u64 {
+/// The IR hash of [`ir_ring_pair`] over `boxed`, `depth` stages in flight, on `stub`.
+fn ring_pair_hash(stub: Stub, boxed: Box, depth: usize) -> u64 {
     let client = cubecl::test_device().client();
-    let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, boxed, binding);
+    let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, boxed);
     let kernel = ir_ring_pair::create_dummy_kernel(
         stub.properties(),
         Arc::new(TargetProperties::default()),
@@ -422,16 +414,14 @@ fn ring_pair_hash(
         cubes,
         steps,
         depth,
-        prefetch,
     );
     ir_hash(&kernel, "ir_ring_pair")
 }
 
-/// The IR hash of [`ir_ring_steps`] over `boxed`, `depth` slots under `prefetch`, on `stub`.
-fn ring_steps_hash(stub: Stub, boxed: Box, depth: usize, prefetch: Prefetch) -> u64 {
+/// The IR hash of [`ir_ring_steps`] over `boxed`, `depth` stages in flight, on `stub`.
+fn ring_steps_hash(stub: Stub, boxed: Box, depth: usize) -> u64 {
     let client = cubecl::test_device().client();
-    let (launcher, [a, b, c], cubes, steps, inner) =
-        ring_operands(&client, boxed, Binding::Derived);
+    let (launcher, [a, b, c], cubes, steps, inner) = ring_operands(&client, boxed);
     let kernel = ir_ring_steps::create_dummy_kernel(
         stub.properties(),
         Arc::new(TargetProperties::default()),
@@ -445,7 +435,6 @@ fn ring_steps_hash(stub: Stub, boxed: Box, depth: usize, prefetch: Prefetch) -> 
         steps,
         inner,
         depth,
-        prefetch,
     );
     ir_hash(&kernel, "ir_ring_steps")
 }
@@ -454,7 +443,7 @@ fn ring_steps_hash(stub: Stub, boxed: Box, depth: usize, prefetch: Prefetch) -> 
 #[derive(Clone, Copy, Debug)]
 enum Kernel {
     /// [`ir_ring_pair`], both operands `f16` and staged.
-    Pair(Box, Binding),
+    Pair(Box),
     /// [`ir_ring_steps`], the rhs staged, the lhs read where it lies.
     Steps(Box),
     /// An NVFP4 weight decoded by the fill beside an `f16` activation
@@ -462,26 +451,45 @@ enum Kernel {
     Decoded,
 }
 
-/// One configuration: the kernel, the device, the slots and where the next stage waits.
+/// What a row's IR is to the baseline's ([`BASELINE`]).
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// The row's own baseline hash: the refactor keeps the kernel.
+    Kept,
+    /// The baseline hash of the row named: the kernel is the one that configuration expanded to,
+    /// for the reason given.
+    AsBaseline(&'static str, &'static str),
+    /// A kernel no baseline configuration expanded to, for the reason given.
+    Changed(&'static str),
+}
+
+impl Expect {
+    /// Why the row's IR is what it is to the baseline's.
+    fn reason(&self) -> &'static str {
+        match self {
+            Expect::Kept => "kept",
+            Expect::AsBaseline(_, why) | Expect::Changed(why) => why,
+        }
+    }
+}
+
+/// One configuration: the kernel, the device and the stages in flight, under the name of the
+/// baseline row it was, and what its IR is to the baseline's.
 #[derive(Clone, Copy, Debug)]
 struct Row {
     name: &'static str,
     kernel: Kernel,
     stub: Stub,
-    depth: usize,
-    prefetch: Prefetch,
+    in_flight: usize,
+    expect: Expect,
 }
 
 impl Row {
     fn hash(&self) -> u64 {
         match self.kernel {
-            Kernel::Pair(boxed, binding) => {
-                ring_pair_hash(self.stub, boxed, binding, self.depth, self.prefetch)
-            }
-            Kernel::Steps(boxed) => ring_steps_hash(self.stub, boxed, self.depth, self.prefetch),
-            Kernel::Decoded => {
-                super::scaled::staged_stepped_ir_hash(self.stub, self.depth, self.prefetch)
-            }
+            Kernel::Pair(boxed) => ring_pair_hash(self.stub, boxed, self.in_flight),
+            Kernel::Steps(boxed) => ring_steps_hash(self.stub, boxed, self.in_flight),
+            Kernel::Decoded => super::scaled::staged_stepped_ir_hash(self.stub, self.in_flight),
         }
     }
 }
@@ -490,159 +498,168 @@ const fn row(
     name: &'static str,
     kernel: Kernel,
     stub: Stub,
-    depth: usize,
-    prefetch: Prefetch,
+    in_flight: usize,
+    expect: Expect,
 ) -> Row {
     Row {
         name,
         kernel,
         stub,
-        depth,
-        prefetch,
+        in_flight,
+        expect,
     }
 }
 
-const SMALL: Kernel = Kernel::Pair(Box::SMALL, Binding::Derived);
-const BIG: Kernel = Kernel::Pair(Box::BIG, Binding::Derived);
-const SMALL_ASYNC: Kernel = Kernel::Pair(Box::SMALL, Binding::AsyncCopy);
+const SMALL: Kernel = Kernel::Pair(Box::SMALL);
+const BIG: Kernel = Kernel::Pair(Box::BIG);
 const STEPS: Kernel = Kernel::Steps(Box::SMALL);
 
-/// Every configuration pinned, by name.
+/// Two in flight hold the next stage in registers behind two slots where the units fill them.
+const HELD_IN_TWO_SLOTS: &str = "two in flight, the units filling: the next stage is held in \
+                                 registers behind two slots, the old register prefetch two deep";
+/// The device has a copy engine, which the Lowering now chooses for a stage copied as it lies.
+const CHOSEN_ENGINE: &str = "the device has the copy engine, which the Lowering chooses for a \
+                             stage copied as it lies; it was the binding's to state";
+
+/// Every configuration pinned, under the name it had in the baseline.
 const ROWS: &[Row] = &[
-    row(
-        "units_small_slots_1",
-        SMALL,
-        Stub::Rdna4,
-        1,
-        Prefetch::InSlots,
-    ),
+    row("units_small_slots_1", SMALL, Stub::Rdna4, 1, Expect::Kept),
     row(
         "units_small_slots_2",
         SMALL,
         Stub::Rdna4,
         2,
-        Prefetch::InSlots,
+        Expect::AsBaseline("units_small_registers_2", HELD_IN_TWO_SLOTS),
     ),
     row(
         "units_small_slots_3",
         SMALL,
         Stub::Rdna4,
         3,
-        Prefetch::InSlots,
+        Expect::Changed("three in flight hold two stages in two register buffers behind two slots"),
     ),
     row(
         "units_small_registers_1",
         SMALL,
         Stub::Rdna4,
-        1,
-        Prefetch::InRegisters,
+        2,
+        Expect::AsBaseline("units_small_registers_2", HELD_IN_TWO_SLOTS),
     ),
     row(
         "units_small_registers_2",
         SMALL,
         Stub::Rdna4,
         2,
-        Prefetch::InRegisters,
+        Expect::Kept,
     ),
     row(
         "units_small_tight_slots_1",
         SMALL,
         Stub::Rdna4Tight,
         1,
-        Prefetch::InSlots,
+        Expect::Kept,
     ),
     row(
         "units_small_tight_registers_1",
         SMALL,
         Stub::Rdna4Tight,
-        1,
-        Prefetch::InRegisters,
+        2,
+        Expect::Kept,
     ),
-    row("units_big_slots_1", BIG, Stub::Rdna4, 1, Prefetch::InSlots),
-    row("units_big_slots_2", BIG, Stub::Rdna4, 2, Prefetch::InSlots),
+    row("units_big_slots_1", BIG, Stub::Rdna4, 1, Expect::Kept),
+    row(
+        "units_big_slots_2",
+        BIG,
+        Stub::Rdna4,
+        2,
+        Expect::Changed(
+            "a fill past 64 registers is held in registers with two in flight: no register \
+             budget past one in flight",
+        ),
+    ),
     row(
         "units_big_registers_1",
         BIG,
         Stub::Rdna4,
-        1,
-        Prefetch::InRegisters,
+        2,
+        Expect::Changed(
+            "a fill past 64 registers is held in registers with two in flight: no register \
+             budget past one in flight",
+        ),
     ),
     row(
         "units_big_registers_2",
         BIG,
         Stub::Rdna4,
         2,
-        Prefetch::InRegisters,
+        Expect::Changed(
+            "a fill past 64 registers is held in registers with two in flight: no register \
+             budget past one in flight",
+        ),
     ),
-    row(
-        "async_small_slots_1",
-        SMALL_ASYNC,
-        Stub::H100,
-        1,
-        Prefetch::InSlots,
-    ),
-    row(
-        "async_small_slots_2",
-        SMALL_ASYNC,
-        Stub::H100,
-        2,
-        Prefetch::InSlots,
-    ),
-    row(
-        "async_small_slots_3",
-        SMALL_ASYNC,
-        Stub::H100,
-        3,
-        Prefetch::InSlots,
-    ),
+    row("async_small_slots_1", SMALL, Stub::H100, 1, Expect::Kept),
+    row("async_small_slots_2", SMALL, Stub::H100, 2, Expect::Kept),
+    row("async_small_slots_3", SMALL, Stub::H100, 3, Expect::Kept),
     row(
         "h100_units_small_slots_1",
         SMALL,
         Stub::H100,
         1,
-        Prefetch::InSlots,
+        Expect::AsBaseline("async_small_slots_1", CHOSEN_ENGINE),
     ),
     row(
         "h100_units_small_slots_2",
         SMALL,
         Stub::H100,
         2,
-        Prefetch::InSlots,
+        Expect::AsBaseline("async_small_slots_2", CHOSEN_ENGINE),
     ),
     row(
         "h100_units_small_registers_2",
         SMALL,
         Stub::H100,
         2,
-        Prefetch::InRegisters,
+        Expect::AsBaseline("async_small_slots_2", CHOSEN_ENGINE),
     ),
-    row("steps_slots_1", STEPS, Stub::Rdna4, 1, Prefetch::InSlots),
-    row("steps_ahead_1", STEPS, Stub::Rdna4, 1, Prefetch::StepAhead),
+    row("steps_slots_1", STEPS, Stub::Rdna4, 1, Expect::Kept),
+    row(
+        "steps_ahead_1",
+        STEPS,
+        Stub::Rdna4,
+        2,
+        Expect::Changed(
+            "the step lead is the contraction of two in flight: the staged operand is held in \
+             registers behind two slots, step 0 loaded in the contraction",
+        ),
+    ),
     row(
         "decoded_slots_1",
         Kernel::Decoded,
         Stub::Rdna4,
         1,
-        Prefetch::InSlots,
+        Expect::Kept,
     ),
     row(
         "decoded_registers_1",
         Kernel::Decoded,
         Stub::Rdna4,
-        1,
-        Prefetch::InRegisters,
+        2,
+        Expect::AsBaseline("decoded_registers_2", HELD_IN_TWO_SLOTS),
     ),
     row(
         "decoded_registers_2",
         Kernel::Decoded,
         Stub::Rdna4,
         2,
-        Prefetch::InRegisters,
+        Expect::Kept,
     ),
 ];
 
-/// The hash each row's IR had when it was recorded, by name.
-const RECORDED: &[(&str, u64)] = &[
+/// The hash each row's IR had before stages in flight were counted apart from the copy engine
+/// (an entrypoint's generic arguments kept, its hash cut), under the schedule each named: `slots` a stage in a slot of its own, `registers` the next
+/// stage held in registers, `ahead` the operand read in place loaded a step ahead, the number the
+/// slots.
+const BASELINE: &[(&str, u64)] = &[
     ("units_small_slots_1", 0x6162dfdb3da389f8),
     ("units_small_slots_2", 0x8ec9ce62eb04cf0f),
     ("units_small_slots_3", 0xf7992da4b125be81),
@@ -662,33 +679,80 @@ const RECORDED: &[(&str, u64)] = &[
     ("h100_units_small_registers_2", 0xb3fbfa94f34d1d66),
     ("steps_slots_1", 0xe5aeb4d4ee74dda6),
     ("steps_ahead_1", 0xb1c716cb2b740f61),
-    ("decoded_slots_1", 0xd80a90b2d3d6aaa1),
-    ("decoded_registers_1", 0x922bd5e8e1f8c8f6),
-    ("decoded_registers_2", 0x528b5032383ea4ed),
+    ("decoded_slots_1", 0x7155e468eb3dc262),
+    ("decoded_registers_1", 0x6599c1c8e60912ec),
+    ("decoded_registers_2", 0xdf5b51ed6e57d634),
 ];
 
-/// Every row's IR hashes as recorded.
+/// The hash each row's IR has now, by name.
+const RECORDED: &[(&str, u64)] = &[
+    ("units_small_slots_1", 0x6162dfdb3da389f8),
+    ("units_small_slots_2", 0xb3fbfa94f34d1d66),
+    ("units_small_slots_3", 0xc22a1de741bbaf97),
+    ("units_small_registers_1", 0xb3fbfa94f34d1d66),
+    ("units_small_registers_2", 0xb3fbfa94f34d1d66),
+    ("units_small_tight_slots_1", 0x6162dfdb3da389f8),
+    ("units_small_tight_registers_1", 0x52aadc56951a760b),
+    ("units_big_slots_1", 0xd53fa1ab0f1d9f6e),
+    ("units_big_slots_2", 0xfee57061a83fd6ef),
+    ("units_big_registers_1", 0xfee57061a83fd6ef),
+    ("units_big_registers_2", 0xfee57061a83fd6ef),
+    ("async_small_slots_1", 0xcb2f2f6159d46c19),
+    ("async_small_slots_2", 0x959d30472c7c62eb),
+    ("async_small_slots_3", 0x8d852c6a4c7511fe),
+    ("h100_units_small_slots_1", 0xcb2f2f6159d46c19),
+    ("h100_units_small_slots_2", 0x959d30472c7c62eb),
+    ("h100_units_small_registers_2", 0x959d30472c7c62eb),
+    ("steps_slots_1", 0xe5aeb4d4ee74dda6),
+    ("steps_ahead_1", 0x06187e6b6ef0f8d9),
+    ("decoded_slots_1", 0x7155e468eb3dc262),
+    ("decoded_registers_1", 0xdf5b51ed6e57d634),
+    ("decoded_registers_2", 0xdf5b51ed6e57d634),
+];
+
+/// The hash `table` holds for `name`.
+fn hash_in(table: &[(&str, u64)], name: &str) -> u64 {
+    table
+        .iter()
+        .find(|(row, _)| *row == name)
+        .unwrap_or_else(|| panic!("no hash recorded for {name}"))
+        .1
+}
+
+/// Every row's IR hashes as recorded, and is to the baseline's what the row expects.
 #[test]
 #[ignore = "pins the stage schedules' IR as recorded on the HIP runtime; run with --ignored"]
 fn the_stage_schedules_expand_to_the_recorded_ir() {
     let recording = std::env::var("CUBECL_TILE_RECORD_IR").is_ok_and(|value| value == "1");
     let mut mismatches = Vec::new();
     for row in ROWS {
-        let hash = row.hash();
-        if recording {
-            println!("    (\"{}\", 0x{hash:016x}),", row.name);
+        if std::env::var("CUBECL_TILE_ROW").is_ok_and(|only| only != row.name) {
             continue;
         }
-        let recorded = RECORDED
-            .iter()
-            .find(|(name, _)| *name == row.name)
-            .unwrap_or_else(|| panic!("no hash recorded for {}", row.name))
-            .1;
+        let hash = row.hash();
+        if recording {
+            println!(
+                "    (\"{}\", 0x{hash:016x}), // {}",
+                row.name,
+                row.expect.reason()
+            );
+            continue;
+        }
+        let recorded = hash_in(RECORDED, row.name);
         if hash != recorded {
             mismatches.push(format!(
                 "{}: 0x{hash:016x}, recorded 0x{recorded:016x}",
                 row.name
             ));
+        }
+        let baseline = hash_in(BASELINE, row.name);
+        let holds = match row.expect {
+            Expect::Kept => hash == baseline,
+            Expect::AsBaseline(other, _) => hash == hash_in(BASELINE, other),
+            Expect::Changed(_) => hash != baseline,
+        };
+        if !holds {
+            mismatches.push(format!("{}: not {:?}", row.name, row.expect));
         }
     }
     assert!(
@@ -704,9 +768,9 @@ fn the_stage_schedules_expand_to_the_recorded_ir() {
 fn an_entrypoint_suffix_is_cut_back_to_its_kernel_name() {
     assert_eq!(
         strip_entrypoint_suffix(
-            "func @ir_ring_pair_0a1b2c3d() ir_ring_pair_x",
+            "func @ir_ring_pair_0a1b2c3d() ir_ring_pair_x ir_ring_pair_a_f32_0a1b2c3d",
             "ir_ring_pair"
         ),
-        "func @ir_ring_pair() ir_ring_pair_x"
+        "func @ir_ring_pair() ir_ring_pair_x ir_ring_pair_a_f32"
     );
 }
