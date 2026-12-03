@@ -455,8 +455,9 @@ fn scale_word<NS: Size>(
     Vector::<BlockScale, NS>::reinterpret(word)
 }
 
-/// The step's `blocks` scales of row `served`, one a block of `block` along `k`, each read and
-/// narrowed on its own.
+/// The step's `blocks` scales of row `served`, one a block of `block` along `k`, each read on its
+/// own: its stored bits as they lie where it is stored as the instruction reads it, a byte in
+/// memory; decoded and narrowed elsewhere.
 #[cube]
 fn block_scales<NS: Size>(
     factor: &Factor,
@@ -466,6 +467,8 @@ fn block_scales<NS: Size>(
     #[comptime] blocks: usize,
     #[comptime] block: usize,
 ) -> Vector<BlockScale, NS> {
+    let scale = factor.innermost_scale();
+    let as_stored = stored_as_block_scale(&scale);
     let mut register = Vector::<BlockScale, NS>::empty();
     #[unroll]
     for b in 0..blocks {
@@ -474,10 +477,38 @@ fn block_scales<NS: Size>(
         let along_k = comptime!((b * block) as u32);
         let at =
             TileMatrix::value_coords(served, along_k.runtime(), 0usize, space, dimensions, 1usize);
-        let scale = factor.at_coords(&at, space.clone(), comptime!(Guard::Checked));
-        register.insert(b, BlockScale::cast_from(scale));
+        if comptime!(as_stored) {
+            let own = scale.scale_coords(&at, space);
+            let word = scale.scale_word_at(&own, comptime!(Guard::Checked));
+            register.insert(b, scale.scale_in_word::<BlockScale>(word, &own));
+        } else {
+            let value = factor.at_coords(&at, space.clone(), comptime!(Guard::Checked));
+            register.insert(b, BlockScale::cast_from(value));
+        }
     }
     register
+}
+
+/// Whether `scale` is held in memory as the instruction reads a block scale, a byte of its format
+/// each, plain or packed in words: its decoder then hands the bits on as they lie.
+#[cube]
+fn stored_as_block_scale(scale: &Tile) -> comptime_type!(bool) {
+    let memory = scale.is_memory();
+    let packing = scale.packing();
+    let element = scale.element();
+    let wanted = elem_type_of::<BlockScale>();
+    comptime!(
+        memory
+            && match packing {
+                Packing::Packed { field } =>
+                    Field::of_float(match wanted {
+                        ElemType::Float(kind) => kind,
+                        _ => FloatKind::F32,
+                    }) == field,
+                Packing::Plain => element == wanted && element.size() == 1,
+                Packing::Words { .. } => false,
+            }
+    )
 }
 
 /// The extent of a run of `values` along one dimension of an `ldmatrix` row, counted in lines of

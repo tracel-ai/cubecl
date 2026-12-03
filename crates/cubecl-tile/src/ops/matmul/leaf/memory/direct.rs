@@ -118,10 +118,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     // Every value this nest reads is read under its factor, so an `e2m1` operand is read as its
     // decoder plans, placed where the factor multiplies, its lift carried by the factor. A sum in
     // memory takes no level of it.
-    let whole = comptime!(DecodeSite {
-        into: None,
-        share: SumShare::Nothing,
-    });
+    let whole = comptime!(DecodeSite::of_leaf(None));
     let (lhs, rhs) = (lhs.planned(whole), rhs.planned(whole));
     for mat in 0..matrices {
         let lhs_mat = lhs.matrix_packed::<EL, L>(lhs_dimensions, mat);

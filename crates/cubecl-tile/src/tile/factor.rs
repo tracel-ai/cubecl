@@ -739,6 +739,10 @@ pub struct FactorReader {
     /// Whether there is a scale at all.
     #[cube(comptime)]
     pub scaled: bool,
+    /// How the values' decoder multiplies the scales in, and the lift their codes are read short
+    /// of ([`DecodePlan`]).
+    #[cube(comptime)]
+    pub plan: DecodePlan,
     /// Which batch matrix the lines are read from.
     pub matrix: usize,
 }
@@ -799,12 +803,9 @@ impl FactorReader {
             comptime!(self.values.clone()),
             comptime!(Guard::Checked),
         );
-        // Multiplied in `f32`, rounded to `E` once: a placed `e2m1` value is a lift short,
-        // which the factor carries, and the lift times a scale is past a half's range where its
-        // product with the value is not.
-        let scaled =
-            Vector::<f32, V>::cast_from(value) * Vector::<f32, V>::cast_from(scale * self.coarse);
-        Vector::<E, V>::cast_from(scaled)
+        // As the plan multiplies it in: in `E` where every product is exact there, in `f32`
+        // rounded to `E` once elsewhere, with the part of the lift the sum does not carry.
+        Decoder::new(comptime!(self.plan)).scaled::<E, E, V>(value, scale * self.coarse)
     }
 }
 

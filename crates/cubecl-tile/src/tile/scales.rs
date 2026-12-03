@@ -106,9 +106,9 @@ pub fn reader(
         // columns is read as their runs, each placed at its own column.
         let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
         // The levels the sum takes, and the part of the lift it carries, are its own; the reader
-        // multiplies in the rest.
-        let split = sum_split(this, scope, contracted_at);
-        let (factor, _) = this.carried_scales().split_by(scope, &split);
+        // multiplies in the rest, as the decoder of its site plans it.
+        let plan = Decoder::of(this, scope, DecodeSite::of_leaf(contracted_at), None).plan();
+        let (factor, _) = this.carried_scales().split_by(scope, &plan.split);
         if let Some(inner) = factor.innermost_tile() {
             check_innermost_scales(
                 &inner,
@@ -120,15 +120,11 @@ pub fn reader(
                 vector_size,
             );
         }
-        // A tile read placed carries its values' lift in its factor: one multiply of the coarse
-        // levels, met once, and every value read under the factor even where it has no scale.
-        let lift_log2 = this.__expand_codes_method(scope).lift_log2() - split.sum_lift_log2;
-        let lift = 2f64.powi(lift_log2);
-        let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
         FactorReaderExpand {
-            coarse,
+            coarse: factor.coarse(scope),
             inner: factor.innermost(),
-            scaled: factor.scaled() || lift != 1.0,
+            scaled: factor.scaled(),
+            plan,
             values,
             dimensions,
             vector_size,
@@ -159,22 +155,6 @@ fn check_innermost_scales(
          scales address, so one line lies under several scales; serve the factor one \
          value a line, or omit {innermost:?} from the scales"
     );
-}
-
-/// `coarse` under the values' `lift`: as it is where the lift is one.
-fn coarse_under_lift(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
-    if lift == 1.0 {
-        coarse
-    } else {
-        lifted(scope, coarse, lift)
-    }
-}
-
-/// `coarse` times the values' `lift`, a power of two.
-fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
-    let lift: NativeExpand<f32> =
-        cubecl::ir::ExpandValue::constant(lift.into(), f32::elem_type(scope)).into();
-    MulExpand::__expand_mul_method(coarse, scope, lift)
 }
 
 /// The split of these values' scales between a decode that lands them in `stage` and the sum
@@ -234,15 +214,6 @@ fn opened_split(operand: &TileExpand, scope: &Scope, other: &TileExpand) -> Opti
     let other = fragment_source::expand(scope, other);
     let share = SumShare::of_source(source, other)?;
     Some(split_of(operand, scope, source.element(other), share))
-}
-
-/// The split of these values a leaf reads where its sum contracts them at `contracted_at`, as
-/// the sum's opening computes it; every level kept where the sum takes none (`None`).
-fn sum_split(this: &TileExpand, scope: &Scope, contracted_at: Option<ElemType>) -> ScaleSplit {
-    match contracted_at {
-        Some(stage) => split_of(this, scope, Some(stage), SumShare::Opened),
-        None => ScaleSplit::whole(this.carried_scales().depth(), ProductsRead::Decoded),
-    }
 }
 
 /// [`Tile::served_as`].

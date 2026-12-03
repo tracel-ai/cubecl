@@ -261,10 +261,12 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
     let (sw, (finest, run)) = comptime!((load.values(), load.extents()[0]));
     let size!(SW) = sw;
     let size!(RUN) = run;
+    // The fragment contracts the landed values at `S`, the element the sum's opening reads them
+    // at too; they are read as the decoder of that site plans, placed where it multiplies.
+    let contracted_at = elem_type_of::<S>();
+    let this = this.planned(comptime!(DecodeSite::of_leaf(Some(contracted_at))));
     let view = this.nd_packed::<S, SW>(comptime!(Guard::Checked));
     let acc_dimensions = comptime!(accumulator_dimensions(side, out, &space));
-    // The fragment contracts the landed values at `S`, the element the sum's opening reads them
-    // at too.
     let scales = this.reader(
         comptime!(MatrixDimensions::trailing(&space)),
         0usize,

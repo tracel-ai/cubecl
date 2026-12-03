@@ -56,6 +56,20 @@ pub struct DecodeSite {
     pub share: SumShare,
 }
 
+impl DecodeSite {
+    /// Where a leaf reads its values, the sum contracting them at `contracted_at`: the sum takes
+    /// its split there, and nothing where it contracts them at none, as a sum in memory does.
+    pub fn of_leaf(contracted_at: Option<ElemType>) -> Self {
+        DecodeSite {
+            into: contracted_at,
+            share: match contracted_at {
+                Some(_) => SumShare::Opened,
+                None => SumShare::Nothing,
+            },
+        }
+    }
+}
+
 /// What a [`DecodePlan`] reads of the values it decodes: how they are stored, the device's
 /// instructions, their scales, and the reader's [`DecodeSite`].
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -290,10 +304,12 @@ impl Decoder {
         unpack_line::<F, NQ, NF>(words, comptime!(self.plan.codes))
     }
 
-    /// The field at `place` of the stored `word`, decoded as `B`. A value served as stored is the
-    /// word's low byte, an element of one byte.
+    /// The field at `place` of the stored `word`, decoded as `B`: its bits as they lie where `B`
+    /// is the byte-wide float it is stored as. A value served as stored is the word's low byte,
+    /// an element of one byte.
     pub fn decode_field<B: Numeric>(&self, word: u32, place: u32) -> B {
         let codes = comptime!(self.plan.codes);
+        let into = elem_type_of::<B>();
         match codes {
             CodeDecode::Plain => {
                 let element = comptime!(self.plan.element);
@@ -307,14 +323,24 @@ impl Decoder {
                 } else {
                     word
                 };
-                unpack_line::<B, Const<1>, Const<1>>(Vector::new(shifted), codes).extract(0usize)
+                if comptime!(codes.stored_byte() == Some(into)) {
+                    B::reinterpret(u8::cast_from(shifted))
+                } else {
+                    unpack_line::<B, Const<1>, Const<1>>(Vector::new(shifted), codes)
+                        .extract(0usize)
+                }
             }
         }
     }
 
-    /// `values`, decoded as the plan's codes say, under `scale` as the plan multiplies it in.
-    pub fn scaled<E: Numeric, V: Size>(&self, values: Vector<E, V>, scale: f32) -> Vector<E, V> {
-        self.scaled_into::<E, E, V>(values, scale)
+    /// `values`, decoded as the plan's codes say, under `scale` as the plan multiplies it in,
+    /// landing in `O`.
+    pub fn scaled<S: Numeric, O: Numeric, V: Size>(
+        &self,
+        values: Vector<S, V>,
+        scale: f32,
+    ) -> Vector<O, V> {
+        self.scaled_into::<S, O, V>(values, scale)
     }
 }
 

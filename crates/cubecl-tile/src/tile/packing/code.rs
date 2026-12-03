@@ -42,6 +42,17 @@ impl Minifloat {
         }
     }
 
+    /// The byte-wide float this format is, whose bits a code of it is as stored; `None` for
+    /// `e2m1`, a nibble.
+    pub fn byte_kind(self) -> Option<FloatKind> {
+        match self {
+            Minifloat::E2M1 => None,
+            Minifloat::E4M3 => Some(FloatKind::E4M3),
+            Minifloat::E5M2 => Some(FloatKind::E5M2),
+            Minifloat::UE8M0 => Some(FloatKind::UE8M0),
+        }
+    }
+
     fn of_fp8(format: Fp8Format) -> Self {
         match format {
             Fp8Format::E4M3 => Minifloat::E4M3,
@@ -197,6 +208,18 @@ impl CodeDecode {
         }
     }
 
+    /// The byte-wide float a code decoded this way is stored as, which a read into that same
+    /// float hands on as its bits; `None` for every other decode.
+    pub fn stored_byte(self) -> Option<ElemType> {
+        let format = match self {
+            CodeDecode::FromBits(format)
+            | CodeDecode::Cast(format)
+            | CodeDecode::HalfPairs { format, .. } => format,
+            _ => return None,
+        };
+        format.byte_kind().map(ElemType::Float)
+    }
+
     /// The bits one code occupies in its word.
     ///
     /// # Panics
@@ -344,6 +367,22 @@ mod tests {
             CodeDecode::of(Packing::Plain, instructions(Conversion::Native)),
             CodeDecode::Plain
         );
+    }
+
+    /// A byte-wide code, however it decodes, is stored as its format's own bits, which a read into
+    /// that format hands on as they lie; a nibble or an integer is no such byte.
+    #[test]
+    fn stored_byte_of_every_decode() {
+        let e4m3 = Some(ElemType::Float(FloatKind::E4M3));
+        assert_eq!(CodeDecode::Cast(Minifloat::E4M3).stored_byte(), e4m3);
+        assert_eq!(CodeDecode::FromBits(Minifloat::E4M3).stored_byte(), e4m3);
+        assert_eq!(pairs(Minifloat::E4M3).stored_byte(), e4m3);
+        assert_eq!(
+            CodeDecode::FromBits(Minifloat::UE8M0).stored_byte(),
+            Some(ElemType::Float(FloatKind::UE8M0))
+        );
+        assert_eq!(CodeDecode::Cast(Minifloat::E2M1).stored_byte(), None);
+        assert_eq!(CodeDecode::SignExtended { bits: 8 }.stored_byte(), None);
     }
 
     /// Placed, a code is short of its value by the gap between its exponent bias and an `f16`'s:

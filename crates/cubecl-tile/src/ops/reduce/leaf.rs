@@ -23,39 +23,21 @@ pub fn register_data<Acc: Numeric, In: Numeric>(
     ));
 
     let size!(V) = input.vector_size();
-    // A sum reads its input as its decoder plans: an `e2m1` value placed, decoded without its
-    // lift, which the line's scale carries, one multiply a line rather than one a value.
-    if comptime!(monoid == Monoid::Sum) {
-        register_data_placed::<Acc, In, V>(acc, input, acc_space, monoid);
-    } else {
-        register_data_body::<Acc, In, V>(acc, input, acc_space, monoid, f32::new(1.0), false);
-    }
-}
-
-/// [`register_data`] reading its input as its decoder plans.
-#[cube]
-fn register_data_placed<Acc: Numeric, In: Numeric, V: Size>(
-    acc: &mut RegisterData,
-    input: &Tile,
-    #[comptime] acc_space: &Space,
-    #[comptime] monoid: Monoid,
-) {
-    let codes = summed_codes(input);
-    let placed = input.read_as(codes);
-    let lift = f32::new(comptime!(2f64.powi(codes.lift_log2())));
-    register_data_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
-}
-
-/// How a sum reads `input`'s codes: as the decoder of a read under every level of its scales
-/// plans them, placed wherever it multiplies, the lift left to the line's scale.
-#[cube]
-fn summed_codes(input: &Tile) -> comptime_type!(CodeDecode) {
-    let decoder = input.decoder(comptime!(DecodeSite {
-        into: None,
-        share: SumShare::Nothing,
-    }));
+    let decoder = reduced_decoder::<Acc>(input);
     let plan = decoder.plan();
-    comptime!(plan.codes)
+    let input = input.read_as(comptime!(plan.codes));
+    register_data_body::<Acc, In, V>(acc, &input, acc_space, monoid, &decoder);
+}
+
+/// The decoder of `input`'s values as a reduce reads them: into `Acc`, under every level of their
+/// scales, its codes placed where it multiplies, the lift carried by the scale.
+#[cube]
+fn reduced_decoder<Acc: Numeric>(input: &Tile) -> Decoder {
+    let into = elem_type_of::<Acc>();
+    input.decoder(comptime!(DecodeSite {
+        into: Some(into),
+        share: SumShare::Nothing,
+    }))
 }
 
 #[cube]
@@ -64,8 +46,7 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     input: &Tile,
     #[comptime] acc_space: &Space,
     #[comptime] monoid: Monoid,
-    lift: f32,
-    #[comptime] placed: bool,
+    decoder: &Decoder,
 ) {
     let in_space = comptime!(input.placement().space.clone());
     let vw = input.vector_size();
@@ -96,8 +77,7 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
             &layout,
             &acc_coords,
             input.carried_scales(),
-            lift,
-            placed,
+            decoder,
             vw,
             seed,
             monoid,
@@ -117,26 +97,10 @@ pub fn memory<Acc: Numeric, In: Numeric>(
     #[comptime] monoid: Monoid,
 ) {
     let size!(V) = input.vector_size();
-    // Read placed under a sum, as [`register_data`] does.
-    if comptime!(monoid == Monoid::Sum) {
-        memory_placed::<Acc, In, V>(acc, input, acc_space, monoid);
-    } else {
-        memory_body::<Acc, In, V>(acc, input, acc_space, monoid, f32::new(1.0), false);
-    }
-}
-
-/// [`memory`] reading its input as its decoder plans.
-#[cube]
-fn memory_placed<Acc: Numeric, In: Numeric, V: Size>(
-    acc: &mut Memory,
-    input: &Tile,
-    #[comptime] acc_space: &Space,
-    #[comptime] monoid: Monoid,
-) {
-    let codes = summed_codes(input);
-    let placed = input.read_as(codes);
-    let lift = f32::new(comptime!(2f64.powi(codes.lift_log2())));
-    memory_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
+    let decoder = reduced_decoder::<Acc>(input);
+    let plan = decoder.plan();
+    let input = input.read_as(comptime!(plan.codes));
+    memory_body::<Acc, In, V>(acc, &input, acc_space, monoid, &decoder);
 }
 
 #[cube]
@@ -145,8 +109,7 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
     input: &Tile,
     #[comptime] acc_space: &Space,
     #[comptime] monoid: Monoid,
-    lift: f32,
-    #[comptime] placed: bool,
+    decoder: &Decoder,
 ) {
     let in_space = comptime!(input.placement().space.clone());
     let vw = input.vector_size();
@@ -179,8 +142,7 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
                 &layout,
                 &acc_coords,
                 input.carried_scales(),
-                lift,
-                placed,
+                decoder,
                 vw,
                 seed,
                 monoid,
@@ -200,8 +162,7 @@ fn element<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     factor: &Factor,
-    lift: f32,
-    #[comptime] placed: bool,
+    decoder: &Decoder,
     #[comptime] vw: usize,
     seed: Acc,
     #[comptime] monoid: Monoid,
@@ -216,15 +177,14 @@ fn element<Acc: Numeric, In: Numeric, V: Size>(
             layout,
             acc_coords,
             factor,
-            lift,
-            placed,
+            decoder,
             contracted_per_step,
             seed,
             monoid,
         )
     } else {
         element_scalars::<Acc, In, V>(
-            in_view, layout, acc_coords, factor, lift, placed, vw, seed, monoid,
+            in_view, layout, acc_coords, factor, decoder, vw, seed, monoid,
         )
     }
 }
@@ -263,8 +223,7 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     factor: &Factor,
-    lift: f32,
-    #[comptime] placed: bool,
+    decoder: &Decoder,
     #[comptime] contracted_per_step: usize,
     seed: Acc,
     #[comptime] monoid: Monoid,
@@ -288,56 +247,28 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
             AccCoords::Cells,
         );
 
-        let in_vec = Vector::<Acc, V>::cast_from(read_or_identity::<In, V>(
-            in_view,
-            in_coords.clone(),
-            monoid,
-        ));
+        let in_vec = read_or_identity::<In, V>(in_view, in_coords.clone(), monoid);
         // A line lies under one scale (a scaled operand's lines never straddle one), read at
-        // its first value; values the tile carries no scales for are read as they are.
+        // its first value, and is decoded under it as the plan multiplies it in; values the tile
+        // carries no scales for are read as they are.
         let scaled = comptime!(factor.scaled());
-        acc_vec = if scaled || placed {
+        acc_vec = if scaled {
+            let scale = scale_at(factor, layout, acc_coords, &reduce_coords);
             scaled_line_step::<Acc, In, V>(
                 acc_vec,
-                in_vec,
+                decoder.scaled::<In, Acc, V>(in_vec, scale),
                 in_view,
                 in_coords,
-                Vector::<Acc, V>::cast_from(value_scale(
-                    factor,
-                    lift,
-                    layout,
-                    acc_coords,
-                    &reduce_coords,
-                    scaled,
-                )),
                 monoid,
             )
         } else {
-            monoid.combine::<Vector<Acc, V>>(acc_vec, in_vec)
+            monoid.combine::<Vector<Acc, V>>(acc_vec, Vector::<Acc, V>::cast_from(in_vec))
         };
     }
     monoid.combine::<Acc>(
         seed,
         Monoid::reduce::<Acc, V>(acc_vec, contracted_per_step, monoid),
     )
-}
-
-/// The scale of the value `reduce_coords` brings to the cell at `acc_coords`: its scale times
-/// `lift` where `scaled`, `lift` alone otherwise.
-#[cube]
-fn value_scale(
-    factor: &Factor,
-    lift: f32,
-    #[comptime] layout: &ReduceLayout,
-    acc_coords: &Coords<u32>,
-    reduce_coords: &Coords<u32>,
-    #[comptime] scaled: bool,
-) -> f32 {
-    if scaled {
-        scale_at(factor, layout, acc_coords, reduce_coords) * lift
-    } else {
-        lift
-    }
 }
 
 /// The scale `factor` holds for the value `reduce_coords` brings to the cell at `acc_coords`.
@@ -358,21 +289,20 @@ fn scale_at(
     factor.at_coords(&at, layout.in_space.clone(), comptime!(Guard::Checked))
 }
 
-/// `acc_vec` combined with the line `in_vec` under `scale`.
+/// `acc_vec` combined with the line `scaled`, decoded under its scale.
 #[cube]
 fn scaled_line_step<Acc: Numeric, In: Numeric, V: Size>(
     acc_vec: Vector<Acc, V>,
-    in_vec: Vector<Acc, V>,
+    scaled: Vector<Acc, V>,
     in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
     in_coords: CoordsDyn,
-    scale: Vector<Acc, V>,
     #[comptime] monoid: Monoid,
 ) -> Vector<Acc, V> {
     if comptime!(monoid == Monoid::Sum) {
-        // One fused multiply-add a value; past the edge the value is zero, its identity.
-        Semiring::SumProd.step::<Vector<Acc, V>>(in_vec, scale, acc_vec)
+        // Past the edge the value is zero, its identity, whatever scale lies there.
+        monoid.combine::<Vector<Acc, V>>(acc_vec, scaled)
     } else {
-        masked_line_step::<Acc, In, V>(acc_vec, in_vec, in_view, in_coords, scale, monoid)
+        masked_line_step::<Acc, In, V>(acc_vec, scaled, in_view, in_coords, monoid)
     }
 }
 
@@ -381,15 +311,14 @@ fn scaled_line_step<Acc: Numeric, In: Numeric, V: Size>(
 #[cube]
 fn masked_line_step<Acc: Numeric, In: Numeric, V: Size>(
     acc_vec: Vector<Acc, V>,
-    in_vec: Vector<Acc, V>,
+    scaled: Vector<Acc, V>,
     in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
     in_coords: CoordsDyn,
-    scale: Vector<Acc, V>,
     #[comptime] monoid: Monoid,
 ) -> Vector<Acc, V> {
     let valid = in_view.is_in_bounds(in_coords);
     let identity = Vector::<Acc, V>::new(Monoid::identity::<Acc>(monoid));
-    monoid.combine::<Vector<Acc, V>>(acc_vec, select(valid, in_vec * scale, identity))
+    monoid.combine::<Vector<Acc, V>>(acc_vec, select(valid, scaled, identity))
 }
 
 /// `in_view` at `in_coords`, reading `monoid`'s identity out of bounds. A masked read returns
@@ -417,8 +346,7 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     factor: &Factor,
-    lift: f32,
-    #[comptime] placed: bool,
+    decoder: &Decoder,
     #[comptime] vw: usize,
     seed: Acc,
     #[comptime] monoid: Monoid,
@@ -441,24 +369,22 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
 
         let in_vec = read_or_identity::<In, V>(in_view, in_coords.clone(), monoid);
         let in_val = in_value::<In, V>(in_vec, layout, acc_coords, &reduce_coords, vw);
-        let in_cast = Acc::cast_from(in_val);
         let scaled = comptime!(factor.scaled());
-        let in_cast = scaled_value::<Acc>(
-            in_cast,
+        let in_cast = scaled_value::<Acc, In>(
+            in_val,
             factor,
-            lift,
+            decoder,
             layout,
             acc_coords,
             &reduce_coords,
             scaled,
-            placed,
         );
         // Past the edge the value is the identity, whatever scale lies there.
         let in_cast = identity_past_edge::<Acc, In, V>(
             in_cast,
             in_view,
             in_coords,
-            comptime!(monoid != Monoid::Sum && (scaled || placed)),
+            comptime!(monoid != Monoid::Sum && scaled),
             monoid,
         );
 
@@ -490,30 +416,26 @@ fn in_value<In: Numeric, V: Size>(
     }
 }
 
-/// `value` under its scale where it is `scaled` or read `placed`, as it is otherwise.
+/// `value` as `Acc`, decoded under its scale as `decoder` multiplies it in where it is
+/// `scaled`, as it is otherwise.
+#[allow(clippy::too_many_arguments)]
 #[cube]
-fn scaled_value<Acc: Numeric>(
-    value: Acc,
+fn scaled_value<Acc: Numeric, In: Numeric>(
+    value: In,
     factor: &Factor,
-    lift: f32,
+    decoder: &Decoder,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     reduce_coords: &Coords<u32>,
     #[comptime] scaled: bool,
-    #[comptime] placed: bool,
 ) -> Acc {
-    if scaled || placed {
-        value
-            * Acc::cast_from(value_scale(
-                factor,
-                lift,
-                layout,
-                acc_coords,
-                reduce_coords,
-                scaled,
-            ))
+    if scaled {
+        let scale = scale_at(factor, layout, acc_coords, reduce_coords);
+        decoder
+            .scaled::<In, Acc, Const<1>>(Vector::new(value), scale)
+            .extract(0usize)
     } else {
-        value
+        Acc::cast_from(value)
     }
 }
 

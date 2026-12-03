@@ -1119,6 +1119,7 @@ impl Tile {
     }
 
     /// How each of this tile's codes reads back, under none of its scales.
+    #[allow(dead_code)] // Reached through its expand, from `Decoder::of_field`.
     pub(crate) fn codes(&self) -> comptime_type!(CodeDecode) {
         queries::codes(self)
     }

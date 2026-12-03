@@ -108,7 +108,15 @@ fn read_packed_line<O: Float, W: Size>(
             unreachable!("Tile::decoded serves plain values as they lie"),
     });
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word()));
-    let codes = window.codes();
+    // The codes as the decoder of a read under every level plans them: placed where it
+    // multiplies, the lift carried by the scale.
+    let into = elem_type_of::<O>();
+    let decoder = window.decoder(comptime!(DecodeSite {
+        into: Some(into),
+        share: SumShare::Nothing,
+    }));
+    let plan = decoder.plan();
+    let codes = comptime!(plan.codes);
     let width = W::value();
     let load = window.vector_tile();
     comptime!(assert!(
@@ -152,13 +160,13 @@ fn read_packed_line<O: Float, W: Size>(
         insert_word::<W, NF>(&mut values, word, mem, w, fields, codes, looks_up);
     }
     if comptime!(scaled) {
-        values *= Vector::<f32, W>::cast_from(window.carried_scales().at_coords(
-            &first,
-            space.clone(),
-            guard,
-        ));
+        let scale = window
+            .carried_scales()
+            .at_coords(&first, space.clone(), guard);
+        decoder.scaled::<f32, O, W>(values, scale)
+    } else {
+        Vector::<O, W>::cast_from(values)
     }
-    Vector::<O, W>::cast_from(values)
 }
 
 /// Where a line starts along the innermost dimension of a window, and where inside its word.

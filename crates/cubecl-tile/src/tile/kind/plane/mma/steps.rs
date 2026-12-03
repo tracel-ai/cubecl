@@ -246,7 +246,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
             let word = 2 * s + i;
             let line = codes[word / per_line].extract(word % per_line);
             let pair = decoder.decode_words::<T, Const<1>, Const<2>>(Vector::new(line >> shift));
-            let decoded = decoder.scaled(pair, scale);
+            let decoded = decoder.scaled::<T, T, Const<2>>(pair, scale);
             let mut cells = Vector::<T, N>::empty();
             cells.insert(0usize, decoded.extract(0usize));
             cells.insert(1usize, decoded.extract(1usize));

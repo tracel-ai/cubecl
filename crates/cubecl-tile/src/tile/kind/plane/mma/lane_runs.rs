@@ -690,7 +690,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
                 let word = comptime!(l * values + w * E2M1_PER_WORD);
                 let codes =
                     decoder.decode_words::<T, Const<1>, Const<8>>(Vector::new(line.extract(w)));
-                let decoded = decoder.scaled(codes, scales[word / scale_read]);
+                let decoded = decoder.scaled::<T, T, Const<8>>(codes, scales[word / scale_read]);
                 #[unroll]
                 for p in 0..comptime!(E2M1_PER_WORD / run.cells_per_register) {
                     let mut vector = Vector::<T, N>::empty();
