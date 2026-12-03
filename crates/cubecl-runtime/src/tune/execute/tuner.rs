@@ -245,7 +245,8 @@ impl<K: AutotuneKey> Tuner<K> {
             crate::tune::drive::persister::TunePersister::new(checksum, limit, bounds, recorder),
         );
         let names = tunables.autotunables().map(|tune| tune.name());
-        let committer = TuneCommitter::new(key.clone(), names, logger, settler);
+        let plan_order = plan.order().into_iter().map(|(index, _batch)| index);
+        let committer = TuneCommitter::new(key.clone(), names, plan_order, logger, settler);
         TuneDriver::new(committer, key, tunables, inputs, test_inputs, plan, options)
     }
 
