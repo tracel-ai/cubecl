@@ -5,6 +5,7 @@
 
 use crate::support::{HostData, HostDataType, TestInput, TileInput, assert_equals_approx};
 use cubecl::{prelude::*, zspace::shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::Role;
 use cubecl_tile::*;
 
@@ -35,8 +36,15 @@ fn ring_matmul(
 
     // The cube's walk: one block of K per region, both operands staged for it.
     let walk = space.walk();
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let c_block = c.at(region);
         slot.consume(|a_s, b_s| {
             // The block's own grid of final tiles, each contracted by the leaf.
@@ -66,7 +74,14 @@ fn role_split_matmul(
     c.zero();
 
     let walk = space.walk();
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, 1usize, None);
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
 
     match stages.role() {
         Role::Fill => {

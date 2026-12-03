@@ -12,6 +12,7 @@
 use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput, skip_unless_plane_holds};
 use cubecl::{client::Client, prelude::*, std::tensor::TensorHandle, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 /// Token.
@@ -165,8 +166,14 @@ fn routed_staged_matmul_kernel(
         let e = routes[tok.coord(M)] as usize;
         let experts = tok.over(&expert).routed(EXPERT, e);
 
-        let mut stages = Stages::smem_single(&experts, &w, StageStorage::STRIDED, 1usize, None);
-        stages.pipelined(experts, |slot, slab| {
+        let mut stages = Stages::smem_single(
+            &experts,
+            &w,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(experts, |slot, slab| {
             let mut o = out
                 .at(slab)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);

@@ -632,7 +632,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         Some(StreamMemoryReport {
             stream: stream_id,
             pools: stream.memory.memory_report(),
-            auxiliary: stream.auxiliary.report(),
+            auxiliary: vec![stream.auxiliary.report(), stream.info_memory.report()],
         })
     }
 
@@ -646,11 +646,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             .relocating(stream_id)
             .refuse_while_recording()?;
         let stream = self.scheduler.stream(&stream_id);
-        // The info cache's buffers are live slices in the uniforms pool; an
-        // explicit cleanup exists to leave the pools empty, so every entry not
-        // pinned by a live graph goes too (entries are recreated on their next
-        // miss).
-        stream.info_cache.clear_unpinned();
+        // An explicit cleanup gives back every info page no live graph pins a
+        // slot of. Submitted first, so no queued launch reads a slot given back.
+        stream.submit();
+        stream.info_memory.clear_unpinned();
         self.scheduler.relocating(stream_id).reclaim()
     }
 
@@ -714,7 +713,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             // The capture never opened: return to `NoCapture`, so a failed
             // `start_capture` leaves the stream fully usable and
             // re-capturable.
-            stream.info_cache.capture_discard();
+            stream.info_memory.capture_discard();
             stream.capturing.abort();
             return Err(err);
         }
@@ -742,7 +741,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 // `Prepare` unwinds it, as `begin_capture` does when the
                 // planning flush fails, instead of leaving it held forever.
                 if stream.capturing.is_active() {
-                    stream.info_cache.capture_discard();
+                    stream.info_memory.capture_discard();
                     stream.capturing.abort();
                 }
                 return Err(err);
@@ -771,7 +770,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             false => doomed,
         };
         if let Some(err) = discarded {
-            stream.info_cache.capture_discard();
+            stream.info_memory.capture_discard();
             // The recording is thrown away, so the launches in it never run:
             // every buffer they were given is left as it was. The caller gets
             // the error below; the taint is what makes a read of one of those
@@ -783,7 +782,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let id = GraphId::new();
         // Seal the info-cache entries this capture pinned under the graph's
         // id, so `graph_destroy` can release them later.
-        stream.info_cache.capture_commit(id);
+        stream.info_memory.capture_commit(id);
         // Guard every page the recording touched, on whichever stream owns
         // it, so nothing on them moves or is reused for the graph's lifetime.
         let guards = touched
@@ -800,7 +799,6 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             WgpuGraph {
                 tasks: recording.tasks,
                 _guards: guards,
-                _uniforms: recording.uniform_pins,
                 _shared: recording.shared,
                 written,
             },
@@ -861,13 +859,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // submit, ahead of everything already in the encoder, so it would reach
         // the GPU before the still-unsubmitted replay that reads it. The `Write`
         // path flushes on its own account, so this covers the writes that do
-        // not — the uniform uploads in `create_uniform`/`info_uniform`. Once the
+        // not — the uniform uploads in `info_uniform`. Once the
         // replay is submitted, queue ordering makes releasing the slices safe
         // with no host sync, unlike CUDA.
         stream.submit();
         // Release the info-cache entries this graph pinned; entries no other
         // live graph still pins are dropped, freeing their buffers.
-        stream.info_cache.graph_release(graph);
+        stream.info_memory.graph_release(graph);
         drop(wgpu_graph);
     }
 }

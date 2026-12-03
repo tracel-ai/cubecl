@@ -96,6 +96,13 @@ impl Raw<Slice> {
             ));
         })
     }
+
+    /// The bytes of the shared memory this slice is a window of, as its declaration states them:
+    /// every line its layout spans, padding included, and every plane's copy of a stage each
+    /// plane owns.
+    pub fn declared_bytes(&self) -> comptime_type!(usize) {
+        intrinsic!(|scope| declared_bytes(scope, self.value.value(scope)))
+    }
 }
 
 impl<K: RawKind> RawExpand<K> {
@@ -304,6 +311,27 @@ macro_rules! expand_value {
 
 expand_value!(RawExpand<K>, K: RawKind);
 expand_value!(RawCallExpand<IO>, IO: 'static);
+
+/// The bytes of the list `slice` is a window of, read off its type: a slice of a pointer to an
+/// array whose length its declaration fixes.
+fn declared_bytes(scope: &Scope, slice: cubecl::ir::pliron::value::Value) -> usize {
+    use cubecl::ir::interfaces::TypedExt;
+    use cubecl::ir::pliron::r#type::Typed;
+    use cubecl::ir::types::{PointerType, aggregate::SliceType};
+
+    let ctx = scope.ctx();
+    let ty = slice.get_type(ctx).deref(ctx);
+    let SliceType { base_ty, .. } = *ty
+        .downcast_ref()
+        .expect("Raw::declared_bytes: a slice's value should be typed as a slice");
+    let base = base_ty.deref(ctx);
+    let PointerType { inner, .. } = base
+        .downcast_ref()
+        .expect("Raw::declared_bytes: a slice should be a window of a pointer to its list");
+    inner
+        .try_size(ctx)
+        .expect("Raw::declared_bytes: a shared list's length is fixed where it is declared")
+}
 
 #[cfg(test)]
 mod tests {

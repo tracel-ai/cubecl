@@ -85,8 +85,15 @@ fn conv_kernel_smem(
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &input,
+        &weight,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         slot.consume(|input, weight| {
             out_region.mm(input, weight);
@@ -116,10 +123,10 @@ fn conv_kernel_smem_padded(
         &input,
         StageStorage::STRIDED,
         comptime!(Some(width)),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         let weight = weight.at(region);
         slot.consume(|input| {
@@ -171,8 +178,15 @@ fn conv_kernel_two_levels_smem(
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &input,
+        &weight,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let out_outer = out.at(region);
         slot.consume(|input, weight| {
             for inner in region.over(&inner) {

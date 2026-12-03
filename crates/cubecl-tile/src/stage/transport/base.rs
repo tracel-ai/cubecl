@@ -36,7 +36,7 @@ pub struct StoreForm {
     /// Whether the store has an address (a buffer, not an erased call).
     pub addressed: bool,
     /// Who moves the store's lines when it is the source of a fill ([`Access::delivery`]).
-    pub delivery: Delivery,
+    pub delivery: CopyEngine,
     /// The order a stage lays its axes down in; the source's for every other store.
     pub order: StageOrder,
 }
@@ -307,7 +307,7 @@ mod tests {
             write: Write::Replace,
             copy: Level::copied_by_cube(64),
             storage: WindowStorage::Contiguous,
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
         }
     }
 
@@ -319,7 +319,7 @@ mod tests {
             overlaps: false,
             masks: false,
             addressed: true,
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
             order: StageOrder::AsSource,
         }
     }
@@ -337,7 +337,7 @@ mod tests {
 
     fn asynchronous(form: StoreForm) -> StoreForm {
         StoreForm {
-            delivery: Delivery::AsyncPerUnit,
+            delivery: CopyEngine::AsyncCopy,
             ..form
         }
     }

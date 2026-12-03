@@ -15,6 +15,7 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Levels, Partitioning, Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile,
     TileSpec, TileTensor, TileTensorLaunch,
@@ -248,10 +249,10 @@ fn by_plane_fragments(
                 &cols.at(&plane),
                 &cols_gradient.at(&plane),
                 StageStorage::STRIDED,
-                1usize,
+                Pipelining::SINGLE,
                 None,
             );
-            stages.pipelined(walk, |slot, stage| {
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|cols_s, cols_gradient_s| {
                     let mut score = scores.clone();

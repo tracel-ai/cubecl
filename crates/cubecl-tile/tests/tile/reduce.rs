@@ -82,8 +82,14 @@ fn reduce_body<E: Numeric>(
             }
         }
         Read::Smem { depth } => {
-            let mut stages = Stages::smem_single(&walk, input, StageStorage::STRIDED, depth, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem_single(
+                &walk,
+                input,
+                StageStorage::STRIDED,
+                comptime!(crate::support::in_flight(depth)),
+                None,
+            );
+            stages.walk(walk, |slot, region| {
                 let mut out_region = output.at(region);
                 slot.consume(|input_s| {
                     out_region.reduce_dimension_accumulate(input_s, monoid);

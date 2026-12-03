@@ -999,12 +999,15 @@ pub trait Server:
 
     /// [`graph_prepare`](Server::graph_prepare) a retry of the recording just
     /// refused on `stream_id` for keeping a buffer it placed as a temporary,
+    /// or for missing more launch infos than its planning run left room for,
     /// and answer whether there was one: nothing is prepared otherwise.
     ///
     /// The refused recording's allocations place the retry's first planning
     /// run, so that run grows the room apart for every buffer the recording
-    /// kept. A recording follows that run, never the refused one: its window
-    /// adds no page. A capture prepared with `graph_prepare` forgets them.
+    /// kept, and the room for as many infos as it missed is made before the
+    /// next recording. A recording follows that run, never the refused one:
+    /// its window adds no page. A capture prepared with `graph_prepare`
+    /// forgets them.
     ///
     /// `false` by default, for a backend that refuses no recording that way.
     ///
@@ -1144,12 +1147,17 @@ pub trait Server:
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
     /// Enable collecting timestamps from the next kernel launched on the
-    /// stream, for a window that holds one launch.
+    /// stream.
     ///
     /// A window opened where the stream is also holds the host preparing that
-    /// launch, which an idle device counts as device time. A backend that can
-    /// stamp the launch itself overrides this; the default opens the window
-    /// where the stream is, as [`start_profile`](Self::start_profile) does.
+    /// launch, which an idle device counts as device time. Opened at the
+    /// launch, the window holds that kernel and everything after it on the
+    /// stream, the host gaps between later launches included.
+    ///
+    /// A backend that can stamp the launch itself overrides this, and a window
+    /// that sees no launch then runs from where it opened. The default opens
+    /// the window where the stream is, as [`start_profile`](Self::start_profile)
+    /// does.
     fn start_profile_at_launch(
         &mut self,
         stream_id: StreamId,

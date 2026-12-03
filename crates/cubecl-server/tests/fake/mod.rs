@@ -9,14 +9,14 @@ use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     command::{CopyLayout, DeviceResource, DeviceStream, Driver, GraphDriver, HostResource},
     id::KernelId,
+    info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, ManagedMemoryBinding, MemoryConfiguration, MemoryManagement,
         MemoryManagementOptions,
         drop_queue::{PendingDropQueue, StreamSyncer},
     },
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
-    server::{BufferBinding, DeviceCaptures, Handle, IoError, LaunchError, ServerError},
+    server::{BufferBinding, DeviceCaptures, IoError, LaunchError, ServerError},
     storage::{BytesStorage, StorageAllocator, StorageHandle, StorageId},
     stream::{EventStreamBackend, StreamCapture, StreamMemory},
 };
@@ -93,7 +93,7 @@ pub struct FakeStream {
     host_memory: MemoryManagement<BytesStorage>,
     drop_queue: PendingDropQueue<FakeFence>,
     capturing: StreamCapture,
-    info_cache: MetadataInfoCache<Handle>,
+    info_memory: InfoMemory<FlakyStorage>,
 }
 
 impl fmt::Debug for FakeStream {
@@ -140,8 +140,8 @@ impl DeviceStream for FakeStream {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&mut self) -> &mut InfoMemory<FlakyStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> Self::Signal {}
@@ -175,7 +175,11 @@ impl EventStreamBackend for FakeBackend {
             host_memory: memory("host"),
             drop_queue: Default::default(),
             capturing: StreamCapture::new(&DeviceCaptures::default()),
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::default()),
+            info_memory: InfoMemory::new(
+                FlakyStorage::default(),
+                &MemoryDeviceProperties::new(512 * MIB, 32),
+                SlotReuse::StreamOrdered,
+            ),
         })
     }
 

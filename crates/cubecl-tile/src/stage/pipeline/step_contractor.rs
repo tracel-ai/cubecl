@@ -6,15 +6,14 @@ use super::payload::pair::OperandPair;
 use crate::*;
 
 /// How a kernel contracts each stage step by step ([`Stages::walk_steps`]), so the walk can load
-/// the operand its stages do not hold a step ahead of the contraction that reads it
-/// ([`Prefetch::StepAhead`]). Where the walk cannot lead the steps, it contracts each stage whole
-/// ([`contract_stage`](Self::contract_stage)).
+/// the operand its stages do not hold a step ahead of the contraction that reads it, wherever
+/// more than one stage is in flight ([`Pipelining`]). With one stage in flight, the walk
+/// contracts each stage whole ([`contract_stage`](Self::contract_stage)).
 ///
 /// # Assumptions
 ///
 /// - [`steps`](Self::steps) answers at expansion, the same for every region of one walk.
-/// - [`load`](Self::load) reads only the operand the stages do not hold, never a stage: the walk
-///   loads step 0 before the stage it is contracted with is filled.
+/// - [`load`](Self::load) reads only the operand the stages do not hold, never a stage.
 ///
 /// # Guarantees
 ///

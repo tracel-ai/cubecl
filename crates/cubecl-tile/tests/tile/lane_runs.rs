@@ -22,6 +22,7 @@ use cubecl::{
     zspace::Shape,
 };
 use cubecl_common::{e2m1, e4m3};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::RowChunks;
 use cubecl_tile::{
     Dimension, LaneMap, Level, Levels, Partitioning, Projection, Semiring, Space, StageOrder,
@@ -113,8 +114,9 @@ fn lane_run_matmul(
         }
         Staged::Activation => {
             let walk = space.over(&level);
-            let mut stages = Stages::smem_single(&walk, &a, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages =
+                Stages::smem_single(&walk, &a, StageStorage::STRIDED, Pipelining::SINGLE, None);
+            stages.walk(walk, |slot, region| {
                 let mut acc_r = acc.at(region);
                 let b_r = acc_r.dequantized(&b.at(region), decoded);
                 slot.consume(|a_r| {
@@ -124,8 +126,15 @@ fn lane_run_matmul(
         }
         Staged::Both => {
             let walk = space.over(&level);
-            let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem(
+                &walk,
+                &a,
+                &b,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, region| {
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
@@ -144,8 +153,8 @@ fn lane_run_matmul(
                 },
                 _ => StageStorage::STRIDED,
             });
-            let mut stages = Stages::smem(&walk, &a, &b, storage, 1usize, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem(&walk, &a, &b, storage, Pipelining::SINGLE, None);
+            stages.walk(walk, |slot, region| {
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
