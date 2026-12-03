@@ -951,12 +951,12 @@ impl CudaServer {
         // leaves the outputs carrying why.
         bindings.check_arguments()?;
         let address_type = kernel_id.address_type();
-        let grid_constants = self
+        let info_by_value = self
             .ctx
             .compilation_options()
             .cpp
             .supports_features
-            .grid_constants;
+            .info_by_value;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }
@@ -969,7 +969,7 @@ impl CudaServer {
 
         let mut command = self.command(stream_id, bindings.buffers())?;
 
-        let (info_const, info_binding) = if grid_constants {
+        let (info_const, info_binding) = if info_by_value {
             let info = &bindings.info;
 
             let mut handle = Option::None;
