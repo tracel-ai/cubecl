@@ -3070,7 +3070,7 @@ enum Unpacked {
 /// time, held as `storage` says, the weight unpacked where `unpacked` says and dequantized at
 /// `decoded` for the instruction, summing in `A`: a stage the fill decodes holds `decoded`, and
 /// words staged as they are stored are dequantized at it by each plane.
-#[cube(launch)]
+#[cube(launch, create_dummy_kernel)]
 fn staged_stepped_scaled_matmul<A: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
@@ -3080,6 +3080,7 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
     #[comptime] unpacked: Unpacked,
     #[comptime] storage: StageStorage,
     #[comptime] decoded: ElemType,
+    #[comptime] depth: usize,
     #[comptime] prefetch: Prefetch,
     #[comptime] in_registers: Option<bool>,
     #[define(A)] _dtype: ElemType,
@@ -3102,7 +3103,7 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
             &a_cube,
             &staged,
             storage.clone(),
-            1usize,
+            depth,
             comptime!(Some(decoded)),
         );
         if in_registers.is_some() {
@@ -3276,6 +3277,7 @@ fn check_staged_stepped_over(
         unpacked,
         stages.storage(fragment),
         elem,
+        1usize,
         prefetch,
         in_registers,
         dtype,
@@ -3285,6 +3287,59 @@ fn check_staged_stepped_over(
         c,
         &format!("staged stepped {scales:?} {elem:?} {unpacked:?} {stages:?} {prefetch:?}"),
     );
+}
+
+/// The IR hash of [`staged_stepped_scaled_matmul`] with an NVFP4 weight (`e2m1` words under
+/// `ue4m3` scales) decoded by the stage fill beside an `f16` activation, one plane, strided stages,
+/// `depth` slots, the next stage waiting where `prefetch` says, expanded on `stub`
+/// ([`super::schedule_ir`]).
+pub(crate) fn staged_stepped_ir_hash(
+    stub: super::schedule_ir::Stub,
+    depth: usize,
+    prefetch: Prefetch,
+) -> u64 {
+    let (tiles, scales, planes) = (TileCounts::POWERS_OF_TWO, TileScales::Ue4m3, PlaneGrid::ONE);
+    let elem = f16::elem_type_native();
+    let (plane_rows, fragment) = (16, 8);
+    let rows = plane_rows * planes.rows;
+    let w = TileOrdered::new(rows, tiles.n, tiles.k);
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+    let c = TestInput::builder(client.clone(), shape![rows, w.cols()])
+        .dtype(dtype)
+        .zeros()
+        .generate_without_host_data();
+    let levels = Levels::leaf(&[(M, fragment), (NI, fragment), (KI, fragment)])
+        .walk(&[
+            (M, plane_rows / fragment),
+            (NI, w.tile / fragment / planes.columns),
+        ])
+        .walk(&[(KI, w.tile / fragment)])
+        .planes(&[(M, planes.rows), (NI, planes.columns)])
+        .walk_every(&[KB])
+        .cubes(&[NB])
+        .build();
+    let launcher = implied(&client, Partitioning::new(w.space(), levels), Form::Static);
+    let s_op = w.s_op(&client, &launcher, scales, w.tile / planes.columns);
+    let kernel = staged_stepped_scaled_matmul::create_dummy_kernel(
+        stub.properties(),
+        std::sync::Arc::new(cubecl::ir::TargetProperties::default()),
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        w.a_op_blocked(&client, &launcher, elem).arg(),
+        w.b_op(&client, &launcher, Some(w.tile)).arg(),
+        s_op.arg(),
+        w.c_op(&launcher, &c).arg(),
+        launcher.partitioning_arg(),
+        Unpacked::ByTheFill,
+        StagesHeld::Strided.storage(fragment),
+        elem,
+        depth,
+        prefetch,
+        None,
+        dtype,
+    );
+    super::schedule_ir::ir_hash(&kernel, "staged_stepped_scaled_matmul")
 }
 
 /// MXFP4's `ue8m0` block scales are words as NVFP4's are: the fill holds them across the
