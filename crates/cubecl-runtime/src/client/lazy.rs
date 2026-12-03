@@ -1,6 +1,6 @@
 //! Allocation controller that lazily reads a device resource into host memory.
 
-use super::Client;
+use super::{Client, locality::flat_bytes};
 use crate::server::{CopyDescriptor, Handle};
 use alloc::boxed::Box;
 use alloc::format;
@@ -18,11 +18,6 @@ use cubecl_zspace::striding::has_contiguous_row_major_strides;
 /// pinned staging, and only happens the first time the bytes are read (e.g. during
 /// serialization); the result is cached for subsequent accesses.
 ///
-/// This lets a large number of device tensors be serialized without materializing them all in
-/// host memory at once: each [`Bytes`] is read just-in-time and dropped right after.
-///
-/// # Semantics
-///
 /// Until the first access the controller holds the source's [`Handle`], so
 /// [`Handle::can_mut`] is false for it and a caller that honours it does not write the buffer in
 /// place: the data read is the data as it was at [`read_lazy`]. The source is let go once the
@@ -30,7 +25,7 @@ use cubecl_zspace::striding::has_contiguous_row_major_strides;
 /// or copied for mutation.
 ///
 /// [`read_lazy`]: Client::read_lazy
-pub struct LazyDeviceController {
+pub struct LazyDeviceAllocationController {
     client: Client,
     /// The source until the host bytes no longer alias it.
     source: Mutex<Option<CopyDescriptor<Handle>>>,
@@ -40,7 +35,7 @@ pub struct LazyDeviceController {
     materialized: Once<Bytes>,
 }
 
-impl LazyDeviceController {
+impl LazyDeviceAllocationController {
     pub fn new(client: Client, source: CopyDescriptor<Handle>) -> Self {
         Self {
             client,
@@ -56,7 +51,9 @@ impl LazyDeviceController {
         // SAFETY: the controller materializes exactly `len` bytes on first access.
         unsafe { Bytes::from_controller(Box::new(self), len) }
     }
+}
 
+impl LazyDeviceAllocationController {
     /// Materialize the device resource into host memory on first call, returning the cached
     /// [`Bytes`] afterwards. Thread-safe: concurrent first accesses read exactly once.
     ///
@@ -78,7 +75,7 @@ impl LazyDeviceController {
                     .source
                     .lock()
                     .clone()
-                    .expect("The source is held until its bytes are on the host");
+                    .expect("the source should be held until its bytes are on the host");
                 cubecl_environment::future::reader::read_sync(
                     self.client.read_one_tensor_async(source.binding()),
                 )
@@ -91,7 +88,7 @@ impl LazyDeviceController {
     }
 }
 
-impl AllocationController for LazyDeviceController {
+impl AllocationController for LazyDeviceAllocationController {
     fn alloc_align(&self) -> usize {
         // Avoid materializing just to answer. `try_detach` is never implemented, so this is not
         // used for `Vec` reconstruction; a conservative value is fine before materialization.
@@ -128,27 +125,10 @@ impl AllocationController for LazyDeviceController {
             return None;
         }
         let source = self.source.lock().clone()?;
-        if start > end || end > self.len {
-            return None;
-        }
-        // A byte sub-range only maps to a contiguous device region when the source is
-        // contiguous (a strided/padded tensor has gaps the byte offsets can't express).
-        if !has_contiguous_row_major_strides(&source.shape, &source.strides) {
-            return None;
-        }
-
-        // Narrow the handle to the byte window `[start, end)`. Offsets are byte-level and
-        // `offset_end` is trimmed-from-the-end (see `Binding::size_in_used`).
-        let mut handle = source.handle;
-        let base = handle.offset_start.unwrap_or(0);
-        handle.offset_end = Some(handle.size - (base + end as u64));
-        handle.offset_start = Some(base + start as u64);
-
-        // Flat byte descriptor over the sub-range; materializing reads only these bytes.
-        let descriptor = CopyDescriptor::new(handle, [end - start].into(), [1].into(), 1);
-        Some(Box::new(LazyDeviceController::new(
+        let window = byte_window(source, self.len, start, end)?;
+        Some(Box::new(LazyDeviceAllocationController::new(
             self.client.clone(),
-            descriptor,
+            window,
         )))
     }
 
@@ -170,7 +150,7 @@ impl AllocationController for LazyDeviceController {
         let bytes = self
             .materialized
             .get_mut()
-            .expect("materialized must be set after init");
+            .expect("the bytes should be materialized once `ensure_init` succeeded");
         let slice: &mut [u8] = bytes;
         let (ptr, len) = (slice.as_mut_ptr(), slice.len());
         if !bytes.may_alias_mutable_storage() {
@@ -184,8 +164,89 @@ impl AllocationController for LazyDeviceController {
     unsafe fn copy_into(&self, buf: &mut [u8]) {
         let bytes = self
             .ensure_init(AccessPolicy::default())
-            .expect("device: host access failed");
+            .expect("the device's bytes should be readable to the host");
         let len = buf.len().min(bytes.len());
         buf[..len].copy_from_slice(&bytes[..len]);
+    }
+}
+
+/// The bytes `[start, end)` of `source`, `len` bytes long, as one flat copy, or `None` when the
+/// window is out of its bounds, or when the source is strided: a strided or padded tensor has
+/// gaps the byte offsets can't express.
+fn byte_window(
+    source: CopyDescriptor<Handle>,
+    len: usize,
+    start: usize,
+    end: usize,
+) -> Option<CopyDescriptor<Handle>> {
+    if start > end || end > len {
+        return None;
+    }
+    if !has_contiguous_row_major_strides(&source.shape, &source.strides) {
+        return None;
+    }
+    // Offsets are byte-level and `offset_end` is trimmed-from-the-end (see
+    // `Binding::size_in_used`).
+    let mut handle = source.handle;
+    let base = handle.offset_start.unwrap_or(0);
+    handle.offset_end = Some(handle.size - (base + end as u64));
+    handle.offset_start = Some(base + start as u64);
+    Some(flat_bytes(handle, end - start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Handle;
+    use cubecl_common::device::{DeviceId, ServiceId};
+    use cubecl_environment::stream::StreamId;
+
+    fn source(size: u64) -> CopyDescriptor<Handle> {
+        let service = ServiceId::of::<()>(DeviceId::new(0, 0));
+        let handle = Handle::new(service, StreamId::current(), size);
+        flat_bytes(handle, size as usize)
+    }
+
+    #[test]
+    fn window_narrows_the_handle_to_its_bytes() {
+        let window = byte_window(source(64), 64, 8, 24).unwrap();
+        assert_eq!(
+            (window.handle.offset_start, window.handle.offset_end),
+            (Some(8), Some(40))
+        );
+    }
+
+    #[test]
+    fn window_of_a_window_adds_the_offsets() {
+        let outer = byte_window(source(64), 64, 8, 24).unwrap();
+        let inner = byte_window(outer, 16, 4, 12).unwrap();
+        assert_eq!(
+            (inner.handle.offset_start, inner.handle.offset_end),
+            (Some(12), Some(44))
+        );
+    }
+
+    #[test]
+    fn window_holds_its_length() {
+        let window = byte_window(source(64), 64, 8, 24).unwrap();
+        assert_eq!(window.shape.iter().product::<usize>(), 16);
+    }
+
+    #[test]
+    fn window_past_the_end_is_refused() {
+        assert!(byte_window(source(64), 64, 8, 72).is_none());
+    }
+
+    #[test]
+    fn window_ending_before_its_start_is_refused() {
+        assert!(byte_window(source(64), 64, 24, 8).is_none());
+    }
+
+    #[test]
+    fn window_of_a_strided_source_is_refused() {
+        let mut strided = source(64);
+        strided.shape = [4, 4].into();
+        strided.strides = [8, 1].into();
+        assert!(byte_window(strided, 16, 0, 8).is_none());
     }
 }

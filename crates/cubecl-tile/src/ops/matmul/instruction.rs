@@ -1,9 +1,10 @@
 //! What one plane contracts through ([`Instruction`]).
 
-use cubecl::cmma::{MatrixIdent, MatrixShape};
+use cubecl::cmma::{MatrixIdent, MatrixLayout, MatrixShape};
 use cubecl::ir::features::{MmaConfig, Plane};
 use cubecl::ir::{
-    DeviceProperties, ElemType, FloatKind, TargetProperties, features::ScaledMmaConfig,
+    DeviceProperties, ElemType, FloatKind, FragmentPositions, TargetProperties,
+    features::ScaledMmaConfig,
 };
 
 use cubecl::quant::scheme::QuantValue;
@@ -11,7 +12,7 @@ use cubecl::quant::scheme::QuantValue;
 use crate::ops::matmul::mma_io::LaneVectors;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::tile::packing::base::Field;
-use crate::{ComputeScope, KeyOrder, MmaIo, SoftwareMatmul};
+use crate::{CellLines, ComputeScope, KeyOrder, MmaIo, SoftwareMatmul};
 
 /// What one plane contracts through: a software matmul or a hardware fragment form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -29,21 +30,6 @@ pub enum Instruction {
 }
 
 impl Instruction {
-    /// This instruction with its `B` reading its rows in `keys` order: a manual-mma one's
-    /// ([`MmaIo::rhs_keys`]); any other reads them as they lie.
-    pub(crate) fn reading_keys(self, keys: KeyOrder) -> Self {
-        match self {
-            Self::Mma { io, operands } => Self::Mma {
-                io: MmaIo {
-                    rhs_keys: keys,
-                    ..io
-                },
-                operands,
-            },
-            other => other,
-        }
-    }
-
     /// Whether a sum this instruction contracts is scaled where it is held: a register block's
     /// cells and a manual-mma fragment's are each unit's own registers. A cmma fragment hides
     /// which unit holds a cell, so it is scaled only through a round trip in shared memory, and a
@@ -53,6 +39,58 @@ impl Instruction {
             Self::Registers { .. } | Self::Mma { .. } => true,
             Self::Cmma | Self::Wgmma => false,
         }
+    }
+
+    /// Whether a sum this instruction contracts hides which unit holds which of its cells on
+    /// `target`: a cmma fragment's does where the target's compiler keeps its fragments' positions
+    /// to itself ([`FragmentPositions::Hidden`]).
+    ///
+    /// # Guarantees
+    ///
+    /// - `true` exactly for [`Instruction::Cmma`] on a target whose fragment positions are
+    ///   [`FragmentPositions::Hidden`].
+    pub fn hides_cell_positions(self, target: &TargetProperties) -> bool {
+        match self {
+            Self::Cmma => target.mma.fragment_positions == FragmentPositions::Hidden,
+            Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
+        }
+    }
+
+    /// The widest line along the rows (`m`) and along the columns (`n`) of an `m × n` sum held in
+    /// `sum` that this instruction's units write out of their registers on `target`, where the
+    /// sum bounces no cell: a cmma fragment whose positions the target states writes the lines
+    /// its units hold, alone or regrouped across units in registers ([`CellLines::widest`]). One
+    /// along each side for every other case: a fragment that hides its positions bounces, and
+    /// the other forms write their cells one at a time.
+    ///
+    /// # Guarantees
+    ///
+    /// - A destination bound at a width dividing the side its lines run along is written out of
+    ///   registers, with no scratch.
+    pub fn widest_line(
+        self,
+        target: &TargetProperties,
+        [m, n]: [usize; 2],
+        sum: ElemType,
+    ) -> [usize; 2] {
+        let positions =
+            match self {
+                Self::Cmma if !self.hides_cell_positions(target) => target
+                    .mma
+                    .element_positions_of(MatrixIdent::Accumulator, (m, n, m).into(), sum),
+                Self::Cmma | Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => None,
+            };
+        let lanes = target.mma.const_plane_lane_count as usize;
+        let elems = target.mma.elems_per_lane(MatrixIdent::Accumulator, m * n);
+        let widest = |layout| {
+            positions.as_ref().map_or(1, |positions| {
+                CellLines::widest(positions, lanes, elems, layout)
+            })
+        };
+        [
+            widest(MatrixLayout::ColMajor),
+            widest(MatrixLayout::RowMajor),
+        ]
     }
 }
 
@@ -93,7 +131,7 @@ pub struct BlockScaledOperands {
     /// The type of a block scale.
     pub scales: FloatKind,
     /// Values of `k` one scale covers.
-    pub block: usize,
+    pub block_value_count: usize,
 }
 
 impl BlockScaledOperands {
@@ -107,7 +145,7 @@ impl BlockScaledOperands {
             m: m as u32,
             n: n as u32,
             k: k as u32,
-            scales_factor: (k / self.block) as u32,
+            scales_factor: (k / self.block_value_count) as u32,
         }
     }
 
@@ -122,7 +160,7 @@ impl BlockScaledOperands {
             lhs: float(instruction.a_type)?,
             rhs: float(instruction.b_type)?,
             scales: float(instruction.scales_type)?,
-            block: (instruction.k as usize).checked_div(scales)?,
+            block_value_count: (instruction.k as usize).checked_div(scales)?,
         })
     }
 
@@ -198,7 +236,7 @@ impl FragmentSource {
 /// Which accumulator constructor opened a plane-held sum: the one the kernel calls says what
 /// becomes of the sum, so the rule never needs telling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum OpenedBy {
+pub enum OpenedBy {
     /// [`Tile::accumulator`](crate::Tile::accumulator): a sum drained into an output.
     Accumulator,
     /// [`Tile::stage_accumulator`](crate::Tile::stage_accumulator) and its sibling: a sum
@@ -316,6 +354,33 @@ impl Instruction {
             OpenedBy::RescaledAccumulator,
         )
     }
+}
+
+impl Instruction {
+    /// This instruction with its `B` reading its rows in `keys` order: a manual-mma one's
+    /// ([`MmaIo::rhs_keys`]); any other reads them as they lie.
+    pub(crate) fn reading_keys(self, keys: KeyOrder) -> Self {
+        match self {
+            Self::Mma { io, operands } => Self::Mma {
+                io: MmaIo {
+                    rhs_keys: keys,
+                    ..io
+                },
+                operands,
+            },
+            other => other,
+        }
+    }
+
+    /// Whether a sum this instruction contracts is backed by a scratch: a cmma fragment's is, so
+    /// it is scaled through that scratch, and reaches a destination that adds, overhangs or casts
+    /// out of place through it wherever its units do not write it out of their registers.
+    pub(crate) fn takes_scratch(self) -> bool {
+        match self {
+            Self::Cmma => true,
+            Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
+        }
+    }
 
     /// The rule behind [`for_accumulator`](Self::for_accumulator),
     /// [`for_stage_accumulator`](Self::for_stage_accumulator),
@@ -359,21 +424,35 @@ impl Instruction {
             instruction,
             shape: [m, n, k],
         };
-        if holder == ComputeScope::MMA_PLANE_GROUP {
-            return Some(whole(Instruction::Wgmma));
-        }
-        if let FragmentSource::Fragments { instruction, cell } = lhs {
-            return held_run(device, target, instruction, cell, rhs, sum, [m, n, k]);
-        }
-        if let FragmentSource::Fragments { instruction, .. } = rhs {
-            return Some(whole(instruction));
-        }
-        if let Some(form) = block_scaled(device, lhs, rhs, [m, n, k]) {
-            return Some(whole(Instruction::Mma {
+        match PlaneRoute::of(device, holder, lhs, rhs, [m, n, k]) {
+            PlaneRoute::PlaneGroup => Some(whole(Instruction::Wgmma)),
+            PlaneRoute::HeldLhs { instruction, cell } => {
+                held_run(device, target, instruction, cell, rhs, sum, [m, n, k])
+            }
+            PlaneRoute::HeldRhs(instruction) => Some(whole(instruction)),
+            PlaneRoute::BlockScaled(form) => Some(whole(Instruction::Mma {
                 io: MmaIo::default(),
                 operands: MmaOperands::BlockScaled(form),
-            }));
+            })),
+            PlaneRoute::Offered => {
+                Self::offered_for_plane(device, target, lhs, rhs, sum, [m, n, k], opened_by)
+            }
         }
+    }
+
+    /// [`Instruction::for_plane`] where neither factor is held in fragments nor block-scaled:
+    /// the calls the device offers for the factors' elements, each transport's in the order it
+    /// is preferred.
+    #[allow(clippy::too_many_arguments)]
+    fn offered_for_plane(
+        device: &DeviceProperties,
+        target: &TargetProperties,
+        lhs: FragmentSource,
+        rhs: FragmentSource,
+        sum: ElemType,
+        [m, n, k]: [usize; 3],
+        opened_by: OpenedBy,
+    ) -> Option<ShapedInstruction> {
         let (lhs_element, rhs_element) = (lhs.element(rhs)?, rhs.element(lhs)?);
         let calls = offered(device, target, lhs_element, rhs_element, sum, [m, n, k])?;
         let read_by_mma = |source| {
@@ -433,9 +512,10 @@ impl Instruction {
                     .map(|call| call.picked(Instruction::Cmma)),
                 mma_call.map(|call| call.picked(mma)),
             ];
-            let ordered = match mma_first || scaled_in_place(calls) {
-                true => [picks[1], picks[0]],
-                false => picks,
+            let ordered = if mma_first || scaled_in_place(calls) {
+                [picks[1], picks[0]]
+            } else {
+                picks
             };
             let one_call = ordered
                 .into_iter()
@@ -446,6 +526,47 @@ impl Instruction {
         // A call as deep as the leaf comes before one the tile walks along `K`, whatever the
         // transport: a leaf some call contracts at its depth keeps that call.
         pick(calls.whole).or_else(|| pick(calls.walked))
+    }
+}
+
+/// Which way [`Instruction::for_plane`] picks a plane's instruction, from the first that holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlaneRoute {
+    /// A plane group of four: its plane group MMA, over the whole leaf.
+    PlaneGroup,
+    /// The left factor held in fragments of `instruction`, `cell` each: runs of them.
+    HeldLhs {
+        instruction: Instruction,
+        cell: [usize; 2],
+    },
+    /// The right factor held in fragments of an instruction: that one, over the whole leaf.
+    HeldRhs(Instruction),
+    /// Both factors codes the device's block-scaled instruction of `form` reads whole.
+    BlockScaled(BlockScaledOperands),
+    /// None of the above: a call the device offers for the factors' elements.
+    Offered,
+}
+
+impl PlaneRoute {
+    /// The route of a leaf of `m × n × k` held by `holder`, contracting `lhs` and `rhs` on `device`.
+    fn of(
+        device: &DeviceProperties,
+        holder: ComputeScope,
+        lhs: FragmentSource,
+        rhs: FragmentSource,
+        [m, n, k]: [usize; 3],
+    ) -> Self {
+        if holder == ComputeScope::MMA_PLANE_GROUP {
+            return PlaneRoute::PlaneGroup;
+        }
+        if let FragmentSource::Fragments { instruction, cell } = lhs {
+            return PlaneRoute::HeldLhs { instruction, cell };
+        }
+        if let FragmentSource::Fragments { instruction, .. } = rhs {
+            return PlaneRoute::HeldRhs(instruction);
+        }
+        block_scaled(device, lhs, rhs, [m, n, k])
+            .map_or(PlaneRoute::Offered, PlaneRoute::BlockScaled)
     }
 }
 
@@ -471,11 +592,31 @@ impl ShapedInstruction {
     }
 }
 
+/// The `m × n × k` a matrix fragment covers in device code: `A` is `m × k`, `B` is `k × n` and
+/// the accumulator `m × n`. A fragment's `k` may run deeper than one instruction's, which then
+/// walks it in steps.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct MmaShape {
+    /// The rows of `A` and of the accumulator, in cells.
+    pub m: usize,
+    /// The columns of `B` and of the accumulator, in cells.
+    pub n: usize,
+    /// The contraction depth, the columns of `A` and the rows of `B`, in cells.
+    pub k: usize,
+}
+
+impl MmaShape {
+    /// The shape `m × n × k`.
+    pub const fn new(m: usize, n: usize, k: usize) -> Self {
+        Self { m, n, k }
+    }
+}
+
 /// One transport's call over a leaf: the cell it fills and the depth of the contraction it takes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Call {
-    cell: [usize; 2],
-    depth: usize,
+    pub cell: [usize; 2],
+    pub depth: usize,
 }
 
 impl Call {
@@ -492,8 +633,8 @@ impl Call {
 /// The calls the fragment API and the crate's own transport each offer over a leaf, `[cmma, mma]`:
 /// those that take its whole depth, and those the tile walks along `K` in steps of their own.
 struct Offered {
-    whole: [Option<Call>; 2],
-    walked: [Option<Call>; 2],
+    pub whole: [Option<Call>; 2],
+    pub walked: [Option<Call>; 2],
 }
 
 /// The calls of a product whose `A` is held in fragments of `held`, each an `m × n` cell of a sum
@@ -509,7 +650,7 @@ struct Offered {
 /// `e4m3`. The held cells are cast to the values' element, and `e5m2`'s two bits of mantissa are
 /// too coarse for an attention's probabilities. An `A` is a run of them where the target's
 /// registers lay the two alike ([`rereads`]). A run of RDNA4's held cells is one cell deep
-/// ([`deepest_run`]).
+/// ([`deepest_run_of_width`]).
 fn held_run(
     device: &DeviceProperties,
     target: &TargetProperties,
@@ -537,7 +678,7 @@ fn held_run(
         .filter(|s| s.m as usize == held_rows && m.is_multiple_of(held_rows))
         .filter(|s| n.is_multiple_of(s.n as usize))
         .filter(|s| (s.k as usize).is_multiple_of(held_width) && k.is_multiple_of(s.k as usize))
-        .filter(|s| s.k as usize <= deepest_run(held_width))
+        .filter(|s| s.k as usize <= deepest_run_of_width(held_width))
         .filter(|s| rereads(target, [held_rows, held_width], s))
         .collect();
     let depth = runs
@@ -565,7 +706,7 @@ fn rereads(target: &TargetProperties, [m, n]: [usize; 2], call: &MmaConfig) -> b
     let element = call.a_type;
     let vectors = |ident, shape: MatrixShape, copies: usize| {
         let width = target.mma.vector_size(ident, shape, element);
-        let cells = shape.num_elems(ident) * copies / target.mma.const_plane_size as usize;
+        let cells = shape.num_elems(ident) * copies / target.mma.const_plane_lane_count as usize;
         LaneVectors {
             width,
             count: cells / width,
@@ -574,12 +715,12 @@ fn rereads(target: &TargetProperties, [m, n]: [usize; 2], call: &MmaConfig) -> b
     let acc = vectors(
         MatrixIdent::Accumulator,
         (m, n, n).into(),
-        target.mma.register_duplication_acc,
+        target.mma.register_copy_count_acc,
     );
     let a = vectors(
         MatrixIdent::A,
         (call.m as usize, call.n as usize, call.k as usize).into(),
-        target.mma.register_duplication_a,
+        target.mma.register_copy_count_a,
     );
     KeyOrder::rereading(element.size(), acc, a).is_some()
 }
@@ -593,7 +734,7 @@ const RDNA_WMMA_WIDTH: usize = 16;
 /// the whole run; its held cells hold a half of each cell's columns instead, so two of them side
 /// by side are not that `A`. There a run is one cell deep, an instruction a cell; elsewhere
 /// (`mma.sync`'s `16 × 8`, whose `A` holds its cells' columns in order) any depth.
-fn deepest_run(held_width: usize) -> usize {
+fn deepest_run_of_width(held_width: usize) -> usize {
     match held_width {
         RDNA_WMMA_WIDTH => held_width,
         _ => usize::MAX,
@@ -605,7 +746,7 @@ fn deepest_run(held_width: usize) -> usize {
 fn accumulator_is_a(target: &TargetProperties) -> bool {
     let layout = &target.mma;
     layout.register_layout_a == layout.register_layout_acc
-        && layout.register_duplication_a == layout.register_duplication_acc
+        && layout.register_copy_count_a == layout.register_copy_count_acc
 }
 
 /// The form of the device's block-scaled instruction of `m × n × k` that reads both operands as
@@ -641,18 +782,18 @@ fn block_scaled(
         .scaled_mma
         .iter()
         .find_map(|instruction| {
-            let form = BlockScaledOperands::of(instruction)?;
             let shape = [instruction.m, instruction.n, instruction.k].map(|e| e as usize);
-            (shape == [m, n, k]
-                && reads(lhs_code, lhs_scales, form.lhs, &form)
-                && reads(rhs_code, rhs_scales, form.rhs, &form))
-            .then_some(form)
+            BlockScaledOperands::of(instruction).filter(|form| {
+                shape == [m, n, k]
+                    && reads(lhs_code, lhs_scales, form.lhs, form)
+                    && reads(rhs_code, rhs_scales, form.rhs, form)
+            })
         })
 }
 
 /// The code a register element of a block-scaled instruction holds: `e2m1x2` two `e2m1`. `None`
 /// for one no stored field holds.
-pub(crate) fn code_of(kind: FloatKind) -> Option<QuantValue> {
+pub fn code_of(kind: FloatKind) -> Option<QuantValue> {
     match kind {
         FloatKind::E2M1x2 | FloatKind::E2M1 => Some(QuantValue::E2M1),
         FloatKind::E4M3 => Some(QuantValue::E4M3),
@@ -746,18 +887,18 @@ fn best_call<'a>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use cubecl::cmma::MatrixLayout;
     use cubecl::ir::{
-        ContiguousElements, DeviceIdentity, HardwareProperties, MemoryDeviceProperties, VectorSize,
+        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, MmaLanes, VectorSize,
+        amd::{AmdMatrixCore, AmdMfma, AmdWmma},
         features::Features,
     };
     use cubecl::profile::TimingMethod;
 
-    pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-    pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+    pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+    pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     /// A device of 32-unit planes offering no instruction.
-    pub(crate) fn plain() -> DeviceProperties {
+    pub fn plain() -> DeviceProperties {
         let hardware = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
@@ -792,7 +933,7 @@ pub(crate) mod tests {
         device
     }
 
-    pub(crate) fn shape(m: u32, n: u32, k: u32) -> MmaConfig {
+    pub fn shape(m: u32, n: u32, k: u32) -> MmaConfig {
         MmaConfig {
             a_type: F16,
             b_type: F16,
@@ -804,7 +945,7 @@ pub(crate) mod tests {
     }
 
     /// An M2-like device: `simdgroup_matrix` through both transports, `8 × 8 × 8`.
-    pub(crate) fn metal() -> DeviceProperties {
+    pub fn metal() -> DeviceProperties {
         let mut device = plain();
         device.features.matmul.cmma.insert(shape(8, 8, 8));
         device.features.matmul.mma.insert(shape(8, 8, 8));
@@ -812,7 +953,7 @@ pub(crate) mod tests {
     }
 
     /// An sm_80-like device: `wmma`'s three `f16` shapes and the manual `16 × 8 × 16`.
-    pub(crate) fn cuda() -> DeviceProperties {
+    pub fn cuda() -> DeviceProperties {
         let mut device = plain();
         for (m, n, k) in [(16, 16, 16), (32, 8, 16), (8, 32, 16)] {
             device.features.matmul.cmma.insert(shape(m, n, k));
@@ -822,7 +963,7 @@ pub(crate) mod tests {
     }
 
     /// An RDNA-like device: `wmma` and the manual mma both at `16 × 16 × 16`.
-    pub(crate) fn rdna() -> DeviceProperties {
+    pub fn rdna() -> DeviceProperties {
         let mut device = plain();
         device.features.matmul.cmma.insert(shape(16, 16, 16));
         device.features.matmul.mma.insert(shape(16, 16, 16));
@@ -830,15 +971,15 @@ pub(crate) mod tests {
     }
 
     /// A target whose `A` and accumulator lie alike, as on CUDA and Metal.
-    pub(crate) fn sum_is_next_a() -> TargetProperties {
+    pub fn sum_is_next_a() -> TargetProperties {
         let mut target = TargetProperties::default();
         target.mma.register_layout_a = target.mma.register_layout_acc;
-        target.mma.register_duplication_a = target.mma.register_duplication_acc;
+        target.mma.register_copy_count_a = target.mma.register_copy_count_acc;
         target
     }
 
     /// A target whose `A` lies otherwise than its accumulator, as on RDNA3.
-    pub(crate) fn sum_is_not_next_a() -> TargetProperties {
+    pub fn sum_is_not_next_a() -> TargetProperties {
         let mut target = sum_is_next_a();
         target.mma.register_layout_a = match target.mma.register_layout_acc {
             MatrixLayout::RowMajor => MatrixLayout::ColMajor,
@@ -847,24 +988,21 @@ pub(crate) mod tests {
         target
     }
 
-    /// A target whose `A` and accumulator lie alike, a lane's vectors of each as long as given.
-    fn sum_is_next_a_in(a: VectorSize, acc: VectorSize) -> TargetProperties {
+    /// A target whose `A` and accumulator lie alike, its lanes placed as `lanes` places them.
+    fn sum_is_next_a_on(lanes: MmaLanes) -> TargetProperties {
         let mut target = sum_is_next_a();
-        target.mma.contiguous_elements = ContiguousElements::new(move |_, ident, _| match ident {
-            MatrixIdent::A | MatrixIdent::B => a,
-            MatrixIdent::Accumulator => acc,
-        });
+        target.mma.lanes = lanes;
         target
     }
 
-    pub(crate) fn mma() -> Instruction {
+    pub fn mma() -> Instruction {
         Instruction::Mma {
             io: MmaIo::default(),
             operands: MmaOperands::Plain,
         }
     }
 
-    pub(crate) const HALF: FragmentSource = FragmentSource::Values(F16);
+    pub const HALF: FragmentSource = FragmentSource::Values(F16);
 
     fn picked(
         device: &DeviceProperties,
@@ -888,6 +1026,70 @@ pub(crate) mod tests {
     fn an_accumulators_sum_goes_through_cmma() {
         assert_eq!(picked(&metal(), HALF, [8, 8, 8]), Some(Instruction::Cmma));
         assert_eq!(picked(&cuda(), HALF, [16, 16, 16]), Some(Instruction::Cmma));
+    }
+
+    /// A target whose compiler states which lane holds which cell of a fragment.
+    fn stated_positions() -> TargetProperties {
+        let mut target = TargetProperties::default();
+        target.mma.fragment_positions = FragmentPositions::AsElementPositions;
+        target
+    }
+
+    /// A cmma sum hides its cells only on a target whose compiler hides them, and no other form
+    /// hides its cells on any target.
+    #[test]
+    fn a_cmma_fragment_hides_its_cells_only_where_the_target_does() {
+        let hidden = TargetProperties::default();
+        let stated = stated_positions();
+        assert!(Instruction::Cmma.hides_cell_positions(&hidden));
+        assert!(!Instruction::Cmma.hides_cell_positions(&stated));
+        assert!(!mma().hides_cell_positions(&hidden));
+        assert!(!Instruction::Wgmma.hides_cell_positions(&hidden));
+    }
+
+    /// A cmma sum is backed by a scratch even where its target states its cells' positions, so a
+    /// drain that bounces it still has one; the forms whose cells are each unit's own take none.
+    #[test]
+    fn a_cmma_sum_takes_a_scratch_even_where_its_cells_are_stated() {
+        assert!(Instruction::Cmma.takes_scratch());
+        assert!(!mma().takes_scratch());
+        assert!(!Instruction::Wgmma.takes_scratch());
+    }
+
+    /// `core`'s target with its fragments' positions stated as `stated` says.
+    fn amd(core: cubecl_ir::amd::AmdMatrixCore, stated: FragmentPositions) -> TargetProperties {
+        let mut mma = core.mma_properties();
+        mma.fragment_positions = stated;
+        TargetProperties { mma }
+    }
+
+    /// A cmma fragment whose positions the target states writes lines as wide as its lanes hold
+    /// them, along a row as RDNA4's lanes do, or regrouped where each lane holds a column, as
+    /// RDNA3's and CDNA's do; one cell a line where its target hides them, and for the manual
+    /// MMA, whose lines this crate does not widen yet.
+    #[test]
+    fn a_stated_fragment_writes_the_lines_its_lanes_hold() {
+        use FragmentPositions::{AsElementPositions, Hidden};
+        use cubecl_ir::amd::{AmdMatrixCore, AmdMfma, AmdWmma};
+        let rdna3 = AmdMatrixCore::Wmma(AmdWmma::Rdna3);
+        let rdna4 = AmdMatrixCore::Wmma(AmdWmma::Rdna4);
+        let cdna3 = AmdMatrixCore::Mfma(AmdMfma::Cdna3);
+        let widest =
+            |instruction: Instruction, target| instruction.widest_line(&target, [16, 16], F32);
+        assert_eq!(
+            widest(Instruction::Cmma, amd(rdna4, AsElementPositions)),
+            [8, 8]
+        );
+        assert_eq!(
+            widest(Instruction::Cmma, amd(rdna3, AsElementPositions)),
+            [1, 8]
+        );
+        assert_eq!(
+            widest(Instruction::Cmma, amd(cdna3, AsElementPositions)),
+            [4, 4]
+        );
+        assert_eq!(widest(Instruction::Cmma, amd(rdna3, Hidden)), [1, 1]);
+        assert_eq!(widest(mma(), amd(rdna4, AsElementPositions)), [1, 1]);
     }
 
     /// What a rescaled sum over `shape` contracts through on `device`.
@@ -916,7 +1118,7 @@ pub(crate) mod tests {
 
     /// An RDNA4-like device offering `e4m3` products at `16 × 16 × 16` through the manual mma, and
     /// through the fragment API where `cmma` says.
-    fn fp8_device(cmma: bool) -> DeviceProperties {
+    fn fp8_device_with_cmma(cmma: bool) -> DeviceProperties {
         let mut device = plain();
         let fp8 = MmaConfig {
             a_type: E4M3,
@@ -948,7 +1150,10 @@ pub(crate) mod tests {
     /// where the fragment API's call fills the leaf as well.
     #[test]
     fn an_8_bit_float_sum_takes_the_manual_mma_over_a_whole_leaf_cmma_call() {
-        assert_eq!(fp8_sum(&fp8_device(true), [16, 16, 16]), Some(mma()));
+        assert_eq!(
+            fp8_sum(&fp8_device_with_cmma(true), [16, 16, 16]),
+            Some(mma())
+        );
     }
 
     /// Where only the fragment API multiplies `e4m3`, an `e4m3` sum has no instruction: its cells
@@ -1236,7 +1441,7 @@ pub(crate) mod tests {
         let pick = |kind| {
             Instruction::for_accumulator(
                 &device,
-                &sum_is_next_a_in(4, 2),
+                &sum_is_next_a_on(MmaLanes::MmaSync),
                 ComputeScope::Plane,
                 held,
                 FragmentSource::Values(fp8(kind)),
@@ -1275,7 +1480,8 @@ pub(crate) mod tests {
     }
 
     /// Held `16 × 16` cells are reread as an `e4m3` `A` where a lane's vectors of the two are as
-    /// long, as RDNA4's are, and not where an `A` vector is four accumulator vectors long.
+    /// long, as RDNA4's are, and not where an `A` vector is four accumulator vectors long, as
+    /// CDNA's is.
     #[test]
     fn held_cells_meet_e4m3_values_as_the_registers_lay_them() {
         let mut device = rdna();
@@ -1302,8 +1508,10 @@ pub(crate) mod tests {
             .map(|p| (p.instruction, p.cell(), p.depth()))
         };
 
-        assert_eq!(pick(sum_is_next_a_in(8, 8)), Some((mma(), [16, 16], 16)));
-        assert_eq!(pick(sum_is_next_a_in(8, 2)), None);
+        let rdna4 = MmaLanes::Amd(AmdMatrixCore::Wmma(AmdWmma::Rdna4));
+        let cdna3 = MmaLanes::Amd(AmdMatrixCore::Mfma(AmdMfma::Cdna3));
+        assert_eq!(pick(sum_is_next_a_on(rdna4)), Some((mma(), [16, 16], 16)));
+        assert_eq!(pick(sum_is_next_a_on(cdna3)), None);
     }
 
     /// Plane groups of four issue the plane group MMA.

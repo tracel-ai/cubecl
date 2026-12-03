@@ -28,7 +28,7 @@ const K2: Dimension = Dimension(4);
 const B: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c.zero(); c.mma(a, b)` region by region over whatever one-level space it is handed: the
 /// same body serves the one-dimension and the two-dimension contraction, which is the point.
@@ -82,7 +82,7 @@ fn reduce_body<E: Numeric>(
             }
         }
         Read::Smem { depth } => {
-            let mut stages = Stages::smem_single(&walk, input, StageStorage::Strided, depth, None);
+            let mut stages = Stages::smem_single(&walk, input, StageStorage::STRIDED, depth, None);
             stages.pipelined(walk, |slot, region| {
                 let mut out_region = output.at(region);
                 slot.consume(|input_s| {

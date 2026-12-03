@@ -4,12 +4,13 @@
 use cubecl::prelude::*;
 
 use crate::{
-    ComputeScope, Count, CubeAxis, Dimension, Extent, Integer, IntegerExpand, Level, Space, Spread,
+    ComputeScope, Coords, Count, CubeAxis, Dimension, Extent, Integer, IntegerExpand, Level, Space,
+    Spread,
 };
 
 /// One dimension of a level: walked whole by every instance, or distributed over the level's scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) enum DimensionDistribution {
+pub enum DimensionDistribution {
     /// Every instance steps the whole grid along this dimension.
     Walked,
     /// The grid is distributed over the scope's instances ([`Distribution`]).
@@ -18,28 +19,28 @@ pub(crate) enum DimensionDistribution {
 
 /// How a dimension's grid is distributed over a level's scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Distribution {
+pub struct Distribution {
     /// The scope whose instances take the tiles.
-    pub(crate) scope: ComputeScope,
+    pub scope: ComputeScope,
     /// The grid axis a cube level's dimension rides.
-    pub(crate) cube_axis: Option<CubeAxis>,
-    pub(crate) spread: Spread,
+    pub cube_axis: Option<CubeAxis>,
+    pub spread: Spread,
     /// Who the dimension's tiles are dealt to.
-    pub(crate) workers: Workers,
+    pub workers: Workers,
     /// Whether the host proved every worker's run whole, so the kernel skips clamping it.
-    pub(crate) divides: bool,
+    pub divides: bool,
     /// The later dimensions sharing this dimension's hardware dimension.
-    pub(crate) inner: Vec<usize>,
+    pub inner: Vec<usize>,
     /// The instance weight of same-dimension dimensions inside this one that the space does not
     /// span.
-    pub(crate) unspanned: usize,
+    pub unspanned: usize,
     /// Which of the two jointly decoded in-plane positions this dimension takes, when swizzled.
-    pub(crate) swizzled: Option<usize>,
+    pub swizzled: Option<usize>,
 }
 
 /// Who a distributed dimension's tiles are dealt to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Workers {
+pub enum Workers {
     /// One instance of the scope per tile of the grid.
     Grid,
     /// This many workers, each taking a run of tiles ([`AllAcross`](Count::AllAcross)).
@@ -56,7 +57,7 @@ pub(crate) enum Workers {
 
 impl DimensionDistribution {
     /// How `level` distributes dimension `p` of `space`.
-    pub(crate) fn new(
+    pub fn new(
         level: &Level,
         space: &Space,
         p: usize,
@@ -75,7 +76,7 @@ impl DimensionDistribution {
             scope: level
                 .coverage()
                 .scope()
-                .expect("a level that distributes a dimension distributes it over a scope"),
+                .expect("a level that distributes a dimension should distribute it over a scope"),
             cube_axis,
             spread: level.cut(dimension).spread,
             workers: match level.cut(dimension).count {
@@ -98,34 +99,16 @@ impl DimensionDistribution {
         })
     }
 
-    /// Whether every worker's run along a dimension is the full one.
-    fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
-        match level.cut(dimension).count {
-            Count::AllAcross(workers) => match space.extent_raw(dimension) {
-                Extent::Static(extent) => extent
-                    .div_ceil(level.cut(dimension).tile)
-                    .is_multiple_of(workers),
-                Extent::Dynamic => false,
-            },
-            Count::InTurns { units, .. } => match (level.tiles_const(space, dimension), units) {
-                (Some(tiles), Some(units)) => tiles.is_multiple_of(units),
-                _ => false,
-            },
-            Count::Stated(_) | Count::All => true,
-        }
-    }
-
     /// The instance counts of same-dimension dimensions inside `dimension` that `space` does not
     /// span. Panics where such a dimension has no comptime count.
-    pub(crate) fn unspanned_weight(level: &Level, space: &Space, dimension: Dimension) -> usize {
+    pub fn unspanned_weight(level: &Level, space: &Space, dimension: Dimension) -> usize {
         let cube_axis = level.cube_axis(dimension);
         level
             .dimensions()
-            .iter()
-            .skip_while(|&&a| a != dimension)
+            .skip_while(|&a| a != dimension)
             .skip(1)
-            .filter(|&&a| !space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis)
-            .map(|&a| {
+            .filter(|&a| !space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis)
+            .map(|a| {
                 level.cut(a).count.stated().unwrap_or_else(|| {
                     panic!(
                         "DimensionDistribution: {a:?} is distributed inside {dimension:?} over the same scope but this \
@@ -141,7 +124,7 @@ impl DimensionDistribution {
 #[cube]
 impl DimensionDistribution {
     /// The tiles instance `pos` of `instances` takes of a `grid` distributed in runs of `run`.
-    pub(crate) fn tiles(
+    pub fn tiles(
         grid: usize,
         pos: usize,
         instances: usize,
@@ -152,24 +135,14 @@ impl DimensionDistribution {
         if divides {
             run
         } else {
-            match spread {
-                Spread::Contiguous => {
-                    let start = pos.times(run);
-                    run.min_with(grid.max_with(start).minus(start))
-                }
-                Spread::Interleaved => grid
-                    .max_with(pos)
-                    .minus(pos)
-                    .plus(instances.minus(1usize))
-                    .divided_by(instances),
-            }
+            DimensionDistribution::clamped_tiles(grid, pos, instances, run, spread)
         }
     }
 
     /// How many units of one instance of `within` take a level's tiles in turns: `units` where the
     /// launch states them, read off the launch otherwise, the cube's last `fillers` planes' alone
     /// where it sets them aside.
-    pub(crate) fn units_within(
+    pub fn units_within(
         #[comptime] within: ComputeScope,
         #[comptime] units: Option<usize>,
         #[comptime] fillers: usize,
@@ -189,28 +162,125 @@ impl DimensionDistribution {
     /// This unit's place among the units [`units_within`](DimensionDistribution::units_within)
     /// counts: its place in its instance of `within` ([`ComputeScope::unit`]), among the filling
     /// planes' units where the cube sets the last `fillers` aside.
-    pub(crate) fn unit_within(
-        #[comptime] within: ComputeScope,
-        #[comptime] fillers: usize,
-    ) -> usize {
+    pub fn unit_within(#[comptime] within: ComputeScope, #[comptime] fillers: usize) -> usize {
         match fillers {
             0 => ComputeScope::unit(within),
             fillers => (UNIT_POS - (CUBE_DIM - comptime!(fillers as u32) * CUBE_DIM_X)) as usize,
         }
     }
 
+    /// Pushes a dimension every instance walks whole onto a walk's coordinates: position `0`,
+    /// every one of the `extent` tiles, one apart.
+    pub fn push_walked(
+        extent: usize,
+        positions: &mut Coords<usize>,
+        counts: &mut Coords<usize>,
+        scales: &mut Coords<usize>,
+    ) {
+        positions.push(0usize);
+        counts.push(extent);
+        scales.push(1usize);
+    }
+
     /// The raw hardware position of the instances this distribution hands tiles to.
-    pub(crate) fn hardware(
+    pub fn hardware(
         #[comptime] compute_scope: ComputeScope,
         #[comptime] cube_axis: Option<CubeAxis>,
     ) -> usize {
         match compute_scope {
             ComputeScope::Cube => CubeAxis::position(
-                cube_axis.expect("a cube level's distributed dimension rides a grid axis"),
+                cube_axis.expect("a cube level's distributed dimension should ride a grid axis"),
             ),
             ComputeScope::Plane | ComputeScope::PlaneGroup { .. } | ComputeScope::Unit => {
                 ComputeScope::position(compute_scope)
             }
         }
+    }
+}
+
+impl DimensionDistribution {
+    /// Whether every worker's run along a dimension is the full one.
+    fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
+        match level.cut(dimension).count {
+            Count::AllAcross(workers) => match space.shape().extent_raw(dimension) {
+                Extent::Static(extent) => extent
+                    .div_ceil(level.cut(dimension).tile)
+                    .is_multiple_of(workers),
+                Extent::Dynamic => false,
+            },
+            Count::InTurns { units, .. } => match (level.tiles_const(space, dimension), units) {
+                (Some(tiles), Some(units)) => tiles.is_multiple_of(units),
+                _ => false,
+            },
+            Count::Stated(_) | Count::All => true,
+        }
+    }
+}
+
+/// `dividend` divided by `divisor`, rounded up: the runs of `divisor` tiles that cover `dividend`
+/// tiles, the last ragged, or the tiles each of `divisor` workers takes in runs of `dividend`.
+///
+/// # Assumptions
+///
+/// `divisor` is at least one.
+#[cube(harness)]
+pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
+    dividend
+        .plus((divisor - 1).runtime())
+        .divided_by(divisor.runtime())
+}
+
+#[cube]
+impl DimensionDistribution {
+    /// [`tiles`](DimensionDistribution::tiles) where a run may reach past the grid: the run
+    /// clamped to the tiles left from where it starts.
+    fn clamped_tiles(
+        grid: usize,
+        pos: usize,
+        instances: usize,
+        run: usize,
+        #[comptime] spread: Spread,
+    ) -> usize {
+        match spread {
+            Spread::Contiguous => DimensionDistribution::contiguous_tiles(grid, pos, run),
+            Spread::Interleaved => grid
+                .max_with(pos)
+                .minus(pos)
+                .plus(instances.minus(1usize))
+                .divided_by(instances),
+        }
+    }
+
+    /// The tiles left of a `grid` in the run of `run` tiles instance `pos` starts.
+    fn contiguous_tiles(grid: usize, pos: usize, run: usize) -> usize {
+        let start = pos.times(run);
+        run.min_with(grid.max_with(start).minus(start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_whole_quotient_is_kept() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(8, 4), 2);
+    }
+
+    #[test]
+    fn a_ragged_quotient_rounds_up() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(9, 4), 3);
+    }
+
+    #[test]
+    fn nothing_divided_is_nothing() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(0, 4), 0);
+    }
+
+    #[test]
+    fn a_divisor_of_one_keeps_the_dividend() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(5, 1), 5);
     }
 }

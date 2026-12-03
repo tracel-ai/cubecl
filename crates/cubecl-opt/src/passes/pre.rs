@@ -37,12 +37,16 @@ use crate::{
         dead_code::{CFGEdge, ControlFlowAnchor, Executable},
         pre::{
             AnticipatedMode, Available, InsertMode, compute_lcm_analyses,
-            compute_pruned_insertion_points,
+            compute_pruned_insertion_points, release_insertion,
         },
         value_numbering::ValueNumberLattice,
     },
     would_op_be_trivially_dead,
 };
+
+mod leader_scopes;
+
+use leader_scopes::LeaderScopes;
 
 pub struct LCMPre;
 pub struct SSCMPre;
@@ -85,6 +89,7 @@ pub fn run_pre(
 
     let mut solver = compute_lcm_analyses(ctx, op, antic_mode)?;
     let insertions = compute_pruned_insertion_points(ctx, op, &mut solver, insert_mode)?;
+    release_insertion(&mut solver);
 
     let mut status = IRStatus::Unchanged;
     let antileaders = collect_antileaders(ctx, op, &solver, &insertions);
@@ -105,7 +110,7 @@ type RegionMerge = (Ptr<Operation>, RegionSuccessor);
 #[derive(Default)]
 struct Leaders {
     constant_like: HashMap<u64, Ptr<Operation>>,
-    leaders: HashMap<ProgramPoint, HashMap<u64, Leader>>,
+    leaders: LeaderScopes<ProgramPoint, Leader>,
     materialized: HashMap<(u64, Leader), Value>,
     blocks_to_link: IMap<Ptr<BasicBlock>, Vec<(u64, Value)>>,
     regions_to_link: IMap<RegionMerge, Vec<(u64, Value)>>,
@@ -121,7 +126,7 @@ impl Printable for Leaders {
         f.write_str("leaders: {")?;
         {
             let _indent = state.indent();
-            for (point, leaders) in self.leaders.iter() {
+            for (point, leaders) in self.leaders.inserted() {
                 write!(f, "{}{}: {{", indented_nl(state), point.disp(ctx))?;
                 {
                     let _indent = state.indent();
@@ -235,7 +240,10 @@ impl Leaders {
     ) -> Option<Value> {
         // This crashes on purpose, if a leader is missing that's a miscompilation and should not be
         // silently ignored.
-        let leader = self.leaders[at][&expr];
+        let leader = self
+            .leaders
+            .get(at, expr)
+            .expect("every materialized expression should have a leader");
         match leader {
             Leader::Material(value) => Some(value),
             _ if let Some(materialized) = self.materialized.get(&(expr, leader)) => {
@@ -354,17 +362,18 @@ impl Leaders {
         let Some(block) = op.deref(ctx).get_parent_block() else {
             return false;
         };
-        let Some(leaders) = self.leaders.get(&ProgramPoint::at_block_end(ctx, block)) else {
+        let block_end = ProgramPoint::at_block_end(ctx, block);
+        if !self.leaders.contains_point(&block_end) {
             return false;
-        };
+        }
         op.deref(ctx).results().all(|res| {
             let Some(value) = number_of_value(solver, res) else {
                 return false;
             };
-            let Some(leader) = leaders.get(&value) else {
+            let Some(leader) = self.leaders.get(&block_end, value) else {
                 return false;
             };
-            !matches!(leader, Leader::Material(val) if *val == res)
+            !matches!(leader, Leader::Material(val) if val == res)
         })
     }
 }
@@ -402,10 +411,11 @@ fn compute_op_leaders(
 
     if let Some(insertions) = insertions.get(&before) {
         let after = ProgramPoint::at_block_end(ctx, op.deref(ctx).get_parent_block().unwrap());
-        let leaders_after = leaders.leaders.entry(after).or_default();
         for insertion in insertions {
             let value = insertion as u64;
-            leaders_after.insert(value, Leader::Insertion(before));
+            leaders
+                .leaders
+                .insert(after, value, Leader::Insertion(before));
         }
     }
 
@@ -413,9 +423,7 @@ fn compute_op_leaders(
     if op.impls::<dyn RegionBranchOpInterface>(ctx) {
         let before = ProgramPoint::before_op(ctx, op);
         let after = ProgramPoint::at_block_end(ctx, op.deref(ctx).get_parent_block().unwrap());
-        let leaders_after = leaders.leaders.entry(after).or_default().clone();
-        let leaders_before = leaders.leaders.entry(before).or_default();
-        leaders_before.extend(leaders_after.clone());
+        leaders.leaders.snapshot(after, before);
     }
 
     for region in op.deref(ctx).regions() {
@@ -426,17 +434,22 @@ fn compute_op_leaders(
     let avail_after = available_at(solver, after).unwrap();
     let new_values: SparseBitSet = avail_after.difference(&avail_before).into();
 
-    let leaders_after = leaders.leaders.entry(block_end).or_default();
-
     for result in op.deref(ctx).results() {
         let value = number_of_value(solver, result).unwrap();
         if new_values.contains(value as usize) {
-            leaders_after.insert(value, Leader::Material(result));
+            leaders
+                .leaders
+                .insert(block_end, value, Leader::Material(result));
         }
         if op.impls::<dyn TrivialOp>(ctx)
-            && !matches!(leaders_after.get(&value), Some(Leader::Material(_)))
+            && !matches!(
+                leaders.leaders.get(&block_end, value),
+                Some(Leader::Material(_))
+            )
         {
-            leaders_after.insert(value, Leader::Material(result));
+            leaders
+                .leaders
+                .insert(block_end, value, Leader::Material(result));
         }
         if op.impls::<dyn ConstantLike>(ctx) {
             leaders.constant_like.insert(value, op);
@@ -444,10 +457,11 @@ fn compute_op_leaders(
     }
 
     for new_value in new_values.iter() {
-        let new_value = new_value as u64;
-        leaders_after
-            .entry(new_value)
-            .or_insert(Leader::RegionArg(op, RegionSuccessor::AfterOp));
+        leaders.leaders.insert_absent(
+            block_end,
+            new_value as u64,
+            Leader::RegionArg(op, RegionSuccessor::AfterOp),
+        );
     }
 }
 
@@ -464,16 +478,14 @@ fn compute_region_leaders(
     };
 
     let parent = region.deref(ctx).get_parent_op();
-    let initial = match parent.deref(ctx).get_parent_block() {
-        Some(block) if !parent.impls::<dyn IsolatedFromAboveInterface>(ctx) => {
-            let point = ProgramPoint::at_block_end(ctx, block);
-            leaders.leaders.entry(point).or_default().clone()
-        }
-        _ => Default::default(),
-    };
-
     let point = ProgramPoint::at_block_end(ctx, entry);
-    leaders.leaders.insert(point, initial);
+    match parent.deref(ctx).get_parent_block() {
+        Some(block) if !parent.impls::<dyn IsolatedFromAboveInterface>(ctx) => {
+            let enclosing = ProgramPoint::at_block_end(ctx, block);
+            leaders.leaders.snapshot(enclosing, point);
+        }
+        _ => leaders.leaders.clear(point),
+    }
 
     let mut worklist = VecDeque::new();
     worklist.push_back(entry);
@@ -487,45 +499,39 @@ fn compute_region_leaders(
             continue;
         };
 
-        {
-            let leaders = leaders.leaders.entry(point).or_default();
-            for arg in block.deref(ctx).arguments() {
-                let value = number_of_value(solver, arg).unwrap();
-                leaders.entry(value).or_insert(Leader::Material(arg));
-            }
+        for arg in block.deref(ctx).arguments() {
+            let value = number_of_value(solver, arg).unwrap();
+            leaders
+                .leaders
+                .insert_absent(point, value, Leader::Material(arg));
+        }
 
-            // Available values not transferred from a dominator need a block arg
-            for value in available_at(solver, start).unwrap().iter() {
-                let value = value as u64;
-                if block.is_entry_block(ctx) {
-                    leaders
-                        .entry(value)
-                        .or_insert(Leader::RegionArg(parent, region.into()));
-                } else {
-                    leaders.entry(value).or_insert(Leader::BlockArg(block));
-                }
-            }
+        // Available values not transferred from a dominator need a block arg
+        for value in available_at(solver, start).unwrap().iter() {
+            let leader = match block.is_entry_block(ctx) {
+                true => Leader::RegionArg(parent, region.into()),
+                false => Leader::BlockArg(block),
+            };
+            leaders.leaders.insert_absent(point, value as u64, leader);
         }
 
         for op in block.deref(ctx).iter(ctx) {
             compute_op_leaders(ctx, op, solver, dom_info, insertions, leaders);
         }
 
-        {
-            let leaders = leaders.leaders.entry(point).or_default();
-            if let Some(insertions) = insertions.get(&point) {
-                for insertion in insertions {
-                    let value = insertion as u64;
-                    leaders.insert(value, Leader::Insertion(point));
-                }
+        if let Some(insertions) = insertions.get(&point) {
+            for insertion in insertions {
+                let value = insertion as u64;
+                leaders
+                    .leaders
+                    .insert(point, value, Leader::Insertion(point));
             }
         }
 
         let dom_tree = dom_info.get_dom_tree(ctx, region);
-        let leaders_at_end = leaders.leaders.entry(point).or_default().clone();
         for dominated in dom_tree.children(&block) {
             let after = ProgramPoint::at_block_end(ctx, dominated);
-            leaders.leaders.insert(after, leaders_at_end.clone());
+            leaders.leaders.snapshot(point, after);
             worklist.push_back(dominated);
         }
     }

@@ -12,7 +12,7 @@ use crate::*;
 /// `K` side by side as one row, as a box over the matrix it splits lands them, and its rows are
 /// keyed on the axis before them, the rows a fragment reads together.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ChunkSwizzle {
+pub struct ChunkSwizzle {
     /// The first of the physical axes a block row's lines span, the last of them the innermost.
     line_axis: usize,
     /// Physical axes a block row's lines span: the innermost, and those merged before it.
@@ -40,12 +40,12 @@ impl ChunkSwizzle {
 
     /// Rows the keys repeat within, whatever the row's length: every row's period of keys divides
     /// it.
-    pub(crate) const ROWS_PER_PERIOD: usize = Self::BANK_PERIOD_BYTES / RowChunks::CHUNK_BYTES;
+    pub const ROWS_PER_PERIOD: usize = Self::BANK_PERIOD_BYTES / RowChunks::CHUNK_BYTES;
 
     /// The swizzle of a stage with line `extents`, its innermost block's `block_axes` last, `None`
     /// where there is nothing to permute. A row spans the innermost axis, and each axis before it
     /// whose lines fit one bank period with the row's, leaving the block an axis of rows.
-    pub(crate) fn new(extents: &[usize], line: LineBytes, block_axes: usize) -> Option<Self> {
+    pub fn new(extents: &[usize], line: LineBytes, block_axes: usize) -> Option<Self> {
         let LineBytes(line_bytes) = line;
         let rank = extents.len();
         assert!(
@@ -104,7 +104,7 @@ impl ChunkSwizzle {
     /// (the TMA stage alignment). A longer row has no descriptor
     /// swizzle: the engine's spans stop at 128 bytes. Neither has one of lines wider than the 16
     /// bytes the engine moves together.
-    pub(crate) fn tma(&self) -> Option<TensorMapSwizzle> {
+    pub fn tma(&self) -> Option<TensorMapSwizzle> {
         if self.chunk_bytes != RowChunks::CHUNK_BYTES {
             return None;
         }
@@ -118,36 +118,30 @@ impl ChunkSwizzle {
 
     /// The physical axis holding a block's rows, whose coordinate keys the swizzle: the one
     /// before the row's lines.
-    pub(crate) fn row_axis(&self) -> usize {
+    pub fn row_axis(&self) -> usize {
         self.line_axis - 1
     }
 
     /// The first of the physical axes a block row's lines span, whose coordinates the swizzle
     /// moves.
-    pub(crate) fn line_axis(&self) -> usize {
+    pub fn line_axis(&self) -> usize {
         self.line_axis
     }
 
     /// Physical axes a block row's lines span: the innermost, and those merged before it.
-    pub(crate) fn span(&self) -> usize {
+    pub fn span(&self) -> usize {
         self.span
     }
 
     /// Lines a block row holds along the `s`-th axis it spans, outermost first.
-    pub(crate) fn span_lines(&self, s: usize) -> usize {
+    pub fn span_lines(&self, s: usize) -> usize {
         self.span_lines[s]
-    }
-
-    /// Host twin of [`swizzled_line`].
-    #[cfg(test)]
-    fn line_of(&self, line: usize, row: usize) -> usize {
-        line ^ ((row / self.rows_per_key) % self.keys * self.lines_per_chunk)
     }
 }
 
 /// Where line `line` of block row `row` is kept under `swizzle`; its own inverse.
-#[cube]
-pub(crate) fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> u32 {
+#[cube(harness)]
+pub fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u32) -> u32 {
     let key = row
         .divided_by(comptime!(swizzle.rows_per_key as u32).runtime())
         .remainder(comptime!(swizzle.keys as u32).runtime());
@@ -157,6 +151,13 @@ pub(crate) fn swizzled_line(#[comptime] swizzle: ChunkSwizzle, line: u32, row: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Where `swizzle` keeps line `line` of block row `row`, as the kernel places it.
+    fn line_of(swizzle: &ChunkSwizzle, line: usize, row: usize) -> usize {
+        swizzled_line::harness::<TestRuntime>(*swizzle, line as u32, row as u32) as usize
+    }
 
     /// The byte a line starts at, within its bank period.
     fn bank_offset(
@@ -165,7 +166,7 @@ mod tests {
         row_lines: usize,
         row: usize,
     ) -> usize {
-        let line = swizzle.line_of(0, row);
+        let line = line_of(swizzle, 0, row);
         (row * row_lines + line) * line_bytes % ChunkSwizzle::BANK_PERIOD_BYTES
     }
 
@@ -218,12 +219,12 @@ mod tests {
             let lines_per_chunk = swizzle.lines_per_chunk;
             for row in 0..16 {
                 let mut lines: Vec<usize> = (0..row_lines)
-                    .map(|line| swizzle.line_of(line, row))
+                    .map(|line| line_of(&swizzle, line, row))
                     .collect();
                 for line in 0..row_lines {
-                    let moved = swizzle.line_of(line, row);
+                    let moved = line_of(&swizzle, line, row);
                     assert_eq!(moved % lines_per_chunk, line % lines_per_chunk);
-                    assert_eq!(swizzle.line_of(moved, row), line);
+                    assert_eq!(line_of(&swizzle, moved, row), line);
                 }
                 lines.sort();
                 assert_eq!(
@@ -278,7 +279,7 @@ mod tests {
             let lines_per_chunk = RowChunks::CHUNK_BYTES / line_bytes;
             for row in 0..64 {
                 for chunk in 0..row_bytes / RowChunks::CHUNK_BYTES {
-                    let line = swizzle.line_of(chunk * lines_per_chunk, row);
+                    let line = line_of(&swizzle, chunk * lines_per_chunk, row);
                     assert_eq!(
                         line / lines_per_chunk,
                         tma_chunk(row_bytes, row, chunk),
@@ -309,7 +310,7 @@ mod tests {
             for row in 0..64 {
                 for k in 0..row_lines {
                     assert_eq!(
-                        row * row_lines + stage.line_of(k, row),
+                        row * row_lines + line_of(&stage, k, row),
                         tile.offset(row, k, F16_BYTES),
                         "{row_bytes}-byte rows, row {row}, k {k}"
                     );
@@ -332,7 +333,7 @@ mod tests {
                 for chunk in 0..2 {
                     let line = block * 2 + chunk;
                     assert_eq!(
-                        f16.line_of(line, row),
+                        line_of(&f16, line, row),
                         tma_chunk(128, row, line),
                         "row {row}, block {block}, chunk {chunk}"
                     );

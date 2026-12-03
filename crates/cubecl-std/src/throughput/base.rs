@@ -10,9 +10,9 @@ use cubecl_runtime::{
 };
 
 use crate::throughput::{
-    Arithmetic, CooperativeMatrix, LaunchConfig, PooledProbes, ShapeSweep, WorkerSweep,
-    compute_cmma, compute_direct, launch_overhead, memory_direct, memory_probe, memory_read,
-    memory_write,
+    Arithmetic, CooperativeMatrix, DevicePeakSet, LaunchConfig, PooledProbes, ShapeSweep,
+    WorkerSweep, cache_read, compute_cmma, compute_direct, fastest_of, launch_overhead,
+    memory_direct, memory_probe, memory_read, memory_write, shared_read,
 };
 
 /// Measure peak throughput on `device` for each of the given `keys`.
@@ -24,6 +24,73 @@ pub fn device_throughput<R: Runtime>(
     keys.iter()
         .map(|key| measure_peak_throughput(&client, *key))
         .collect()
+}
+
+/// Measure every peak an estimate of a kernel on `client`'s device reads, so none is probed
+/// while kernels are being gathered or tuned: each key [`device_peak_keys`] lists, with what it
+/// measured. Each value is kept in the throughput cache as [`measure_peak_throughput`] keeps it,
+/// and a key the cache already holds is answered from it without a probe.
+///
+/// The probes share the device's pools until the last one is measured, as a memory sweep does.
+///
+/// # Guarantees
+///
+/// - Once it returns, [`compute_bound`], [`memory_bound`], [`roofline_bounds`],
+///   [`measure_cache_read`] and a [`measure_peak_throughput`] of a key [`device_peak_key`]
+///   returns probe nothing for a key that measured.
+///
+/// # Errors
+///
+/// Each key's result holds the error [`measure_peak_throughput`] would return for it.
+pub fn measure_device_peaks(
+    client: &Client,
+) -> alloc::vec::Vec<(ThroughputKey, Result<ThroughputValue, ThroughputError>)> {
+    let pooled = PooledProbes::enter(client);
+    let mut probed = false;
+    let measured = device_peak_keys(client)
+        .into_iter()
+        .map(|key| {
+            let (value, ran) = measure(client, key);
+            probed |= ran;
+            (key, value)
+        })
+        .collect();
+    core::mem::drop(pooled);
+
+    if probed {
+        PooledProbes::cleanup_unless_held(client);
+    }
+
+    measured
+}
+
+/// Every key an estimate on `client`'s device reads: memory traffic in each direction at its
+/// plateau, re-reads at each level of cache, shared-memory reads, a launch, plain arithmetic in
+/// each float type the device computes in and in `i32`, and the matrix instruction of each input
+/// and accumulator type the device has one for.
+///
+/// # Guarantees
+///
+/// - Every key [`device_peak_key`] returns is listed, or one the device declines without a
+///   probe.
+pub fn device_peak_keys(client: &Client) -> alloc::vec::Vec<ThroughputKey> {
+    DevicePeakSet::of(client).keys().collect()
+}
+
+/// The key of [`device_peak_keys`] an estimate asking for `key` reads on `client`'s device: a
+/// memory rate at its direction's plateau, a re-read at the level of cache its window falls in,
+/// plain arithmetic in the type a kernel computes its type in, and a matrix instruction of its
+/// input and accumulator type at the tile the device's rate is measured at.
+///
+/// # Guarantees
+///
+/// - The key returned is one [`device_peak_keys`] lists, or one the device declines without a
+///   probe.
+/// - The key returned runs at least as fast as `key`: a window reads the level of cache at or
+///   below it, and a type the device does no arithmetic in reads the one a kernel computes it in.
+/// - A key [`device_peak_keys`] lists is returned unchanged.
+pub fn device_peak_key(client: &Client, key: ThroughputKey) -> ThroughputKey {
+    DevicePeakSet::of(client).measured_key(key)
 }
 
 /// Measure the memory ceiling across a range of working sets, from a few
@@ -75,12 +142,9 @@ fn sweep(
     (points, probed)
 }
 
-/// The largest working set `access` can be probed at: the largest window one
-/// buffer holds, times the buffers the access touches.
+/// The largest working set `access` can be probed at on `client`'s device.
 fn working_set_cap(client: &Client, access: MemoryAccess) -> u64 {
-    let max_alloc = client.properties().memory.max_page_size;
-
-    memory_probe::window_cap(max_alloc) * access.buffer_count()
+    memory_probe::working_set_cap(client.properties().memory.max_page_size, access)
 }
 
 /// Computes the peak throughput for a given runtime and key.
@@ -90,14 +154,18 @@ fn working_set_cap(client: &Client, access: MemoryAccess) -> u64 {
 /// roofline bound built from it has no peak and no time limit, and the tune
 /// runs without one rather than not at all.
 ///
+/// The probe runs a few times and the fastest run is kept, since every
+/// source of error reads a peak low and none reads it high.
+///
 /// # Errors
 ///
 /// [`Unsupported`](ThroughputError::Unsupported) where the device implements
 /// no such operation, [`NoTiming`](ThroughputError::NoTiming) where it does
 /// and reported no elapsed time, [`Allocation`](ThroughputError::Allocation)
 /// where it has no room for the probe's buffers, [`Launch`](ThroughputError::Launch)
-/// where a probe's kernel did not run. None of them is cached, so a
-/// device that was full is measured the next time it is asked.
+/// where a probe's kernel did not run, each the error of its last run where no
+/// run of the probe measured. None of them is cached, so a device that was
+/// full is measured the next time it is asked.
 pub fn measure_peak_throughput(
     client: &Client,
     key: ThroughputKey,
@@ -142,7 +210,7 @@ fn measure(
             );
 
             probed = true;
-            let value = probe(client, key);
+            let value = fastest_of(|| probe(client, key));
             core::mem::drop(measuring);
             value
         });
@@ -186,18 +254,27 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
         ThroughputMode::Launch => ShapeSweep::new(alloc::vec![launch_config])
             .fastest(|config| Ok(launch_overhead::build_kernel(client, key, config)))
             .map(|(value, _)| value),
+        ThroughputMode::CacheRead { bytes } => ShapeSweep::new(alloc::vec![launch_config])
+            .fastest(|_| Ok(cache_read::build_kernel(client, bytes)))
+            .map(|(value, _)| value),
+        ThroughputMode::SharedRead => ShapeSweep::new(alloc::vec![launch_config])
+            .fastest(|_| Ok(shared_read::build_kernel(client)))
+            .map(|(value, _)| value),
     }
 }
 
 /// Whether the device properties alone refuse `key`. A type the backend
 /// cannot lower panics rather than answering, so this runs before any probe.
-fn declined(features: &Features, key: ThroughputKey) -> bool {
+pub(super) fn declined(features: &Features, key: ThroughputKey) -> bool {
     match key.mode {
-        ThroughputMode::ComputeDirect { dtype } => !features.supports_type(dtype),
+        ThroughputMode::ComputeDirect { dtype } => !Arithmetic::computed_in(features, dtype),
         ThroughputMode::ComputeCmma { dtype, config } => {
             !CooperativeMatrix::implemented(features, dtype, config)
         }
-        ThroughputMode::Memory(_) | ThroughputMode::Launch => false,
+        ThroughputMode::Memory(_)
+        | ThroughputMode::Launch
+        | ThroughputMode::CacheRead { .. }
+        | ThroughputMode::SharedRead => false,
     }
 }
 
@@ -239,21 +316,27 @@ pub fn roofline_bounds(
 ) -> Bounds {
     Bounds {
         bounds: alloc::vec![
-            compute_bound(client, compute_key, work, thresholds.compute),
-            memory_bound(client, MemoryAccess::Copy, work, thresholds.memory),
+            compute_bound(client, compute_key, work, thresholds.compute_fraction),
+            memory_bound(client, MemoryAccess::Copy, work, thresholds.memory_fraction),
         ],
         launch_overhead: measure_launch_overhead(client),
     }
 }
 
 /// The compute half of a roofline: `work`'s operations against the peak of `compute_key`,
-/// close enough to it past `threshold`.
+/// close enough to it past `threshold_fraction` of it.
+///
+/// # Guarantees
+///
+/// - The peak is the one [`device_peak_key`] maps `compute_key` to, so a matrix instruction
+///   reads its input and accumulator type's rate whatever its tile.
 pub fn compute_bound(
     client: &Client,
     compute_key: ThroughputKey,
     work: Work,
-    threshold: f32,
+    threshold_fraction: f32,
 ) -> AutotuneBound {
+    let compute_key = device_peak_key(client, compute_key);
     // An unmeasurable ceiling is zero, which `time_at_peak` declines.
     let peak = measure_peak_throughput(client, compute_key).unwrap_or(ThroughputValue::ZERO);
     AutotuneBound {
@@ -261,12 +344,13 @@ pub fn compute_bound(
             amount: work.compute_ops,
             peak_per_s: peak.ops_per_s(),
         },
-        threshold,
+        threshold_fraction,
     }
 }
 
-/// The memory half of a roofline: `work`'s bytes against the ceiling in the direction
-/// `access` names, at the work's own footprint.
+/// The memory half of a roofline: `work`'s bytes against the plateau of traffic in the
+/// direction `access` names. A working set too small to reach the plateau takes longer than the
+/// plateau says, which only makes the bound tighter than the kernel can meet.
 ///
 /// The direction is the caller's because a read-dominated kernel exceeds a copy's
 /// bandwidth, half of which is a direction it never uses. Bounding one by
@@ -275,25 +359,50 @@ pub fn memory_bound(
     client: &Client,
     access: MemoryAccess,
     work: Work,
-    threshold: f32,
+    threshold_fraction: f32,
 ) -> AutotuneBound {
-    // Past what the device will allocate the probe measures the cap regardless,
-    // so capping the ask keeps one cache entry rather than one per kernel.
-    let footprint = (work.bytes as u64).min(working_set_cap(client, access));
-    let memory_key = ThroughputKey {
-        mode: ThroughputMode::Memory(MemorySpec::new(
-            access,
-            MemoryCurve::sweep_point_for_bytes(footprint),
-        )),
-    };
+    let memory_key = device_peak_key(
+        client,
+        ThroughputKey {
+            mode: ThroughputMode::memory(access),
+        },
+    );
     let peak = measure_peak_throughput(client, memory_key).unwrap_or(ThroughputValue::ZERO);
     AutotuneBound {
         resource: ResourceBound {
             amount: work.bytes,
             peak_per_s: peak.bytes_per_s(&memory_key),
         },
-        threshold,
+        threshold_fraction,
     }
+}
+
+/// Bytes a second the device reads a working set of `bytes` again at, every unit of a grid that
+/// fills it reading what others read: the rate of a kernel's re-reads, at the level of cache that
+/// serves that much, or at the read plateau past the last one, as [`device_peak_key`] maps it.
+/// `NaN` where the device measured nothing, and on WASM.
+pub fn measure_cache_read(client: &Client, bytes: u64) -> f64 {
+    let key = device_peak_key(
+        client,
+        ThroughputKey {
+            mode: ThroughputMode::CacheRead { bytes },
+        },
+    );
+    measure_peak_throughput(client, key)
+        .map(|value| value.bytes_per_s(&key))
+        .unwrap_or(f64::NAN)
+}
+
+/// Bytes a second the device reads its shared memory at, every unit of a grid that fills it
+/// reading what its cube staged: the rate of a kernel's reads of its stages. `NaN` where the
+/// device measured nothing, and on WASM.
+pub fn measure_shared_read(client: &Client) -> f64 {
+    let key = ThroughputKey {
+        mode: ThroughputMode::SharedRead,
+    };
+    measure_peak_throughput(client, key)
+        .map(|value| value.bytes_per_s(&key))
+        .unwrap_or(f64::NAN)
 }
 
 /// What one launch costs on top of its kernel, which a time limit allows for.
@@ -366,6 +475,20 @@ mod tests {
             .insert(F16, TypeUsage::Arithmetic.into());
 
         assert!(!declined(&features, key));
+    }
+
+    #[test]
+    fn a_type_the_device_only_converts_is_declined() {
+        let mut features = Features::default();
+        features
+            .types
+            .elem
+            .insert(F16, TypeUsage::Conversion.into());
+        let key = ThroughputKey {
+            mode: ThroughputMode::ComputeDirect { dtype: F16 },
+        };
+
+        assert!(declined(&features, key));
     }
 
     #[test]

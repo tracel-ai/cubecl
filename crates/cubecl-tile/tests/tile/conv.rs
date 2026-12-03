@@ -31,10 +31,12 @@ const RH: Dimension = Dimension(2);
 const CI: Dimension = Dimension(3);
 const OW: Dimension = Dimension(4);
 const RW: Dimension = Dimension(5);
+/// A flattened 2-D convolution's output positions, `oh * ow` as one dimension.
+const P: Dimension = Dimension(6);
 
 /// The software instruction the leaves here run under unless a test states another: a 16-cell
 /// budget, no edge split, no unit fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// Where a kernel reads its inputs from: where they lie, or a shared-memory stage it fills per
 /// region of its first level, `depth` slots deep, the gathered input served in `width`-wide lines
@@ -83,7 +85,7 @@ fn conv_kernel_smem(
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::Strided, depth, None);
+    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::STRIDED, depth, None);
     stages.pipelined(walk, |slot, region| {
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         slot.consume(|input, weight| {
@@ -112,7 +114,7 @@ fn conv_kernel_smem_padded(
     let mut stages = Stages::smem_single_at(
         &walk,
         &input,
-        StageStorage::Strided,
+        StageStorage::STRIDED,
         comptime!(Some(width)),
         depth,
         None,
@@ -169,7 +171,7 @@ fn conv_kernel_two_levels_smem(
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::Strided, depth, None);
+    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::STRIDED, depth, None);
     stages.pipelined(walk, |slot, region| {
         let out_outer = out.at(region);
         slot.consume(|input, weight| {
@@ -373,7 +375,7 @@ impl Conv1d {
             in_v,
             checked,
             stage,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
         )
     }
 
@@ -571,7 +573,7 @@ fn conv1d_padded_underflow_masks_to_zero() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::InPlace,
     );
 
@@ -649,7 +651,7 @@ fn conv1d_padded_underflow_clamps_to_edge() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::InPlace,
     );
 
@@ -723,7 +725,7 @@ fn conv1d_padded_staged_underflow_masks_to_zero() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::Smem {
             depth: 1,
             width: None,
@@ -927,7 +929,7 @@ impl Conv1d {
                 in_arg.arg(),
                 w_arg.arg(),
                 out_arg.arg(),
-                SoftwareMatmul::new(16),
+                SoftwareMatmul::with_register_budget(16),
                 launch.partitioning_arg(),
                 launch.partitioning().level(0),
             ),
@@ -938,7 +940,7 @@ impl Conv1d {
                 in_arg.arg(),
                 w_arg.arg(),
                 out_arg.arg(),
-                SoftwareMatmul::new(16),
+                SoftwareMatmul::with_register_budget(16),
                 depth,
                 launch.partitioning_arg(),
                 launch.partitioning().level(0),
@@ -1495,7 +1497,7 @@ impl Conv2d {
             TileSpec::direct(&[OH, OW, CO]),
             launcher.clone(),
             1,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
             stage,
         );
 
@@ -1566,6 +1568,197 @@ fn conv2d_single_tile() {
         dw: 1,
     }
     .check(3, 3, 2);
+}
+
+// ---- flattened 2-D ------------------------------------------------------------
+
+/// [`Conv2d`] with its output positions flattened into one dimension, `P = oh * ow`
+/// (`Projection::flattened`), gathered straight out of gmem.
+impl Conv2d {
+    fn flatten(&self) -> [(Dimension, usize); 2] {
+        [(OH, self.oh), (OW, self.ow)]
+    }
+
+    /// The input `[h, w, ci]` read one cell before each output position, flattened into `P`: a
+    /// padding of one, masked to zero, that a run along `P` crosses at every image row.
+    fn flattened_input(&self) -> TileSpec {
+        TileSpec::new(
+            Projection::new(
+                &[OH, OW, RH, RW, CI],
+                &[
+                    PhysicalAxisMap::affine(&[(OH, self.sh), (RH, self.dh)]).shifted(-1),
+                    PhysicalAxisMap::affine(&[(OW, self.sw), (RW, self.dw)]).shifted(-1),
+                    PhysicalAxisMap::of(CI),
+                ],
+            )
+            .flattened(P, &self.flatten()),
+        )
+        .boundary(BoundaryPolicy::Every(Boundary::Zero))
+    }
+
+    /// The input cell output position `p` reads at taps `(rh, rw)`, `None` in the padding.
+    fn flattened_source(&self, p: usize, rh: usize, rw: usize) -> Option<usize> {
+        let h = ((p / self.ow) * self.sh + rh * self.dh).checked_sub(1)?;
+        let w = ((p % self.ow) * self.sw + rw * self.dw).checked_sub(1)?;
+        (h < self.in_h() && w < self.in_w()).then(|| (h * self.in_w() + w) * self.ci)
+    }
+
+    /// `P` cut at `tile_p` under the leaf, then one walk per count above it, each a second descent
+    /// along `P`, under the software leaf's edge split, which proves a box in bounds by its corners
+    /// where it can.
+    fn check_flattened(&self, tile_p: usize, tile_co: usize, p_counts: &[usize]) {
+        let positions = self.oh * self.ow;
+        let leaf = Levels::leaf(&[
+            (P, tile_p),
+            (CO, tile_co),
+            (RH, self.rh),
+            (RW, self.rw),
+            (CI, self.ci),
+        ]);
+        let tiling = p_counts.iter().fold(leaf, |tiling, &count| {
+            tiling.walk(&[(P, count), (CO, 1), (RH, 1), (RW, 1), (CI, 1)])
+        });
+        let launcher = implied(
+            &cubecl::test_device().client(),
+            Partitioning::new(
+                Space::new(&[
+                    (P, positions),
+                    (CO, self.co),
+                    (RH, self.rh),
+                    (RW, self.rw),
+                    (CI, self.ci),
+                ]),
+                tiling.walk_every(&[P, CO, RH, RW, CI]).build(),
+            ),
+            Form::Static,
+        );
+        let out_spec =
+            TileSpec::new(Projection::direct(&[OH, OW, CO]).flattened(P, &self.flatten()))
+                .boundary(BoundaryPolicy::Every(Boundary::Zero));
+
+        let (got, input, weight) = run(
+            shape![self.in_h(), self.in_w(), self.ci],
+            shape![self.rh, self.rw, self.ci, self.co],
+            shape![self.oh, self.ow, self.co],
+            self.flattened_input(),
+            &[RH, RW, CI, CO],
+            out_spec,
+            launcher,
+            1,
+            SoftwareMatmul::with_register_budget(16).split_edge(),
+            Stage::InPlace,
+        );
+
+        for p in 0..positions {
+            let (oh, ow) = (p / self.ow, p % self.ow);
+            for c in 0..self.co {
+                let mut want = 0.0f32;
+                for rh in 0..self.rh {
+                    for rw in 0..self.rw {
+                        let Some(at) = self.flattened_source(p, rh, rw) else {
+                            continue;
+                        };
+                        for i in 0..self.ci {
+                            want += input[at + i]
+                                * weight[((rh * self.rw + rw) * self.ci + i) * self.co + c];
+                        }
+                    }
+                }
+                assert_eq!(
+                    got.get_f32(&[oh, ow, c]),
+                    want,
+                    "flattened conv2d tile {tile_p} counts {p_counts:?}: wrong at ({oh}, {ow}, {c})"
+                );
+            }
+        }
+    }
+
+    /// The weight gradient's shape, `P` contracted whole in one leaf that steps along it:
+    /// `dw[rh, rw, ci, co] = Σ_p in[h(p, rh), w(p, rw), ci] · grad[p, co]`. [`conv_kernel`] writes
+    /// each region's sum rather than adding it, so a walked contraction is not checked here.
+    fn check_flattened_contracted(&self) {
+        let positions = self.oh * self.ow;
+        let launcher = implied(
+            &cubecl::test_device().client(),
+            Partitioning::new(
+                Space::new(&[
+                    (RH, self.rh),
+                    (RW, self.rw),
+                    (CI, self.ci),
+                    (CO, self.co),
+                    (P, positions),
+                ]),
+                Levels::leaf(&[
+                    (RH, self.rh),
+                    (RW, self.rw),
+                    (CI, self.ci),
+                    (CO, self.co),
+                    (P, positions),
+                ])
+                .walk_every(&[RH, RW, CI, CO, P])
+                .build(),
+            ),
+            Form::Static,
+        );
+
+        let (got, input, gradient) = run(
+            shape![self.in_h(), self.in_w(), self.ci],
+            shape![positions, self.co],
+            shape![self.rh, self.rw, self.ci, self.co],
+            self.flattened_input(),
+            &[P, CO],
+            TileSpec::direct(&[RH, RW, CI, CO]),
+            launcher,
+            1,
+            SoftwareMatmul::with_register_budget(16),
+            Stage::InPlace,
+        );
+
+        for rh in 0..self.rh {
+            for rw in 0..self.rw {
+                for i in 0..self.ci {
+                    for c in 0..self.co {
+                        let mut want = 0.0f32;
+                        for p in 0..positions {
+                            if let Some(at) = self.flattened_source(p, rh, rw) {
+                                want += input[at + i] * gradient[p * self.co + c];
+                            }
+                        }
+                        assert_eq!(
+                            got.get_f32(&[rh, rw, i, c]),
+                            want,
+                            "flattened weight gradient: wrong at ({rh}, {rw}, {i}, {c})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 5 by 7 positions in tiles of 8, each spanning image rows, the last overhanging the map.
+const FLATTENED: Conv2d = Conv2d {
+    oh: 5,
+    ow: 7,
+    co: 4,
+    rh: 3,
+    rw: 2,
+    ci: 2,
+    sh: 2,
+    sw: 1,
+    dh: 1,
+    dw: 2,
+};
+
+/// A second cut along `P`, so the tile's start along it adds up over two descents.
+#[test]
+fn conv2d_flattened_two_levels() {
+    FLATTENED.check_flattened(4, 2, &[2]);
+}
+
+#[test]
+fn conv2d_flattened_contracted() {
+    FLATTENED.check_flattened_contracted();
 }
 
 // ---- staged ----------------------------------------------------------------
@@ -2022,7 +2215,7 @@ impl Resize1d {
             TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
             self.space(oh, oh_counts),
             vector_size,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
             stage,
         );
 
@@ -2222,7 +2415,7 @@ fn conv_kernel_input_staged(
     let input = input.tile(&space);
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
-    let mut stage = input.stage(level.clone(), StageStorage::Strided);
+    let mut stage = input.stage(level.clone(), StageStorage::STRIDED);
     for region in space.over(&level) {
         stage.copy_from(&input.at(&region));
         sync_cube();
@@ -2386,7 +2579,7 @@ fn conv1d_staged_padded_multi_dimension_reduce_component_indexing() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::Smem {
             depth: 1,
             width: Some(4),
@@ -2462,7 +2655,7 @@ fn conv1d_staged_padded_multi_dimension_reduce_component_fanout() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16).component_fanout(),
+        SoftwareMatmul::with_register_budget(16).component_fanout(),
         Stage::Smem {
             depth: 1,
             width: Some(4),

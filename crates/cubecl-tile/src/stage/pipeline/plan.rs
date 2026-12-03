@@ -5,7 +5,7 @@ use crate::*;
 
 /// When a slot's buffer is brought to its region across the walk.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Refill {
+pub enum Refill {
     /// Refilled every region.
     EveryRegion,
     /// Filled once, above the loop.
@@ -30,7 +30,7 @@ impl Refill {
 
 /// Comptime plan for every slot of one stages: rendezvous and per-operand refill.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) struct StagePlan {
+pub struct StagePlan {
     refills: Vec<Refill>,
     sync: Rendezvous,
     collective_full: bool,
@@ -45,7 +45,7 @@ impl StagePlan {
     /// that is `None` read where it lies. Where the walk
     /// sets planes aside to fill, they alone fill every operand, its cooperative share too
     /// ([`StageOwner::fill`]).
-    pub(crate) fn new(
+    pub fn new(
         operands: &[Option<StageOperand>],
         op_space: &Space,
         level: &Level,
@@ -58,7 +58,7 @@ impl StagePlan {
         let commits = Rendezvous::commits(&deliveries);
         let fences = Rendezvous::fences(&deliveries);
         // A barrier slot arrives `full` once per fill, so fixing one operand would break parity.
-        let can_fix_invariants = op_space.is_static() && sync != Rendezvous::Barrier;
+        let can_fix_invariants = op_space.shape().is_static() && sync != Rendezvous::Barrier;
         let refills = operands
             .iter()
             .map(|op| match op {
@@ -81,7 +81,7 @@ impl StagePlan {
     }
 
     /// When each of slot `slot`'s operands is filled, in payload order.
-    pub(crate) fn refills(&self, slot: usize) -> Vec<Refill> {
+    pub fn refills(&self, slot: usize) -> Vec<Refill> {
         match slot {
             FIRST_SLOT => self.refills.clone(),
             _ => self.refills.iter().map(|r| r.in_later_slot()).collect(),
@@ -89,32 +89,32 @@ impl StagePlan {
     }
 
     /// How this walk's slots rendezvous with their readers.
-    pub(crate) fn sync(&self) -> Rendezvous {
+    pub fn sync(&self) -> Rendezvous {
         self.sync
     }
 
     /// Whether every unit of the cube arrives at a slot's fill.
-    pub(crate) fn collective_full(&self) -> bool {
+    pub fn collective_full(&self) -> bool {
         self.collective_full
     }
 
     /// Whether a slot's units issue async copies its barrier must track.
-    pub(crate) fn commits(&self) -> bool {
+    pub fn commits(&self) -> bool {
         self.commits
     }
 
     /// Whether a slot's barriers are fenced into the async proxy for a bulk copy.
-    pub(crate) fn fences(&self) -> bool {
+    pub fn fences(&self) -> bool {
         self.fences
     }
 
     /// Planes that fill this walk's stages and take no tile.
-    pub(crate) fn fillers(&self) -> usize {
+    pub fn fillers(&self) -> usize {
         self.fillers
     }
 
     /// Who this walk's stages belong to: the cube, or each plane a copy of its own.
-    pub(crate) fn owner(&self) -> StageOwner {
+    pub fn owner(&self) -> StageOwner {
         self.owner
     }
 }

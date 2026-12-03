@@ -1,18 +1,20 @@
 //! [`StoragePartitioning`]: how a tensor's values are laid down in memory, as nested tiles.
 
+use crate::MAX_RANK;
 use core::fmt::{self, Display, Formatter};
 
 use cubecl::zspace::{SmallVec, Tiling};
 
 use super::{Stagger, names_of_pieces};
+use crate::layout::storage::geometry::StatedGeometry;
 use crate::{Decline, Dimension, Geometry, Space};
 
 /// The most pieces a statement keeps on the stack: a few stated tiles and the rest of each
 /// dimension.
-const PIECES: usize = 12;
+const MAX_PIECE_COUNT: usize = 12;
 
 /// A list of pieces, or of what each piece gives, without a heap allocation.
-type PieceList<T> = SmallVec<[T; PIECES]>;
+pub type PieceList<T> = SmallVec<[T; MAX_PIECE_COUNT]>;
 
 /// How a tensor's values are laid down: stated tiles, finest first, then the rest's order.
 ///
@@ -25,17 +27,70 @@ type PieceList<T> = SmallVec<[T; PIECES]>;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct StoragePartitioning {
     /// Stated tiles, finest first: each `(dimension, count)` holds `count` of the piece below it.
+    /// An Arrival Usage, read in that order, and a Membership Usage, searched for the tiles of a
+    /// dimension.
     tiles: PieceList<(Dimension, usize)>,
-    /// The rest of each dimension, finest first; its counts are what the extents leave.
-    order: SmallVec<[Dimension; Space::MAX_RANK]>,
+    /// The rest of each dimension, finest first; its counts are what the extents leave. Read in
+    /// that order, and searched for how often it names a dimension.
+    order: SmallVec<[Dimension; MAX_RANK]>,
     /// The count of each piece of `order` read off a buffer where its dimension spans several
-    /// axes, each piece its own axis's extent; `None` where the extents leave it.
-    rest_counts: SmallVec<[Option<usize>; Space::MAX_RANK]>,
+    /// axes, each piece its own axis's extent; `None` where the extents leave it. Read by the
+    /// piece's place in `order`.
+    rest_counts: SmallVec<[Option<usize>; MAX_RANK]>,
     /// How far apart the coarsest pieces start: back to back where `None`.
     stagger: Option<Stagger>,
     /// The dimension of the finest piece that some finer piece of its own lies outside of, where a
     /// buffer's order has one: the tiles and the order stop before it, as no tile holds it.
     unnested: Option<Dimension>,
+}
+
+impl StoragePartitioning {
+    /// The stated tiles, finest first.
+    pub fn tiles(&self) -> &[(Dimension, usize)] {
+        &self.tiles
+    }
+
+    /// The order the rest of each dimension follows, finest first.
+    pub fn order(&self) -> &[Dimension] {
+        &self.order
+    }
+
+    /// How far apart its coarsest pieces start: back to back where `None`.
+    pub fn stagger(&self) -> Option<Stagger> {
+        self.stagger
+    }
+
+    /// This partitioning with its coarsest pieces laid `stagger` apart.
+    pub fn staggered(self, stagger: Stagger) -> Self {
+        Self {
+            stagger: Some(stagger),
+            ..self
+        }
+    }
+
+    /// The buffer's axes, coarsest first, each named by the dimension it is a piece of.
+    pub fn labels(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+        self.as_stated().labels(dimensions)
+    }
+
+    /// The buffer storing a tensor of `extents`: its axes in [`labels`](Self::labels)' order and
+    /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
+    /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
+    ///
+    /// # Guarantees
+    ///
+    /// The geometry spans the full requested extents.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::StorageOrderUnmatched`] for a folded broadcast whose retained
+    /// [`order`](Self::order) does not hold the requested dimensions exactly, each once,
+    /// [`Decline::StoredTileUnwhole`] where a
+    /// stored tile does not divide its extent, and [`Decline::StoragePiecesUnrecordable`] where
+    /// the pieces cannot be recorded as a tiling.
+    pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
+        self.as_stated().physical(extents)
+    }
 }
 
 impl StoragePartitioning {
@@ -45,11 +100,11 @@ impl StoragePartitioning {
     /// is no partitioning. Its
     /// [`stagger`](Self::stagger) is not read back: a padded coarsest stride orders the pieces as a
     /// dense one does, so the tiles and their order read the same, but a reader asking where runs
-    /// are contiguous asks the geometry's strides (`Geometry::dense_run`).
-    pub fn new(geometry: &Geometry, labels: &[Dimension]) -> Option<Self> {
+    /// are contiguous asks the geometry's strides (`Axes::dense_run`).
+    pub(crate) fn new(geometry: StatedGeometry<'_>, labels: &[Dimension]) -> Option<Self> {
         let rank = geometry.rank();
-        let unlabelled = rank.saturating_sub(labels.len());
-        let tiling = geometry.tiling();
+        let unlabelled = rank - labels.len();
+        let tiling = geometry.tiling;
         let pieces = geometry.pieces_of_axes(labels);
         let label = |axis: usize| labels[axis - unlabelled];
         // Every piece a tiling stores a dimension as but the coarsest is a stated tile.
@@ -92,22 +147,21 @@ impl StoragePartitioning {
         {
             return None;
         }
-        // Only a dimension spanning several plain axes has counts of its own, so a partitioning
-        // read off a buffer equals the one stated for it wherever none does.
-        let rest_counts: SmallVec<[Option<usize>; Space::MAX_RANK]> = rest
+        // A folded dimension's logical extent includes broadcast pieces. Keep its physical
+        // piece counts even when only one piece addresses the buffer.
+        let rest_counts: SmallVec<[Option<usize>; MAX_RANK]> = rest
             .iter()
             .map(|&(axis, extent, _)| {
-                let pieces = rest
-                    .iter()
-                    .filter(|&&(other, _, _)| label(other) == label(axis))
-                    .count();
-                (pieces > 1).then_some(extent)
+                let folded = (unlabelled..rank).any(|other| {
+                    other != axis
+                        && label(other) == label(axis)
+                        && !is_stated(other)
+                        && geometry.shape()[other] > 1
+                });
+                if folded { Some(extent) } else { None }
             })
             .collect();
-        let rest_counts = match rest_counts.iter().any(Option::is_some) {
-            true => rest_counts,
-            false => SmallVec::new(),
-        };
+        let rest_counts = kept_rest_counts(rest_counts);
         Some(Self {
             tiles: stated
                 .iter()
@@ -119,147 +173,96 @@ impl StoragePartitioning {
             unnested,
         })
     }
+}
 
-    /// The stated tiles, finest first.
-    pub fn tiles(&self) -> &[(Dimension, usize)] {
-        &self.tiles
+/// The rest's piece counts `counts`, one per rest axis, kept where any is known: "none known" has
+/// one form, the empty list.
+fn kept_rest_counts(
+    counts: SmallVec<[Option<usize>; MAX_RANK]>,
+) -> SmallVec<[Option<usize>; MAX_RANK]> {
+    if counts.iter().any(Option::is_some) {
+        counts
+    } else {
+        SmallVec::new()
     }
+}
 
-    /// The order the rest of each dimension follows, finest first.
-    pub fn order(&self) -> &[Dimension] {
-        &self.order
-    }
-
-    /// How far apart its coarsest pieces start: back to back where `None`.
-    pub fn stagger(&self) -> Option<Stagger> {
-        self.stagger
-    }
-
-    /// This partitioning with its coarsest pieces laid `stagger` apart.
-    pub fn staggered(self, stagger: Stagger) -> Self {
-        Self {
-            stagger: Some(stagger),
-            ..self
+impl StoragePartitioning {
+    /// The partitioning of the stated `tiles`, finest first, the rest of each dimension following
+    /// `order`, finest first.
+    pub(crate) fn stated(tiles: PieceList<(Dimension, usize)>, order: &[Dimension]) -> Self {
+        StoragePartitioning {
+            tiles,
+            order: SmallVec::from_slice(order),
+            rest_counts: SmallVec::new(),
+            stagger: None,
+            unnested: None,
         }
     }
+}
 
-    /// The buffer's axes, coarsest first, each named by the dimension it is a piece of.
+/// Where a tile stops being held by a [`StoragePartitioning`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileMisfit {
+    /// A piece of another dimension sits inside a wanted piece: the wanted tile is not one run.
+    Interleaved { wanted: Dimension, found: Dimension },
+    /// A piece reaches past the wanted count.
+    Overshoots {
+        dimension: Dimension,
+        wanted: usize,
+        piece: usize,
+    },
+    /// The partitioning ends before the wanted piece closes.
+    RunsOut { wanted: Dimension },
+    /// A finer piece of the dimension lies coarser than the next one of it: no tile holds them.
+    Unnested { dimension: Dimension },
+    /// The stated tiles do not close the dimension's extent.
+    Unwhole {
+        dimension: Dimension,
+        extent: usize,
+        tile: usize,
+    },
+}
+
+impl StoragePartitioning {
+    /// This partitioning's data, as its queries read it.
+    pub(crate) fn as_stated(&self) -> StatedStoragePartitioning<'_> {
+        StatedStoragePartitioning {
+            tiles: &self.tiles,
+            order: &self.order,
+            rest_counts: &self.rest_counts,
+            stagger: self.stagger,
+            unnested: self.unnested,
+        }
+    }
+}
+
+/// A storage partitioning's tiles, rest order, rest counts, stagger and unnested dimension as
+/// data: the queries a [`StoragePartitioning`] answers.
+#[derive(Clone, Copy, Debug)]
+pub struct StatedStoragePartitioning<'a> {
+    /// Stated tiles, finest first: an Arrival Usage, and a Membership Usage for a dimension's tiles.
+    pub tiles: &'a [(Dimension, usize)],
+    /// The rest of each dimension, finest first: an Arrival Usage, searched for a dimension.
+    pub order: &'a [Dimension],
+    /// The count of each piece of `order` read off a buffer: a Position Usage.
+    pub rest_counts: &'a [Option<usize>],
+    pub stagger: Option<Stagger>,
+    pub unnested: Option<Dimension>,
+}
+
+impl<'a> StatedStoragePartitioning<'a> {
+    /// As [`StoragePartitioning::labels`](crate::StoragePartitioning::labels).
     pub fn labels(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
-        names_of_pieces(StoragePartitioning::level_major(
+        names_of_pieces(StatedStoragePartitioning::level_major(
             dimensions,
             &self.fragments(dimensions),
         ))
     }
 
-    /// The axes of a buffer storing `dimensions` as `fragments` pieces each, level-major, each the
-    /// dimension it is a piece of and how many of that dimension's pieces are coarser: `[k, n]`
-    /// stored `[k/32, n/32, 32, 32]` is `[(K, 0), (N, 0), (K, 1), (N, 1)]`.
-    pub(crate) fn level_major(
-        dimensions: &[Dimension],
-        fragments: &[usize],
-    ) -> Vec<(Dimension, usize)> {
-        assert_eq!(
-            dimensions.len(),
-            fragments.len(),
-            "StoragePartitioning::level_major: {} dimensions but {} piece counts",
-            dimensions.len(),
-            fragments.len()
-        );
-        let depth = fragments.iter().copied().max().unwrap_or(0);
-        (0..depth)
-            .flat_map(|level| {
-                dimensions
-                    .iter()
-                    .zip(fragments)
-                    .filter(move |&(_, &pieces)| level < pieces)
-                    .map(move |(&dimension, _)| (dimension, level))
-            })
-            .collect()
-    }
-
-    /// Whether `tile`, finest first, is held by this partitioning over a tensor of `extents`.
-    /// Stated tiles are taken whole; the rest of a dimension may be divided.
-    pub fn holds(
-        &self,
-        tile: &[(Dimension, usize)],
-        extents: &[(Dimension, usize)],
-    ) -> Result<(), TileMisfit> {
-        let mut pieces = self.pieces(extents)?;
-        pieces.reverse();
-        for &(dimension, count) in tile {
-            let mut run = 1;
-            while run < count {
-                let mut piece = pieces.pop().ok_or(
-                    self.unnested
-                        .map_or(TileMisfit::RunsOut { wanted: dimension }, |dimension| {
-                            TileMisfit::Unnested { dimension }
-                        }),
-                )?;
-                if piece.count == 1 {
-                    continue;
-                }
-                if piece.dimension != dimension {
-                    return Err(TileMisfit::Interleaved {
-                        wanted: dimension,
-                        found: piece.dimension,
-                    });
-                }
-                let missing = count / run;
-                if missing.is_multiple_of(piece.count) {
-                    run *= piece.count;
-                    continue;
-                }
-                if piece.stated || !piece.count.is_multiple_of(missing) {
-                    return Err(TileMisfit::Overshoots {
-                        dimension,
-                        wanted: count,
-                        piece: piece.count,
-                    });
-                }
-                piece.count /= missing;
-                pieces.push(piece);
-                run = count;
-            }
-        }
-        Ok(())
-    }
-
-    /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
-    /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
-    /// the bound geometry's [`dense_run`](Geometry::dense_run) says how far a run really goes.
-    pub(crate) fn contiguous_tiles(
-        &self,
-        extents: &[(Dimension, usize)],
-    ) -> PieceList<SmallVec<[(Dimension, usize); Space::MAX_RANK]>> {
-        let Ok(pieces) = self.pieces(extents) else {
-            return PieceList::new();
-        };
-        let mut tiles = PieceList::new();
-        let mut tile: SmallVec<[(Dimension, usize); Space::MAX_RANK]> = SmallVec::new();
-        for piece in pieces.into_iter().filter(|piece| piece.count > 1) {
-            let continues = tile
-                .last()
-                .is_some_and(|&(dimension, _)| dimension == piece.dimension);
-            match tile
-                .iter_mut()
-                .find(|(dimension, _)| *dimension == piece.dimension)
-            {
-                // A dimension met again after another one sat between: no longer one run per
-                // dimension.
-                Some(_) if !continues => break,
-                Some((_, extent)) => *extent *= piece.count,
-                None => tile.push((piece.dimension, piece.count)),
-            }
-            tiles.push(tile.clone());
-        }
-        tiles
-    }
-
-    /// The buffer storing a tensor of `extents`: its axes in [`labels`](Self::labels)' order and
-    /// its [`Tiling`]. Each piece steps by the run of every piece finer than it, the coarsest piece
-    /// of more than one by its [`stagger`](Self::stagger)'s pitch over that run where it has one.
+    /// As [`StoragePartitioning::physical`](crate::StoragePartitioning::physical).
     pub fn physical(&self, extents: &[(Dimension, usize)]) -> Result<Geometry, Decline> {
-        let dimensions: SmallVec<[Dimension; Space::MAX_RANK]> =
+        let dimensions: SmallVec<[Dimension; MAX_RANK]> =
             extents.iter().map(|&(dimension, _)| dimension).collect();
         let named =
             |dimension: &Dimension| self.order.iter().filter(|&a| a == dimension).count() == 1;
@@ -269,7 +272,7 @@ impl StoragePartitioning {
                 dimensions: dimensions.to_vec(),
             });
         }
-        let pieces = self.pieces(extents).map_err(|misfit| match misfit {
+        let pieces = self.pieces(extents, &[]).map_err(|misfit| match misfit {
             TileMisfit::Unwhole {
                 dimension,
                 extent,
@@ -316,17 +319,157 @@ impl StoragePartitioning {
         Ok(Geometry::new(&axes).with_tiling(tiling))
     }
 
+    /// The axes of a buffer storing `dimensions` as `fragments` pieces each, level-major, each the
+    /// dimension it is a piece of and how many of that dimension's pieces are coarser: `[k, n]`
+    /// stored `[k/32, n/32, 32, 32]` is `[(K, 0), (N, 0), (K, 1), (N, 1)]`.
+    pub fn level_major(dimensions: &[Dimension], fragments: &[usize]) -> Vec<(Dimension, usize)> {
+        assert_eq!(
+            dimensions.len(),
+            fragments.len(),
+            "StatedStoragePartitioning::level_major: {} dimensions but {} piece counts",
+            dimensions.len(),
+            fragments.len()
+        );
+        let depth = fragments.iter().copied().max().unwrap_or(0);
+        (0..depth)
+            .flat_map(|level| {
+                dimensions
+                    .iter()
+                    .zip(fragments)
+                    .filter(move |&(_, &pieces)| level < pieces)
+                    .map(move |(&dimension, _)| (dimension, level))
+            })
+            .collect()
+    }
+
+    /// Whether `tile`, finest first, is held by this partitioning over a tensor of `extents`.
+    /// For a partitioning read from a buffer, supply that buffer's logical extents.
+    /// Stated tiles are taken whole; the rest of a dimension may be divided.
+    /// Reaching a zero count while consuming the tile returns [`TileMisfit::Unwhole`].
+    pub fn holds(
+        &self,
+        tile: &[(Dimension, usize)],
+        extents: &[(Dimension, usize)],
+    ) -> Result<(), TileMisfit> {
+        let mut pieces = self.pieces(extents, self.rest_counts)?;
+        pieces.reverse();
+        for &(dimension, count) in tile {
+            if count == 0 {
+                return Err(TileMisfit::Unwhole {
+                    dimension,
+                    extent: Space::new(extents).along(dimension),
+                    tile: count,
+                });
+            }
+            pieces = self.take_tile(pieces, dimension, count)?;
+        }
+        Ok(())
+    }
+
+    /// The tiles, finest first, a window can be addressed inside with one stride per dimension, its
+    /// pieces back to back. A buffer read back from a staggered one can hold a tile across a pad:
+    /// the bound geometry's [`dense_run`](crate::layout::storage::geometry::Axes::dense_run) says
+    /// how far a run really goes.
+    pub fn contiguous_tiles(
+        &self,
+        extents: &[(Dimension, usize)],
+    ) -> PieceList<SmallVec<[(Dimension, usize); MAX_RANK]>> {
+        let Ok(pieces) = self.pieces(extents, self.rest_counts) else {
+            return PieceList::new();
+        };
+        let mut tiles = PieceList::new();
+        let mut tile: SmallVec<[(Dimension, usize); MAX_RANK]> = SmallVec::new();
+        for piece in pieces.into_iter().filter(|piece| piece.count > 1) {
+            let continues = tile
+                .last()
+                .is_some_and(|&(dimension, _)| dimension == piece.dimension);
+            match tile
+                .iter_mut()
+                .find(|(dimension, _)| *dimension == piece.dimension)
+            {
+                // A dimension met again after another one sat between: no longer one run per
+                // dimension.
+                Some(_) if !continues => break,
+                Some((_, extent)) => *extent *= piece.count,
+                None => tile.push((piece.dimension, piece.count)),
+            }
+            tiles.push(tile.clone());
+        }
+        tiles
+    }
+
+    /// `pieces`, finest last, with `count` values along `dimension` taken off them, the piece that
+    /// finishes the run divided where the rest of a dimension may be.
+    pub fn take_tile(
+        &self,
+        mut pieces: PieceList<Piece>,
+        dimension: Dimension,
+        count: usize,
+    ) -> Result<PieceList<Piece>, TileMisfit> {
+        let mut run = 1;
+        while run < count {
+            let piece = pieces.pop().ok_or(
+                self.unnested
+                    .map_or(TileMisfit::RunsOut { wanted: dimension }, |dimension| {
+                        TileMisfit::Unnested { dimension }
+                    }),
+            )?;
+            (pieces, run) =
+                StatedStoragePartitioning::run_past(pieces, piece, dimension, count, run)?;
+        }
+        Ok(pieces)
+    }
+
+    /// The run of `count` values along `dimension` once `piece` is taken past the `run` already
+    /// taken, the piece's remainder put back on `pieces` where it is divided; with `pieces`.
+    pub fn run_past(
+        mut pieces: PieceList<Piece>,
+        mut piece: Piece,
+        dimension: Dimension,
+        count: usize,
+        run: usize,
+    ) -> Result<(PieceList<Piece>, usize), TileMisfit> {
+        if piece.count == 1 {
+            return Ok((pieces, run));
+        }
+        if piece.dimension != dimension {
+            return Err(TileMisfit::Interleaved {
+                wanted: dimension,
+                found: piece.dimension,
+            });
+        }
+        let missing = count / run;
+        if missing.is_multiple_of(piece.count) {
+            return Ok((pieces, run * piece.count));
+        }
+        if piece.stated || !piece.count.is_multiple_of(missing) {
+            return Err(TileMisfit::Overshoots {
+                dimension,
+                wanted: count,
+                piece: piece.count,
+            });
+        }
+        piece.count /= missing;
+        pieces.push(piece);
+        Ok((pieces, count))
+    }
+
     /// How many buffer axes each of `dimensions` is stored as: one per stated tile along it, and
     /// one for the rest of it.
-    fn fragments(&self, dimensions: &[Dimension]) -> SmallVec<[usize; Space::MAX_RANK]> {
+    pub fn fragments(&self, dimensions: &[Dimension]) -> SmallVec<[usize; MAX_RANK]> {
         dimensions
             .iter()
             .map(|&dimension| 1 + self.tiles.iter().filter(|&&(a, _)| a == dimension).count())
             .collect()
     }
 
-    /// Every piece over a tensor of `extents`, finest first: stated tiles, then each rest.
-    fn pieces(&self, extents: &[(Dimension, usize)]) -> Result<PieceList<Piece>, TileMisfit> {
+    /// The stated tiles and then each rest, finest first. A rest with an observed count uses
+    /// its source axis's extent. The requested logical extent sizes every other rest.
+    pub fn pieces(
+        &self,
+        extents: &[(Dimension, usize)],
+        observed_counts: &[Option<usize>],
+    ) -> Result<PieceList<Piece>, TileMisfit> {
         let mut pieces: PieceList<Piece> = self
             .tiles
             .iter()
@@ -337,94 +480,56 @@ impl StoragePartitioning {
             })
             .collect();
         for (piece, &dimension) in self.order.iter().enumerate() {
-            if let Some(count) = self.rest_counts.get(piece).copied().flatten() {
-                pieces.push(Piece {
-                    dimension,
-                    count,
-                    stated: false,
-                });
-                continue;
-            }
-            let extent = extents
-                .iter()
-                .find(|&&(a, _)| a == dimension)
-                .map_or(1, |&(_, extent)| extent);
-            let tile: usize = self
-                .tiles
-                .iter()
-                .filter(|&&(a, _)| a == dimension)
-                .map(|&(_, count)| count)
-                .product();
-            if !extent.is_multiple_of(tile) {
-                return Err(TileMisfit::Unwhole {
-                    dimension,
-                    extent,
-                    tile,
-                });
-            }
-            pieces.push(Piece {
-                dimension,
-                count: extent / tile,
-                stated: false,
-            });
+            let observed = observed_counts.get(piece).copied().flatten();
+            pieces.push(self.rest_piece(dimension, observed, extents)?);
         }
         Ok(pieces)
     }
-}
 
-/// A [`StoragePartitioning`] being stated leaf-up, until [`grid`](Self::grid).
-#[derive(Clone, Debug)]
-pub struct StorageLevels {
-    tiles: PieceList<(Dimension, usize)>,
-}
-
-impl StorageLevels {
-    /// The finest tile, `(dimension, count)` finest first, in values.
-    pub fn new(tile: &[(Dimension, usize)]) -> Self {
-        Self {
-            tiles: SmallVec::from_slice(tile),
+    /// The rest of `dimension`: `observed` pieces where its source axis gives a count, else
+    /// what its stated tiles leave of its extent in `extents`.
+    pub fn rest_piece(
+        &self,
+        dimension: Dimension,
+        observed: Option<usize>,
+        extents: &[(Dimension, usize)],
+    ) -> Result<Piece, TileMisfit> {
+        match observed {
+            Some(count) => Ok(Piece {
+                dimension,
+                count,
+                stated: false,
+            }),
+            None => self.stated_rest_piece(dimension, extents),
         }
     }
 
-    /// A coarser tile, each count how many of the tile below it holds.
-    pub fn tile(mut self, level: &[(Dimension, usize)]) -> Self {
-        self.tiles.extend_from_slice(level);
-        self
-    }
-
-    /// The partitioning, the rest of each dimension following `order`, finest first.
-    pub fn grid(self, order: &[Dimension]) -> StoragePartitioning {
-        StoragePartitioning {
-            tiles: self.tiles,
-            order: SmallVec::from_slice(order),
-            rest_counts: SmallVec::new(),
-            stagger: None,
-            unnested: None,
+    /// [`rest_piece`](StatedStoragePartitioning::rest_piece) of a dimension whose source axis gives no count.
+    pub fn stated_rest_piece(
+        &self,
+        dimension: Dimension,
+        extents: &[(Dimension, usize)],
+    ) -> Result<Piece, TileMisfit> {
+        let extent = Space::new(extents).along(dimension);
+        let tile: usize = self
+            .tiles
+            .iter()
+            .filter(|&&(a, _)| a == dimension)
+            .map(|&(_, count)| count)
+            .product();
+        if !extent.is_multiple_of(tile) {
+            return Err(TileMisfit::Unwhole {
+                dimension,
+                extent,
+                tile,
+            });
         }
+        Ok(Piece {
+            dimension,
+            count: extent / tile,
+            stated: false,
+        })
     }
-}
-
-/// Where a tile stops being held by a [`StoragePartitioning`] ([`StoragePartitioning::holds`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileMisfit {
-    /// A piece of another dimension sits inside a wanted piece: the wanted tile is not one run.
-    Interleaved { wanted: Dimension, found: Dimension },
-    /// A piece reaches past the wanted count.
-    Overshoots {
-        dimension: Dimension,
-        wanted: usize,
-        piece: usize,
-    },
-    /// The partitioning ends before the wanted piece closes.
-    RunsOut { wanted: Dimension },
-    /// A finer piece of the dimension lies coarser than the next one of it: no tile holds them.
-    Unnested { dimension: Dimension },
-    /// The stated tiles do not close the dimension's extent.
-    Unwhole {
-        dimension: Dimension,
-        extent: usize,
-        tile: usize,
-    },
 }
 
 impl Display for TileMisfit {
@@ -465,11 +570,11 @@ impl Display for TileMisfit {
 
 /// One piece of a partitioning over a tensor: `count` of the piece below it along `dimension`.
 #[derive(Clone, Copy, Debug)]
-struct Piece {
-    dimension: Dimension,
-    count: usize,
+pub struct Piece {
+    pub dimension: Dimension,
+    pub count: usize,
     /// Whether the count was stated, so a reader must take the piece whole.
-    stated: bool,
+    pub stated: bool,
 }
 
 #[cfg(test)]
@@ -497,7 +602,8 @@ mod tests {
         for storage in statements {
             let geometry = storage.physical(&[(K, 64), (N, 64)]).unwrap();
             let read =
-                StoragePartitioning::new(&geometry, &geometry.labels(&[K, N]).unwrap()).unwrap();
+                StoragePartitioning::new(geometry.as_stated(), &geometry.labels(&[K, N]).unwrap())
+                    .unwrap();
             assert_eq!(read, storage);
         }
     }
@@ -518,8 +624,9 @@ mod tests {
         let dense_geometry = dense.physical(&extents).unwrap();
         let geometry = staggered.physical(&extents).unwrap();
         let mut by_stride: Vec<(usize, usize)> = dense_geometry
+            .as_stated()
             .axes()
-            .zip(geometry.axes())
+            .zip(geometry.as_stated().axes())
             .map(|(d, s)| (d.1, s.1))
             .collect();
         by_stride.sort();
@@ -527,7 +634,9 @@ mod tests {
         assert!(finer.iter().all(|&(dense, staggered)| dense == staggered));
         assert_eq!(coarsest.1, stagger.pitch(coarsest.0));
         assert!(coarsest.1 > coarsest.0);
-        let read = StoragePartitioning::new(&geometry, &geometry.labels(&[K, N]).unwrap()).unwrap();
+        let read =
+            StoragePartitioning::new(geometry.as_stated(), &geometry.labels(&[K, N]).unwrap())
+                .unwrap();
         assert_eq!(read, dense);
     }
 
@@ -542,6 +651,7 @@ mod tests {
         // Each K tile is 512 values, two transactions: three hold it.
         let geometry = one_strip.physical(&[(K, 4096), (N, 32)]).unwrap();
         let k_rest = geometry
+            .as_stated()
             .axes()
             .find(|&(extent, _)| extent == 256)
             .expect("4096 / 16 should tile down K");
@@ -552,17 +662,41 @@ mod tests {
     #[test]
     fn an_untiled_buffer_is_its_order_alone() {
         let rows = Geometry::new(&[(64, 4096), (4096, 1)]);
-        let read = StoragePartitioning::new(&rows, &[K, N]).unwrap();
+        let read = StoragePartitioning::new(rows.as_stated(), &[K, N]).unwrap();
         assert!(read.tiles().is_empty());
         assert_eq!(read.order(), &[N, K]);
 
         let transposed = Geometry::new(&[(64, 1), (4096, 64)]);
-        let read = StoragePartitioning::new(&transposed, &[K, N]).unwrap();
+        let read = StoragePartitioning::new(transposed.as_stated(), &[K, N]).unwrap();
         assert_eq!(read.order(), &[K, N]);
 
         let broadcast = Geometry::new(&[(3, 0), (1, 5), (4096, 1)]);
-        let read = StoragePartitioning::new(&broadcast, &[M, K, N]).unwrap();
+        let read = StoragePartitioning::new(broadcast.as_stated(), &[M, K, N]).unwrap();
         assert_eq!(read.order(), &[N]);
+    }
+
+    fn folded_broadcast() -> StoragePartitioning {
+        let source = Geometry::new(&[(3, 0), (2, 1)]);
+        StoragePartitioning::new(source.as_stated(), &[K, K]).unwrap()
+    }
+
+    #[test]
+    fn a_folded_broadcast_holds_only_the_addressing_piece() {
+        let storage = folded_broadcast();
+        let extents = [(K, 6)];
+        assert_eq!(storage.as_stated().holds(&[(K, 2)], &extents), Ok(()));
+        assert_eq!(
+            storage.as_stated().holds(&[(K, 6)], &extents),
+            Err(TileMisfit::RunsOut { wanted: K })
+        );
+    }
+
+    #[test]
+    fn a_folded_broadcast_materializes_the_requested_extent() {
+        assert_eq!(
+            folded_broadcast().physical(&[(K, 6)]).unwrap(),
+            Geometry::row_major(&[6])
+        );
     }
 
     /// `[m, k]` stored `[m/16, k/16, m%8, k/2%4, k/8%2, m/8%2, k%2]`, as a tensor core takes a tile
@@ -579,7 +713,7 @@ mod tests {
     fn a_tensor_core_layout_is_tiles_as_far_as_its_pieces_nest() {
         let geometry = tensor_core();
         let labels = geometry.labels(&[M, K]).unwrap();
-        let read = StoragePartitioning::new(&geometry, &labels).unwrap();
+        let read = StoragePartitioning::new(geometry.as_stated(), &labels).unwrap();
         assert_eq!(read.tiles(), &[(K, 2)]);
         assert!(read.order().is_empty());
     }
@@ -588,9 +722,10 @@ mod tests {
     fn no_tile_holds_pieces_that_do_not_nest() {
         let geometry = tensor_core();
         let labels = geometry.labels(&[M, K]).unwrap();
-        let read = StoragePartitioning::new(&geometry, &labels).unwrap();
+        let read = StoragePartitioning::new(geometry.as_stated(), &labels).unwrap();
         assert_eq!(
-            read.holds(&[(K, 2), (M, 2)], &geometry.extents(&labels)),
+            read.as_stated()
+                .holds(&[(K, 2), (M, 2)], &geometry.as_stated().extents(&labels)),
             Err(TileMisfit::Unnested { dimension: M })
         );
     }
@@ -601,8 +736,11 @@ mod tests {
             .tile(&[(N, 8), (K, 32)])
             .grid(&[N, K]);
         let extents = [(K, 64), (N, 64)];
-        assert_eq!(with_read.holds(&[(N, 4)], &extents), Ok(()));
-        assert_eq!(with_read.holds(&[(N, 32), (K, 32)], &extents), Ok(()));
+        assert_eq!(with_read.as_stated().holds(&[(N, 4)], &extents), Ok(()));
+        assert_eq!(
+            with_read.as_stated().holds(&[(N, 32), (K, 32)], &extents),
+            Ok(())
+        );
     }
 
     #[test]
@@ -610,7 +748,7 @@ mod tests {
         let extents = [(K, 64), (N, 64)];
         let tiles = StorageLevels::new(&[(N, 32), (K, 32)]).grid(&[N, K]);
         assert_eq!(
-            tiles.holds(&[(N, 4)], &extents),
+            tiles.as_stated().holds(&[(N, 4)], &extents),
             Err(TileMisfit::Overshoots {
                 dimension: N,
                 wanted: 4,
@@ -619,7 +757,9 @@ mod tests {
         );
         let column_first = StorageLevels::new(&[(K, 32), (N, 32)]).grid(&[N, K]);
         assert_eq!(
-            column_first.holds(&[(N, 32), (K, 32)], &extents),
+            column_first
+                .as_stated()
+                .holds(&[(N, 32), (K, 32)], &extents),
             Err(TileMisfit::Interleaved {
                 wanted: N,
                 found: K
@@ -631,8 +771,16 @@ mod tests {
     fn a_read_cuts_itself_out_of_the_rest_of_a_dimension() {
         let rows = StorageLevels::new(&[]).grid(&[N, K]);
         let extents = [(K, 64), (N, 4096)];
-        assert_eq!(rows.holds(&[(N, 8)], &extents), Ok(()));
-        assert!(rows.holds(&[(N, 3)], &extents).is_err());
+        assert_eq!(rows.as_stated().holds(&[(N, 8)], &extents), Ok(()));
+        assert!(rows.as_stated().holds(&[(N, 3)], &extents).is_err());
+        assert_eq!(
+            rows.as_stated().holds(&[(N, 8), (K, 0)], &extents),
+            Err(TileMisfit::Unwhole {
+                dimension: K,
+                extent: 64,
+                tile: 0,
+            })
+        );
     }
 
     /// NVFP4: a word of eight along `K` and a two-by-two-word read are whole stated tiles.
@@ -643,9 +791,12 @@ mod tests {
             .tile(&[(K, 8), (N, 8)])
             .grid(&[K, N]);
         let extents = [(K, 256), (N, 64)];
-        assert_eq!(values.holds(&[(K, 8)], &extents), Ok(()));
-        assert_eq!(values.holds(&[(K, 16), (N, 2)], &extents), Ok(()));
-        assert!(values.holds(&[(K, 32)], &extents).is_err());
+        assert_eq!(values.as_stated().holds(&[(K, 8)], &extents), Ok(()));
+        assert_eq!(
+            values.as_stated().holds(&[(K, 16), (N, 2)], &extents),
+            Ok(())
+        );
+        assert!(values.as_stated().holds(&[(K, 32)], &extents).is_err());
     }
 
     #[test]
@@ -690,8 +841,8 @@ mod tests {
         assert_eq!(with_one.labels(&[K, N]), vec![K, N, K, N, N]);
         assert_eq!(without.labels(&[K, N]), vec![K, N, K, N]);
         let (read, extents) = ([(N, 4), (K, 2)], [(K, 8), (N, 8)]);
-        assert_eq!(with_one.holds(&read, &extents), Ok(()));
-        assert_eq!(without.holds(&read, &extents), Ok(()));
+        assert_eq!(with_one.as_stated().holds(&read, &extents), Ok(()));
+        assert_eq!(without.as_stated().holds(&read, &extents), Ok(()));
     }
 
     /// The level-major order a stated buffer lists its axes in: every dimension's coarsest piece in the
@@ -716,6 +867,7 @@ mod tests {
         extents: &[(Dimension, usize)],
     ) -> Vec<Vec<(Dimension, usize)>> {
         storage
+            .as_stated()
             .contiguous_tiles(extents)
             .iter()
             .map(|tile| tile.to_vec())

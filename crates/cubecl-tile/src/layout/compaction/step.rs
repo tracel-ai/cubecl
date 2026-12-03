@@ -9,7 +9,7 @@ use crate::*;
 /// A [`Layout`] scaling a physical coordinate by one step per axis: `src[pa] = pos[pa] * step`.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct CompactionStep {
+pub struct CompactionStep {
     /// The compacted extents this steps through, innermost a line count.
     shape: Coords<u32>,
     #[cube(comptime)]
@@ -18,7 +18,7 @@ pub(crate) struct CompactionStep {
 
 #[cube]
 impl CompactionStep {
-    pub(crate) fn new(shape: Coords<u32>, #[comptime] steps: Vec<usize>) -> Self {
+    pub fn new(shape: Coords<u32>, #[comptime] steps: Vec<usize>) -> Self {
         let rank = shape.len();
         comptime!(assert!(
             rank == steps.len(),

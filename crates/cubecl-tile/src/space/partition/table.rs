@@ -156,8 +156,7 @@ impl Row {
     fn coverage(level: &Level, space: &Space) -> String {
         let counts: Vec<Option<usize>> = level
             .dimensions()
-            .iter()
-            .map(|&dimension| match level.count(dimension) {
+            .map(|dimension| match level.count(dimension) {
                 Some(Count::AllAcross(workers)) => Some(workers),
                 _ => level.tiles_const(space, dimension),
             })
@@ -171,8 +170,7 @@ impl Row {
         };
         let interleaved = level
             .dimensions()
-            .iter()
-            .any(|&dimension| level.spread(dimension) == Some(Spread::Interleaved));
+            .any(|dimension| level.spread(dimension) == Some(Spread::Interleaved));
         let mut note = match level.coverage() {
             Coverage::Distribute(ComputeScope::Cube) => match level.shared_by() {
                 Some(cubes) => format!("{cubes} cubes sharing {many} boxes"),
@@ -217,9 +215,10 @@ impl Row {
 
     /// `dimension`'s extent, or the mark a dynamic one prints as.
     fn extent(space: &Space, dimension: Dimension) -> String {
-        match space.is_dynamic(dimension) {
-            true => "?".to_string(),
-            false => space.extent(dimension).to_string(),
+        if space.is_dynamic(dimension) {
+            "?".to_string()
+        } else {
+            space.extent(dimension).to_string()
         }
     }
 }

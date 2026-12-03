@@ -124,6 +124,7 @@ fn storage() -> StageStorage {
     StageStorage::Tiled {
         block: vec![(M, gm), (N, gn), (K, STEP * STEPS)],
         chunks: RowChunks::Swizzled,
+        order: StageOrder::AsSource,
     }
 }
 
@@ -186,8 +187,8 @@ fn tma_matrix(
         map,
         &dimensions,
         TmaBox {
-            rows: rows as u32,
-            cols: cols as u32,
+            row_count: rows as u32,
+            col_count: cols as u32,
             batch: None,
             transposed: false,
         },

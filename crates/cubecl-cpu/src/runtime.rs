@@ -271,6 +271,7 @@ impl DeviceService for CpuServer {
         );
 
         CpuServer::new(
+            device_id,
             mem_properties,
             options.memory_config,
             f16_evaluation,

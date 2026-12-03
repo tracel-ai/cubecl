@@ -79,7 +79,7 @@ fn by_queries(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let mut delta_u = delta.at(&unit);
@@ -140,7 +140,7 @@ fn by_keys(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, value_u) = (query.at(&unit), key.at(&unit), value.at(&unit));
@@ -226,12 +226,12 @@ fn by_plane_fragments(
             let walk = plane.walk();
             let mut rows_s = rows
                 .at(&plane)
-                .stage_for(&walk, StageStorage::Strided, None);
+                .stage_for(&walk, StageStorage::STRIDED, None);
             rows_s.copy_from(&rows.at(&plane));
             let mut rows_gradient_s =
                 rows_gradient
                     .at(&plane)
-                    .stage_for(&walk, StageStorage::Strided, None);
+                    .stage_for(&walk, StageStorage::STRIDED, None);
             rows_gradient_s.copy_from(&rows_gradient.at(&plane));
             sync_plane();
             let scores =
@@ -247,7 +247,7 @@ fn by_plane_fragments(
                 &walk,
                 &cols.at(&plane),
                 &cols_gradient.at(&plane),
-                StageStorage::Strided,
+                StageStorage::STRIDED,
                 1usize,
                 None,
             );
@@ -308,7 +308,7 @@ fn logsumexp_of(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, bias_u) = (query.at(&unit), key.at(&unit), bias.at(&unit));

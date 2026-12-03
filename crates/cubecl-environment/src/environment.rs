@@ -49,6 +49,9 @@ pub use prune::*;
 mod summary;
 pub use summary::*;
 
+mod work_uses;
+pub use work_uses::*;
+
 /// The environment used when none is chosen.
 pub const DEFAULT: &str = "default";
 
@@ -305,7 +308,10 @@ pub fn list() -> Vec<String> {
 pub async fn open() {
     #[cfg(any(native_cache, browser_cache))]
     if let Err(error) = crate::persistence::database::open_ahead().await {
-        log::warn!("Unable to open the Turso cache ahead of its use: {error}");
+        log::warn!(
+            "Unable to open the {} cache ahead of its use: {error}",
+            crate::persistence::sql::ENGINE
+        );
     }
 }
 

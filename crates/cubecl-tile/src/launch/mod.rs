@@ -6,7 +6,11 @@ pub(crate) mod arg;
 pub(crate) mod base;
 pub(crate) mod binding;
 pub(crate) mod decline;
+pub(crate) mod device_limits;
+pub(crate) mod lined_operands;
 pub(crate) mod spec;
+#[cfg(test)]
+mod test_launches;
 pub(crate) mod vectorization;
 
 pub use crate::ops::matmul::leaf::memory::gather::LhsVectorMisfit;
@@ -21,7 +25,7 @@ pub use arg::relay::Relay;
 pub use arg::stored_tile_operand::StoredTileOperand;
 pub use arg::tile_operand::TileOperand;
 pub use arg::tma::{TmaBox, TmaCoordinates, TmaLanding, TmaTerm};
-pub use base::{Grid, spawnable};
+pub use base::Grid;
 pub use binding::{Arg, Bound, Labelled, Unbound, Unlabelled};
 pub use decline::Decline;
 pub use spec::{BoundaryPolicy, Delivery};

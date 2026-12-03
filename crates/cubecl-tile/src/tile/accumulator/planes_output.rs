@@ -21,32 +21,28 @@ pub struct PlanesOutput<A: Numeric> {
     out: Tile,
     merged: ComptimeOption<SmemCyclicAccumulation<A>>,
     /// The dimensions the output lacks that the planes are split along, each with its count of
-    /// planes.
+    /// planes, read in order.
     #[cube(comptime)]
     sharing: Vec<(Dimension, usize)>,
 }
 
 #[cube]
-impl Tile {
-    /// This tile, `cube`'s window of an output, as its planes reach it, a sum shared by planes
-    /// added in `A`.
-    pub fn planes_output<A: Numeric>(&self, cube: &Region) -> PlanesOutput<A> {
-        let space = comptime!(self.place.space.clone());
-        let sharing = comptime!(
-            cube.path
-                .planes_along(|dimension| !space.contains(dimension))
-        );
-        let writers = comptime!(sharing.iter().map(|&(_, count)| count).product::<usize>());
-        let merged = if writers == 1 {
-            ComptimeOption::new_None()
-        } else {
-            ComptimeOption::new_Some(self.smem_cyclic_accumulation::<A>(writers))
-        };
-        PlanesOutput::<A> {
-            out: self.clone(),
-            merged,
-            sharing,
-        }
+pub fn planes_output<A: Numeric>(this: &Tile, cube: &Region) -> PlanesOutput<A> {
+    let space = comptime!(this.placement().space.clone());
+    let sharing = comptime!(
+        cube.path()
+            .planes_along(|dimension| !space.contains(dimension))
+    );
+    let writers = comptime!(sharing.iter().map(|&(_, count)| count).product::<usize>());
+    let merged = if writers == 1 {
+        ComptimeOption::new_None()
+    } else {
+        ComptimeOption::new_Some(this.smem_cyclic_accumulation::<A>(writers))
+    };
+    PlanesOutput::<A> {
+        out: this.clone(),
+        merged,
+        sharing,
     }
 }
 
@@ -71,10 +67,13 @@ impl<A: Numeric> PlanesOutput<A> {
         #[comptime]
         match &self.merged {
             ComptimeOption::None => {}
-            ComptimeOption::Some(merged) => self.out.copy_from(&merged.source),
+            ComptimeOption::Some(merged) => self.out.copy_from(merged.source()),
         }
     }
+}
 
+#[cube]
+impl<A: Numeric> PlanesOutput<A> {
     /// `plane`'s place among the planes sharing its box.
     fn writer(&self, plane: &Region) -> usize {
         let mut writer = 0usize;

@@ -1,5 +1,6 @@
 use super::{CaptureStatus, DeviceCaptures, Handle};
 use crate::kernel::BufferIOAttr;
+use crate::storage::HostRange;
 use crate::{
     client::Client,
     compiler::CompilationError,
@@ -857,6 +858,33 @@ pub trait Server:
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
 
+    /// A handle to `host`, which this device's kernels then read in place, on the given
+    /// [stream](StreamId).
+    ///
+    /// # Guarantees
+    ///
+    /// Every implementation keeps `host` until the last work queued on it completes, on any
+    /// stream, refuses every launch that may write it
+    /// ([`forbidden_writes`](KernelArguments::forbidden_writes)), and refuses the import while a
+    /// stream records a graph.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] when the device imports no host memory, which is the
+    /// default, a stream records a graph, or the driver refuses it.
+    fn import_host_memory(
+        &mut self,
+        host: HostRange,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        let _ = stream_id;
+        Err(IoError::HostMemoryRefused {
+            reason: alloc::format!("this runtime imports no host memory ({host:?})").into(),
+            backtrace: BackTrace::capture(),
+        }
+        .into())
+    }
+
     /// Reserves N [Bytes] of the provided sizes to be used as staging to load data.
     fn staging(
         &mut self,
@@ -1116,12 +1144,17 @@ pub trait Server:
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
     /// Enable collecting timestamps from the next kernel launched on the
-    /// stream, for a window that holds one launch.
+    /// stream.
     ///
     /// A window opened where the stream is also holds the host preparing that
-    /// launch, which an idle device counts as device time. A backend that can
-    /// stamp the launch itself overrides this; the default opens the window
-    /// where the stream is, as [`start_profile`](Self::start_profile) does.
+    /// launch, which an idle device counts as device time. Opened at the
+    /// launch, the window holds that kernel and everything after it on the
+    /// stream, the host gaps between later launches included.
+    ///
+    /// A backend that can stamp the launch itself overrides this, and a window
+    /// that sees no launch then runs from where it opened. The default opens
+    /// the window where the stream is, as [`start_profile`](Self::start_profile)
+    /// does.
     fn start_profile_at_launch(
         &mut self,
         stream_id: StreamId,
@@ -1477,7 +1510,8 @@ pub trait ServerCommunication {
     /// A failure taints them as a failed launch here would, so a read fails
     /// on the cause, and an enqueued write releases a failure they carried.
     /// The default does nothing: a runtime without peer access never shares
-    /// a buffer.
+    /// a buffer. A runtime that [imports](crate::client::Client::import_host_memory)
+    /// host memory taints them, which a host copy of a failed import relies on.
     #[allow(unused_variables)]
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {}
 }
@@ -1805,6 +1839,22 @@ pub enum IoError {
         backtrace: BackTrace,
     },
 
+    /// An allocation needs a new page, and its pool already holds as many
+    /// pages as a memory location can number.
+    ///
+    /// A cleanup returns the pages nothing lives on, so reclaiming and
+    /// retrying is a reasonable response.
+    #[error(
+        "Can't allocate {size} bytes: its memory pool already holds the most pages a location can number\n{backtrace}"
+    )]
+    PagesExhausted {
+        /// The size of the allocation in bytes.
+        size: u64,
+        /// The captured backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
     /// Strides aren't supported for this copy operation on this runtime
     #[error("the provided strides are not supported for this operation\n{backtrace}")]
     UnsupportedStrides {
@@ -1866,6 +1916,19 @@ pub enum IoError {
     Unknown {
         /// Details of the error
         description: String,
+        /// The backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
+    /// Host memory could not be allocated, or a device could not import it: a pinning or
+    /// registration limit of the driver, a range the device cannot import, or a device that
+    /// imports none
+    /// ([`Features::host_memory_import`](cubecl_ir::features::Features::host_memory_import)).
+    #[error("host memory refused: {reason}\n{backtrace}")]
+    HostMemoryRefused {
+        /// What was asked, and what refused it.
+        reason: Reason,
         /// The backtrace.
         #[cfg_attr(serializable, serde(skip))]
         backtrace: BackTrace,
@@ -2103,6 +2166,27 @@ impl KernelArguments {
                     .map(|io| io.is_writable())
                     .unwrap_or(true);
                 written.then_some(binding)
+            })
+    }
+
+    /// The buffers the device may not write, such as
+    /// [imported](crate::client::Client::import_host_memory) host memory, that the kernel may
+    /// write per `compiled`, the compiler's own answer: a launch with any is refused, and these
+    /// are the ones it fails. A buffer the compiler kept no answer for counts as written, since
+    /// the caller's declaration cannot vouch for a kernel it did not compile.
+    pub fn forbidden_writes<'a>(
+        &'a self,
+        compiled: Option<&'a [BufferIOAttr]>,
+    ) -> impl Iterator<Item = &'a BufferBinding> {
+        self.resources
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, resource)| {
+                let binding = resource.local_binding()?;
+                let written = compiled
+                    .and_then(|io| io.get(index))
+                    .is_none_or(|io| io.is_writable());
+                (!binding.memory.descriptor().is_device_writable() && written).then_some(binding)
             })
     }
 

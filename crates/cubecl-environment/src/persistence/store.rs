@@ -154,9 +154,9 @@ impl StoreOptions {
     }
 }
 
-/// A typed key-value store over an optional persistence [`Storage`]: a Turso
-/// database on native targets and in the browser (feature `persistence`), or
-/// nothing at all.
+/// A typed key-value store over an optional persistence [`Storage`]: an
+/// `SQLite` database on native targets and a Turso one in the browser
+/// (feature `persistence`), or nothing at all.
 ///
 /// Reads follow `HashMap`'s shape and mutation rules, with no interior
 /// mutability: [`get`](Store::get) serves shared references from memory,

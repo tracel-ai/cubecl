@@ -475,6 +475,7 @@ impl CubeTypeStruct {
         }
 
         let harness_output = prelude_type("HarnessOutput");
+        let harness_input = prelude_type("HarnessInput");
         let launch_arg = prelude_type("LaunchArg");
         let cube_type = prelude_type("CubeType");
         let client = prelude_type("Client");
@@ -553,6 +554,23 @@ impl CubeTypeStruct {
                     Self {
                         #(#names: ::core::convert::Into::into(value.#names),)*
                     }
+                }
+            }
+
+            #gate
+            impl #generics #harness_input for #name #generic_names #from_where {
+                type Carrier = Self;
+                type Host = Self;
+
+                fn carrier_arg(host: Self) -> <Self as #launch_arg>::RuntimeArg {
+                    ::core::convert::Into::into(host)
+                }
+
+                fn __expand_from_carrier(
+                    _scope: &#scope,
+                    carrier: <Self as #cube_type>::ExpandType,
+                ) -> <Self as #cube_type>::ExpandType {
+                    carrier
                 }
             }
         })

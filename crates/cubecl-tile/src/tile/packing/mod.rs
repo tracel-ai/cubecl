@@ -3,5 +3,8 @@
 pub(crate) mod base;
 pub(crate) mod view;
 
+#[cfg(test)]
+mod round_trip;
+
 pub(crate) use base::*;
 pub(crate) use view::*;

@@ -9,8 +9,9 @@ pub enum StreamMode {
     /// They run.
     Execute,
     /// Their kernels compile — now under
-    /// [`CompileAndAutotune`](super::ProcessMode::CompileAndAutotune),
-    /// queued for a batch otherwise — and the launches are discarded.
+    /// [`CompileAndAutotune`](super::ProcessMode::CompileAndAutotune) unless a
+    /// tune gathers them, queued for a batch otherwise — and the launches are
+    /// discarded.
     Discard,
 }
 

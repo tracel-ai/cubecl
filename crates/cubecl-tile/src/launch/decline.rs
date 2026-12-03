@@ -90,9 +90,15 @@ pub enum Decline {
     /// not load and store themselves ([`Delivery::holds`](crate::launch::Delivery::holds)).
     PrefetchPastDelivery(Delivery),
     /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::Boundary)),
-    /// moved by a delivery whose engine fills past the edge with zero
-    /// ([`Delivery::reads_edge`](crate::launch::Delivery::reads_edge)).
+    /// moved by a delivery whose engine moves memory to memory and fills past the edge with zero.
     IdentityEdgePastDelivery(Delivery),
+    /// An operand with masking modes of two different monoids
+    /// ([`Boundary::Zero`](crate::Boundary) counting as the sum's identity): a masked read fills
+    /// every position past an edge with one value.
+    MixedEdgeFills,
+    /// A tensor stated moved by a delivery that moves a tensor map's box, not a tensor's lines
+    /// ([`Delivery::Tma`](crate::launch::Delivery::Tma)).
+    TensorMovedAsTensorMap(Delivery),
     /// An operand of packed values whose edge reads a monoid's identity
     /// ([`Boundary::Identity`](crate::Boundary)): a stored word is not one value, so no value's
     /// identity fills it.
@@ -363,6 +369,16 @@ impl Display for Decline {
                 f,
                 "Delivery: this operand reads a monoid's identity past its edge, and {delivery:?} \
                  moves memory to memory, filling past the edge with zero"
+            ),
+            Decline::MixedEdgeFills => write!(
+                f,
+                "Boundary: this operand's masked edges read different values, and a masked read \
+                 fills every position past an edge with one"
+            ),
+            Decline::TensorMovedAsTensorMap(delivery) => write!(
+                f,
+                "Delivery: a tensor's lines are moved by its units, and {delivery:?} moves a \
+                 tensor map's box"
             ),
             Decline::IdentityEdgeOfPackedValues => write!(
                 f,

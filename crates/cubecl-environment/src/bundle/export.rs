@@ -173,8 +173,7 @@ fn export_sqlite(
     manifest: &BundleManifest,
 ) -> Result<usize, BundleError> {
     let location = location(out)?;
-    // Compaction is behind a flag in the engine; the staged file is the one
-    // place a database of ours is ever compacted.
+    // The staged file is the one place a database of ours is ever compacted.
     let target = block_on(sql::Database::open(location, Opening::Staging))?;
     // The bundle carries the environment's own schema and version, so
     // `environment::load` can mount it as it would any environment file.
@@ -207,10 +206,9 @@ fn export_sqlite(
     exported -= removed;
 
     // A shipped bundle is read from wherever it was installed, which is often
-    // a read-only directory, and the engine never checkpoints on close: a
-    // file copied without its `-wal` is a file missing every row. The
-    // connection is the last holder of the database once `target` is gone,
-    // so closing it closes the file before its header is rewritten.
+    // a read-only directory where a WAL file can't be recovered: it leaves
+    // WAL mode, folding its log in. The connection is the last holder of the
+    // database once `target` is gone.
     drop(target);
     database::make_standalone(connection, out).map_err(BundleError::Storage)?;
 

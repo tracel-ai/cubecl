@@ -4,8 +4,7 @@
 #![allow(non_snake_case)]
 
 use crate::support::{HostData, HostDataType, TestInput, TileInput, assert_equals_approx};
-use cubecl::{ir::OpaqueType, prelude::*, zspace::shape};
-use cubecl_tile::launch::{Decline, Grid};
+use cubecl::{prelude::*, zspace::shape};
 use cubecl_tile::stage::Role;
 use cubecl_tile::*;
 
@@ -17,7 +16,7 @@ const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
 /// The software instruction the leaf runs: a 16-cell budget, no edge split, no unit fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c = a · b` over a K walk whose blocks of `a` and `b` are double-buffered in shared memory,
 /// the leaf running the software instruction on the block's final tiles.
@@ -36,7 +35,7 @@ fn ring_matmul(
 
     // The cube's walk: one block of K per region, both operands staged for it.
     let walk = space.walk();
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, depth, None);
+    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, depth, None);
     stages.pipelined(walk, |slot, region| {
         let c_block = c.at(region);
         slot.consume(|a_s, b_s| {
@@ -67,7 +66,7 @@ fn role_split_matmul(
     c.zero();
 
     let walk = space.walk();
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
+    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, 1usize, None);
 
     match stages.role() {
         Role::Fill => {
@@ -135,37 +134,6 @@ fn check_ring_matmul(m: usize, n: usize, k: usize, block_k: usize, depth: usize)
         .custom(expected)
         .generate_with_f32_host_data();
     assert_equals_approx(&output, &expected, 1e-3).enforce()
-}
-
-/// The two roles meet on a barrier and nowhere else, so a device without one is told so by name
-/// rather than handed two loops with no rendezvous between them.
-#[test]
-fn a_device_without_barriers_refuses_a_walk_filled_by_planes_of_its_own() {
-    let (m, n, k, tile) = (8usize, 8usize, 16usize, 4usize);
-    let client = cubecl::test_device().client();
-    let partitioning = Partitioning::new(
-        Space::new(&[(M, m), (N, n), (K, k)]),
-        Levels::leaf(&[(M, tile), (N, tile), (K, tile)])
-            .walk(&[(M, m / tile), (N, n / tile), (K, 1)])
-            .walk_every(&[M, N, K])
-            .filled_by(1)
-            .build(),
-    );
-    let concrete = partitioning.space().clone();
-    let launched = Launcher::new(&client, partitioning, &concrete, Grid::FromLevels);
-    let barriers = client
-        .properties()
-        .features
-        .types
-        .opaque
-        .contains(&OpaqueType::Barrier);
-    match barriers {
-        true => assert!(launched.is_ok()),
-        false => assert!(matches!(
-            launched.err(),
-            Some(Decline::FillersWithoutBarriers { fillers: 1 })
-        )),
-    }
 }
 
 /// The specialized shape runs and is right where no plane is set aside: the compute arm fills

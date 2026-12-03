@@ -165,17 +165,14 @@ pub enum Access {
 /// ([`crate::records`]) span namespaces — the sessions', and one per record
 /// kind — and are read and written through this instead.
 pub struct Database {
-    /// The engine rejects concurrent use of a connection at runtime rather
-    /// than serializing it, so each handle holds one and takes it in turn.
+    /// A connection serves one call at a time, so each handle holds one and
+    /// takes it in turn.
     connection: Mutex<sql::Connection>,
     location: String,
     /// Read by [`into_standalone`](Self::into_standalone), which only a file
     /// system has.
     #[cfg_attr(browser_cache, expect(dead_code, reason = "native only"))]
     access: Access,
-    /// The bytes one frame of the file's log takes: a page and its header.
-    #[cfg_attr(browser_cache, expect(dead_code, reason = "native only"))]
-    frame_bytes: u64,
 }
 
 impl core::fmt::Debug for Database {
@@ -193,13 +190,11 @@ impl Database {
         let location = location()?;
         let database = database()?;
         let connection = connect(&database).map_err(error)?;
-        let frame_bytes = frame_bytes(&connection).map_err(error)?;
 
         Ok(Self {
             connection: Mutex::new(connection),
             location,
             access: Access::ReadWrite,
-            frame_bytes,
         })
     }
 
@@ -249,13 +244,11 @@ impl Database {
             (location, Arc::new(database))
         };
         let connection = connect(&database).map_err(error)?;
-        let frame_bytes = frame_bytes(&connection).map_err(error)?;
 
         Ok(Self {
             connection: Mutex::new(connection),
             location,
             access,
-            frame_bytes,
         })
     }
 
@@ -279,21 +272,6 @@ impl Database {
             .map_err(|fault| self.failed(name, namespace, fault.explain(&self.location)))
     }
 
-    /// [`run`](Self::run) for a write: the log is first given room for it
-    /// ([`make_log_room`]), and a log that can't be given room refuses it.
-    fn write<T>(
-        &self,
-        name: &str,
-        namespace: &str,
-        operation: impl FnOnce(&sql::Connection) -> Result<T, SqlError>,
-    ) -> Result<T, String> {
-        let connection = self.connection.lock();
-        self.make_log_room(&connection)
-            .map_err(|reason| self.failed(name, namespace, reason))?;
-        caught(|| operation(&connection))
-            .map_err(|fault| self.failed(name, namespace, fault.explain(&self.location)))
-    }
-
     /// The failure to `name` `namespace` for `reason`, which names the file, the cause and
     /// what to do: logged, and reported.
     fn failed(&self, name: &str, namespace: &str, reason: String) -> String {
@@ -303,19 +281,6 @@ impl Database {
         );
         log::warn!("{failure}");
         failure
-    }
-
-    /// [`make_log_room`] for this database's log.
-    fn make_log_room(&self, connection: &sql::Connection) -> Result<(), String> {
-        #[cfg(native_cache)]
-        {
-            make_log_room(connection, &self.location, self.frame_bytes)
-        }
-        #[cfg(not(native_cache))]
-        {
-            let _ = connection;
-            Ok(())
-        }
     }
 
     /// The value stored under `key` in `namespace`.
@@ -329,7 +294,7 @@ impl Database {
     /// Stores `value` under `key`. See [`Storage`] for the rules; in short, a
     /// local value replaces an imported one and nothing else overwrites.
     pub fn insert(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
-        self.write("write", namespace, |connection| {
+        self.run("write", namespace, |connection| {
             insert_on(connection, namespace, key, value, origin)
         })
         .unwrap_or_else(Insertion::Failed)
@@ -337,7 +302,7 @@ impl Database {
 
     /// Stores `value` under `key`, overwriting whatever is there.
     pub fn replace(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
-        self.write("replace", namespace, |connection| {
+        self.run("replace", namespace, |connection| {
             let params = [
                 namespace.into(),
                 key.into(),
@@ -360,13 +325,10 @@ impl Database {
         origin: Origin,
     ) -> InsertSummary {
         let connection = self.connection.lock();
-        let began = self
-            .make_log_room(&connection)
-            .and_then(|()| Transaction::new(&connection, write_transaction()).map_err(error));
-        let transaction = match began {
+        let transaction = match Transaction::new(&connection, write_transaction()) {
             Ok(transaction) => transaction,
             Err(err) => {
-                self.failed("batch write", namespace, err);
+                self.failed("batch write", namespace, error(err));
                 return InsertSummary {
                     failed: entries.count(),
                     ..InsertSummary::default()
@@ -398,10 +360,9 @@ impl Database {
     ///
     /// The entries of `source` are copied into a table beside the entries in
     /// batches of at most [`COPY_BATCH_BYTES`], each its own write, and that
-    /// table then takes the entries' place in one small write. A whole
-    /// environment copied in one write would write about two log frames a
-    /// page, which for one of 512 MiB is the 262,144 frames turso indexes
-    /// between processes, past which every read of the file fails. The file
+    /// table then takes the entries' place in one small write, so the log
+    /// never holds more than a batch, where a whole environment copied in one
+    /// write would grow it by about twice the environment's size. The file
     /// holds both until the swap, and keeps that size after it: the pages the
     /// old entries held are free for later writes, the next replacement's
     /// among them, but not given back.
@@ -413,10 +374,7 @@ impl Database {
     pub fn replace_with(&self, source: Option<&Database>) -> Result<(), String> {
         let connection = self.connection.lock();
         let source = source.map(|source| source.connection.lock());
-        let room = |connection: &sql::Connection| {
-            make_log_room(connection, &self.location, self.frame_bytes)
-        };
-        copy_in_batches(&connection, source.as_deref(), &room)
+        copy_in_batches(&connection, source.as_deref())
             .inspect_err(|err| log::warn!("Unable to replace {}: {err}", self.location))?;
         restart_log(&connection, &self.location);
         Ok(())
@@ -430,7 +388,7 @@ impl Database {
     /// Deletes every entry of `namespace`. Logs a failed delete rather than
     /// reporting it; see the [`Storage`] contract.
     pub fn purge(&self, namespace: &str) {
-        let _ = self.write("purge", namespace, |connection| {
+        let _ = self.run("purge", namespace, |connection| {
             connection.execute(PURGE, &[namespace.into()]).map(|_| ())
         });
     }
@@ -438,7 +396,7 @@ impl Database {
     /// Deletes the entry of `namespace` under `key`, with the same failure
     /// contract as [`purge`](Self::purge).
     pub fn purge_key(&self, namespace: &str, key: &[u8]) {
-        let _ = self.write("purge a key from", namespace, |connection| {
+        let _ = self.run("purge a key from", namespace, |connection| {
             connection
                 .execute(PURGE_KEY, &[namespace.into(), key.into()])
                 .map(|_| ())
@@ -448,7 +406,7 @@ impl Database {
     /// Deletes every entry of each namespace in `namespaces`, compared as bytes, with the same
     /// failure contract as [`purge`](Self::purge).
     pub fn purge_range(&self, namespaces: Range<&str>) {
-        let _ = self.write(
+        let _ = self.run(
             "purge the namespaces from",
             namespaces.start,
             |connection| {
@@ -484,8 +442,8 @@ impl Database {
     }
 
     /// Whether the file was last left [standalone](Self::into_standalone): a
-    /// rollback-journal header, which the first write turns back into a WAL
-    /// one.
+    /// rollback-journal header, which the next writable open turns back into
+    /// a WAL one.
     #[cfg(native_cache)]
     pub fn is_standalone(&self) -> bool {
         use std::io::{Read, Seek, SeekFrom};
@@ -499,19 +457,19 @@ impl Database {
             .is_ok_and(|()| header == LEGACY_JOURNAL)
     }
 
-    /// Folds the WAL into the file and marks it a rollback-journal file, so
+    /// Folds the WAL into the file and switches it to a rollback journal, so
     /// that it stands on its own and opens from a directory nobody may write,
     /// as an exported bundle does.
     ///
-    /// Consumes the handle, whose connection has to be closed before the
-    /// header is rewritten. Nothing else in the process may have the file
-    /// open: a connection still open to it writes the WAL header back.
+    /// Consumes the handle, whose connection is closed once the journal mode
+    /// changed. Nothing else in the process may have the file open: the
+    /// journal mode can't change while another connection holds it.
     ///
     /// # Errors
     ///
     /// When the handle was opened [`Access::ReadOnly`], when the file is an
     /// environment's this process has open (the active one's, or one it was
-    /// active on earlier), and when the checkpoint or the header write fails.
+    /// active on earlier), and when the journal mode does not change.
     /// Other handles from [`open_at`](Self::open_at) on the same file are
     /// the caller's to drop first.
     #[cfg(native_cache)]
@@ -574,14 +532,13 @@ impl crate::bundle::Bundle for Database {
     }
 }
 
-/// The most bytes of entries one write of a replacement copies: about 8,000
-/// log frames at two a 4 KiB page, a small part of what turso indexes.
+/// The most bytes of entries one write of a replacement copies, which bounds
+/// how far the copy grows the log.
 #[cfg(native_cache)]
 const COPY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Replaces the entries of the database behind `connection` with every
-/// entry of `source` as [`Origin::Imported`], or empties them without one,
-/// `room` giving the log room before each write.
+/// entry of `source` as [`Origin::Imported`], or empties them without one.
 ///
 /// The entries are copied into a table of their own, [`COPY_BATCH_BYTES`] at a
 /// time, which then takes the entries' place in one write
@@ -591,9 +548,7 @@ const COPY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 fn copy_in_batches(
     connection: &sql::Connection,
     source: Option<&sql::Connection>,
-    room: &dyn Fn(&sql::Connection) -> Result<(), String>,
 ) -> Result<(), String> {
-    room(connection)?;
     let Some(source) = source else {
         connection.execute(CLEAR, &[])?;
         return Ok(());
@@ -601,8 +556,7 @@ fn copy_in_batches(
     // Left by a replacement that died before its swap.
     connection.execute(DROP_INCOMING, &[])?;
     connection.execute(CREATE_INCOMING, &[])?;
-    let copied = copy_into_incoming(connection, source, room).and_then(|()| {
-        room(connection)?;
+    let copied = copy_into_incoming(connection, source).and_then(|()| {
         let transaction = Transaction::new(connection, write_transaction())?;
         for statement in SWAP_INCOMING {
             transaction.execute(statement, &[])?;
@@ -621,12 +575,10 @@ fn copy_in_batches(
 fn copy_into_incoming(
     connection: &sql::Connection,
     source: &sql::Connection,
-    room: &dyn Fn(&sql::Connection) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut batch: Option<(Transaction<'_>, usize)> = None;
     source.query(ENTRIES, &[], &mut |row| {
         if batch.is_none() {
-            room(connection)?;
             batch = Some((Transaction::new(connection, write_transaction())?, 0));
         }
         let Some((transaction, bytes)) = batch.as_mut() else {
@@ -916,121 +868,12 @@ async fn open_database(location: &str) -> Result<sql::Database, SqlError> {
             ))
         })?;
     }
-    recover_long_log(location).await;
     sql::Database::open(location, Opening::Shared).await
 }
 
 #[cfg(browser_cache)]
 async fn open_database(location: &str) -> Result<sql::Database, SqlError> {
     sql::Database::open(location, Opening::Shared).await
-}
-
-/// What [`recover_long_log`] found and did.
-#[cfg(native_cache)]
-#[derive(Debug, PartialEq, Eq)]
-enum LogRecovery {
-    /// The log is short, or there is none.
-    NotNeeded,
-    /// Another process has the file open, and its log is that process's to
-    /// restart.
-    HeldElsewhere,
-    /// The log was folded into the file and restarted.
-    Restarted,
-    /// The log could not be folded in: the file and its log were moved
-    /// aside, so the database opens empty, and is filled again from the
-    /// saved environment.
-    SetAside,
-}
-
-/// Recovers a long log left by a process that is gone: one past
-/// [`LOG_RESTART_FRAMES`], which a writer that died before restarting it
-/// leaves, or one past the 262,144 frames turso indexes between processes,
-/// on which every read fails as `database is locked` until the log restarts.
-///
-/// The file is opened for this process alone, which turso refuses while
-/// another process has it open, and which needs no index between processes:
-/// the log is then folded in and truncated, and the index file beside it
-/// (`-tshm`) removed, so the next open builds it again from an empty log.
-/// A log that can't be folded in has the file set aside instead.
-#[cfg(native_cache)]
-async fn recover_long_log(location: &str) -> LogRecovery {
-    if sql::INDEXED_LOG_FRAMES.is_none() {
-        return LogRecovery::NotNeeded;
-    }
-    let Some(page_size) = page_size_on_disk(location) else {
-        return LogRecovery::NotNeeded;
-    };
-    let frames = log_frames(location, page_size + 24);
-    if frames < LOG_RESTART_FRAMES {
-        return LogRecovery::NotNeeded;
-    }
-
-    let restarted = match sql::Database::open(location, Opening::ProcessLocal).await {
-        Ok(database) => connect(&database).and_then(|connection| connection.checkpoint()),
-        Err(err @ SqlError::HeldByAnotherProcess(_)) => {
-            log::debug!(
-                "cubecl cache: the log of {location} holds {frames} frames, and another process \
-                 has the file open ({err}); leaving the log to it"
-            );
-            return LogRecovery::HeldElsewhere;
-        }
-        Err(err) => Err(err),
-    };
-    match restarted {
-        Ok(true) => {
-            // The process-local open just dropped never used the index; with
-            // the log empty, nothing in the index is still needed.
-            let _ = std::fs::remove_file(format!("{location}-tshm"));
-            log::info!(
-                "cubecl cache: restarted the log of {location}, which a process that is gone \
-                 left holding {frames} frames"
-            );
-            LogRecovery::Restarted
-        }
-        outcome => {
-            let reason = match outcome {
-                Err(err) => err.to_string(),
-                _ => "the checkpoint did not complete".to_string(),
-            };
-            set_aside(location, frames, &reason);
-            LogRecovery::SetAside
-        }
-    }
-}
-
-/// Moves the database at `location` and the files beside it to
-/// `<location>.stale-<seconds>`, saying so.
-#[cfg(native_cache)]
-fn set_aside(location: &str, frames: u64, reason: &str) {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let aside = format!("{location}.stale-{stamp}");
-    for suffix in ["", "-wal", "-tshm"] {
-        let _ = std::fs::rename(format!("{location}{suffix}"), format!("{aside}{suffix}"));
-    }
-    log::warn!(
-        "cubecl cache: the log of {location} held {frames} frames and could not be folded into \
-         the file ({reason}); moved it to {aside}, and starting the database afresh"
-    );
-}
-
-/// The page size the database file at `location` declares in its header, or
-/// `None` when there is no such file yet.
-#[cfg(native_cache)]
-fn page_size_on_disk(location: &str) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut header = [0u8; 2];
-    let mut file = std::fs::File::open(location).ok()?;
-    file.seek(SeekFrom::Start(16)).ok()?;
-    file.read_exact(&mut header).ok()?;
-    // Stored big-endian, 1 standing for 65,536, which does not fit.
-    Some(match u16::from_be_bytes(header) {
-        1 => 65_536,
-        0 => 4096,
-        size => size as u64,
-    })
 }
 
 /// A database nobody may write, served as it is: a cache root in a container
@@ -1212,20 +1055,11 @@ pub(crate) fn summarize(connection: &sql::Connection) -> Result<Vec<NamespaceSum
 
 /// Restarts the log of the database behind `connection`, at `location`,
 /// after a write that filled it: the frames it wrote are folded into the
-/// file and the log starts again from its first frame.
-///
-/// Turso's own checkpoint after a commit folds the frames in but never
-/// restarts the log, and it restarts on its own only at the start of a
-/// write whose connection saw every frame folded in. A connection reopened
-/// on the file as its only user forgets that it was, so a log nobody writes
-/// again after one large write keeps its frames for good, and the next large
-/// write adds to them past the frames turso's index holds between processes
-/// (262,144), after which every read of the file fails as `database is
-/// locked`. Restarting on the connection that wrote, before it is dropped,
-/// is what keeps that from happening.
+/// file and the log is truncated, rather than kept at its largest size until
+/// a later checkpoint.
 ///
 /// Best-effort: a reader holding the log keeps it from restarting, which is
-/// logged, and the next write restarts it instead.
+/// logged.
 #[cfg(native_cache)]
 fn restart_log(connection: &sql::Connection, location: &str) {
     match connection.checkpoint() {
@@ -1233,90 +1067,6 @@ fn restart_log(connection: &sql::Connection, location: &str) {
         Ok(false) => log::debug!("cubecl cache: the log of {location} is in use; not restarted"),
         Err(err) => log::warn!("cubecl cache: unable to restart the log of {location}: {err}"),
     }
-}
-
-/// The frames a log may hold since it last restarted before a write restarts
-/// it first: a fifth of the 262,144 frames turso indexes between processes,
-/// so that a write bounded as a replacement's batches are
-/// ([`COPY_BATCH_BYTES`]) or an import's never brings the log near it.
-#[cfg(native_cache)]
-const LOG_RESTART_FRAMES: u64 = 50_000;
-
-/// How long a write waits for the reads that keep a long log from
-/// restarting before it is refused. A read is a lookup or a scan, which ends
-/// in milliseconds.
-#[cfg(native_cache)]
-const LOG_RESTART_WAIT: core::time::Duration = core::time::Duration::from_secs(5);
-
-/// Gives the log of the database behind `connection`, at `location`, room for
-/// a write: when it holds [`LOG_RESTART_FRAMES`] or more since it last
-/// restarted, restarts it ([`checkpoint`]), waiting up to
-/// [`LOG_RESTART_WAIT`] for the reads that hold it.
-///
-/// The frames are counted from the size of the log file, whose frames are
-/// `frame_bytes` each behind a 32-byte header, at no cost to a write: the file
-/// only shrinks when the log restarts, so it counts at least what the log
-/// holds.
-///
-/// # Errors
-///
-/// When the log can't be restarted in time, naming what holds it: writing on
-/// would carry it toward what turso can index, past which every read of the
-/// file fails.
-#[cfg(native_cache)]
-fn make_log_room(
-    connection: &sql::Connection,
-    location: &str,
-    frame_bytes: u64,
-) -> Result<(), String> {
-    let frames = log_frames(location, frame_bytes);
-    if sql::INDEXED_LOG_FRAMES.is_none() || frames < LOG_RESTART_FRAMES {
-        return Ok(());
-    }
-
-    let started = std::time::Instant::now();
-    let held = loop {
-        let held = match connection.checkpoint() {
-            Ok(true) => return Ok(()),
-            Ok(false) | Err(SqlError::Busy(_)) => None,
-            Err(err) => Some(err.to_string()),
-        };
-        if started.elapsed() >= LOG_RESTART_WAIT {
-            break held;
-        }
-        std::thread::sleep(core::time::Duration::from_millis(50));
-    };
-    let cause = held.unwrap_or_else(|| {
-        "a read held open on it, by another connection of this process or by another process, \
-         keeps it from restarting"
-            .to_string()
-    });
-    Err(format!(
-        "the log of {location} holds {frames} frames since it last restarted, and it could not \
-         be restarted within {LOG_RESTART_WAIT:?}: {cause}. The write was refused, since \
-         writing on would carry the log toward the 262,144 frames the engine indexes between \
-         processes, past which every read of the file fails. It succeeds once that read ends; \
-         with no process using the file, moving its directory aside starts it afresh"
-    ))
-}
-
-/// The frames the log of the database at `location` holds since it last
-/// restarted, or more, counted from the size of its file.
-#[cfg(native_cache)]
-fn log_frames(location: &str, frame_bytes: u64) -> u64 {
-    let bytes = std::fs::metadata(format!("{location}-wal")).map_or(0, |metadata| metadata.len());
-    bytes.saturating_sub(32) / frame_bytes
-}
-
-/// The bytes one frame of the log takes: a page of the database behind
-/// `connection` and the frame's 24-byte header.
-fn frame_bytes(connection: &sql::Connection) -> Result<u64, SqlError> {
-    // A row that doesn't decode leaves the default page size.
-    let mut page_size = 4096;
-    connection.pragma("page_size", &mut |row| {
-        page_size = row.integer(0).unwrap_or(page_size);
-    })?;
-    Ok(page_size as u64 + 24)
 }
 
 /// The two header bytes that say which journal mode wrote the file, and the
@@ -1327,58 +1077,42 @@ const JOURNAL_MODE_BYTES: core::ops::Range<u64> = 18..20;
 #[cfg(native_cache)]
 const LEGACY_JOURNAL: [u8; 2] = [1, 1];
 
-/// Checkpoints the database behind `connection`, closes the connection and
-/// marks the file at `path` a rollback-journal file, so that it stands on its
-/// own and opens from a directory nobody may write.
+/// Switches the database behind `connection` to a rollback journal, which
+/// folds its log into the file and removes it, then closes the connection, so
+/// that the file at `path` stands on its own and opens from a directory
+/// nobody may write.
 ///
-/// The connection is taken so that it is closed before the header is
-/// rewritten; nothing else in the process may hold the file open, or it writes
-/// the WAL header back.
+/// A file in WAL mode keeps saying so in its header after its last
+/// connection closes, and `SQLite` then insists on building the `-shm` that
+/// WAL recovery needs beside it: in a directory it may not write, the open
+/// fails with "attempt to write a readonly database", which is exactly where
+/// a shipped bundle lives.
+///
+/// The connection is taken so that it is closed here; nothing else in the
+/// process may hold the file open, or the journal mode can't change.
 ///
 /// # Errors
 ///
-/// When the checkpoint does not complete, or the header can't be written.
+/// When the journal mode does not change.
 #[cfg(native_cache)]
 pub(crate) fn make_standalone(
     connection: sql::Connection,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    if !connection.checkpoint().map_err(error)? {
+    let mut mode = String::new();
+    connection
+        .pragma("journal_mode = DELETE", &mut |row| {
+            mode = row.text(0).unwrap_or_default();
+        })
+        .map_err(error)?;
+    if !mode.eq_ignore_ascii_case("delete") {
         return Err(format!(
-            "the WAL checkpoint of {} did not complete",
+            "{} stayed in journal mode {mode:?}; another connection may hold it",
             path.display()
         ));
     }
     drop(connection);
-    mark_rollback_journal(path).map_err(|err| err.to_string())
-}
-
-/// Marks a checkpointed database as a rollback-journal file, so that a reader
-/// which cannot write beside it can still open it.
-///
-/// Turso is WAL-only: `PRAGMA journal_mode = DELETE` reports success and
-/// changes nothing, so a file just checkpointed still carries a WAL header,
-/// and `SQLite` keeps one too until its last connection closes.
-/// `SQLite` takes that header at its word and insists on building the `-shm`
-/// that WAL recovery needs — in a directory it may not write, the open fails
-/// with "attempt to write a readonly database", which is exactly where a
-/// shipped bundle lives.
-///
-/// After [`sql::Connection::checkpoint`] has folded and truncated the WAL, the file holds a
-/// complete database and no WAL frames, so these two bytes are the only thing
-/// distinguishing it from one a rollback-journal writer produced. Both
-/// engines read the result: Turso ignores the field and opens its own WAL as
-/// usual, and `SQLite` stops asking for a sidecar.
-///
-/// Call it on a checkpointed file with no connection open to it.
-#[cfg(native_cache)]
-fn mark_rollback_journal(path: &std::path::Path) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.seek(SeekFrom::Start(JOURNAL_MODE_BYTES.start))?;
-    file.write_all(&LEGACY_JOURNAL)?;
-    file.sync_all()
+    Ok(())
 }
 
 /// How long a statement waits on a lock another process holds before it
@@ -1453,8 +1187,6 @@ enum StorageFault {
 
 /// The cause of a [`StorageFault`], named for what fixes it.
 enum FaultCause {
-    /// The log outgrew the engine's shared frame index, so every read is refused as locked.
-    IndexOverflowed,
     /// Another connection held the file past the busy timeout.
     Locked,
     /// The file is not a database, or is damaged.
@@ -1470,14 +1202,9 @@ enum FaultCause {
 }
 
 impl StorageFault {
-    fn cause(&self, location: &str) -> FaultCause {
+    fn cause(&self) -> FaultCause {
         match self {
-            Self::Refused(SqlError::Busy(_)) if index_overflowed(location) => {
-                FaultCause::IndexOverflowed
-            }
-            Self::Refused(SqlError::Busy(_) | SqlError::HeldByAnotherProcess(_)) => {
-                FaultCause::Locked
-            }
+            Self::Refused(SqlError::Busy(_)) => FaultCause::Locked,
             Self::Refused(SqlError::Corrupt(_) | SqlError::NotADatabase(_)) => FaultCause::Damaged,
             Self::Refused(SqlError::Full(_) | SqlError::Io(_)) => FaultCause::Disk,
             Self::Refused(SqlError::ReadOnly(_)) => FaultCause::ReadOnly,
@@ -1495,13 +1222,7 @@ impl StorageFault {
         let directory = std::path::Path::new(location)
             .parent()
             .map_or_else(|| location.to_string(), |dir| dir.display().to_string());
-        match self.cause(location) {
-            FaultCause::IndexOverflowed => format!(
-                "{said}: the log of {location} holds more frames than the engine's shared index of \
-                 262,144, so every read of it is refused. Once no process uses it, the next \
-                 open restarts the log; until then, moving {directory} aside with no process \
-                 using it starts afresh"
-            ),
+        match self.cause() {
             FaultCause::Locked => format!(
                 "{said}: another connection to {location}, of this process or another, held it \
                  past the {BUSY_TIMEOUT:?} busy timeout. It succeeds once that one finishes; if \
@@ -1523,30 +1244,6 @@ impl StorageFault {
             ),
             FaultCause::Other => format!("{said} ({location})"),
         }
-    }
-}
-
-/// Whether the shared frame index of `location`'s log has overflowed: its flag in the
-/// `-tshm` header, which only Turso keeps. Read from the file, since Turso reports it only as
-/// a lock.
-fn index_overflowed(location: &str) -> bool {
-    #[cfg(native_cache)]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        const OVERFLOWED_AT: u64 = 44;
-
-        let mut flag = [0u8; 1];
-        std::fs::File::open(format!("{location}-tshm"))
-            .and_then(|mut file| {
-                file.seek(SeekFrom::Start(OVERFLOWED_AT))?;
-                file.read_exact(&mut flag)
-            })
-            .is_ok_and(|()| flag != [0])
-    }
-    #[cfg(not(native_cache))]
-    {
-        let _ = location;
-        false
     }
 }
 
@@ -1809,7 +1506,7 @@ mod tests {
     }
 
     /// A standalone file is still an environment: opened writable it takes
-    /// writes, and the first one puts it back in WAL mode.
+    /// writes, and opening it so puts it back in WAL mode.
     #[test_log::test]
     #[cfg_attr(miri, ignore)]
     fn a_standalone_file_reopens_writable() {
@@ -1922,12 +1619,6 @@ mod tests {
         );
     }
 
-    /// [`log_frames`](super::log_frames) of the database at `path`, at the
-    /// default page size every test database has.
-    pub(super) fn log_frames(path: &std::path::Path) -> u64 {
-        super::log_frames(path.to_str().unwrap(), 4096 + 24)
-    }
-
     /// `database` filled with `megabytes` of 64 KiB values in `namespace`.
     pub(super) fn fill(database: &Database, namespace: &str, megabytes: usize) {
         let value = Bytes::from_bytes_vec(vec![7u8; 64 * 1024]);
@@ -1941,9 +1632,8 @@ mod tests {
         assert_eq!(summary.failed, 0, "{summary:?}");
     }
 
-    /// A replacement leaves the log it filled restarted: the copy writes
-    /// about two frames a page, which turso folds into the file but never
-    /// restarts on its own once this connection is gone.
+    /// A replacement leaves the log it filled truncated, rather than at the
+    /// size the copy grew it to.
     #[test_log::test]
     #[cfg_attr(miri, ignore)]
     fn a_replacement_leaves_its_log_restarted() {
@@ -1955,115 +1645,14 @@ mod tests {
         let target = Database::open_at(&path, Access::ReadWrite).unwrap();
         target.replace_with(Some(&source)).unwrap();
 
-        assert_eq!(log_frames(&path), 0);
+        let mut log = std::ffi::OsString::from(&path);
+        log.push("-wal");
+        assert_eq!(std::fs::metadata(&log).map_or(0, |log| log.len()), 0);
         assert_eq!(target.summary().unwrap()[0].entries, 40 * 16);
     }
 
-    /// The frames the log of the database at `path` holds since it last
-    /// restarted, as turso's index between processes counts them: the
-    /// `max_frame` of its `-tshm` header, 0 before there is one.
-    #[cfg(turso_engine)]
-    pub(super) fn indexed_frames(path: &std::path::Path) -> u64 {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let mut tshm = std::ffi::OsString::from(path);
-        tshm.push("-tshm");
-        let mut header = [0u8; 8];
-        let read = std::fs::File::open(&tshm).and_then(|mut file| {
-            file.seek(SeekFrom::Start(56))?;
-            file.read_exact(&mut header)
-        });
-        read.map_or(0, |()| u64::from_le_bytes(header))
-    }
-
-    /// A replacement copies in batches, so the log never holds more than a
-    /// few of them: in one write, 256 MiB would be about 131,000 frames, half
-    /// of what turso indexes, and a Flash-Next environment past all of it.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    #[cfg(turso_engine)]
-    fn a_replacement_keeps_its_log_short_while_it_copies() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = Database::open_at(&dir.path().join("saved.db"), Access::ReadWrite).unwrap();
-        fill(&source, "kernels", 256);
-
-        let path = dir.path().join("building.db");
-        let target = Database::open_at(&path, Access::ReadWrite).unwrap();
-        let copying = std::sync::atomic::AtomicBool::new(true);
-        let most = std::thread::scope(|scope| {
-            let sampler = scope.spawn(|| {
-                let mut most = 0;
-                while copying.load(std::sync::atomic::Ordering::Relaxed) {
-                    most = most.max(indexed_frames(&path));
-                    std::thread::sleep(core::time::Duration::from_millis(2));
-                }
-                most
-            });
-            target.replace_with(Some(&source)).unwrap();
-            copying.store(false, std::sync::atomic::Ordering::Relaxed);
-            sampler.join().unwrap()
-        });
-
-        assert!(most > 0, "the sampler saw the copy");
-        assert!(
-            most <= 2 * (COPY_BATCH_BYTES as u64 / 4096) + 1_000,
-            "the log held {most} frames at once"
-        );
-        assert_eq!(target.summary().unwrap()[0].entries, 256 * 16);
-    }
-
-    /// A long log that a read held open keeps from restarting refuses a
-    /// write, saying what holds it, rather than growing on toward what turso
-    /// indexes; once the read ends, the write restarts the log and lands.
-    ///
-    /// The read is begun on frames not yet folded into the file: a write of
-    /// 1 MiB, short of the 1,000 frames after which turso folds a commit in.
-    /// A read begun once every frame is folded in reads the file, and holds
-    /// nothing.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    #[cfg(turso_engine)]
-    fn a_held_read_keeps_a_long_log_from_growing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("building.db");
-        let writer = Database::open_at(&path, Access::ReadWrite).unwrap();
-        fill(&writer, "kernels", 1);
-
-        let reader = Database::open_at(&path, Access::ReadWrite).unwrap();
-        reader.with_connection(|connection| {
-            connection.execute("BEGIN", &[]).unwrap();
-            connection
-                .query("SELECT count(*) FROM entries", &[], &mut |_| {
-                    Ok::<_, SqlError>(())
-                })
-                .unwrap();
-        });
-        // 128 MiB more: about 65,000 frames, more than a write may start on.
-        fill(&writer, "programs", 128);
-        assert!(log_frames(&path) >= LOG_RESTART_FRAMES);
-
-        let started = std::time::Instant::now();
-        let refused = writer.insert("kernels", b"late", b"1", Origin::Local);
-        let waited = started.elapsed();
-        match refused {
-            Insertion::Failed(reason) => {
-                assert!(reason.contains("a read held open on it"), "{reason}");
-                assert!(reason.contains("building.db"), "{reason}");
-            }
-            other => panic!("the write landed while the read held the log: {other:?}"),
-        }
-        assert!(waited >= LOG_RESTART_WAIT, "refused after {waited:?}");
-
-        reader.with_connection(|connection| connection.execute("COMMIT", &[]).unwrap());
-        assert_eq!(
-            writer.insert("kernels", b"late", b"1", Origin::Local),
-            Insertion::Stored
-        );
-        assert!(log_frames(&path) < 1_000, "{} frames", log_frames(&path));
-    }
-
     /// A write another connection's lock keeps out fails naming the file, the lock and what to
-    /// do, rather than turso's bare "database is locked".
+    /// do, rather than the engine's bare "database is locked".
     #[test]
     fn a_locked_write_names_the_file_the_cause_and_the_fix() {
         let dir = tempfile::tempdir().unwrap();
@@ -2086,25 +1675,6 @@ mod tests {
         holder.with_connection(|connection| connection.execute("ROLLBACK", &[]).unwrap());
     }
 
-    /// A lock turso reports over a log whose shared index overflowed is told as the overflow it
-    /// is.
-    #[test]
-    fn a_lock_over_an_overflowed_index_is_told_as_the_overflow() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = dir.path().join("building.db").to_str().unwrap().to_string();
-        let locked = StorageFault::Refused(SqlError::Busy("database is locked".into()));
-        assert!(matches!(locked.cause(&location), FaultCause::Locked));
-
-        let mut header = vec![0u8; 128];
-        header[44] = 1;
-        std::fs::write(format!("{location}-tshm"), header).unwrap();
-        assert!(matches!(
-            locked.cause(&location),
-            FaultCause::IndexOverflowed
-        ));
-        assert!(locked.explain(&location).contains("262,144"));
-    }
-
     /// A panic inside the engine becomes the call's failure, with its message.
     #[test]
     fn a_panic_inside_the_storage_is_a_failure() {
@@ -2116,116 +1686,5 @@ mod tests {
         );
         assert!(explained.contains(&panicked), "{explained}");
         assert!(explained.contains("/cache/building.db"), "{explained}");
-    }
-
-    /// Where [`grow_a_log_until_killed`] writes, when a test runs it as a
-    /// child process.
-    #[cfg(turso_engine)]
-    const GROW_LOG_AT: &str = "CUBECL_TEST_GROW_LOG_AT";
-
-    /// The child process of
-    /// [`a_log_a_killed_writer_left_past_the_index_reopens`]: holds a read on
-    /// frames not folded in yet, so the log can neither restart nor be folded
-    /// in, and commits 32 MiB at a time until it is killed, printing the
-    /// frames the log holds after each commit. Does nothing unless the test
-    /// runs it.
-    #[test]
-    #[ignore = "a child process of a_log_a_killed_writer_left_past_the_index_reopens"]
-    #[cfg(turso_engine)]
-    fn grow_a_log_until_killed() {
-        let Some(location) = std::env::var_os(GROW_LOG_AT) else {
-            return;
-        };
-        let location = location.into_string().unwrap();
-        let database = block_on(sql::Database::open(&location, Opening::Shared)).unwrap();
-        migrate(&database).unwrap();
-        let writer = connect(&database).unwrap();
-        let reader = connect(&database).unwrap();
-        let value = vec![7u8; 64 * 1024];
-        let seen = [
-            "seen".into(),
-            b"\0".as_slice().into(),
-            (&value).into(),
-            0.into(),
-        ];
-        writer.execute(INSERT, &seen).unwrap();
-        reader.execute("BEGIN", &[]).unwrap();
-        reader
-            .query("SELECT count(*) FROM entries", &[], &mut |_| {
-                Ok::<_, SqlError>(())
-            })
-            .unwrap();
-
-        let page = frame_bytes(&writer).unwrap();
-        // Once the log is past the index every statement fails as busy: the
-        // writer keeps trying, so that only the kill ends it.
-        let mut batch = 0u32;
-        loop {
-            let committed = (|| {
-                let transaction = Transaction::new(&writer, write_transaction())?;
-                for index in 0..512u32 {
-                    let key = [batch.to_le_bytes(), index.to_le_bytes()].concat();
-                    let params = ["kernels".into(), (&key).into(), (&value).into(), 0.into()];
-                    transaction.execute(INSERT, &params)?;
-                }
-                transaction.commit()
-            })();
-            std::println!(
-                "frames {} {committed:?}",
-                super::log_frames(&location, page)
-            );
-            batch += 1;
-        }
-    }
-
-    /// A writer killed with its log past the 262,144 frames turso indexes
-    /// between processes, which a long read kept from restarting, leaves a
-    /// file every read of which fails as `database is locked`: the next open
-    /// folds the log in and reads within seconds.
-    #[test_log::test]
-    #[ignore = "writes past the frame index turso holds, about 2 GB over minutes"]
-    #[cfg(all(unix, turso_engine))]
-    fn a_log_a_killed_writer_left_past_the_index_reopens() {
-        use std::io::BufRead;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("building.db");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "persistence::database::tests::grow_a_log_until_killed",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(GROW_LOG_AT, &path)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        for line in lines {
-            let line = line.unwrap();
-            let frames: Option<u64> = line
-                .strip_prefix("frames ")
-                .and_then(|rest| rest.split(' ').next()?.parse().ok());
-            // Past the index, a write fails, so the log stops just beyond it.
-            if frames.is_some_and(|frames| frames > 262_144) {
-                break;
-            }
-        }
-        // SIGKILL: no unwinding, no close, no checkpoint.
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(log_frames(&path) > 262_144, "{} frames", log_frames(&path));
-
-        let started = std::time::Instant::now();
-        let database = Database::open_at(&path, Access::ReadWrite).unwrap();
-        assert!(database.get("seen", &[0u8]).is_some(), "the file reads");
-        assert!(
-            started.elapsed() < core::time::Duration::from_secs(120),
-            "read after {:?}",
-            started.elapsed()
-        );
-        assert!(log_frames(&path) < 1_000, "{} frames", log_frames(&path));
     }
 }

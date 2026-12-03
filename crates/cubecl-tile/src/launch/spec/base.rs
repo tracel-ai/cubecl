@@ -1,37 +1,46 @@
 //! The comptime half of an operand.
 
+use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
+use super::edges::Edges;
+use crate::Delivery;
 use crate::{
-    Boundary, BoundaryPolicy, Dimension, Field, Packing, Paging, Projection, Space, Storage,
+    Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
 };
-use crate::{Delivery, Issuer};
 
-/// The comptime half of an operand: its dimension mapping, edge checks, packing, storage and
-/// delivery.
+/// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
+/// how its values sit in words, how its buffer is stored and who moves it into a stage.
+///
+/// # Assumptions
+///
+/// Every builder assumes the spec it returns is one a launch can serve: every edge it checks
+/// reads through its delivery, its masked edges read one value, packed values read no monoid's
+/// identity past their edge, and its delivery moves a tensor's lines, not a tensor map's box.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TileSpec {
     /// How this operand's dimensions address its buffer's physical ones.
-    pub projection: Projection,
+    projection: Projection,
     /// Out-of-bounds handling per coordinate dimension; `None` or an empty list is unchecked.
-    pub boundaries: SmallVec<[Option<Boundary>; Space::MAX_RANK]>,
+    boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
     /// The launch's units per cube, `0` when unknown.
-    pub units: usize,
+    units: usize,
     /// How this operand's values sit in its binding.
-    pub(crate) packing: Packing,
+    packing: Packing,
     /// What this operand's storage tiles are to the windows it is read through.
-    pub storage: Storage,
+    storage: Storage,
     /// How the buffer is stored: its stated storage tiles, finest first, as its
     /// [`StoragePartitioning`](crate::StoragePartitioning) reads back. Empty for a plain buffer.
     /// What a load of it covers is the kernel's to pick
-    /// ([`VectorTile::new`](crate::VectorTile::new)).
-    pub stored_tiles: Vec<(Dimension, usize)>,
+    /// ([`VectorTile::new`](crate::VectorTile::new)). Read in order from the finest tile, and
+    /// stated whole.
+    stored_tiles: Vec<(Dimension, usize)>,
     /// Who moves this operand into a stage ([`delivery`](Self::delivery)).
-    pub delivery: Delivery,
+    delivery: Delivery,
     /// The dimensions a page table resolves where the buffer is a pool of pages read as sequences
     /// ([`TileTensorLaunch::indexed`](crate::TileTensorLaunch::indexed)); `None` for a buffer read
     /// where it lies.
-    pub paging: Option<Paging>,
+    paging: Option<Paging>,
 }
 
 impl TileSpec {
@@ -59,51 +68,56 @@ impl TileSpec {
         self.projection.dimensions()
     }
 
-    /// This spec with one boundary mode per coordinate dimension; panics on any other count.
-    pub fn boundaries(mut self, boundaries: &[Option<Boundary>]) -> Self {
-        let coord_rank = self.projection.coordinate_rank();
-        assert!(
-            boundaries.len() == coord_rank,
-            "TileSpec::boundaries: {} modes stated but the operand has {coord_rank} coordinate \
-             dimensions",
-            boundaries.len()
-        );
-        self.boundaries = match boundaries.iter().any(Option::is_some) {
-            true => SmallVec::from_slice(boundaries),
-            false => SmallVec::new(),
-        };
-        self
+    /// This spec with one boundary mode per coordinate dimension.
+    ///
+    /// # Assumptions
+    ///
+    /// `boundaries` holds one mode per coordinate dimension of the operand.
+    ///
+    /// # Panics
+    ///
+    /// Where `boundaries` holds another count, its delivery fills an identity edge with zero, its
+    /// masked edges read different values, or its values are packed and an edge reads an
+    /// identity.
+    pub fn boundaries(self, boundaries: &[Option<Boundary>]) -> Self {
+        self.with_modes(boundaries).checked("TileSpec::boundaries")
     }
 
-    /// This spec checked as `policy` says.
+    /// This spec checked as `policy` says; a spec has no launch to say which dimensions some
+    /// extent could overhang, so every policy but `Unchecked` checks every one.
+    ///
+    /// # Panics
+    ///
+    /// Where `policy` checks an identity edge its delivery fills with zero, or its values are
+    /// packed and `policy` checks an identity edge.
     pub fn boundary(self, policy: BoundaryPolicy) -> Self {
-        let coord_rank = self.projection.coordinate_rank();
-        match policy {
-            BoundaryPolicy::Unchecked => self.boundaries(&vec![None; coord_rank]),
-            // A spec has no launch to say which dimensions some extent could overhang: every one.
-            BoundaryPolicy::Every(boundary)
-            | BoundaryPolicy::AnyExtent(boundary)
-            | BoundaryPolicy::Overhanging(boundary) => {
-                self.boundaries(&vec![Some(boundary); coord_rank])
-            }
-        }
+        let modes = policy_modes(&self, policy);
+        self.boundaries(&modes)
     }
 
     /// This spec with its binding holding `u32` words of `field`-wide values.
+    ///
+    /// # Panics
+    ///
+    /// Where an edge of the spec reads a monoid's identity.
     pub fn packed(mut self, field: impl Into<Field>) -> Self {
         self.packing = Packing::Packed {
             field: field.into(),
         };
-        self
+        self.checked("TileSpec::packed")
     }
 
     /// This spec with its binding holding `u32` words of `field`-wide values, each word read
     /// whole: block scales as a block-scaled instruction takes them.
+    ///
+    /// # Panics
+    ///
+    /// Where an edge of the spec reads a monoid's identity.
     pub fn words(mut self, field: impl Into<Field>) -> Self {
         self.packing = Packing::Words {
             field: field.into(),
         };
-        self
+        self.checked("TileSpec::words")
     }
 
     /// This spec with its stages moved by `delivery`: each unit its own lines, landed when the fill
@@ -111,19 +125,220 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// [`Tma`](Delivery::Tma), which moves a tensor map rather than a tensor.
+    /// For [`Tma`](Delivery::Tma), which moves a tensor map rather than a tensor, or a delivery
+    /// that fills an identity edge of the spec with zero.
     pub fn delivery(mut self, delivery: Delivery) -> Self {
-        assert!(
-            delivery.issuer() == Issuer::Unit,
-            "TileSpec::delivery: a tensor's lines are moved by its units; {delivery:?} moves a \
-             tensor map's box"
-        );
         self.delivery = delivery;
+        self.checked("TileSpec::delivery")
+    }
+
+    /// This spec over a buffer stored as `tiles`, finest first, as its
+    /// [`StoragePartitioning`](crate::StoragePartitioning) reads back.
+    pub fn stored(mut self, tiles: &[(Dimension, usize)]) -> Self {
+        self.stored_tiles = tiles.to_vec();
         self
     }
 
-    /// Whether this operand has bounds checking enabled.
+    /// This spec with its windows reading its storage tiles as `storage` says, rather than as a
+    /// launch derives it from the binding.
+    pub fn with_storage(mut self, storage: Storage) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    /// This spec for a launch of `count` units per cube.
+    pub fn cube_units(mut self, count: usize) -> Self {
+        self.units = count;
+        self
+    }
+
+    /// Whether any of this operand's edges is checked.
     pub fn is_checked(&self) -> bool {
         self.boundaries.iter().any(Option::is_some)
+    }
+
+    /// How this operand's dimensions address its buffer's physical ones.
+    pub fn projection(&self) -> &Projection {
+        &self.projection
+    }
+
+    /// What this operand's storage tiles are to the windows it is read through.
+    pub fn storage(&self) -> Storage {
+        self.storage
+    }
+}
+
+impl TileSpec {
+    /// Out-of-bounds handling per coordinate dimension; empty where the operand is unchecked.
+    pub(crate) fn boundary_modes(&self) -> &[Option<Boundary>] {
+        &self.boundaries
+    }
+
+    /// The buffer's stated storage tiles, finest first; empty for a plain buffer.
+    pub(crate) fn stored_tiles(&self) -> &[(Dimension, usize)] {
+        &self.stored_tiles
+    }
+
+    /// Who moves this operand into a stage.
+    pub(crate) fn delivered_by(&self) -> Delivery {
+        self.delivery
+    }
+
+    /// The dimensions a page table resolves where the buffer is a pool of pages.
+    pub(crate) fn paging(&self) -> Option<&Paging> {
+        self.paging.as_ref()
+    }
+
+    /// Whether a launch can serve this spec: its edges read by its delivery, its packing and its
+    /// storage tiles.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::IdentityEdgePastDelivery`] where its delivery fills an identity edge with zero,
+    /// [`Decline::IdentityEdgeOfPackedValues`] where packed values read an identity edge,
+    /// [`Decline::MixedEdgeFills`] where its masking modes are of two different monoids,
+    /// [`Decline::CheckedInsideStorageTile`] where a checked operand is read inside its storage
+    /// tile, and [`Decline::TensorMovedAsTensorMap`] where its delivery moves a tensor map.
+    pub(crate) fn servable(&self) -> Result<(), Decline> {
+        self.edges().servability()
+    }
+
+    /// The facts that decide how a launch reads this spec's edges.
+    pub(crate) fn edges(&self) -> Edges<'_> {
+        Edges {
+            modes: &self.boundaries,
+            packing: self.packing,
+            storage: self.storage,
+            delivery: self.delivery,
+        }
+    }
+
+    /// The spec a launch derives for an operand, its servability unchecked.
+    pub(crate) fn derived(
+        projection: Projection,
+        boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
+        units: usize,
+        packing: Packing,
+        storage: Storage,
+        stored_tiles: Vec<(Dimension, usize)>,
+        delivery: Delivery,
+    ) -> Self {
+        TileSpec {
+            projection,
+            boundaries,
+            units,
+            packing,
+            storage,
+            stored_tiles,
+            delivery,
+            paging: None,
+        }
+    }
+
+    /// How this operand's values sit in its binding.
+    pub(crate) fn packing(&self) -> Packing {
+        self.packing
+    }
+
+    /// The launch's units per cube, `0` when unknown.
+    pub(crate) fn units(&self) -> usize {
+        self.units
+    }
+
+    pub(crate) fn packing_mut(&mut self) -> &mut Packing {
+        &mut self.packing
+    }
+
+    pub(crate) fn boundary_modes_mut(&mut self) -> &mut SmallVec<[Option<Boundary>; MAX_RANK]> {
+        &mut self.boundaries
+    }
+
+    pub(crate) fn paging_mut(&mut self) -> &mut Option<Paging> {
+        &mut self.paging
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_tiles_mut(&mut self) -> &mut Vec<(Dimension, usize)> {
+        &mut self.stored_tiles
+    }
+
+    /// This spec with one boundary mode per coordinate dimension, its servability unchecked.
+    pub(crate) fn with_modes(mut self, boundaries: &[Option<Boundary>]) -> Self {
+        let coord_rank = self.projection.coordinate_rank();
+        assert!(
+            boundaries.len() == coord_rank,
+            "TileSpec::boundaries: {} modes stated but the operand has {coord_rank} coordinate \
+             dimensions",
+            boundaries.len()
+        );
+        self.boundaries = if boundaries.iter().any(Option::is_some) {
+            SmallVec::from_slice(boundaries)
+        } else {
+            SmallVec::new()
+        };
+        self
+    }
+
+    /// This spec, where a launch can serve it.
+    fn checked(self, site: &str) -> Self {
+        if let Err(why) = self.servable() {
+            panic!("{site}: {why}");
+        }
+        self
+    }
+}
+
+/// The modes `policy` gives every coordinate dimension of `spec`.
+fn policy_modes(spec: &TileSpec, policy: BoundaryPolicy) -> Vec<Option<Boundary>> {
+    let mode = match policy {
+        BoundaryPolicy::Unchecked => None,
+        BoundaryPolicy::Every(boundary)
+        | BoundaryPolicy::AnyExtent(boundary)
+        | BoundaryPolicy::Overhanging(boundary) => Some(boundary),
+    };
+    vec![mode; spec.projection.coordinate_rank()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Monoid;
+
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+
+    const MAX_EDGE: [Option<Boundary>; 2] = [None, Some(Boundary::Identity(Monoid::Max))];
+
+    /// The builders refuse what a launch could not serve, whatever order they are called in.
+    #[test]
+    #[should_panic(expected = "TileSpec::boundaries")]
+    fn the_builders_refuse_an_unservable_spec() {
+        let _ = TileSpec::direct(&[M, K])
+            .delivery(Delivery::AsyncPerUnit)
+            .boundaries(&MAX_EDGE);
+    }
+
+    /// The list is shaped over coordinate dimensions, and the builder is where a hand-built spec
+    /// learns that, rather than the kernel as it expands.
+    #[test]
+    #[should_panic(expected = "2 coordinate dimensions")]
+    fn boundaries_name_every_coordinate_dimension() {
+        let _ = TileSpec::direct(&[M, K]).boundaries(&[None]);
+    }
+
+    /// A tensor map's delivery moves no tensor.
+    #[test]
+    #[should_panic(expected = "TileSpec::delivery")]
+    fn a_tensor_spec_is_not_moved_as_a_tensor_map() {
+        let _ = TileSpec::direct(&[M, K]).delivery(Delivery::Tma);
+    }
+
+    /// The edges that are servable are kept, and an all-unchecked statement stores none.
+    #[test]
+    fn servable_edges_are_kept() {
+        let spec = TileSpec::direct(&[M, K]).boundaries(&MAX_EDGE);
+        assert_eq!(spec.boundary_modes(), &MAX_EDGE);
+        let unchecked = TileSpec::direct(&[M, K]).boundaries(&[None, None]);
+        assert!(unchecked.boundary_modes().is_empty());
     }
 }

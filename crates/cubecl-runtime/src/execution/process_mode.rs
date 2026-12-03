@@ -20,9 +20,9 @@ pub enum ProcessMode {
     ///   the top is taken from the next one.
     /// - A tunable set with no group states no priority, so all of it is queued.
     CompileOnly,
-    /// Launches compile their kernels and are discarded. A tune measures its
-    /// candidates for real, compiling at their turn those a `CompileOnly` pass
-    /// left out.
+    /// Launches compile their kernels and are discarded, unless a tune gathers
+    /// them to compile together. A tune measures its candidates for real,
+    /// compiling at their turn those a `CompileOnly` pass left out.
     CompileAndAutotune,
 }
 
@@ -39,6 +39,11 @@ impl ProcessMode {
             Self::Execute => StreamMode::Execute,
             Self::CompileOnly | Self::CompileAndAutotune => StreamMode::Discard,
         }
+    }
+
+    /// Whether launches are discarded under this mode, unless a stream's override runs them.
+    pub fn discards_launches(self) -> bool {
+        self.stream_mode() == StreamMode::Discard
     }
 }
 

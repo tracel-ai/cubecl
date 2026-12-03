@@ -6,7 +6,7 @@ use thiserror::Error;
 
 /// What the probes measure, as opposed to which release ran them. Bump it when
 /// a probe changes what it reports.
-pub const PROBE_VERSION: u32 = 4;
+pub const PROBE_VERSION: u32 = 6;
 
 /// Bytes one buffer of a [`ThroughputMode::Memory`] probe moves per pass at its
 /// default working set. The probe's buffer is a multiple of this, and both are
@@ -79,6 +79,17 @@ pub enum ThroughputMode {
     Memory(MemorySpec),
     /// Launch overhead measurement.
     Launch,
+    /// Reads of a window of `bytes`, by every unit of a grid that fills the device, again and
+    /// again: the bandwidth a kernel reads at what it or another cube read before, from
+    /// whichever level of the cache holds a working set that size. Counted in `f32`s read.
+    CacheRead {
+        /// The window the probe reads, the size of the working set read again.
+        bytes: u64,
+    },
+    /// Reads of shared memory by every unit of a grid that fills the device, each cube reading
+    /// an array it filled: the bandwidth a kernel reads what its cube staged at. Counted in `f32`s
+    /// read.
+    SharedRead,
 }
 
 /// What a memory mode asks of a probe.
@@ -103,7 +114,11 @@ impl ThroughputMode {
     pub const fn memory_probe(&self) -> Option<MemorySpec> {
         match self {
             Self::Memory(spec) => Some(*spec),
-            Self::ComputeDirect { .. } | Self::ComputeCmma { .. } | Self::Launch => None,
+            Self::ComputeDirect { .. }
+            | Self::ComputeCmma { .. }
+            | Self::Launch
+            | Self::CacheRead { .. }
+            | Self::SharedRead => None,
         }
     }
 }
@@ -148,7 +163,10 @@ impl ThroughputKey {
             ThroughputMode::ComputeDirect { dtype } => dtype,
             ThroughputMode::ComputeCmma { dtype, .. } => dtype,
             // For memory and launch throughput, we use a default element type (F32).
-            ThroughputMode::Memory(_) | ThroughputMode::Launch => ElemType::Float(FloatKind::F32),
+            ThroughputMode::Memory(_)
+            | ThroughputMode::Launch
+            | ThroughputMode::CacheRead { .. }
+            | ThroughputMode::SharedRead => ElemType::Float(FloatKind::F32),
         }
     }
 }
@@ -342,6 +360,9 @@ impl ThroughputValue {
             }
             ThroughputMode::Memory(_) => format_rate(self.bytes_per_s(key), "bytes"),
             ThroughputMode::Launch => format_per_launch(self.duration_per_op()),
+            ThroughputMode::CacheRead { .. } | ThroughputMode::SharedRead => {
+                format_rate(self.bytes_per_s(key), "bytes")
+            }
         }
     }
 }

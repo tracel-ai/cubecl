@@ -4,7 +4,7 @@ use cubecl::prelude::*;
 
 /// One of the launch grid's three axes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum CubeAxis {
+pub enum CubeAxis {
     X,
     Y,
     Z,
@@ -13,7 +13,7 @@ pub(crate) enum CubeAxis {
 #[cube]
 impl CubeAxis {
     /// This cube's position on grid axis `cube_axis`.
-    pub(crate) fn position(#[comptime] cube_axis: CubeAxis) -> usize {
+    pub fn position(#[comptime] cube_axis: CubeAxis) -> usize {
         let cube_pos = match cube_axis {
             CubeAxis::X => CUBE_POS_X,
             CubeAxis::Y => CUBE_POS_Y,

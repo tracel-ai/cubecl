@@ -35,7 +35,7 @@ const LINE: usize = 4;
 /// another cannot land on the right answer.
 const ROUTES: [u32; TOKENS] = [2, 0, 2, 1];
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `x[m, k]`.
 fn activations(depth: usize) -> Vec<f32> {
@@ -165,7 +165,7 @@ fn routed_staged_matmul_kernel(
         let e = routes[tok.coord(M)] as usize;
         let experts = tok.over(&expert).routed(EXPERT, e);
 
-        let mut stages = Stages::smem_single(&experts, &w, StageStorage::Strided, 1usize, None);
+        let mut stages = Stages::smem_single(&experts, &w, StageStorage::STRIDED, 1usize, None);
         stages.pipelined(experts, |slot, slab| {
             let mut o = out
                 .at(slab)

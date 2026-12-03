@@ -127,7 +127,7 @@ impl ServedDestination for AttendingServed {
         let acc = out.register_accumulator::<f32>(
             &self.bias.at(owner),
             &self.v.at(owner),
-            comptime!(SoftwareMatmul::new(self.cells)),
+            comptime!(SoftwareMatmul::with_register_budget(self.cells)),
             Semiring::SumProd,
         );
         Attention {
@@ -208,7 +208,7 @@ fn attend(causal: bool) {
             ),
         ),
         launcher.partitioning_arg(),
-        SoftwareMatmul::new(rows * block),
+        SoftwareMatmul::with_register_budget(rows * block),
     );
     let out = HostData::from_tensor_handle(&client, out, HostDataType::F32);
     check(
