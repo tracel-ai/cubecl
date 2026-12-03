@@ -6,9 +6,11 @@ use crate::server::{LaunchError, ProfileError, ServerError};
 
 /// Why a candidate has no measurement.
 ///
-/// [`Unknown`](Self::Unknown) is the kind a tune that measured nothing falls back on first, and a
-/// [`LaunchFailed`](Self::LaunchFailed) refused for spilling registers the one it falls back on next: outside a
-/// race that refuses spills, the kernel loads and runs. Every other kind says the candidate did not
+/// A [`LaunchFailed`](Self::LaunchFailed) refused for spilling registers is measured again, in a
+/// race that loads the kernel with its spills, when a tune measured nothing. Where that measures
+/// nothing either, [`Unknown`](Self::Unknown) is the kind the tune falls back on first, and a
+/// refusal for spilling the one it falls back on next: outside a race that refuses spills, the
+/// kernel loads and runs. Every other kind says the candidate did not
 /// run, or runs wrong, so deciding it would fail the call it is decided for.
 #[derive(Clone, Display)]
 #[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]

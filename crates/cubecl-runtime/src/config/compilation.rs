@@ -78,10 +78,13 @@ pub struct CompilationConfig {
     /// launches of an autotune race that holds its device to itself
     /// ([`TuneDeviceAccess::Exclusive`](crate::tune::TuneDeviceAccess::Exclusive)). A race then
     /// drops a candidate that spills, while every other launch of the kernel loads it, a tune
-    /// nested in a candidate included. When a race measured no candidate and none ran with only
-    /// its timing failed, the first candidate in plan order refused for spilling wins unmeasured,
-    /// and runs with its spills. On by default. Set by
-    /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
+    /// nested in a candidate included. A candidate that does not spill wins whenever one measures.
+    /// When a race measured no candidate, the candidates it refused for spilling race again in a
+    /// race that shares its device, which loads them with their spills, and the fastest of them
+    /// wins measured, its tune stored like any other. Only where that race measures none either
+    /// does a candidate win unmeasured: the first in plan order that ran with only its timing
+    /// failed, else the first refused for spilling, which runs with its spills. On by default. Set
+    /// by `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
     ///
     /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its
     /// tunes apart: a tune an earlier build stored with spills accepted, a spilling winner
@@ -91,7 +94,8 @@ pub struct CompilationConfig {
 }
 
 /// Races refuse spilling candidates unless told otherwise: their launches are the only ones a
-/// refusal can fail, and a race falls back on a refused candidate when it has nothing else.
+/// refusal can fail, and a race measures the refused candidates with their spills when it has
+/// nothing else.
 fn refuse_register_spills_in_races_by_default() -> bool {
     true
 }

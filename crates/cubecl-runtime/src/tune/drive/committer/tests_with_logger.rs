@@ -139,6 +139,58 @@ mod commit {
         ));
     }
 
+    fn refused_at(index: usize) -> ResolvedBench {
+        ResolvedBench {
+            index,
+            step: None,
+            result: AutotuneResult::from_error(AutotuneError::Launch(
+                crate::server::LaunchError::CompilationError(
+                    crate::compiler::CompilationError::RegisterSpill {
+                        kernel: alloc::format!("k{index}"),
+                        report: crate::compiler::SpillReport {
+                            spill_store_bytes: 4,
+                            scratch_bytes: 64,
+                        },
+                    },
+                ),
+            )),
+        }
+    }
+
+    #[test]
+    fn a_spilling_candidate_measured_in_the_spilling_round_wins_measured() {
+        let tracker = tracker();
+        let mut committer = committer(&tracker);
+        committer.record_bench(refused_at(0));
+        committer.record_bench(refused_at(1));
+        committer.record_bench(measured_at(1, 10));
+
+        assert!(matches!(
+            committer.commit(Vec::new(), None),
+            TuneAnswer::Hit { winner_index: 1 }
+        ));
+    }
+
+    #[test]
+    fn a_spilling_round_that_measured_nothing_decides_the_first_refused() {
+        let tracker = tracker();
+        let mut committer = committer(&tracker);
+        committer.record_bench(refused_at(0));
+        committer.record_bench(refused_at(1));
+        let round = committer
+            .spilling_round()
+            .expect("a race whose every candidate was refused should have a spilling round");
+        round
+            .indices()
+            .map(refused_at)
+            .for_each(|bench| committer.record_bench(bench));
+
+        assert!(matches!(
+            committer.commit(Vec::new(), None),
+            TuneAnswer::Hit { winner_index: 0 }
+        ));
+    }
+
     #[test]
     fn with_no_strategy_winner_the_best_score_wins() {
         let tracker = tracker();

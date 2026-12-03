@@ -100,7 +100,9 @@ impl<'t, 'i, K: AutotuneKey, F: TuneInputs, Out: AutotuneOutput> TuneDriver<'t, 
 where
     <F as TuneInputs>::At<'i>: Clone + Send,
 {
-    /// Round robin the candidates, eliminating them as the evidence allows. Native only: the
+    /// Round robin the candidates, eliminating them as the evidence allows, then the candidates
+    /// refused for spilling registers again where none measured ([`Self::spilling_round`]),
+    /// their races sharing the device. Native only: the
     /// driver has to resolve samples between rounds, which it cannot do on the browser event loop.
     #[cfg(not(target_family = "wasm"))]
     fn drive_adaptive(mut self, client: &Client) -> TuneAnswer {
@@ -115,13 +117,23 @@ where
             self.evictor.take(),
             self.stage_enterer.take(),
         );
-        let outcome = scheduler.schedule_plan(
+        let sampler = CandidateSampler::new(client, self.access);
+        let mut outcome = scheduler.schedule_plan(
             &mut self.plan,
             &self.autotunables,
             &self.test_inputs,
-            CandidateSampler::new(client, self.access),
+            sampler,
             self.committer.results_mut(),
         );
+        if let Some(spilling) = self.spilling_round(client) {
+            outcome = outcome.followed_by(scheduler.schedule_alone(
+                spilling,
+                &self.autotunables,
+                &self.test_inputs,
+                sampler.sharing_races(),
+                self.committer.results_mut(),
+            ));
+        }
         core::mem::drop(scheduler);
 
         for (name, duration) in outcome.steps {
@@ -137,19 +149,54 @@ where
     }
 
     /// Benchmark every candidate with a fixed sample count, batch by batch until one measures a
-    /// candidate, resolving each batch's samples before the next.
+    /// candidate, resolving each batch's samples before the next, then the candidates refused for
+    /// spilling registers again where none did.
     #[cfg(not(target_family = "wasm"))]
     fn drive_fixed(mut self, client: &Client) -> TuneAnswer {
         let sampler = CandidateSampler::new(client, self.access);
         loop {
             let batch = self.plan.plan_next();
             if batch.is_empty() {
-                return self.exhausted(client);
+                return self.bench_spilling(client, sampler);
             }
             if self.bench_batch(&batch, sampler) {
                 return self.committer.commit(Vec::new(), None);
             }
         }
+    }
+
+    /// End a tune whose every batch ran without a candidate measured: benchmark its
+    /// [spilling round](Self::spilling_round) with its races sharing the device, and commit what
+    /// it measured, or end it [exhausted](Self::exhausted) where it has none or it measured
+    /// nothing.
+    #[cfg(not(target_family = "wasm"))]
+    fn bench_spilling(mut self, client: &Client, sampler: CandidateSampler<'_>) -> TuneAnswer {
+        let Some(spilling) = self.spilling_round(client) else {
+            return self.exhausted(client);
+        };
+        match self.bench_batch(&spilling, sampler.sharing_races()) {
+            true => self.committer.commit(Vec::new(), None),
+            false => self.exhausted(client),
+        }
+    }
+
+    /// The candidates a tune that measured nothing races again sharing its device, warned of:
+    /// those its races refused for spilling registers ([`TuneCommitter::spilling_round`]).
+    /// `None` where a candidate measured, none was refused, spills are
+    /// [refused to every launch](crate::config::compilation::CompilationConfig::refuse_register_spills),
+    /// so a shared race refuses them too, or the device is lost.
+    #[cfg(not(target_family = "wasm"))]
+    fn spilling_round(&self, client: &Client) -> Option<Batch> {
+        let spilling = self.committer.spilling_round()?;
+        if crate::config::CubeClRuntimeConfig::get()
+            .compilation
+            .refuse_register_spills
+            || check_device_lost(client).is_some()
+        {
+            return None;
+        }
+        self.committer.warn_spilling_round(&spilling);
+        Some(spilling)
     }
 
     /// Benchmark every candidate with a fixed sample count, on wasm, where nothing can be awaited

@@ -80,6 +80,18 @@ pub struct PlanOutcome {
     pub exhausted: bool,
 }
 
+impl PlanOutcome {
+    /// The outcome of a walk followed by the `later` one: both walks' steps, in order, and how the
+    /// later one ended.
+    pub fn followed_by(mut self, later: PlanOutcome) -> PlanOutcome {
+        self.steps.extend(later.steps);
+        PlanOutcome {
+            steps: self.steps,
+            ..later
+        }
+    }
+}
+
 /// How a [`Scheduler`] measures.
 #[derive(Debug, Clone)]
 pub struct ScheduleOptions {
@@ -175,12 +187,8 @@ impl<'i> Scheduler<'i> {
                 };
             }
 
-            let outcome = self.schedule_batch(batch, autotunables, inputs.clone(), sampler);
-            for (index, result) in outcome.results {
-                *results
-                    .get_mut(index)
-                    .expect("an index should be one of the set's candidates") = result;
-            }
+            let outcome =
+                self.schedule_recorded(batch, autotunables, inputs.clone(), sampler, results);
             steps.extend(outcome.steps);
 
             if outcome.any_success {
@@ -198,9 +206,60 @@ impl<'i> Scheduler<'i> {
                 (!outcome.unmeasured.is_empty()).then(|| Batch::unconditional(outcome.unmeasured));
         }
     }
+
+    /// Measure `batch` alone, outside any plan, on `sampler`'s device, each of its candidates'
+    /// results written in `results` by tunable index over what they held.
+    ///
+    /// # Assumptions
+    ///
+    /// - `batch` names no group's patience, so it measures every candidate it holds.
+    /// - `results` holds a result per candidate of `autotunables`.
+    pub fn schedule_alone<'a, F, Out>(
+        &mut self,
+        batch: Batch,
+        autotunables: &[&TuneFn<F, Out>],
+        inputs: &<F as TuneInputs>::At<'a>,
+        sampler: CandidateSampler<'_>,
+        results: &mut [AutotuneResult],
+    ) -> PlanOutcome
+    where
+        F: TuneInputs,
+        Out: AutotuneOutput,
+        <F as TuneInputs>::At<'a>: Clone + Send,
+    {
+        let outcome = self.schedule_recorded(batch, autotunables, inputs.clone(), sampler, results);
+        PlanOutcome {
+            steps: outcome.steps,
+            short_circuit: outcome.short_circuit,
+            winner: outcome.winner,
+            exhausted: !outcome.any_success,
+        }
+    }
 }
 
 impl<'i> Scheduler<'i> {
+    /// [`schedule_batch`](Self::schedule_batch), each candidate's result moved into `results` by
+    /// tunable index.
+    fn schedule_recorded<'a, F: TuneInputs, Out: AutotuneOutput>(
+        &mut self,
+        batch: Batch,
+        autotunables: &[&TuneFn<F, Out>],
+        inputs: <F as TuneInputs>::At<'a>,
+        sampler: CandidateSampler<'_>,
+        results: &mut [AutotuneResult],
+    ) -> BatchOutcome
+    where
+        <F as TuneInputs>::At<'a>: Clone + Send,
+    {
+        let mut outcome = self.schedule_batch(batch, autotunables, inputs, sampler);
+        for (index, result) in outcome.results.drain(..) {
+            *results
+                .get_mut(index)
+                .expect("an index should be one of the set's candidates") = result;
+        }
+        outcome
+    }
+
     /// Benchmark one batch of candidates, blocking until the batch is decided.
     ///
     /// Under [`TuneDeviceAccess::Exclusive`](crate::tune::TuneDeviceAccess::Exclusive), takes
@@ -1086,6 +1145,34 @@ mod tests {
             RoundEnd::after_elimination(&[candidate(0, [20])]),
             RoundEnd::Continue
         );
+    }
+
+    fn walked(name: &str, winner: Option<usize>) -> PlanOutcome {
+        PlanOutcome {
+            steps: vec![(name.to_string(), Duration::from_micros(1))],
+            short_circuit: None,
+            winner,
+            exhausted: winner.is_none(),
+        }
+    }
+
+    #[test]
+    fn a_walk_followed_by_another_keeps_both_walks_steps_in_order() {
+        let outcome = walked("first", None).followed_by(walked("second", Some(1)));
+
+        let names: Vec<&str> = outcome
+            .steps
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_walk_followed_by_another_ends_as_the_later_one() {
+        let outcome = walked("first", None).followed_by(walked("second", Some(1)));
+
+        assert_eq!((outcome.winner, outcome.exhausted), (Some(1), false));
     }
 
     #[test]

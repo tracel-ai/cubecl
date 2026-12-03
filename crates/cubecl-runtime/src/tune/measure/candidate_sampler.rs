@@ -4,7 +4,7 @@ use cubecl_common::profile::ProfileDuration;
 use cubecl_environment::sync::{AtomicBool, Ordering};
 
 use crate::client::{Client, ProfileWindow, Profiler, WindowStart};
-use crate::execution::{StreamMode, StreamModeOverride, hold_for_races};
+use crate::execution::{StreamMode, StreamModeOverride, hold_for_races, share_races};
 use crate::server::{ProfileError, ServerError};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
 use crate::tune::measure::tune_fn::TuneFn;
@@ -27,11 +27,30 @@ pub struct MeasuringStage {
 pub struct CandidateSampler<'c> {
     client: &'c Client,
     access: TuneDeviceAccess,
+    /// Whether the races of an exclusive hold are issued as shared
+    /// [races](crate::execution::LaunchPurpose::Race), which no server refuses a kernel for
+    /// spilling registers.
+    shares_races: bool,
 }
 
 impl<'c> CandidateSampler<'c> {
     pub fn new(client: &'c Client, access: TuneDeviceAccess) -> Self {
-        Self { client, access }
+        Self {
+            client,
+            access,
+            shares_races: false,
+        }
+    }
+
+    /// The same sampler, its races issued as shared [races](crate::execution::LaunchPurpose::Race)
+    /// even while it holds the device to itself: a kernel that spills registers loads and is
+    /// measured, as the work would load it.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn sharing_races(self) -> Self {
+        Self {
+            shares_races: true,
+            ..self
+        }
     }
 
     /// The client of the device the candidates run on.
@@ -185,16 +204,21 @@ impl CandidateSampler<'_> {
     /// [`hold`](Self::hold) under exclusive access: a hold that fails once `task` started is
     /// `task`'s own panic, raised again. The races `task` runs are
     /// [exclusive](crate::execution::LaunchPurpose::ExclusiveRace): no other launch loads a kernel
-    /// while the device is held, so the server may refuse theirs for spilling registers.
+    /// while the device is held, so the server may refuse theirs for spilling registers. Those of
+    /// a sampler [sharing its races](Self::sharing_races) are shared races, which it never refuses.
     fn hold_exclusively<'t, R: Send + 'static>(
         &self,
         task: impl FnOnce() -> R + Send + 't,
     ) -> Result<R, ServerError> {
         let started = AtomicBool::new(false);
         let running = &started;
+        let shares_races = self.shares_races;
         let held = self.client.exclusive(move || {
             running.store(true, Ordering::Relaxed);
-            hold_for_races(task)
+            match shares_races {
+                true => share_races(task),
+                false => hold_for_races(task),
+            }
         });
         assert!(
             held.is_ok() || !started.load(Ordering::Relaxed),

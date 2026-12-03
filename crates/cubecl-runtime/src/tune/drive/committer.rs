@@ -15,6 +15,8 @@ use crate::tune::drive::settler::TuneSettler;
 use crate::tune::log::tune_logger::TuneLogger;
 use crate::tune::measure::outcome::best_scored;
 use crate::tune::measure::sample_time::sample_time;
+#[cfg(not(target_family = "wasm"))]
+use crate::tune::plan::batch::Batch;
 use crate::tune::{AutotuneError, AutotuneKey, AutotuneOutcome, AutotuneResult};
 
 /// One candidate of a fixed-count batch, launched.
@@ -130,6 +132,26 @@ impl<K: AutotuneKey> TuneCommitter<K> {
         self.logger.log_short_circuit(name);
     }
 
+    /// The batch of the second round of a tune whose races measured no candidate: every candidate
+    /// they refused for spilling registers ([`spilling_candidates`]), in plan order, to be raced
+    /// again sharing their device so that they load with their spills. `None` when a candidate
+    /// measured or none was refused.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn spilling_round(&self) -> Option<Batch> {
+        spilling_candidates(&self.results, &self.plan_order).map(Batch::unconditional)
+    }
+
+    /// Warn that every candidate of the tune spilled registers or failed, and that the
+    /// `spilling` ones are measured with their spills: once per key, as its one tune runs it.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn warn_spilling_round(&self, spilling: &Batch) {
+        let indices: Vec<usize> = spilling.indices().collect();
+        log::warn!(
+            "Autotune measured no candidate for key {:?}: every candidate spilled registers, refused by its race, or failed. Measuring the candidates that spill, {indices:?}, with their spills.",
+            self.key
+        );
+    }
+
     /// [`TuneSettler::stop_on_lost_card`], logging the `lost` device's fault.
     #[cfg(not(target_family = "wasm"))]
     pub fn stop_on_lost_card(self, service: ServiceId, lost: ServerError) -> TuneAnswer {
@@ -223,8 +245,33 @@ pub fn record_bench(logger: &mut TuneLogger, results: &mut [AutotuneResult], ben
         .expect("a bench should be one of the set's candidates") = bench.result;
 }
 
+/// The candidates of `results` a race refused for spilling registers, in `plan_order`, where
+/// none of `results` measured and one was refused: those a tune measures again in a race that
+/// loads them with their spills, so a tune whose every candidate spills is still decided on its
+/// measurements. `None` otherwise: a candidate that measured always wins over one that spills.
+#[cfg(not(target_family = "wasm"))]
+pub fn spilling_candidates(results: &[AutotuneResult], plan_order: &[usize]) -> Option<Vec<usize>> {
+    if results.iter().any(|result| result.outcome.is_ok()) {
+        return None;
+    }
+    let refused: Vec<usize> = plan_order
+        .iter()
+        .copied()
+        .filter(|index| {
+            results
+                .get(*index)
+                .is_some_and(AutotuneResult::refused_for_spilling)
+        })
+        .collect();
+    (!refused.is_empty()).then_some(refused)
+}
+
 /// The candidate a tune that measured nothing decides, the first in `plan_order` of: those that
 /// executed but could not be measured, then those a race refused for spilling registers.
+///
+/// A tune measures the candidates its races refused for spilling a second time, in a race that
+/// loads them with their spills ([`spilling_candidates`]), before it falls back here: a refused
+/// candidate is decided unmeasured only where that second race measured none of them either.
 ///
 /// A timing failure — a profiling hiccup, timestamp query sets on a busy stream — leaves a usable
 /// kernel: deciding it unmeasured beats panicking the device thread, since a dead tune poisons
@@ -262,7 +309,7 @@ pub fn unmeasured_winner<K: core::fmt::Debug>(
         )
     });
     log::warn!(
-        "Autotune measured no candidate for key {key:?}, its race refusing every one that spills registers; deciding candidate {index} unmeasured, to run with its spills.\n - results: {results:?}"
+        "Autotune measured no candidate for key {key:?}, not even those its race refused for spilling registers; deciding candidate {index} unmeasured, to run with its spills.\n - results: {results:?}"
     );
     index
 }
@@ -433,6 +480,44 @@ mod tests {
             unmeasured_winner(&"key", &[failed(unknown()), failed(unknown())], &[1, 0]),
             1
         );
+    }
+
+    /// A result of the candidate at `index` that measured.
+    fn measured(index: usize) -> AutotuneResult {
+        AutotuneResult::from_outcome(AutotuneOutcome::new(
+            alloc::format!("k{index}"),
+            index,
+            BenchmarkComputations::new(&BenchmarkDurations::from_durations(
+                cubecl_common::profile::TimingMethod::System,
+                alloc::vec![Duration::from_micros(10)],
+            )),
+        ))
+    }
+
+    #[test]
+    fn a_race_that_measured_nothing_measures_its_spilling_candidates_in_plan_order() {
+        let rejected = failed(AutotuneError::Rejected {
+            name: "rejects".into(),
+            reason: "not this shape".into(),
+        });
+        let results = [failed(refused()), rejected, failed(refused())];
+
+        assert_eq!(
+            spilling_candidates(&results, &[2, 1, 0]),
+            Some(alloc::vec![2, 0])
+        );
+    }
+
+    #[test]
+    fn a_race_where_a_candidate_measured_runs_no_spilling_round() {
+        let results = [failed(refused()), measured(1)];
+
+        assert_eq!(spilling_candidates(&results, &[0, 1]), None);
+    }
+
+    #[test]
+    fn a_race_that_refused_nothing_for_spilling_runs_no_spilling_round() {
+        assert_eq!(spilling_candidates(&[failed(unknown())], &[0]), None);
     }
 
     /// A sample of `micros` timed by the system clock.

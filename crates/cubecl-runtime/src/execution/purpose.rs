@@ -113,7 +113,6 @@ pub fn hold_for_races<R>(task: impl FnOnce() -> R) -> R {
 /// Runs `task`, whose races judge their kernels as the work would load them
 /// even while a race's sampler holds the device: the races it runs on this
 /// thread issue their launches as shared [races](LaunchPurpose::Race).
-#[cfg(any(test, feature = "autotune-checks"))]
 pub fn share_races<R>(task: impl FnOnce() -> R) -> R {
     with_value(holding::replace, false, task)
 }
