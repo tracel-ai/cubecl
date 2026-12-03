@@ -235,7 +235,8 @@ const BYTE_SIGNS: u32 = 0x8080_8080;
 /// that emulates it prefers [`e2m1_words_to_f16_placed`](fn@e2m1_words_to_f16_placed).
 #[cube(harness(cfg(feature = "export_tests")))]
 pub fn e2m1_words_to_f16_consecutive<W: Size, V: Size>(words: Vector<u32, W>) -> Vector<f16, V> {
-    let size!(P) = comptime!(V::value() / 2);
+    let lanes = V::value();
+    let size!(P) = comptime!(lanes / 2);
     let zero = 0u32.runtime();
     let mut pairs = Vector::<u32, P>::empty();
     #[unroll]
