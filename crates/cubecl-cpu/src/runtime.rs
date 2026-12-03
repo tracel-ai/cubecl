@@ -7,7 +7,7 @@ use cubecl_core::{
     ir::{
         AddressType, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
         IntKind, MemoryDeviceProperties, TargetProperties, Type, UIntKind, VectorSize,
-        features::{AtomicUsage, Features, TypeUsage},
+        features::{AtomicUsage, EmulatedInstruction, Features, TypeUsage},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides},
@@ -249,6 +249,8 @@ impl DeviceService for CpuServer {
         // Past one register, a wider vector still amortizes each IO iteration's index math.
         device_props.io_width_override = Some(512);
         register_supported_types(&mut device_props);
+        // The CPU target lowers a byte permute to shifts and masks.
+        device_props.register_emulated_instruction(EmulatedInstruction::BytePermute);
         // f16 runs everywhere, but without native instructions LLVM computes it in f32 and
         // converts around each operation, so f32 is the faster choice for a caller that has one.
         if !native_f16 {
