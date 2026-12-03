@@ -128,6 +128,8 @@ impl GlobalOperand {
              may not state a packing ({:?}) on top of it",
             spec.packing()
         ));
+        let axes = geometry.shape().len();
+        buffers.assert_addend_lies_over(axes, width);
         GlobalOperand {
             backing: Backing::new_Buffers(buffers),
             geometry,

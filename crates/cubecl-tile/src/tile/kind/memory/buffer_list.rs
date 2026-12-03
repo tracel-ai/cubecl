@@ -11,8 +11,9 @@ use cubecl_std::tensor::{
 
 use crate::*;
 
-/// What a [`BufferList`] is addressed by: the buffer, then the line in it.
-type BufferCoords = (u32, Coords1d);
+/// What a [`BufferList`] is addressed by: the buffer, the line in it, then the addend's line added
+/// to it, zero where the list adds nothing.
+type BufferCoords = (u32, Coords1d, Coords1d);
 
 /// How many lines of the dimension that names its buffer ([`TileSpec::across_buffers`]) each buffer
 /// of a list holds: along the innermost dimension a line holds the values the buffers were pushed
@@ -43,6 +44,16 @@ pub struct BufferList {
     /// A Position Usage, by the buffer a coordinate names.
     buffers: Sequence<Raw<Slice>>,
     lines_per_buffer: LinesPerBuffer,
+    addend: ComptimeOption<Addend>,
+}
+
+/// What a list adds to each cell stored into it ([`BufferList::adding`]).
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+struct Addend {
+    values: Raw<Slice>,
+    /// The values one step along each axis moves, as [`RuntimeGeometry`] counts them.
+    strides: Coords<u32>,
 }
 
 #[cube]
@@ -52,6 +63,49 @@ impl BufferList {
         BufferList {
             buffers: Sequence::<Raw<Slice>>::new(),
             lines_per_buffer,
+            addend: ComptimeOption::new_None(),
+        }
+    }
+
+    /// This list, storing each cell plus `addend`'s cell at its coordinates, added in the output's
+    /// element: a sum held in a wider one is cast first.
+    ///
+    /// # Assumptions
+    ///
+    /// - The list adds nothing yet.
+    /// - `addend` holds the output's element in lines of the buffers' width `W`, and shares no
+    ///   memory with them.
+    /// - `geometry` has the output's axes, one cell per cell of the output. The innermost steps by
+    ///   one cell, every other by a multiple of `W`, so a stored line is one line of `addend`.
+    ///
+    /// # Guarantees
+    ///
+    /// Under a checked spec ([`TileSpec::boundary`]), a cell past the output's edge reads nothing of
+    /// `addend`.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the list already adds. Where it is served, where `addend` has
+    /// another line width or another count of axes than the buffers.
+    pub fn adding<T: Numeric, W: Size>(
+        self,
+        addend: &[Vector<T, W>],
+        geometry: RuntimeGeometry,
+    ) -> BufferList {
+        comptime!(assert!(
+            self.addend.is_none(),
+            "BufferList::adding: the list already adds a tensor"
+        ));
+        let addend = Addend {
+            values: Raw::<Slice>::of::<T>(unsafe {
+                addend.downcast_unchecked::<T>().as_boxed_unchecked()
+            }),
+            strides: geometry.strides().clone(),
+        };
+        BufferList {
+            buffers: self.buffers,
+            lines_per_buffer: self.lines_per_buffer,
+            addend: ComptimeOption::new_Some(addend),
         }
     }
 
@@ -97,11 +151,96 @@ impl BufferList {
         layout: BufferLayout,
     ) -> ViewMut<'_, Vector<T, W>, CoordsDyn> {
         let lines_per_buffer = self.lines_per_buffer.clone();
+        let addend = self.addend_layout::<W>(&layout);
         let layout = BufferListLayout {
             layout,
             lines_per_buffer,
+            addend,
         };
         ViewMut::new::<&mut BufferList, BufferCoords>(self, layout)
+    }
+
+    /// Check that the addend lies over `axes` axes in lines of `width` values.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where it does not.
+    pub(crate) fn assert_addend_lies_over(
+        &self,
+        #[comptime] axes: usize,
+        #[comptime] width: usize,
+    ) {
+        #[comptime]
+        match &self.addend {
+            ComptimeOption::Some(addend) => addend.assert_lies_over(axes, width),
+            ComptimeOption::None => {}
+        }
+    }
+
+    /// Where the addend keeps each of the `W`-wide lines `layout` lays out.
+    fn addend_layout<W: Size>(&self, layout: &BufferLayout) -> ComptimeOption<BufferLayout> {
+        #[comptime]
+        match &self.addend {
+            ComptimeOption::Some(addend) => {
+                ComptimeOption::new_Some(addend.layout_of_lines::<W>(layout))
+            }
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
+    }
+}
+
+#[cube]
+impl Addend {
+    /// As [`BufferList::assert_addend_lies_over`].
+    fn assert_lies_over(&self, #[comptime] axes: usize, #[comptime] width: usize) {
+        let own_axes = self.strides.len();
+        let own_width = self.values.line_width();
+        comptime!(assert!(
+            own_axes == axes && own_width == width,
+            "BufferList::adding: an addend of {own_axes} axes in lines of {own_width} values under \
+             buffers of {axes} axes in lines of {width}"
+        ));
+    }
+
+    /// `layout`, of lines of `W` cells, over this addend's strides.
+    fn layout_of_lines<W: Size>(&self, layout: &BufferLayout) -> BufferLayout {
+        let width = W::value();
+        let innermost = comptime!(layout.projection.physical_rank() - 1);
+        let mut strides = Coords::<u32>::new();
+        #[unroll]
+        for axis in 0..innermost {
+            let values = self.strides.at(axis);
+            strides.push(values.divided_by(comptime!(width as u32).runtime()));
+        }
+        strides.push(1u32);
+        BufferLayout {
+            physical_shape: layout.physical_shape.clone(),
+            physical_strides: strides,
+            projection: comptime!(layout.projection.clone()),
+            rows: comptime!(layout.rows),
+            order: comptime!(layout.order),
+            paging: ComptimeOption::new_None(),
+        }
+    }
+
+    /// Line `index`, `W` values wide.
+    fn line<T: Numeric, W: Size>(&self, index: usize) -> Vector<T, W> {
+        let values = self.values.at::<T>();
+        values.as_vectorized().with_vector_size::<W>()[index]
+    }
+}
+
+/// `line` plus line `index` of what `list` adds.
+#[cube]
+fn plus_addend<T: Numeric, W: Size>(
+    list: &BufferList,
+    line: Vector<T, W>,
+    index: usize,
+) -> Vector<T, W> {
+    #[comptime]
+    match &list.addend {
+        ComptimeOption::Some(addend) => line + addend.line::<T, W>(index),
+        ComptimeOption::None => line,
     }
 }
 
@@ -112,13 +251,27 @@ fn store_line<E: Numeric, W: Size>(buffer: &mut Box<[E]>, index: usize, value: V
     lines[index] = value;
 }
 
-/// A [`BufferLayout`] that also names the buffer a coordinate lies in. Its `lines_per_buffer`
-/// is the list's, copied as the view is made because the view borrows the list for writing.
+/// A [`BufferLayout`] that also names the buffer a coordinate lies in and what is added there. Its
+/// `lines_per_buffer` is the list's, copied as the view is made because the view borrows the list
+/// for writing.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 struct BufferListLayout {
     layout: BufferLayout,
     lines_per_buffer: LinesPerBuffer,
+    addend: ComptimeOption<BufferLayout>,
+}
+
+#[cube]
+impl BufferListLayout {
+    /// The addend's line at `pos`.
+    fn addend_line(&self, pos: &CoordsDyn) -> usize {
+        #[comptime]
+        match &self.addend {
+            ComptimeOption::Some(layout) => layout.to_source_pos(pos.clone()),
+            ComptimeOption::None => 0usize,
+        }
+    }
 }
 
 #[cube]
@@ -128,7 +281,8 @@ impl Layout for BufferListLayout {
 
     fn to_source_pos(&self, pos: Self::Coordinates) -> Self::SourceCoordinates {
         let buffer = self.layout.buffer_of(&pos, self.lines_per_buffer.count);
-        (buffer, self.layout.to_source_pos(pos))
+        let addend_line = self.addend_line(&pos);
+        (buffer, self.layout.to_source_pos(pos), addend_line)
     }
 
     fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (Self::SourceCoordinates, bool) {
@@ -245,7 +399,8 @@ impl<T: Numeric, W: Size> ViewOperationsMutExpand<Vector<T, W>, BufferCoords> fo
         pos: <BufferCoords as CubeType>::ExpandType,
         value: <Vector<T, W> as CubeType>::ExpandType,
     ) {
-        let (buffer, index) = pos;
+        let (buffer, index, addend_line) = pos;
+        let value = plus_addend::expand::<T, W>(scope, self, value, addend_line);
         let mut buffers: Vec<RawExpand<Slice>> = self.buffers.iter_cloned().collect();
         store_switched::<T, W>(scope, &mut buffers, buffer, index, value)
     }
@@ -315,6 +470,55 @@ mod tests {
         let space = comptime!(Space::new(&[(ROW, ROWS), (COL, COLS)]));
         GlobalOperand::buffer_list::<E>(list, geometry(), space, spec)
             .tile::<E>(comptime!(Vec::new()))
+    }
+
+    /// A list of one buffer of scalars that adds a tensor in lines of `W` values, over `axes` axes.
+    #[cube]
+    fn list_that_adds<E: Numeric, W: Size>(#[comptime] axes: usize) -> BufferList {
+        let mut list = BufferList::new(LinesPerBuffer::of_count(CUBE_DIM_X));
+        push_shared::<E, Const<1>>(&mut list);
+        let addend = Shared::<[Vector<E, W>]>::new_slice(comptime!(ROWS * COLS));
+        let mut geometry = RuntimeGeometry::new();
+        #[unroll]
+        for _axis in 0..axes {
+            geometry.push(COLS as u32, 1u32);
+        }
+        list.adding::<E, W>(addend.inner_ref(), geometry)
+    }
+
+    #[cube]
+    fn adding_tile<E: Numeric, W: Size>(#[comptime] axes: usize) -> Tile {
+        let list = list_that_adds::<E, W>(axes);
+        list_tile::<E>(list, comptime!(plain().across_buffers(COL)))
+    }
+
+    #[cube]
+    fn adding_twice<E: Numeric>() -> BufferList {
+        let addend = Shared::<[Vector<E, Const<1>>]>::new_slice(comptime!(ROWS * COLS));
+        list_that_adds::<E, Const<1>>(2usize).adding::<E, Const<1>>(addend.inner_ref(), geometry())
+    }
+
+    #[test]
+    fn a_list_that_adds_is_served() {
+        adding_tile::expand::<f32, Const<1>>(&test_scope(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "already adds a tensor")]
+    fn a_list_that_adds_twice_is_refused() {
+        adding_twice::expand::<f32>(&test_scope());
+    }
+
+    #[test]
+    #[should_panic(expected = "an addend of 2 axes in lines of 4 values")]
+    fn an_addend_at_another_width_is_refused() {
+        adding_tile::expand::<f32, Const<4>>(&test_scope(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "an addend of 3 axes in lines of 1 values")]
+    fn an_addend_over_other_axes_is_refused() {
+        adding_tile::expand::<f32, Const<1>>(&test_scope(), 3);
     }
 
     /// Two buffers of lines of `W` and `V` values.
