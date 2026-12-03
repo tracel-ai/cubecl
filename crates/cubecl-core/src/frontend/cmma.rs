@@ -199,6 +199,9 @@ impl<C: CubePrimitive> MatrixView<C> {
 /// An operand of [`execute()`]: a loaded [`Matrix`] or a [`MatrixView`].
 pub trait MatrixOperandExpand<S: MatrixScope> {
     fn matrix(&self, scope: &Scope, ident: MatrixIdent, shape: MatrixShape) -> Value;
+    fn view(&self) -> Option<(Value, Value, MatrixLayout)> {
+        None
+    }
 }
 
 impl<C: CubePrimitive, S: MatrixScope> MatrixOperandExpand<S> for MatrixExpand<C, S> {
@@ -226,6 +229,9 @@ impl<C: CubePrimitive, S: MatrixScope> MatrixOperandExpand<S> for MatrixViewExpa
         );
         scope.register(&load);
         mat.elem
+    }
+    fn view(&self) -> Option<(Value, Value, MatrixLayout)> {
+        Some((self.ptr, self.stride, self.layout))
     }
 }
 
@@ -1386,7 +1392,7 @@ pub fn execute<OA: CubeType, OB: CubeType, C: CubePrimitive, D: CubePrimitive, S
 
 /// Module containing the expand function for [`execute()`].
 pub mod execute {
-    use cubecl_ir::dialect::matrix::MultiplyAccumulateOp;
+    use cubecl_ir::dialect::matrix::{MultiplyAccumulateFromOp, MultiplyAccumulateOp};
 
     use super::*;
 
@@ -1404,6 +1410,32 @@ pub mod execute {
         mat_c: &MatrixExpand<C, S>,
         mat_d: &MatrixExpand<D, S>,
     ) {
+        let in_place = S::SCOPE == types::MatrixScope::Cube
+            && scope
+                .state()
+                .device_properties
+                .as_ref()
+                .is_some_and(|props| props.features.matmul.cube_mma_in_place);
+        if in_place
+            && let (Some((lhs, lhs_stride, lhs_layout)), Some((rhs, rhs_stride, rhs_layout))) =
+                (mat_a.view(), mat_b.view())
+        {
+            assert_eq!(
+                mat_c.elem, mat_d.elem,
+                "A multiply that reads its operands in place accumulates: pass the same matrix as `mat_c` and `mat_d`"
+            );
+            scope.register(&MultiplyAccumulateFromOp::new(
+                scope.ctx_mut(),
+                lhs,
+                lhs_stride,
+                rhs,
+                rhs_stride,
+                mat_d.elem,
+                lhs_layout,
+                rhs_layout,
+            ));
+            return;
+        }
         let shape = {
             let ctx = scope.ctx();
             let ty = mat_d.elem.unwrap_ptr(ctx).deref(ctx);
