@@ -292,7 +292,7 @@ pub fn calibrate<F: Float>(
     // lanes rather than by one unit while the others wait: lanes share no word of scales there.
     let wide = comptime!(block_lines(&space, &from, &line) > UNROLLED_BLOCK_LINES);
     let team = if wide {
-        select(lanes, 1u32, block_team(shares, width, CUBE_DIM_X))
+        select(lanes, 1u32, block_team(shares, width, PLANE_DIM))
     } else {
         1u32.runtime()
     };
