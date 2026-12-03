@@ -1230,6 +1230,15 @@ impl Store {
         }
     }
 
+    /// The bytes of the shared memory a buffer backing is held in, as declared; a call holds
+    /// none.
+    pub fn declared_bytes(&self) -> comptime_type!(usize) {
+        match &self.backing {
+            Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer.declared_bytes(),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => comptime!(0usize),
+        }
+    }
+
     /// Free the shared memory a buffer backing is held in, for what is declared after it to take;
     /// a call holds none.
     pub fn free(&self) {

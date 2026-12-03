@@ -138,17 +138,10 @@ pub fn moved_by_lowering(
     ))
 }
 
-/// The bytes of shared memory `stage` takes: its cells at the width each is stored.
+/// The bytes of shared memory `stage` takes, as its buffer is declared: its cells at the width
+/// each is stored, with the padding its storage lays between rows and blocks, which the ring's
+/// slots take whole.
 #[cube]
 pub fn stage_bytes_of(stage: &Tile) -> comptime_type!(usize) {
-    let cells = comptime!(stage.placement().space.cells());
-    let packing = stage.packing();
-    let element = comptime!(stage.element());
-    comptime!({
-        let bits = match packing {
-            Packing::Packed { field } => field.size_bits(),
-            Packing::Plain | Packing::Words { .. } => element.size_bits(),
-        };
-        (cells * bits).div_ceil(8)
-    })
+    stage.mem("stage_bytes_of").store().declared_bytes()
 }
