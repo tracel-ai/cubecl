@@ -207,6 +207,52 @@ pub fn e2m1_words_to_f16_placed<W: Size, V: Size>(words: Vector<u32, W>) -> Vect
     values
 }
 
+/// Which of two words' bytes interleave them, a byte of each in turn: the first word's bytes 0
+/// and 1 with the second's in the low word, bytes 2 and 3 in the high one.
+const INTERLEAVED_LOW: u32 = 0x0501_0400;
+const INTERLEAVED_HIGH: u32 = 0x0703_0602;
+/// Which bytes put a word's byte 0, then byte 1, each above a zero byte taken from the second
+/// word: an `f16` pair whose high bytes they are.
+const SPREAD_LOW: u32 = 0x0104_0004;
+/// The same for a word's bytes 2 and 3.
+const SPREAD_HIGH: u32 = 0x0304_0204;
+/// Where a code's magnitude lands in the high byte of an `f16`, from the low nibble of a byte
+/// (one shift up) or from the high one (three down): just below the byte's sign bit, the
+/// exponent's low bits and the mantissa's first.
+const PLACED_MAGNITUDES: u32 = 0x0E0E_0E0E;
+/// The sign bit of every byte.
+const BYTE_SIGNS: u32 = 0x8080_8080;
+
+/// [`e2m1_words_to_f16_placed`](fn@e2m1_words_to_f16_placed) with each word's codes in the order
+/// they lie, rather than in pairs four codes apart: the same values in the same lanes, each
+/// [`E2M1_F16_LIFT`] short of its value, so every pair of consecutive lanes is one word of two
+/// `f16`, which a packed multiply takes whole.
+///
+/// Each word's even codes become the high bytes of their `f16` (the sign on bit 7, the magnitude
+/// on bits 1 to 3) in one word, its odd codes in another; two byte permutes interleave them, and
+/// four more set each beside a zero low byte. Every lane is placed by a permute rather than an
+/// insert of half a word, which is what a device with a byte permute instruction runs faster; one
+/// that emulates it prefers [`e2m1_words_to_f16_placed`](fn@e2m1_words_to_f16_placed).
+#[cube(harness(cfg(feature = "export_tests")))]
+pub fn e2m1_words_to_f16_consecutive<W: Size, V: Size>(words: Vector<u32, W>) -> Vector<f16, V> {
+    let size!(P) = comptime!(V::value() / 2);
+    let zero = 0u32.runtime();
+    let mut pairs = Vector::<u32, P>::empty();
+    #[unroll]
+    for w in 0..W::value() {
+        let word = words.extract(w);
+        let even = ((word << 1u32) & PLACED_MAGNITUDES) | ((word << 4u32) & BYTE_SIGNS);
+        let odd = ((word >> 3u32) & PLACED_MAGNITUDES) | (word & BYTE_SIGNS);
+        let low = byte_permute(even, odd, INTERLEAVED_LOW.runtime());
+        let high = byte_permute(even, odd, INTERLEAVED_HIGH.runtime());
+        pairs.insert(4 * w, byte_permute(low, zero, SPREAD_LOW.runtime()));
+        pairs.insert(4 * w + 1, byte_permute(low, zero, SPREAD_HIGH.runtime()));
+        pairs.insert(4 * w + 2, byte_permute(high, zero, SPREAD_LOW.runtime()));
+        pairs.insert(4 * w + 3, byte_permute(high, zero, SPREAD_HIGH.runtime()));
+    }
+    Vector::<f16, V>::reinterpret(pairs)
+}
+
 /// [`e2m1_words_to_f16`](fn@e2m1_words_to_f16) for bytes that do not fill a word, one `e2m1x2` per lane of `bytes`:
 /// the high nibble moves up to the second half of the word first, one more mask and shift a pair.
 #[cube]
