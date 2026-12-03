@@ -88,8 +88,8 @@ pub enum AddressSpace {
     Shared,
 }
 
-/// What backs a [`Memory`]'s values: an addressable buffer or an erased call.
-/// Address-shaped operations on a call are a comptime panic.
+/// What backs a [`Memory`]'s values: an addressable buffer, an erased call or a list of buffers.
+/// Address-shaped operations on a call or a list are a comptime panic.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 #[allow(dead_code)] // Built through the derived `new_*` expand constructors.
@@ -103,6 +103,23 @@ pub enum Backing {
     WriteCall(RawCall<WriteOnly>),
     /// A read-only producer that is not memory.
     ReadCall(RawCall<ReadOnly>),
+    /// A write-only destination of several buffers of one geometry, each line stored into the
+    /// buffer its coordinates name ([`TileSpec::across_buffers`]).
+    Buffers(BufferList),
+}
+
+#[cube]
+impl Backing {
+    /// Whether the values lie across a list of buffers.
+    pub fn across_buffers(&self) -> comptime_type!(bool) {
+        match self {
+            Backing::Buffers(_) => comptime!(true),
+            Backing::Buffer(_)
+            | Backing::ReadBuffer(_)
+            | Backing::WriteCall(_)
+            | Backing::ReadCall(_) => comptime!(false),
+        }
+    }
 }
 
 /// The decline of a write into a tile served from a [`TileTensor`] taken by `&`.
@@ -1167,6 +1184,7 @@ impl Store {
                 "Memory::write_view: this tile's backing is read through a call, which is \
                  read-only"
             ),
+            Backing::Buffers(buffers) => buffers.view_mut::<T, W>(layout),
         }
     }
 
@@ -1184,9 +1202,9 @@ impl Store {
             Backing::ReadCall(producer) => {
                 View::new::<&ErasedTensor<T, ReadOnly>, Coords1d>(producer.call::<T>(), layout)
             }
-            Backing::WriteCall(_) => panic!(
-                "Memory::read_view: this tile's backing is written through a call, and is never \
-                 read"
+            Backing::WriteCall(_) | Backing::Buffers(_) => panic!(
+                "Memory::read_view: this tile's backing is written through a call or a list of \
+                 buffers, and is never read"
             ),
         }
     }
@@ -1195,19 +1213,20 @@ impl Store {
     /// source's read runs its caller's code, so it runs only where it has a value to give.
     pub fn past_edge(&self) -> comptime_type!(PastEdge) {
         match &self.backing {
-            Backing::Buffer(_) | Backing::ReadBuffer(_) | Backing::WriteCall(_) => {
-                comptime!(PastEdge::Clamp)
-            }
+            Backing::Buffer(_)
+            | Backing::ReadBuffer(_)
+            | Backing::WriteCall(_)
+            | Backing::Buffers(_) => comptime!(PastEdge::Clamp),
             Backing::ReadCall(_) => comptime!(PastEdge::Skip),
         }
     }
 
     /// Whether these values sit at an address, which a slice-shaped read or write such as a
-    /// fragment's store intrinsic needs; a call has none.
+    /// fragment's store intrinsic needs; a call or a list has none.
     pub fn addressed(&self) -> comptime_type!(bool) {
         match &self.backing {
             Backing::Buffer(_) | Backing::ReadBuffer(_) => comptime!(true),
-            Backing::WriteCall(_) | Backing::ReadCall(_) => comptime!(false),
+            Backing::WriteCall(_) | Backing::ReadCall(_) | Backing::Buffers(_) => comptime!(false),
         }
     }
 
@@ -1217,9 +1236,9 @@ impl Store {
     pub fn buffer<T: Numeric>(&self) -> &Box<[T]> {
         match &self.backing {
             Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer.at::<T>(),
-            Backing::WriteCall(_) => panic!(
-                "Store::buffer: this tile's backing is written through a call, which has no \
-                 address, it can only be written through its layout"
+            Backing::WriteCall(_) | Backing::Buffers(_) => panic!(
+                "Store::buffer: this tile's backing is written through a call or a list of \
+                 buffers, which has no address, it can only be written through its layout"
             ),
             Backing::ReadCall(_) => panic!(
                 "Store::buffer: this tile's backing is read through a call, which has no \
@@ -1231,11 +1250,11 @@ impl Store {
     }
 
     /// Free the shared memory a buffer backing is held in, for what is declared after it to take;
-    /// a call holds none.
+    /// a call or a list holds none.
     pub fn free(&self) {
         match &self.backing {
             Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer.free(),
-            Backing::WriteCall(_) | Backing::ReadCall(_) => {}
+            Backing::WriteCall(_) | Backing::ReadCall(_) | Backing::Buffers(_) => {}
         }
     }
 
@@ -1245,9 +1264,9 @@ impl Store {
         match &mut self.backing {
             Backing::Buffer(buffer) => buffer.at_mut::<T>(),
             Backing::ReadBuffer(_) => panic!("{}", READ_ONLY),
-            Backing::WriteCall(_) => panic!(
-                "Store::buffer_mut: this tile's backing is written through a call, which has no \
-                 address, it can only be written through its layout"
+            Backing::WriteCall(_) | Backing::Buffers(_) => panic!(
+                "Store::buffer_mut: this tile's backing is written through a call or a list of \
+                 buffers, which has no address, it can only be written through its layout"
             ),
             Backing::ReadCall(_) => panic!(
                 "Store::buffer_mut: this tile's backing is read through a call, which is \

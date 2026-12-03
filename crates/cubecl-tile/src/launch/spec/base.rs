@@ -19,7 +19,7 @@ use crate::{
 /// identity past their edge, and its delivery moves a tensor's lines, not a tensor map's box.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TileSpec {
-    /// How this operand's dimensions address its buffer's physical ones.
+    /// How this operand's dimensions address the cells of its buffers.
     projection: Projection,
     /// Out-of-bounds handling per coordinate dimension; `None` or an empty list is unchecked.
     boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
@@ -66,6 +66,23 @@ impl TileSpec {
     /// The dimensions this operand spans, in its logical order.
     pub fn dimensions(&self) -> &[Dimension] {
         self.projection.dimensions()
+    }
+
+    /// This spec over several buffers of one shape: a cell lies at the offset it has in a single
+    /// buffer, in the buffer its coordinate on `dimension` names, each holding as many lines of
+    /// them as the list states ([`LinesPerBuffer`](crate::kind::LinesPerBuffer)).
+    ///
+    /// # Assumptions
+    ///
+    /// This spec is over one buffer, and one axis of it stores `dimension` whole: its own
+    /// coordinate, neither scaled, shifted nor split into pieces.
+    ///
+    /// # Panics
+    ///
+    /// Where an Assumption is broken.
+    pub fn across_buffers(mut self, dimension: Dimension) -> Self {
+        self.projection = self.projection.across_buffers(dimension);
+        self
     }
 
     /// This spec with one boundary mode per coordinate dimension.

@@ -6,7 +6,8 @@ use cubecl_std::tensor::{ErasedTensor, WriteOnly};
 
 use crate::*;
 
-/// A launched memory operand: a buffer, a fused sink or a fused producer, with its geometry.
+/// A launched memory operand: a buffer, a list of buffers, a fused sink or a fused producer, with
+/// its geometry.
 #[derive(CubeType)]
 pub struct GlobalOperand {
     backing: Backing,
@@ -88,6 +89,52 @@ impl GlobalOperand {
             space,
             spec,
             write,
+            coefficients: Coords::<u32>::new(),
+            offsets: Coords::<i32>::new(),
+            paging: ComptimeOption::new_None(),
+        }
+    }
+
+    /// An operand written into the buffers of `buffers`, all of the stated `geometry`: a cell goes
+    /// to the buffer `spec` names it ([`TileSpec::across_buffers`]), replaces what is there, and is
+    /// never read back. A line is as wide as the buffers were pushed ([`BufferList::push`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - The list holds at least one buffer, all pushed at one line width and all holding `T`.
+    /// - `spec` states that it lies across buffers, no packing and no storage tiles.
+    ///
+    /// # Guarantees
+    ///
+    /// A cell past the last buffer of the list is stored nowhere.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where an Assumption is broken.
+    pub fn buffer_list<T: Numeric>(
+        buffers: BufferList,
+        geometry: RuntimeGeometry,
+        #[comptime] space: Space,
+        #[comptime] spec: TileSpec,
+    ) -> GlobalOperand {
+        let width = buffers.width();
+        comptime!(assert!(
+            spec.stored_tiles().is_empty() && !spec.projection().is_tiled(),
+            "GlobalOperand::buffer_list: a list lies plain, so its spec may not state storage tiles"
+        ));
+        comptime!(assert!(
+            spec.packing().as_stored(),
+            "GlobalOperand::buffer_list: a buffer is written at the width it states, so its spec \
+             may not state a packing ({:?}) on top of it",
+            spec.packing()
+        ));
+        GlobalOperand {
+            backing: Backing::new_Buffers(buffers),
+            geometry,
+            bound_width: width,
+            space,
+            spec,
+            write: comptime!(Write::Replace),
             coefficients: Coords::<u32>::new(),
             offsets: Coords::<i32>::new(),
             paging: ComptimeOption::new_None(),
@@ -254,6 +301,32 @@ impl GlobalOperand {
     }
 }
 
+#[cfg(test)]
+#[cube]
+impl GlobalOperand {
+    /// `buffer`, bound one value a line, under the stated geometry.
+    pub(crate) fn over_buffer<T: Numeric>(
+        buffer: &mut [T],
+        geometry: RuntimeGeometry,
+        #[comptime] space: Space,
+        #[comptime] spec: TileSpec,
+    ) -> GlobalOperand {
+        GlobalOperand {
+            backing: Backing::new_Buffer(Raw::<Slice>::of::<T>(unsafe {
+                buffer.as_boxed_unchecked()
+            })),
+            geometry,
+            bound_width: 1usize,
+            space,
+            spec,
+            write: comptime!(Write::Replace),
+            coefficients: Coords::<u32>::new(),
+            offsets: Coords::<i32>::new(),
+            paging: ComptimeOption::new_None(),
+        }
+    }
+}
+
 /// `raw` as a buffer a tile may write where `writable`, else as one it only reads.
 #[cube]
 fn backing_where_writable(raw: Raw<Slice>, #[comptime] writable: bool) -> Backing {
@@ -318,6 +391,12 @@ pub fn global(operand: GlobalOperand) -> Memory {
         paging.is_some() == spec.paging().is_some(),
         "GlobalOperand: a spec stating paging is read through its table \
          (GlobalOperand::paged), and only such a spec is"
+    ));
+    let across_buffers = backing.across_buffers();
+    comptime!(assert!(
+        across_buffers == projection.buffer_dimension().is_some(),
+        "GlobalOperand: a spec across buffers (TileSpec::across_buffers) is served by \
+         GlobalOperand::buffer_list, and only such a spec is"
     ));
     // Gathered buffers have fewer physical axes than logical; storage-tiled ones have more.
     let rank = projection.physical_rank();

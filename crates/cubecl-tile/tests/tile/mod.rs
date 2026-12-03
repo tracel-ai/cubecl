@@ -3,6 +3,7 @@ mod async_copy;
 mod block_scaled;
 mod block_scaled_peak;
 mod blocked;
+mod buffers;
 mod coarse;
 mod conv;
 mod conv_dense_stage;

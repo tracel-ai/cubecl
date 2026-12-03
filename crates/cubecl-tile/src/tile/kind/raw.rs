@@ -8,6 +8,8 @@ use cubecl::define_size;
 use cubecl::frontend::{
     AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, PlaceExpand,
 };
+use cubecl::ir::interfaces::TypedExt;
+use cubecl::ir::pliron::value::Value;
 use cubecl::ir::{ElemType, ExpandValue, Scope, VectorSize};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
@@ -83,18 +85,29 @@ impl<K: RawKind> Raw<K> {
 
 #[cube]
 impl Raw<Slice> {
+    /// The values a line of the slice holds, as its binding declares them.
+    pub fn line_width(&self) -> comptime_type!(usize) {
+        intrinsic!(|scope| self.list(scope).vector_size(scope.ctx()))
+    }
+
     /// Free the shared memory this slice is a window of, which the allocation traces back to its
     /// declaration.
     pub fn free(&self) {
         intrinsic!(|scope| {
-            // The list a slice is a window of is the same whatever element the slice is named at.
-            let slice: NativeExpand<Box<[u32]>> = self.value.into();
-            let list = slice.__extract_list(scope);
+            let list = self.list(scope);
             scope.register(&cubecl::ir::dialect::general::FreeOp::new(
                 scope.ctx_mut(),
                 list,
             ));
         })
+    }
+}
+
+impl RawExpand<Slice> {
+    /// The list the slice is a window of, the same whatever element the slice is named at.
+    fn list(&self, scope: &Scope) -> Value {
+        let slice: NativeExpand<Box<[u32]>> = self.value.into();
+        slice.__extract_list(scope)
     }
 }
 

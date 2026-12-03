@@ -71,6 +71,19 @@ impl Layout for BufferLayout {
 
 #[cube]
 impl BufferLayout {
+    /// The buffer the load at the piece coordinate `pos` lies in, each holding `loads_per_buffer`
+    /// of the loads of the dimension the projection names it by.
+    pub fn buffer_of(&self, pos: &CoordsDyn, loads_per_buffer: u32) -> u32 {
+        let axis = comptime!({
+            let dimension = self
+                .projection
+                .buffer_dimension()
+                .expect("BufferLayout::buffer_of: the projection should name its buffer");
+            self.projection.carriers(dimension)[0]
+        });
+        buffer_of_load(pos[axis], loads_per_buffer)
+    }
+
     /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
     /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
     /// a coordinate stored whole the coordinate itself. What every reader holding a coordinate
@@ -390,6 +403,12 @@ impl BufferLayout {
     }
 }
 
+/// The buffer that load `load` of the dimension naming it lies in.
+#[cube(harness)]
+fn buffer_of_load(load: u32, loads_per_buffer: u32) -> u32 {
+    load.divided_by(loads_per_buffer)
+}
+
 /// The offset of the cell at the physical coordinates `physical` in a buffer of strides `strides`,
 /// one of each per physical axis: their dot product, a constant where every term is constant.
 #[cube(harness)]
@@ -451,6 +470,13 @@ mod tests {
         assert_eq!((swizzle.span_lines(0), swizzle.span_lines(1)), (4, 2));
         assert_eq!(spanned_coord::harness::<TestRuntime>(5, swizzle, 0), 2);
         assert_eq!(spanned_coord::harness::<TestRuntime>(5, swizzle, 1), 1);
+    }
+
+    #[test]
+    fn a_load_lies_in_the_buffer_that_holds_its_run() {
+        assert_eq!(buffer_of_load::harness::<TestRuntime>(1, 2), 0);
+        assert_eq!(buffer_of_load::harness::<TestRuntime>(2, 2), 1);
+        assert_eq!(buffer_of_load::harness::<TestRuntime>(5, 2), 2);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! An operand's dimensions mapped onto its buffer's physical axes.
+//! An operand's dimensions mapped onto the cells of its buffers.
 
 use crate::Addressed;
 use crate::MAX_RANK;
@@ -10,7 +10,7 @@ use crate::{
     Offset, PhysicalAxisMap, Quotient, Radix, TermStep, WalkUnits,
 };
 
-/// An operand's dimensions mapped onto its buffer's physical axes.
+/// An operand's dimensions mapped onto the cells of its buffers.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Projection {
     /// One entry per physical axis, in buffer order: a Position Usage by axis, and an Arrival
@@ -19,6 +19,9 @@ pub struct Projection {
     /// The dimensions, in tile order, the last the vectorized one: an Arrival Usage for that
     /// order, and a Keyed Usage, searched for a dimension's position.
     dimensions: SmallVec<[Dimension; MAX_RANK]>,
+    /// The dimension whose coordinate picks the buffer a cell lies in, `None` for an operand of one
+    /// buffer. It moves no offset.
+    buffer_dimension: Option<Dimension>,
 }
 
 impl Projection {
@@ -53,11 +56,13 @@ impl Projection {
     ///
     /// - `merged` names two or more of this operand's dimensions, adjacent, each once, outermost
     ///   first, and `into` names none of them.
-    /// - The operand is not storage-tiled, and its buffer's shape matches `merged`.
+    /// - The operand is not storage-tiled nor across several buffers, and its buffer's shape matches
+    ///   `merged`.
     ///
     /// # Panics
     ///
-    /// Where `merged` or `into` breaks the first Assumption, or the operand is storage-tiled.
+    /// Where `merged` or `into` breaks the first Assumption, or the operand is storage-tiled or
+    /// across several buffers.
     /// Nothing checks the buffer's shape, which the projection never sees.
     pub fn flattened(&self, into: Dimension, merged: &[(Dimension, usize)]) -> Projection {
         assert!(
@@ -80,6 +85,11 @@ impl Projection {
             self.is_invertible() || !self.is_tiled(),
             "Projection::flattened: a storage-tiled operand is not flattened; its pieces would read as \
              separate digits"
+        );
+        assert!(
+            self.buffer_dimension.is_none(),
+            "Projection::flattened: an operand across buffers is not flattened; {into:?} would not \
+             name its buffer"
         );
         // The flattened dimensions are the adjacent ones from `first`: `into` stands in their place.
         let first = positions[0];
@@ -150,6 +160,7 @@ impl Projection {
                 .copied()
                 .filter(|dimension| !omitted.contains(dimension))
                 .collect(),
+            buffer_dimension: None,
         }
     }
 
@@ -252,6 +263,29 @@ impl Projection {
         Projection::direct(&space.dimensions().collect::<Vec<_>>())
     }
 
+    /// This projection over several buffers of one shape, as
+    /// [`TileSpec::across_buffers`](crate::TileSpec::across_buffers) states them.
+    pub(crate) fn across_buffers(mut self, dimension: Dimension) -> Projection {
+        assert!(
+            self.buffer_dimension.is_none(),
+            "Projection::across_buffers: this projection already names its buffer"
+        );
+        let mut carriers = self
+            .physical
+            .iter()
+            .filter(|map| map.as_stated().addresses(dimension));
+        assert!(
+            carriers
+                .next()
+                .is_some_and(|map| map.as_stated().is_identity(dimension))
+                && carriers.next().is_none(),
+            "Projection::across_buffers: {dimension:?} should be stored whole by one axis, as its \
+             own coordinate"
+        );
+        self.buffer_dimension = Some(dimension);
+        self
+    }
+
     /// The same operand with each dimension's storage fragments merged back into one coordinate.
     pub(crate) fn untiled(&self) -> Projection {
         let carried = self.carried_groups();
@@ -259,7 +293,10 @@ impl Projection {
             .iter()
             .map(|&pa| self.physical[pa].clone().whole())
             .collect();
-        Projection::new(&self.dimensions, &physical)
+        Projection {
+            buffer_dimension: self.buffer_dimension,
+            ..Projection::new(&self.dimensions, &physical)
+        }
     }
 
     /// How many coordinates address this operand: its physical axes with tiled fragments merged.
@@ -271,6 +308,11 @@ impl Projection {
     pub(crate) fn positional(&self) -> Projection {
         let carried = self.carried_groups();
         let dimensions: Vec<Dimension> = (0..carried.len()).map(|p| Dimension(p as u8)).collect();
+        let group_of = |addressed: Addressed| {
+            carried
+                .iter()
+                .position(|&q| self.physical[q].as_stated().addressed() == addressed)
+        };
         let physical: Vec<PhysicalAxisMap> = self
             .physical
             .iter()
@@ -280,15 +322,27 @@ impl Projection {
                     Addressed::Broadcast | Addressed::ByDigit => {
                         carried.iter().position(|&q| q == pa)
                     }
-                    addressed => carried
-                        .iter()
-                        .position(|&q| self.physical[q].as_stated().addressed() == addressed),
+                    addressed => group_of(addressed),
                 }
                 .expect("the dimension should have been collected above");
                 PhysicalAxisMap::piece_of(dimensions[at], map.as_stated().piece)
             })
             .collect();
-        Projection::new(&dimensions, &physical)
+        let buffer_dimension = self.buffer_dimension.map(|dimension| {
+            let at = group_of(Addressed::By(dimension))
+                .expect("Projection::positional: an axis should store the buffer's dimension");
+            dimensions[at]
+        });
+        Projection {
+            buffer_dimension,
+            ..Projection::new(&dimensions, &physical)
+        }
+    }
+
+    /// The dimension whose coordinate picks the buffer a cell lies in; `None` for an operand of one
+    /// buffer.
+    pub(crate) fn buffer_dimension(&self) -> Option<Dimension> {
+        self.buffer_dimension
     }
 
     /// The first physical axis of each coordinate group, in buffer order.
@@ -434,6 +488,7 @@ impl Projection {
         let projection = Projection {
             physical,
             dimensions: SmallVec::from_slice(dimensions),
+            buffer_dimension: None,
         };
         projection.assert_pieces_stated_once();
         projection
@@ -1084,6 +1139,60 @@ mod tests {
     fn a_flattened_direct_operand_stores_pieces() {
         let p = Projection::direct(&[OH, OW, B]).flattened(A, &[(OH, 5), (OW, 7)]);
         assert_eq!(p, Projection::tiled(&[A, B], &[(A, 0), (A, 1), (B, 0)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "already names its buffer")]
+    fn a_projection_names_its_buffer_once() {
+        let _ = Projection::direct(&[A, B])
+            .across_buffers(B)
+            .across_buffers(A);
+    }
+
+    #[test]
+    #[should_panic(expected = "stored whole by one axis")]
+    fn a_dimension_no_axis_stores_names_no_buffer() {
+        let _ = Projection::direct(&[A, B]).across_buffers(R);
+    }
+
+    #[test]
+    #[should_panic(expected = "stored whole by one axis")]
+    fn a_scaled_dimension_names_no_buffer() {
+        let scaled = [PhysicalAxisMap::of(A), PhysicalAxisMap::affine(&[(B, 2)])];
+        let _ = Projection::new(&[A, B], &scaled).across_buffers(B);
+    }
+
+    #[test]
+    #[should_panic(expected = "stored whole by one axis")]
+    fn a_shifted_dimension_names_no_buffer() {
+        let shifted = [PhysicalAxisMap::of(A), PhysicalAxisMap::of(B).shifted(1)];
+        let _ = Projection::new(&[A, B], &shifted).across_buffers(B);
+    }
+
+    #[test]
+    #[should_panic(expected = "stored whole by one axis")]
+    fn a_dimension_stored_as_pieces_names_no_buffer() {
+        let _ = Projection::tiled(&[A, B], &[(A, 0), (B, 0), (A, 1)]).across_buffers(A);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not flattened")]
+    fn an_operand_across_buffers_is_not_flattened() {
+        let _ = Projection::direct(&[A, B])
+            .across_buffers(B)
+            .flattened(R, &[(A, 2), (B, 4)]);
+    }
+
+    #[test]
+    fn a_positional_projection_names_its_buffer_by_position() {
+        let positional = Projection::direct(&[B, A]).across_buffers(A).positional();
+        assert_eq!(positional.buffer_dimension(), Some(Dimension(1)));
+    }
+
+    #[test]
+    fn untiled_keeps_the_buffer_dimension() {
+        let across = Projection::direct(&[A, B]).across_buffers(B);
+        assert_eq!(across.untiled(), across);
     }
 
     #[test]

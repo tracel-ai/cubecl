@@ -26,7 +26,8 @@
 //! [`MicroTile`] it reads, and the [`PageEntry`] a pool of pages is read at.
 //!
 //! In the kernel: the [`Tile`], viewed as [`Masked`], [`MaskedMut`]
-//! or [`Decoded`](kind::Decoded), served from a [`GlobalOperand`], computed by
+//! or [`Decoded`](kind::Decoded), served from a [`GlobalOperand`] or written
+//! across a [`BufferList`](kind::BufferList), computed by
 //! a [`Procedural`] recipe from its
 //! [`RecipeCoords`] or read as [`MemoryValues`](procedural::MemoryValues),
 //! cut into [`DimensionSlices`], summed into a [`PlanesOutput`](kind::PlanesOutput),
@@ -80,6 +81,7 @@ pub mod kind {
     pub use crate::tile::accumulator::smem_cyclic::SmemCyclicAccumulation;
     pub use crate::tile::accumulator::smem_slots::SmemSlotsAccumulation;
     pub use crate::tile::kind::memory::base::{Boundary, Schedule, Storage, Write};
+    pub use crate::tile::kind::memory::buffer_list::{BufferList, LinesPerBuffer};
     pub use crate::tile::kind::memory::global::GlobalOperand;
     pub use crate::tile::kind::memory::view::decoded::Decoded;
     pub use crate::tile::kind::memory::view::masked::Masked;
