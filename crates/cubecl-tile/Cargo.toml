@@ -42,6 +42,6 @@ thiserror = { workspace = true, optional = true }
 cubecl = { path = "../cubecl", features = ["test-runtime"] }
 cubecl-common = { workspace = true }
 # The AMD matrix cores state their lanes' positions, which the drain tests read.
-cubecl-ir = { workspace = true, features = ["amd"] }
+cubecl-ir = { workspace = true, features = ["amd", "nvidia"] }
 bytemuck = { workspace = true }
 rand = { workspace = true }

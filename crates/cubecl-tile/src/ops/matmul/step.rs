@@ -241,8 +241,9 @@ impl Equivalent<WidestLine> for WidestLineView<'_> {
 const KEPT_WIDEST_LINE_COUNT: usize = 1024;
 
 /// The widest lines of cmma fragments whose positions their targets state, computed so far across
-/// every client. A host prices every candidate of each launch it prepares, and reading a target's
-/// element positions costs microseconds each time, on the thread that issues every launch.
+/// every client. A host prices every candidate of each launch it prepares, and scanning a target's
+/// element positions for the widest line costs microseconds each time, on the thread that issues
+/// every launch.
 static KEPT_WIDEST_LINES: LazyLock<Mutex<HashMap<WidestLine, [usize; 2]>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -254,10 +255,6 @@ const KEPT_WIDEST_LINES_POISONED_MESSAGE: &str =
 /// for the next Step that asks it where `instruction` reads `target`'s element positions: a cmma
 /// fragment whose positions the target states. Every other instruction answers without reading
 /// them.
-///
-/// # Assumptions
-///
-/// - `target`'s operand facts answer the same every time they are asked.
 fn kept_widest_line(
     instruction: Instruction,
     target: &TargetProperties,
@@ -347,16 +344,15 @@ mod tests {
     }
 
     /// A widest line kept for one target answers no other: RDNA4's target writes eight cells a
-    /// line, and one cell once its positions are hidden or its element positions are another
-    /// fact's, which states none.
+    /// line, and one cell once its positions are hidden or its lanes are unstated.
     #[test]
     fn a_kept_widest_line_answers_only_its_own_target() {
-        use cubecl::ir::{FragmentPositions, OperandFact};
+        use cubecl::ir::{FragmentPositions, MmaLanes};
         let stated = rdna4(FragmentPositions::AsElementPositions);
         let mut hidden = stated.clone();
         hidden.mma.fragment_positions = FragmentPositions::Hidden;
         let mut unstated = stated.clone();
-        unstated.mma.element_positions = OperandFact::new(|_, _, _| None);
+        unstated.mma.lanes = MmaLanes::Unstated;
         assert_eq!(kept_cmma_line(&stated), [8, 8]);
         assert_eq!(kept_cmma_line(&hidden), [1, 1]);
         assert_eq!(kept_cmma_line(&unstated), [1, 1]);

@@ -215,6 +215,37 @@ mod tests {
         assert_eq!(windows, vec![(0..8).collect::<Vec<_>>()]);
     }
 
+    /// A candidate that fails, a kernel refused for spilling its registers say, is never
+    /// recorded: it neither leads nor misses, so a run of failures leaves the group's patience
+    /// whole, and the members after them are still measured.
+    #[test]
+    fn a_failed_candidate_is_no_miss() {
+        // `None` fails: 100 leads, the four failures say nothing, then 120 and 130 miss.
+        let times = [
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+            Some(120),
+            Some(130),
+            Some(50),
+        ];
+        let mut planner = FirstPassPlanner::new(
+            &batch(times.len(), Some(patience(1, 2))),
+            windows(times.len(), times.len()),
+        );
+        let mut tried = Vec::new();
+        while let Some(step) = planner.plan_next() {
+            if let Some(time) = times[step.slot] {
+                planner.record(step.slot, Duration::from_micros(time));
+            }
+            tried.push(step.slot);
+        }
+
+        assert_eq!(tried, (0..7).collect::<Vec<_>>());
+    }
+
     #[test]
     fn the_short_circuit_waits_for_the_minimum_measured() {
         let mut planner = FirstPassPlanner::new(&batch(10, Some(patience(3, 100))), windows(4, 4));

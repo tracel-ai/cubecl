@@ -1,14 +1,9 @@
-use cubecl_core::{
-    cmma::{MatrixIdent, MatrixType},
-    ir::{
-        ElemType, FloatKind, IntKind, UIntKind,
-        features::{MmaConfig, ScaledMmaConfig},
-        interfaces::TypedExt,
-        prelude::*,
-    },
+use cubecl_core::ir::{
+    ElemType, FloatKind, IntKind, UIntKind,
+    features::{MmaConfig, ScaledMmaConfig},
+    prelude::*,
 };
 use itertools::Itertools;
-use pliron::r#type::TypedHandle;
 
 use crate::{
     cuda::arch::{CudaArchitecture, CudaToolkitVersion},
@@ -219,18 +214,6 @@ pub fn supported_scaled_mma_combinations(
         }
     }
     result
-}
-
-pub fn contiguous_elements_cuda(
-    ctx: &Context,
-    ident: MatrixIdent,
-    matrix: TypedHandle<MatrixType>,
-) -> usize {
-    let elem = matrix.deref(ctx).elem_ty;
-    match ident {
-        MatrixIdent::A | MatrixIdent::B => 32 / elem.size_bits(ctx),
-        MatrixIdent::Accumulator => 2,
-    }
 }
 
 #[cfg(test)]

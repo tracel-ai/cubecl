@@ -284,6 +284,14 @@ impl ElemType {
         }
     }
 
+    /// The values one element of this type packs: two for `e2m1x2`, one for every other.
+    pub fn packing_factor(&self) -> usize {
+        match self {
+            ElemType::Float(FloatKind::E2M1x2) => 2,
+            _ => 1,
+        }
+    }
+
     pub const fn min_vector_size(&self) -> u8 {
         match self {
             ElemType::Float(FloatKind::E2M1) => 2,
