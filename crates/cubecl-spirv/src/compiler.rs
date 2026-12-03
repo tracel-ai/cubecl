@@ -71,6 +71,7 @@ use pliron::{
     opts::{dce::DCEPass, simplify_cfg::SimplifyCFGPass},
     pass::{AnalysisManager, NestedOpsPass, OpPass, Pass, Passes},
     printable::Printable,
+    r#type::Typed,
 };
 use pliron_spirv::{
     ToSpirvOp,
@@ -79,7 +80,11 @@ use pliron_spirv::{
         DecoratableOp, set_decoration_no_contraction, set_decoration_uniform,
         set_decoration_uniform_id,
     },
-    ops::{EntryPointOp, ExecutionModeOp, FAddOp, FMulOp, FSubOp, GlobalVariableOp, SpirvModuleOp},
+    ops::{
+        EntryPointOp, ExecutionModeOp, FAddOp, FMulOp, FSubOp, GlobalVariableOp, IsNanOp,
+        SpirvModuleOp,
+    },
+    types::{FloatType, VectorType},
 };
 use rspirv::{
     binary::Assemble,
@@ -404,6 +409,11 @@ fn hoist_constants(ctx: &mut Context, module: SpirvModuleOp) {
 
 fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Vec<Identifier>) {
     let op = module.get_operation();
+    let preserve_f16 = ctx
+        .aux_ty::<WgpuCompilationOptions>()
+        .vulkan
+        .supports_signed_zero_inf_nan_preserve_f16
+        && checks_f16_for_nan(ctx, op);
     // The builtins are the `Input` variables (see `LowerBuiltinsPass`).
     let mut inputs = vec![];
     visit_all_ops_of_type::<GlobalVariableOp, _>(ctx, &mut inputs, op, |ctx, inputs, var| {
@@ -414,9 +424,9 @@ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Ve
     });
     visit_all_ops_of_type_mut::<FuncOp, _>(
         ctx,
-        &mut (module, shared_args, inputs),
+        &mut (module, shared_args, inputs, preserve_f16),
         op,
-        |ctx, (module, shared_args, inputs), func| {
+        |ctx, (module, shared_args, inputs, preserve_f16), func| {
             let Some(entry) = func.get_entrypoint_abi(ctx) else {
                 return;
             };
@@ -434,11 +444,48 @@ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Ve
             );
             entry_point.get_operation().insert_at_front(block, ctx);
             let (x, y, z) = entry.cube_dim.into();
+            if *preserve_f16 {
+                let preserve = ExecutionModeOp::new(
+                    ctx,
+                    func_name.clone(),
+                    ExecutionMode::SignedZeroInfNanPreserve,
+                    vec![16],
+                );
+                preserve.get_operation().insert_at_front(block, ctx);
+            }
             let execution_mode =
                 ExecutionModeOp::new(ctx, func_name, ExecutionMode::LocalSize, vec![x, y, z]);
             execution_mode.get_operation().insert_at_front(block, ctx);
         },
     );
+}
+
+/// Whether the module calls `OpIsNan` on an `f16` or a vector of them.
+///
+/// Without `SignedZeroInfNanPreserve`, the driver may assume `f16` arithmetic never produces NaN
+/// and fold `isnan` of a computed value to false. The mode applies to all `f16` arithmetic in the
+/// kernel and limits what the driver may optimize, so it is only declared for kernels that check
+/// for NaN.
+fn checks_f16_for_nan(ctx: &Context, root: Ptr<Operation>) -> bool {
+    let mut found = false;
+    visit_all_ops_of_type::<IsNanOp, _>(ctx, &mut found, root, |ctx, found, is_nan| {
+        let ty = is_nan
+            .get_operation()
+            .operand(ctx, 0)
+            .get_type(ctx)
+            .deref(ctx);
+        let scalar = match ty.downcast_ref::<VectorType>() {
+            Some(vector) => vector.element_type.deref(ctx),
+            None => ty,
+        };
+        if scalar
+            .downcast_ref::<FloatType>()
+            .is_some_and(|float| float.width == 16 && float.encoding.is_none())
+        {
+            *found = true;
+        }
+    });
+    found
 }
 
 /// Keeps the driver from fusing a float add, subtract or multiply into a multiply-add, when the

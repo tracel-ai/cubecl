@@ -22,6 +22,9 @@ pub struct VulkanCompilationOptions {
     /// Whether the device accepts `NonSemantic.Shader.DebugInfo.100` (Vulkan 1.3 or
     /// `VK_KHR_shader_non_semantic_info`).
     pub supports_non_semantic_info: bool,
+    /// Whether the device preserves signed zeros, Inf and NaN in 16-bit float arithmetic when
+    /// asked (`shaderSignedZeroInfNanPreserveFloat16`).
+    pub supports_signed_zero_inf_nan_preserve_f16: bool,
 
     pub max_spirv_version: (u8, u8),
     pub max_vector_size: usize,

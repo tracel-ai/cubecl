@@ -1102,6 +1102,38 @@ test_unary_impl_fixed!(
     ]
 );
 
+#[cube(launch_unchecked)]
+fn is_nan_of_difference_kernel<F: Float>(lhs: &[F], rhs: &[F], output: &mut [u32]) {
+    if ABSOLUTE_POS < output.len() {
+        output[ABSOLUTE_POS] = u32::cast_from((lhs[ABSOLUTE_POS] - rhs[ABSOLUTE_POS]).is_nan());
+    }
+}
+
+/// `is_nan` of a NaN the kernel computes itself, not one it reads. A driver told nothing about
+/// NaN may assume arithmetic never produces one and fold the check to `false`.
+pub fn test_is_nan_of_computed<R: Runtime, F: Float + num_traits::Float + CubeElement + Display>(
+    client: Client,
+) {
+    // NaN - 0.5, 1 - NaN, inf - inf, -2 - 3.
+    let lhs = [F::nan(), F::new(1.), F::infinity(), F::new(-2.)];
+    let rhs = [F::new(0.5), F::nan(), F::infinity(), F::new(3.)];
+    let output = client.empty(lhs.len() * size_of::<u32>());
+
+    unsafe {
+        is_nan_of_difference_kernel::launch_unchecked::<F>(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(lhs.len() as u32),
+            BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&lhs)), lhs.len()),
+            BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&rhs)), rhs.len()),
+            BufferArg::from_raw_parts(output.clone(), lhs.len()),
+        )
+    };
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(u32::from_bytes(&actual), [1, 1, 1, 0]);
+}
+
 pub fn test_expm1_f32<R: Runtime>(client: Client) {
     #[cube(launch_unchecked)]
     fn test_function<In: Size, Out: Size>(
@@ -1359,6 +1391,7 @@ macro_rules! testgen_unary {
             add_test!(test_abs);
             add_test!(test_trunc);
             add_test!(test_is_nan);
+            add_test!(test_is_nan_of_computed);
             add_test!(test_is_inf);
 
             #[$crate::runtime_tests::test_log::test]
