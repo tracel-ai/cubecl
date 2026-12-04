@@ -85,28 +85,10 @@ impl CudaContext {
         &self.compilation_options
     }
 
-    /// Gives back the local memory launches grew the per-thread stack to.
-    ///
-    /// A launch that needs a deeper stack than the context holds grows it for every thread the
-    /// device keeps resident, and the driver never shrinks it again: one kernel that spills
-    /// registers leaves that memory held for the life of the context. Set back, the stack grows
-    /// again on the next launch that needs it.
-    ///
-    /// # Assumptions
-    ///
-    /// This context is current on the calling thread, and no stream records a graph.
-    ///
-    /// # Errors
-    ///
-    /// The driver's, when it refuses to read or set the limit.
-    pub fn release_grown_stack(&self) -> Result<(), cubecl_server::driver::DriverError> {
-        let stack_bytes = ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
-            .map_err(|err| driver_error("cuCtxGetLimit", err))?;
-        if stack_bytes <= self.stack_bytes_at_creation {
-            return Ok(());
-        }
-        ctx::set_limit(CUlimit::CU_LIMIT_STACK_SIZE, self.stack_bytes_at_creation)
-            .map_err(|err| driver_error("cuCtxSetLimit", err))
+    /// The per-thread stack, in bytes, the context was created with: what an explicit cleanup
+    /// sets the stack back to once launches grew it.
+    pub fn stack_bytes_at_creation(&self) -> usize {
+        self.stack_bytes_at_creation
     }
 
     /// Switches the current CUDA context to this context.
