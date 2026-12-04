@@ -34,6 +34,7 @@ use crate::server::{BufferBinding, ServerError};
 use crate::stream::{FailureStore, StreamCapture};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
+use cubecl_runtime::execution::LaunchPurpose;
 
 /// A server whose device work runs inside an [`ExecuteScope`].
 ///
@@ -261,11 +262,29 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
 /// Claim `written` for `error` without running anything: work that never
 /// started leaves its destinations exactly as they were, so a read of one of
 /// them has to fail on the error that stopped it.
+///
+/// A race's launch refused before it ran claims nothing: its destinations
+/// keep the claims they carried, and the race's next candidate writes them
+/// again. Claiming them would make every later candidate that reads one skip
+/// and report this refusal as its own. A measurement in flight and a recording
+/// window still hear of it.
 pub fn failed_writing<S: WriteScoped>(
     server: &mut S,
     stream: StreamId,
     written: Vec<BufferBinding>,
     error: ServerError,
 ) {
+    if error.is_refusal() && LaunchPurpose::running().is_race() {
+        return refused_to_race(server, stream, &error);
+    }
     let _ = ExecuteScope::over(server, stream, written).execute(|_| Err::<(), _>(error));
+}
+
+/// Tell the measurement in flight on `stream` and its recording window of a
+/// race's launch `error` refused, leaving every buffer's claims as they were.
+fn refused_to_race<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerError) {
+    if let Some(capture) = server.capturing(stream) {
+        capture.fail(error.clone());
+    }
+    server.on_failure(stream, error);
 }

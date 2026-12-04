@@ -493,7 +493,7 @@ fn launch_routed_on(dimension: Dimension) -> f32 {
 
 /// A comptime decline inside a `#[cube]` verb does NOT reach the caller: expansion runs on a
 /// worker thread, so `Walk::routed`'s assert panics there and the launch returns as if nothing
-/// happened (see `CUBECL_DEBUG_LOG`; measured 2026-09-08). The routed decline must be host-side.
+/// happened (see `CUBECL_DEBUG_LOG`). The routed decline must be host-side.
 #[test]
 fn routing_a_dimension_of_the_space_is_the_only_case_checked_here() {
     assert_eq!(launch_routed_on(EXPERT), 1.0);

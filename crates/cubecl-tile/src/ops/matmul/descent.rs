@@ -55,14 +55,33 @@ impl Descent {
         acc: &mut Tile,
         lhs: &Tile,
         rhs: &Tile,
+        #[comptime] fragments: FragmentLoads,
     ) {
         // A clone holds the same fragments: writes through it land in `acc`.
         let grid = acc.clone();
         let descent = Self::of_tile(&grid, lhs, rhs);
-        match comptime!(descent) {
-            Descent::Here => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs),
-            Descent::Steps(instruction) => Self::steps::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
-            Descent::Cells(instruction) => Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
+        match comptime!((descent, fragments)) {
+            (Descent::Here, _) => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs, fragments),
+            (Descent::Steps(instruction), _) => Self::steps::<E, Lhs, Rhs>(
+                &grid,
+                lhs,
+                rhs,
+                instruction,
+                fragments,
+                fragments.boundary(),
+            ),
+            (Descent::Cells(Instruction::Mma { .. }), FragmentLoads::Ahead { .. }) => {
+                Self::cells_loaded_at_each::<E, Lhs, Rhs>(
+                    &grid,
+                    lhs,
+                    rhs,
+                    fragments,
+                    fragments.boundary(),
+                )
+            }
+            (Descent::Cells(instruction), _) => {
+                Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction)
+            }
         }
     }
 }
@@ -175,6 +194,9 @@ impl Descent {
     /// [`Descent::Steps`]: each region of the level below, walked over the whole contraction's box
     /// (`acc`'s alone lacks the contracted dimensions).
     ///
+    /// Each region is closed by a mark of `boundary`, `fragments`' own: where fragments load ahead,
+    /// no region's loads rise above an earlier instruction; where they load whole, nothing.
+    ///
     /// A factor the tensor cores read through a landing, scaled or packed, lands once for every
     /// step, a whole load at a time: a step of the instruction may be narrower than one of its
     /// loads, and its scales are read once for the box rather than once a step.
@@ -183,6 +205,8 @@ impl Descent {
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] instruction: Instruction,
+        #[comptime] fragments: FragmentLoads,
+        boundary: PipelineBoundary,
     ) {
         let out = comptime!(acc.placement().space.clone());
         let lhs = lhs.landed_for::<Lhs>(comptime!(Side::Lhs), &out, instruction);
@@ -211,7 +235,13 @@ impl Descent {
         };
         for region in walk {
             let mut acc_region = acc.at(&region);
-            Self::contract::<E, Lhs, Rhs>(&mut acc_region, &lhs.at(&region), &rhs.at(&region));
+            Self::contract::<E, Lhs, Rhs>(
+                &mut acc_region,
+                &lhs.at(&region),
+                &rhs.at(&region),
+                fragments,
+            );
+            boundary.mark();
         }
     }
 
@@ -233,19 +263,46 @@ impl Descent {
         );
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
-            Self::contract::<E, Lhs, Rhs>(&mut acc_cell, &lhs.at(&cell), &rhs.at(&cell));
+            Self::contract::<E, Lhs, Rhs>(
+                &mut acc_cell,
+                &lhs.at(&cell),
+                &rhs.at(&cell),
+                FragmentLoads::Whole,
+            );
+        }
+    }
+
+    /// [`Descent::Cells`] of manual-mma fragments with each cell's fragments loaded at that cell,
+    /// each cell's contraction closed by a mark of `boundary`, `fragments`' own: a unit holds one cell's fragments of each operand
+    /// rather than every cell's, at the cost of loading again a fragment several cells share.
+    fn cells_loaded_at_each<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] fragments: FragmentLoads,
+        boundary: PipelineBoundary,
+    ) {
+        for cell in acc.walk().unrolled() {
+            let mut acc_cell = acc.at(&cell);
+            Self::contract::<E, Lhs, Rhs>(&mut acc_cell, &lhs.at(&cell), &rhs.at(&cell), fragments);
+            boundary.mark();
         }
     }
 
     /// [`Descent::Here`]: `acc += lhs · rhs` into the one fragment or block `acc` holds, or the
     /// memory window it is.
-    fn here<E: Numeric, Lhs: Numeric, Rhs: Numeric>(acc: &mut Tile, lhs: &Tile, rhs: &Tile) {
+    fn here<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &mut Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] fragments: FragmentLoads,
+    ) {
         let space = comptime!(acc.placement().space.clone());
         let tile_kind = acc.kind_mut();
         match tile_kind {
-            TileKind::PlaneTile(t) => t.mma::<E, Lhs, Rhs>(lhs, rhs, &space),
+            TileKind::PlaneTile(t) => t.mma::<E, Lhs, Rhs>(lhs, rhs, &space, fragments),
             TileKind::PlanePartition(p) => {
-                Self::contract_first_fragment::<E, Lhs, Rhs>(&*p, lhs, rhs, &space)
+                Self::contract_first_fragment::<E, Lhs, Rhs>(&*p, lhs, rhs, &space, fragments)
             }
             TileKind::Memory(g) => Self::contract_window::<E, Lhs, Rhs>(g, lhs, rhs, &space),
             TileKind::TmaGmem(_) => panic!("mma: a tma source is not an accumulator sink"),
@@ -261,9 +318,10 @@ impl Descent {
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] space: &Space,
+        #[comptime] fragments: FragmentLoads,
     ) {
         let mut t = p.at(0usize, 0usize);
-        t.mma::<E, Lhs, Rhs>(lhs, rhs, space)
+        t.mma::<E, Lhs, Rhs>(lhs, rhs, space, fragments)
     }
 
     /// [`Descent::Here`] into the memory window `g`, contracted as it states.
