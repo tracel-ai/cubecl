@@ -1,9 +1,10 @@
+use crate::compute::context::RetainedContext;
 use cubecl_core::server::IoError;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::storage::{
     PinnedMemoryResource, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
-use std::{collections::HashMap, ffi::c_void};
+use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
 /// Manages pinned host memory for CUDA operations.
 ///
@@ -13,6 +14,8 @@ pub struct PinnedMemoryStorage {
     memory: HashMap<StorageId, PinnedMemory>,
     /// The bytes `memory` holds.
     allocated: u64,
+    /// The context the memory is allocated in, which every resource handed out keeps alive.
+    context: Arc<RetainedContext>,
 }
 
 /// Internal representation of pinned memory with associated pointers.
@@ -32,10 +35,11 @@ impl PinnedMemoryStorage {
     ///
     /// Initializes the storage with the default pinned memory alignment
     /// defined by [`PINNED_MEMORY_ALIGNMENT`].
-    pub fn new() -> Self {
+    pub fn new(context: Arc<RetainedContext>) -> Self {
         Self {
             memory: HashMap::new(),
             allocated: 0,
+            context,
         }
     }
 }
@@ -69,6 +73,7 @@ impl StorageAllocator for PinnedMemoryStorage {
             PinnedMemoryResource {
                 ptr: memory.ptr.cast::<u8>().add(offset as usize),
                 size: size as usize,
+                owner: Some(self.context.clone()),
             }
         }
     }
