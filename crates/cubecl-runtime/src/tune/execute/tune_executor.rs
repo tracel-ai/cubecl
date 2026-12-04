@@ -138,7 +138,6 @@ where
 {
     #[cfg(feature = "autotune-checks")]
     {
-        use crate::config::RuntimeConfig;
         use crate::execution::{ProcessMode, StreamMode, StreamModeOverride};
         use crate::tune::CandidateGathering;
         use crate::tune::measure::candidate_sampler::CandidateSampler;
@@ -154,26 +153,11 @@ where
             // Inside the hold, as a measurement's override is: the stream executes only while the
             // checks hold the device.
             let executing = StreamModeOverride::new(StreamMode::Execute, sampler.client());
-            // The checks compare every candidate the work could run, a spilling one included: a
-            // candidate refused for spilling is raced again, once more than races refuse a kernel.
-            let retry_count = crate::config::CubeClRuntimeConfig::get()
-                .compilation
-                .race_spill_retry_count();
+            // The checks compare every candidate the work could run, a spilling one included:
+            // their races warm nothing up, so no kernel is refused for spilling.
             let outputs: Vec<_> = operations
                 .autotunables()
-                .map(|operation| {
-                    let mut raced = sampler.contain_race(operation, inputs.clone());
-                    let mut retries_left = retry_count;
-                    while retries_left > 0
-                        && raced
-                            .as_ref()
-                            .is_err_and(AutotuneError::refused_for_spilling)
-                    {
-                        retries_left -= 1;
-                        raced = sampler.contain_race(operation, inputs.clone());
-                    }
-                    raced
-                })
+                .map(|operation| sampler.contain_race(operation, inputs.clone()))
                 .collect();
             core::mem::drop(executing);
             outputs

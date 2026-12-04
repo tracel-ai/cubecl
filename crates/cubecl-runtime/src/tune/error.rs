@@ -8,7 +8,7 @@ use crate::server::{LaunchError, ProfileError, ServerError};
 ///
 /// [`Unknown`](Self::Unknown) is the kind a tune that measured nothing falls back on first, and a
 /// [`LaunchFailed`](Self::LaunchFailed) refused for spilling registers the one it falls back on
-/// next: once a race's refusals run out, the kernel loads and runs. Every other kind says the candidate did not
+/// next: outside a race's warmup, the kernel loads and runs. Every other kind says the candidate did not
 /// run, or runs wrong, so deciding it would fail the call it is decided for.
 #[derive(Clone, Display)]
 #[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
@@ -146,13 +146,13 @@ impl AutotuneError {
     }
 
     /// Whether one of the candidate's kernels was refused for spilling registers: it would run,
-    /// with its spills, once its race's refusals ran out.
+    /// with its spills, outside a race's warmup.
     pub(crate) fn refused_for_spilling(&self) -> bool {
         self.spill_report().is_some()
     }
 
-    /// What the compiler reported of the spills of the candidate's kernel a race refused, where
-    /// one was refused for spilling registers.
+    /// What the compiler reported of the spills of the candidate's kernel a race's warmup
+    /// refused, where one was refused for spilling registers.
     pub(crate) fn spill_report(&self) -> Option<SpillReport> {
         match self {
             Self::LaunchFailed {

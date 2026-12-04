@@ -112,8 +112,13 @@ impl<'c> CandidateSampler<'c> {
 
         // The profile is dropped without being resolved: a warmup only exists to surface a
         // failure to compile or launch, which is what the error carries — so nothing is evicted
-        // for it, either.
-        self.sample_once(operation, inputs, None).map(|_| ())
+        // for it, either. Run as a warmup, its kernel that spills registers may be refused.
+        let name = operation.name();
+        let warmed = self.profile(
+            move || self.contained_race(name, || operation.warm_up(inputs)),
+            name,
+        );
+        sampled(warmed).map(|_| ())
     }
 
     /// Run `operation` `round_count` times, each profiled and none resolved, to trigger

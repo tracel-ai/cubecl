@@ -154,22 +154,22 @@ pub fn test_autotune_picks_the_candidate_that_fits_its_registers<R: Runtime>() {
     );
 }
 
-/// Sets the process's configuration to refuse a spilling kernel to a race's first launch alone, as
-/// by default.
-fn refuse_spills_to_first_race_launch() {
+/// Sets the process's configuration to refuse a spilling kernel to a race's warmups alone, as by
+/// default.
+fn refuse_spills_to_race_warmups() {
     let mut config = CubeClRuntimeConfig::default();
     config.compilation.refuse_register_spills = false;
-    config.compilation.race_spill_refusal_count = 1;
+    config.compilation.refuse_register_spills_in_races = true;
     CubeClRuntimeConfig::set(config);
 }
 
-/// Refuses a spilling kernel to a race's first launch alone, as by default, then autotunes
+/// Refuses a spilling kernel to a race's warmups alone, as by default, then autotunes
 /// between a candidate that spills, listed first, and one that fits, which reads the output it
 /// writes. The refusal leaves the output it would have written as it was, so the candidate after
 /// it runs and is measured, rather than skipped as reading a buffer the refused launch failed to
 /// write.
 pub fn test_a_race_measures_the_candidate_after_a_refused_one<R: Runtime>() {
-    refuse_spills_to_first_race_launch();
+    refuse_spills_to_race_warmups();
 
     static TUNER: LocalTuner<String, String> = LocalTuner::new("register_spills_in_races");
     let key = format!(
@@ -194,23 +194,23 @@ pub fn test_a_race_measures_the_candidate_after_a_refused_one<R: Runtime>() {
     let compilation = collector.statistics().compilation;
     assert!(
         compilation.refused_count >= 1,
-        "the race refused the spilling candidate: {compilation:?}"
+        "the race should refuse the spilling candidate's warmup: {compilation:?}"
     );
 
     TUNER.execute(&id, &client, set, inputs);
-    let actual = client.read_one(output).expect("the pick runs");
+    let actual = client.read_one(output).expect("the winner should run");
     assert_eq!(
         f32::from_bytes(&actual)[0],
         1.0,
-        "the pick is the candidate that fits, measured after the refusal"
+        "the winner should be the candidate that fits, measured after the refusal"
     );
 }
 
-/// Refuses a spilling kernel to a race's first launch alone, as by default, then autotunes
-/// between two candidates that both spill, each its own kernel: the race refuses each once, runs
-/// them again with their kernels loaded, and measures one, rather than pick one unmeasured.
+/// Refuses a spilling kernel to a race's warmups alone, as by default, then autotunes
+/// between two candidates that both spill, each its own kernel: the race refuses each warmup, runs
+/// them again with their kernels loaded, and measures one, rather than win with one unmeasured.
 pub fn test_a_race_whose_every_candidate_spills_measures_one<R: Runtime>() {
-    refuse_spills_to_first_race_launch();
+    refuse_spills_to_race_warmups();
 
     static TUNER: LocalTuner<String, String> = LocalTuner::new("register_spills_every_candidate");
     let key = format!(
@@ -254,7 +254,7 @@ pub fn test_a_race_whose_every_candidate_spills_measures_one<R: Runtime>() {
     let statistics = collector.statistics();
     assert!(
         statistics.compilation.refused_count >= 2,
-        "the race refused both candidates once: {:?}",
+        "the race should refuse both candidates' warmups: {:?}",
         statistics.compilation
     );
     assert_eq!(
@@ -263,7 +263,7 @@ pub fn test_a_race_whose_every_candidate_spills_measures_one<R: Runtime>() {
             statistics.autotune.failed_count
         ),
         (1, 0),
-        "the key was measured, not picked unmeasured: {:?}",
+        "the key should be measured, not won unmeasured: {:?}",
         statistics.autotune
     );
 }

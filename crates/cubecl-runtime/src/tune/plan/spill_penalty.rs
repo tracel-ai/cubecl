@@ -96,10 +96,10 @@ mod tests {
         assert_close(spill_slowdown(&spilling(0)), 1.0);
     }
 
+    /// A spill of a few bytes predicts less than half a level, still rounded up to one.
     #[test]
     fn any_spill_costs_a_level() {
-        assert_eq!(spill_levels(&spilling(8)), 1);
-        assert_eq!(spill_levels(&spilling(128)), 1);
+        assert_eq!(spill_levels(&spilling(1)), 1);
     }
 
     #[test]

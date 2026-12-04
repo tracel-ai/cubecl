@@ -41,11 +41,9 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_path("CUBECL_SOURCE_CACHE").or(config.compilation.source_cache);
     config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
         .unwrap_or(config.compilation.refuse_register_spills);
-    config.compilation.race_spill_refusal_count =
-        env_parsed("CUBECL_RACE_SPILL_REFUSAL_COUNT", |value| {
-            value.parse().ok()
-        })
-        .unwrap_or(config.compilation.race_spill_refusal_count);
+    config.compilation.refuse_register_spills_in_races =
+        env_bool("CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES")
+            .unwrap_or(config.compilation.refuse_register_spills_in_races);
 
     config.throughput.disable_cache = disabled_by(
         env_bool("CUBECL_THROUGHPUT_CACHE"),

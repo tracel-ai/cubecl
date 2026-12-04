@@ -34,8 +34,8 @@ pub struct CompilationStatistics {
     /// was loaded: counted among [`compiled_count`](Self::compiled_count) or
     /// [`loaded_count`](Self::loaded_count) too, since those are counted as
     /// the batch obtains them, before anything is loaded. A kernel loaded and
-    /// refused to a race's launch for spilling registers counts once for each
-    /// launch refused.
+    /// refused to a race's warmup for spilling registers counts once for each
+    /// warmup refused.
     pub refused_count: usize,
     /// Kept in the compilation store once loaded: what the environment grew
     /// by. Read from the store under its own key, or refused, a kernel is not

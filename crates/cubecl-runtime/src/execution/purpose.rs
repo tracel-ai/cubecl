@@ -16,11 +16,14 @@ pub enum LaunchPurpose {
     /// The work: a call of an operation, its tuned pick included.
     Work,
     /// An autotune race: a candidate run to be measured, or to gather its
-    /// kernels before it is. The only purpose a server refuses a kernel for
-    /// by default, as one that spills registers, and only for its first
-    /// launches (see
-    /// [`race_spill_refusal_count`](crate::config::compilation::CompilationConfig::race_spill_refusal_count)).
+    /// kernels before it is.
     Race,
+    /// An autotune race's warmup of a candidate: the run that loads its
+    /// kernels before the race measures it. The only purpose a server refuses
+    /// a kernel for by default, as one that spills registers (see
+    /// [`refuse_register_spills_in_races`](crate::config::compilation::CompilationConfig::refuse_register_spills_in_races)),
+    /// so the race can place the candidate by its spill before measuring it.
+    RaceWarmup,
     /// The work, run by a candidate of a tune that has not decided its pick
     /// yet — its kernels only gathered, or its measurement still pending. The
     /// work's as far as what it launched goes, but a kernel of it that fails
@@ -35,24 +38,26 @@ impl LaunchPurpose {
     pub fn is_works(self) -> bool {
         match self {
             Self::Work | Self::Provisional => true,
-            Self::Race => false,
+            Self::Race | Self::RaceWarmup => false,
         }
     }
 
-    /// Whether it is an autotune race's: a launch whose result only its race
-    /// reads.
+    /// Whether it is an autotune race's, its warmups included: a launch whose
+    /// result only its race reads.
     pub fn is_race(self) -> bool {
-        self == Self::Race
+        matches!(self, Self::Race | Self::RaceWarmup)
     }
 
     /// The purpose of a kernel two launches asked for, one issued for
     /// `self` and one for `other`: the work's when either was, provisional
-    /// when either was otherwise, and a race's only when both were.
+    /// when either was otherwise, a race's when either was otherwise, and a
+    /// race warmup's only when both were.
     pub fn joined(self, other: Self) -> Self {
         match (self, other) {
             (Self::Work, _) | (_, Self::Work) => Self::Work,
             (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
-            (Self::Race, Self::Race) => Self::Race,
+            (Self::Race, _) | (_, Self::Race) => Self::Race,
+            (Self::RaceWarmup, Self::RaceWarmup) => Self::RaceWarmup,
         }
     }
 
@@ -72,11 +77,14 @@ impl LaunchPurpose {
     }
 
     /// The purpose of a launch issued inside a run for `inner` opened while
-    /// `self` was in force: a race's anywhere inside a race, provisional
-    /// anywhere inside a provisional run otherwise.
+    /// `self` was in force: the inner run's own where it is a race's or a
+    /// warmup's, since a race opened inside another warms up and measures its
+    /// own candidates; the outer race's anywhere inside a race otherwise;
+    /// provisional anywhere inside a provisional run otherwise.
     fn nested(self, inner: Self) -> Self {
         match (self, inner) {
-            (Self::Race, _) | (_, Self::Race) => Self::Race,
+            (_, Self::Race | Self::RaceWarmup) => inner,
+            (Self::Race | Self::RaceWarmup, _) => self,
             (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
             (Self::Work, Self::Work) => Self::Work,
         }
@@ -88,6 +96,13 @@ impl LaunchPurpose {
 /// issues them, the device's own when the race runs there.
 pub fn race<R>(candidate: impl FnOnce() -> R) -> R {
     issue_for(LaunchPurpose::Race, candidate)
+}
+
+/// Runs `candidate`, a race's warmup of one candidate: the launches it issues
+/// on this thread are issued for the [warmup](LaunchPurpose::RaceWarmup), so
+/// a kernel that spills registers may be refused to them.
+pub fn warm_up_for_race<R>(candidate: impl FnOnce() -> R) -> R {
+    issue_for(LaunchPurpose::RaceWarmup, candidate)
 }
 
 /// Runs `candidate`, a candidate of a tune not decided yet run as the
@@ -176,6 +191,42 @@ mod tests {
     fn a_provisional_run_inside_a_race_is_still_a_race() {
         let nested = race(|| run_provisionally(LaunchPurpose::issued));
         assert_eq!(nested, LaunchPurpose::Race);
+    }
+
+    #[test]
+    fn a_launch_issued_by_a_race_warmup_is_the_warmups() {
+        assert_eq!(
+            warm_up_for_race(LaunchPurpose::issued),
+            LaunchPurpose::RaceWarmup
+        );
+    }
+
+    /// A tune nested in a warmed up candidate runs its winner for the warmup,
+    /// so a winner that spills is refused as the candidate's own kernel would be.
+    #[test]
+    fn a_provisional_run_inside_a_race_warmup_is_still_the_warmups() {
+        let nested = warm_up_for_race(|| run_provisionally(LaunchPurpose::issued));
+        assert_eq!(nested, LaunchPurpose::RaceWarmup);
+    }
+
+    /// A race opened inside a warmup measures its own candidates.
+    #[test]
+    fn a_race_inside_a_race_warmup_is_a_race() {
+        let nested = warm_up_for_race(|| race(LaunchPurpose::issued));
+        assert_eq!(nested, LaunchPurpose::Race);
+    }
+
+    #[test]
+    fn a_kernel_a_race_and_a_warmup_asked_for_is_the_races() {
+        assert_eq!(
+            LaunchPurpose::RaceWarmup.joined(LaunchPurpose::Race),
+            LaunchPurpose::Race
+        );
+    }
+
+    #[test]
+    fn a_race_warmup_is_a_race() {
+        assert!(LaunchPurpose::RaceWarmup.is_race());
     }
 
     #[test]

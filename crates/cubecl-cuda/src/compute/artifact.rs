@@ -129,7 +129,8 @@ fn warn_on_unreported_spills(log: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
 
     let compilation = &CubeClRuntimeConfig::get().compilation;
-    let refusing = compilation.refuse_register_spills || compilation.race_spill_refusal_count > 0;
+    let refusing =
+        compilation.refuse_register_spills || compilation.refuse_register_spills_in_races;
     if refusing && report_in_assembler_log(log).is_none() && !WARNED.swap(true, Ordering::Relaxed) {
         log::warn!(
             "The CUDA assembler's log reports no register spill, so no kernel it assembled is \

@@ -246,17 +246,9 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
                 Err(error) => capture.fail(error.clone()),
             }
         }
-        // A race's kernel refused before it ran wrote nothing and broke
-        // nothing: its buffers hold what they held, and the race's next
-        // candidate writes them again. Tainting them would make every later
-        // candidate that reads one skip and report this refusal as its own.
-        let failure = result
-            .as_ref()
-            .err()
-            .filter(|error| !(error.is_refusal() && LaunchPurpose::running().is_race()));
         self.server
             .write_streams()
-            .exit_write(provisional, written, failure);
+            .exit_write(provisional, written, result.as_ref().err());
         match result {
             Ok(result) => ScopedOutcome::Executed(result),
             Err(error) => {
@@ -270,11 +262,29 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
 /// Claim `written` for `error` without running anything: work that never
 /// started leaves its destinations exactly as they were, so a read of one of
 /// them has to fail on the error that stopped it.
+///
+/// A race's launch refused before it ran claims nothing: its destinations
+/// keep the claims they carried, and the race's next candidate writes them
+/// again. Claiming them would make every later candidate that reads one skip
+/// and report this refusal as its own. A measurement in flight and a recording
+/// window still hear of it.
 pub fn failed_writing<S: WriteScoped>(
     server: &mut S,
     stream: StreamId,
     written: Vec<BufferBinding>,
     error: ServerError,
 ) {
+    if error.is_refusal() && LaunchPurpose::running().is_race() {
+        return refused_to_race(server, stream, &error);
+    }
     let _ = ExecuteScope::over(server, stream, written).execute(|_| Err::<(), _>(error));
+}
+
+/// Tell the measurement in flight on `stream` and its recording window of a
+/// race's launch `error` refused, leaving every buffer's claims as they were.
+fn refused_to_race<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerError) {
+    if let Some(capture) = server.capturing(stream) {
+        capture.fail(error.clone());
+    }
+    server.on_failure(stream, error);
 }
