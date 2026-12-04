@@ -3,9 +3,10 @@
 use core::fmt;
 use core::num::NonZeroUsize;
 
-/// How many of a walk's stages are in flight at once: the one being contracted and those loading
-/// behind it. A Kernel Selection chooses it; the Lowering chooses where each waiting stage is
-/// held, the engine that moves it and the slots its stages take in shared memory.
+/// How many of a walk's stages are in flight at once, the one being contracted and those loading
+/// behind it, and how a contraction loads its fragments against its instructions. A Kernel
+/// Selection chooses it; the Lowering chooses where each waiting stage is held, the engine that
+/// moves it and the slots its stages take in shared memory.
 ///
 /// # Guarantees
 ///
@@ -13,10 +14,38 @@ use core::num::NonZeroUsize;
 ///   then contracted.
 /// - Past one, the loads of the next `in_flight_stage_count - 1` stages are issued before the
 ///   current stage is contracted.
+/// - Every constant loads fragments [`Whole`](FragmentLoads::Whole).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Pipelining {
     /// The stages in flight at once, the one being contracted included.
     pub in_flight_stage_count: NonZeroUsize,
+    /// How a contraction out of shared memory loads its fragments into registers.
+    pub fragments: FragmentLoads,
+}
+
+/// How a contraction out of shared memory loads its factors' fragments into registers. A step is
+/// one instruction deep along the contraction.
+///
+/// # Guarantees
+///
+/// - [`Ahead`](FragmentLoads::Ahead) changes the kernel only for a manual-mma contraction deeper
+///   than its instruction whose factors are plain, unscaled windows in shared memory, and for a
+///   grid of fragments, whose cells then each load their own fragments at that cell. Anywhere else
+///   it compiles what [`Whole`](FragmentLoads::Whole) does.
+/// - `Ahead { steps_ahead }` past the contraction's last step loads as the last step does: a
+///   contraction `s` steps deep compiles the same for every `steps_ahead` of `s - 1` or more.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FragmentLoads {
+    /// Every step's fragments, of both factors, before the first instruction: the compiler
+    /// schedules them freely, and a unit holds them all at once.
+    Whole,
+    /// Each step's fragments `steps_ahead` steps before its instruction, the compiler's scheduler
+    /// fenced at every step so each load stays where it was issued: a unit holds at most
+    /// `steps_ahead + 1` steps of each factor.
+    Ahead {
+        /// The steps whose fragments load while one is contracted.
+        steps_ahead: usize,
+    },
 }
 
 impl Pipelining {
@@ -29,6 +58,14 @@ impl Pipelining {
     /// The next three stages load while the current one is contracted.
     pub const QUAD: Self = Self::of(4);
 
+    /// These stages in flight, loading fragments as `fragments` says.
+    pub const fn with_fragments(self, fragments: FragmentLoads) -> Self {
+        Self {
+            in_flight_stage_count: self.in_flight_stage_count,
+            fragments,
+        }
+    }
+
     /// The stages in flight at once, as a count.
     pub fn stage_count(self) -> usize {
         self.in_flight_stage_count.get()
@@ -38,6 +75,7 @@ impl Pipelining {
         match NonZeroUsize::new(count) {
             Some(in_flight_stage_count) => Self {
                 in_flight_stage_count,
+                fragments: FragmentLoads::Whole,
             },
             None => panic!("Pipelining: a walk keeps at least one stage in flight"),
         }
@@ -50,13 +88,16 @@ impl Default for Pipelining {
     }
 }
 
-/// Nothing for one stage in flight, ` stages_in_flight=N` past it: the suffix a name carrying
-/// the setting takes.
+/// Nothing for one stage in flight, ` stages_in_flight=N` past it, then ` fragments_ahead=N`
+/// where fragments load ahead: the suffix a name carrying the setting takes.
 impl fmt::Display for Pipelining {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.stage_count() {
-            1 => Ok(()),
-            count => write!(f, " stages_in_flight={count}"),
+        if self.stage_count() > 1 {
+            write!(f, " stages_in_flight={}", self.stage_count())?;
+        }
+        match self.fragments {
+            FragmentLoads::Whole => Ok(()),
+            FragmentLoads::Ahead { steps_ahead } => write!(f, " fragments_ahead={steps_ahead}"),
         }
     }
 }
@@ -70,6 +111,20 @@ mod tests {
     fn a_name_carries_the_count_past_one() {
         assert_eq!(Pipelining::SINGLE.to_string(), "");
         assert_eq!(Pipelining::TRIPLE.to_string(), " stages_in_flight=3");
+    }
+
+    /// Fragments loading ahead are named after the stages.
+    #[test]
+    fn a_name_carries_fragments_ahead() {
+        let ahead = FragmentLoads::Ahead { steps_ahead: 1 };
+        assert_eq!(
+            Pipelining::DOUBLE.with_fragments(ahead).to_string(),
+            " stages_in_flight=2 fragments_ahead=1"
+        );
+        assert_eq!(
+            Pipelining::SINGLE.with_fragments(ahead).to_string(),
+            " fragments_ahead=1"
+        );
     }
 
     /// The default overlaps nothing.

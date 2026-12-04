@@ -86,9 +86,14 @@ pub struct Tile {
 impl Tile {
     /// `c = a · b`, under the semiring the accumulator was opened with, or a memory window stated
     /// [`accumulating`](Tile::accumulating). A memory window starts the sum fresh rather than
-    /// reading the cell.
+    /// reading the cell. Its fragments load [`Whole`](FragmentLoads::Whole).
     pub fn mm(&mut self, lhs: &Tile, rhs: &Tile) {
-        matmul::mm(self, lhs, rhs)
+        matmul::mm(self, lhs, rhs, FragmentLoads::Whole)
+    }
+
+    /// [`mm`](Tile::mm), its fragments loaded as [`mma_loading`](Tile::mma_loading)'s are.
+    pub fn mm_loading(&mut self, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
+        matmul::mm(self, lhs, rhs, fragments)
     }
 
     /// `operand` dequantized at `element` for this accumulator to contract: the plane-level
@@ -120,9 +125,21 @@ impl Tile {
     /// whichever order they are handed over in: the one carrying the accumulator's rows fills the
     /// instruction's `A` ([`Tile::accumulator`] lays them along the factor it was opened on first).
     ///
+    /// Its fragments load [`Whole`](FragmentLoads::Whole).
+    ///
     /// It reaches the IR as one `tile.mma` op.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
-        matmul::mma(self, lhs, rhs)
+        matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
+    }
+
+    /// [`mma`](Tile::mma), its fragments loaded out of shared memory as `fragments` says.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`Ahead`](FragmentLoads::Ahead) changes the kernel only where
+    ///   [`FragmentLoads`] says it applies; elsewhere it compiles what `Whole` does.
+    pub fn mma_loading(&mut self, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
+        matmul::mma(self, lhs, rhs, fragments)
     }
 
     /// This plane-resident accumulator back at its semiring's identity, as it was opened.

@@ -131,14 +131,16 @@ impl MmaData {
     }
 
     /// `self += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
-    /// accumulators its left factor holds ([`PlaneTile::mma`]).
+    /// accumulators its left factor holds ([`PlaneTile::mma`]), its fragments loaded out of
+    /// shared memory as `fragments` says.
     pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] k: usize,
+        #[comptime] fragments: FragmentLoads,
     ) {
-        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k)
+        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k, fragments)
     }
 
     /// Allocate an accumulator fragment.
@@ -924,7 +926,7 @@ pub fn register_acc_size<A: Numeric>(def: &MmaDefinition<A, A, A>) {
 }
 
 #[cube]
-fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
+pub fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
     let vl = def.vector_size(MatrixIdent::A);
     intrinsic!(|scope| {
         scope.register_size::<NL>(vl);
@@ -932,7 +934,7 @@ fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
 }
 
 #[cube]
-fn register_rhs_size<R: Numeric>(def: &MmaDefinition<R, R, R>) {
+pub fn register_rhs_size<R: Numeric>(def: &MmaDefinition<R, R, R>) {
     let vr = def.vector_size(MatrixIdent::B);
     intrinsic!(|scope| {
         scope.register_size::<NR>(vr);
