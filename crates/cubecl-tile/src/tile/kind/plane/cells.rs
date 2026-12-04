@@ -402,18 +402,27 @@ mod tests {
         assert_eq!(widest(&rdna4(), MatrixLayout::RowMajor), 8);
     }
 
-    /// An RDNA3 or CDNA lane holds one column of its rows, so a line is regrouped among the
-    /// `width` lanes that hold its columns.
+    /// A CDNA lane holds one column of its rows, and an RDNA3 lane, which runs its instruction
+    /// transposed, one row of its columns' parity: a line across them is regrouped among the
+    /// `width` lanes that hold its cells.
     #[test]
     fn lanes_holding_a_column_regroup_a_line_among_them() {
         let four = Some(CellLines {
             width: 4,
             holders: 4,
         });
-        assert_eq!(of(&rdna3(), MatrixLayout::RowMajor, 4), four);
-        assert_eq!(widest(&rdna3(), MatrixLayout::RowMajor), 8);
+        assert_eq!(of(&rdna3(), MatrixLayout::ColMajor, 4), four);
+        assert_eq!(widest(&rdna3(), MatrixLayout::ColMajor), 8);
         assert_eq!(of(&cdna3(), MatrixLayout::RowMajor, 4), four);
         assert_eq!(widest(&cdna3(), MatrixLayout::RowMajor), 4);
+    }
+
+    /// An RDNA3 row is split between two lanes half a plane apart, every other column each: no
+    /// line along it wider than a cell is regrouped yet.
+    #[test]
+    fn a_row_split_by_parity_writes_a_cell_at_a_time() {
+        assert_eq!(of(&rdna3(), MatrixLayout::RowMajor, 2), None);
+        assert_eq!(widest(&rdna3(), MatrixLayout::RowMajor), 1);
     }
 
     /// A line wider than a lane's cells, or than the lanes that share its rows, is refused.

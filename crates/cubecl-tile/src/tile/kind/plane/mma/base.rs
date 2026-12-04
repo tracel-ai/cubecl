@@ -2,7 +2,7 @@
 
 use cubecl::{
     cmma::{LdMatrixForm, MatrixIdent, MatrixLayout, MmaDefinition},
-    ir::ElementPositions,
+    ir::{AccumulatorAsA, ElementPositions},
     prelude::*,
 };
 
@@ -1736,9 +1736,28 @@ fn held_cell<A: Numeric, B: Numeric, CD: Numeric>(
 /// wider operand's `A` lays its cells otherwise (a `tf32` one along the columns first), and is
 /// refused.
 ///
+/// Where each half of the plane holds a row's columns of one parity and the `A` the whole row in
+/// both ([`AccumulatorAsA::HalvesByParity`], RDNA3), each lane takes the other parity's cells from
+/// the lane half a plane away, one exchange a cell.
+///
 /// The `A` lies row-major, as the accumulators hold their rows, whatever layout `spec` states.
 #[cube]
 pub fn accumulators_as_a<L: Numeric>(
+    accs: &Sequence<PlaneTile>,
+    #[comptime] spec: MmaFragmentSpec,
+) -> MmaData {
+    let target = comptime::target_properties().comptime();
+    match target.mma.accumulator_as_a() {
+        Some(AccumulatorAsA::HalvesByParity) => {
+            accumulators_across_halves_as_a::<L>(accs, spec, target.mma.const_plane_lane_count)
+        }
+        _ => accumulators_held_as_a::<L>(accs, spec),
+    }
+}
+
+/// [`accumulators_as_a`] where a lane holds its accumulators' cells as it holds them of the `A`.
+#[cube]
+fn accumulators_held_as_a<L: Numeric>(
     accs: &Sequence<PlaneTile>,
     #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
@@ -1820,6 +1839,85 @@ pub fn accumulators_as_a<L: Numeric>(
                 });
                 let mut vector = registers[register];
                 vector.insert(slot, acc[i].extract(e));
+                registers[register] = vector;
+            }
+        }
+    }
+    MmaData {
+        fragment: MmaFragment::new_Lhs(Raw::<Registers<NL>>::of::<L>(registers)),
+        spec: comptime!(MmaFragmentSpec {
+            layout: MatrixLayout::RowMajor,
+            ..spec
+        }),
+    }
+}
+
+/// [`accumulators_as_a`] across the halves of a plane of `lanes` lanes: the `n`th cell of
+/// accumulator `j` a lane holds is its row's column `2n` in the first half and `2n + 1` in the
+/// second, which is the `A`'s cell `j · width + 2n` or `+ 1`; each lane sends its cell to the lane
+/// half a plane away and keeps the one it gets for the other parity.
+#[cube]
+fn accumulators_across_halves_as_a<L: Numeric>(
+    accs: &Sequence<PlaneTile>,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] lanes: u32,
+) -> MmaData {
+    let MmaShape { m, n, k } = spec.shape;
+    let count = comptime!(accs.len());
+    comptime!(assert!(
+        k.is_multiple_of(count),
+        "accumulators_as_a: {count} accumulators share the {k} columns of the A operand unevenly"
+    ));
+    let width = k / count;
+    let acc_def = MmaDefinition::<L, L, L>::new(m, width, width);
+    let a_def = MmaDefinition::<L, L, L>::new(m, n, k);
+    register_lhs_size::<L>(&a_def);
+    let acc_regs = acc_def.vectors_per_lane(MatrixIdent::Accumulator);
+    let acc_width = acc_def.vector_size(MatrixIdent::Accumulator);
+    let a_regs = a_def.vectors_per_lane(MatrixIdent::A);
+    let a_width = a_def.vector_size(MatrixIdent::A);
+    let acc_cells = comptime!(acc_regs * acc_width);
+    comptime!(assert!(
+        2 * acc_cells == width && count * width == a_regs * a_width,
+        "accumulators_as_a: {count} accumulators of {m}x{width} hold {acc_cells} cells a lane, \
+         half of each row, and the A operand of an {m}x{n}x{k} contraction {}",
+        a_regs * a_width
+    ));
+    let half = lanes / 2;
+    let second_half = UNIT_POS_PLANE >= half;
+    let mut registers = Array::<Vector<L, NL>>::new(a_regs);
+    #[unroll]
+    for j in 0..count {
+        let acc = match accs.index(j) {
+            PlaneTile::Mma(data) => match &data.fragment {
+                MmaFragment::Acc(acc) => acc.at::<L>(),
+                MmaFragment::Lhs(_)
+                | MmaFragment::Rhs(_)
+                | MmaFragment::LhsBlockScaled(..)
+                | MmaFragment::RhsBlockScaled(..) => {
+                    panic!("accumulators_as_a: only an accumulator is reread as the A operand")
+                }
+            },
+            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+                panic!("accumulators_as_a: only a manual-mma accumulator is reread as an operand")
+            }
+        };
+        #[unroll]
+        for i in 0..acc_regs {
+            #[unroll]
+            for e in 0..acc_width {
+                let held = acc[i].extract(e);
+                let sent = plane_shuffle_xor(held, half);
+                let even = select(second_half, sent, held);
+                let odd = select(second_half, held, sent);
+                let column = comptime!(j * width + 2 * (i * acc_width + e));
+                let (register, slot) = comptime!(register_slot(column, a_width));
+                let mut vector = registers[register];
+                vector.insert(slot, even);
+                registers[register] = vector;
+                let (register, slot) = comptime!(register_slot(column + 1, a_width));
+                let mut vector = registers[register];
+                vector.insert(slot, odd);
                 registers[register] = vector;
             }
         }
