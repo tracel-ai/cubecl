@@ -35,6 +35,7 @@ pub mod shared {
         },
         pass::{Analysis, AnalysisManager},
         r#type::TypeHandle,
+        utils::table::IMap,
         value::Value,
     };
 
@@ -86,9 +87,9 @@ pub mod shared {
         /// Map of all shared memories by their ID. Populated during the first pass with all
         /// accessed shared memories.
         pub shared_memories: HashMap<Value, MemoryResource>,
-        /// Map of allocations for each shared memory by its ID. Populated after the analysis, and
-        /// should contain all memories from `shared_memories`.
-        pub allocations: HashMap<Value, SmemAllocation>,
+        /// Allocations keyed by shared memory ID, in declaration order so lowering assigns
+        /// reproducible names to the slices it creates.
+        pub allocations: IMap<Value, SmemAllocation>,
     }
 
     impl Analysis for SharedLiveness {
@@ -118,7 +119,7 @@ pub mod shared {
             );
             let mut state = Self {
                 shared_memories: walk.shared_memories.iter().copied().collect(),
-                allocations: HashMap::new(),
+                allocations: IMap::default(),
             };
             for &(root_ptr, smem) in &walk.shared_memories {
                 let released = walk.released_to(root_ptr);
