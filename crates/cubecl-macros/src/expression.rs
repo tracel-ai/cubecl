@@ -123,6 +123,7 @@ pub enum Expression {
         condition: Box<Expression>,
         then_block: Block,
         else_branch: Option<Box<Expression>>,
+        no_speculate: bool,
     },
     Switch {
         value: Box<Expression>,

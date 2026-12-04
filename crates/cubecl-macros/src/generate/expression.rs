@@ -439,6 +439,7 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch,
+                ..
             } if condition.is_const() => {
                 let as_const = condition.as_const(context).unwrap();
                 let then_block = then_block.to_tokens(context);
@@ -452,13 +453,14 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
+                no_speculate,
             } if then_block.ret.is_some() && else_branch.needs_terminator() => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expr_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_else_expr_expand_with_no_speculate(scope, #condition, #no_speculate, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
@@ -466,26 +468,28 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
+                no_speculate,
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_else_expand_with_no_speculate(scope, #condition, #no_speculate, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
             Expression::If {
                 condition,
                 then_block,
+                no_speculate,
                 ..
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 quote! {
-                    #path::branch::if_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_expand_with_no_speculate(scope, #condition, #no_speculate, |scope| {#then_block})
                 }
             }
             Expression::Switch {

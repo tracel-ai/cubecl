@@ -9,6 +9,7 @@ use pliron::{
         ops::FuncOp,
         types::FunctionType,
     },
+    dict_key,
     identifier::Identifier,
     irbuild::inserter::OpInsertionPoint,
     linked_list::ContainsLinkedList,
@@ -325,6 +326,8 @@ impl SymbolUserOpInterface for CallOp {
         vec![self.callee(ctx)]
     }
 }
+
+dict_key!(NO_SPECULATE_ATTR, "no_speculate");
 
 #[pliron_op(
     name = "branch.if",

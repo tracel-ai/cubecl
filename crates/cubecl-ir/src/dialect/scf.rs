@@ -10,7 +10,7 @@ use itertools::Itertools;
 use pliron::{
     attribute::AttrObj,
     basic_block::BasicBlock,
-    builtin::attributes::IntegerAttr,
+    builtin::attributes::{IntegerAttr, UnitAttr},
     combine::{
         Parser, attempt, optional,
         parser::char::{self, spaces},
@@ -38,7 +38,7 @@ use crate::{
     attributes::{BoolAttr, IntegerVecAttr, ZeroAttr},
     dialect::{
         BlockPtrExt,
-        branch::{self, ConditionOp, YieldOp},
+        branch::{self, ConditionOp, NO_SPECULATE_ATTR, YieldOp},
     },
     interfaces::{
         CanonicalizeInterface,
@@ -146,16 +146,23 @@ impl BranchToSCFOp for branch::IfOp {
         rewriter: &mut DialectConversionRewriter,
         _: &OperandsInfo,
     ) -> Result<()> {
-        let opds = self.get_operation().operands(ctx);
+        let branch = self.get_operation();
+        let opds = branch.operands(ctx);
         let op = Operation::new(ctx, IfOp::get_concrete_op_info(), vec![], opds, vec![], 0);
+        if branch
+            .get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR)
+            .is_some()
+        {
+            op.set_attr(ctx, &NO_SPECULATE_ATTR, UnitAttr::new());
+        }
 
-        let regions = self.get_operation().regions(ctx);
+        let regions = branch.regions(ctx);
         for region in regions {
             Region::move_to_op(region, op, ctx);
         }
 
         rewriter.append_operation(ctx, op);
-        rewriter.replace_operation(ctx, self.get_operation(), op);
+        rewriter.replace_operation(ctx, branch, op);
         Ok(())
     }
 }

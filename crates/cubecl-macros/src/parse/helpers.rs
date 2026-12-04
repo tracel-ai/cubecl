@@ -108,7 +108,8 @@ impl VisitMut for RemoveHelpers {
     }
 
     fn visit_expr_if_mut(&mut self, i: &mut syn::ExprIf) {
-        i.attrs.retain(|attr| !is_comptime_attr(attr));
+        i.attrs
+            .retain(|attr| !is_comptime_attr(attr) && !is_no_speculate_attr(attr));
         visit_mut::visit_expr_if_mut(self, i);
     }
 
@@ -157,6 +158,10 @@ pub fn is_comptime_attr(attr: &Attribute) -> bool {
 
 pub fn is_unroll_attr(attr: &Attribute) -> bool {
     attr.path().is_ident("unroll")
+}
+
+pub fn is_no_speculate_attr(attr: &Attribute) -> bool {
+    attr.path().is_ident("no_speculate")
 }
 
 pub fn is_expr_attribute(attr: &Attribute) -> bool {

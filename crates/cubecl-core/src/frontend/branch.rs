@@ -2,7 +2,10 @@ use alloc::vec::Vec;
 use cubecl_ir::{
     ExpandState, ExpandValue, OpInserter,
     dialect::{
-        branch::{ConditionOp, IfOp, RangeLoopOp, SwitchOp, UnreachableOp, WhileOp},
+        OperationPtrExt,
+        branch::{
+            ConditionOp, IfOp, NO_SPECULATE_ATTR, RangeLoopOp, SwitchOp, UnreachableOp, WhileOp,
+        },
         general::BoolAndOp,
     },
     pliron::{irbuild::inserter::Inserter, r#type::TypedHandle},
@@ -12,7 +15,7 @@ use cubecl_ir::{
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
-        attributes::IntegerAttr,
+        attributes::{IntegerAttr, UnitAttr},
         op_interfaces::OneRegionInterface,
         types::{IntegerType, Signedness},
     },
@@ -100,6 +103,15 @@ fn for_expand_dyn<I: Iterable>(
 }
 
 pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnce(&Scope)) {
+    if_expand_with_no_speculate(scope, condition, false, block);
+}
+
+pub fn if_expand_with_no_speculate(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    no_speculate: bool,
+    block: impl FnOnce(&Scope),
+) {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
         Some(cond) => {
@@ -109,7 +121,7 @@ pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnc
         }
         None => {
             let cond = condition.read_value(scope);
-            let if_op = IfOp::new(scope.ctx_mut(), cond);
+            let if_op = new_if_op(scope, cond, no_speculate);
 
             let then_block = if_op.then_block(scope.ctx());
             let then_child = scope.branch_child(OpInserter::new_at_block_start(then_block));
@@ -124,6 +136,15 @@ pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnc
             scope.update_flags_after_branch(&[then_child, else_child]);
         }
     }
+}
+
+fn new_if_op(scope: &Scope, condition: Value, no_speculate: bool) -> IfOp {
+    let op = IfOp::new(scope.ctx_mut(), condition);
+    if no_speculate {
+        op.get_operation()
+            .set_attr(scope.ctx(), &NO_SPECULATE_ATTR, UnitAttr::new());
+    }
+    op
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -162,6 +183,15 @@ pub fn if_else_expand(
     condition: NativeExpand<bool>,
     then_block: impl FnOnce(&Scope),
 ) -> IfElseExpand {
+    if_else_expand_with_no_speculate(scope, condition, false, then_block)
+}
+
+pub fn if_else_expand_with_no_speculate(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    no_speculate: bool,
+    then_block: impl FnOnce(&Scope),
+) -> IfElseExpand {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
         Some(true) => {
@@ -171,7 +201,7 @@ pub fn if_else_expand(
         Some(false) => IfElseExpand::ComptimeElse,
         None => {
             let cond = condition.read_value(scope);
-            let if_op = IfOp::new(scope.ctx_mut(), cond);
+            let if_op = new_if_op(scope, cond, no_speculate);
             let if_block = if_op.then_block(scope.ctx());
             let then_child = scope.branch_child(OpInserter::new_at_block_start(if_block));
             then_block(&then_child);
@@ -232,6 +262,15 @@ pub fn if_else_expr_expand<C: RuntimeAssign>(
     condition: NativeExpand<bool>,
     then_block: impl FnOnce(&Scope) -> C,
 ) -> IfElseExprExpand<C::Expand> {
+    if_else_expr_expand_with_no_speculate(scope, condition, false, then_block)
+}
+
+pub fn if_else_expr_expand_with_no_speculate<C: RuntimeAssign>(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    no_speculate: bool,
+    then_block: impl FnOnce(&Scope) -> C,
+) -> IfElseExprExpand<C::Expand> {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
         Some(true) => {
@@ -241,7 +280,7 @@ pub fn if_else_expr_expand<C: RuntimeAssign>(
         Some(false) => IfElseExprExpand::ComptimeElse,
         None => {
             let cond = condition.read_value(scope);
-            let if_op = IfOp::new(scope.ctx_mut(), cond);
+            let if_op = new_if_op(scope, cond, no_speculate);
             let then_body = if_op.then_block(scope.ctx());
             let then_child = scope.branch_child(OpInserter::new_at_block_start(then_body));
             let ret = then_block(&then_child);

@@ -14,7 +14,7 @@ use core::{
 
 use alloc::{format, rc::Rc};
 use cubecl_ir::{
-    dialect::{BlockPtrExt, RegionPtrExt},
+    dialect::{BlockPtrExt, RegionPtrExt, branch::NO_SPECULATE_ATTR},
     interfaces::{
         Deterministic,
         control_flow::{
@@ -35,6 +35,7 @@ use hi_sparse_bitset::ops;
 use itertools::Itertools;
 use pliron::{
     basic_block::BasicBlock,
+    builtin::attributes::UnitAttr,
     graph::{ControlFlowGraph, walkers::uninterruptible::immutable::walk_op},
     printable::{self, Printable},
     utils::table::{HMap, IMap},
@@ -926,6 +927,9 @@ fn is_region_op_divergent(
     region_op: &dyn UniformRegionOpInterface,
 ) -> bool {
     let op = region_op.get_operation();
+    if op.get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR).is_some() {
+        return false;
+    }
     let mut operands = SmallPtrVec::new();
     for opd in op.deref(ctx).operands() {
         let Some(lattice) = solver.lookup_state::<DynamicUniformityLattice>(opd) else {

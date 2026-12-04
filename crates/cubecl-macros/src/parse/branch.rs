@@ -9,7 +9,7 @@ use crate::{
     expression::{Block, Expression, MatchArm},
     parse::{
         expression::{add_variables_from_pat, is_runtime_compatible_variant, unwrap_noop},
-        helpers::is_comptime_attr,
+        helpers::{is_comptime_attr, is_no_speculate_attr},
     },
     scope::{ClosureScope, Context},
     statement::Statement,
@@ -119,6 +119,7 @@ pub fn expand_loop(loop_expr: ExprLoop, context: &mut Context) -> syn::Result<Ex
 
 pub fn expand_if(if_expr: ExprIf, context: &mut Context) -> syn::Result<Expression> {
     let span = if_expr.span();
+    let no_speculate = if_expr.attrs.iter().any(is_no_speculate_attr);
     let condition = Expression::from_branch_selector_value(*if_expr.cond, context)
         .map_err(|_| syn::Error::new(span, "Unsupported if condition"))?;
 
@@ -161,6 +162,7 @@ pub fn expand_if(if_expr: ExprIf, context: &mut Context) -> syn::Result<Expressi
         condition: Box::new(condition),
         then_block,
         else_branch,
+        no_speculate,
     })
 }
 
