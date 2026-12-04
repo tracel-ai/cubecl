@@ -1,6 +1,6 @@
 use cubecl_ir::{
     CanMaterialize, HasSideEffects, NoSideEffects,
-    dialect::memory::MemoryScopeAttr,
+    dialect::{memory::MemoryScopeAttr, scf::BranchToSCFPass},
     interfaces::{
         Deterministic,
         side_effects::{MemoryEffect, MemoryEffectsOp},
@@ -13,8 +13,8 @@ use cubecl_opt::{
 };
 use expect_test::expect;
 use pliron::{
-    basic_block::BasicBlock, common_traits::Named,
-    graph::walkers::uninterruptible::immutable::walk_op, init_env_logger_for_tests,
+    basic_block::BasicBlock, builtin::attributes::UnitAttr, common_traits::Named,
+    graph::walkers::uninterruptible::immutable::walk_op, ident, init_env_logger_for_tests,
     irfmt::parsers::spaced, operation::verify_operation, parsable::parse_from_str,
     result::ExpectOk,
 };
@@ -852,6 +852,89 @@ fn pre_divergent_branch_requires_speculative_mode() -> Result<()> {
             find_single_op(ctx, op, "scf.if").result(ctx),
         );
     })
+}
+
+#[test]
+fn pre_no_speculate_branch_keeps_shape_conditional() -> Result<()> {
+    let input = r#"
+    builtin.module @module {
+      ^module_block():
+      builtin.func @f: builtin.function <(cube.index) -> (cube.index)>
+          [entry_point: cube.entrypoint_abi <cube_dim: (1, 1, 1)>] {
+        ^entry(dim: cube.index):
+          cond = plane.elect () [] []: <() -> (cube.bool)>;
+          result = scf.if cond : cube.index then {
+            ^then():
+              shape = cube.shape (dim) [] [cube_shape_buffer_idx: cube.index 0]: <(cube.index) -> (cube.index)>;
+              branch.yield (shape)
+          } else {
+            ^else():
+              branch.yield (dim)
+          };
+          branch.return result
+      }
+    }
+    "#;
+
+    for marked in [false, true] {
+        let ctx = &mut Context::new();
+        let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+        let branch = find_single_op(ctx, root, "scf.if");
+        if marked {
+            branch.set_attr(ctx, &ident!("no_speculate"), UnitAttr::new());
+        }
+
+        verify_operation(root, ctx)?;
+        run_pre(ctx, root, AnticipatedMode::Speculative, InsertMode::Sparse)?;
+        verify_operation(root, ctx)?;
+
+        assert_eq!(find_ops(ctx, root, "cube.shape").len(), 1);
+        assert_eq!(
+            find_ops_in(ctx, root, "entry", "cube.shape").len(),
+            usize::from(!marked),
+            "marked: {marked}",
+        );
+        assert_eq!(
+            find_ops_in(ctx, root, "then", "cube.shape").len(),
+            usize::from(marked),
+            "marked: {marked}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn branch_to_scf_preserves_no_speculate() -> Result<()> {
+    let input = r#"
+    builtin.module @module {
+      ^module_block():
+      builtin.func @f: builtin.function <(cube.bool) -> ()> {
+        ^entry(cond: cube.bool):
+          branch.if cond then {
+            ^then():
+              branch.yield ()
+          } else {
+            ^else():
+              branch.yield ()
+          };
+          branch.return
+      }
+    }
+    "#;
+    let ctx = &mut Context::new();
+    let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+    let marker = ident!("no_speculate");
+    find_single_op(ctx, root, "branch.if").set_attr(ctx, &marker, UnitAttr::new());
+
+    BranchToSCFPass::default().run(root, ctx, &mut AnalysisManager::default())?;
+    verify_operation(root, ctx)?;
+
+    assert!(
+        find_single_op(ctx, root, "scf.if")
+            .get_attr::<UnitAttr>(ctx, &marker)
+            .is_some()
+    );
+    Ok(())
 }
 
 #[test]

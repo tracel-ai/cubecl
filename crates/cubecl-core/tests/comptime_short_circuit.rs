@@ -5,7 +5,9 @@ use cubecl::prelude::*;
 use cubecl_core as cubecl;
 use cubecl_core::ir::{
     AddressType,
-    pliron::linked_list::ContainsLinkedList,
+    dialect::branch::IfOp,
+    pliron::{builtin::attributes::UnitAttr, ident, linked_list::ContainsLinkedList},
+    prelude::OperationPtrExt,
     settings::{Dim3, ExecutionMode, KernelSettings},
 };
 
@@ -26,6 +28,31 @@ fn pick_below(tile: u32, tiles: u32, #[comptime] reversed: bool) -> u32 {
     } else {
         tiles
     }
+}
+
+#[cube]
+fn pick_below_no_speculate(tile: u32, tiles: u32) -> u32 {
+    #[no_speculate]
+    if tile < tiles { tile } else { tiles }
+}
+
+#[test]
+fn no_speculate_if_marks_branch_op() {
+    expand_counting(|scope, tile, tiles| {
+        pick_below_no_speculate::expand(scope, tile, tiles);
+        let ctx = scope.ctx();
+        let block = scope.state().entry_func.get_entry_block(ctx);
+        let branch = block
+            .deref(ctx)
+            .iter(ctx)
+            .find(|op| op.is_op::<IfOp>(ctx))
+            .unwrap();
+        assert!(
+            branch
+                .get_attr::<UnitAttr>(ctx, &ident!("no_speculate"))
+                .is_some()
+        );
+    });
 }
 
 /// The number of ops in the kernel's entry block.
