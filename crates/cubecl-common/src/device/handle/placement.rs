@@ -55,6 +55,23 @@ impl ProcessCpus {
         self.parallelism
     }
 
+    /// Whether the process may run on `cpu`, where its threads may be kept under one cache and
+    /// the calling thread's own CPUs may be fewer; `None` where no thread is ever kept anywhere.
+    pub fn allows_cpu(&self, cpu: usize) -> Option<bool> {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        {
+            let cpu = u32::try_from(cpu).unwrap_or(UNKNOWN_CPU);
+            self.domains
+                .as_ref()
+                .map(|domains| domains.of_cpu(cpu).is_some())
+        }
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        {
+            let _ = cpu;
+            None
+        }
+    }
+
     /// Lets the calling thread run on every CPU, undoing the cache it inherited from a server.
     pub fn spread_current_thread(&self) {
         #[cfg(all(target_os = "linux", not(miri)))]

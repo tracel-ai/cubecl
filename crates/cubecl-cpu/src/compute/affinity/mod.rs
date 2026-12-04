@@ -246,6 +246,26 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_kept_on_one_cpu_still_sees_every_active_core() {
+        // Only where the process spans several caches may a server thread be kept under one.
+        if cubecl_common::device_handle::ProcessCpus::get()
+            .allows_cpu(0)
+            .is_none()
+        {
+            return;
+        }
+        let every = ids(get_active_cores());
+        let first = CoreId(every[0]);
+        let seen = std::thread::spawn(move || {
+            set_for_current(first);
+            ids(get_active_cores())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen, every);
+    }
+
+    #[test]
     fn physical_core_is_a_sibling_no_higher_than_the_cpu_and_its_own_core() {
         for cpu in Platform::active_cpus() {
             let core = Platform::physical_core(cpu);

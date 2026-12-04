@@ -121,14 +121,14 @@ none, so they never refuse a kernel. Autotune results measured with spills refus
 apart from the others, so turning the option on retunes rather than serving a winner that spills.
 
 **Register spills in races** (`refuse_register_spills_in_races`, default `true`): the same
-refusal, only for an autotune race's warmup of a candidate, the run that loads its kernels before
-the race measures it. The kernel loads and is stored all the same, so it never compiles twice, and
-every other launch of it, a plain launch or a measured sample, runs it with its spills. The race
-places the refused candidate again by its priority lowered for the spill, an estimated slowdown of
-5% for a few spilled values up to 15% at 128 bytes a unit and 15% more for each doubling past
-that, then measures it: a candidate that fits is measured first, and a spilling one only where the
-race still reaches it. A race whose every candidate spills measures them all and keeps the fastest
-like any winner. This option does not store its autotune results apart.
+refusal, only for the launches of an autotune race that holds its device exclusively (the default
+device access of a tunable set). A race drops a candidate that spills, while every other launch of
+the kernel, a plain launch, a race sharing the device or a tune nested in a candidate, loads it as
+before. When a race measured no candidate and none ran with only its timing failed, the first
+candidate in plan order refused for spilling wins unmeasured, with a warning, and runs with its
+spills. This option does not store its autotune results apart: results
+stored before it existed, spilling winners included, are still served; only keys tuned from now on
+drop spilling candidates.
 
 **Example:**
 

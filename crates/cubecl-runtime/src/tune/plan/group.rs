@@ -26,12 +26,6 @@ pub struct TuneGroup<K> {
 /// A priority function, of a group or of a member within it.
 pub type PriorityFunc<K> = Arc<dyn Fn(&K) -> i8 + Send + Sync>;
 
-/// How much slower than its estimate one member priority lower of an
-/// [ordered](TuneGroup::ordered) group is: its members' priorities are levels of their predicted
-/// times, one level for each ten percent. A race that learns a member is slower than its estimate
-/// said, as a kernel that spills registers is, places it again by this scale.
-pub const PRIORITY_LEVEL_RATIO: f64 = 1.1;
-
 /// Identifies a [`TuneGroup`]: two groups may share a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId(pub u32);
@@ -129,8 +123,7 @@ impl<K> TuneGroup<K> {
     }
 
     /// A group whose member priorities order one round rather than cut it off: every member with
-    /// a non-negative priority is in the batch, best first. A member's priority is a level of its
-    /// predicted time, one lower for each [`PRIORITY_LEVEL_RATIO`] it is predicted slower.
+    /// a non-negative priority is in the batch, best first.
     ///
     /// The batch is benchmarked in that order, and natively the short circuit may end it at the
     /// first candidate under the [bounds](crate::tune::Bounds)' time limit, as its [`Patience`]

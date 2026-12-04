@@ -31,11 +31,4 @@ impl<I: TuneInputs, Out: 'static> TuneFn<I, Out> {
     pub fn race<'a>(&self, inputs: <I as TuneInputs>::At<'a>) -> Result<Out, AutotuneError> {
         crate::execution::race(|| (self.func)(inputs))
     }
-
-    /// Run the function as an autotune race warms a candidate up, to load its kernels before
-    /// measuring it: what it launches is [issued for the warmup](crate::execution::LaunchPurpose::RaceWarmup),
-    /// so a kernel that spills registers may be refused to it.
-    pub fn warm_up<'a>(&self, inputs: <I as TuneInputs>::At<'a>) -> Result<Out, AutotuneError> {
-        crate::execution::warm_up_for_race(|| (self.func)(inputs))
-    }
 }

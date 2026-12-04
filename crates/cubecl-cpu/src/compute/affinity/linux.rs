@@ -1,6 +1,7 @@
 use std::mem;
 
 use super::{CoreId, ThreadAffinity};
+use cubecl_common::device_handle::ProcessCpus;
 use libc::{
     CPU_ISSET, CPU_SET, CPU_SETSIZE, SYS_gettid, cpu_set_t, sched_getaffinity, sched_setaffinity,
     syscall,
@@ -10,9 +11,16 @@ pub(super) struct Platform;
 
 impl ThreadAffinity for Platform {
     fn active_cpus() -> Vec<CoreId> {
+        // The pool starts on a device's server thread, which may be kept under one last-level
+        // cache: the process's CPUs, not that thread's, are the ones a cube's units run on.
+        let process = ProcessCpus::get();
         let affinity_mask = get_affinity_mask();
         (0..CPU_SETSIZE as usize)
-            .filter(|i| unsafe { CPU_ISSET(*i, &affinity_mask) })
+            .filter(|i| {
+                process
+                    .allows_cpu(*i)
+                    .unwrap_or_else(|| unsafe { CPU_ISSET(*i, &affinity_mask) })
+            })
             .map(CoreId)
             .collect()
     }

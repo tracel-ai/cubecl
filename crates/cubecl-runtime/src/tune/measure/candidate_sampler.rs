@@ -4,7 +4,7 @@ use cubecl_common::profile::ProfileDuration;
 use cubecl_environment::sync::{AtomicBool, Ordering};
 
 use crate::client::{Client, ProfileWindow, Profiler, WindowStart};
-use crate::execution::{StreamMode, StreamModeOverride};
+use crate::execution::{StreamMode, StreamModeOverride, hold_for_races};
 use crate::server::{ProfileError, ServerError};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
 use crate::tune::measure::tune_fn::TuneFn;
@@ -112,13 +112,8 @@ impl<'c> CandidateSampler<'c> {
 
         // The profile is dropped without being resolved: a warmup only exists to surface a
         // failure to compile or launch, which is what the error carries — so nothing is evicted
-        // for it, either. Run as a warmup, its kernel that spills registers may be refused.
-        let name = operation.name();
-        let warmed = self.profile(
-            move || self.contained_race(name, || operation.warm_up(inputs)),
-            name,
-        );
-        sampled(warmed).map(|_| ())
+        // for it, either.
+        self.sample_once(operation, inputs, None).map(|_| ())
     }
 
     /// Run `operation` `round_count` times, each profiled and none resolved, to trigger
@@ -188,7 +183,9 @@ impl<'c> CandidateSampler<'c> {
 
 impl CandidateSampler<'_> {
     /// [`hold`](Self::hold) under exclusive access: a hold that fails once `task` started is
-    /// `task`'s own panic, raised again.
+    /// `task`'s own panic, raised again. The races `task` runs are
+    /// [exclusive](crate::execution::LaunchPurpose::ExclusiveRace): no other launch loads a kernel
+    /// while the device is held, so the server may refuse theirs for spilling registers.
     fn hold_exclusively<'t, R: Send + 'static>(
         &self,
         task: impl FnOnce() -> R + Send + 't,
@@ -197,7 +194,7 @@ impl CandidateSampler<'_> {
         let running = &started;
         let held = self.client.exclusive(move || {
             running.store(true, Ordering::Relaxed);
-            task()
+            hold_for_races(task)
         });
         assert!(
             held.is_ok() || !started.load(Ordering::Relaxed),

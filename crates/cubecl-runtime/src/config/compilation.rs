@@ -74,23 +74,24 @@ pub struct CompilationConfig {
     #[serde(default)]
     pub refuse_register_spills: bool,
     /// Whether a kernel that spills registers fails to compile, as
-    /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, for an autotune
-    /// race's warmup of a candidate alone: the run that loads its kernels before the race
-    /// measures it. The kernel loads and is stored all the same, and every other launch of it runs
-    /// it with its spills. The race places the refused candidate again behind the ones its
-    /// estimate, slowed by the spill, now ranks ahead of it, then measures it without a warmup: a
-    /// candidate that fits is measured first, a spilling one only where the race still reaches it,
-    /// and a race whose every candidate spills measures them all. On by default. Set by
+    /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, only for the
+    /// launches of an autotune race that holds its device to itself
+    /// ([`TuneDeviceAccess::Exclusive`](crate::tune::TuneDeviceAccess::Exclusive)). A race then
+    /// drops a candidate that spills, while every other launch of the kernel loads it, a tune
+    /// nested in a candidate included. When a race measured no candidate and none ran with only
+    /// its timing failed, the first candidate in plan order refused for spilling wins unmeasured,
+    /// and runs with its spills. On by default. Set by
     /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
     ///
     /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its
-    /// tunes apart: a winner that spills is measured like any other.
+    /// tunes apart: a tune an earlier build stored with spills accepted, a spilling winner
+    /// included, is still served, and races only for the keys with no stored tune refuse spills.
     #[serde(default = "refuse_register_spills_in_races_by_default")]
     pub refuse_register_spills_in_races: bool,
 }
 
-/// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
-/// candidates that fit before it.
+/// Races refuse spilling candidates unless told otherwise: their launches are the only ones a
+/// refusal can fail, and a race falls back on a refused candidate when it has nothing else.
 fn refuse_register_spills_in_races_by_default() -> bool {
     true
 }

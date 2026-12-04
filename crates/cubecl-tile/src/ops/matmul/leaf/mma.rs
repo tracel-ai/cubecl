@@ -72,15 +72,9 @@ fn contract_into<A: Numeric, L: Numeric, R: Numeric>(
 ) {
     let stepped = contracts_as_it_loads::<L, R>(lhs, rhs, lhs_spec, rhs_spec, load);
     match comptime!((stepped, fragments)) {
-        (true, FragmentLoads::Ahead { steps_ahead }) => mma_as_it_loads::<A, L, R>(
-            lhs,
-            rhs,
-            acc,
-            lhs_spec,
-            rhs_spec,
-            steps_ahead,
-            fragments.boundary(),
-        ),
+        (true, FragmentLoads::Ahead { steps_ahead }) => {
+            mma_as_it_loads::<A, L, R>(lhs, rhs, acc, lhs_spec, rhs_spec, steps_ahead)
+        }
         _ => mma_loaded_whole::<A, L, R>(lhs, rhs, acc, lhs_spec, rhs_spec, load),
     }
 }
@@ -115,9 +109,9 @@ fn contracts_as_it_loads<L: Numeric, R: Numeric>(
 
 /// `acc += lhs · rhs` out of two plain shared-memory windows `lhs_spec.shape.k` deep, an
 /// instruction at a time, each step's fragments loaded `steps_ahead` steps before its instruction
-/// into a ring of `steps_ahead + 1` slots of each factor, each instruction between two marks of
-/// `boundary`: no load moves across one, and the unit holds the ring alone, rather
-/// than every step of both factors.
+/// into a ring of `steps_ahead + 1` slots of each factor. The scheduler is fenced around each
+/// instruction, so no load moves across one and the unit holds the ring alone, rather than every
+/// step of both factors.
 #[cube]
 fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
     lhs: &Tile,
@@ -126,7 +120,6 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
     #[comptime] lhs_spec: MmaFragmentSpec,
     #[comptime] rhs_spec: MmaFragmentSpec,
     #[comptime] steps_ahead: usize,
-    boundary: PipelineBoundary,
 ) {
     let shape = lhs_spec.shape;
     let MmaShape { m, n, k } = shape;
@@ -174,7 +167,7 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
                 loaded,
             );
         }
-        boundary.mark();
+        schedule_barrier();
         let slots = ring.slots_of(step);
         let mut a = Array::<Vector<L, NL>>::new(ring.a_vector_count);
         let mut b = Array::<Vector<R, NR>>::new(ring.b_vector_count);
@@ -187,7 +180,7 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
             b[i] = b_ring[slots.b_vector + i];
         }
         def.execute_inplace(&a, &b, acc);
-        boundary.mark();
+        schedule_barrier();
     }
 }
 

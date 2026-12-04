@@ -70,7 +70,9 @@ pub(crate) use countable::TuneOutcome;
 // Only a persisted pick names it.
 #[cfg_attr(not(persistence), allow(unused_imports))]
 pub(crate) use countable::TuneHandling;
-pub(crate) use purpose::{race, run_provisionally, warm_up_for_race};
+#[cfg(feature = "autotune-checks")]
+pub(crate) use purpose::share_races;
+pub(crate) use purpose::{hold_for_races, race, run_decided, run_provisionally};
 pub(crate) use registration::TuneRegistration;
 pub(crate) use stream_mode::ServiceStream;
 pub(crate) use stream_mode_setter::STREAM_MODES;

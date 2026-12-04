@@ -55,9 +55,9 @@ pub struct KernelLoader<T: CompilationTarget> {
     /// whose launch never came compiles again rather than keeping a stale
     /// error: what the launch is spared is one compile, not every later one.
     ///
-    /// A kernel refused for spilling registers is kept here only where
-    /// spills are refused to every launch: a race warmup refuses a loaded
-    /// kernel.
+    /// A kernel refused for spilling registers is reported only to a launch
+    /// that refuses spills too: an ordinary launch of it compiles it again,
+    /// and loads it.
     failed: HashMap<ArtifactId<VariantOf<T>>, LaunchError>,
     /// How many threads compile at once.
     parallelism: usize,
@@ -116,11 +116,10 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// when it was queued. The failure is reported once and not kept, so the
     /// next launch of the kernel tries again.
     ///
-    /// [`CompilationError::RegisterSpill`] when `kernel`'s compiler reported
-    /// one, for every launch where spills are refused everywhere, and else
-    /// for a race's warmup where spills are refused in races: the kernel
-    /// loads and is stored at once, so every other launch runs it without
-    /// compiling.
+    /// [`CompilationError::RegisterSpill`] for a launch that refuses spills,
+    /// when `kernel`'s compiler reported one: kept with the kernel once it
+    /// loaded, so every such launch of it is refused, while every other
+    /// launch loads it.
     pub fn load(
         &mut self,
         kernel: &dyn CubeKernel,
@@ -137,7 +136,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
 
     /// The kernel loaded for `id`, for the launch loading it on this thread,
     /// which is recorded when it is the work's first, or its refusal where it
-    /// spills registers and the launch is a race warmup that refuses spills.
+    /// spills registers and the launch refuses spills.
     fn launch_loaded(
         &mut self,
         kernel: &dyn CubeKernel,
@@ -145,14 +144,12 @@ impl<T: CompilationTarget> KernelLoader<T> {
     ) -> Option<Result<T::Loaded, LaunchError>> {
         let refusal = self.spill_refusal;
         let loaded = self.loaded.get_mut(id)?;
-        // Only a kernel that spills reads the launch's purpose here, on
-        // every launch of it: a race's warmup is refused it.
+        // Loaded by a launch that accepted its spills, it is refused to a
+        // launch that does not. Only a kernel that spills reads the launch's
+        // purpose here, on every launch of it.
         if let Some(report) = loaded.spill
-            && refusal.in_races
-            && LaunchPurpose::running() == LaunchPurpose::RaceWarmup
+            && refusal.refuses(LaunchPurpose::running())
         {
-            StatisticsRecorder::current()
-                .inspect(|recorder| recorder.count_later::<KernelOutcome>(KernelHandling::Refused));
             return Some(Err(spill_refused(kernel, report).into()));
         }
         // The per-launch fast path: once the work launched a kernel that
@@ -180,7 +177,14 @@ impl<T: CompilationTarget> KernelLoader<T> {
         loop {
             // A failure is reported as it stands only when nothing else is
             // queued: a batch drops it, and the kernel compiles in that batch.
-            let reported = self.failed.contains_key(id) && self.queue.is_empty();
+            // A spill refusal is reported only to a launch that refuses
+            // spills: any other compiles the kernel again.
+            let refusal = self.spill_refusal;
+            let reported = self
+                .failed
+                .get(id)
+                .is_some_and(|err| refusal.reports(err, LaunchPurpose::running()))
+                && self.queue.is_empty();
             let missing = !self.loaded.contains(id) && !reported;
             let asked = missing.then(|| Request {
                 id: id.clone(),
@@ -427,17 +431,33 @@ impl<T: CompilationTarget + core::fmt::Debug> core::fmt::Debug for KernelLoader<
 /// Which launches a kernel that spills registers is refused to.
 #[derive(Clone, Copy, Debug)]
 struct SpillRefusal {
-    /// Every launch: the kernel never loads.
+    /// Every launch.
     pub everywhere: bool,
-    /// A race's warmups of a loaded kernel.
+    /// The launches of a race that holds its device to itself.
     pub in_races: bool,
 }
 
 impl SpillRefusal {
+    /// Whether a launch issued for `purpose` refuses a kernel that spills.
+    fn refuses(self, purpose: LaunchPurpose) -> bool {
+        self.everywhere || (self.in_races && purpose == LaunchPurpose::ExclusiveRace)
+    }
+
     /// Whether some launch may refuse a kernel that spills, so its spills are
     /// worth reading.
     fn refuses_any(self) -> bool {
         self.everywhere || self.in_races
+    }
+
+    /// Whether the failure `err`, kept from a batch, is reported to a launch
+    /// issued for `purpose`: every failure is, except a spill refusal to a
+    /// launch that accepts spills, for which the kernel loads.
+    fn reports(self, err: &LaunchError, purpose: LaunchPurpose) -> bool {
+        let spill = matches!(
+            err,
+            LaunchError::CompilationError(CompilationError::RegisterSpill { .. })
+        );
+        !spill || self.refuses(purpose)
     }
 }
 
@@ -866,10 +886,9 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
     /// batch has stored it, and finalizes its own only when there is no store
     /// to take it from.
     ///
-    /// An artifact whose compiler reported a spill, where `refusal` refuses
-    /// spills everywhere, fails as one the device refused, before the device
-    /// sees it, and is never stored. Elsewhere it loads, and a race's warmup
-    /// is refused it once it is loaded.
+    /// An artifact whose compiler reported a spill, for a job `refusal`
+    /// refuses spills to, fails as one the device refused, before the device
+    /// sees it, and is never stored.
     fn load(mut self, target: &mut T, refusal: SpillRefusal) -> JobOutcome<T> {
         if let Step::Waiting { .. } = self.step {
             let Step::Waiting { lowered, source } =
@@ -910,7 +929,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
                     .then(|| T::Compiler::spill_report(&artifact))
                     .flatten()
                     .filter(SpillReport::spills);
-                let refused = spill.filter(|_| refusal.everywhere);
+                let refused = spill.filter(|_| refusal.refuses(self.purpose));
                 let loaded = match refused {
                     Some(report) => Err(spill_refused(self.kernel, report)),
                     None => target.load(&self.id, &artifact),
@@ -1430,39 +1449,28 @@ mod tests {
         )
     }
 
-    /// Spills refused to race warmups where `in_races`, and nowhere else.
-    fn refusing_races(in_races: bool) -> KernelLoader<Fake> {
+    /// Refusing spills in races, a race that holds its device refuses a
+    /// kernel that spills.
+    #[test]
+    #[serial_test::serial(records)]
+    fn an_exclusive_race_refuses_a_spilling_kernel() {
         let mut loader = loader(1);
-        loader.spill_refusal = SpillRefusal {
-            everywhere: false,
-            in_races,
-        };
-        loader
+        loader.spill_refusal.in_races = true;
+
+        let refused = load_for(&mut loader, LaunchPurpose::ExclusiveRace, SPILLING);
+
+        assert!(is_spill_refusal(&refused));
     }
 
-    /// Each race warmup is refused a spilling kernel, compiled once, and every
-    /// other race launch runs it.
+    /// A race sharing its device may load beside other streams' launches,
+    /// so it refuses nothing.
     #[test]
     #[serial_test::serial(records)]
-    fn a_race_warmup_is_refused_a_spilling_kernel_a_race_runs_it() {
-        let mut loader = refusing_races(true);
+    fn a_shared_race_loads_a_spilling_kernel() {
+        let mut loader = loader(1);
+        loader.spill_refusal.in_races = true;
 
-        for _ in 0..2 {
-            let refused = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
-            assert!(is_spill_refusal(&refused));
-        }
         let loaded = load_for(&mut loader, LaunchPurpose::Race, SPILLING);
-
-        assert_eq!(loaded.unwrap(), SPILLING);
-        assert_eq!(loader.target.compiler.lowered(), 1, "compiled once");
-    }
-
-    #[test]
-    #[serial_test::serial(records)]
-    fn a_race_warmup_loads_a_spilling_kernel_when_races_accept_spills() {
-        let mut loader = refusing_races(false);
-
-        let loaded = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
 
         assert_eq!(loaded.unwrap(), SPILLING);
     }
@@ -1470,69 +1478,119 @@ mod tests {
     #[test]
     #[serial_test::serial(records)]
     fn the_work_loads_a_spilling_kernel_when_only_races_refuse_spills() {
-        let mut loader = refusing_races(true);
+        let mut loader = loader(1);
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races: true,
+        };
 
         let loaded = load_for(&mut loader, LaunchPurpose::Work, SPILLING);
 
         assert_eq!(loaded.unwrap(), SPILLING);
     }
 
-    /// A spilling kernel a race warmup refused is stored, as the work will
-    /// load it.
     #[test]
     #[serial_test::serial(records)]
-    fn a_kernel_refused_to_a_race_warmup_is_stored() {
-        let mut loader = refusing_races(true);
-        loader.target.compiler.shared_source = true;
+    fn an_exclusive_race_loads_a_spilling_kernel_when_races_accept_spills() {
+        let mut loader = loader(1);
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        };
 
-        load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING).unwrap_err();
+        let loaded = load_for(&mut loader, LaunchPurpose::ExclusiveRace, SPILLING);
 
-        assert!(
-            !loader.target.by_source.is_empty(),
-            "the artifact should be stored"
-        );
+        assert_eq!(loaded.unwrap(), SPILLING);
     }
 
-    /// A race's gathering only queues its kernels: the batch that compiles
-    /// them refuses nothing, and the race's warmup is the launch refused.
+    /// A race's refusal, kept by the batch that compiled the kernel the race
+    /// queued, is reported to the race's own launch without compiling again.
     #[test]
     #[serial_test::serial(records)]
-    fn a_queued_kernel_is_refused_to_its_race_s_warmup() {
-        let mut loader = refusing_races(true);
+    fn a_queued_refusal_is_reported_to_its_race() {
+        let mut loader = loader(1);
+        loader.spill_refusal.in_races = true;
         let logger = ServerLogger::default();
-        IssuedLaunch::new(LaunchPurpose::Race)
+        IssuedLaunch::new(LaunchPurpose::ExclusiveRace)
             .run(|| loader.enqueue(Box::new(Numbered(SPILLING)), ()));
         loader.compile_queued(&logger);
 
-        let refused = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
+        let refused = load_for(&mut loader, LaunchPurpose::ExclusiveRace, SPILLING);
 
         assert!(is_spill_refusal(&refused));
-        assert_eq!(loader.target.compiler.lowered(), 1, "compiled once");
+        assert_eq!(
+            loader.target.compiler.lowered(),
+            1,
+            "reported, not compiled"
+        );
     }
 
-    /// A spilling kernel the work loaded is still refused to a race warmup.
+    /// A race's refusal, kept by the batch, does not outlive the race: the
+    /// work's launch of the kernel after it compiles it again and loads it.
     #[test]
     #[serial_test::serial(records)]
-    fn a_spilling_kernel_the_work_loaded_is_refused_to_a_race_warmup() {
-        let mut loader = refusing_races(true);
-        load_for(&mut loader, LaunchPurpose::Work, SPILLING).unwrap();
-
-        let refused = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
-
-        assert!(is_spill_refusal(&refused));
-    }
-
-    /// The work still runs the kernel it loaded after a race warmup refused it.
-    #[test]
-    #[serial_test::serial(records)]
-    fn a_refusal_to_a_race_warmup_leaves_the_works_kernel_loaded() {
-        let mut loader = refusing_races(true);
-        load_for(&mut loader, LaunchPurpose::Work, SPILLING).unwrap();
-        load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING).unwrap_err();
+    fn a_race_refusal_is_not_reported_to_the_work() {
+        let mut loader = loader(1);
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races: true,
+        };
+        let logger = ServerLogger::default();
+        IssuedLaunch::new(LaunchPurpose::ExclusiveRace)
+            .run(|| loader.enqueue(Box::new(Numbered(SPILLING)), ()));
+        loader.compile_queued(&logger);
 
         let loaded = load_for(&mut loader, LaunchPurpose::Work, SPILLING);
 
         assert_eq!(loaded.unwrap(), SPILLING);
+    }
+
+    /// A spilling kernel the work loaded is still refused to a race that
+    /// refuses spills.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_spilling_kernel_the_work_loaded_is_refused_to_an_exclusive_race() {
+        let mut loader = loader(1);
+        loader.spill_refusal.in_races = true;
+        load_for(&mut loader, LaunchPurpose::Work, SPILLING).unwrap();
+
+        let refused = load_for(&mut loader, LaunchPurpose::ExclusiveRace, SPILLING);
+
+        assert!(is_spill_refusal(&refused));
+    }
+
+    /// The work still runs the kernel it loaded after a race refused it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_refusal_to_a_race_leaves_the_works_kernel_loaded() {
+        let mut loader = loader(1);
+        loader.spill_refusal.in_races = true;
+        load_for(&mut loader, LaunchPurpose::Work, SPILLING).unwrap();
+        load_for(&mut loader, LaunchPurpose::ExclusiveRace, SPILLING).unwrap_err();
+
+        let loaded = load_for(&mut loader, LaunchPurpose::Work, SPILLING);
+
+        assert_eq!(loaded.unwrap(), SPILLING);
+    }
+
+    /// A kernel the work and an exclusive race both queued is the work's, and
+    /// loads.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_kernel_the_work_queued_too_is_not_refused() {
+        let mut loader = loader(1);
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races: true,
+        };
+        let logger = ServerLogger::default();
+        IssuedLaunch::new(LaunchPurpose::ExclusiveRace)
+            .run(|| loader.enqueue(Box::new(Numbered(SPILLING)), ()));
+        IssuedLaunch::new(LaunchPurpose::Work)
+            .run(|| loader.enqueue(Box::new(Numbered(SPILLING)), ()));
+        loader.compile_queued(&logger);
+
+        assert_eq!(loader.get(&id(SPILLING)), Some(&SPILLING));
     }
 
     /// A failure the next batch finds unreported is dropped, not kept: the
