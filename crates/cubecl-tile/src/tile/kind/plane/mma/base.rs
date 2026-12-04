@@ -924,7 +924,7 @@ pub fn register_acc_size<A: Numeric>(def: &MmaDefinition<A, A, A>) {
 }
 
 #[cube]
-fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
+pub(crate) fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
     let vl = def.vector_size(MatrixIdent::A);
     intrinsic!(|scope| {
         scope.register_size::<NL>(vl);
@@ -932,7 +932,7 @@ fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
 }
 
 #[cube]
-fn register_rhs_size<R: Numeric>(def: &MmaDefinition<R, R, R>) {
+pub(crate) fn register_rhs_size<R: Numeric>(def: &MmaDefinition<R, R, R>) {
     let vr = def.vector_size(MatrixIdent::B);
     intrinsic!(|scope| {
         scope.register_size::<NR>(vr);

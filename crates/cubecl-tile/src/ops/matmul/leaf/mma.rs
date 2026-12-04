@@ -1,9 +1,10 @@
 //! The manual-mma leaf: `acc += lhs · rhs` via
 //! [`MmaDefinition::execute`](cubecl::cmma::MmaDefinition).
 
-use cubecl::cmma::{MatrixIdent, MatrixLayout};
+use cubecl::cmma::{MatrixIdent, MatrixLayout, MmaDefinition};
 use cubecl::prelude::*;
 
+use crate::tile::kind::plane::mma::widths::{NA, NL, NR};
 use crate::*;
 
 /// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction.
@@ -37,6 +38,113 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
         },
         ..spec
     });
+    let depth = instruction_depth::<L>(shape);
+    let stepped = contracts_as_it_loads(lhs, rhs, operands, load, depth, shape);
+    if stepped {
+        match this.fragment_mut() {
+            MmaFragment::Acc(acc) => {
+                mma_as_it_loads::<A, L, R>(lhs, rhs, acc.at_mut::<A>(), lhs_spec, rhs_spec, depth)
+            }
+            MmaFragment::Lhs(_)
+            | MmaFragment::Rhs(_)
+            | MmaFragment::LhsBlockScaled(..)
+            | MmaFragment::RhsBlockScaled(..) => {
+                panic!("MmaData::mma: the accumulator must carry the Acc role")
+            }
+        }
+    } else {
+        mma_loaded_whole::<A, L, R>(this, lhs, rhs, lhs_spec, rhs_spec, load, shape);
+    }
+}
+
+/// Whether a contraction of `lhs · rhs` under `operands`, loaded as `load` says, is `shape.k`
+/// deep, deeper than its `depth`-deep instruction, out of two plain shared-memory windows: each
+/// step then loads its own fragments and contracts them before the next step loads, rather than
+/// both factors loading whole first, which would hold every step of both in registers at once.
+#[cube]
+fn contracts_as_it_loads(
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] operands: MmaOperands,
+    #[comptime] load: DeepLoad,
+    #[comptime] depth: usize,
+    #[comptime] shape: MmaShape,
+) -> comptime_type!(bool) {
+    let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
+    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
+    comptime!(
+        operands.block_scaled().is_none()
+            && load == DeepLoad::Steps
+            && lhs_memory
+            && rhs_memory
+            && matches!(lhs_packing, Packing::Plain)
+            && matches!(rhs_packing, Packing::Plain)
+            && depth < shape.k
+    )
+}
+
+/// `acc += lhs · rhs` out of two plain shared-memory windows `lhs_spec.shape.k` deep, a
+/// `depth`-deep instruction at a time: each step's fragments are loaded, then contracted, so a
+/// unit holds one step of each factor rather than every step of both.
+#[cube]
+fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    acc: &mut Array<Vector<A, NA>>,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] depth: usize,
+) {
+    let MmaShape { m, n, k } = lhs_spec.shape;
+    let def = MmaDefinition::<L, R, A>::new(m, n, depth);
+    register_lhs_size::<L>(&MmaDefinition::<L, L, L>::new(m, n, depth));
+    register_rhs_size::<R>(&MmaDefinition::<R, R, R>::new(m, n, depth));
+    let a_registers = def.vectors_per_lane(MatrixIdent::A);
+    let b_registers = def.vectors_per_lane(MatrixIdent::B);
+    #[unroll]
+    for s in 0..k / depth {
+        let mut a = Array::<Vector<L, NL>>::new(a_registers);
+        load_fragment(
+            lhs,
+            &mut a,
+            &def,
+            comptime!(FragmentWindow {
+                ident: MatrixIdent::A,
+                layout: lhs_spec.layout,
+                edges: (m, k),
+                k_offset: s * depth,
+            }),
+            lhs_spec.io,
+        );
+        let mut b = Array::<Vector<R, NR>>::new(b_registers);
+        load_fragment(
+            rhs,
+            &mut b,
+            &def,
+            comptime!(FragmentWindow {
+                ident: MatrixIdent::B,
+                layout: rhs_spec.layout,
+                edges: (k, n),
+                k_offset: s * depth,
+            }),
+            rhs_spec.io,
+        );
+        def.execute_inplace(&a, &b, acc);
+    }
+}
+
+/// [`mma`] with each factor's fragments loaded whole, every step of them, before any instruction.
+#[cube]
+fn mma_loaded_whole<A: Numeric, L: Numeric, R: Numeric>(
+    this: &mut MmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] load: DeepLoad,
+    #[comptime] shape: MmaShape,
+) {
+    let operands = lhs_spec.operands;
     let a = lhs.mma_operand::<L>(MatrixIdent::A, lhs_spec, load);
     let b = rhs.mma_operand::<R>(MatrixIdent::B, rhs_spec, load);
 
