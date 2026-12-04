@@ -576,7 +576,11 @@ fn field_in_word<S: Numeric>(
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
     let position = position_in_load(this, coords);
     let shifted = word >> ((position % per_word) * bits);
-    unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
+    let decoder = Decoder::new(
+        comptime!(Packing::Packed { field }),
+        comptime!(DecodeSite::Registers),
+    );
+    decoder.decode_field::<S>(shifted)
 }
 
 /// The one value at `coords` of a tile that serves lines: the load holding it, read whole, and
@@ -643,5 +647,9 @@ fn packed_value_in_line<S: Numeric>(
         words.extract(0usize)
     };
     let shifted = word >> ((position % per_word) * bits);
-    unpack_line::<S, Const<1>, Const<1>>(Vector::new(shifted), field).extract(0usize)
+    let decoder = Decoder::new(
+        comptime!(Packing::Packed { field }),
+        comptime!(DecodeSite::Registers),
+    );
+    decoder.decode_field::<S>(shifted)
 }

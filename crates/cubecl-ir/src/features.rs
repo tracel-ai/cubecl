@@ -50,6 +50,20 @@ pub struct Features {
     /// device buffers.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_memory_import: bool,
+    /// Instructions the compiler lowers to a sequence of other instructions, where the device
+    /// has none of its own. The instruction still works, but a caller choosing between ways to
+    /// compute the same values can prefer one that does not reach for it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub emulated_instructions: EnumSet<EmulatedInstruction>,
+}
+
+/// An instruction a compiler may lower to a polyfill ([`Features::emulated_instructions`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
+pub enum EmulatedInstruction {
+    /// `byte_permute`: four bytes picked out of two words by a selector, which CUDA's `prmt` and
+    /// AMD's `v_perm_b32` run in one instruction, and other targets as shifts and masks.
+    BytePermute,
 }
 
 /// Type support for a device
@@ -362,6 +376,13 @@ impl Features {
     /// Whether converting `ty` is emulated in software ([`Types::emulated_conversion`]).
     pub fn conversion_is_emulated(&self, ty: ElemType) -> bool {
         self.types.emulated_conversion.contains(&ty)
+    }
+
+    /// Whether the compiler lowers `instruction` to a polyfill
+    /// ([`Features::emulated_instructions`]).
+    #[must_use]
+    pub fn instruction_is_emulated(&self, instruction: EmulatedInstruction) -> bool {
+        self.emulated_instructions.contains(instruction)
     }
 
     /// Whether arithmetic on `ty` is emulated through a wider type

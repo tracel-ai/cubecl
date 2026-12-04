@@ -13,7 +13,7 @@
 
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
-    e2m1x2, e4m3,
+    e4m3,
     ir::types::Fp8Format,
     prelude::*,
 };
@@ -180,6 +180,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     let size!(WP) = per_line;
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
     let factor = src.innermost_factor();
+    let decoder = Decoder::new(src.packing(), comptime!(DecodeSite::Fragment));
 
     // The unit's column, and its byte of every word as a shift: a runtime index into a vector of
     // registers lowers to local memory, a shift stays in registers.
@@ -224,9 +225,9 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
         for i in 0..2usize {
             let word = 2 * s + i;
             let line = codes[word / per_line].extract(word % per_line);
-            let pair = Vector::<e2m1x2, Const<4>>::reinterpret(line >> shift).extract(0usize);
-            let decoded = Vector::<T, Const<2>>::cast_from(Vector::<e2m1x2, Const<1>>::new(pair))
-                * Vector::<T, Const<2>>::new(scale);
+            let pair =
+                decoder.decode::<T, u32, Const<1>, Const<2>>(Vector::new(line >> shift), 0usize);
+            let decoded = decoder.scaled::<T, T, Const<2>>(pair, f32::cast_from(scale));
             let mut cells = Vector::<T, N>::empty();
             cells.insert(0usize, decoded.extract(0usize));
             cells.insert(1usize, decoded.extract(1usize));

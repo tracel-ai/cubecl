@@ -198,11 +198,12 @@ impl Lines {
             UnitRead::PlaneShared => self.window_word(line, place.word),
         };
         let only = self.field_shifted_down(held, place.field);
-        unpack_line::<E, Const<1>, Const<1>>(
-            Vector::<u32, Const<1>>::new(only),
-            comptime!(self.field),
-        )
-        .extract(0usize)
+        let field = comptime!(self.field);
+        let decoder = Decoder::new(
+            comptime!(Packing::Packed { field }),
+            comptime!(DecodeSite::Registers),
+        );
+        decoder.decode_field::<E>(only)
     }
 }
 
