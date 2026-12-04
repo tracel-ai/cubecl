@@ -95,9 +95,10 @@ pub fn expand_walk_steps(
 ) {
     let in_flight = this.__expand_ring_method(scope).in_flight;
     let loads_ahead = this.__expand_reads_one_where_it_lies_method(scope);
+    let boundary = this.__expand_ring_method(scope).boundary();
     match in_flight > 1 && loads_ahead {
         true => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
-            contract_steps_ahead(scope, &mut contractor, slot, region)
+            contract_steps_ahead(scope, &mut contractor, slot, region, boundary)
         }),
         false => StagesWalk::walk(this, scope, walk, move |scope, slot, region| {
             contractor.contract_stage(scope, slot, region)
@@ -107,12 +108,14 @@ pub fn expand_walk_steps(
 
 /// Contract the stage `slot` holds for `region` step by step, pipelined through registers: each
 /// step's operand read where it lies is loaded while the step before it is contracted, the next
-/// step's loads, a [`pipeline_boundary`], the current step's contraction, a boundary.
+/// step's loads, the ring's [`boundary`](RingShape::boundary), the current step's contraction, the
+/// boundary.
 fn contract_steps_ahead(
     scope: &Scope,
     contractor: &mut BoxedStepContractor<'_>,
     slot: &mut SlotExpand<OperandPair>,
     region: &RegionExpand,
+    boundary: PipelineBoundary,
 ) {
     let steps = contractor.steps(scope, region);
     let placed = slot.data().clone();
@@ -123,9 +126,9 @@ fn contract_steps_ahead(
                 .take()
                 .expect("contract_steps_ahead: each step should hold what its load read");
             held = (step + 1 < steps).then(|| contractor.load(scope, lhs, rhs, region, step + 1));
-            pipeline_boundary::expand(scope);
+            boundary.__expand_mark_method(scope);
             contractor.contract(scope, lhs, rhs, region, step, current);
-            pipeline_boundary::expand(scope);
+            boundary.__expand_mark_method(scope);
         }
     });
 }
@@ -265,6 +268,7 @@ where
     // Over a run ([`Walk::run`]) the steady laps leave its last region to the last laps and
     // fetch unchecked.
     let ring = this.__expand_ring_method(scope);
+    let boundary = ring.boundary();
     let lap = HeldStep::lap(ring);
     let (held_back, sources) = match walk.run() {
         None => (0, this.sources().clone()),
@@ -290,13 +294,13 @@ where
                 lhs_scales,
                 rhs_scales,
             );
-            // Pipelined through registers: the fetch, a boundary, the contraction it hides
-            // behind, a boundary, then the store that decodes what the fetch read.
-            pipeline_boundary::expand(scope);
+            // The fetch, the boundary, the contraction it hides behind, the boundary, then the
+            // store that decodes what the fetch read.
+            boundary.__expand_mark_method(scope);
             let region = walk.__expand_region_method(scope, region_idx);
             let slot = this.placed_slot(scope, step.read_slot, &region);
             compute(scope, slot, &region);
-            pipeline_boundary::expand(scope);
+            boundary.__expand_mark_method(scope);
             // One slot: every unit has read it before any overwrites it.
             if ring.slot_count == 1 {
                 this.publish(scope, FIRST_SLOT);
@@ -377,6 +381,7 @@ fn held_laps<F>(
         ring.held,
         "Stages: a register-held walk on stages that wait in their slots"
     );
+    let boundary = ring.boundary();
     let lap = HeldStep::lap(ring);
     // The registers a fetch holds a region in are at the elements the sources hold, or the
     // words a decoded source is stored in.
@@ -421,11 +426,11 @@ fn held_laps<F>(
                         rhs_scales,
                     );
                 });
-                pipeline_boundary::expand(scope);
+                boundary.__expand_mark_method(scope);
                 let region = walk.__expand_region_method(scope, region_idx);
                 let slot = this.placed_slot(scope, step.read_slot, &region);
                 compute(scope, slot, &region);
-                pipeline_boundary::expand(scope);
+                boundary.__expand_mark_method(scope);
                 let (lhs, rhs, lhs_scales, rhs_scales) = &buffers[step.stored];
                 if_expand(scope, storing, |scope| {
                     // One slot: every unit must finish reading before any overwrites it.

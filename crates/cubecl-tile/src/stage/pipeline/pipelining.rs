@@ -1,10 +1,14 @@
 //! How many stages a walk keeps in flight ([`Pipelining`]), how a contraction loads its fragments
-//! against its instructions ([`FragmentLoads`]), and the boundary every pipeline through registers
-//! is made of ([`pipeline_boundary`]).
+//! against its instructions ([`FragmentLoads`]), and the boundary between a pipeline's steps
+//! ([`PipelineBoundary`]).
 
 use core::fmt;
 use core::num::NonZeroUsize;
+use cubecl::ir::Scope;
 use cubecl::prelude::*;
+use cubecl::unexpanded;
+
+use crate::comptime_only;
 
 /// How many of a walk's stages are in flight at once, the one being contracted and those loading
 /// behind it, and how a contraction loads its fragments against its instructions. A Kernel
@@ -35,7 +39,7 @@ pub struct Pipelining {
 ///   than its instruction whose factors are plain, unscaled windows in shared memory; for a grid
 ///   of manual-mma fragments, whose cells then each load their own fragments at that cell; and
 ///   for a walk of the contraction a level below the accumulator, whose steps are then each
-///   closed by a [`pipeline_boundary`]. Anywhere else it compiles what [`Whole`](FragmentLoads::Whole) does.
+///   closed by its [`boundary`](FragmentLoads::boundary). Anywhere else it compiles what [`Whole`](FragmentLoads::Whole) does.
 /// - `Ahead { steps_ahead }` past the contraction's last step loads as the last step does: a
 ///   contraction `s` steps deep compiles the same for every `steps_ahead` of `s - 1` or more.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -44,7 +48,7 @@ pub enum FragmentLoads {
     /// schedules them freely, and a unit holds them all at once.
     Whole,
     /// Each step's fragments `steps_ahead` steps before its instruction, every step's
-    /// instruction between two [`pipeline_boundary`]s so each load stays where it was issued: a
+    /// instruction between two marks of its [`boundary`](FragmentLoads::boundary) so each load stays where it was issued: a
     /// unit holds at most `steps_ahead + 1` steps of each factor.
     Ahead {
         /// The steps whose fragments load while one is contracted.
@@ -52,17 +56,58 @@ pub enum FragmentLoads {
     },
 }
 
-/// The boundary a pipeline through registers is made of: no instruction moves across it.
+/// The boundary between two steps of a pipeline through registers, made by the setting that
+/// pipelines them ([`FragmentLoads::boundary`], [`RingShape::boundary`](crate::RingShape::boundary)).
 ///
-/// Pipelining through registers issues a later step's loads, then a boundary, then the current
-/// step's compute, then a boundary: the loads stay ahead of the compute that hides their latency,
-/// and the compute ahead of the loads after it. Without the boundaries the order is only the
-/// source's, and AMDGPU's scheduler sinks each load to its first use, after the compute it was
-/// issued ahead of, which leaves nothing overlapped. On a target whose scheduler cannot be fenced
-/// it compiles to nothing.
-#[cube]
-pub fn pipeline_boundary() {
-    schedule_barrier();
+/// A pipeline through registers issues a later step's loads, marks the boundary, computes the
+/// current step and marks it again: the loads stay ahead of the compute that hides their latency,
+/// and the compute ahead of the loads after it. Unmarked, the order is only the source's, and
+/// AMDGPU's scheduler sinks each load to its first use, after the compute it was issued ahead of,
+/// which leaves nothing overlapped.
+///
+/// # Guarantees
+///
+/// - Made by a setting that pipelines, a mark is a point no instruction moves across, on a target
+///   whose scheduler can be fenced (AMDGPU); it compiles to nothing elsewhere.
+/// - Made by a setting that pipelines nothing, a mark compiles to nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PipelineBoundary {
+    pipelined: bool,
+}
+
+impl PipelineBoundary {
+    /// The boundary of a setting that pipelines nothing.
+    pub(crate) const UNPIPELINED: Self = Self { pipelined: false };
+    /// The boundary between the steps of a pipeline.
+    pub(crate) const BETWEEN_STEPS: Self = Self { pipelined: true };
+}
+
+// Written by hand: a comptime-only type has no `{Name}Expand` for `#[cube]` to target. A kernel
+// marks a boundary it takes as an argument rather than a `#[comptime]` one, so the call reaches
+// the expand method.
+impl PipelineBoundary {
+    /// Mark this boundary where the kernel stands.
+    pub fn mark(self) {
+        unexpanded!()
+    }
+
+    pub fn __expand_mark_method(self, scope: &Scope) {
+        if self.pipelined {
+            schedule_barrier::expand(scope);
+        }
+    }
+}
+
+comptime_only!(PipelineBoundary);
+
+impl FragmentLoads {
+    /// The boundary between this schedule's steps: marked only where fragments load ahead.
+    pub fn boundary(self) -> PipelineBoundary {
+        match self {
+            FragmentLoads::Whole => PipelineBoundary::UNPIPELINED,
+            FragmentLoads::Ahead { .. } => PipelineBoundary::BETWEEN_STEPS,
+        }
+    }
 }
 
 impl Pipelining {

@@ -325,6 +325,16 @@ impl RingShape {
 }
 
 impl RingShape {
+    /// The boundary between this ring's stages: marked only where more than one is in flight.
+    pub fn boundary(&self) -> PipelineBoundary {
+        match self.in_flight {
+            1 => PipelineBoundary::UNPIPELINED,
+            _ => PipelineBoundary::BETWEEN_STEPS,
+        }
+    }
+}
+
+impl RingShape {
     /// The ring of `in_flight` stages whose every waiting stage takes a slot of its own.
     pub(crate) fn in_slots(in_flight: usize) -> Self {
         RingShape {
@@ -972,11 +982,13 @@ impl Stages<OperandPair> {
             &mut lhs_scales,
             &mut rhs_scales,
         );
-        // Pipelined through registers: the loads, a boundary, the wait for the slot, a boundary,
-        // then the stores and the work between loads and stores (a transpose).
-        pipeline_boundary();
+        // The loads stay ahead of the wait for the slot, and that wait ahead of the stores and
+        // the work between loads and stores (a transpose): a scheduler would otherwise sink the
+        // later loads past the first ones' stores, and the wait past the loads' arrival. One
+        // stage is in flight, so this orders one fill and pipelines nothing.
+        schedule_barrier();
         self.slot_mut(slot).meeting().acquire_write();
-        pipeline_boundary();
+        schedule_barrier();
         self.store::<Lhs, Rhs>(slot, sources, region, &lhs, &rhs, &lhs_scales, &rhs_scales);
         self.slot_mut(slot).meeting_mut().release_write();
     }
