@@ -29,9 +29,10 @@ pub struct Pipelining {
 /// # Guarantees
 ///
 /// - [`Ahead`](FragmentLoads::Ahead) changes the kernel only for a manual-mma contraction deeper
-///   than its instruction whose factors are plain, unscaled windows in shared memory, and for a
-///   grid of fragments, whose cells then each load their own fragments at that cell. Anywhere else
-///   it compiles what [`Whole`](FragmentLoads::Whole) does.
+///   than its instruction whose factors are plain, unscaled windows in shared memory; for a grid
+///   of manual-mma fragments, whose cells then each load their own fragments at that cell; and
+///   for a walk of the contraction a level below the accumulator, whose steps are then fenced
+///   from each other. Anywhere else it compiles what [`Whole`](FragmentLoads::Whole) does.
 /// - `Ahead { steps_ahead }` past the contraction's last step loads as the last step does: a
 ///   contraction `s` steps deep compiles the same for every `steps_ahead` of `s - 1` or more.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

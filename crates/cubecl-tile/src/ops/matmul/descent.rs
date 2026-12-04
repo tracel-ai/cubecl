@@ -183,6 +183,9 @@ impl Descent {
     /// [`Descent::Steps`]: each region of the level below, walked over the whole contraction's box
     /// (`acc`'s alone lacks the contracted dimensions).
     ///
+    /// Under [`FragmentLoads::Ahead`], each region is fenced from the next: an unrolled walk would
+    /// otherwise let the compiler hoist every region's loads above the first instruction.
+    ///
     /// A factor the tensor cores read through a landing, scaled or packed, lands once for every
     /// step, a whole load at a time: a step of the instruction may be narrower than one of its
     /// loads, and its scales are read once for the box rather than once a step.
@@ -226,6 +229,16 @@ impl Descent {
                 &rhs.at(&region),
                 fragments,
             );
+            Self::fence_step(fragments);
+        }
+    }
+
+    /// The compiler's scheduler fenced after a step where `fragments` loads them ahead, so no
+    /// load of a later step moves above this one's instruction; nothing where they load whole.
+    fn fence_step(#[comptime] fragments: FragmentLoads) {
+        match fragments {
+            FragmentLoads::Whole => {}
+            FragmentLoads::Ahead { .. } => schedule_barrier(),
         }
     }
 
