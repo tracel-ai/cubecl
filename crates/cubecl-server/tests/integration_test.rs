@@ -151,6 +151,7 @@ fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn writing_through_a_foreign_handle_panics() {
     let client = test_client(&DummyDevice);
     let handle = handle_of(ServiceId::of::<()>(DeviceId::new(0, 0)));
@@ -163,6 +164,7 @@ fn writing_through_a_foreign_handle_panics() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn transferring_a_foreign_handle_to_another_client_panics() {
     let mut client = test_client(&DummyDevice);
     let destination = client.clone();
@@ -204,6 +206,7 @@ fn a_refused_send_fails_the_read_of_what_its_peer_received() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "no transport between its devices")]
+#[serial_test::parallel]
 fn a_transfer_without_a_device_transport_panics_on_the_caller() {
     let mut source = test_client(&DummyDevice);
     let destination = Client::load::<DummyServer>(DeviceId::new(0, 1));
@@ -2784,6 +2787,7 @@ fn profile_returns_ok_on_success() {
 #[test_log::test]
 #[serial_test::parallel]
 #[cfg(feature = "std")]
+#[serial_test::parallel]
 fn exclusive_stays_recoverable_on_task_panic() {
     use cubecl_server::server::ServerError;
 
