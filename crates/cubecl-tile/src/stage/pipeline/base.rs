@@ -877,7 +877,7 @@ fn register_store_blocks<T: Numeric, W: Size>(this: &mut Tile, lines: &Array<Vec
 /// rewidens, gathers or packs its source or masks its stage, a decoding fill whose scales are not
 /// held as words, a stage whose per-unit share is unknown).
 #[cube]
-pub(crate) fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
+pub fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
     let beside = src.scales_beside();
     let engine = src.delivery();
     let registers = stage.register_fetched_registers(src);
