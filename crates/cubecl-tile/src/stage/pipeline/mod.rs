@@ -11,5 +11,6 @@ pub(crate) mod slot;
 pub(crate) mod step_contractor;
 
 pub(crate) use base::*;
+pub(crate) use pipelining::pipeline_boundary;
 pub(crate) use plan::*;
 pub(crate) use slot::*;

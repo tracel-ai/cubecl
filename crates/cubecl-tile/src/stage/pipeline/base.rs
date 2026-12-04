@@ -972,12 +972,11 @@ impl Stages<OperandPair> {
             &mut lhs_scales,
             &mut rhs_scales,
         );
-        // The loads stay ahead of the wait for the slot, and that wait ahead of the stores and
-        // the work between loads and stores (a transpose): a scheduler would otherwise sink the
-        // later loads past the first ones' stores, and the wait past the loads' arrival.
-        schedule_barrier();
+        // Pipelined through registers: the loads, a boundary, the wait for the slot, a boundary,
+        // then the stores and the work between loads and stores (a transpose).
+        pipeline_boundary();
         self.slot_mut(slot).meeting().acquire_write();
-        schedule_barrier();
+        pipeline_boundary();
         self.store::<Lhs, Rhs>(slot, sources, region, &lhs, &rhs, &lhs_scales, &rhs_scales);
         self.slot_mut(slot).meeting_mut().release_write();
     }

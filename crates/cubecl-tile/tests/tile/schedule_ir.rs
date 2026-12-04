@@ -821,7 +821,9 @@ const ROWS: &[Row] = &[
         2,
         Expect::Changed(
             "the step lead is the contraction of two in flight: the staged operand is held in \
-             registers behind two slots, step 0 loaded in the contraction",
+             registers behind two slots, step 0 loaded in the contraction, each later step's \
+             loads issued before the step ahead of it is contracted, a pipeline boundary on \
+             either side of the contraction",
         ),
     ),
     row(
@@ -933,7 +935,7 @@ const RECORDED: &[(&str, u64)] = &[
     ("h100_units_small_slots_2", 0x959d30472c7c62eb),
     ("h100_units_small_registers_2", 0x959d30472c7c62eb),
     ("steps_slots_1", 0xe5aeb4d4ee74dda6),
-    ("steps_ahead_1", 0x06187e6b6ef0f8d9),
+    ("steps_ahead_1", 0xe00132ca5f94d181),
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0xdf5b51ed6e57d634),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),

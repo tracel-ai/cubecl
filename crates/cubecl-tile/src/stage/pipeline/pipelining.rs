@@ -1,7 +1,10 @@
-//! How many stages a walk keeps in flight ([`Pipelining`]).
+//! How many stages a walk keeps in flight ([`Pipelining`]), how a contraction loads its fragments
+//! against its instructions ([`FragmentLoads`]), and the boundary every pipeline through registers
+//! is made of ([`pipeline_boundary`]).
 
 use core::fmt;
 use core::num::NonZeroUsize;
+use cubecl::prelude::*;
 
 /// How many of a walk's stages are in flight at once, the one being contracted and those loading
 /// behind it, and how a contraction loads its fragments against its instructions. A Kernel
@@ -31,8 +34,8 @@ pub struct Pipelining {
 /// - [`Ahead`](FragmentLoads::Ahead) changes the kernel only for a manual-mma contraction deeper
 ///   than its instruction whose factors are plain, unscaled windows in shared memory; for a grid
 ///   of manual-mma fragments, whose cells then each load their own fragments at that cell; and
-///   for a walk of the contraction a level below the accumulator, whose steps are then fenced
-///   from each other. Anywhere else it compiles what [`Whole`](FragmentLoads::Whole) does.
+///   for a walk of the contraction a level below the accumulator, whose steps are then each
+///   closed by a [`pipeline_boundary`]. Anywhere else it compiles what [`Whole`](FragmentLoads::Whole) does.
 /// - `Ahead { steps_ahead }` past the contraction's last step loads as the last step does: a
 ///   contraction `s` steps deep compiles the same for every `steps_ahead` of `s - 1` or more.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -40,13 +43,26 @@ pub enum FragmentLoads {
     /// Every step's fragments, of both factors, before the first instruction: the compiler
     /// schedules them freely, and a unit holds them all at once.
     Whole,
-    /// Each step's fragments `steps_ahead` steps before its instruction, the compiler's scheduler
-    /// fenced at every step so each load stays where it was issued: a unit holds at most
-    /// `steps_ahead + 1` steps of each factor.
+    /// Each step's fragments `steps_ahead` steps before its instruction, every step's
+    /// instruction between two [`pipeline_boundary`]s so each load stays where it was issued: a
+    /// unit holds at most `steps_ahead + 1` steps of each factor.
     Ahead {
         /// The steps whose fragments load while one is contracted.
         steps_ahead: usize,
     },
+}
+
+/// The boundary a pipeline through registers is made of: no instruction moves across it.
+///
+/// Pipelining through registers issues a later step's loads, then a boundary, then the current
+/// step's compute, then a boundary: the loads stay ahead of the compute that hides their latency,
+/// and the compute ahead of the loads after it. Without the boundaries the order is only the
+/// source's, and AMDGPU's scheduler sinks each load to its first use, after the compute it was
+/// issued ahead of, which leaves nothing overlapped. On a target whose scheduler cannot be fenced
+/// it compiles to nothing.
+#[cube]
+pub fn pipeline_boundary() {
+    schedule_barrier();
 }
 
 impl Pipelining {

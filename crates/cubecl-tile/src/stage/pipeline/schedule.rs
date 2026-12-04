@@ -105,8 +105,9 @@ pub fn expand_walk_steps(
     }
 }
 
-/// Contract the stage `slot` holds for `region` step by step, each step's operand read where it
-/// lies loaded while the step before it is contracted.
+/// Contract the stage `slot` holds for `region` step by step, pipelined through registers: each
+/// step's operand read where it lies is loaded while the step before it is contracted, the next
+/// step's loads, a [`pipeline_boundary`], the current step's contraction, a boundary.
 fn contract_steps_ahead(
     scope: &Scope,
     contractor: &mut BoxedStepContractor<'_>,
@@ -121,10 +122,10 @@ fn contract_steps_ahead(
             let current = held
                 .take()
                 .expect("contract_steps_ahead: each step should hold what its load read");
-            contractor.contract(scope, lhs, rhs, region, step, current);
             held = (step + 1 < steps).then(|| contractor.load(scope, lhs, rhs, region, step + 1));
-            // Each step's contraction and the next step's loads stay in their step.
-            schedule_barrier::expand(scope);
+            pipeline_boundary::expand(scope);
+            contractor.contract(scope, lhs, rhs, region, step, current);
+            pipeline_boundary::expand(scope);
         }
     });
 }
@@ -289,15 +290,13 @@ where
                 lhs_scales,
                 rhs_scales,
             );
-            // The fetch's loads stay ahead of the contraction they are meant to hide behind:
-            // a scheduler would otherwise sink each to its first use, after the contraction.
-            schedule_barrier::expand(scope);
+            // Pipelined through registers: the fetch, a boundary, the contraction it hides
+            // behind, a boundary, then the store that decodes what the fetch read.
+            pipeline_boundary::expand(scope);
             let region = walk.__expand_region_method(scope, region_idx);
             let slot = this.placed_slot(scope, step.read_slot, &region);
             compute(scope, slot, &region);
-            // Nor does the store's decode rise into the contraction, where it would wait on
-            // the loads the contraction hides.
-            schedule_barrier::expand(scope);
+            pipeline_boundary::expand(scope);
             // One slot: every unit has read it before any overwrites it.
             if ring.slot_count == 1 {
                 this.publish(scope, FIRST_SLOT);
@@ -422,11 +421,11 @@ fn held_laps<F>(
                         rhs_scales,
                     );
                 });
-                schedule_barrier::expand(scope);
+                pipeline_boundary::expand(scope);
                 let region = walk.__expand_region_method(scope, region_idx);
                 let slot = this.placed_slot(scope, step.read_slot, &region);
                 compute(scope, slot, &region);
-                schedule_barrier::expand(scope);
+                pipeline_boundary::expand(scope);
                 let (lhs, rhs, lhs_scales, rhs_scales) = &buffers[step.stored];
                 if_expand(scope, storing, |scope| {
                     // One slot: every unit must finish reading before any overwrites it.

@@ -183,8 +183,8 @@ impl Descent {
     /// [`Descent::Steps`]: each region of the level below, walked over the whole contraction's box
     /// (`acc`'s alone lacks the contracted dimensions).
     ///
-    /// Under [`FragmentLoads::Ahead`], each region is fenced from the next: an unrolled walk would
-    /// otherwise let the compiler hoist every region's loads above the first instruction.
+    /// Under [`FragmentLoads::Ahead`], each region is closed by a [`pipeline_boundary`], which is how
+    /// a walk pipelines through registers: no region's loads rise above an earlier instruction.
     ///
     /// A factor the tensor cores read through a landing, scaled or packed, lands once for every
     /// step, a whole load at a time: a step of the instruction may be narrower than one of its
@@ -229,16 +229,16 @@ impl Descent {
                 &rhs.at(&region),
                 fragments,
             );
-            Self::fence_step(fragments);
+            Self::close_step(fragments);
         }
     }
 
-    /// The compiler's scheduler fenced after a step where `fragments` loads them ahead, so no
-    /// load of a later step moves above this one's instruction; nothing where they load whole.
-    fn fence_step(#[comptime] fragments: FragmentLoads) {
+    /// A step closed by a [`pipeline_boundary`] where `fragments` pipelines them through
+    /// registers; nothing where they load whole, left to the compiler's order.
+    fn close_step(#[comptime] fragments: FragmentLoads) {
         match fragments {
             FragmentLoads::Whole => {}
-            FragmentLoads::Ahead { .. } => schedule_barrier(),
+            FragmentLoads::Ahead { .. } => pipeline_boundary(),
         }
     }
 
@@ -269,8 +269,8 @@ impl Descent {
         }
     }
 
-    /// [`Descent::Cells`] of manual-mma fragments with each cell's fragments loaded at that cell, the compiler's scheduler
-    /// fenced after each cell's contraction: a unit holds one cell's fragments of each operand
+    /// [`Descent::Cells`] of manual-mma fragments with each cell's fragments loaded at that cell,
+    /// each cell's contraction closed by a [`pipeline_boundary`]: a unit holds one cell's fragments of each operand
     /// rather than every cell's, at the cost of loading again a fragment several cells share.
     fn cells_loaded_at_each<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
@@ -281,7 +281,7 @@ impl Descent {
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
             Self::contract::<E, Lhs, Rhs>(&mut acc_cell, &lhs.at(&cell), &rhs.at(&cell), fragments);
-            schedule_barrier();
+            pipeline_boundary();
         }
     }
 
