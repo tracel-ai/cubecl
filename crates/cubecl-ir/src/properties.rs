@@ -8,7 +8,7 @@ use core::{
 use crate::{
     AddressType, ElemType, EnumSet, EnumSetType, OpaqueType, SemanticType, Type, TypeHash,
     VectorSize,
-    features::{AtomicUsage, ComplexUsage, Features, TypeUsage},
+    features::{AtomicUsage, ComplexUsage, EmulatedInstruction, Features, TypeUsage},
 };
 use cubecl_common::profile::TimingMethod;
 
@@ -594,6 +594,13 @@ impl DeviceProperties {
     /// [`Types::emulated_arithmetic`]: crate::Types::emulated_arithmetic
     pub fn register_emulated_arithmetic(&mut self, ty: impl Into<ElemType>) {
         self.features.types.emulated_arithmetic.insert(ty.into());
+    }
+
+    /// Register `instruction` as lowered to a polyfill ([`Features::emulated_instructions`]).
+    ///
+    /// [`Features::emulated_instructions`]: crate::features::Features::emulated_instructions
+    pub fn register_emulated_instruction(&mut self, instruction: EmulatedInstruction) {
+        self.features.emulated_instructions.insert(instruction);
     }
 
     /// Register complex capability families for an element type.
