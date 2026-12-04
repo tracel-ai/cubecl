@@ -12,7 +12,8 @@ use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
-use cudarc::driver::sys::{CUctx_st, CUfunction_attribute, CUstream};
+use cudarc::driver::result::ctx;
+use cudarc::driver::sys::{CUctx_st, CUfunction_attribute, CUlimit, CUstream};
 use std::os::raw::c_void;
 
 #[derive(Debug)]
@@ -32,6 +33,8 @@ pub struct CudaContext {
     /// The options kernels are compiled with.
     compilation_options: CudaCompilationOptions,
     pub profiler: EventProfiler,
+    /// The per-thread stack the context was created with, which an explicit cleanup sets back.
+    stack_bytes_at_creation: usize,
 }
 
 impl CudaContext {
@@ -71,6 +74,8 @@ impl CudaContext {
             kernels: KernelLoader::new(CudaModules::new(compiler, backend)),
             compilation_options,
             profiler: EventProfiler::default(),
+            stack_bytes_at_creation: ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
+                .expect("A current context should answer its own stack limit."),
         }
     }
 
@@ -78,6 +83,30 @@ impl CudaContext {
     /// to pass arguments the way the compiled code expects them.
     pub fn compilation_options(&self) -> &CudaCompilationOptions {
         &self.compilation_options
+    }
+
+    /// Gives back the local memory launches grew the per-thread stack to.
+    ///
+    /// A launch that needs a deeper stack than the context holds grows it for every thread the
+    /// device keeps resident, and the driver never shrinks it again: one kernel that spills
+    /// registers leaves that memory held for the life of the context. Set back, the stack grows
+    /// again on the next launch that needs it.
+    ///
+    /// # Assumptions
+    ///
+    /// This context is current on the calling thread, and no stream records a graph.
+    ///
+    /// # Errors
+    ///
+    /// The driver's, when it refuses to read or set the limit.
+    pub fn release_grown_stack(&self) -> Result<(), cubecl_server::driver::DriverError> {
+        let stack_bytes = ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
+            .map_err(|err| driver_error("cuCtxGetLimit", err))?;
+        if stack_bytes <= self.stack_bytes_at_creation {
+            return Ok(());
+        }
+        ctx::set_limit(CUlimit::CU_LIMIT_STACK_SIZE, self.stack_bytes_at_creation)
+            .map_err(|err| driver_error("cuCtxSetLimit", err))
     }
 
     /// Switches the current CUDA context to this context.

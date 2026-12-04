@@ -461,9 +461,12 @@ impl Server for CudaServer {
         self.streams.stream_ids().collect()
     }
 
+    /// The pools first, then the stack launches grew: the pools refuse while a stream records a
+    /// graph, and the stack is left as it is with them. The client cleans every stream in turn;
+    /// the first sets the stack back and the others find nothing to give.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
-        command.memory_cleanup()
+        self.command_no_inputs(stream_id)?.memory_cleanup()?;
+        Ok(self.ctx.release_grown_stack()?)
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
