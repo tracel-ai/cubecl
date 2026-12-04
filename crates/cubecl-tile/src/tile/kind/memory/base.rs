@@ -332,7 +332,9 @@ impl Memory {
     }
 
     /// The width of a load of this window over `space`, for `reader` stepping its slices
-    /// ([`VectorTile::width_along_slices`]).
+    /// ([`StatedVectorTile::width_along_slices`]).
+    ///
+    /// [`StatedVectorTile::width_along_slices`]: crate::layout::storage::vector_tile::StatedVectorTile::width_along_slices
     pub fn load_width(
         &self,
         #[comptime] space: &Space,
@@ -340,7 +342,11 @@ impl Memory {
         #[comptime] reader: &str,
     ) -> comptime_type!(usize) {
         let load = self.vector_tile(space);
-        comptime!(load.width_along_slices(space.dimension_at(space.rank() - 1), length, reader))
+        comptime!(load.as_stated().width_along_slices(
+            space.dimension_at(space.rank() - 1),
+            length,
+            reader
+        ))
     }
 
     /// How a contraction into this window runs, as stated with
@@ -460,6 +466,15 @@ impl Memory {
     }
 
     /// Re-view this buffer as a flat 1-D [`FlatView`] over its [`Window`] extent.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand's projection steps no axis backward: a backward coefficient reaches below the
+    /// window's physical box.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the projection breaks that Assumption.
     pub fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
         access::flat::<T, W>(self)
     }
@@ -519,6 +534,14 @@ impl Memory {
     /// The identity step over this window's physical box, for callers that evaluate the map
     /// themselves. It masks against the physical box only: the caller owes in-range logical
     /// coordinates.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`flat`](Memory::flat).
+    ///
+    /// # Panics
+    ///
+    /// As [`flat`](Memory::flat).
     pub fn physical_box(&self) -> CompactionStep {
         access::physical_box(self)
     }
@@ -550,6 +573,14 @@ impl Memory {
     }
 
     /// The mutable twin of [`flat`](Memory::flat).
+    ///
+    /// # Assumptions
+    ///
+    /// As [`flat`](Memory::flat).
+    ///
+    /// # Panics
+    ///
+    /// As [`flat`](Memory::flat).
     pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
         access::flat_mut::<T, W>(self)
     }
@@ -837,7 +868,7 @@ impl Memory {
 
     /// Scalars of this stage one unit holds in registers between fetch and store, unless its share
     /// is unknown.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         prefetch::fetched_scalars(self)
     }
@@ -916,7 +947,7 @@ impl Memory {
     /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
     /// transposed in registers and stored a line of the run a column. Every unit reads all of its
     /// blocks before it stores any where each takes as many, its turns are written out and their
-    /// lines fit the registers a prefetch may hold ([`Prefetch::fits_registers`](crate::stage::Prefetch::fits_registers)); block by block
+    /// lines fit the registers a prefetch may hold ([`MOST_FETCHED_REGISTERS`](crate::stage::transport::prefetch::MOST_FETCHED_REGISTERS)); block by block
     /// otherwise.
     pub fn fill_transposed<T: Numeric, SW: Size>(
         &mut self,
@@ -1199,6 +1230,15 @@ impl Store {
         }
     }
 
+    /// The bytes of the shared memory a buffer backing is held in, as declared; a call holds
+    /// none.
+    pub fn declared_bytes(&self) -> comptime_type!(usize) {
+        match &self.backing {
+            Backing::Buffer(buffer) | Backing::ReadBuffer(buffer) => buffer.declared_bytes(),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => comptime!(0usize),
+        }
+    }
+
     /// Free the shared memory a buffer backing is held in, for what is declared after it to take;
     /// a call holds none.
     pub fn free(&self) {
@@ -1268,7 +1308,7 @@ pub struct Access {
     pub storage: WindowStorage,
     /// Who moves this tile's lines into a stage filled from it. Stated by the operand's spec and
     /// carried down its windows; a stage copied onward is copied by its units.
-    pub delivery: Delivery,
+    pub delivery: CopyEngine,
 }
 
 /// What a write to a store does to the cell it lands on; stated by the binding operand. `Replace`
@@ -1300,22 +1340,33 @@ pub enum Schedule {
     Cyclic,
 }
 
-impl Write {
-    /// Refuse an accumulation `split` leaves in pieces unless this write adds them, a relay whose
+/// An accumulation drained into a write: the write, how the accumulation's cells are split, and
+/// the monoid that combines them.
+#[derive(Clone, Copy, Debug)]
+pub struct AccumulationDrain {
+    pub write: Write,
+    pub split: SplitShare,
+    pub monoid: Monoid,
+}
+
+impl AccumulationDrain {
+    /// Panics, naming `site`, on an accumulation `split` leaves in pieces unless `write` adds
+    /// them, a relay whose
     /// partials the planes of one cube write at once, which no turn across cubes serializes, and
     /// a `monoid` other than a sum into a destination that adds.
-    pub(crate) fn admits(self, split: SplitShare, monoid: Monoid, site: &str) {
-        match (self, monoid) {
+    pub fn assert_admitted(&self, site: &str) {
+        let (write, split, monoid) = (self.write, self.split, self.monoid);
+        match (write, monoid) {
             (Write::Accumulate | Write::Exclusive(_), Monoid::Prod | Monoid::Max | Monoid::Min) => {
                 panic!(
-                    "{site}: this destination adds ({self:?}), atomically or relayed, so a \
+                    "{site}: this destination adds ({write:?}), atomically or relayed, so a \
                  {monoid:?} accumulation into it would come out summed. Drain it into a \
                  replacing destination, combining the partials first where they are split."
                 )
             }
             (Write::Accumulate | Write::Exclusive(_), Monoid::Sum) | (Write::Replace, _) => {}
         }
-        match (split, self) {
+        match (split, write) {
             (SplitShare::Whole, _)
             | (
                 SplitShare::PartialAcrossCubes | SplitShare::PartialAcrossPlanes,
@@ -1388,17 +1439,41 @@ impl Boundary {
     }
 }
 
-impl Boundary {
-    /// The monoid whose identity a read past the edge returns, over an operand's per-axis
-    /// `boundaries`: the one an [`Identity`](Boundary::Identity) names, or `None` where every
-    /// edge reads zero or clamps.
-    pub(crate) fn edge_identity(boundaries: &[Option<Boundary>]) -> Option<Monoid> {
-        boundaries
+/// An operand's boundary mode along each of its coordinate dimensions, as data: what its edges
+/// fill past the edge.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundaryModes<'a> {
+    /// The mode of each coordinate dimension, `None` where unchecked: an Arrival Usage, read in
+    /// order.
+    pub modes: &'a [Option<Boundary>],
+}
+
+impl BoundaryModes<'_> {
+    /// The monoid whose identity a read past the edge returns: the one an
+    /// [`Identity`](Boundary::Identity) names, or `None` where every edge reads zero, the sum's
+    /// identity included, or clamps.
+    ///
+    /// # Assumptions
+    ///
+    /// The modes name at most one monoid, as a servable spec's do: no edge mixes two fills.
+    pub fn identity(&self) -> Option<Monoid> {
+        self.filled_sum_as_zero(true)
+            .find_map(|boundary| match boundary {
+                Boundary::Identity(monoid) => Some(monoid),
+                Boundary::Zero | Boundary::Clamp => None,
+            })
+    }
+
+    /// Each stated boundary, the sum's identity spelled as [`Zero`](Boundary::Zero) where
+    /// `sum_as_zero`: the value a plain operand fills past the edge, which a packed word's raw
+    /// fill is not.
+    pub fn filled_sum_as_zero(&self, sum_as_zero: bool) -> impl Iterator<Item = Boundary> + '_ {
+        self.modes
             .iter()
             .flatten()
-            .find_map(|boundary| match boundary {
-                Boundary::Identity(monoid) => Some(*monoid),
-                Boundary::Zero | Boundary::Clamp => None,
+            .map(move |&boundary| match boundary {
+                Boundary::Identity(Monoid::Sum) if sum_as_zero => Boundary::Zero,
+                other => other,
             })
     }
 }
@@ -1492,52 +1567,132 @@ impl WindowStorage {
 mod tests {
     use super::*;
 
-    /// A relay takes one cube at a time: the cubes of a split meet it in turns, and an atomic
-    /// destination takes a split at either scope.
+    fn admit(write: Write, split: SplitShare, monoid: Monoid) {
+        AccumulationDrain {
+            write,
+            split,
+            monoid,
+        }
+        .assert_admitted("test");
+    }
+
+    /// The message `admit` panics with, `None` where it admits the drain.
+    fn refusal(write: Write, split: SplitShare, monoid: Monoid) -> Option<String> {
+        std::panic::catch_unwind(|| admit(write, split, monoid))
+            .err()
+            .map(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("assert_admitted should panic with a formatted message")
+            })
+    }
+
+    /// A relay takes one cube at a time, so the cubes of a split meet it in turns.
     #[test]
     fn a_relay_takes_a_split_across_cubes() {
-        Write::Exclusive(Schedule::Sequential).admits(
+        admit(
+            Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossCubes,
             Monoid::Sum,
-            "test",
         );
-        Write::Accumulate.admits(SplitShare::PartialAcrossCubes, Monoid::Sum, "test");
-        Write::Accumulate.admits(SplitShare::PartialAcrossPlanes, Monoid::Sum, "test");
+    }
+
+    /// An atomic destination combines every write, so it takes a split at either scope.
+    #[test]
+    fn an_atomic_destination_takes_a_split_at_either_scope() {
+        for split in [
+            SplitShare::PartialAcrossCubes,
+            SplitShare::PartialAcrossPlanes,
+        ] {
+            admit(Write::Accumulate, split, Monoid::Sum);
+        }
+    }
+
+    /// A cube barrier orders the planes of one cube, so cyclic rounds take a split across them.
+    #[test]
+    fn cyclic_rounds_take_a_split_across_planes() {
+        admit(
+            Write::Exclusive(Schedule::Cyclic),
+            SplitShare::PartialAcrossPlanes,
+            Monoid::Sum,
+        );
     }
 
     /// The planes of one cube write a cell at once, which no turn across cubes serializes.
     #[test]
     #[should_panic(expected = "split across the planes of one cube")]
     fn a_relay_refuses_a_split_across_planes() {
-        Write::Exclusive(Schedule::Sequential).admits(
+        admit(
+            Write::Exclusive(Schedule::Sequential),
             SplitShare::PartialAcrossPlanes,
             Monoid::Sum,
-            "test",
         );
     }
 
-    /// A destination that adds sums whatever it is handed, so it takes only a sum.
+    /// A cube barrier orders no cubes, so cyclic rounds refuse a split across them.
     #[test]
-    #[should_panic(expected = "would come out summed")]
-    fn an_atomic_destination_refuses_a_max() {
-        Write::Accumulate.admits(SplitShare::Whole, Monoid::Max, "test");
-    }
-
-    #[test]
-    #[should_panic(expected = "would come out summed")]
-    fn a_relay_refuses_a_max() {
-        Write::Exclusive(Schedule::Sequential).admits(
+    #[should_panic(expected = "split across cubes and its destination takes its writers in cyclic")]
+    fn cyclic_rounds_refuse_a_split_across_cubes() {
+        admit(
+            Write::Exclusive(Schedule::Cyclic),
             SplitShare::PartialAcrossCubes,
-            Monoid::Max,
-            "test",
+            Monoid::Sum,
         );
+    }
+
+    /// A replacing destination keeps one partial of a split and loses the rest.
+    #[test]
+    #[should_panic(expected = "replaces rather than accumulates")]
+    fn a_replacing_destination_refuses_a_split() {
+        admit(Write::Replace, SplitShare::PartialAcrossPlanes, Monoid::Sum);
+    }
+
+    /// A destination that adds, atomically or relayed, sums whatever it is handed, so it takes
+    /// only a sum.
+    #[test]
+    fn an_adding_destination_refuses_a_max() {
+        for write in [Write::Accumulate, Write::Exclusive(Schedule::Sequential)] {
+            let refused = refusal(write, SplitShare::Whole, Monoid::Max);
+            assert!(
+                refused.is_some_and(|message| message.contains("would come out summed")),
+                "{write:?}"
+            );
+        }
     }
 
     /// A replacing destination takes any monoid: each cell is its writer's own.
     #[test]
     fn a_replacing_destination_takes_any_monoid() {
         for monoid in [Monoid::Sum, Monoid::Prod, Monoid::Max, Monoid::Min] {
-            Write::Replace.admits(SplitShare::Whole, monoid, "test");
+            admit(Write::Replace, SplitShare::Whole, monoid);
         }
+    }
+
+    /// The sum's identity reads zero, so edges filled with it read no monoid's identity.
+    #[test]
+    fn the_sums_identity_edge_reads_no_identity() {
+        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
+        assert_eq!(BoundaryModes { modes: &modes }.identity(), None);
+    }
+
+    /// An edge filled with a max's identity reads it.
+    #[test]
+    fn a_max_identity_edge_reads_the_max() {
+        let modes = [Some(Boundary::Zero), Some(Boundary::Identity(Monoid::Max))];
+        assert_eq!(
+            BoundaryModes { modes: &modes }.identity(),
+            Some(Monoid::Max)
+        );
+    }
+
+    /// A packed word's fill is not the value zero, so the sum's identity is kept as stated.
+    #[test]
+    fn the_sums_identity_is_kept_where_not_read_as_zero() {
+        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
+        let filled: Vec<Boundary> = BoundaryModes { modes: &modes }
+            .filled_sum_as_zero(false)
+            .collect();
+        assert_eq!(filled, vec![Boundary::Identity(Monoid::Sum)]);
     }
 }

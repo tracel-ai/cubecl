@@ -3,13 +3,15 @@
 //! sees it.
 
 use core::cmp::Reverse;
+use std::sync::{LazyLock, Mutex};
 
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::features::MmaConfig;
 use cubecl::ir::{DeviceProperties, ElemType, FloatKind, TargetProperties};
+use hashbrown::{Equivalent, HashMap};
 
 use super::instruction::{FragmentSource, Instruction, OpenedBy, ShapedInstruction};
-use crate::launch::{Delivery, VectorRequirement};
+use crate::launch::{CopyEngine, VectorRequirement};
 use crate::{ComputeScope, Scratch, StageStorage};
 
 /// The Step of a product a Scope holds: `m × n × k` of fragments loaded from `lhs` and `rhs`,
@@ -113,7 +115,7 @@ impl ProductStep {
     pub fn stage_storage(
         &self,
         stated: StageStorage,
-        delivery: Delivery,
+        delivery: CopyEngine,
         device: &DeviceProperties,
         target: &TargetProperties,
     ) -> Option<StageStorage> {
@@ -191,7 +193,7 @@ impl StepCost {
             } else {
                 None
             },
-            widest_line: call.instruction.widest_line(target, call.cell(), sum),
+            widest_line: kept_widest_line(call.instruction, target, call.cell(), sum),
         }
     }
 
@@ -208,6 +210,88 @@ impl StepCost {
             widest_line: [1, 1],
         }
     }
+}
+
+/// What the widest line of a cmma fragment whose positions its target states reads: the target,
+/// the call's cell and the sum's element ([`Instruction::widest_line`]).
+#[derive(PartialEq, Eq, Hash)]
+struct WidestLine {
+    target: TargetProperties,
+    cell: [usize; 2],
+    sum: ElemType,
+}
+
+/// A [`WidestLine`] borrowed from the Step being priced: what a lookup hashes and compares, so
+/// finding a kept widest line copies none of its target.
+#[derive(Hash)]
+struct WidestLineView<'a> {
+    target: &'a TargetProperties,
+    cell: [usize; 2],
+    sum: ElemType,
+}
+
+impl Equivalent<WidestLine> for WidestLineView<'_> {
+    fn equivalent(&self, kept: &WidestLine) -> bool {
+        *self.target == kept.target && self.cell == kept.cell && self.sum == kept.sum
+    }
+}
+
+/// Widest lines kept at most; past it the map starts over. A process asks them of its devices'
+/// targets, over their instructions' cells and a few sums' elements, which this bounds.
+const KEPT_WIDEST_LINE_COUNT: usize = 1024;
+
+/// The widest lines of cmma fragments whose positions their targets state, computed so far across
+/// every client. A host prices every candidate of each launch it prepares, and scanning a target's
+/// element positions for the widest line costs microseconds each time, on the thread that issues
+/// every launch.
+static KEPT_WIDEST_LINES: LazyLock<Mutex<HashMap<WidestLine, [usize; 2]>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The message of a lock of [`KEPT_WIDEST_LINES`], under which nothing panics.
+const KEPT_WIDEST_LINES_POISONED_MESSAGE: &str =
+    "the kept widest lines should never be held through a panic";
+
+/// [`Instruction::widest_line`] of `instruction` on `target` over `cell`, summed in `sum`, kept
+/// for the next Step that asks it where `instruction` reads `target`'s element positions: a cmma
+/// fragment whose positions the target states. Every other instruction answers without reading
+/// them.
+fn kept_widest_line(
+    instruction: Instruction,
+    target: &TargetProperties,
+    cell: [usize; 2],
+    sum: ElemType,
+) -> [usize; 2] {
+    if instruction != Instruction::Cmma || instruction.hides_cell_positions(target) {
+        return instruction.widest_line(target, cell, sum);
+    }
+    let view = WidestLineView { target, cell, sum };
+    let kept = KEPT_WIDEST_LINES
+        .lock()
+        .expect(KEPT_WIDEST_LINES_POISONED_MESSAGE)
+        .get(&view)
+        .copied();
+    kept.unwrap_or_else(|| {
+        let widest = instruction.widest_line(target, cell, sum);
+        keep_widest_line(view, widest);
+        widest
+    })
+}
+
+/// Keep `widest`, the widest line `view` asks, for the next time it is asked, the kept ones
+/// cleared once they reach their bound.
+fn keep_widest_line(view: WidestLineView<'_>, widest: [usize; 2]) {
+    let mut kept = KEPT_WIDEST_LINES
+        .lock()
+        .expect(KEPT_WIDEST_LINES_POISONED_MESSAGE);
+    if kept.len() >= KEPT_WIDEST_LINE_COUNT {
+        kept.clear();
+    }
+    let line = WidestLine {
+        target: view.target.clone(),
+        cell: view.cell,
+        sum: view.sum,
+    };
+    kept.insert(line, widest);
 }
 
 /// Whether `config` contracts `lhs` by `rhs` summed in `sum`, on values that mean something
@@ -237,6 +321,42 @@ mod tests {
     };
     use crate::stage::RowChunks;
     use crate::{Dimension, StageOrder};
+
+    /// RDNA4's target, its cmma fragments' positions stated as `stated` says.
+    fn rdna4(stated: cubecl::ir::FragmentPositions) -> TargetProperties {
+        use cubecl_ir::amd::{AmdMatrixCore, AmdWmma};
+        let mut mma = AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties();
+        mma.fragment_positions = stated;
+        TargetProperties { mma }
+    }
+
+    fn kept_cmma_line(target: &TargetProperties) -> [usize; 2] {
+        kept_widest_line(Instruction::Cmma, target, [16, 16], F32)
+    }
+
+    /// A widest line asked again is the one computed the first time.
+    #[test]
+    fn a_widest_line_asked_again_is_the_one_computed() {
+        let target = rdna4(cubecl::ir::FragmentPositions::AsElementPositions);
+        let computed = Instruction::Cmma.widest_line(&target, [16, 16], F32);
+        assert_eq!(kept_cmma_line(&target), computed);
+        assert_eq!(kept_cmma_line(&target), computed);
+    }
+
+    /// A widest line kept for one target answers no other: RDNA4's target writes eight cells a
+    /// line, and one cell once its positions are hidden or its lanes are unstated.
+    #[test]
+    fn a_kept_widest_line_answers_only_its_own_target() {
+        use cubecl::ir::{FragmentPositions, MmaLanes};
+        let stated = rdna4(FragmentPositions::AsElementPositions);
+        let mut hidden = stated.clone();
+        hidden.mma.fragment_positions = FragmentPositions::Hidden;
+        let mut unstated = stated.clone();
+        unstated.mma.lanes = MmaLanes::Unstated;
+        assert_eq!(kept_cmma_line(&stated), [8, 8]);
+        assert_eq!(kept_cmma_line(&hidden), [1, 1]);
+        assert_eq!(kept_cmma_line(&unstated), [1, 1]);
+    }
 
     fn sizes(device: &DeviceProperties) -> Vec<[usize; 3]> {
         ProductStep::sizes(device, ComputeScope::Plane, HALF, HALF, F32)
@@ -344,7 +464,7 @@ mod tests {
         step: ProductStep,
         device: &DeviceProperties,
         chunks: RowChunks,
-        delivery: Delivery,
+        delivery: CopyEngine,
     ) -> Option<StageStorage> {
         step.stage_storage(tiled(chunks), delivery, device, &sum_is_next_a())
     }
@@ -353,7 +473,7 @@ mod tests {
     /// M2's `8 × 8 × 8` and an `sm_80`'s `16 × 16 × 16`.
     #[test]
     fn a_fragment_api_step_pads_a_swizzled_stage() {
-        let sync = Delivery::SyncPerUnit;
+        let sync = CopyEngine::Units;
         assert_eq!(
             staged(step([8, 8, 8]), &metal(), RowChunks::Swizzled, sync),
             Some(tiled(RowChunks::Padded))
@@ -368,7 +488,7 @@ mod tests {
     /// `16 × 8 × 16`, whoever fills it.
     #[test]
     fn a_transported_step_keeps_a_swizzled_stage() {
-        for delivery in [Delivery::SyncPerUnit, Delivery::Tma] {
+        for delivery in [CopyEngine::Units, CopyEngine::Tma] {
             assert_eq!(
                 staged(step([16, 8, 16]), &cuda(), RowChunks::Swizzled, delivery),
                 Some(tiled(RowChunks::Swizzled)),
@@ -386,12 +506,17 @@ mod tests {
                 step([16, 16, 16]),
                 &cuda(),
                 RowChunks::Swizzled,
-                Delivery::Tma
+                CopyEngine::Tma
             ),
             Some(tiled(RowChunks::InOrder))
         );
         assert_eq!(
-            staged(step([16, 8, 16]), &cuda(), RowChunks::Padded, Delivery::Tma),
+            staged(
+                step([16, 8, 16]),
+                &cuda(),
+                RowChunks::Padded,
+                CopyEngine::Tma
+            ),
             Some(tiled(RowChunks::InOrder))
         );
     }
@@ -399,7 +524,7 @@ mod tests {
     /// A stage in order, or no tiled one, stays as it is.
     #[test]
     fn a_stage_in_order_stays_as_it_is() {
-        let sync = Delivery::SyncPerUnit;
+        let sync = CopyEngine::Units;
         assert_eq!(
             staged(step([8, 8, 8]), &metal(), RowChunks::InOrder, sync),
             Some(tiled(RowChunks::InOrder))
@@ -418,7 +543,7 @@ mod tests {
                 step([16, 16, 16]),
                 &plain(),
                 RowChunks::Swizzled,
-                Delivery::SyncPerUnit
+                CopyEngine::Units
             ),
             None
         );

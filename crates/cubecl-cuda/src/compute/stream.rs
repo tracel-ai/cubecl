@@ -5,18 +5,18 @@ use crate::compute::{
 use cubecl_core::{
     MemoryConfiguration,
     ir::MemoryDeviceProperties,
-    server::{BufferBinding, DeviceCaptures, Handle, ServerError},
+    server::{BufferBinding, DeviceCaptures, ServerError},
 };
 use cubecl_server::driver::DriverError;
 use cubecl_server::storage::PINNED_MEMORY_ALIGNMENT;
 use cubecl_server::{
     config::streaming::StreamPriority,
+    info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue,
     },
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
     stream::{EventStreamBackend, StreamCapture, StreamMemory},
 };
 use std::{mem::MaybeUninit, sync::Arc};
@@ -33,13 +33,10 @@ pub struct Stream {
     /// transitions and gates the deferral of fenced drop-queue flushes while a
     /// capture is recording.
     pub capturing: StreamCapture,
-    /// Reusable per-launch info buffers (kernel shapes/strides/scalars), keyed
-    /// by the exact info words they were built from. Admission and
-    /// least-recently-used eviction are decided by the cache's
-    /// [`MetadataCachePolicy`]; the launch path sets its [`CacheMode`] from
-    /// the capture lifecycle, so during graph capture every buffer is cached
-    /// and none is evicted mid-capture. See [`StreamCapture::cache_mode`].
-    pub info_cache: MetadataInfoCache<Handle>,
+    /// The device memory launches read their info from (shapes, strides,
+    /// scalars), on a storage of its own, apart from the memory tensors are
+    /// carved from.
+    pub info_memory: InfoMemory<GpuStorage>,
 }
 
 impl StreamMemory for Stream {
@@ -167,7 +164,13 @@ impl EventStreamBackend for CudaStreamBackend {
             memory_management_cpu,
             drop_queue: Default::default(),
             capturing: StreamCapture::new(&self.captures),
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::default()),
+            // SAFETY: the backend never destroys a stream it created, so `stream` outlives the
+            // storage.
+            info_memory: InfoMemory::new(
+                unsafe { GpuStorage::on_stream(stream) },
+                &self.mem_props,
+                SlotReuse::StreamOrdered,
+            ),
         })
     }
 

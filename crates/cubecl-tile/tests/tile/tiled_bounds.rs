@@ -64,9 +64,10 @@ fn plain_matmul(
 fn contract(a: &Tile, b: &Tile, c: &mut Tile, space: &Partitioning, #[comptime] level: Level) {
     c.zero();
     for region in space.over(&level).unrolled() {
-        let mut c_r = c
-            .at(&region)
-            .accumulating(comptime!(SoftwareMatmul::new(64)), Semiring::SumProd);
+        let mut c_r = c.at(&region).accumulating(
+            comptime!(SoftwareMatmul::with_register_budget(64)),
+            Semiring::SumProd,
+        );
         c_r.mma(&a.at(&region), &b.at(&region));
     }
 }

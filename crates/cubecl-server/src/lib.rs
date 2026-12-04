@@ -58,6 +58,8 @@ pub mod kernel;
 /// Stream related utilities.
 pub mod stream;
 
+/// The device memory launches read their info from, apart from the tensors'.
+pub mod info_memory;
 /// Memory management module.
 pub mod memory_management;
 /// Cache of per-launch kernel metadata info buffers.

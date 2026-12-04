@@ -7,8 +7,9 @@
 //! kernel names neither: the leaf's depth is the whole statement. Out of a stage in shared memory
 //! the same fragment loads a step at a time instead, each step in the instruction's own order.
 //!
-//! The fragments are the device's instruction: NVIDIA's `16 × 8 × 16`, or RDNA3's `16 × 16 × 16`,
-//! whose units each hold a whole row of `k`. Every shape below is read off the one it offers.
+//! The fragments are the device's instruction: NVIDIA's `16 × 8 × 16`, RDNA3's `16 × 16 × 16`,
+//! whose units each hold a whole row of `k`, or RDNA4's, whose plane's halves each hold half of it.
+//! Every shape below is read off the one it offers.
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{
@@ -21,10 +22,13 @@ use cubecl::{
     zspace::Shape,
 };
 use cubecl_common::{e2m1, e4m3};
+use cubecl_tile::stage::FragmentLoads;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::RowChunks;
 use cubecl_tile::{
-    Dimension, Level, Levels, Partitioning, Projection, Semiring, Space, StageOrder, StageStorage,
-    Stages, TileSpec, TileTensor, TileTensorLaunch, kind::Field, layout::PhysicalAxisMap,
+    Dimension, LaneMap, Level, Levels, Partitioning, Projection, Semiring, Space, StageOrder,
+    StageStorage, Stages, TileSpec, TileTensor, TileTensorLaunch, kind::Field,
+    layout::PhysicalAxisMap,
 };
 use half::f16;
 
@@ -80,8 +84,10 @@ enum First {
 /// accumulator picks for an operand decoded as it loads, `b`
 /// dequantized at `decoded` into the fragments it meets. An operand under block scales carries
 /// them; a per-tensor scale above them leaves `b` for the sum (`Tile::factor`). Each operand read
-/// straight, or out of a stage in shared memory as `staged` says.
+/// straight, or out of a stage in shared memory as `staged` says, its fragments loaded as
+/// `fragments` says.
 #[cube(launch)]
+#[allow(clippy::too_many_arguments)]
 fn lane_run_matmul(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
@@ -91,6 +97,7 @@ fn lane_run_matmul(
     #[comptime] staged: Staged,
     #[comptime] decoded: ElemType,
     #[comptime] first: First,
+    #[comptime] fragments: FragmentLoads,
 ) {
     let a = a.tile(&space);
     let mut c = c.tile_mut(&space);
@@ -106,28 +113,36 @@ fn lane_run_matmul(
             for region in space.over(&level) {
                 let mut acc_r = acc.at(&region);
                 let b_r = acc_r.dequantized(&b.at(&region), decoded);
-                acc_r.mma(&a.at(&region), &b_r);
+                acc_r.mma_loading(&a.at(&region), &b_r, fragments);
             }
         }
         Staged::Activation => {
             let walk = space.over(&level);
-            let mut stages = Stages::smem_single(&walk, &a, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages =
+                Stages::smem_single(&walk, &a, StageStorage::STRIDED, Pipelining::SINGLE, None);
+            stages.walk(walk, |slot, region| {
                 let mut acc_r = acc.at(region);
                 let b_r = acc_r.dequantized(&b.at(region), decoded);
                 slot.consume(|a_r| {
-                    acc_r.mma(a_r, &b_r);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
         Staged::Both => {
             let walk = space.over(&level);
-            let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, 1usize, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem(
+                &walk,
+                &a,
+                &b,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, region| {
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
-                    acc_r.mma(a_r, &b_r);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -142,12 +157,12 @@ fn lane_run_matmul(
                 },
                 _ => StageStorage::STRIDED,
             });
-            let mut stages = Stages::smem(&walk, &a, &b, storage, 1usize, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem(&walk, &a, &b, storage, Pipelining::SINGLE, None);
+            stages.walk(walk, |slot, region| {
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
-                    acc_r.mma(a_r, &b_r);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -155,9 +170,10 @@ fn lane_run_matmul(
     c.dequantize_from(&acc.mul(&b_global));
 }
 
-/// The `m × n` of the 16-bit, 16-deep instruction the device lays lane runs out on: NVIDIA's
-/// `16 × 8`, every cell held once, or RDNA3's `16 × 16`, both halves of the plane holding the
-/// same cells of `A` and `B`. `None` where it offers neither.
+/// The `m × n` of the 16-bit, 16-deep instruction the device lays lane runs out on, as its
+/// target's [`LaneMap`] places it: NVIDIA's `16 × 8`, every cell held once, RDNA3's `16 × 16`,
+/// both halves of the plane holding the same cells of `A` and `B`, or RDNA4's `16 × 16`, each half
+/// its own half of `k`. `None` where it offers none.
 fn lane_run_instruction(client: &cubecl::client::Client) -> Option<(usize, usize)> {
     let offers = |m: u32, n: u32| {
         client
@@ -171,12 +187,8 @@ fn lane_run_instruction(client: &cubecl::client::Client) -> Option<(usize, usize
                     && (config.m, config.n, config.k) == (m, n, 16)
             })
     };
-    let mma = &client.target_properties().mma;
-    match (mma.register_copy_count_a, mma.register_copy_count_b) {
-        (1, 1) if offers(16, 8) => Some((16, 8)),
-        (2, 2) if offers(16, 16) => Some((16, 16)),
-        _ => None,
-    }
+    let (m, n) = LaneMap::try_from(client.target_properties()).ok()?.edges();
+    offers(m as u32, n as u32).then_some((m, n))
 }
 
 /// Whether the device's instruction is NVIDIA's `16 × 8 × 16`, the one layout an `e2m1` weight
@@ -189,8 +201,8 @@ fn skip_without_instruction(client: &cubecl::client::Client) -> bool {
     let offered = lane_run_instruction(client).is_some();
     if !offered {
         ValidationResult::Skipped(
-            "the device offers no 16-bit instruction lane runs read: NVIDIA's 16x8x16 or RDNA3's \
-             16x16x16"
+            "the device offers no 16-bit instruction lane runs read: NVIDIA's 16x8x16, RDNA3's \
+             16x16x16 or RDNA4's 16x16x16"
                 .to_string(),
         )
         .enforce();
@@ -235,6 +247,25 @@ fn check_plain(k: usize, width_a: usize, width_b: usize) {
 /// [`check_plain`] with the factors handed over as `first` says, the product as many rows and
 /// columns as the accumulator's rows and columns then lie along.
 fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
+    check_plain_loaded(
+        k,
+        width_a,
+        width_b,
+        first,
+        Staged::Nothing,
+        FragmentLoads::Whole,
+    )
+}
+
+/// [`check_plain_handed`] read as `staged` says, its fragments loaded as `fragments` says.
+fn check_plain_loaded(
+    k: usize,
+    width_a: usize,
+    width_b: usize,
+    first: First,
+    staged: Staged,
+    fragments: FragmentLoads,
+) {
     let client = cubecl::test_device().client();
     if skip_without_instruction(&client) {
         return;
@@ -284,9 +315,10 @@ fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
         ),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        Staged::Nothing,
+        staged,
         f16::elem_type_native(),
         first,
+        fragments,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -294,7 +326,10 @@ fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
         rows,
         cols,
         |i, j| (0..k).map(|l| a[i * k + l] * b[j * k + l]).sum(),
-        &format!("plain, k = {k}, served {width_a} and {width_b} wide, {first:?} first"),
+        &format!(
+            "plain, k = {k}, served {width_a} and {width_b} wide, {first:?} first, {staged:?}, \
+             {fragments:?}"
+        ),
     );
 }
 
@@ -336,6 +371,10 @@ struct Nvfp4 {
     /// The weight's rows where fewer than its fragments hold, which overhangs the weight's
     /// fragment as fewer rows of the activation overhang its own.
     weight_rows: Option<usize>,
+    /// The leaf's depth along `k`.
+    window: usize,
+    /// How its contractions load their fragments.
+    fragments: FragmentLoads,
 }
 
 impl Nvfp4 {
@@ -350,7 +389,13 @@ impl Nvfp4 {
             global: None,
             first: First::Activation,
             weight_rows: None,
+            window: WINDOW,
+            fragments: FragmentLoads::Whole,
         }
+    }
+
+    fn fragments(self, fragments: FragmentLoads) -> Self {
+        Self { fragments, ..self }
     }
 
     fn rows(self, rows: usize) -> Self {
@@ -410,6 +455,8 @@ impl Nvfp4 {
             global,
             first,
             weight_rows,
+            window,
+            fragments,
         } = self;
         let client = cubecl::test_device().client();
         if skip_without_instruction(&client) {
@@ -429,7 +476,7 @@ impl Nvfp4 {
         let leaf = Levels::leaf(&[
             (M, fragment_rows),
             (N, fragment_cols),
-            (KB, WINDOW / BLOCK),
+            (KB, window / BLOCK),
             (KI, BLOCK),
         ])
         .walk_every(&[M]);
@@ -594,6 +641,7 @@ impl Nvfp4 {
             staged,
             f16::elem_type_native(),
             first,
+            fragments,
         );
         let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
         let decoded = |code: u8| e2m1::from_bits(code).to_f32();
@@ -705,6 +753,7 @@ fn check_plain_split(k: usize, width: usize) {
         Staged::Nothing,
         f16::elem_type_native(),
         First::Activation,
+        FragmentLoads::Whole,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -735,6 +784,42 @@ fn a_walk_of_plain_windows_contracts_in_lane_runs() {
     check_plain(4 * WINDOW, 8, 8);
     check_plain(2 * WINDOW, 2, 4);
     check_plain(WINDOW, 1, 1);
+}
+
+/// **Plain windows out of shared memory load their fragments ahead of each instruction.** Both
+/// operands staged, each window eight instructions deep: every step's fragments loaded whole
+/// first, or each step's loaded none, one or two steps ahead of its instruction.
+#[test]
+fn staged_plain_windows_load_their_fragments_ahead() {
+    let loads = [
+        FragmentLoads::Whole,
+        FragmentLoads::Ahead { steps_ahead: 0 },
+        FragmentLoads::Ahead { steps_ahead: 1 },
+        FragmentLoads::Ahead { steps_ahead: 2 },
+    ];
+    for fragments in loads {
+        check_plain_loaded(2 * WINDOW, 8, 8, First::Activation, Staged::Both, fragments);
+        check_plain_loaded(WINDOW, 8, 8, First::Weight, Staged::Both, fragments);
+    }
+}
+
+/// **A grid of fragments out of shared memory loads each cell's fragments at that cell when they
+/// load ahead.** Two and four columns of the weight's fragments, staged with its byte scales
+/// kept beside it.
+#[test]
+fn a_staged_grid_loads_each_cell_ahead() {
+    let fragments = FragmentLoads::Ahead { steps_ahead: 0 };
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .fragments(fragments)
+        .check();
+    Nvfp4::new(WINDOW)
+        .columns(4)
+        .staged(Staged::BothKept)
+        .fragments(fragments)
+        .check();
 }
 
 /// NVFP4 codes read a block, two words, a load, decoded and scaled in registers: in rows, a
@@ -873,7 +958,8 @@ fn positions(
 /// `u` holds quad `u % 4` of `k`, cells `2q + 8p + e` for pair `p` and cell `e` of a register; an
 /// `A`'s register `i` row `u / 4 + 8 (i % 2)` and pair `i / 2`, a `B`'s pair `i` and column
 /// `u / 4`. On RDNA3's `16 × 16`, sixteen or thirty-two deep, unit `u` holds cell `e` of `k` in
-/// order, along row `u % 16` of an `A` or that column of a `B`.
+/// order, along row `u % 16` of an `A` or that column of a `B`; on RDNA4's, cell `e` of half
+/// `u / 16` of `k`.
 #[test]
 fn the_lane_run_map_is_the_devices_layout() {
     let client = cubecl::test_device().client();
@@ -882,6 +968,8 @@ fn the_lane_run_map_is_the_devices_layout() {
     }
     let (_, n) = fragment_edges(&client, First::Activation);
     let quads = n == 8;
+    let map = LaneMap::try_from(client.target_properties())
+        .expect("a device offering a lane-run instruction states its lane map");
     let offered = |depth: u32| {
         client
             .properties()
@@ -903,7 +991,7 @@ fn the_lane_run_map_is_the_devices_layout() {
         let cells = match (quads, ident) {
             (true, MatrixIdent::A) => 8usize,
             (true, _) => 4,
-            (false, _) => depth,
+            (false, _) => map.values_per_unit(depth),
         };
         let out = client.empty(32 * cells * 2 * 4);
         unsafe {
@@ -921,6 +1009,8 @@ fn the_lane_run_map_is_the_devices_layout() {
         let got = u32::from_bytes(&bytes);
         for unit in 0..32u32 {
             let (g, q) = (unit / 4, unit % 4);
+            // Units past the sixteen rows hold the next part of `k` where a part is short of it.
+            let part = (unit / 16) * cells as u32 % depth as u32;
             for e in 0..cells {
                 let (register, cell) = (e / 2, (e % 2) as u32);
                 let at = (unit as usize * cells + e) * 2;
@@ -931,8 +1021,8 @@ fn the_lane_run_map_is_the_devices_layout() {
                         2 * q + 8 * (register as u32 / 2) + cell,
                     ),
                     (true, _) => (2 * q + 8 * register as u32 + cell, g),
-                    (false, MatrixIdent::A) => (unit % 16, e as u32),
-                    (false, _) => (e as u32, unit % 16),
+                    (false, MatrixIdent::A) => (unit % 16, part + e as u32),
+                    (false, _) => (part + e as u32, unit % 16),
                 };
                 assert_eq!(
                     (row, col),

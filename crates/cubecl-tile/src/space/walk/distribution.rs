@@ -105,11 +105,10 @@ impl DimensionDistribution {
         let cube_axis = level.cube_axis(dimension);
         level
             .dimensions()
-            .iter()
-            .skip_while(|&&a| a != dimension)
+            .skip_while(|&a| a != dimension)
             .skip(1)
-            .filter(|&&a| !space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis)
-            .map(|&a| {
+            .filter(|&a| !space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis)
+            .map(|a| {
                 level.cut(a).count.stated().unwrap_or_else(|| {
                     panic!(
                         "DimensionDistribution: {a:?} is distributed inside {dimension:?} over the same scope but this \
@@ -203,7 +202,7 @@ impl DimensionDistribution {
     /// Whether every worker's run along a dimension is the full one.
     fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
         match level.cut(dimension).count {
-            Count::AllAcross(workers) => match space.extent_raw(dimension) {
+            Count::AllAcross(workers) => match space.shape().extent_raw(dimension) {
                 Extent::Static(extent) => extent
                     .div_ceil(level.cut(dimension).tile)
                     .is_multiple_of(workers),

@@ -198,15 +198,15 @@ impl<D: GraphDriver> Captures<D> {
     }
 
     /// Drop the executable `id` names and release what it held: the buffers it
-    /// pinned go with it, and the info-cache entries no other live graph still
-    /// pins are freed. A no-op for an unknown id, so a double release is one.
+    /// pinned go with it, and the info slots no other live graph still
+    /// pins are released. A no-op for an unknown id, so a double release is one.
     ///
     /// The caller syncs `stream` first — a replay enqueued against this
     /// executable may still be running.
     pub fn destroy(&mut self, id: GraphId, stream: Option<&mut D::Stream>) {
         self.graphs.remove(&id);
         if let Some(stream) = stream {
-            stream.info_cache().graph_release(id);
+            stream.info_memory().graph_release(id);
         }
     }
 }
@@ -242,21 +242,31 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     /// The stream's refusal, when it is not in a state a window can open from.
     pub fn prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.stream().capturing().prepare(stream_id)?;
+        self.stream().info_memory().start_run();
         DeviceRelocator::relocate_device(self.command, RelocationReason::Capture);
         Ok(())
     }
 
-    /// [`prepare`](Self::prepare) a retry of the recording just refused on this stream for
-    /// keeping a buffer it placed as a temporary, and answer whether there was one (see
-    /// [`StreamCapture::prepare_retry`](crate::stream::StreamCapture::prepare_retry)).
+    /// [`prepare`](Self::prepare) a retry of the recording just refused on this stream, and
+    /// answer whether there was one: refused for keeping a buffer it placed as a temporary (see
+    /// [`StreamCapture::prepare_retry`](crate::stream::StreamCapture::prepare_retry)), or because
+    /// a launch's info found no slot in the room its planning run left, which the retry's
+    /// recording finds made for it.
     ///
     /// # Errors
     ///
     /// As [`prepare`](Self::prepare).
     pub fn prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        if !self.stream().capturing().prepare_retry(stream_id)? {
+        let info_refused = self.stream().info_memory().take_refusal();
+        let planner_retries = self.stream().capturing().prepare_retry(stream_id)?;
+        if !planner_retries && !info_refused {
             return Ok(false);
         }
+        // Only the info memory refused: the plan held, and a fresh one is made.
+        if !planner_retries {
+            self.stream().capturing().prepare(stream_id)?;
+        }
+        self.stream().info_memory().start_run();
         DeviceRelocator::relocate_device(self.command, RelocationReason::Capture);
         Ok(true)
     }
@@ -288,7 +298,9 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     ///
     /// As [`StreamCapture::start_run`](crate::stream::StreamCapture::start_run).
     pub fn start_run(&mut self, caller: StreamId) -> Result<(), ServerError> {
-        self.stream().capturing().start_run(caller)
+        self.stream().capturing().start_run(caller)?;
+        self.stream().info_memory().start_run();
+        Ok(())
     }
 
     /// Open the window: from here the driver records every launch issued on
@@ -313,6 +325,12 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // may sit there. Nothing recorded its address yet: move it apart.
         let kept: Vec<_> = self.stream().capturing().drain_planned_kept().collect();
         self.command.move_apart(&kept)?;
+        // The recording allocates nothing, so the info memory holds room for as many misses of
+        // each size as the last planning run made: a scalar that changes every run misses in
+        // the recording too.
+        let stream = self.stream();
+        let update = stream.capturing().page_update();
+        stream.info_memory().ensure_headroom(update)?;
         // Rejected before the reclaim below runs: a drop-queue flush issued on
         // a stream that is already recording would abort its live capture.
         // Opening releases the staging the planning run primed.
@@ -326,7 +344,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         stream.drop_queue().drain(|| D::Stream::fence(signal));
 
         if let Err(err) = D::begin(stream) {
-            stream.info_cache().capture_discard();
+            stream.info_memory().capture_discard();
             stream.capturing().abort();
             return Err(err);
         }
@@ -367,7 +385,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
                 // failed never reaches `begin` — so a close from `Prepare`
                 // unwinds it, as `begin` does when the driver refuses to open.
                 if stream.capturing().is_active() {
-                    stream.info_cache().capture_discard();
+                    stream.info_memory().capture_discard();
                     stream.capturing().abort();
                 }
                 return Err(Refused { error, written });
@@ -426,7 +444,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
             Ok(exec) => {
                 // Seal the info-cache entries this window pinned under the
                 // graph's id, so destroying it can release them later.
-                stream.info_cache().capture_commit(id);
+                stream.info_memory().capture_commit(id);
                 D::upload(&exec, stream);
                 Ok(Graph {
                     exec,
@@ -441,7 +459,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
             Err(error) => {
                 // Unpin the entries this window pinned — they stay as ordinary
                 // cached values — and drop the guards.
-                stream.info_cache().capture_discard();
+                stream.info_memory().capture_discard();
                 Err(Refused { error, written })
             }
         }

@@ -139,7 +139,7 @@ where
     #[cfg(feature = "autotune-checks")]
     {
         use crate::execution::{ProcessMode, StreamMode, StreamModeOverride};
-        use crate::tune::measure::candidate_gathering::CandidateGathering;
+        use crate::tune::CandidateGathering;
         use crate::tune::measure::candidate_sampler::CandidateSampler;
         use alloc::string::ToString;
         use alloc::vec::IntoIter;
@@ -153,6 +153,8 @@ where
             // Inside the hold, as a measurement's override is: the stream executes only while the
             // checks hold the device.
             let executing = StreamModeOverride::new(StreamMode::Execute, sampler.client());
+            // The checks compare every candidate the work could run, a spilling one included:
+            // their races warm nothing up, so no kernel is refused for spilling.
             let outputs: Vec<_> = operations
                 .autotunables()
                 .map(|operation| sampler.contain_race(operation, inputs.clone()))
@@ -249,7 +251,8 @@ fn execute_winner<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     inputs: <I as TuneInputs>::At<'a>,
 ) -> Out {
     let spare = I::spare(&inputs);
-    let rejection = match operations.function_at(decided).execute(inputs) {
+    let decided_run = operations.function_at(decided).execute(inputs);
+    let rejection = match decided_run {
         Ok(output) => return output,
         Err(rejection) => rejection,
     };

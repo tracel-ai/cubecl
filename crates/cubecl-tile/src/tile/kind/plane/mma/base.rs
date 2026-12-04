@@ -39,10 +39,11 @@ pub struct MmaFragmentSpec {
     pub operands: MmaOperands,
 }
 
-/// How a fragment deeper than its instruction loads, which sets the order its registers hold `k`
+/// How a contraction loads its factors' fragments, which sets the order their registers hold `k`
 /// in. A contraction pairs the registers of its two factors, so both load the same way: lane runs
-/// where the contraction loads both out of memory and one out of global memory, a step at a time
-/// everywhere else ([`MmaData::mma`]).
+/// where the contraction loads both out of memory and one holds packed codes; lane runs where one
+/// lies in global memory, deeper than its instruction; a step at a time everywhere else
+/// ([`MmaData::mma`]).
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum DeepLoad {
     /// A step at a time, each in the instruction's own order: what `ldmatrix` reads out of shared
@@ -52,6 +53,10 @@ pub enum DeepLoad {
     /// Each unit's slots one contiguous run of `k`, which it reads in whole loads
     /// ([`load_lane_runs`]).
     LaneRuns,
+    /// [`LaneRuns`](Self::LaneRuns), and one instruction deep too where the target's run is the
+    /// instruction's own order and the window admits it ([`loads_one_deep_run`]): a factor of
+    /// packed codes decodes only in a lane run.
+    CodeRuns,
 }
 
 /// One role's register array, each role at its own width (`NL`/`NR`/`NA`), at the element the
@@ -126,14 +131,16 @@ impl MmaData {
     }
 
     /// `self += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
-    /// accumulators its left factor holds ([`PlaneTile::mma`]).
+    /// accumulators its left factor holds ([`PlaneTile::mma`]), its fragments loaded out of
+    /// shared memory as `fragments` says.
     pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] k: usize,
+        #[comptime] fragments: FragmentLoads,
     ) {
-        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k)
+        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k, fragments)
     }
 
     /// Allocate an accumulator fragment.
@@ -289,9 +296,10 @@ impl MmaData {
         let io = comptime!(self.spec.io);
         let steps = lane_run_steps::<T>(comptime!(self.spec.shape));
         let layout = comptime!(self.spec.layout);
-        let serves_16 = ldmatrix_serves::<T>(src, MatrixIdent::B, (k, n));
+        let engine_16 = fragment_engine::<T>(src, MatrixIdent::B, (k, n));
         let serves_8 = transposing_ldmatrix_b8_serves::<T>(src, (k, n), layout);
-        let serves = comptime!(serves_16 || (serves_8 && along == PairAxis::Cols));
+        let serves =
+            comptime!(engine_16 == CopyEngine::LoadMatrix || (serves_8 && along == PairAxis::Cols));
         let rhs = match &self.fragment {
             MmaFragment::Rhs(_) => comptime!(true),
             MmaFragment::Lhs(_)
@@ -918,7 +926,7 @@ pub fn register_acc_size<A: Numeric>(def: &MmaDefinition<A, A, A>) {
 }
 
 #[cube]
-fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
+pub fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
     let vl = def.vector_size(MatrixIdent::A);
     intrinsic!(|scope| {
         scope.register_size::<NL>(vl);
@@ -926,7 +934,7 @@ fn register_lhs_size<L: Numeric>(def: &MmaDefinition<L, L, L>) {
 }
 
 #[cube]
-fn register_rhs_size<R: Numeric>(def: &MmaDefinition<R, R, R>) {
+pub fn register_rhs_size<R: Numeric>(def: &MmaDefinition<R, R, R>) {
     let vr = def.vector_size(MatrixIdent::B);
     intrinsic!(|scope| {
         scope.register_size::<NR>(vr);
@@ -983,9 +991,9 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     #[comptime] io: MmaIo,
 ) {
     let FragmentWindow { ident, edges, .. } = window;
-    // Any window `ldmatrix` does not read, or device that lacks it, takes the manual load.
-    let ldmatrix_serves = ldmatrix_serves::<T>(src, ident, edges);
-    let method = comptime!(load_method(ldmatrix_serves, io, ident));
+    // Any window `ldmatrix` does not read, or device that lacks it, takes the units' reads.
+    let chosen = fragment_engine::<T>(src, ident, edges);
+    let engine = comptime!(engine_under_io(chosen, io, ident));
     // A whole stage window whose rows step by one stride reads its cells at offsets the unit
     // finds once; any other window reads each cell through its view.
     let gathered = src.gathered();
@@ -1001,21 +1009,23 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
         MatrixIdent::A | MatrixIdent::Accumulator => KeyOrder::AsLaid,
     });
     let size!(W) = src.vector_size();
-    match method {
-        LoadMethod::Manual => {
+    match engine {
+        CopyEngine::Units => {
             load_by_units::<T, W, N, A, B, CD>(src, fragment, def, window, keys, strided)
         }
-        LoadMethod::LoadMatrix => load_ldmatrix::<T, W, N, A, B, CD>(src, fragment, def, window),
+        CopyEngine::LoadMatrix => load_ldmatrix::<T, W, N, A, B, CD>(src, fragment, def, window),
+        CopyEngine::AsyncCopy | CopyEngine::Tma => comptime!(panic!(
+            "load_fragment: a fragment should be loaded by the units or by `ldmatrix`"
+        )),
     }
 }
 
-/// How [`load_fragment`] loads an `ident` fragment: as `io` says where `ldmatrix` serves the
-/// window, by hand otherwise.
-fn load_method(ldmatrix_serves: bool, io: MmaIo, ident: MatrixIdent) -> LoadMethod {
-    if ldmatrix_serves {
-        io.load_method(ident)
-    } else {
-        LoadMethod::Manual
+/// `chosen`, the engine the Lowering loads an `ident` fragment with, where `io` lets the role
+/// load through `ldmatrix`; the units' reads where it keeps the role manual.
+pub fn engine_under_io(chosen: CopyEngine, io: MmaIo, ident: MatrixIdent) -> CopyEngine {
+    match io.load_method(ident) {
+        LoadMethod::LoadMatrix => chosen,
+        LoadMethod::Manual => CopyEngine::Units,
     }
 }
 
@@ -1037,37 +1047,76 @@ fn load_by_units<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
     }
 }
 
-/// Whether `ldmatrix` reads an `ident` fragment of `edges` out of `src`: 16-byte rows of 16-bit
-/// served cells from shared memory, on a device that offers it for the element, the window
-/// covering every row of the fragment's matrices.
+/// The engine the Lowering loads an `ident` fragment of `edges` with out of `src`
+/// ([`CopyEngine::for_move`]): `ldmatrix` where it reads the window, the units' reads otherwise.
+/// The window's lines move as they lie where it holds the values it serves, and are picked out of
+/// its words otherwise; a window covering fewer rows than the fragment reads zero past them.
 #[cube]
-fn ldmatrix_serves<T: Numeric>(
+fn fragment_engine<T: Numeric>(
     src: &Tile,
     #[comptime] ident: MatrixIdent,
     #[comptime] edges: (usize, usize),
-) -> comptime_type!(bool) {
-    let offered = loads_matrix::<T>();
+) -> comptime_type!(CopyEngine) {
     let gathered = src.gathered();
     let shared = src.is_shared();
     let element = src.stage_element();
-    let holds_served_values = comptime!(element.holds_values());
     let served = src.vector_size();
-    // An element's size read at expansion, where the launch has registered it: inside
-    // `comptime!` the call would size the generic placeholder instead.
-    let elem_size = T::size().comptime();
-    let row_cells = comptime!(LDMATRIX_ROW_BYTES / elem_size);
-    // `ldmatrix` reads every row of its matrices: a window covering fewer has none to give it.
+    let target = comptime::target_properties().comptime();
+    // An element read at expansion, where the launch has registered it: inside `comptime!` it
+    // would be the generic placeholder's.
+    let values = elem_type_of::<T>();
     let whole = comptime!(covered_edges(&src.placement().space, ident, edges) == edges);
-    comptime!(
-        offered
-            && shared
-            && !gathered
-            && holds_served_values
-            && elem_size == 2
-            && ident != MatrixIdent::Accumulator
-            && row_cells.is_multiple_of(served)
-            && whole
-    )
+    let source = comptime!(MoveSource {
+        memory: memory_of_window(shared),
+        fill: if element.holds_values() {
+            MoveFill::AsStored
+        } else {
+            MoveFill::Decoded {
+                value_bits: values.size_bits(),
+            }
+        },
+        line_bits: served * values.size_bits(),
+        edge: if whole { None } else { Some(Boundary::Zero) },
+        lies_in_order: !gathered,
+        tensor_map: None,
+    });
+    let destination = comptime!(MoveDestination {
+        memory: memory_of_fragment(ident),
+        space: src.placement().space.clone(),
+        line_bits: target.mma.register_size_bits as usize,
+        element: values,
+    });
+    fragment_move_engine(source, destination)
+}
+
+/// The memory a window shared or not lies in, as a fragment load reads it.
+pub fn memory_of_window(shared: bool) -> MemoryKind {
+    if shared {
+        MemoryKind::Shared
+    } else {
+        MemoryKind::Global
+    }
+}
+
+/// The memory a fragment of role `ident` lies in.
+fn memory_of_fragment(ident: MatrixIdent) -> MemoryKind {
+    match ident {
+        MatrixIdent::A | MatrixIdent::B => MemoryKind::OperandFragment,
+        MatrixIdent::Accumulator => MemoryKind::AccumulatorFragment,
+    }
+}
+
+/// The engine [`CopyEngine::for_move`] moves `source` into the fragment `destination` with, on
+/// the device the kernel expands for; the units' reads where it expands for none.
+#[cube]
+pub fn fragment_move_engine(
+    #[comptime] source: MoveSource,
+    #[comptime] destination: MoveDestination,
+) -> comptime_type!(CopyEngine) {
+    intrinsic!(|scope| scope.state().device_properties.as_ref().map_or(
+        CopyEngine::Units,
+        |device| CopyEngine::for_move(device, &source, &destination)
+    ))
 }
 
 /// Whether the transposing 8-bit `ldmatrix` (`m16n16.trans.b8`) reads a `B` fragment of `edges`
@@ -1117,24 +1166,9 @@ fn offers_ldmatrix_form(#[comptime] form: LdMatrixForm) -> comptime_type!(bool) 
     })
 }
 
-/// Whether the device offers `ldmatrix` for `T`, read off its properties at expansion.
-// `T` is read by the expansion, which is where a type has its element.
-#[allow(clippy::extra_unused_type_parameters)]
-#[cube]
-fn loads_matrix<T: Numeric>() -> comptime_type!(bool) {
-    intrinsic!(|scope| {
-        let element = T::elem_type(scope);
-        scope
-            .state()
-            .device_properties
-            .as_ref()
-            .is_some_and(|properties| properties.features.matmul.ldmatrix.contains(&element))
-    })
-}
-
 /// Operand `ident` of a fragment of `spec`, its window `edges`, out of `src`: as `load` says
-/// where the fragment is deeper than its instruction ([`load_deep`]), else as one fragment
-/// ([`load_fragment`]).
+/// where the fragment is deeper than its instruction or loads one lane run
+/// ([`loads_one_deep_run`], [`load_deep`]), else as one fragment ([`load_fragment`]).
 #[cube]
 fn load_operand<T: Numeric, N: Size>(
     src: &Tile,
@@ -1146,7 +1180,8 @@ fn load_operand<T: Numeric, N: Size>(
     #[comptime] load: DeepLoad,
 ) {
     let steps = lane_run_steps::<T>(spec.shape);
-    if comptime!(steps > 1) {
+    let one_deep_run = loads_one_deep_run::<T>(src, ident, spec.layout, spec.shape, load);
+    if comptime!(steps > 1 || one_deep_run) {
         load_deep(src, fragment, ident, spec, load)
     } else {
         load_fragment(
@@ -1164,7 +1199,7 @@ fn load_operand<T: Numeric, N: Size>(
     }
 }
 
-/// A fragment deeper than its instruction, out of `src`, as `load` says ([`load_in_steps`],
+/// A fragment deeper than its instruction, or one lane run, out of `src`, as `load` says ([`load_in_steps`],
 /// [`load_lane_runs`]).
 #[cube]
 fn load_deep<T: Numeric, N: Size>(
@@ -1176,7 +1211,9 @@ fn load_deep<T: Numeric, N: Size>(
 ) {
     match load {
         DeepLoad::Steps => load_in_steps(src, fragment, ident, spec),
-        DeepLoad::LaneRuns => load_lane_runs(src, fragment, ident, spec.layout, spec.shape),
+        DeepLoad::LaneRuns | DeepLoad::CodeRuns => {
+            load_lane_runs(src, fragment, ident, spec.layout, spec.shape, load)
+        }
     }
 }
 

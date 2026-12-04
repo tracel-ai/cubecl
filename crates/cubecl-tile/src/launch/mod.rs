@@ -5,9 +5,9 @@
 pub(crate) mod arg;
 pub(crate) mod base;
 pub(crate) mod binding;
-#[cfg(test)]
-mod bindings;
 pub(crate) mod decline;
+pub(crate) mod device_limits;
+pub(crate) mod lined_operands;
 pub(crate) mod spec;
 #[cfg(test)]
 mod test_launches;
@@ -28,6 +28,8 @@ pub use arg::tma::{TmaBox, TmaCoordinates, TmaLanding, TmaTerm};
 pub use base::Grid;
 pub use binding::{Arg, Bound, Labelled, Unbound, Unlabelled};
 pub use decline::Decline;
-pub use spec::{BoundaryPolicy, Delivery};
+pub use spec::{
+    BoundaryPolicy, CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource, TensorMapFacts,
+};
 pub(crate) use spec::{Engine, Issuer, Landing, Route};
 pub use vectorization::{MaskedExtent, VectorRequirement, Vectorization};

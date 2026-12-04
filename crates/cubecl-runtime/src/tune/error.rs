@@ -1,13 +1,15 @@
 use alloc::string::{String, ToString};
 use derive_more::Display;
 
+use crate::compiler::{CompilationError, SpillReport};
 use crate::server::{LaunchError, ProfileError, ServerError};
 
 /// Why a candidate has no measurement.
 ///
-/// [`Unknown`](Self::Unknown) is the only kind a tune that measured nothing falls back on. Every
-/// other kind says the candidate did not run, or runs wrong, so deciding it would fail the call it
-/// is decided for.
+/// [`Unknown`](Self::Unknown) is the kind a tune that measured nothing falls back on first, and a
+/// [`LaunchFailed`](Self::LaunchFailed) refused for spilling registers the one it falls back on
+/// next: outside a race's warmup, the kernel loads and runs. Every other kind says the candidate did not
+/// run, or runs wrong, so deciding it would fail the call it is decided for.
 #[derive(Clone, Display)]
 #[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
 pub enum AutotuneError {
@@ -67,8 +69,18 @@ pub enum AutotuneError {
         name: String,
     },
 
-    /// One of the candidate's kernels failed to launch: it does not compile on this device, or
-    /// asks for more than the device holds.
+    /// One of the candidate's kernels failed to launch: it does not compile on this device, a
+    /// race refused it for spilling registers, or it asks for more than the device holds.
+    #[display("{name}: {error}")]
+    LaunchFailed {
+        /// The candidate's name.
+        name: String,
+        /// Why its kernel did not launch.
+        error: LaunchError,
+    },
+
+    /// A launch failure as tables written before [`LaunchFailed`](Self::LaunchFailed) named its
+    /// candidate hold it: read from them, never produced.
     Launch(LaunchError),
 
     /// The candidate panicked, or one of its kernels did while it expanded: a defect in it, which
@@ -100,17 +112,30 @@ impl AutotuneError {
     }
 
     /// What a profile that failed after the candidate `name` ran says of it: a panic while its
-    /// kernels expanded, a launch that failed, or a failure of the harness around work it queued.
+    /// kernels expanded, a launch that failed or that the server refused before it ran, or a
+    /// failure of the harness around work it queued.
+    ///
+    /// A server reports a kernel it refused to the open profile as a server error, so the refusal
+    /// is read under it: a candidate the server refused never executed.
     pub(crate) fn unprofiled(name: &str, error: ProfileError) -> Self {
         match error {
             error if error.is_expansion_panic() => Self::Panicked {
                 name: name.into(),
                 message: error.to_string(),
             },
-            ProfileError::Launch(launch) => Self::Launch(launch),
-            error => Self::Unknown {
+            ProfileError::Launch(error) => Self::LaunchFailed {
                 name: name.into(),
-                err: error.to_string(),
+                error,
+            },
+            error => match refused_launch(&error) {
+                Some(refused) => Self::LaunchFailed {
+                    name: name.into(),
+                    error: refused,
+                },
+                None => Self::Unknown {
+                    name: name.into(),
+                    err: error.to_string(),
+                },
             },
         }
     }
@@ -118,6 +143,46 @@ impl AutotuneError {
     /// Whether a tune that measured nothing may decide the candidate.
     pub(crate) fn executed_unmeasured(&self) -> bool {
         matches!(self, Self::Unknown { .. })
+    }
+
+    /// Whether one of the candidate's kernels was refused for spilling registers: it would run,
+    /// with its spills, outside a race's warmup.
+    pub(crate) fn refused_for_spilling(&self) -> bool {
+        self.spill_report().is_some()
+    }
+
+    /// What the compiler reported of the spills of the candidate's kernel a race's warmup
+    /// refused, where one was refused for spilling registers.
+    pub(crate) fn spill_report(&self) -> Option<SpillReport> {
+        match self {
+            Self::LaunchFailed {
+                error: LaunchError::CompilationError(CompilationError::RegisterSpill { report, .. }),
+                ..
+            }
+            | Self::Launch(LaunchError::CompilationError(CompilationError::RegisterSpill {
+                report,
+                ..
+            })) => Some(*report),
+            _ => None,
+        }
+    }
+}
+
+/// The launch a server refused before it ran, when `error` reports one under a server error: the
+/// launch's own, or the root of the failure a read of its unwritten output tripped over.
+fn refused_launch(error: &ProfileError) -> Option<LaunchError> {
+    match error {
+        ProfileError::Server(server) => refused_root(server).cloned(),
+        _ => None,
+    }
+}
+
+/// The refused launch at the root of `error`, the way [`ServerError::is_refusal`] walks it.
+fn refused_root(error: &ServerError) -> Option<&LaunchError> {
+    match error {
+        ServerError::Launch(launch) => Some(launch).filter(|launch| launch.is_refusal()),
+        ServerError::Unwritten { root, .. } => refused_root(root),
+        _ => None,
     }
 }
 
@@ -127,16 +192,11 @@ impl core::fmt::Debug for AutotuneError {
     }
 }
 
-impl From<LaunchError> for AutotuneError {
-    fn from(value: LaunchError) -> Self {
-        Self::Launch(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::CompilationError;
+    use crate::compiler::SpillReport;
+    use alloc::{boxed::Box, vec::Vec};
 
     #[test]
     fn a_harness_failure_is_executed_unmeasured() {
@@ -146,6 +206,43 @@ mod tests {
         };
 
         assert!(unknown.executed_unmeasured());
+    }
+
+    #[test]
+    fn a_spilling_kernel_refused_is_refused_for_spilling() {
+        let error = AutotuneError::LaunchFailed {
+            name: "candidate".into(),
+            error: spill_refusal(),
+        };
+
+        assert!(error.refused_for_spilling());
+    }
+
+    /// A table written before launch failures named their candidate still falls back on one.
+    #[test]
+    fn a_stored_spill_refusal_without_its_name_is_refused_for_spilling() {
+        assert!(AutotuneError::Launch(spill_refusal()).refused_for_spilling());
+    }
+
+    #[test]
+    fn another_launch_failure_is_not_refused_for_spilling() {
+        let error = AutotuneError::LaunchFailed {
+            name: "candidate".into(),
+            error: LaunchError::OutOfMemory {
+                reason: "the pool is full".into(),
+                backtrace: Default::default(),
+            },
+        };
+
+        assert!(!error.refused_for_spilling());
+    }
+
+    #[test]
+    fn a_refused_launch_names_its_candidate() {
+        let error = ProfileError::from(&ServerError::Launch(spill_refusal()));
+        let message = AutotuneError::unprofiled("staged fragments=1x1", error).to_string();
+
+        assert!(message.starts_with("staged fragments=1x1: "), "{message}");
     }
 
     #[test]
@@ -201,8 +298,51 @@ mod tests {
 
         assert!(matches!(
             AutotuneError::unprofiled("candidate", error),
-            AutotuneError::Launch(_)
+            AutotuneError::LaunchFailed { .. }
         ));
+    }
+
+    fn spill_refusal() -> LaunchError {
+        LaunchError::CompilationError(CompilationError::RegisterSpill {
+            kernel: "matmul".into(),
+            report: SpillReport {
+                spill_store_bytes: 4,
+                scratch_bytes: 64,
+            },
+        })
+    }
+
+    /// A server reports a kernel it refused to the open profile as a server error.
+    #[test]
+    fn a_profile_whose_kernel_the_server_refused_is_refused_for_spilling() {
+        let error = ProfileError::from(&ServerError::Launch(spill_refusal()));
+
+        assert!(AutotuneError::unprofiled("candidate", error).refused_for_spilling());
+    }
+
+    #[test]
+    fn a_profile_that_read_the_output_of_a_refused_launch_is_refused_for_spilling() {
+        let error = ProfileError::from(ServerError::Unwritten {
+            failure: 1,
+            claimed: 1,
+            chain: Vec::new(),
+            root: Box::new(ServerError::Launch(spill_refusal())),
+            backtrace: Default::default(),
+        });
+
+        assert!(AutotuneError::unprofiled("candidate", error).refused_for_spilling());
+    }
+
+    /// A launch that failed once the server took it, out of memory say, may have queued work:
+    /// only its timing is known to be missing.
+    #[test]
+    fn a_profile_whose_launch_failed_on_the_server_is_unknown() {
+        let error = ProfileError::from(ServerError::Launch(LaunchError::OutOfMemory {
+            reason: "the pool is full".into(),
+            backtrace: Default::default(),
+        }));
+
+        assert!(AutotuneError::unprofiled("candidate", error).executed_unmeasured());
     }
 
     #[test]

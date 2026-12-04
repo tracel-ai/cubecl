@@ -89,8 +89,8 @@ fn read_plain_line<O: Float, W: Size>(
 
 /// The `line`-th line of row `row` of a packed `window`, `W` values from the row's start: the
 /// words it spans, or the fields it needs of one, each field looked up in the table it indexes
-/// where it has one, and the line multiplied by its scale in `f32`, rounded to `O` once. Its
-/// words are read under `guard`.
+/// where it has one, and the line under its scale as registers take it
+/// ([`DecodeSite::Registers`]). Its words are read under `guard`.
 #[cube]
 fn read_packed_line<O: Float, W: Size>(
     window: &Tile,
@@ -127,7 +127,7 @@ fn read_packed_line<O: Float, W: Size>(
     let words_per_line = comptime!(width / fields);
     let size!(NF) = fields;
     let mem = window.mem("Tile::decoded");
-    let looks_up = mem.codebook().present();
+    let decoder = Decoder::new(packing, comptime!(DecodeSite::Registers));
     let scaled = window.carried_scales().scaled();
     let words = window.nd_words::<Const<1>>(guard);
     // The row's coordinates, every dimension but the innermost; then where the line starts along
@@ -148,16 +148,24 @@ fn read_packed_line<O: Float, W: Size>(
         let word = words.read(load.index(&at, &space)).extract(0usize);
         let word =
             Vector::<u32, Const<1>>::new(word_fields(word, start.shift_bits, fields, per_word));
-        insert_word::<W, NF>(&mut values, word, mem, w, fields, field, looks_up);
+        let fields_of_word = mem
+            .codebook()
+            .entries(decoder.decode::<f32, u32, Const<1>, NF>(word, 0usize));
+        #[unroll]
+        for j in 0..fields {
+            values.insert(w * fields + j, fields_of_word.extract(j));
+        }
     }
     if comptime!(scaled) {
-        values *= Vector::<f32, W>::cast_from(window.carried_scales().at_coords(
-            &first,
-            space.clone(),
-            guard,
-        ));
+        decoder.scaled::<f32, O, W>(
+            values,
+            window
+                .carried_scales()
+                .at_coords(&first, space.clone(), guard),
+        )
+    } else {
+        Vector::<O, W>::cast_from(values)
     }
-    Vector::<O, W>::cast_from(values)
 }
 
 /// Where a line starts along the innermost dimension of a window, and where inside its word.
@@ -219,60 +227,6 @@ fn word_fields(
         word >> shift
     } else {
         word
-    }
-}
-
-/// Insert the `fields` fields of `word`, word `w` of a line, into `values`: each looked up in
-/// the codebook of `mem` where it `looks_up`, as the numbers they are where not.
-#[cube]
-fn insert_word<W: Size, NF: Size>(
-    values: &mut Vector<f32, W>,
-    word: Vector<u32, Const<1>>,
-    mem: &Memory,
-    #[comptime] w: usize,
-    #[comptime] fields: usize,
-    #[comptime] field: Field,
-    #[comptime] looks_up: bool,
-) {
-    if looks_up {
-        insert_entries::<W, NF>(values, word, mem, w, fields, field);
-    } else {
-        insert_fields::<W, NF>(values, word, w, fields, field);
-    }
-}
-
-/// Insert the `fields` fields of `word`, word `w` of a line, into `values`, each looked up in the
-/// codebook of `mem`.
-#[cube]
-fn insert_entries<W: Size, NF: Size>(
-    values: &mut Vector<f32, W>,
-    word: Vector<u32, Const<1>>,
-    mem: &Memory,
-    #[comptime] w: usize,
-    #[comptime] fields: usize,
-    #[comptime] field: Field,
-) {
-    let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
-    #[unroll]
-    for j in 0..fields {
-        values.insert(w * fields + j, mem.codebook().entry(indices.extract(j)));
-    }
-}
-
-/// Insert the `fields` fields of `word`, word `w` of a line, into `values` as the numbers they
-/// are.
-#[cube]
-fn insert_fields<W: Size, NF: Size>(
-    values: &mut Vector<f32, W>,
-    word: Vector<u32, Const<1>>,
-    #[comptime] w: usize,
-    #[comptime] fields: usize,
-    #[comptime] field: Field,
-) {
-    let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
-    #[unroll]
-    for j in 0..fields {
-        values.insert(w * fields + j, fields_of_word.extract(j));
     }
 }
 

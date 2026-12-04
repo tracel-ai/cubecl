@@ -11,4 +11,4 @@ pub(crate) mod transposed;
 
 pub(crate) use base::fill_from;
 pub(crate) use padded::Padding;
-pub(crate) use prefetch::MOST_FETCHED_REGISTERS;
+pub(crate) use prefetch::{decoded_registers, fits_registers, straight_registers};

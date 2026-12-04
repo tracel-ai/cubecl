@@ -6,7 +6,7 @@
 pub struct SoftwareMatmul {
     /// Scalar register budget for the accumulator block; blocks over budget stay rolled.
     /// Also limits the tap count eligible for gather-loop unrolling.
-    pub budget: usize,
+    pub budget_register_count: usize,
     /// Whether to generate a fast in-bounds path plus checked fallback for edge tiles.
     pub split_edge: bool,
     /// Whether an lhs read per cell (per row in the direct nest) is walked as (vector, component)
@@ -19,10 +19,10 @@ pub struct SoftwareMatmul {
 }
 
 impl SoftwareMatmul {
-    /// A budget with neither specialization turned on.
-    pub const fn new(budget: usize) -> Self {
+    /// A budget of `registers` scalar registers, with neither specialization turned on.
+    pub const fn with_register_budget(registers: usize) -> Self {
         Self {
-            budget,
+            budget_register_count: registers,
             split_edge: false,
             component_fanout: false,
             partials: false,

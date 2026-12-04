@@ -9,12 +9,12 @@ use cubecl_std::tensor::{
 
 use crate::*;
 
-/// The box a TMA descriptor moves: logical `(rows, cols)`, optional batch, and whether the
+/// The box a TMA descriptor moves: its logical row and column counts, optional batch, and whether the
 /// descriptor is transposed (column-major).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TmaBox {
-    pub rows: u32,
-    pub cols: u32,
+    pub row_count: u32,
+    pub col_count: u32,
     pub batch: Option<u32>,
     pub transposed: bool,
 }
@@ -42,7 +42,7 @@ fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> TmaDynLayoutLaunch {
              batch {batch:?} is not a matrix nor a batched one"
         ),
     };
-    let axes = (shape.batch.unwrap_or(1), shape.rows, shape.cols);
+    let axes = (shape.batch.unwrap_or(1), shape.row_count, shape.col_count);
     TmaDynLayoutLaunch::new(axes, batched, shape.transposed)
 }
 
@@ -159,6 +159,8 @@ impl TmaTerm {
 /// outermost first, the order the descriptor states its axes in.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TmaCoordinates {
+    /// The terms of each descriptor axis, outermost first: an Arrival Usage, each axis's terms
+    /// summed in order.
     pub axes: Vec<Vec<TmaTerm>>,
 }
 
@@ -190,11 +192,8 @@ impl Layout for TmaFoldedLayout {
             #[unroll]
             for t in 0..terms.len() {
                 let term = comptime!(terms[t]);
-                let mut value = pos[term.position] * term.scale;
-                if term.modulus != 0 {
-                    value %= term.modulus;
-                }
-                coordinate += value / term.divisor;
+                coordinate +=
+                    folded_term(pos[term.position], term.scale, term.modulus, term.divisor);
             }
             src.push(coordinate);
         }
@@ -297,4 +296,90 @@ fn row_col_positions_after_batch(batched: bool) -> (usize, usize) {
 /// swapped back.
 fn descriptor_order((row, col): (usize, usize), transposed: bool) -> (usize, usize) {
     if transposed { (col, row) } else { (row, col) }
+}
+
+/// One [`TmaTerm`] of a descriptor coordinate at `position`: times `scale`, modulo `modulus`
+/// where it is not zero, over `divisor`.
+///
+/// # Assumptions
+///
+/// `divisor` is at least one.
+#[cube(harness)]
+fn folded_term(
+    position: u32,
+    #[comptime] scale: u32,
+    #[comptime] modulus: u32,
+    #[comptime] divisor: u32,
+) -> u32 {
+    let value = position * scale;
+    let wrapped = if modulus != 0 { value % modulus } else { value };
+    wrapped / divisor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    /// A term scales its position, wraps it into its modulus, then divides it.
+    #[test]
+    fn a_term_scales_wraps_then_divides() {
+        assert_eq!(folded_term::harness::<TestRuntime>(7, 3, 8, 2), 2);
+    }
+
+    /// A term of no modulus does not wrap.
+    #[test]
+    fn a_term_of_no_modulus_does_not_wrap() {
+        assert_eq!(folded_term::harness::<TestRuntime>(7, 3, 0, 2), 10);
+    }
+
+    /// A term over nothing would divide by zero.
+    #[test]
+    #[should_panic(expected = "TmaTerm::over: the divisor should not be zero")]
+    fn a_term_over_zero_panics() {
+        let _ = TmaTerm::dimension(0).over(0);
+    }
+
+    /// A descriptor reads a matrix of two dimensions or a batched one of three, nothing else.
+    #[test]
+    #[should_panic(expected = "is not a matrix nor a batched one")]
+    fn a_descriptor_of_two_dimensions_and_a_batch_panics() {
+        let _ = dyn_layout(
+            &[M, N],
+            TmaBox {
+                row_count: 8,
+                col_count: 8,
+                batch: Some(2),
+                transposed: false,
+            },
+        );
+    }
+
+    /// The row and column follow a batch coordinate where there is one.
+    #[test]
+    fn a_batched_descriptor_reads_its_row_and_column_after_the_batch() {
+        assert_eq!(row_col_positions_after_batch(true), (1, 2));
+    }
+
+    /// An unbatched descriptor reads its row and column first.
+    #[test]
+    fn an_unbatched_descriptor_reads_its_row_and_column_first() {
+        assert_eq!(row_col_positions_after_batch(false), (0, 1));
+    }
+
+    /// A transposed descriptor takes its column first.
+    #[test]
+    fn a_transposed_descriptor_takes_its_column_first() {
+        assert_eq!(descriptor_order((0, 1), true), (1, 0));
+    }
+
+    /// A descriptor as it lies takes its row first.
+    #[test]
+    fn a_descriptor_as_it_lies_takes_its_row_first() {
+        assert_eq!(descriptor_order((0, 1), false), (0, 1));
+    }
 }

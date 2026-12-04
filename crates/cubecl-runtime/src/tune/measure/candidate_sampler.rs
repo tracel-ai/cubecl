@@ -3,7 +3,7 @@ use cubecl_common::profile::ProfileDuration;
 
 use cubecl_environment::sync::{AtomicBool, Ordering};
 
-use crate::client::{Client, ProfileWindow};
+use crate::client::{Client, ProfileWindow, Profiler, WindowStart};
 use crate::execution::{StreamMode, StreamModeOverride};
 use crate::server::{ProfileError, ServerError};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
@@ -112,8 +112,13 @@ impl<'c> CandidateSampler<'c> {
 
         // The profile is dropped without being resolved: a warmup only exists to surface a
         // failure to compile or launch, which is what the error carries — so nothing is evicted
-        // for it, either.
-        self.sample_once(operation, inputs, None).map(|_| ())
+        // for it, either. Run as a warmup, its kernel that spills registers may be refused.
+        let name = operation.name();
+        let warmed = self.profile(
+            move || self.contained_race(name, || operation.warm_up(inputs)),
+            name,
+        );
+        sampled(warmed).map(|_| ())
     }
 
     /// Run `operation` `round_count` times, each profiled and none resolved, to trigger
@@ -253,7 +258,9 @@ impl CandidateSampler<'_> {
             func()
         };
         let profiled = match self.access {
-            TuneDeviceAccess::Exclusive => self.client.profile(func, name),
+            TuneDeviceAccess::Exclusive => {
+                Profiler::new(self.client).profile(WindowStart::AtLaunch, func, name)
+            }
             TuneDeviceAccess::Shared => profile_on_stream(self.client, func),
         };
         profiled.map_err(|error| {
@@ -284,7 +291,8 @@ fn logged(error: AutotuneError) -> AutotuneError {
     error
 }
 
-/// `func` timed between a window opened and closed on `client`'s calling stream, the window
+/// `func` timed on `client`'s calling stream to where it ends, from the first kernel it launches
+/// where the backend can stamp a launch and from where the stream is otherwise, the window
 /// abandoned where `func` unwinds.
 fn profile_on_stream<O>(
     client: &Client,
@@ -292,7 +300,7 @@ fn profile_on_stream<O>(
 ) -> Result<(O, ProfileDuration), ProfileError> {
     let mut open = OpenWindow {
         client,
-        window: Some(client.profile_start()?),
+        window: Some(Profiler::new(client).start(WindowStart::AtLaunch)?),
     };
     let out = func();
     let window = open.take();

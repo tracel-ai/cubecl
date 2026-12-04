@@ -302,7 +302,7 @@ impl ProjectionInKernel {
         #[comptime] pa: usize,
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
-        let n = comptime!(self.projection.physical_axis(pa).terms().len());
+        let n = comptime!(self.projection.physical_axis(pa).as_stated().terms.len());
         let mut steps = Coords::<u32>::new();
         steps.push(anchor.words.at(pa));
         #[unroll]
@@ -322,7 +322,7 @@ impl ProjectionInKernel {
         #[comptime] pa: usize,
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
-        let n = comptime!(self.projection.physical_axis(pa).terms().len());
+        let n = comptime!(self.projection.physical_axis(pa).as_stated().terms.len());
         let mut parts = Coords::<u32>::new();
         #[unroll]
         for t in 0..n {
@@ -343,7 +343,10 @@ impl ProjectionInKernel {
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
         let left_out = comptime!(
-            self.projection.physical_axis(pa).kept_in_floor(t)
+            self.projection
+                .physical_axis(pa)
+                .as_stated()
+                .kept_in_floor(t)
                 || self.projection.reevaluates_digit(pa, t, walk, self.lines)
         );
         if left_out {
@@ -363,7 +366,7 @@ impl ProjectionInKernel {
     ) -> u32 {
         let slots = comptime!(self.projection.anchor_slots(walk, self.lines));
         let taken_here = comptime!(
-            self.projection.physical_axis(pa).is_rational()
+            self.projection.physical_axis(pa).as_stated().is_rational()
                 && slots.floor_slot_of_axis(pa).is_none()
         );
         if taken_here {
@@ -376,7 +379,7 @@ impl ProjectionInKernel {
     /// The numerator of rational physical axis `pa`'s floor at `pos`: its residue plus every term
     /// kept inside the floor.
     fn floor_numerator(&self, pos: &CoordsDyn, #[comptime] pa: usize) -> u32 {
-        let n = comptime!(self.projection.physical_axis(pa).terms().len());
+        let n = comptime!(self.projection.physical_axis(pa).as_stated().terms.len());
         let mut terms = Coords::<u32>::new();
         terms.push(self.map.residues.at(pa));
         #[unroll]
@@ -390,7 +393,12 @@ impl ProjectionInKernel {
     /// Term `t` of physical axis `pa` at `pos` as its floor's numerator holds it, `0` for a term
     /// stepped past the floor.
     fn numerator_term(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
-        if comptime!(self.projection.physical_axis(pa).kept_in_floor(t)) {
+        if comptime!(
+            self.projection
+                .physical_axis(pa)
+                .as_stated()
+                .kept_in_floor(t)
+        ) {
             self.term_at(pos, pa, t)
         } else {
             0u32.runtime()
@@ -410,7 +418,7 @@ impl ProjectionInKernel {
     /// Term `t` of physical axis `pa` at `pos`: its digit of the coordinate, or the coordinate
     /// times its coefficient where it is summed ([`coefficient`](Self::coefficient)).
     fn term_at(&self, pos: &CoordsDyn, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
-        let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
+        let term = comptime!(self.projection.physical_axis(pa).as_stated().terms[t]);
         let coordinate = pos[comptime!(self.space.position(term.dimension))];
         if term.digit.is_some() {
             self.digit_term(coordinate, pa, t)
@@ -425,12 +433,12 @@ impl ProjectionInKernel {
     /// coordinate of the term is multiplied by, at the anchor and along a walk alike.
     fn coefficient(&self, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
         let axis_map = comptime!(self.projection.physical_axis(pa).clone());
-        let term = comptime!(axis_map.terms()[t]);
+        let term = comptime!(axis_map.as_stated().terms[t]);
         let lines = comptime!(
             self.projection
                 .lines_of_term(pa, term.dimension, self.lines)
         );
-        let exact = axis_map.static_offset_step(t);
+        let exact = axis_map.as_stated().static_offset_step(t);
         match (term.scale, exact) {
             (_, Some(step)) => {
                 comptime!(line_scale(term.dimension, step as isize, lines)).runtime()
@@ -445,7 +453,7 @@ impl ProjectionInKernel {
     /// Term `t` of physical axis `pa`, a digit, at `coordinate` along its dimension: its digit of
     /// the coordinate plus the tile's start along the dimension, times its coefficient.
     fn digit_term(&self, coordinate: u32, #[comptime] pa: usize, #[comptime] t: usize) -> u32 {
-        let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
+        let term = comptime!(self.projection.physical_axis(pa).as_stated().terms[t]);
         let digit = term.digit.unwrap();
         let (place_at, extent_at) = comptime!(self.projection.digit_radix_index_of_axis(pa));
         let start = self
@@ -487,12 +495,16 @@ impl ProjectionInKernel {
         #[comptime] t: usize,
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
-        let term = comptime!(self.projection.physical_axis(pa).terms()[t]);
+        let term = comptime!(self.projection.physical_axis(pa).as_stated().terms[t]);
         let step = comptime!(self.projection.walked_step(pa, t, walk, self.lines));
         let slots = comptime!(self.projection.anchor_slots(walk, self.lines));
         let through_floor = comptime!(
             slots.floor_slot_of_axis(pa).is_some()
-                && self.projection.physical_axis(pa).kept_in_floor(t)
+                && self
+                    .projection
+                    .physical_axis(pa)
+                    .as_stated()
+                    .kept_in_floor(t)
         );
         // A term inside a floor taken again moves through the numerator alone.
         let step = comptime!(step.filter(|_| !through_floor));
@@ -546,7 +558,7 @@ impl ProjectionInKernel {
         #[comptime] slot: usize,
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
-        let n = comptime!(self.projection.physical_axis(pa).terms().len());
+        let n = comptime!(self.projection.physical_axis(pa).as_stated().terms.len());
         let mut numerator = Coords::<u32>::new();
         numerator.push(anchor.words.at(slot));
         #[unroll]
@@ -568,8 +580,8 @@ impl ProjectionInKernel {
         #[comptime] walk: &WalkUnits,
     ) -> u32 {
         let axis = comptime!(self.projection.physical_axis(pa).clone());
-        let i = comptime!(walk.position(axis.terms()[t].dimension));
-        match comptime!(i.filter(|_| axis.kept_in_floor(t))) {
+        let i = comptime!(walk.position(axis.as_stated().terms[t].dimension));
+        match comptime!(i.filter(|_| axis.as_stated().kept_in_floor(t))) {
             Some(i) => counts
                 .at(i)
                 .times(comptime!(walk.dimensions[i].coords_per_count as u32))

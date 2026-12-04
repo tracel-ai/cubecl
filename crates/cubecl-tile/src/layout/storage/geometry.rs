@@ -11,19 +11,34 @@ use cubecl::zspace::{SmallVec, Tiling};
 use crate::{Decline, Dimension, StoragePartitioning, TileMisfit};
 
 /// One operand's physical `(extent, stride)` per axis, in scalars, and its storage tiling.
+///
+/// # Assumptions
+///
+/// Its tiling fits its rank.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Geometry {
-    shape: Vec<usize>,
-    strides: Vec<usize>,
+    axes: Axes,
     tiling: Tiling,
+}
+
+/// A buffer's physical axes, coarsest first: each one's extent and the stride that steps it, in
+/// scalars.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Axes {
+    /// Each axis's extent: a Position Usage by axis.
+    pub shape: Vec<usize>,
+    /// Each axis's stride: a Position Usage by axis.
+    pub strides: Vec<usize>,
 }
 
 impl Geometry {
     /// One `(extent, stride)` per physical axis, coarsest first, both in scalars.
     pub fn new(axes: &[(usize, usize)]) -> Self {
         Self {
-            shape: axes.iter().map(|&(extent, _)| extent).collect(),
-            strides: axes.iter().map(|&(_, stride)| stride).collect(),
+            axes: Axes {
+                shape: axes.iter().map(|&(extent, _)| extent).collect(),
+                strides: axes.iter().map(|&(_, stride)| stride).collect(),
+            },
             tiling: Tiling::UNTILED,
         }
     }
@@ -36,8 +51,10 @@ impl Geometry {
             strides[axis] = strides[axis + 1] * shape[axis + 1];
         }
         Self {
-            shape: shape.to_vec(),
-            strides,
+            axes: Axes {
+                shape: shape.to_vec(),
+                strides,
+            },
             tiling: Tiling::UNTILED,
         }
     }
@@ -45,15 +62,7 @@ impl Geometry {
     /// Elements from the first it addresses to past its last: its extents' product where its axes
     /// lie back to back, more where a stride pads one apart; zero for a buffer of no element.
     pub fn span(&self) -> usize {
-        if self.shape.contains(&0) {
-            return 0;
-        }
-        self.shape
-            .iter()
-            .zip(&self.strides)
-            .map(|(extent, stride)| (extent - 1) * stride)
-            .sum::<usize>()
-            + 1
+        self.axes.span()
     }
 
     /// Which axes are pieces of one logical axis: untiled unless the binding said otherwise.
@@ -89,8 +98,97 @@ impl Geometry {
     ///
     /// # Panics
     ///
-    /// When the tiling does not fit the rank.
+    /// Where the tiling breaks the type's Assumption.
     pub fn pieces(&self, dimensions: &[Dimension]) -> Result<Vec<(Dimension, usize)>, Decline> {
+        self.as_stated().pieces(dimensions)
+    }
+
+    /// The extents, coarsest first.
+    pub fn shape(&self) -> &[usize] {
+        &self.axes.shape
+    }
+
+    /// The strides that step them, in scalars.
+    pub fn strides(&self) -> &[usize] {
+        &self.axes.strides
+    }
+
+    /// How many physical axes the operand has.
+    pub fn rank(&self) -> usize {
+        self.as_stated().rank()
+    }
+
+    /// Whether this buffer can be read a `tile` at a time, `tile` finest first over the dimensions
+    /// `labels` name, right-aligned to the axes.
+    /// A plain line wider than one must fit its dimension's innermost physical axis:
+    /// the axis has unit stride and its extent is a positive multiple of the line width.
+    ///
+    /// # Assumptions
+    ///
+    /// `labels` are at most as many as the buffer's axes.
+    ///
+    /// # Panics
+    ///
+    /// Where a tile of more than one value is asked through labels that break that Assumption, or
+    /// the tiling does not fit the rank.
+    pub fn serves(
+        &self,
+        tile: &[(Dimension, usize)],
+        labels: &[Dimension],
+    ) -> Result<(), LineMisfit> {
+        self.as_stated().serves(tile, labels)
+    }
+}
+
+impl Geometry {
+    /// This geometry with its axes stated as pieces of logical axes, as `tiling` says.
+    pub(crate) fn with_tiling(mut self, tiling: Tiling) -> Self {
+        self.tiling = tiling;
+        self
+    }
+}
+
+impl Geometry {
+    /// This geometry's axes and tiling, as its queries read them.
+    pub(crate) fn as_stated(&self) -> StatedGeometry<'_> {
+        StatedGeometry {
+            axes: &self.axes,
+            tiling: self.tiling,
+        }
+    }
+}
+
+/// A geometry's axes and tiling as data: the queries a [`Geometry`] answers.
+#[derive(Clone, Copy, Debug)]
+pub struct StatedGeometry<'a> {
+    pub axes: &'a Axes,
+    pub tiling: Tiling,
+}
+
+impl<'a> StatedGeometry<'a> {
+    /// As [`Geometry::rank`](crate::Geometry::rank).
+    pub fn rank(&self) -> usize {
+        self.axes.shape.len()
+    }
+
+    /// As [`Geometry::shape`](crate::Geometry::shape).
+    pub fn shape(&self) -> &[usize] {
+        &self.axes.shape
+    }
+
+    /// As [`Geometry::strides`](crate::Geometry::strides).
+    pub fn strides(&self) -> &[usize] {
+        &self.axes.strides
+    }
+
+    /// As [`Geometry::pieces`](crate::Geometry::pieces).
+    pub fn pieces(&self, dimensions: &[Dimension]) -> Result<Vec<(Dimension, usize)>, Decline> {
+        if !self.tiling.is_tiled() && dimensions.len() > self.rank() {
+            return Err(Decline::RankBelowLabels {
+                rank: self.rank(),
+                block: dimensions.len(),
+            });
+        }
         if self.tiling.is_tiled() {
             self.tiled_pieces(dimensions)
         } else {
@@ -98,25 +196,7 @@ impl Geometry {
         }
     }
 
-    /// The extents, coarsest first.
-    pub fn shape(&self) -> &[usize] {
-        &self.shape
-    }
-
-    /// The strides that step them, in scalars.
-    pub fn strides(&self) -> &[usize] {
-        &self.strides
-    }
-
-    /// How many physical axes the operand has.
-    pub fn rank(&self) -> usize {
-        self.shape.len()
-    }
-
-    /// Whether this buffer can be read a `tile` at a time, `tile` finest first over the dimensions
-    /// `labels` name, right-aligned to the axes.
-    /// A plain line wider than one must fit its dimension's innermost physical axis:
-    /// the axis has unit stride and its extent is a positive multiple of the line width.
+    /// As [`Geometry::serves`](crate::Geometry::serves).
     pub fn serves(
         &self,
         tile: &[(Dimension, usize)],
@@ -129,36 +209,24 @@ impl Geometry {
         if self.rank() == 0 {
             return Err(LineMisfit::NoAxes);
         }
-        let storage = StoragePartitioning::new(self, labels).ok_or(LineMisfit::NotPartitioned)?;
-        let plain_line = plain_line_dimension(self.tiling(), tile).map(|dim| (dim, values));
+        self.assert_labels_fit("Geometry::serves", labels.len());
+        let storage = StoragePartitioning::new(*self, labels).ok_or(LineMisfit::NotPartitioned)?;
+        let plain_line = plain_line_dimension(self.tiling, tile).map(|dim| (dim, values));
         let tile = plain_line.as_ref().map_or(tile, core::slice::from_ref);
         storage
+            .as_stated()
             .holds(tile, &self.extents(labels))
             .map_err(LineMisfit::Tile)?;
         let inside = match plain_line {
-            Some((dimension, width)) => plain_line_axes(self, labels, dimension, width)?,
-            None => self.stored_run_axes(labels.len(), values)?,
+            Some((dimension, width)) => plain_line_axes(*self, labels, dimension, width)?,
+            None => self.axes.run_axes(self.rank() - labels.len(), values)?,
         };
-        // An axis of one element steps nowhere, so its stride lands no value inside a line.
-        match self.axes().enumerate().find(|&(axis, (extent, stride))| {
-            extent > 1 && !inside.contains(&axis) && !stride.is_multiple_of(values)
-        }) {
-            Some((_, (_, stride))) => Err(LineMisfit::StrideInsideLine(stride)),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Geometry {
-    /// This geometry with its axes stated as pieces of logical axes, as `tiling` says.
-    pub(crate) fn with_tiling(mut self, tiling: Tiling) -> Self {
-        self.tiling = tiling;
-        self
+        self.axes.steps_whole_lines(&inside, values)
     }
 
     /// For each of its trailing axes, which `labels` name, how many of the named dimension's pieces
     /// are coarser.
-    pub(crate) fn pieces_of_axes(&self, labels: &[Dimension]) -> SmallVec<[usize; MAX_RANK]> {
+    pub fn pieces_of_axes(&self, labels: &[Dimension]) -> SmallVec<[usize; MAX_RANK]> {
         if self.tiling.is_tiled() {
             self.pieces_of_tiled_axes(labels.len())
         } else {
@@ -169,33 +237,22 @@ impl Geometry {
         }
     }
 
-    /// [`pieces_of_axes`](Self::pieces_of_axes) of the trailing `labelled` axes of a tiled buffer.
-    fn pieces_of_tiled_axes(&self, labelled: usize) -> SmallVec<[usize; MAX_RANK]> {
-        let unlabelled = self.rank().saturating_sub(labelled);
-        self.tiled_axes()[unlabelled..]
-            .iter()
-            .map(|&(_, piece)| piece)
-            .collect()
+    pub fn axes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.axes.pairs()
     }
 
-    /// For each axis of a tiled buffer, the logical axis it is a piece of and how many of that
-    /// logical axis's pieces are coarser.
-    fn tiled_axes(&self) -> SmallVec<[(usize, usize); MAX_RANK]> {
-        let mut axes = SmallVec::from_elem((0, 0), self.rank());
-        let logical_axes = self.tiling.physical_dims(self.tiled_logical_rank());
-        for (logical, pieces) in logical_axes.into_iter().enumerate() {
-            for (piece, axis) in pieces.into_iter().enumerate() {
-                axes[axis] = (logical, piece);
+    /// Each labelled dimension's extent: the product of the axes it labels.
+    pub fn extents(&self, labels: &[Dimension]) -> Vec<(Dimension, usize)> {
+        let unlabelled = self.rank() - labels.len();
+        let mut extents: Vec<(Dimension, usize)> = Vec::new();
+        for (axis, extent) in self.axes.shape.iter().copied().enumerate().skip(unlabelled) {
+            let dimension = labels[axis - unlabelled];
+            match extents.iter_mut().find(|(a, _)| *a == dimension) {
+                Some((_, product)) => *product *= extent,
+                None => extents.push((dimension, extent)),
             }
         }
-        axes
-    }
-
-    /// How many logical axes a tiled buffer stands for.
-    fn tiled_logical_rank(&self) -> usize {
-        self.tiling
-            .logical_rank(self.rank())
-            .unwrap_or_else(|e| panic!("Geometry: the tiling does not fit the rank: {e:?}"))
+        extents
     }
 
     /// Reorder an untiled buffer's trailing labelled axes by stride, keeping leading batch axes in place.
@@ -209,7 +266,7 @@ impl Geometry {
     /// # Panics
     ///
     /// Where it has fewer.
-    pub(crate) fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
+    pub fn in_stride_order(&self, labels: &[Dimension]) -> (Geometry, Vec<Dimension>) {
         assert!(
             labels.len() <= self.rank(),
             "Geometry::in_stride_order: the buffer should have an axis for each of {} labels, \
@@ -237,55 +294,40 @@ impl Geometry {
         (Geometry::new(&axes), labels)
     }
 
-    pub(crate) fn axes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.shape.iter().copied().zip(self.strides.iter().copied())
+    /// [`pieces_of_axes`](StatedGeometry::pieces_of_axes) of the trailing `labelled` axes of a tiled buffer.
+    pub fn pieces_of_tiled_axes(&self, labelled: usize) -> SmallVec<[usize; MAX_RANK]> {
+        let unlabelled = self.rank() - labelled;
+        self.tiled_axes()[unlabelled..]
+            .iter()
+            .map(|&(_, piece)| piece)
+            .collect()
     }
 
-    /// Each labelled dimension's extent: the product of the axes it labels.
-    pub(crate) fn extents(&self, labels: &[Dimension]) -> Vec<(Dimension, usize)> {
-        let unlabelled = self.rank().saturating_sub(labels.len());
-        let mut extents: Vec<(Dimension, usize)> = Vec::new();
-        for (axis, extent) in self.shape.iter().copied().enumerate().skip(unlabelled) {
-            let dimension = labels[axis - unlabelled];
-            match extents.iter_mut().find(|(a, _)| *a == dimension) {
-                Some((_, product)) => *product *= extent,
-                None => extents.push((dimension, extent)),
+    /// For each axis of a tiled buffer, the logical axis it is a piece of and how many of that
+    /// logical axis's pieces are coarser.
+    pub fn tiled_axes(&self) -> SmallVec<[(usize, usize); MAX_RANK]> {
+        let mut axes = SmallVec::from_elem((0, 0), self.rank());
+        let logical_axes = self.tiling.physical_dims(self.tiled_logical_rank());
+        for (logical, pieces) in logical_axes.into_iter().enumerate() {
+            for (piece, axis) in pieces.into_iter().enumerate() {
+                axes[axis] = (logical, piece);
             }
         }
-        extents
-    }
-
-    /// Elements that lie back to back from the first: the axes taken finest stride first, each
-    /// while it steps by what the finer ones hold. A stride padded past that run ends it.
-    pub(crate) fn dense_run(&self) -> usize {
-        let mut run = 1;
-        for (_, (extent, stride)) in self.addressing_axes_by_stride().into_iter().rev() {
-            if stride != run {
-                break;
-            }
-            run *= extent;
-        }
-        run
-    }
-
-    /// The axes with extent above one and non-zero stride, as `(index, (extent, stride))`,
-    /// coarsest stride first.
-    pub(crate) fn addressing_axes_by_stride(
-        &self,
-    ) -> SmallVec<[(usize, (usize, usize)); MAX_RANK]> {
-        let mut axes: SmallVec<[(usize, (usize, usize)); MAX_RANK]> = self
-            .axes()
-            .enumerate()
-            .filter(|&(_, (extent, stride))| extent > 1 && stride > 0)
-            .collect();
-        axes.sort_by_key(|&(_, (_, stride))| core::cmp::Reverse(stride));
         axes
     }
-}
 
-impl Geometry {
-    /// [`pieces`](Self::pieces) of a tiled buffer.
-    fn tiled_pieces(&self, dimensions: &[Dimension]) -> Result<Vec<(Dimension, usize)>, Decline> {
+    /// How many logical axes a tiled buffer stands for.
+    pub fn tiled_logical_rank(&self) -> usize {
+        self.tiling
+            .logical_rank(self.rank())
+            .unwrap_or_else(|e| panic!("Geometry: the tiling does not fit the rank: {e:?}"))
+    }
+
+    /// [`pieces`](StatedGeometry::pieces) of a tiled buffer.
+    pub fn tiled_pieces(
+        &self,
+        dimensions: &[Dimension],
+    ) -> Result<Vec<(Dimension, usize)>, Decline> {
         let logical_rank = self.tiled_logical_rank();
         let batches =
             logical_rank
@@ -304,19 +346,101 @@ impl Geometry {
         Ok(named_axes.iter().map(name).collect())
     }
 
-    fn stored_run_axes(
+    /// Panics, naming `site`, where `labels` labels are more than the buffer's axes.
+    pub fn assert_labels_fit(&self, site: &str, labels: usize) {
+        assert!(
+            labels <= self.rank(),
+            "{site}: the buffer should have an axis for each of {labels} labels, not {}",
+            self.rank()
+        );
+    }
+}
+
+impl Axes {
+    /// Each axis's `(extent, stride)`, coarsest first.
+    pub fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.shape.iter().copied().zip(self.strides.iter().copied())
+    }
+
+    /// Elements from the first the axes address to past their last; zero for no element.
+    pub fn span(&self) -> usize {
+        if self.shape.contains(&0) {
+            return 0;
+        }
+        self.pairs()
+            .map(|(extent, stride)| (extent - 1) * stride)
+            .sum::<usize>()
+            + 1
+    }
+
+    /// The axes with extent above one and non-zero stride, as `(index, (extent, stride))`,
+    /// coarsest stride first.
+    pub fn addressing_by_stride(&self) -> SmallVec<[(usize, (usize, usize)); MAX_RANK]> {
+        let mut axes: SmallVec<[(usize, (usize, usize)); MAX_RANK]> = self
+            .pairs()
+            .enumerate()
+            .filter(|&(_, (extent, stride))| extent > 1 && stride > 0)
+            .collect();
+        axes.sort_by_key(|&(_, (_, stride))| core::cmp::Reverse(stride));
+        axes
+    }
+
+    /// Elements that lie back to back from the first: the axes taken finest stride first, each
+    /// while it steps by what the finer ones hold. A stride padded past that run ends it.
+    pub fn dense_run(&self) -> usize {
+        let mut run = 1;
+        for (_, (extent, stride)) in self.addressing_by_stride().into_iter().rev() {
+            if stride != run {
+                break;
+            }
+            run *= extent;
+        }
+        run
+    }
+
+    /// Whether every addressing axis, taken by stride, steps past every cell of the next finer
+    /// one, so no two positions land on one cell.
+    pub fn nest(&self) -> bool {
+        self.addressing_by_stride().windows(2).all(|pair| {
+            let (_, (_, stride)) = pair[0];
+            let (_, (finer_extent, finer_stride)) = pair[1];
+            stride >= finer_extent * finer_stride
+        })
+    }
+
+    /// Whether every axis but the ones `inside` a line of `values` steps by whole lines.
+    ///
+    /// # Errors
+    ///
+    /// [`LineMisfit::StrideInsideLine`] naming the first stride that lands inside a line.
+    pub fn steps_whole_lines(&self, inside: &[usize], values: usize) -> Result<(), LineMisfit> {
+        // An axis of one element steps nowhere, so its stride lands no value inside a line.
+        match self.pairs().enumerate().find(|&(axis, (extent, stride))| {
+            extent > 1 && !inside.contains(&axis) && !stride.is_multiple_of(values)
+        }) {
+            Some((_, (_, stride))) => Err(LineMisfit::StrideInsideLine(stride)),
+            None => Ok(()),
+        }
+    }
+
+    /// The axes from `first` on that a run of `values` lies inside, finest stride first.
+    ///
+    /// # Errors
+    ///
+    /// [`LineMisfit::InnermostStrided`] where the finest axis steps by more than one, and
+    /// [`LineMisfit::Gap`] where an axis inside the run steps past what the finer ones hold.
+    pub fn run_axes(
         &self,
-        labelled: usize,
+        first: usize,
         values: usize,
     ) -> Result<SmallVec<[usize; MAX_RANK]>, LineMisfit> {
-        let unlabelled = self.rank().saturating_sub(labelled);
         let mut inside = SmallVec::new();
         let mut run = 1;
         for (axis, (extent, stride)) in self
-            .addressing_axes_by_stride()
+            .addressing_by_stride()
             .into_iter()
             .rev()
-            .filter(|(axis, _)| *axis >= unlabelled)
+            .filter(|(axis, _)| *axis >= first)
         {
             if run >= values {
                 break;
@@ -352,7 +476,7 @@ fn plain_line_dimension(tiling: Tiling, tile: &[(Dimension, usize)]) -> Option<D
 }
 
 fn plain_line_axes(
-    geometry: &Geometry,
+    geometry: StatedGeometry<'_>,
     labels: &[Dimension],
     dimension: Dimension,
     width: usize,
@@ -427,8 +551,10 @@ impl Display for LineMisfit {
 impl From<&TensorBinding> for Geometry {
     fn from(binding: &TensorBinding) -> Self {
         Self {
-            shape: binding.shape.to_vec(),
-            strides: binding.strides.to_vec(),
+            axes: Axes {
+                shape: binding.shape.to_vec(),
+                strides: binding.strides.to_vec(),
+            },
             tiling: binding.tiling,
         }
     }
@@ -521,8 +647,9 @@ mod tests {
 
     #[test]
     fn a_multidimensional_tile_cannot_span_a_folded_broadcast_piece() {
-        let (geometry, labels) =
-            Geometry::new(&[(2, 0), (2, 1), (4, 2)]).in_stride_order(&[K, K, N]);
+        let (geometry, labels) = Geometry::new(&[(2, 0), (2, 1), (4, 2)])
+            .as_stated()
+            .in_stride_order(&[K, K, N]);
         assert_eq!(geometry.serves(&[(K, 2), (N, 2)], &labels), Ok(()));
         assert_eq!(
             geometry.serves(&[(K, 4), (N, 2)], &labels),
@@ -549,18 +676,23 @@ mod tests {
     #[test]
     fn stride_order_reorders_the_axes_and_their_labels() {
         // `[n, k]` behind a `[k, n]` view: `k` strides by one.
-        let (axes, labels) = Geometry::new(&[(4096, 1), (6144, 4096)]).in_stride_order(&[K, N]);
+        let (axes, labels) = Geometry::new(&[(4096, 1), (6144, 4096)])
+            .as_stated()
+            .in_stride_order(&[K, N]);
         assert_eq!(labels, vec![N, K]);
         assert_eq!(axes, Geometry::new(&[(6144, 4096), (4096, 1)]));
 
         // Already in order: nothing moves.
-        let (axes, labels) = Geometry::new(&[(4096, 6144), (6144, 1)]).in_stride_order(&[K, N]);
+        let (axes, labels) = Geometry::new(&[(4096, 6144), (6144, 1)])
+            .as_stated()
+            .in_stride_order(&[K, N]);
         assert_eq!(labels, vec![K, N]);
         assert_eq!(axes, Geometry::new(&[(4096, 6144), (6144, 1)]));
 
         // A broadcast batch axis strides by zero and stays first all the same.
-        let (axes, labels) =
-            Geometry::new(&[(8, 0), (4096, 1), (6144, 4096)]).in_stride_order(&[K, N]);
+        let (axes, labels) = Geometry::new(&[(8, 0), (4096, 1), (6144, 4096)])
+            .as_stated()
+            .in_stride_order(&[K, N]);
         assert_eq!(labels, vec![N, K]);
         assert_eq!(axes, Geometry::new(&[(8, 0), (6144, 4096), (4096, 1)]));
     }
@@ -677,5 +809,34 @@ mod tests {
                 .iter()
                 .zip(geometry.shape())
                 .all(|(s, &extent)| extent <= 1 || s.is_multiple_of(width))
+    }
+
+    /// An untiled buffer of fewer axes than its labels stands for fewer logical axes than they
+    /// name.
+    #[test]
+    fn an_untiled_buffer_of_fewer_axes_than_labels_is_declined() {
+        assert_eq!(
+            Geometry::row_major(&[4, 8]).pieces(&[M, K, N]),
+            Err(Decline::RankBelowLabels { rank: 2, block: 3 })
+        );
+    }
+
+    /// Labels past the buffer's axes would label its axes from the wrong end.
+    #[test]
+    #[should_panic(expected = "Geometry::serves: the buffer should have an axis for each of 3")]
+    fn serving_through_more_labels_than_axes_panics() {
+        let _ = Geometry::row_major(&[4, 8]).serves(&[(N, 4)], &[M, K, N]);
+    }
+
+    /// Axes each stepping past every cell of the next finer one nest.
+    #[test]
+    fn row_major_axes_nest() {
+        assert!(Geometry::row_major(&[4, 8]).as_stated().axes.nest());
+    }
+
+    /// An axis stepping inside the next finer one lands two positions on one cell.
+    #[test]
+    fn overlapping_axes_do_not_nest() {
+        assert!(!Geometry::new(&[(4, 2), (8, 1)]).as_stated().axes.nest());
     }
 }

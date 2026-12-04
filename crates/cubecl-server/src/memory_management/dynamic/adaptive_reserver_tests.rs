@@ -11,8 +11,9 @@
 use crate::{
     logging::ServerLogger,
     memory_management::{
-        AllocationKind, ErrorGraph, ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration,
-        MemoryManagement, MemoryManagementOptions, MemoryPoolKind, MemoryPoolReport, PageUpdate,
+        AllocationKind, Cleanup, ErrorGraph, ManagedMemoryHandle, MemoryAllocationMode,
+        MemoryConfiguration, MemoryManagement, MemoryManagementOptions, MemoryPoolKind,
+        MemoryPoolReport, PageUpdate,
         relocation::{
             HostRelocationCopier, RelocationCopier, RelocationNeed, RelocationReason, StorageCopy,
         },
@@ -587,7 +588,29 @@ fn the_page_size_follows_the_largest_allocation() {
     assert_eq!(
         pool(&memory).page_size,
         11 * MIB,
-        "the page size never shrinks"
+        "the page size never shrinks while a page is held"
+    );
+}
+
+/// Once an explicit cleanup gives every page back, the next small
+/// allocation takes a page at the floor, not one the size of the largest
+/// allocation served before: on a device whose largest page is a share of
+/// its memory, that page would be as large again.
+#[test]
+#[serial_test::serial(records)]
+fn an_emptied_arena_carves_the_floor_again() {
+    let mut memory = adaptive();
+    drop(reserve(&mut memory, 512 * MIB));
+    memory.cleanup(Cleanup::Explicit, &mut ErrorGraph::default());
+
+    let _small = reserve(&mut memory, MIB);
+    assert_eq!(
+        pool(&memory),
+        Pool {
+            page_size: FLOOR_BYTES,
+            pages: 1,
+            outdated: 0
+        }
     );
 }
 

@@ -12,8 +12,8 @@ use cubecl::prelude::*;
 use super::{Bound, boundaries::Boundaries, derivation::Derivation, labels::Labels};
 use crate::BoundaryPolicy;
 use crate::{
-    Decline, Delivery, Dimension, Extent, Field, Geometry, Launcher, LineMisfit, Packing,
-    Projection, Storage, StoragePartitioning, TileSpec, VectorTile,
+    Decline, Dimension, Extent, Field, Geometry, Launcher, LineMisfit, Packing, Projection,
+    Storage, StoragePartitioning, TileSpec, VectorTile,
 };
 
 /// Typestate marker: the operand's dimensions are not yet stated.
@@ -32,12 +32,10 @@ pub struct ArgData<'a> {
     pub batches: &'a [Dimension],
     /// The operand's own affine mapping; `None` derives it from the labelled axes.
     pub projection: Option<Projection>,
-    pub width: usize,
+    pub vector_value_count: usize,
     /// The stated policy; `None` derives one from the overhangs.
     pub boundary: Option<BoundaryPolicy>,
     pub packing: Packing,
-    /// Who moves the operand into a stage ([`delivery`](Arg::delivery)).
-    pub delivery: Delivery,
     /// Whether the labelled axes bind in stride order ([`in_stride_order`](Arg::in_stride_order)).
     pub in_stride_order: bool,
 }
@@ -46,9 +44,12 @@ pub struct ArgData<'a> {
 ///
 /// # Assumptions
 ///
-/// The dimensions and batches it states ([`dimensions`](Arg::dimensions),
-/// [`batches`](Arg::batches)) or the projection it states ([`gathered`](Arg::gathered)) are
-/// dimensions of its launch's space.
+/// - The dimensions and batches it states ([`dimensions`](Arg::dimensions),
+///   [`batches`](Arg::batches)) or the projection it states ([`gathered`](Arg::gathered)) are
+///   dimensions of its launch's space.
+/// - A gathered operand states no batches.
+/// - A gathered operand whose reads overrun its buffer's tail states
+///   [`BoundaryPolicy::Every`]: nothing detects such an overrun.
 ///
 /// # Guarantees
 ///
@@ -67,8 +68,7 @@ impl<'a> Arg<'a, Unlabelled> {
         self.labelled()
     }
 
-    /// An explicit affine [`Projection`] for a gathered operand. Overruns past the buffer's tail
-    /// are not detected; a gather that overruns must state [`BoundaryPolicy::Every`].
+    /// An explicit affine [`Projection`] for a gathered operand.
     pub fn gathered(mut self, projection: Projection) -> Arg<'a, Labelled> {
         self.data.projection = Some(projection);
         self.labelled()
@@ -89,9 +89,10 @@ impl<'a> Arg<'a, Labelled> {
         self
     }
 
-    /// Serve the innermost dimension in `width`-wide lines; that dimension must be contiguous.
+    /// Serve the innermost dimension in lines of `width` values: the build declines a
+    /// width the innermost dimension does not lie contiguous for.
     pub fn vectorize(mut self, width: usize) -> Self {
-        self.data.width = width;
+        self.data.vector_value_count = width;
         self
     }
 
@@ -115,13 +116,6 @@ impl<'a> Arg<'a, Labelled> {
         self.data.packing = Packing::Words {
             field: field.into(),
         };
-        self
-    }
-
-    /// Who moves this operand into a stage ([`SyncPerUnit`](Delivery::SyncPerUnit) unless
-    /// stated); the kernel is the same either way.
-    pub fn delivery(mut self, delivery: Delivery) -> Self {
-        self.data.delivery = delivery;
         self
     }
 
@@ -177,10 +171,9 @@ impl<'a> Arg<'a, Unlabelled> {
                 dimensions: &[],
                 batches: &[],
                 projection: None,
-                width: 1,
+                vector_value_count: 1,
                 boundary: None,
                 packing: Packing::Plain,
-                delivery: Delivery::SyncPerUnit,
                 in_stride_order: false,
             },
             _state: PhantomData,
@@ -215,7 +208,7 @@ impl<'a> Arg<'a, Labelled> {
             binding.tiling = derived.geometry.tiling();
             (binding.into_tensor_arg(), element)
         });
-        let bound = Bound::new(tensor, self.data.width, derived.spec);
+        let bound = Bound::new(tensor, self.data.vector_value_count, derived.spec);
         Ok((bound, derived.geometry))
     }
 
@@ -224,7 +217,7 @@ impl<'a> Arg<'a, Labelled> {
     fn derive(&self, packing: Packing, stored: Tiling) -> Result<Derived, Decline> {
         let data = &self.data;
         let launch = data.launch;
-        let width = data.width;
+        let width = data.vector_value_count;
         let (geometry, dimensions) = self.ordered(stored)?;
         let (storage, stored_tiles) = self.storage(&geometry, &dimensions)?;
         let Labels {
@@ -252,7 +245,6 @@ impl<'a> Arg<'a, Labelled> {
             packing,
             storage,
             stored_tiles,
-            data.delivery,
         );
         spec.servable()?;
         Ok(Derived { spec, geometry })
@@ -282,7 +274,11 @@ impl<'a> Arg<'a, Labelled> {
                 block: data.dimensions.len(),
             });
         }
-        Ok(data.geometry.clone().in_stride_order(data.dimensions))
+        Ok(data
+            .geometry
+            .clone()
+            .as_stated()
+            .in_stride_order(data.dimensions))
     }
 
     /// The labelled reading of `geometry` over `dimensions`: the stated mapping where there is
@@ -310,7 +306,7 @@ impl<'a> Arg<'a, Labelled> {
     /// Whether `projection` reads lines of the builder's width: a stated mapping of a plain
     /// buffer names its dimensions in axis order, and every mapping is one a line can follow.
     fn check_projection(&self, projection: &Projection, stored: Tiling) -> Result<(), Decline> {
-        let width = self.data.width;
+        let width = self.data.vector_value_count;
         if self.data.projection.is_some() && !stored.is_tiled() {
             projection.dimensions_in_axis_order(width)?;
         }
@@ -350,14 +346,18 @@ impl<'a> Arg<'a, Labelled> {
     ) -> Result<(Storage, Vec<(Dimension, usize)>), Decline> {
         let launch = self.data.launch;
         let labels = geometry.labels(dimensions)?;
-        let partitioning = StoragePartitioning::new(geometry, &labels);
+        let partitioning = StoragePartitioning::new(geometry.as_stated(), &labels);
         let stored_tiles = partitioning
             .as_ref()
             .map_or_else(Vec::new, |storage| storage.tiles().to_vec());
         // A staggered buffer reads back as its dense statement: its strides say where a run ends.
-        let dense_run = geometry.dense_run();
+        let dense_run = geometry.as_stated().axes.dense_run();
         let mut tiles = partitioning
-            .map(|storage| storage.contiguous_tiles(&geometry.extents(&labels)))
+            .map(|storage| {
+                storage
+                    .as_stated()
+                    .contiguous_tiles(&geometry.as_stated().extents(&labels))
+            })
             .unwrap_or_default();
         tiles.retain(|tile| tile.iter().map(|&(_, extent)| extent).product::<usize>() <= dense_run);
         // Each level's window along the operand's dimensions, outermost first: the extent this
@@ -366,7 +366,12 @@ impl<'a> Arg<'a, Labelled> {
         let (space, kernel) = (launch.space(), launch.partitioning().space());
         let mut window: LevelWindow = dimensions
             .iter()
-            .map(|&dimension| (space.extent_raw(dimension), kernel.is_dynamic(dimension)))
+            .map(|&dimension| {
+                (
+                    space.shape().extent_raw(dimension),
+                    kernel.is_dynamic(dimension),
+                )
+            })
             .collect();
         let windows: SmallVec<[LevelWindow; 8]> = launch
             .partitioning()
@@ -388,11 +393,7 @@ impl<'a> Arg<'a, Labelled> {
                 .iter()
                 .zip(window)
                 .all(|(&dimension, &(extent, dynamic))| {
-                    let stored = tile
-                        .iter()
-                        .find(|&&(a, _)| a == dimension)
-                        .map_or(1, |&(_, e)| e);
-                    !dynamic && extent == Extent::Static(stored)
+                    !dynamic && extent == Extent::Static(crate::Space::new(tile).along(dimension))
                 })
         };
         let level = tiles
@@ -435,7 +436,7 @@ pub struct Derived {
 pub struct Unbound {
     pub spec: TileSpec,
     /// Served width (values per line).
-    pub vector_size: usize,
+    pub vector_value_count: usize,
     pub geometry: Geometry,
 }
 

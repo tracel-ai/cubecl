@@ -36,7 +36,7 @@ const P: Dimension = Dimension(6);
 
 /// The software instruction the leaves here run under unless a test states another: a 16-cell
 /// budget, no edge split, no unit fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// Where a kernel reads its inputs from: where they lie, or a shared-memory stage it fills per
 /// region of its first level, `depth` slots deep, the gathered input served in `width`-wide lines
@@ -85,8 +85,15 @@ fn conv_kernel_smem(
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &input,
+        &weight,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         slot.consume(|input, weight| {
             out_region.mm(input, weight);
@@ -116,10 +123,10 @@ fn conv_kernel_smem_padded(
         &input,
         StageStorage::STRIDED,
         comptime!(Some(width)),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         let weight = weight.at(region);
         slot.consume(|input| {
@@ -171,8 +178,15 @@ fn conv_kernel_two_levels_smem(
     let weight = weight.tile(&space);
     let out = out.tile_mut(&space);
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &input, &weight, StageStorage::STRIDED, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &input,
+        &weight,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let out_outer = out.at(region);
         slot.consume(|input, weight| {
             for inner in region.over(&inner) {
@@ -375,7 +389,7 @@ impl Conv1d {
             in_v,
             checked,
             stage,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
         )
     }
 
@@ -573,7 +587,7 @@ fn conv1d_padded_underflow_masks_to_zero() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::InPlace,
     );
 
@@ -651,7 +665,7 @@ fn conv1d_padded_underflow_clamps_to_edge() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::InPlace,
     );
 
@@ -725,7 +739,7 @@ fn conv1d_padded_staged_underflow_masks_to_zero() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::Smem {
             depth: 1,
             width: None,
@@ -929,7 +943,7 @@ impl Conv1d {
                 in_arg.arg(),
                 w_arg.arg(),
                 out_arg.arg(),
-                SoftwareMatmul::new(16),
+                SoftwareMatmul::with_register_budget(16),
                 launch.partitioning_arg(),
                 launch.partitioning().level(0),
             ),
@@ -940,7 +954,7 @@ impl Conv1d {
                 in_arg.arg(),
                 w_arg.arg(),
                 out_arg.arg(),
-                SoftwareMatmul::new(16),
+                SoftwareMatmul::with_register_budget(16),
                 depth,
                 launch.partitioning_arg(),
                 launch.partitioning().level(0),
@@ -1497,7 +1511,7 @@ impl Conv2d {
             TileSpec::direct(&[OH, OW, CO]),
             launcher.clone(),
             1,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
             stage,
         );
 
@@ -1645,7 +1659,7 @@ impl Conv2d {
             out_spec,
             launcher,
             1,
-            SoftwareMatmul::new(16).split_edge(),
+            SoftwareMatmul::with_register_budget(16).split_edge(),
             Stage::InPlace,
         );
 
@@ -1710,7 +1724,7 @@ impl Conv2d {
             TileSpec::direct(&[RH, RW, CI, CO]),
             launcher,
             1,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
             Stage::InPlace,
         );
 
@@ -2215,7 +2229,7 @@ impl Resize1d {
             TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
             self.space(oh, oh_counts),
             vector_size,
-            SoftwareMatmul::new(16),
+            SoftwareMatmul::with_register_budget(16),
             stage,
         );
 
@@ -2579,7 +2593,7 @@ fn conv1d_staged_padded_multi_dimension_reduce_component_indexing() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16),
+        SoftwareMatmul::with_register_budget(16),
         Stage::Smem {
             depth: 1,
             width: Some(4),
@@ -2655,7 +2669,7 @@ fn conv1d_staged_padded_multi_dimension_reduce_component_fanout() {
         TileSpec::direct(&[OH, CO]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         launcher.clone(),
         1,
-        SoftwareMatmul::new(16).component_fanout(),
+        SoftwareMatmul::with_register_budget(16).component_fanout(),
         Stage::Smem {
             depth: 1,
             width: Some(4),

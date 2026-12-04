@@ -15,8 +15,8 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{ir::ElemType, prelude::*, zspace::shape};
-use cubecl_tile::launch::Delivery;
-use cubecl_tile::stage::{Prefetch, RowChunks, StagedOperands};
+use cubecl_tile::launch::CopyEngine;
+use cubecl_tile::stage::{RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use super::{Form, implied};
@@ -50,7 +50,7 @@ enum Leaf {
 /// `c = a · b` over a walk along `K` whose every region is one stage of `outer`'s tile, read a
 /// fragment of `inner` at a time through the instruction the accumulator picks, the stage laid
 /// out as `storage`.
-#[cube(launch)]
+#[cube(launch, create_dummy_kernel)]
 fn staged_k_walk<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
@@ -60,7 +60,6 @@ fn staged_k_walk<EA: Numeric>(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] staging: Staging,
     #[define(EA)] _sum: ElemType,
 ) {
@@ -86,7 +85,6 @@ fn staged_k_walk<EA: Numeric>(
             inner.clone(),
             storage,
             depth,
-            schedule,
             staging,
         );
     }
@@ -103,7 +101,6 @@ fn staged(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] staging: Staging,
 ) {
     if comptime!(staging == Staging::StageAfterSmallAllocation) {
@@ -114,13 +111,13 @@ fn staged(
             small[0] = 1u32;
         }
         sync_cube();
-        walk_stages(a, b, acc, walk, inner, storage, depth, schedule);
+        walk_stages(a, b, acc, walk, inner, storage, depth);
         sync_cube();
         if small[0] != 1u32 {
             acc.zero();
         }
     } else {
-        walk_stages(a, b, acc, walk, inner, storage, depth, schedule);
+        walk_stages(a, b, acc, walk, inner, storage, depth);
     }
 }
 
@@ -134,11 +131,19 @@ fn walk_stages(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
 ) {
     let staged = comptime!(StagedOperands::Both);
-    let mut stages = Stages::smem_factors(&walk, a, b, staged, K, storage, depth, None);
-    stages.walk(walk, schedule, |slot, region| {
+    let mut stages = Stages::smem_factors(
+        &walk,
+        a,
+        b,
+        staged,
+        K,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for fragment in region.over(&inner).unrolled() {
@@ -213,7 +218,6 @@ struct Case {
     lhs_transposed: bool,
     /// Stages in flight.
     depth: usize,
-    schedule: Prefetch,
     leaf: Leaf,
     /// Where the fragments are read from.
     staging: Staging,
@@ -233,7 +237,6 @@ impl Case {
         transposed: false,
         lhs_transposed: false,
         depth: 1,
-        schedule: Prefetch::InSlots,
         leaf: Leaf::Mma,
         staging: Staging::Stage,
         input: ElemType::Float(cubecl::ir::FloatKind::F16),
@@ -250,7 +253,6 @@ fn check(case: Case) {
         transposed,
         lhs_transposed,
         depth,
-        schedule,
         leaf,
         staging,
         input,
@@ -361,7 +363,7 @@ fn check(case: Case) {
                 chunks,
                 order: StageOrder::AsSource,
             },
-            Delivery::default(),
+            CopyEngine::default(),
             client.properties(),
             client.target_properties(),
         )
@@ -388,7 +390,6 @@ fn check(case: Case) {
         launcher.partitioning().level(1),
         storage,
         depth,
-        schedule,
         staging,
         f32::elem_type_native(),
     );
@@ -398,6 +399,93 @@ fn check(case: Case) {
         .custom(expected)
         .generate_with_f32_host_data();
     crate::support::assert_equals_approx(&got, &expected, 1e-3).enforce()
+}
+
+/// The IR hash of [`staged_k_walk`] over a `16 × 16` product of `f16` 128 deep in 8-wide lines,
+/// cut to the `instruction` shape, expanded against `device` and `target`: its fragments read out
+/// of a stage 32 deep in order, or out of the global tiles where `global`.
+pub(crate) fn fragment_ir_hash(
+    device: std::sync::Arc<cubecl::ir::DeviceProperties>,
+    target: std::sync::Arc<cubecl::ir::TargetProperties>,
+    instruction: [usize; 3],
+    global: bool,
+) -> u64 {
+    let client = cubecl::test_device().client();
+    let [edge_m, edge_n, edge_k] = instruction;
+    let (mn, k, stage_k, v) = (16, 128, 32, 8);
+    let input = ElemType::Float(cubecl::ir::FloatKind::F16);
+    let sum = f32::elem_type_native();
+    let tensor = |shape| {
+        TestInput::builder(client.clone(), shape)
+            .dtype(input)
+            .zeros()
+            .generate_without_host_data()
+    };
+    let (a, b) = (tensor(shape![mn, k]), tensor(shape![k, mn]));
+    let out = TestInput::builder(client.clone(), shape![mn, mn])
+        .dtype(sum)
+        .zeros()
+        .generate_without_host_data();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, mn), (N, mn), (K, k)]),
+            Levels::leaf(&[(M, edge_m), (N, edge_n), (K, edge_k)])
+                .walk(&[(M, mn / edge_m), (N, mn / edge_n), (K, stage_k / edge_k)])
+                .walk_every(&[M, N, K])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let step = ProductStep {
+        shape: instruction,
+        holder: space::ComputeScope::Plane,
+        lhs: FragmentSource::Values(input),
+        rhs: FragmentSource::Values(input),
+        sum,
+    };
+    let storage = step
+        .stage_storage(
+            StageStorage::Tiled {
+                block: vec![(M, edge_m), (N, edge_n), (K, stage_k)],
+                chunks: RowChunks::InOrder,
+                order: StageOrder::AsSource,
+            },
+            CopyEngine::default(),
+            &device,
+            &target,
+        )
+        .expect("the stub offers the Step's instruction");
+    let bind = |binding, element, dimensions: &'static [Dimension], width| {
+        launcher
+            .arg(binding, element)
+            .dimensions(dimensions)
+            .vectorize(width)
+            .build()
+            .unwrap()
+    };
+    let staging = if global {
+        Staging::Global
+    } else {
+        Staging::Stage
+    };
+    let kernel = staged_k_walk::create_dummy_kernel(
+        device,
+        target,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        bind(a.binding(), input, &[M, K], v).arg(),
+        bind(b.binding(), input, &[K, N], v).arg(),
+        bind(out.binding(), sum, &[M, N], 1).arg(),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        launcher.partitioning().level(1),
+        storage,
+        1,
+        staging,
+        sum,
+    );
+    super::schedule_ir::ir_hash(&kernel, "staged_k_walk")
 }
 
 /// A 64-byte row (32 `f16` of `K`), the block the cmma transport conflicts on, swizzled or padded:
@@ -464,18 +552,17 @@ fn a_weight_stored_along_k_is_read_where_it_lies() {
     }
 }
 
-/// Two stages in flight, and the next held in registers across the contraction: both fills
-/// write an arranged stage where its reads look.
+/// Two and three stages in flight, the waiting ones held in registers across the contraction:
+/// every fill writes an arranged stage where its reads look.
 #[test]
 fn an_arranged_stage_is_filled_ahead_and_through_registers() {
     for chunks in [RowChunks::Swizzled, RowChunks::Padded] {
-        for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+        for depth in [2, 3] {
             for transposed in [false, true] {
                 check(Case {
                     chunks,
                     transposed,
-                    depth: 2,
-                    schedule,
+                    depth,
                     ..Case::DEFAULT
                 });
             }
@@ -505,12 +592,12 @@ fn the_fragment_api_reads_a_padded_stage() {
 fn an_arranged_stage_of_several_blocks_holds_the_product() {
     for chunks in [RowChunks::Swizzled, RowChunks::Padded] {
         for transposed in [false, true] {
-            for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+            for depth in [1, 2] {
                 check(Case {
                     chunks,
                     mn: 32,
                     transposed,
-                    schedule,
+                    depth,
                     ..Case::DEFAULT
                 });
             }
@@ -557,12 +644,11 @@ fn the_fragment_api_reads_a_padded_stage_of_several_blocks() {
 fn the_ldmatrix_transport_reads_every_arrangement() {
     for chunks in [RowChunks::InOrder, RowChunks::Swizzled, RowChunks::Padded] {
         for transposed in [false, true] {
-            for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+            for depth in [2, 3] {
                 check(Case {
                     chunks,
                     transposed,
-                    depth: 2,
-                    schedule,
+                    depth,
                     leaf: Leaf::Mma,
                     ..Case::DEFAULT
                 });
@@ -692,7 +778,7 @@ fn the_ldmatrix_transport_reads_bf16() {
 #[test]
 fn transposed_fill_lands_every_cell() {
     for mn in [16, 48] {
-        for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+        for depth in [1, 2] {
             for lhs_transposed in [false, true] {
                 for k_blocks in [1, 2] {
                     for v in [8, 4] {
@@ -702,7 +788,7 @@ fn transposed_fill_lands_every_cell() {
                             k_blocks,
                             v,
                             lhs_transposed,
-                            schedule,
+                            depth,
                             leaf: Leaf::Cmma,
                             ..Case::DEFAULT
                         });

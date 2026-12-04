@@ -129,7 +129,7 @@ fn factor_stage<S: Numeric>(
         space: space.clone(),
         contracted,
         elem_bits: elem.size_bits(),
-        vector_size: source_width,
+        vector_value_count: source_width,
         delivery,
         source: StageSource {
             served: element == StageElement::Served,
@@ -240,7 +240,7 @@ fn smem_stored<S: Numeric>(
     // A box lands where the descriptor's swizzle span starts.
     let (packing, alignment) = match &operand.kind() {
         TileKind::Memory(g) => comptime!((g.store().packing(), None)),
-        TileKind::TmaGmem(t) => comptime!((t.packing(), Some(Delivery::TMA_STAGE_ALIGNMENT))),
+        TileKind::TmaGmem(t) => comptime!((t.packing(), Some(CopyEngine::TMA_STAGE_ALIGNMENT))),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Memory::smem_stored: a fragment is not a stage source")
         }
@@ -313,7 +313,7 @@ fn unpadded_vector_size(
 /// along its innermost dimension.
 fn decoded_vector_size(space: &Space, below: &[Level], source_width: usize) -> usize {
     let innermost = space.dimension_at(space.rank() - 1);
-    space.leaf(below).whole_run(innermost, source_width)
+    space.leaf(below).shape().whole_run(innermost, source_width)
 }
 
 #[cfg(test)]

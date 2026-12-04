@@ -1,4 +1,4 @@
-//! [`Delivery::SyncPerUnit`]: every unit loads its own lines and stores them into the stage, so
+//! [`CopyEngine::Units`]: every unit loads its own lines and stores them into the stage, so
 //! they have landed when the fill returns, and a line can be decoded, padded, scanned or summed on
 //! its way. The units walk the stage in its own order: their reads go through the cache, which
 //! gathers a warp's lines from several rows back into whole transactions, and their writes stay
@@ -12,12 +12,30 @@ use crate::stage::transport::base::store_line;
 use crate::stage::transport::padded::read_stage_line;
 use crate::*;
 
+/// Every route the units' own loads and stores serve: out of global or shared memory into a stage,
+/// a unit's lines or a fragment.
+const UNIT_ROUTES: [(MemoryKind, MemoryKind); 8] = [
+    (MemoryKind::Global, MemoryKind::Shared),
+    (MemoryKind::Global, MemoryKind::Registers),
+    (MemoryKind::Global, MemoryKind::OperandFragment),
+    (MemoryKind::Global, MemoryKind::AccumulatorFragment),
+    (MemoryKind::Shared, MemoryKind::Shared),
+    (MemoryKind::Shared, MemoryKind::Registers),
+    (MemoryKind::Shared, MemoryKind::OperandFragment),
+    (MemoryKind::Shared, MemoryKind::AccumulatorFragment),
+];
+
 /// What the units' own loads and stores state.
 pub const SYNC_PER_UNIT: Engine = Engine {
+    routes: &UNIT_ROUTES,
     issuer: Issuer::Unit,
     route: Route::Registers,
     present: |_| true,
+    moves_element: |_, _| true,
     line_bytes: None,
+    reads_in_order: false,
+    keeps_line_width: false,
+    reads_tensor_map: false,
     box_edge: None,
     stage_alignment: 0,
 };

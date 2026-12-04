@@ -43,6 +43,7 @@ impl Boundaries {
         let settled = |pa: usize| {
             coords
                 .physical_axis(pa)
+                .as_stated()
                 .flattened_dimensions(concrete)
                 .is_some_and(|dimensions| {
                     dimensions
@@ -64,6 +65,7 @@ impl Boundaries {
                 && !projection.may_underflow()
                 && coords
                     .physical_axis(pa)
+                    .as_stated()
                     .flattened_dimensions(concrete)
                     .is_some_and(|dimensions| match dimensions.as_slice() {
                         [dimension] => concrete.extent(*dimension).is_multiple_of(width),

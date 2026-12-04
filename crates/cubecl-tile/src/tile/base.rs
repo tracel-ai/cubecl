@@ -86,9 +86,14 @@ pub struct Tile {
 impl Tile {
     /// `c = a · b`, under the semiring the accumulator was opened with, or a memory window stated
     /// [`accumulating`](Tile::accumulating). A memory window starts the sum fresh rather than
-    /// reading the cell.
+    /// reading the cell. Its fragments load [`Whole`](FragmentLoads::Whole).
     pub fn mm(&mut self, lhs: &Tile, rhs: &Tile) {
-        matmul::mm(self, lhs, rhs)
+        matmul::mm(self, lhs, rhs, FragmentLoads::Whole)
+    }
+
+    /// [`mm`](Tile::mm), its fragments loaded as [`mma_loading`](Tile::mma_loading)'s are.
+    pub fn mm_loading(&mut self, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
+        matmul::mm(self, lhs, rhs, fragments)
     }
 
     /// `operand` dequantized at `element` for this accumulator to contract: the plane-level
@@ -120,9 +125,21 @@ impl Tile {
     /// whichever order they are handed over in: the one carrying the accumulator's rows fills the
     /// instruction's `A` ([`Tile::accumulator`] lays them along the factor it was opened on first).
     ///
+    /// Its fragments load [`Whole`](FragmentLoads::Whole).
+    ///
     /// It reaches the IR as one `tile.mma` op.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
-        matmul::mma(self, lhs, rhs)
+        matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
+    }
+
+    /// [`mma`](Tile::mma), its fragments loaded out of shared memory as `fragments` says.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`Ahead`](FragmentLoads::Ahead) changes the kernel only where
+    ///   [`FragmentLoads`] says it applies; elsewhere it compiles what `Whole` does.
+    pub fn mma_loading(&mut self, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
+        matmul::mma(self, lhs, rhs, fragments)
     }
 
     /// This plane-resident accumulator back at its semiring's identity, as it was opened.
@@ -365,7 +382,7 @@ impl Tile {
     }
 
     /// Who moves this operand's bytes into a stage. Panics on a plane fragment.
-    pub fn delivery(&self) -> comptime_type!(Delivery) {
+    pub fn delivery(&self) -> comptime_type!(CopyEngine) {
         queries::delivery(self)
     }
 
@@ -403,6 +420,15 @@ impl Tile {
     /// This operand's window at `from` on `dimension`, reading zero past `until` (both in
     /// elements), and the scales it carries that span `dimension` windowed with it. A `from` known
     /// at expansion to be 0 moves neither.
+    ///
+    /// # Assumptions
+    ///
+    /// No other dimension of the operand reads a monoid's identity past its edge but the sum's,
+    /// which is zero: a window reads one fill.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where another dimension breaks that Assumption.
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {
         navigation::within(self, dimension, from, until)
     }
@@ -530,7 +556,7 @@ impl Tile {
     /// at this tile's place in its nest: what a bulk store moves out whole
     /// ([`copy_from`](Tile::copy_from) into a tile a tensor map backs), and what an accumulator
     /// drains into first, as it would into this tile. It starts on
-    /// [`Delivery::TMA_STAGE_ALIGNMENT`], which a launch sizing its shared memory counts.
+    /// [`CopyEngine::TMA_STAGE_ALIGNMENT`], which a launch sizing its shared memory counts.
     pub fn smem_box(&self) -> Tile {
         allocation::smem_box(self)
     }
@@ -839,14 +865,14 @@ impl Tile {
     }
 
     /// How a register fetch holds this stage's fill from `src`, unless it cannot.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn register_fetch(&self, src: &Tile) -> comptime_type!(Option<FetchedFill>) {
         pipeline::register_fetch(self, src)
     }
 
     /// 32-bit registers one unit holds between the fetch and the store of this stage's fill from
-    /// `src`, counted as [`Prefetch`] counts them for a caller that plans before expanding.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    /// `src`, counted as a caller that plans before expanding counts them.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn register_fetched_registers(&self, src: &Tile) -> comptime_type!(Option<usize>) {
         pipeline::register_fetched_registers(self, src)
     }
@@ -897,15 +923,15 @@ impl Tile {
     /// Loads of `src` the decoding fill of this stage deals one unit, where a register fetch can
     /// hold them: a packed source read by the units, its loads landing whole destination lines,
     /// dealt to a known count of units. `None` elsewhere.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn decoded_fetch_turns(&self, src: &Tile) -> comptime_type!(Option<usize>) {
         scaled::decoded_fetch_turns(self, src)
     }
 
     /// 32-bit registers one unit holds between [`fetch_decoded_from`](Tile::fetch_decoded_from)
-    /// and [`store_decoded`](Tile::store_decoded) ([`Prefetch::decoded_registers`]). `None` where
+    /// and [`store_decoded`](Tile::store_decoded). `None` where
     /// [`decoded_fetch_turns`](Tile::decoded_fetch_turns) is.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn decoded_fetched_registers(&self, src: &Tile) -> comptime_type!(Option<usize>) {
         scaled::decoded_fetched_registers(self, src)
     }
@@ -995,7 +1021,7 @@ impl Tile {
 
     /// Whether this stage is filled from `src` by copying its lines as they lie, so that a fetch
     /// can hold them in registers: not decoded, converted or rewidened by the fill.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn fetches_straight_from(&self, src: &Tile) -> comptime_type!(bool) {
         queries::fetches_straight_from(self, src)
     }
@@ -1313,7 +1339,7 @@ impl Tile {
 
     /// Scalars of this stage one unit holds in registers across a contraction; none for a tile
     /// that is not a memory window or whose share is unknown.
-    #[allow(dead_code)] // Reached through its expand, from `Stages::prefetches_in_registers`.
+    #[allow(dead_code)] // Reached through its expand, from the register-held ring.
     pub(crate) fn fetched_scalars(&self) -> comptime_type!(Option<usize>) {
         access::fetched_scalars(self)
     }
