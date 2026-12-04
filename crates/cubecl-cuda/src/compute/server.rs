@@ -766,21 +766,15 @@ impl CudaServer {
         self.command(stream_id, [].into_iter())
     }
 
-    /// Give back the local memory launches grew the per-thread stack to.
-    ///
-    /// A launch that needs a deeper stack than the context holds grows it for every thread the
-    /// device keeps resident, and the driver never shrinks it again: one kernel that spills
-    /// registers leaves that memory held for the life of the context. Set back to the size the
-    /// context was created with, the stack grows again on the next launch that needs it.
+    /// Release the local memory of per-thread stacks. The stack size is set back to the size the
+    /// context was created with.
     ///
     /// # Errors
     ///
-    /// Refused while any stream records a graph, as the pools' cleanup is: setting the limit
-    /// waits on the device, and a wait aborts the capture. The driver's error when it refuses to
-    /// read or set the limit.
+    /// Refused while any stream records a graph. The driver's error when it refuses to read or
+    /// set the limit.
     fn release_grown_stack(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        // Built for its checks: a command makes this context current, and refuses while a graph
-        // records.
+        // Makes this context current, and refuses while a graph records.
         self.command_no_inputs(stream_id)?
             .refuse_while_recording()?;
         let stack_bytes = cuda_ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
