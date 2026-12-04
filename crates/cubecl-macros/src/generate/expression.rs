@@ -8,6 +8,7 @@ use syn::{
 use crate::{
     expression::{Block, Expression, MatchArm},
     operator::Operator,
+    parse::kernel::is_closure_ty,
     paths::{frontend_path, frontend_type, prelude_path, prelude_type},
     scope::{ClosureScope, Context},
 };
@@ -240,6 +241,21 @@ impl Expression {
                 quote! {
                     #expr.__expand_index_mut_method(scope, #index)
                 }
+            }
+            // A closure parameter takes the scope first ([`expand_closure_ty`]).
+            Expression::FunctionCall {
+                func,
+                args,
+                associated_type: None,
+                span,
+                ..
+            } if closure_variable(func).is_some() => {
+                let name = closure_variable(func).expect("checked by the guard");
+                let mut operands = Operands::new(context);
+                let arg_tokens = operands.track_args(context, args);
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                quote_spanned! {*span=>#name(#args)}
             }
             Expression::FunctionCall {
                 func,
@@ -1129,7 +1145,15 @@ fn is_closure(expr: &Expression) -> bool {
     match expr {
         Expression::Reference { inner } | Expression::MutReference { inner } => is_closure(inner),
         Expression::Closure { .. } => true,
-        _ => false,
+        _ => closure_variable(expr).is_some(),
+    }
+}
+
+/// The name of the closure parameter `expr` reads, if it reads one.
+fn closure_variable(expr: &Expression) -> Option<&Ident> {
+    match expr {
+        Expression::Variable(var) if var.ty.as_ref().is_some_and(is_closure_ty) => Some(&var.name),
+        _ => None,
     }
 }
 
