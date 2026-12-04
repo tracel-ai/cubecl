@@ -25,6 +25,7 @@ use cubecl_environment::stream::StreamId;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
 use cubecl_server::device::CudaDevice;
+use cubecl_server::memory_management::relocation::DeviceRelocator;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -468,7 +469,7 @@ impl Server for CudaServer {
     /// the first sets the stack back and the others find nothing to give.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.command_no_inputs(stream_id)?.memory_cleanup()?;
-        self.release_grown_stack()
+        self.release_grown_stack(stream_id)
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
@@ -774,16 +775,14 @@ impl CudaServer {
     ///
     /// # Errors
     ///
-    /// Refused while any stream records a graph: setting the limit waits on the device, and a
-    /// wait aborts the capture. The driver's error when it refuses to read or set the limit.
-    fn release_grown_stack(&mut self) -> Result<(), ServerError> {
-        if self.any_stream_records() {
-            return Err(ServerError::graph_state(
-                "memory_cleanup: a stream is recording a graph, and setting the stack limit back \
-                 waits on the device, which would abort the capture",
-            ));
-        }
-        self.unsafe_set_current();
+    /// Refused while any stream records a graph, as the pools' cleanup is: setting the limit
+    /// waits on the device, and a wait aborts the capture. The driver's error when it refuses to
+    /// read or set the limit.
+    fn release_grown_stack(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        // Built for its checks: a command makes this context current, and refuses while a graph
+        // records.
+        self.command_no_inputs(stream_id)?
+            .refuse_while_recording()?;
         let stack_bytes = cuda_ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
             .map_err(|err| driver_error("cuCtxGetLimit", err))?;
         if stack_bytes <= self.ctx.stack_bytes_at_creation() {
@@ -795,16 +794,6 @@ impl CudaServer {
         )
         .map_err(|err| driver_error("cuCtxSetLimit", err))?;
         Ok(())
-    }
-
-    /// Whether a stream of this device records a graph.
-    fn any_stream_records(&mut self) -> bool {
-        let stream_ids: Vec<StreamId> = self.streams.stream_ids().collect();
-        stream_ids.iter().any(|stream_id| {
-            self.streams
-                .try_stream_mut(stream_id)
-                .is_some_and(|stream| stream.capturing.is_recording())
-        })
     }
 
     fn unsafe_set_current(&self) {
