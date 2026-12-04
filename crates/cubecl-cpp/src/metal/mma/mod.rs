@@ -1,3 +1,4 @@
+pub(crate) mod cube;
 pub mod manual;
 
 pub use manual::*;
@@ -7,7 +8,9 @@ use core::cell::Ref;
 use cubecl_core::{
     cmma::{MatrixLayout, MatrixShape, MatrixType},
     ir::{
-        dialect::matrix::{CastOp, FillOp, LoadOp, MultiplyAccumulateOp, StoreOp},
+        dialect::matrix::{
+            CastOp, FillOp, LoadOp, MultiplyAccumulateFromOp, MultiplyAccumulateOp, StoreOp,
+        },
         interfaces::TypedExt,
         prelude::*,
     },
@@ -38,6 +41,9 @@ metal_ty!(MatrixType, |ty, ctx| {
 });
 
 metal_op!(DeclareMatrixOp, |op, ctx| {
+    if cube::is_cube(ctx, op.get_result(ctx)) {
+        return cube::declare(ctx, op.get_result(ctx));
+    }
     wmma_api_base::compile_matrix_declaration(
         ctx,
         op.get_result(ctx),
@@ -48,12 +54,18 @@ metal_op!(DeclareMatrixOp, |op, ctx| {
 metal_op!(FillOp, |op, ctx| {
     let mat = op.matrix(ctx).name(ctx);
     let value = op.value(ctx).name(ctx);
+    if cube::is_cube(ctx, op.matrix(ctx)) {
+        return cube::fill(mat.as_ref(), value.as_ref());
+    }
     let ty = op.value(ctx).get_type(ctx).to_cpp(ctx);
 
     format!("*{mat} = make_filled_simdgroup_matrix<{ty}, 8, 8>({value});\n",)
 });
 
 metal_op!(LoadOp, |op, ctx| {
+    if cube::is_cube(ctx, op.matrix(ctx)) {
+        return cube::load(ctx, op);
+    }
     let frag = op.matrix(ctx).name(ctx);
     let ptr = as_scalar_ptr(ctx, op.source(ctx));
     let stride = op.stride(ctx).name(ctx);
@@ -66,6 +78,15 @@ metal_op!(LoadOp, |op, ctx| {
 });
 
 metal_op!(StoreOp, |op, ctx| {
+    if cube::is_cube(ctx, op.matrix(ctx)) {
+        return cube::store(
+            ctx,
+            op.matrix(ctx),
+            op.destination(ctx),
+            op.stride(ctx),
+            op.layout(ctx).0,
+        );
+    }
     let mat = op.matrix(ctx).name(ctx);
     let destination = as_scalar_ptr(ctx, op.destination(ctx));
     let stride = op.stride(ctx).name(ctx);
@@ -82,6 +103,10 @@ metal_op!(MultiplyAccumulateOp, |op, ctx| {
     let c = op.mat_c(ctx).name(ctx);
     let d = op.mat_d(ctx).name(ctx);
     format!("simdgroup_multiply_accumulate(*{d}, *{a}, *{b}, *{c});\n")
+});
+
+metal_op!(MultiplyAccumulateFromOp, |op, ctx| {
+    cube::multiply_accumulate_from(ctx, op)
 });
 
 metal_op!(CastOp, |op, ctx| {

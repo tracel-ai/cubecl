@@ -57,7 +57,9 @@ use alloc::format;
 use cubecl_ir::{
     ElemType, ElementPositions, ExpandValue, FragmentPositions, Scope, VectorSize,
     attributes::ZeroAttr,
-    dialect::matrix::{LdMatrixOp, MmaManualOp, MmaManualScaledOp, RegistersOp, StMatrixOp},
+    dialect::matrix::{
+        LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp, RegistersOp, StMatrixOp,
+    },
     ident,
     interfaces::{ScalarType, TypedExt},
     pliron::value::Value,
@@ -96,6 +98,15 @@ pub struct Matrix<C: CubeType, S: MatrixScope = Plane> {
     _s: PhantomData<S>,
 }
 
+/// A tile of `A` or `B` where it lies in memory, `stride` elements apart along its layout's
+/// leading dimension, which [`execute()`] multiplies in place of a loaded [`Matrix`]. A device may
+/// read it as the multiply runs rather than copy it ahead, so the tile must not change until the
+/// multiply returns.
+#[derive(Copy, Clone)]
+pub struct MatrixView<C: CubeType> {
+    _c: PhantomData<C>,
+}
+
 /// Defines a matrix multiplication operation, including the input and output type, and the shape.
 #[derive(Copy, Clone)]
 pub struct MmaDefinition<A: CubeType, B: CubeType, CD: CubeType> {
@@ -110,6 +121,118 @@ pub struct MatrixExpand<C: CubeType, S: MatrixScope> {
     ident: MatrixIdent,
     _c: PhantomData<C>,
     _s: PhantomData<S>,
+}
+
+/// Expand type of [`MatrixView`].
+pub struct MatrixViewExpand<C: CubeType> {
+    ptr: Value,
+    stride: Value,
+    layout: MatrixLayout,
+    _c: PhantomData<C>,
+}
+
+impl<C: CubeType> Clone for MatrixViewExpand<C> {
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            stride: self.stride,
+            layout: self.layout,
+            _c: PhantomData,
+        }
+    }
+}
+
+impl<C: CubeType> ExpandTypeClone for MatrixViewExpand<C> {
+    fn clone_unchecked(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl<C: CubeType> AsRefExpand for MatrixViewExpand<C> {
+    fn __expand_ref_method(&self, _scope: &Scope) -> &Self {
+        self
+    }
+}
+
+impl<C: CubeType> AsMutExpand for MatrixViewExpand<C> {
+    fn __expand_ref_mut_method(&mut self, _scope: &Scope) -> &mut Self {
+        self
+    }
+}
+
+impl<C: CubeType> CubeType for MatrixView<C> {
+    type ExpandType = MatrixViewExpand<C>;
+}
+
+impl<C: CubeType> IntoExpand for MatrixViewExpand<C> {
+    type Expand = Self;
+
+    fn into_expand(self, _: &Scope) -> Self::Expand {
+        self
+    }
+}
+
+impl<C: CubeType> PlaceExpand for MatrixViewExpand<C> {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
+        self
+    }
+}
+
+impl<C: CubeType> CubeDebug for MatrixViewExpand<C> {}
+
+#[cube]
+impl<C: CubePrimitive> MatrixView<C> {
+    /// The tile starting at `tile`'s first element.
+    pub fn new(tile: &[C], stride: u32, #[comptime] layout: MatrixLayout) -> Self {
+        intrinsic!(|scope| MatrixViewExpand {
+            ptr: unsafe { *tile.__expand_as_ptr_method(scope) }.value(scope),
+            stride: stride.read_value(scope),
+            layout,
+            _c: PhantomData,
+        })
+    }
+}
+
+/// An operand of [`execute()`]: a loaded [`Matrix`] or a [`MatrixView`].
+pub trait MatrixOperandExpand<S: MatrixScope> {
+    fn matrix(&self, scope: &Scope, ident: MatrixIdent, shape: MatrixShape) -> Value;
+    fn view(&self) -> Option<(Value, Value, MatrixLayout)> {
+        None
+    }
+}
+
+impl<C: CubePrimitive, S: MatrixScope> MatrixOperandExpand<S> for MatrixExpand<C, S> {
+    fn matrix(&self, _scope: &Scope, _ident: MatrixIdent, _shape: MatrixShape) -> Value {
+        self.elem
+    }
+}
+
+impl<C: CubePrimitive, S: MatrixScope> MatrixOperandExpand<S> for MatrixViewExpand<C> {
+    fn matrix(&self, scope: &Scope, ident: MatrixIdent, shape: MatrixShape) -> Value {
+        let mat = Matrix::<C, S>::__expand_uninitialized(
+            scope,
+            ident,
+            shape.m,
+            shape.n,
+            shape.k,
+            self.layout,
+        );
+        let load = LoadOp::new(
+            scope.ctx_mut(),
+            mat.elem,
+            self.ptr,
+            self.stride,
+            self.layout,
+        );
+        scope.register(&load);
+        mat.elem
+    }
+    fn view(&self) -> Option<(Value, Value, MatrixLayout)> {
+        Some((self.ptr, self.stride, self.layout))
+    }
 }
 
 /// Expand type of [`MmaDefinition`].
@@ -1255,17 +1378,12 @@ pub mod store_tensor {
     }
 }
 
-/// Execute the matrix-multiply and accumulate operation on the given [matrices](Matrix).
+/// Execute the matrix-multiply and accumulate operation `mat_d = mat_a · mat_b + mat_c`. `mat_a`
+/// and `mat_b` are each a loaded [`Matrix`] or a [`MatrixView`].
 #[allow(unused_variables)]
-pub fn execute<
-    A: CubePrimitive,
-    B: CubePrimitive,
-    C: CubePrimitive,
-    D: CubePrimitive,
-    S: MatrixScope,
->(
-    mat_a: &Matrix<A, S>,
-    mat_b: &Matrix<B, S>,
+pub fn execute<OA: CubeType, OB: CubeType, C: CubePrimitive, D: CubePrimitive, S: MatrixScope>(
+    mat_a: &OA,
+    mat_b: &OB,
     mat_c: &Matrix<C, S>,
     mat_d: &Matrix<D, S>,
 ) {
@@ -1274,28 +1392,61 @@ pub fn execute<
 
 /// Module containing the expand function for [`execute()`].
 pub mod execute {
-    use cubecl_ir::dialect::matrix::MultiplyAccumulateOp;
+    use cubecl_ir::dialect::matrix::{MultiplyAccumulateFromOp, MultiplyAccumulateOp};
 
     use super::*;
 
     /// Expand method of [`execute()`].
     pub fn expand<
-        A: CubePrimitive,
-        B: CubePrimitive,
+        OA: MatrixOperandExpand<S>,
+        OB: MatrixOperandExpand<S>,
         C: CubePrimitive,
         D: CubePrimitive,
         S: MatrixScope,
     >(
         scope: &Scope,
-        mat_a: &MatrixExpand<A, S>,
-        mat_b: &MatrixExpand<B, S>,
+        mat_a: &OA,
+        mat_b: &OB,
         mat_c: &MatrixExpand<C, S>,
         mat_d: &MatrixExpand<D, S>,
     ) {
+        let in_place = S::SCOPE == types::MatrixScope::Cube
+            && scope
+                .state()
+                .device_properties
+                .as_ref()
+                .is_some_and(|props| props.features.matmul.cube_mma_in_place);
+        if in_place
+            && let (Some((lhs, lhs_stride, lhs_layout)), Some((rhs, rhs_stride, rhs_layout))) =
+                (mat_a.view(), mat_b.view())
+        {
+            assert_eq!(
+                mat_c.elem, mat_d.elem,
+                "A multiply that reads its operands in place accumulates: pass the same matrix as `mat_c` and `mat_d`"
+            );
+            scope.register(&MultiplyAccumulateFromOp::new(
+                scope.ctx_mut(),
+                lhs,
+                lhs_stride,
+                rhs,
+                rhs_stride,
+                mat_d.elem,
+                lhs_layout,
+                rhs_layout,
+            ));
+            return;
+        }
+        let shape = {
+            let ctx = scope.ctx();
+            let ty = mat_d.elem.unwrap_ptr(ctx).deref(ctx);
+            ty.downcast_ref::<MatrixType>().unwrap().shape
+        };
+        let a = mat_a.matrix(scope, MatrixIdent::A, shape);
+        let b = mat_b.matrix(scope, MatrixIdent::B, shape);
         scope.register(&MultiplyAccumulateOp::new(
             scope.ctx_mut(),
-            mat_a.elem,
-            mat_b.elem,
+            a,
+            b,
             mat_c.elem,
             mat_d.elem,
         ));

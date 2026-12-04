@@ -97,6 +97,9 @@ pub struct MatmulFeatures {
     /// [`cube_mma_reserved_shared_memory`](crate::HardwareProperties::cube_mma_reserved_shared_memory)
     /// to take this into account when generating a matmul config.
     pub cube_mma: BTreeSet<CubeMmaConfig>,
+    /// Cube MMA reads `A` and `B` from memory as it multiplies, so `execute` passes it views of
+    /// them instead of loading them first.
+    pub cube_mma_in_place: bool,
     /// The manual MMA feature enables cooperative matrix-multiply with manually managed data
     /// movement
     pub mma: BTreeSet<MmaConfig>,

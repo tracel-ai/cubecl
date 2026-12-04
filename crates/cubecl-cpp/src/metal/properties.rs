@@ -1,6 +1,6 @@
 use cubecl_core::ir::{
     AddressType, DeviceProperties, ElemType, FloatKind, IntKind, Type, UIntKind,
-    features::{AtomicUsage, Plane, TypeUsage},
+    features::{AtomicUsage, CubeMmaConfig, Plane, TypeUsage},
 };
 
 use crate::{
@@ -78,4 +78,35 @@ pub fn register_metal_features(props: &mut DeviceProperties) {
     register_wmma_features(combinations, props);
     let combinations = supported_mma_combinations_metal(&MetalArchitecture::Metal3);
     register_mma_features(combinations, props);
+}
+
+/// The cube-scoped matrices `matmul2d` runs (`MetalPerformancePrimitives`, Metal 4), for a device
+/// whose runtime compiles the Metal 4 language. Only some of the element combinations MPP lists.
+pub fn register_cube_mma_metal(props: &mut DeviceProperties) {
+    let f32 = ElemType::Float(FloatKind::F32);
+    let f16 = ElemType::Float(FloatKind::F16);
+    let bf16 = ElemType::Float(FloatKind::BF16);
+    for (a_type, b_type) in [
+        (f32, f32),
+        (f16, f16),
+        (bf16, bf16),
+        (f32, bf16),
+        (bf16, f32),
+        (f32, f16),
+        (f16, f32),
+    ] {
+        props.features.matmul.cube_mma.insert(CubeMmaConfig {
+            a_type,
+            b_type,
+            cd_type: f32,
+            m_granularity: 16,
+            m_max: 128,
+            n_granularity: 16,
+            n_max: 128,
+            k_granularity: 16,
+            k_max: 512,
+            units_per_block: None,
+        });
+    }
+    props.features.matmul.cube_mma_in_place = true;
 }
