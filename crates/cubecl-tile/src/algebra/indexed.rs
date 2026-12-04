@@ -29,8 +29,7 @@ impl<E: Numeric, N: Size> Indexed<E, N> {
     /// [`combine`](Carrier::combine) where `later` was read at a higher index than any value
     /// `earlier` holds, as a unit's reads along a row are: a tie then keeps `earlier`, unless it
     /// holds no read yet (the identity, at index `u32::MAX`), so `later` wins where it is ahead
-    /// by value, NaN where `earlier` is not, or `earlier` is the identity. Three compares a lane,
-    /// against about ten for the full order, which a read loop pays on every value.
+    /// by value, NaN where `earlier` is not, or `earlier` is the identity.
     pub fn combine_later(earlier: Self, later: Self, #[comptime] monoid: Monoid) -> Self {
         ordered_only(monoid);
         let takes = later_takes::<E, N>(earlier.value, earlier.index, later.value, monoid);
@@ -43,8 +42,7 @@ impl<E: Numeric, N: Size> Indexed<E, N> {
 
 /// Where `later`, read at a higher index than `held` was read at (`held_index`), beats it: past
 /// it in the monoid's order or NaN, while `held` is no NaN; or anywhere `held` is no read yet
-/// (the identity, at index `u32::MAX`). Not being behind or level is being ahead or NaN, one
-/// unordered compare, and only a NaN is unequal to itself, which an integer never is.
+/// (the identity, at index `u32::MAX`).
 #[cube(harness)]
 fn later_takes<E: Numeric, N: Size>(
     held: Vector<E, N>,
@@ -52,13 +50,16 @@ fn later_takes<E: Numeric, N: Size>(
     later: Vector<E, N>,
     #[comptime] monoid: Monoid,
 ) -> Vector<bool, N> {
-    let behind_or_level = match monoid {
-        Monoid::Max => later.less_equal(&held),
-        _ => later.greater_equal(&held),
+    let takes = ahead::<E, N>(later, held, monoid);
+    let elem = elem_type_of::<E>();
+    let takes = if comptime!(elem.is_float()) {
+        // Metal fast math can fold a self-comparison even when the held value is NaN.
+        takes.vec_and(!nan_lanes::<E, N>(held))
+    } else {
+        takes
     };
-    let ahead_or_nan = !behind_or_level;
     let holds_no_read = held_index.equal(&Vector::new(u32::MAX));
-    ahead_or_nan.vec_and(held.equal(&held)).or(holds_no_read)
+    takes.or(holds_no_read)
 }
 
 #[cube]
