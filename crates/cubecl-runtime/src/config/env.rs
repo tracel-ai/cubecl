@@ -49,6 +49,10 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_bool("CUBECL_THROUGHPUT_CACHE"),
         config.throughput.disable_cache,
     );
+    config.throughput.disable_probes = disabled_by(
+        env_bool("CUBECL_THROUGHPUT_PROBE"),
+        config.throughput.disable_probes,
+    );
 
     config.environment.name =
         std::env::var("CUBECL_ENVIRONMENT").unwrap_or(config.environment.name);
@@ -99,7 +103,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var(name).ok().map(PathBuf::from)
 }
 
-/// Whether a cache is disabled once a variable `enabled` it or not, or `disabled` when the
+/// Whether a feature is disabled once a variable `enabled` it or not, or `disabled` when the
 /// variable is unset.
 fn disabled_by(enabled: Option<bool>, disabled: bool) -> bool {
     enabled.map_or(disabled, |enabled| !enabled)
