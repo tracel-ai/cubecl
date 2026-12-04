@@ -1,5 +1,5 @@
 //! Closure parameters of `#[cube]` functions: the caller's closure is called with the scope
-//! first, passed on to another function as it is, and reached from a method.
+//! first, passed on to another function as it is or borrowed, and reached from a method.
 
 use crate::prelude::*;
 use crate::{self as cubecl};
@@ -15,6 +15,12 @@ fn sum_twice(value: u32, mut f: impl FnMut(u32) -> u32) -> u32 {
 #[cube]
 fn sum_twice_passed_on(value: u32, f: impl FnMut(u32) -> u32) -> u32 {
     sum_twice(value, f)
+}
+
+/// [`sum_twice`] lent `f`, then `f` applied to `value` once more, all three summed.
+#[cube]
+fn sum_thrice(value: u32, mut f: impl FnMut(u32) -> u32) -> u32 {
+    sum_twice(value, &mut f) + f(value)
 }
 
 /// `f` called on `value` once for each of `count` steps of a runtime loop.
@@ -54,12 +60,14 @@ fn kernel_closure_parameters(input: &[u32], output: &mut [u32]) {
         let mut counter = Counter { total: 10u32 };
         counter.update(|total| total * scale);
         output[3] = counter.total;
+        // Lent before it is called again: (5 * 3) * 3.
+        output[4] = sum_thrice(5u32, |x| x * scale);
     }
 }
 
 pub fn test_closure_parameters<R: Runtime>(client: Client) {
     let input = client.create_from_slice(u32::as_bytes(&[3, 4]));
-    let output = client.create_from_slice(u32::as_bytes(&[0, 0, 0, 0]));
+    let output = client.create_from_slice(u32::as_bytes(&[0, 0, 0, 0, 0]));
 
     unsafe {
         kernel_closure_parameters::launch_unchecked(
@@ -67,12 +75,12 @@ pub fn test_closure_parameters<R: Runtime>(client: Client) {
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
             BufferArg::from_raw_parts(input, 2),
-            BufferArg::from_raw_parts(output.clone(), 4),
+            BufferArg::from_raw_parts(output.clone(), 5),
         );
     }
 
     let actual = client.read_one(output).unwrap();
-    assert_eq!(u32::from_bytes(&actual), [30, 20, 13, 30]);
+    assert_eq!(u32::from_bytes(&actual), [30, 20, 13, 30, 45]);
 }
 
 #[allow(missing_docs)]

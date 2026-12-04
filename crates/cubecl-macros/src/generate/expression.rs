@@ -588,6 +588,9 @@ impl Expression {
             Expression::Reference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&#as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    // A closure parameter has no expand form: it is borrowed as it is.
+                    quote![&#name]
                 } else if let Expression::FieldAccess { .. } = **inner {
                     // A field of a cube type is either an expand value, whose reference is the
                     // value itself, or a `#[cube(comptime)]` host value, which has no expand form:
@@ -603,6 +606,8 @@ impl Expression {
             Expression::MutReference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&mut #as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    quote![&mut #name]
                 } else {
                     let inner = inner.to_tokens(context);
                     quote![#inner.__expand_ref_mut_method(scope)]

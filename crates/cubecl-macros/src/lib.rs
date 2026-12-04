@@ -65,8 +65,9 @@ mod statement;
 ///
 /// A parameter typed `impl Fn(..)`, `impl FnMut(..)` or `impl FnOnce(..)` takes a closure the
 /// caller writes in its own `#[cube]` code. Calling the parameter expands the closure's body where
-/// the call stands; the parameter can also be passed on to another `#[cube]` function. Its
-/// arguments and return value are cube types, mapped to their expand types like any parameter's.
+/// the call stands; the parameter can also be passed on to another `#[cube]` function, as it is or
+/// borrowed (`&mut f`). Its arguments and return value are cube types, mapped to their expand
+/// types like any parameter's.
 ///
 /// ```ignored
 /// #[cube]
