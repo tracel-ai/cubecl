@@ -385,15 +385,18 @@ mod tests {
     }
 
     fn refused() -> AutotuneError {
-        AutotuneError::Launch(crate::server::LaunchError::CompilationError(
-            crate::compiler::CompilationError::RegisterSpill {
-                kernel: "spills".into(),
-                report: crate::compiler::SpillReport {
-                    spill_store_bytes: 4,
-                    scratch_bytes: 64,
+        AutotuneError::LaunchFailed {
+            name: "spills".into(),
+            error: crate::server::LaunchError::CompilationError(
+                crate::compiler::CompilationError::RegisterSpill {
+                    kernel: "spills".into(),
+                    report: crate::compiler::SpillReport {
+                        spill_store_bytes: 4,
+                        scratch_bytes: 64,
+                    },
                 },
-            },
-        ))
+            ),
+        }
     }
 
     #[test]
