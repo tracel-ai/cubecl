@@ -6,7 +6,6 @@
 use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, std::tensor::TensorHandle, zspace::Shape};
 use cubecl_tile::kind::{Boundary, Storage};
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Level, Levels, Partitioning, Projection, Semiring, SoftwareMatmul, Space, Tile,
     TileSpec, TileTensor, TileTensorLaunch,
@@ -69,7 +68,7 @@ fn contract(a: &Tile, b: &Tile, c: &mut Tile, space: &Partitioning, #[comptime] 
             comptime!(SoftwareMatmul::with_register_budget(64)),
             Semiring::SumProd,
         );
-        c_r.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        c_r.mma(&a.at(&region), &b.at(&region));
     }
 }
 

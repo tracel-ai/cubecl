@@ -9,19 +9,19 @@ use crate::ops::matmul::leaf::{FragmentRead, window_layouts};
 use crate::*;
 
 #[cube]
-pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] pipelining: Pipelining) {
+pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     let in_memory = this.is_memory();
     if comptime!(in_memory) {
-        mm_into_window(this, lhs, rhs, pipelining)
+        mm_into_window(this, lhs, rhs, fragments)
     } else {
-        reset_then_mma(this, lhs, rhs, pipelining)
+        reset_then_mma(this, lhs, rhs, fragments)
     }
 }
 
 /// [`mm`] into a memory window: its first contraction seeds it with the semiring's identity,
 /// every later one adds to it.
 #[cube]
-fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] pipelining: Pipelining) {
+fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     // A clone holds the same window: reading it reads `this`.
     let acc = this.clone();
     let contraction = match &acc.kind() {
@@ -41,15 +41,15 @@ fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] pipelinin
         InitFrom::Identity => {}
         InitFrom::Cell => this.init_identity::<Served>(comptime!(semiring.add())),
     }
-    this.mma(lhs, rhs, pipelining);
+    mma(this, lhs, rhs, fragments);
     this.request_init_from(comptime!(InitFrom::Cell));
 }
 
 /// [`mm`] into a plane-resident accumulator: back to its identity, then contracted into.
 #[cube]
-fn reset_then_mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] pipelining: Pipelining) {
+fn reset_then_mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     this.reset();
-    this.mma(lhs, rhs, pipelining);
+    mma(this, lhs, rhs, fragments);
 }
 
 #[cube]

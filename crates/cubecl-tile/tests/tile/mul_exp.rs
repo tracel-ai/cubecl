@@ -75,7 +75,7 @@ fn by_units(
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
                 let mut score =
                     bias_s.register_accumulator::<f32>(&query_s, &key_s, config, Semiring::SumProd);
-                score.mma(&query_s, &key_s, Pipelining::SINGLE);
+                score.mma(&query_s, &key_s);
                 score.along(S).mul_exp::<f32>(&bias_s);
                 score.drained_into(&weights_u.at(&step));
             }
@@ -128,11 +128,7 @@ fn by_plane_fragments(
                     score.reset();
                     for fragment in stage.walk().routed(V, 0).unrolled() {
                         let mut cell = score.at(&fragment);
-                        cell.mma(
-                            &query_s.at(&fragment),
-                            &key_s.at(&fragment),
-                            Pipelining::SINGLE,
-                        );
+                        cell.mma(&query_s.at(&fragment), &key_s.at(&fragment));
                     }
                     if windowed {
                         score.drained_into(&window);

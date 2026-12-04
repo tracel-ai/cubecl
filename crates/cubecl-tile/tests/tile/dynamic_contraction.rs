@@ -9,7 +9,6 @@
 use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{prelude::*, zspace::shape};
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const M: Dimension = Dimension(0);
@@ -52,7 +51,7 @@ fn contract<E: Numeric>(
             for outer in plane {
                 for leaf in outer {
                     let mut acc_leaf = acc.at(&leaf);
-                    acc_leaf.mma(&a.at(&leaf), &b.at(&leaf), Pipelining::SINGLE);
+                    acc_leaf.mma(&a.at(&leaf), &b.at(&leaf));
                 }
             }
         }

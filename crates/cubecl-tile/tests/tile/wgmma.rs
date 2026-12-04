@@ -14,7 +14,6 @@ use cubecl::{
 };
 use cubecl_tile::launch::TmaBox;
 use cubecl_tile::space::ComputeScope;
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::{AsyncStage, AsyncStageExpand, Role, RowChunks};
 use cubecl_tile::*;
 
@@ -46,7 +45,7 @@ impl AsyncStage for GroupMma {
             let (sum, lhs, rhs) = (sum.at(&group), lhs.at(&group), rhs.at(&group));
             for step in group.walk().unrolled() {
                 let mut acc = sum.at(&step);
-                acc.mma(&lhs.at(&step), &rhs.at(&step), Pipelining::SINGLE);
+                acc.mma(&lhs.at(&step), &rhs.at(&step));
             }
         }
         self.sum.commit()

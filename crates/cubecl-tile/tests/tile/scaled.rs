@@ -71,16 +71,8 @@ fn scaled_matmul(
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         match side {
-            Scaled::Lhs => c_r.mma(
-                &a.at(&region).mul(&scale.at(&region)),
-                &b.at(&region),
-                Pipelining::SINGLE,
-            ),
-            Scaled::Rhs => c_r.mma(
-                &a.at(&region),
-                &b.at(&region).mul(&scale.at(&region)),
-                Pipelining::SINGLE,
-            ),
+            Scaled::Lhs => c_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
+            Scaled::Rhs => c_r.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
         }
     }
 }
@@ -107,16 +99,8 @@ fn scaled_matmul_promoted<E: Numeric>(
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
         match side {
-            Scaled::Lhs => acc_r.mma(
-                &a.at(&region).mul(&scale.at(&region)),
-                &b.at(&region),
-                Pipelining::SINGLE,
-            ),
-            Scaled::Rhs => acc_r.mma(
-                &a.at(&region),
-                &b.at(&region).mul(&scale.at(&region)),
-                Pipelining::SINGLE,
-            ),
+            Scaled::Lhs => acc_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
+            Scaled::Rhs => acc_r.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
         }
     }
     acc.drained_into(&c);
@@ -144,7 +128,7 @@ fn factored_matmul<E: Numeric>(
     };
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
-        acc_r.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        acc_r.mma(&a.at(&region), &b.at(&region));
     }
     c.dequantize_from(&acc.mul(&a_factor));
 }
@@ -179,14 +163,12 @@ fn two_level_scaled_matmul(
                     .mul(&blocks.at(&region))
                     .mul(&global.at(&region)),
                 &b.at(&region),
-                Pipelining::SINGLE,
             ),
             Scaled::Rhs => c_r.mma(
                 &a.at(&region),
                 &b.at(&region)
                     .mul(&blocks.at(&region))
                     .mul(&global.at(&region)),
-                Pipelining::SINGLE,
             ),
         }
     }
@@ -214,16 +196,8 @@ fn scaled_matmul_cmma<E: Numeric>(
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
         match side {
-            Scaled::Lhs => acc_r.mma(
-                &a.at(&region).mul(&scale.at(&region)),
-                &b.at(&region),
-                Pipelining::SINGLE,
-            ),
-            Scaled::Rhs => acc_r.mma(
-                &a.at(&region),
-                &b.at(&region).mul(&scale.at(&region)),
-                Pipelining::SINGLE,
-            ),
+            Scaled::Lhs => acc_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
+            Scaled::Rhs => acc_r.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
         }
     }
     acc.drained_into(&c);
@@ -393,7 +367,7 @@ fn row_and_column_factored_matmul<E: Numeric>(
     };
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
-        acc_r.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        acc_r.mma(&a.at(&region), &b.at(&region));
     }
     c.dequantize_from(&acc.mul(&rows).mul(&columns));
 }
@@ -1688,16 +1662,8 @@ fn wide_rhs_scaled_matmul_promoted<E: Numeric>(
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
         match side {
-            Scaled::Lhs => acc_r.mma(
-                &a.at(&region).mul(&scale.at(&region)),
-                &b.at(&region),
-                Pipelining::SINGLE,
-            ),
-            Scaled::Rhs => acc_r.mma(
-                &a.at(&region),
-                &b.at(&region).mul(&scale.at(&region)),
-                Pipelining::SINGLE,
-            ),
+            Scaled::Lhs => acc_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
+            Scaled::Rhs => acc_r.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
         }
     }
     acc.drained_into(&c);
@@ -1844,21 +1810,13 @@ fn wide_lhs_scaled_matmul(
             Semiring::SumProd,
         );
         match side {
-            Scaled::Lhs => c_r.mma(
-                &a.at(&region).mul(&scale.at(&region)),
-                &b.at(&region),
-                Pipelining::SINGLE,
-            ),
+            Scaled::Lhs => c_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
             Scaled::Rhs => c_r
                 .accumulating(
                     comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
                     Semiring::SumProd,
                 )
-                .mma(
-                    &a.at(&region),
-                    &b.at(&region).mul(&scale.at(&region)),
-                    Pipelining::SINGLE,
-                ),
+                .mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
         }
     }
 }
@@ -2154,11 +2112,7 @@ fn scaled_matmul_cmma_staged<E: Numeric>(
         stage.copy_from(&b.at(&region));
         sync_cube();
         let mut acc_r = acc.at(&region);
-        acc_r.mma(
-            &a.at(&region),
-            &stage.mul(&scale.at(&region)),
-            Pipelining::SINGLE,
-        );
+        acc_r.mma(&a.at(&region), &stage.mul(&scale.at(&region)));
         // The stage is refilled next region, once every plane has landed from it.
         sync_cube();
     }
@@ -2336,11 +2290,7 @@ fn chunked_scaled_matmul<E: Numeric>(
                 for step in chunk {
                     for leaf in step {
                         let mut sum_leaf = sum.at(&leaf);
-                        sum_leaf.mma(
-                            &a_plane.at(&leaf),
-                            &b_plane.at(&leaf).mul(&lines.at(&leaf)),
-                            Pipelining::SINGLE,
-                        );
+                        sum_leaf.mma(&a_plane.at(&leaf), &b_plane.at(&leaf).mul(&lines.at(&leaf)));
                     }
                 }
             }
@@ -2842,11 +2792,7 @@ fn partitioned_scaled_matmul<E: Numeric>(
                     for block in step.walk().unrolled() {
                         for depth in block.walk().unrolled() {
                             let mut sum_depth = sum.at(&depth);
-                            sum_depth.mma(
-                                &a_step.at(&depth),
-                                &b_step.at(&depth),
-                                Pipelining::SINGLE,
-                            );
+                            sum_depth.mma(&a_step.at(&depth), &b_step.at(&depth));
                         }
                     }
                 }
@@ -2945,7 +2891,6 @@ fn stepped_scaled_matmul<E: Numeric>(
                 sum_step.mma(
                     &a_plane.at(&step),
                     &b_plane.at(&step).mul(&scale_plane.at(&step)),
-                    Pipelining::SINGLE,
                 );
             }
             sum.drained_into(&c_plane);
@@ -3186,7 +3131,7 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
                         Unpacked::ByTheFill => b_stage.at(&plane),
                     };
                     let b_plane = sum_plane.dequantized(&b_plane, decoded);
-                    sum_plane.mma(&a_stage.at(&plane), &b_plane, Pipelining::SINGLE);
+                    sum_plane.mma(&a_stage.at(&plane), &b_plane);
                 }
             });
         });
@@ -3788,7 +3733,7 @@ fn staged_scaled_matmul(
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|a_s, b_s| {
-            c_r.mma(a_s, b_s, Pipelining::SINGLE);
+            c_r.mma(a_s, b_s);
         });
     });
 }

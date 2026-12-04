@@ -11,7 +11,6 @@ use cubecl::{
     prelude::*,
     zspace::{Shape, shape},
 };
-use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::procedural::AffineCoordinate;
@@ -49,7 +48,7 @@ fn reduce_matmul_kernel(
         let mut c_region = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        c_region.mma(&a.at(&region), &b.at(&region));
     }
 }
 

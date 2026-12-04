@@ -14,7 +14,6 @@
 //! the proof that the kernel only ever stored into it.
 
 use core::marker::PhantomData;
-use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput, TileInput, hands_off_between_cubes};
@@ -320,7 +319,7 @@ fn contract<E: Numeric, EA: Numeric, O: Destination>(
     let acc = c.register_accumulator::<EA>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        acc_region.mma(&a.at(&region), &b.at(&region));
     }
     acc.drained_into(&c);
     dest.finish();

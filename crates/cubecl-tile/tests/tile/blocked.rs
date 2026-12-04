@@ -16,7 +16,6 @@ use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, zspace::shape};
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 use half::f16;
 
@@ -56,7 +55,7 @@ fn matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_region = c.at(&region).accumulating(BLOCK, Semiring::SumProd);
-        c_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        c_region.mma(&a.at(&region), &b.at(&region));
     }
 }
 
@@ -79,16 +78,8 @@ fn scaled_matmul(
     for region in space.over(&level) {
         let mut c_region = c.at(&region).accumulating(BLOCK, Semiring::SumProd);
         match side {
-            Scaled::Lhs => c_region.mma(
-                &a.at(&region).mul(&scale.at(&region)),
-                &b.at(&region),
-                Pipelining::SINGLE,
-            ),
-            Scaled::Rhs => c_region.mma(
-                &a.at(&region),
-                &b.at(&region).mul(&scale.at(&region)),
-                Pipelining::SINGLE,
-            ),
+            Scaled::Lhs => c_region.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
+            Scaled::Rhs => c_region.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
         }
     }
 }
@@ -582,7 +573,7 @@ fn wide_matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_region = c.at(&region).accumulating(BLOCK, Semiring::SumProd);
-        c_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        c_region.mma(&a.at(&region), &b.at(&region));
     }
 }
 
@@ -688,11 +679,7 @@ fn wide_scaled_matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_region = c.at(&region).accumulating(BLOCK, Semiring::SumProd);
-        c_region.mma(
-            &a.at(&region),
-            &b.at(&region).mul(&scale.at(&region)),
-            Pipelining::SINGLE,
-        );
+        c_region.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region)));
     }
 }
 
@@ -819,7 +806,7 @@ fn promoted_matmul<E: Numeric>(
     let acc = c.register_accumulator::<E>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        acc_region.mma(&a.at(&region), &b.at(&region));
     }
     acc.drained_into(&c);
 }
@@ -930,11 +917,7 @@ fn wide_scaled_promoted<E: Numeric>(
     let acc = c.register_accumulator::<E>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(
-            &a.at(&region),
-            &b.at(&region).mul(&scale.at(&region)),
-            Pipelining::SINGLE,
-        );
+        acc_region.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region)));
     }
     acc.drained_into(&c);
 }
@@ -1057,11 +1040,7 @@ fn wide_typed_scaled_matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_region = c.at(&region).accumulating(BLOCK, Semiring::SumProd);
-        c_region.mma(
-            &a.at(&region),
-            &b.at(&region).mul(&scale.at(&region)),
-            Pipelining::SINGLE,
-        );
+        c_region.mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region)));
     }
 }
 

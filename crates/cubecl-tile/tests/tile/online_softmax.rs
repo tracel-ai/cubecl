@@ -149,7 +149,7 @@ fn plane_attention<E: Float>(
                     let logits = score.accumulator::<f32>(&q_s, k_s, Semiring::SumProd);
                     for fragment in stage.walk().routed(V, 0).unrolled() {
                         let mut cell = logits.at(&fragment);
-                        cell.mma(&q_s.at(&fragment), &k_s.at(&fragment), Pipelining::SINGLE);
+                        cell.mma(&q_s.at(&fragment), &k_s.at(&fragment));
                     }
                     logits.drained_into(&score);
                     // The score's cells were stored in the fragments' layout; the softmax reads
@@ -169,7 +169,7 @@ fn plane_attention<E: Float>(
                     }
                     for fragment in stage.walk().routed(D, 0).unrolled() {
                         let mut cell = acc.at(&fragment);
-                        cell.mma(&p.at(&fragment), &v_s.at(&fragment), Pipelining::SINGLE);
+                        cell.mma(&p.at(&fragment), &v_s.at(&fragment));
                     }
                 });
             });
@@ -279,7 +279,7 @@ fn register_plane_attention<E: Float>(
                     logits.reset();
                     for fragment in stage.walk().routed(V, 0).unrolled() {
                         let mut cell = logits.at(&fragment);
-                        cell.mma(&q_s.at(&fragment), &k_s.at(&fragment), Pipelining::SINGLE);
+                        cell.mma(&q_s.at(&fragment), &k_s.at(&fragment));
                     }
                     let correction = match unbiased {
                         true => softmax.step(&logits, &none_p.at(stage), scale),
@@ -289,7 +289,7 @@ fn register_plane_attention<E: Float>(
                     acc.along(V).rescale(&correction);
                     for fragment in stage.walk().routed(D, 0).unrolled() {
                         let mut cell = acc.at(&fragment);
-                        cell.mma(&p.at(&fragment), &v_s.at(&fragment), Pipelining::SINGLE);
+                        cell.mma(&p.at(&fragment), &v_s.at(&fragment));
                     }
                 });
             });
@@ -386,14 +386,14 @@ fn cut_plane_attention<E: Float>(
                 slot.consume(|k_s, v_s| {
                     let mut logits = logits.clone();
                     logits.reset();
-                    logits.mma(&q_s, k_s, Pipelining::SINGLE);
+                    logits.mma(&q_s, k_s);
                     let correction = softmax.step(&logits, &bias_s, scale);
                     let p = logits.cast::<E>();
                     acc.along(V).rescale(&correction);
                     // The output's sum sits at the plane, above the walk over the blocks: this
                     // block's product adds into it at the stage.
                     let mut sum = acc.at(stage);
-                    sum.mma(&p, v_s, Pipelining::SINGLE);
+                    sum.mma(&p, v_s);
                 });
             });
             acc.along(V).mul(&softmax.recip_l());
@@ -575,10 +575,10 @@ fn unit_attention(
                     comptime!(SoftwareMatmul::with_register_budget(rows * block_keys)),
                     Semiring::SumProd,
                 );
-                score.mma(&q_s, &k_s, Pipelining::SINGLE);
+                score.mma(&q_s, &k_s);
                 let correction = softmax.step(&score, &bias_s, scale);
                 acc.along(V).rescale(&correction);
-                acc.mma(&score, &v_s, Pipelining::SINGLE);
+                acc.mma(&score, &v_s);
             }
             match ending {
                 Ending::Normalized => acc.along(V).mul(&softmax.recip_l()),
@@ -660,10 +660,10 @@ fn unit_attention_over_scaled_keys(
                     Semiring::SumProd,
                 );
                 let (k_s, k_scale) = k_s.factor();
-                score.mma(&q_s, &k_s, Pipelining::SINGLE);
+                score.mma(&q_s, &k_s);
                 let correction = softmax.step(&score.mul(&k_scale), &bias_s, scale);
                 acc.along(V).rescale(&correction);
-                acc.mma(&score, &v_s, Pipelining::SINGLE);
+                acc.mma(&score, &v_s);
             }
             acc.along(V).mul(&softmax.recip_l());
             acc.drained_into(&out_u);

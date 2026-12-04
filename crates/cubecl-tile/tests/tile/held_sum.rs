@@ -8,7 +8,6 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, std::tensor::TensorHandle, zspace::Shape};
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Levels, Partitioning, Region, Scratch, Semiring, Space, StageStorage, Tile,
     TileSpec, TileTensor, TileTensorLaunch,
@@ -103,11 +102,7 @@ fn scaled_and_drained_across<L: Size>(
             for stage in plane.walk() {
                 for fragment in stage.walk().unrolled() {
                     let mut cell = sum.at(&fragment);
-                    cell.mma(
-                        &lhs_p.at(&fragment),
-                        &rhs_p.at(&fragment),
-                        Pipelining::SINGLE,
-                    );
+                    cell.mma(&lhs_p.at(&fragment), &rhs_p.at(&fragment));
                 }
             }
             sum.along(N).scale_add::<f32>(scale, &bias.at(&plane));

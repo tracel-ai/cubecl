@@ -14,7 +14,6 @@ use cubecl::{
     prelude::*,
     zspace::{Shape, shape},
 };
-use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::layout::Divisor;
@@ -65,7 +64,7 @@ pub(crate) fn conv_kernel(
     let out = out.tile_mut(&space);
     for region in space.over(&level) {
         let mut out_region = out.at(&region).accumulating(config, Semiring::SumProd);
-        out_region.mm(&input.at(&region), &weight.at(&region), Pipelining::SINGLE);
+        out_region.mm(&input.at(&region), &weight.at(&region));
     }
 }
 
@@ -97,7 +96,7 @@ fn conv_kernel_smem(
     stages.walk(walk, |slot, region| {
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         slot.consume(|input, weight| {
-            out_region.mm(input, weight, Pipelining::SINGLE);
+            out_region.mm(input, weight);
         });
     });
 }
@@ -131,7 +130,7 @@ fn conv_kernel_smem_padded(
         let mut out_region = out.at(region).accumulating(config, Semiring::SumProd);
         let weight = weight.at(region);
         slot.consume(|input| {
-            out_region.mm(input, &weight, Pipelining::SINGLE);
+            out_region.mm(input, &weight);
         });
     });
 }
@@ -157,11 +156,7 @@ fn conv_kernel_two_levels(
         let weight_outer = weight.at(&outer);
         for inner in outer.over(&inner) {
             let mut out_inner = out_outer.at(&inner).accumulating(config, Semiring::SumProd);
-            out_inner.mm(
-                &input_outer.at(&inner),
-                &weight_outer.at(&inner),
-                Pipelining::SINGLE,
-            );
+            out_inner.mm(&input_outer.at(&inner), &weight_outer.at(&inner));
         }
     }
 }
@@ -196,7 +191,7 @@ fn conv_kernel_two_levels_smem(
         slot.consume(|input, weight| {
             for inner in region.over(&inner) {
                 let mut out_inner = out_outer.at(&inner).accumulating(config, Semiring::SumProd);
-                out_inner.mm(&input.at(&inner), &weight.at(&inner), Pipelining::SINGLE);
+                out_inner.mm(&input.at(&inner), &weight.at(&inner));
             }
         });
     });
@@ -2441,7 +2436,7 @@ fn conv_kernel_input_staged(
         let mut out_region = out
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out_region.mm(&stage, &weight.at(&region), Pipelining::SINGLE);
+        out_region.mm(&stage, &weight.at(&region));
         sync_cube();
     }
 }

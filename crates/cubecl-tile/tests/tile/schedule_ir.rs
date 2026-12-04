@@ -18,7 +18,6 @@
 //! record instead of checking it, `CUBECL_TILE_ROW=<name>` expands that row alone, and
 //! `CUBECL_TILE_DUMP_IR=<path>` writes the IR last hashed there, to diff against another tree's.
 
-use cubecl_tile::stage::Pipelining;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -72,7 +71,7 @@ fn ir_ring_pair(
                 .at(region)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
             slot.consume(|a_s, b_s| {
-                c_r.mma(a_s, b_s, Pipelining::SINGLE);
+                c_r.mma(a_s, b_s);
             });
         });
     }
@@ -139,7 +138,7 @@ impl LeafSteps {
             .sum
             .at(stage)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(a, b, Pipelining::SINGLE);
+        sum.mma(a, b);
     }
 
     #[allow(dead_code)] // Reached through its expand, from the walk.
@@ -165,7 +164,7 @@ impl LeafSteps {
             .sum
             .at(&step)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(held, &b.at(&step), Pipelining::SINGLE);
+        sum.mma(held, &b.at(&step));
     }
 }
 
@@ -255,7 +254,7 @@ impl WholeStages {
             .sum
             .at(stage)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(a, b, Pipelining::SINGLE);
+        sum.mma(a, b);
     }
 }
 

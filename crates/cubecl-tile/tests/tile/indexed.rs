@@ -142,7 +142,7 @@ fn indexed_matmul_kernel(
         let mut o = out
             .at(&tile)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        o.mm(&x.at(&tile), &w.at(&tile), Pipelining::SINGLE);
+        o.mm(&x.at(&tile), &w.at(&tile));
     }
 }
 
@@ -169,7 +169,7 @@ fn indexed_staged_matmul_kernel(
             .at(tile)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|w_s| {
-            o.mm(&x.at(tile), w_s, Pipelining::SINGLE);
+            o.mm(&x.at(tile), w_s);
         });
     });
 }
@@ -196,7 +196,7 @@ fn indexed_walking_matmul_kernel<E: Numeric>(
             o.register_accumulator::<E>(&x_t, &w_t, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
         sum.zero();
         for k_step in tile.walk_within(&w_t) {
-            sum.mma(&x_t.at(&k_step), &w_t.at(&k_step), Pipelining::SINGLE);
+            sum.mma(&x_t.at(&k_step), &w_t.at(&k_step));
         }
         sum.drained_into(&o);
     }

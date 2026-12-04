@@ -60,17 +60,17 @@ impl Descent {
         // A clone holds the same fragments: writes through it land in `acc`.
         let grid = acc.clone();
         let descent = Self::of_tile(&grid, lhs, rhs);
-        match comptime!(descent) {
-            Descent::Here => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs, fragments),
-            Descent::Steps(instruction) => {
+        match comptime!((descent, fragments)) {
+            (Descent::Here, _) => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs, fragments),
+            (Descent::Steps(instruction), _) => {
                 Self::steps::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction, fragments)
             }
-            Descent::Cells(instruction) => match comptime!(fragments) {
-                FragmentLoads::Whole => Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
-                FragmentLoads::Ahead { .. } => {
-                    Self::cells_loaded_at_each::<E, Lhs, Rhs>(&grid, lhs, rhs, fragments)
-                }
-            },
+            (Descent::Cells(Instruction::Mma { .. }), FragmentLoads::Ahead { .. }) => {
+                Self::cells_loaded_at_each::<E, Lhs, Rhs>(&grid, lhs, rhs, fragments)
+            }
+            (Descent::Cells(instruction), _) => {
+                Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction)
+            }
         }
     }
 }
@@ -256,7 +256,7 @@ impl Descent {
         }
     }
 
-    /// [`Descent::Cells`] with each cell's fragments loaded at that cell, the compiler's scheduler
+    /// [`Descent::Cells`] of manual-mma fragments with each cell's fragments loaded at that cell, the compiler's scheduler
     /// fenced after each cell's contraction: a unit holds one cell's fragments of each operand
     /// rather than every cell's, at the cost of loading again a fragment several cells share.
     fn cells_loaded_at_each<E: Numeric, Lhs: Numeric, Rhs: Numeric>(

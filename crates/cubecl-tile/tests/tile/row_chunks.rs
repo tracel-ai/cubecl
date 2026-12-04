@@ -16,7 +16,6 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{ir::ElemType, prelude::*, zspace::shape};
 use cubecl_tile::launch::CopyEngine;
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::{RowChunks, StagedOperands};
 use cubecl_tile::*;
 
@@ -74,7 +73,7 @@ fn staged_k_walk<EA: Numeric>(
             let acc_o = acc.at(&region);
             for fragment in region.over(&inner).unrolled() {
                 let mut acc_f = acc_o.at(&fragment);
-                acc_f.mma(&a.at(&fragment), &b.at(&fragment), Pipelining::SINGLE);
+                acc_f.mma(&a.at(&fragment), &b.at(&fragment));
             }
         }
     } else {
@@ -149,7 +148,7 @@ fn walk_stages(
         slot.consume(|a_s, b_s| {
             for fragment in region.over(&inner).unrolled() {
                 let mut acc_f = acc_o.at(&fragment);
-                acc_f.mma(&a_s.at(&fragment), &b_s.at(&fragment), Pipelining::SINGLE);
+                acc_f.mma(&a_s.at(&fragment), &b_s.at(&fragment));
             }
         });
     });

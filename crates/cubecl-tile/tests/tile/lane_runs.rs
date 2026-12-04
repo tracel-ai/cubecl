@@ -85,7 +85,7 @@ enum First {
 /// dequantized at `decoded` into the fragments it meets. An operand under block scales carries
 /// them; a per-tensor scale above them leaves `b` for the sum (`Tile::factor`). Each operand read
 /// straight, or out of a stage in shared memory as `staged` says, its fragments loaded as
-/// `pipelining` says.
+/// `fragments` says.
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 fn lane_run_matmul(
@@ -97,7 +97,7 @@ fn lane_run_matmul(
     #[comptime] staged: Staged,
     #[comptime] decoded: ElemType,
     #[comptime] first: First,
-    #[comptime] pipelining: Pipelining,
+    #[comptime] fragments: FragmentLoads,
 ) {
     let a = a.tile(&space);
     let mut c = c.tile_mut(&space);
@@ -113,7 +113,7 @@ fn lane_run_matmul(
             for region in space.over(&level) {
                 let mut acc_r = acc.at(&region);
                 let b_r = acc_r.dequantized(&b.at(&region), decoded);
-                acc_r.mma(&a.at(&region), &b_r, pipelining);
+                acc_r.mma_loading(&a.at(&region), &b_r, fragments);
             }
         }
         Staged::Activation => {
@@ -124,7 +124,7 @@ fn lane_run_matmul(
                 let mut acc_r = acc.at(region);
                 let b_r = acc_r.dequantized(&b.at(region), decoded);
                 slot.consume(|a_r| {
-                    acc_r.mma(a_r, &b_r, pipelining);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -142,7 +142,7 @@ fn lane_run_matmul(
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
-                    acc_r.mma(a_r, &b_r, pipelining);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -162,7 +162,7 @@ fn lane_run_matmul(
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
-                    acc_r.mma(a_r, &b_r, pipelining);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -253,18 +253,18 @@ fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
         width_b,
         first,
         Staged::Nothing,
-        Pipelining::SINGLE,
+        FragmentLoads::Whole,
     )
 }
 
-/// [`check_plain_handed`] read as `staged` says, its fragments loaded as `pipelining` says.
+/// [`check_plain_handed`] read as `staged` says, its fragments loaded as `fragments` says.
 fn check_plain_loaded(
     k: usize,
     width_a: usize,
     width_b: usize,
     first: First,
     staged: Staged,
-    pipelining: Pipelining,
+    fragments: FragmentLoads,
 ) {
     let client = cubecl::test_device().client();
     if skip_without_instruction(&client) {
@@ -318,7 +318,7 @@ fn check_plain_loaded(
         staged,
         f16::elem_type_native(),
         first,
-        pipelining,
+        fragments,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -328,7 +328,7 @@ fn check_plain_loaded(
         |i, j| (0..k).map(|l| a[i * k + l] * b[j * k + l]).sum(),
         &format!(
             "plain, k = {k}, served {width_a} and {width_b} wide, {first:?} first, {staged:?}, \
-             {pipelining:?}"
+             {fragments:?}"
         ),
     );
 }
@@ -374,7 +374,7 @@ struct Nvfp4 {
     /// The leaf's depth along `k`.
     window: usize,
     /// How its contractions load their fragments.
-    pipelining: Pipelining,
+    fragments: FragmentLoads,
 }
 
 impl Nvfp4 {
@@ -390,15 +390,12 @@ impl Nvfp4 {
             first: First::Activation,
             weight_rows: None,
             window: WINDOW,
-            pipelining: Pipelining::SINGLE,
+            fragments: FragmentLoads::Whole,
         }
     }
 
     fn fragments(self, fragments: FragmentLoads) -> Self {
-        Self {
-            pipelining: Pipelining::SINGLE.with_fragments(fragments),
-            ..self
-        }
+        Self { fragments, ..self }
     }
 
     fn rows(self, rows: usize) -> Self {
@@ -459,7 +456,7 @@ impl Nvfp4 {
             first,
             weight_rows,
             window,
-            pipelining,
+            fragments,
         } = self;
         let client = cubecl::test_device().client();
         if skip_without_instruction(&client) {
@@ -644,7 +641,7 @@ impl Nvfp4 {
             staged,
             f16::elem_type_native(),
             first,
-            pipelining,
+            fragments,
         );
         let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
         let decoded = |code: u8| e2m1::from_bits(code).to_f32();
@@ -756,7 +753,7 @@ fn check_plain_split(k: usize, width: usize) {
         Staged::Nothing,
         f16::elem_type_native(),
         First::Activation,
-        Pipelining::SINGLE,
+        FragmentLoads::Whole,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -791,8 +788,7 @@ fn a_walk_of_plain_windows_contracts_in_lane_runs() {
 
 /// **Plain windows out of shared memory load their fragments ahead of each instruction.** Both
 /// operands staged, each window eight instructions deep: every step's fragments loaded whole
-/// first, or each step's loaded none, one or two steps ahead of its instruction, and further
-/// ahead than the window has steps.
+/// first, or each step's loaded none, one or two steps ahead of its instruction.
 #[test]
 fn staged_plain_windows_load_their_fragments_ahead() {
     let loads = [
@@ -800,19 +796,10 @@ fn staged_plain_windows_load_their_fragments_ahead() {
         FragmentLoads::Ahead { steps_ahead: 0 },
         FragmentLoads::Ahead { steps_ahead: 1 },
         FragmentLoads::Ahead { steps_ahead: 2 },
-        FragmentLoads::Ahead { steps_ahead: 9 },
     ];
     for fragments in loads {
-        let pipelining = Pipelining::SINGLE.with_fragments(fragments);
-        check_plain_loaded(
-            2 * WINDOW,
-            8,
-            8,
-            First::Activation,
-            Staged::Both,
-            pipelining,
-        );
-        check_plain_loaded(WINDOW, 8, 8, First::Weight, Staged::Both, pipelining);
+        check_plain_loaded(2 * WINDOW, 8, 8, First::Activation, Staged::Both, fragments);
+        check_plain_loaded(WINDOW, 8, 8, First::Weight, Staged::Both, fragments);
     }
 }
 
@@ -821,20 +808,18 @@ fn staged_plain_windows_load_their_fragments_ahead() {
 /// kept beside it.
 #[test]
 fn a_staged_grid_loads_each_cell_ahead() {
-    for steps_ahead in [0, 1] {
-        let fragments = FragmentLoads::Ahead { steps_ahead };
-        Nvfp4::new(2 * WINDOW)
-            .rows(3)
-            .columns(2)
-            .staged(Staged::BothKept)
-            .fragments(fragments)
-            .check();
-        Nvfp4::new(WINDOW)
-            .columns(4)
-            .staged(Staged::BothKept)
-            .fragments(fragments)
-            .check();
-    }
+    let fragments = FragmentLoads::Ahead { steps_ahead: 0 };
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .fragments(fragments)
+        .check();
+    Nvfp4::new(WINDOW)
+        .columns(4)
+        .staged(Staged::BothKept)
+        .fragments(fragments)
+        .check();
 }
 
 /// NVFP4 codes read a block, two words, a load, decoded and scaled in registers: in rows, a

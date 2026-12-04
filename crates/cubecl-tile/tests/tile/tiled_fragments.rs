@@ -16,7 +16,6 @@ use cubecl::{
 };
 use cubecl_common::e4m3;
 use cubecl_tile::kind::Storage;
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Level, Levels, Partitioning, Projection, Semiring, Space, TileSpec, TileTensor,
     TileTensorLaunch,
@@ -54,7 +53,7 @@ fn tiled_fp8_matmul(
     // The leaf cuts the rows into their tiles, each a partition of its own: walked unrolled.
     for region in space.over(&level).unrolled() {
         let mut acc_r = acc.at(&region);
-        acc_r.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        acc_r.mma(&a.at(&region), &b.at(&region));
     }
     acc.drained_into(&c);
 }

@@ -19,7 +19,6 @@ use cubecl::{
     quant::scheme::QuantValue, std::tensor::TensorHandle, zspace::shape,
 };
 use cubecl_common::{e2m1, e4m3, e5m2};
-use cubecl_tile::stage::Pipelining;
 
 use crate::tile::uncut;
 use cubecl_tile::kind::Field;
@@ -71,7 +70,7 @@ fn packed_matmul(
         let mut c_r = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_r.mma(&w.at(&region), &x.at(&region), Pipelining::SINGLE);
+        c_r.mma(&w.at(&region), &x.at(&region));
     }
 }
 
@@ -98,7 +97,7 @@ fn nvfp4_shaped_matmul(
         let mut c_r = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_r.mma(&w.at(&region), &x.at(&region), Pipelining::SINGLE);
+        c_r.mma(&w.at(&region), &x.at(&region));
     }
 }
 
@@ -266,7 +265,7 @@ fn packed_matmul_rhs(
         let mut c_r = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_r.mma(&x.at(&region), &w.at(&region), Pipelining::SINGLE);
+        c_r.mma(&x.at(&region), &w.at(&region));
     }
 }
 
@@ -291,7 +290,7 @@ fn native_matmul(
         let mut c_r = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_r.mma(&w.at(&region), &x.at(&region), Pipelining::SINGLE);
+        c_r.mma(&w.at(&region), &x.at(&region));
     }
 }
 
@@ -321,7 +320,7 @@ fn packed_one_row_product<E: Numeric>(
             c.register_accumulator::<E>(&x, &values, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
         for step in cube {
             let mut acc_s = acc.at(&step);
-            acc_s.mma(&x.at(&step), &w.at(&step), Pipelining::SINGLE);
+            acc_s.mma(&x.at(&step), &w.at(&step));
         }
         acc.drained_into(&c);
     }
@@ -346,7 +345,7 @@ fn packed_matmul_byte_scales(
         let mut c_r = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_r.mma(&w.at(&region), &x.at(&region), Pipelining::SINGLE);
+        c_r.mma(&w.at(&region), &x.at(&region));
     }
 }
 
@@ -373,7 +372,7 @@ fn packed_one_row_product_byte_scales<E: Numeric>(
             c.register_accumulator::<E>(&x, &values, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
         for step in cube {
             let mut acc_s = acc.at(&step);
-            acc_s.mma(&x.at(&step), &w.at(&step), Pipelining::SINGLE);
+            acc_s.mma(&x.at(&step), &w.at(&step));
         }
         acc.drained_into(&c);
     }
@@ -401,7 +400,7 @@ fn packed_cmma_rhs<E: Numeric>(
     // selects its fragment at comptime.
     for region in space.over(&level).unrolled() {
         let mut acc_r = acc.at(&region);
-        acc_r.mma(&x.at(&region), &w.at(&region), Pipelining::SINGLE);
+        acc_r.mma(&x.at(&region), &w.at(&region));
     }
     acc.drained_into(&c);
 }
@@ -426,7 +425,7 @@ fn packed_cmma_rhs_dequantized<E: Numeric>(
     for region in space.over(&level).unrolled() {
         let mut acc_r = acc.at(&region);
         let w_r = acc_r.dequantized(&w.at(&region), element);
-        acc_r.mma(&x.at(&region), &w_r, Pipelining::SINGLE);
+        acc_r.mma(&x.at(&region), &w_r);
     }
     acc.drained_into(&c);
 }
@@ -1246,7 +1245,7 @@ fn packed_one_row_product_unscaled<E: Numeric>(
             c.register_accumulator::<E>(&x, &w, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
         for step in cube {
             let mut acc_s = acc.at(&step);
-            acc_s.mma(&x.at(&step), &w.at(&step), Pipelining::SINGLE);
+            acc_s.mma(&x.at(&step), &w.at(&step));
         }
         acc.drained_into(&c);
     }

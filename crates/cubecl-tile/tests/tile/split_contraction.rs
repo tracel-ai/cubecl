@@ -60,7 +60,7 @@ fn split_partials(
         let mut partials_cube = partials
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        partials_cube.mm(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        partials_cube.mm(&a.at(&region), &b.at(&region));
     }
 }
 
@@ -332,7 +332,7 @@ fn atomic_split_matmul<E: Numeric>(
     let acc = c.register_accumulator::<E>(&a, &b, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
     for region in space.over(&level) {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        acc_region.mma(&a.at(&region), &b.at(&region));
     }
     // Drained through the levels it was opened under, which is what puts a unit's block in front
     // of its own columns; every unit writes there, and one writes where they repeat.
@@ -361,7 +361,7 @@ fn atomic_split_matmul_by_unit<E: Numeric>(
     for cube in space.over(&cubes) {
         for unit in cube.over(&plane_units) {
             let mut acc_unit = acc.at(&unit);
-            acc_unit.mma(&a.at(&unit), &b.at(&unit), Pipelining::SINGLE);
+            acc_unit.mma(&a.at(&unit), &b.at(&unit));
         }
     }
     acc.drained_into(&c);
@@ -687,7 +687,7 @@ fn atomic_split_matmul_in_place<E: Numeric>(
         let mut c_region = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_region.mm(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
+        c_region.mm(&a.at(&region), &b.at(&region));
     }
 }
 
@@ -807,7 +807,7 @@ fn atomic_split_cmma<E: Numeric>(
         stages.walk(walk, |slot, stage| {
             let mut acc_s = acc.at(stage);
             slot.consume(|a_s, b_s| {
-                acc_s.mma(a_s, b_s, Pipelining::SINGLE);
+                acc_s.mma(a_s, b_s);
             });
         });
         acc.drained_into(&c_cube);

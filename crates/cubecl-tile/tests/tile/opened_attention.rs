@@ -4,7 +4,6 @@
 //! are one kernel.
 
 use cubecl::{client::Client, prelude::*, zspace::Shape};
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Levels, Partitioning, Region, Semiring, SoftwareMatmul, Space, Tile, TileSpec, TileTensor,
     TileTensorLaunch,
@@ -42,7 +41,7 @@ fn unit_matmul<O: Destination>(
                 let mut sum =
                     c.at(&step)
                         .register_accumulator::<f32>(&a_s, &b_s, config, Semiring::SumProd);
-                sum.mma(&a_s, &b_s, Pipelining::SINGLE);
+                sum.mma(&a_s, &b_s);
                 opened.consume(&step, &sum);
             }
             opened.close();
@@ -149,7 +148,7 @@ impl OpenedDestination for Attention {
     fn consume(&mut self, at: &Region, sum: &Tile) {
         let correction = self.softmax.step(sum, &self.bias.at(at), self.scale);
         self.acc.along(V).rescale(&correction);
-        self.acc.mma(sum, &self.v.at(at), Pipelining::SINGLE);
+        self.acc.mma(sum, &self.v.at(at));
     }
 
     fn close(&mut self) {

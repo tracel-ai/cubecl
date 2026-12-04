@@ -7,7 +7,6 @@ use cubecl::zspace::shape;
 use cubecl::{bytes::Bytes, prelude::*, quant::scheme::QuantValue, std::tensor::TensorHandle};
 use cubecl_common::e2m1;
 use cubecl_tile::layout::StorageLevels;
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 use crate::tile::{Form, implied};
@@ -50,7 +49,7 @@ fn column_one_row_product<E: Numeric>(
         );
         for step in cube {
             let mut acc_s = acc.at(&step);
-            acc_s.mma(&x.at(&step), &w.at(&step), Pipelining::SINGLE);
+            acc_s.mma(&x.at(&step), &w.at(&step));
         }
         acc.drained_into(&c);
     }
@@ -82,7 +81,7 @@ fn column_one_row_product_in_memory(
                 comptime!(SoftwareMatmul::with_register_budget(64)),
                 Semiring::SumProd,
             );
-            c_s.mma(&x.at(&step), &w.at(&step), Pipelining::SINGLE);
+            c_s.mma(&x.at(&step), &w.at(&step));
         }
     }
 }

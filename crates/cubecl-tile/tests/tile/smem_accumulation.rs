@@ -56,7 +56,7 @@ fn smem_split_matmul<E: Numeric>(
                 comptime!(SOFTWARE_MATMUL),
                 Semiring::SumProd,
             );
-            partial.mma(&a_plane, &b_plane, Pipelining::SINGLE);
+            partial.mma(&a_plane, &b_plane);
             partial.drained_into(&sink_plane);
         }
         sync_cube();
@@ -90,7 +90,7 @@ fn smem_cyclic_split_matmul<E: Numeric>(
                 comptime!(SOFTWARE_MATMUL),
                 Semiring::SumProd,
             );
-            partial.mma(&a_plane, &b_plane, Pipelining::SINGLE);
+            partial.mma(&a_plane, &b_plane);
             sum.drain_at(&partial, &plane, plane.coord(K));
         }
         c_cube.copy_from(sum.source());
@@ -124,7 +124,7 @@ fn smem_consumed_matmul<E: Numeric, O: Destination>(
                 comptime!(SOFTWARE_MATMUL),
                 Semiring::SumProd,
             );
-            partial.mma(&a_plane, &b_plane, Pipelining::SINGLE);
+            partial.mma(&a_plane, &b_plane);
             partial.drained_into(&sink_plane);
         }
         sync_cube();
@@ -474,7 +474,7 @@ fn fragment_matmul_into_a_short_window<E: Numeric>(
         stages.walk(walk, |slot, stage| {
             slot.consume(|a_stage, b_stage| {
                 let mut acc_stage = acc.at(stage);
-                acc_stage.mma(a_stage, b_stage, Pipelining::SINGLE);
+                acc_stage.mma(a_stage, b_stage);
             });
         });
         if copies {
@@ -632,7 +632,7 @@ fn fragment_matmul_into_a_window_listing_another_dimension<E: Numeric>(
         stages.walk(walk, |slot, stage| {
             slot.consume(|a_stage, b_stage| {
                 let mut acc_stage = acc.at(stage);
-                acc_stage.mma(a_stage, b_stage, Pipelining::SINGLE);
+                acc_stage.mma(a_stage, b_stage);
             });
         });
         acc.drained_into(&c_cube);
@@ -786,7 +786,7 @@ fn smem_split_fragment_matmul<E: Numeric>(
             let sink_plane = sum.sink().at(&plane);
             let mut partial = sink_plane.accumulator::<E>(&a_plane, &b_plane, Semiring::SumProd);
             partial.zero();
-            partial.mma(&a_plane, &b_plane, Pipelining::SINGLE);
+            partial.mma(&a_plane, &b_plane);
             partial.drained_into(&sink_plane);
         }
         sync_cube();

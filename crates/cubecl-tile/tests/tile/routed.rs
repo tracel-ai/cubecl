@@ -141,7 +141,7 @@ fn routed_matmul_kernel(
             let mut o = out
                 .at(&slab)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-            o.mm(&x.at(&slab), &w.at(&slab), Pipelining::SINGLE);
+            o.mm(&x.at(&slab), &w.at(&slab));
         }
     }
 }
@@ -178,7 +178,7 @@ fn routed_staged_matmul_kernel(
                 .at(slab)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
             slot.consume(|w_s| {
-                o.mm(&x.at(slab), w_s, Pipelining::SINGLE);
+                o.mm(&x.at(slab), w_s);
             });
         });
     }
@@ -350,7 +350,7 @@ fn routed_block_matmul_kernel<E: Numeric>(
             );
             for step in slab.over(&depth) {
                 let mut acc_s = acc.at(&step);
-                acc_s.mma(&x_s.at(&step), &w_s.at(&step), Pipelining::SINGLE);
+                acc_s.mma(&x_s.at(&step), &w_s.at(&step));
             }
             acc.drained_into(&out_s);
         }

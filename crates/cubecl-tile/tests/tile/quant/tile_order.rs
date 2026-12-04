@@ -10,7 +10,6 @@ use cubecl::{bytes::Bytes, prelude::*, quant::scheme::QuantValue, std::tensor::T
 use cubecl_common::e2m1;
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::StorageLevels;
-use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 use super::column_reads::offset;
@@ -57,7 +56,7 @@ fn tile_order_one_row_product<E: Numeric>(
         );
         for step in cube {
             let mut acc_s = acc.at(&step);
-            acc_s.mma(&x.at(&step), &w.at(&step), Pipelining::SINGLE);
+            acc_s.mma(&x.at(&step), &w.at(&step));
         }
         acc.drained_into(&c);
     }
