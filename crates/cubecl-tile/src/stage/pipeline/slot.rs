@@ -1,8 +1,6 @@
 //! [`Slot`]: a payload plus the [`Meeting`] sequencing its fill against its read.
 
-use cubecl::ir::Scope;
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 
 use super::payload::base::{Payload, PayloadExpand};
 use super::payload::pair::OperandPair;
@@ -38,18 +36,24 @@ impl<T: CubeType> Slot<T> {
     }
 }
 
-// `consume` is spelled per payload shape: closure inference cannot resolve `P::ExpandType`.
+// `consume` is spelled per payload shape: a generic payload's tiles are not named.
+#[cube]
 impl Slot<OperandPair> {
     /// Wait for the slot's fill, pass its two tiles to `compute`, then free the slot.
-    pub fn consume(&mut self, _compute: impl FnOnce(&Tile, &Tile)) {
-        unexpanded!()
+    pub fn consume(&mut self, compute: impl FnOnce(&Tile, &Tile)) {
+        self.meeting.acquire_read();
+        compute(&self.data.lhs, &self.data.rhs);
+        self.meeting.release_read();
     }
 }
 
+#[cube]
 impl Slot<Tile> {
     /// [`consume`](Slot::consume) for the sole operand.
-    pub fn consume(&mut self, _compute: impl FnOnce(&Tile)) {
-        unexpanded!()
+    pub fn consume(&mut self, compute: impl FnOnce(&Tile)) {
+        self.meeting.acquire_read();
+        compute(&self.data);
+        self.meeting.release_read();
     }
 }
 
@@ -65,7 +69,6 @@ impl<T: CubeType> Slot<T> {
     }
 
     /// Whether this slot has any fixed operand.
-    #[allow(dead_code)] // Reached through its expand, from [`StagesFill`].
     pub(crate) fn has_fixed(&self) -> comptime_type!(bool) {
         comptime!(self.refills.contains(&Refill::Once))
     }
@@ -80,6 +83,15 @@ impl<P: Payload<P> + CubeType<ExpandType: Clone>> Slot<P> {
         if comptime!(writes || only == Refill::EveryRegion) {
             self.bring_behind_meeting(src, region, comptime!(refills), only);
         }
+    }
+
+    /// Place what this slot reads where it lies at `region` of `src`, which it is about to be
+    /// read for.
+    pub(crate) fn place(&mut self, src: &P, region: &Region) {
+        let placed = self
+            .data
+            .placed_at(src, region, comptime!(self.refills.clone()));
+        intrinsic!(|_| self.data = placed)
     }
 }
 
@@ -97,28 +109,6 @@ impl<P: Payload<P> + CubeType<ExpandType: Clone>> Slot<P> {
         self.meeting.acquire_write();
         self.data.bring(src, &self.meeting, region, refills, only);
         self.meeting.release_write();
-    }
-}
-
-impl SlotExpand<OperandPair> {
-    pub fn __expand_consume_method<F>(&mut self, scope: &Scope, compute: F)
-    where
-        F: FnOnce(&Scope, &TileExpand, &TileExpand),
-    {
-        self.meeting.__expand_acquire_read_method(scope);
-        compute(scope, &self.data.lhs, &self.data.rhs);
-        self.meeting.__expand_release_read_method(scope);
-    }
-}
-
-impl SlotExpand<Tile> {
-    pub fn __expand_consume_method<F>(&mut self, scope: &Scope, compute: F)
-    where
-        F: FnOnce(&Scope, &TileExpand),
-    {
-        self.meeting.__expand_acquire_read_method(scope);
-        compute(scope, &self.data);
-        self.meeting.__expand_release_read_method(scope);
     }
 }
 
@@ -144,14 +134,6 @@ impl<T: CubeType> Slot<T> {
 impl<T: CubeType> SlotExpand<T> {
     pub(crate) fn data(&self) -> &<T as CubeType>::ExpandType {
         &self.data
-    }
-
-    pub(crate) fn data_mut(&mut self) -> &mut <T as CubeType>::ExpandType {
-        &mut self.data
-    }
-
-    pub(crate) fn refills(&self) -> &Vec<Refill> {
-        &self.refills
     }
 }
 

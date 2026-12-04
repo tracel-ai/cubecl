@@ -850,6 +850,16 @@ impl Walk {
     pub(crate) fn parent(&self) -> &Region {
         &self.parent
     }
+
+    /// The dimension this walk steps a run along, if any.
+    pub(crate) fn run(&self) -> comptime_type!(Option<Dimension>) {
+        comptime!(self.run)
+    }
+
+    /// Whether iterating this walk unrolls.
+    pub(crate) fn unroll(&self) -> comptime_type!(bool) {
+        comptime!(self.unroll)
+    }
 }
 
 impl WalkExpand {
@@ -867,10 +877,6 @@ impl WalkExpand {
 
     pub(crate) fn run_mut(&mut self) -> &mut Option<Dimension> {
         &mut self.run
-    }
-
-    pub(crate) fn unroll(&self) -> bool {
-        self.unroll
     }
 }
 
