@@ -62,11 +62,22 @@ impl Descent {
         let descent = Self::of_tile(&grid, lhs, rhs);
         match comptime!((descent, fragments)) {
             (Descent::Here, _) => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs, fragments),
-            (Descent::Steps(instruction), _) => {
-                Self::steps::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction, fragments)
-            }
+            (Descent::Steps(instruction), _) => Self::steps::<E, Lhs, Rhs>(
+                &grid,
+                lhs,
+                rhs,
+                instruction,
+                fragments,
+                fragments.boundary(),
+            ),
             (Descent::Cells(Instruction::Mma { .. }), FragmentLoads::Ahead { .. }) => {
-                Self::cells_loaded_at_each::<E, Lhs, Rhs>(&grid, lhs, rhs, fragments)
+                Self::cells_loaded_at_each::<E, Lhs, Rhs>(
+                    &grid,
+                    lhs,
+                    rhs,
+                    fragments,
+                    fragments.boundary(),
+                )
             }
             (Descent::Cells(instruction), _) => {
                 Self::cells::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction)
@@ -183,6 +194,9 @@ impl Descent {
     /// [`Descent::Steps`]: each region of the level below, walked over the whole contraction's box
     /// (`acc`'s alone lacks the contracted dimensions).
     ///
+    /// Each region is closed by a mark of `boundary`, `fragments`' own: where fragments load ahead,
+    /// no region's loads rise above an earlier instruction; where they load whole, nothing.
+    ///
     /// A factor the tensor cores read through a landing, scaled or packed, lands once for every
     /// step, a whole load at a time: a step of the instruction may be narrower than one of its
     /// loads, and its scales are read once for the box rather than once a step.
@@ -192,6 +206,7 @@ impl Descent {
         rhs: &Tile,
         #[comptime] instruction: Instruction,
         #[comptime] fragments: FragmentLoads,
+        boundary: PipelineBoundary,
     ) {
         let out = comptime!(acc.placement().space.clone());
         let lhs = lhs.landed_for::<Lhs>(comptime!(Side::Lhs), &out, instruction);
@@ -226,6 +241,7 @@ impl Descent {
                 &rhs.at(&region),
                 fragments,
             );
+            boundary.mark();
         }
     }
 
@@ -256,19 +272,20 @@ impl Descent {
         }
     }
 
-    /// [`Descent::Cells`] of manual-mma fragments with each cell's fragments loaded at that cell, the compiler's scheduler
-    /// fenced after each cell's contraction: a unit holds one cell's fragments of each operand
+    /// [`Descent::Cells`] of manual-mma fragments with each cell's fragments loaded at that cell,
+    /// each cell's contraction closed by a mark of `boundary`, `fragments`' own: a unit holds one cell's fragments of each operand
     /// rather than every cell's, at the cost of loading again a fragment several cells share.
     fn cells_loaded_at_each<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] fragments: FragmentLoads,
+        boundary: PipelineBoundary,
     ) {
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
             Self::contract::<E, Lhs, Rhs>(&mut acc_cell, &lhs.at(&cell), &rhs.at(&cell), fragments);
-            schedule_barrier();
+            boundary.mark();
         }
     }
 

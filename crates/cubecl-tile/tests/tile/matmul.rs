@@ -12,7 +12,7 @@ use cubecl_tile::stage::Pipelining;
 
 use cubecl_tile::launch::Grid;
 use cubecl_tile::space::CubeOrder;
-use cubecl_tile::stage::{RowChunks, StagedOperands};
+use cubecl_tile::stage::{FragmentLoads, RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use half::f16;
@@ -802,6 +802,7 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
     #[comptime] plane: Level,
     #[comptime] fragment: Level,
     #[comptime] depth: usize,
+    #[comptime] fragments: FragmentLoads,
     #[define(E)] _dtype: ElemType,
 ) {
     let a = a.tile(&space);
@@ -832,7 +833,7 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
                 let mut acc_p = acc_o.at(&region);
-                acc_p.mma(&a_s.at(&region), &b_s.at(&region));
+                acc_p.mma_loading(&a_s.at(&region), &b_s.at(&region), fragments);
             }
         });
     });
@@ -4121,7 +4122,7 @@ fn cmma_matmul_multi_fragment_partition() {
 /// walks the level below it, which steps `K` as well as the cells. Tensor-core only.
 #[test]
 fn cmma_matmul_partition_contracts_in_one_call() {
-    check_cmma_matmul_partition_in_one_call(32, 16);
+    check_cmma_matmul_partition_in_one_call(32, 16, FragmentLoads::Whole);
 }
 
 /// A plane's partition of one fragment contracted in one call steps `K` as a grid does: one
@@ -4129,12 +4130,21 @@ fn cmma_matmul_partition_contracts_in_one_call() {
 /// offering only `8x8x8` (Metal) fails to compile. Tensor-core only.
 #[test]
 fn cmma_matmul_one_fragment_partition_steps_k() {
-    check_cmma_matmul_partition_in_one_call(16, 8);
+    check_cmma_matmul_partition_in_one_call(16, 8, FragmentLoads::Whole);
+}
+
+/// **A walk of `K` steps under fragments loaded ahead is fenced step by step and sums the same.**
+/// The partitions above, each step's instruction fenced from the next.
+#[test]
+fn cmma_matmul_steps_fenced_ahead_contract_the_same() {
+    let ahead = FragmentLoads::Ahead { steps_ahead: 0 };
+    check_cmma_matmul_partition_in_one_call(32, 16, ahead);
+    check_cmma_matmul_partition_in_one_call(16, 8, ahead);
 }
 
 /// [`cmma_matmul_partition_in_one_call`] on an `m × m` output, `k = 32` staged `16` at a time,
-/// each plane's partition `part` square, of `8x8x8` fragments.
-fn check_cmma_matmul_partition_in_one_call(m: usize, part: usize) {
+/// each plane's partition `part` square, of `8x8x8` fragments, loaded as `fragments` says.
+fn check_cmma_matmul_partition_in_one_call(m: usize, part: usize, fragments: FragmentLoads) {
     let client = cubecl::test_device().client();
     if !require_cmma_8x8x8_f32(&client) {
         return;
@@ -4178,6 +4188,7 @@ fn check_cmma_matmul_partition_in_one_call(m: usize, part: usize) {
         launcher.partitioning().level(1),
         launcher.partitioning().level(2),
         2,
+        fragments,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
