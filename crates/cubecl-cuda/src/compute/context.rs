@@ -12,12 +12,16 @@ use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
-use cudarc::driver::sys::{CUctx_st, CUfunction_attribute, CUstream};
+use cudarc::driver::result::primary_ctx;
+use cudarc::driver::sys::{CUctx_st, CUdevice, CUfunction_attribute, CUstream};
 use std::os::raw::c_void;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct CudaContext {
     pub context: *mut CUctx_st,
+    /// The retain `context` is held by, shared with every pinned allocation handed out.
+    retained: Arc<RetainedContext>,
     /// The stream collectives run on. Kept on the context so a relocation —
     /// which reaches the context, not the server — can wait on it.
     pub comm_stream: CUstream,
@@ -48,17 +52,22 @@ impl CudaContext {
     pub fn new(
         compilation_options: CudaCompilationOptions,
         properties: DeviceProperties,
-        context: *mut CUctx_st,
+        retained: Arc<RetainedContext>,
         arch: CudaArchitecture,
         backend: CudaBackend,
         comm_stream: CUstream,
         transfer_stream: CUstream,
     ) -> Self {
-        let compiler =
-            CudaArtifactCompiler::new(properties, compilation_options.clone(), arch, context);
+        let compiler = CudaArtifactCompiler::new(
+            properties,
+            compilation_options.clone(),
+            arch,
+            retained.context(),
+        );
 
         Self {
-            context,
+            context: retained.context(),
+            retained,
             comm_stream,
             transfer_stream,
             // SAFETY: the context is current. The element is only ever reduced into itself, and
@@ -78,6 +87,11 @@ impl CudaContext {
     /// to pass arguments the way the compiled code expects them.
     pub fn compilation_options(&self) -> &CudaCompilationOptions {
         &self.compilation_options
+    }
+
+    /// The retain this context is held by, for an allocation that must keep it alive.
+    pub fn retained(&self) -> Arc<RetainedContext> {
+        self.retained.clone()
     }
 
     /// Switches the current CUDA context to this context.
@@ -156,5 +170,51 @@ fn launch_failed(op: &'static str, err: cudarc::driver::DriverError) -> LaunchEr
             reason: format!("{err}"),
             backtrace: BackTrace::capture(),
         },
+    }
+}
+
+/// The process's one retain of a device's primary context. The server holds it, and so does
+/// every pinned allocation handed out as bytes: the context is released when the last of them
+/// drops, and releasing it destroys it with everything allocated in it, device and pinned host
+/// memory, loaded kernels, streams and the per-thread stack.
+#[derive(Debug)]
+pub struct RetainedContext {
+    device: CUdevice,
+    context: *mut CUctx_st,
+}
+
+// SAFETY: a context handle is the driver's, valid on any thread, and nothing here reads through
+// it.
+unsafe impl Send for RetainedContext {}
+// SAFETY: as above; the handle is never written after `retain`.
+unsafe impl Sync for RetainedContext {}
+
+impl RetainedContext {
+    /// Retains `device`'s primary context, which the driver creates when nothing holds it.
+    ///
+    /// # Errors
+    ///
+    /// The driver's, when it refuses the retain.
+    pub fn retain(device: CUdevice) -> Result<Self, DriverError> {
+        // SAFETY: the retain is released once, when this drops.
+        let context = unsafe { primary_ctx::retain(device) }?;
+        Ok(Self { device, context })
+    }
+
+    /// The context retained.
+    pub fn context(&self) -> *mut CUctx_st {
+        self.context
+    }
+}
+
+impl Drop for RetainedContext {
+    fn drop(&mut self) {
+        // SAFETY: `retain` made one retain of this device's primary context, released here only.
+        if let Err(err) = unsafe { primary_ctx::release(self.device) } {
+            log::warn!(
+                "releasing the primary context of CUDA device {}: {err}",
+                self.device
+            );
+        }
     }
 }

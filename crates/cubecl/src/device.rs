@@ -347,6 +347,34 @@ impl Device {
         }
     }
 
+    /// Release what the process holds on this device: its server is dropped with what it
+    /// allocated, and the next client starts a new one. See [`Runtime::release`].
+    ///
+    /// # Assumptions
+    ///
+    /// Nothing holds a client of the device, a tensor's included. While one does, the release
+    /// waits for it up to a timeout, then gives up and leaves the device serving.
+    ///
+    /// # Panics
+    ///
+    /// Where this build does not link the device's runtime.
+    pub fn release(&self) {
+        match *self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(ref device) => cubecl_cuda::CudaRuntime::release(device),
+            #[cfg(feature = "hip")]
+            Self::Hip(ref device) => cubecl_hip::HipRuntime::release(device),
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            Self::Metal(ref device) => cubecl_metal::MetalRuntime::release(device),
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::release(device),
+            #[cfg(feature = "cpu")]
+            Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::release(device),
+            #[allow(unreachable_patterns)]
+            ref other => panic!("{other:?} belongs to a runtime this build does not link"),
+        }
+    }
+
     /// Whether a tensor with `shape` and `strides` can be read as it lies, or
     /// has to be made contiguous first. A property of the runtime, which is why
     /// it is asked of the device rather than of the client.

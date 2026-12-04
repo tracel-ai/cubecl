@@ -47,7 +47,6 @@ use std::{ffi::c_void, sync::Arc};
 
 #[derive(Debug)]
 pub struct CudaServer {
-    ctx: CudaContext,
     device_id: DeviceId,
     /// The devices whose memory kernels here can address: peer access is
     /// enabled once per pair, the first time a kernel binds that device's
@@ -63,6 +62,25 @@ pub struct CudaServer {
     /// buffers it retained). Referencing graphs by id keeps the raw
     /// `CUgraphExec` inside the server, never boxed across the actor boundary.
     graphs: Captures,
+    /// Declared last, so it drops last: releasing it can destroy the context every other field
+    /// allocated in.
+    ctx: CudaContext,
+}
+
+impl Drop for CudaServer {
+    /// Waits for the device, then cleans every stream, before the fields drop. The work still
+    /// queued uses the memory the context's release frees, and a stream's drop queue leaks what
+    /// it still holds when it drops: pinned staging among it, which would keep the context.
+    fn drop(&mut self) {
+        if self.ctx.unsafe_set_current().is_ok() {
+            let _ = cudarc::driver::result::ctx::synchronize();
+        }
+        for stream_id in self.stream_ids() {
+            if let Ok(mut command) = self.command_no_inputs(stream_id) {
+                let _ = command.memory_cleanup();
+            }
+        }
+    }
 }
 
 // SAFETY: `CudaServer` is only accessed from one thread at a time via the `DeviceHandle`,
@@ -736,7 +754,6 @@ impl CudaServer {
         ctx.unsafe_set_current().unwrap();
 
         Self {
-            ctx,
             device_id,
             peers: HashSet::new(),
             streams: MultiStream::new(
@@ -747,12 +764,14 @@ impl CudaServer {
                     utilities.logger.clone(),
                     stream_priority,
                     captures,
+                    ctx.retained(),
                 ),
                 max_stream_count,
             ),
             utilities: Arc::new(utilities),
             collectives: Collectives::new(device_id),
             graphs: Captures::default(),
+            ctx,
         }
     }
 
