@@ -16,6 +16,7 @@ use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, zspace::shape};
 use cubecl_tile::layout::PhysicalAxisMap;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const M: Dimension = Dimension(0);
@@ -49,7 +50,7 @@ fn coarse_lhs_matmul(
         let mut c_region = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_region.mma(&a.at(&region), &b.at(&region));
+        c_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
 }
 

@@ -23,6 +23,7 @@ use cubecl::{
     prelude::*,
     zspace::{Shape, shape},
 };
+use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::layout::PhysicalAxisMap;
@@ -64,7 +65,7 @@ fn depthwise_kernel(
                 let mut out = out
                     .at(&cell)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                out.mm(&input.at(&cell), &weight.at(&cell));
+                out.mm(&input.at(&cell), &weight.at(&cell), Pipelining::SINGLE);
             }
         }
     }

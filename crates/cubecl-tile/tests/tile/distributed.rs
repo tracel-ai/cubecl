@@ -8,6 +8,7 @@
 
 use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::{prelude::*, zspace::shape};
+use cubecl_tile::stage::Pipelining;
 
 use cubecl_tile::kind::Boundary;
 use cubecl_tile::launch::BoundaryPolicy;
@@ -48,7 +49,7 @@ fn distributed_block_matmul<E: Numeric>(
                 );
                 for step in &unit {
                     let mut sum_step = sum.at(&step);
-                    sum_step.mma(&a_unit.at(&step), &b_unit.at(&step));
+                    sum_step.mma(&a_unit.at(&step), &b_unit.at(&step), Pipelining::SINGLE);
                 }
                 sum.drained_into(&c_unit);
             }

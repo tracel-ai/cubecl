@@ -168,7 +168,7 @@ fn contract_in_place<E: Numeric>(
     }
     for region in owned.over(&inner) {
         let mut c_r = c.at(&region).accumulating(config, semiring);
-        c_r.mma(&a.at(&region), &b.at(&region));
+        c_r.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -233,7 +233,7 @@ fn contract_staged(
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|a_s, b_s| {
-            c_r.mma(a_s, b_s);
+            c_r.mma(a_s, b_s, Pipelining::SINGLE);
         });
     });
 }
@@ -301,7 +301,7 @@ fn matmul_smem_ring_scheduled(
 fn contract_on_the_last_unit(c: &Tile, a: &Tile, b: &Tile) {
     if UNIT_POS == CUBE_DIM - 1 {
         let mut c = c.clone().accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c.mma(a, b);
+        c.mma(a, b, Pipelining::SINGLE);
     }
 }
 
@@ -333,7 +333,7 @@ fn matmul_smem_ring_accumulate(
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|a_s, b_s| {
-            c_r.mma(a_s, b_s);
+            c_r.mma(a_s, b_s, Pipelining::SINGLE);
         });
     });
 }
@@ -369,7 +369,7 @@ fn matmul_smem_ring_staging(
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|a_r, b_r| {
-            c_r.mma(a_r, b_r);
+            c_r.mma(a_r, b_r, Pipelining::SINGLE);
         });
     });
 }
@@ -409,7 +409,7 @@ fn matmul_padded_rhs_stage(
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         let a_r = a.at(region);
         slot.consume(|b_s| {
-            c_r.mma(&a_r, b_s);
+            c_r.mma(&a_r, b_s, Pipelining::SINGLE);
         });
     });
 }
@@ -454,7 +454,7 @@ fn matmul_padded_lhs_stage_two_levels(
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
             let b_r = b_o.at(region);
             slot.consume(|a_s| {
-                c_r.mma(a_s, &b_r);
+                c_r.mma(a_s, &b_r, Pipelining::SINGLE);
             });
         });
     }
@@ -493,7 +493,7 @@ fn matmul_two_levels_smem_then_in_place(
                 let mut c_r = c_o
                     .at(&cell)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                c_r.mma(&a_s.at(&cell), &b_s.at(&cell));
+                c_r.mma(&a_s.at(&cell), &b_s.at(&cell), Pipelining::SINGLE);
             }
         });
     });
@@ -547,7 +547,7 @@ fn matmul_two_levels_smem_then_smem(
                     .at(cell)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
                 slot.consume(|a_i, b_i| {
-                    c_r.mma(a_i, b_i);
+                    c_r.mma(a_i, b_i, Pipelining::SINGLE);
                 });
             });
         });
@@ -574,7 +574,7 @@ fn promoted_matmul_in_place<EA: Numeric>(
     let acc = c.register_accumulator::<EA>(&a, &b, config, semiring);
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
-        acc_r.mma(&a.at(&region), &b.at(&region));
+        acc_r.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
     acc.drained_into(&c);
 }
@@ -601,7 +601,7 @@ fn promoted_matmul_two_levels_in_place<EA: Numeric>(
             let acc = c_p.register_accumulator::<EA>(&a_p, &b_p, config, Semiring::SumProd);
             for step in plane {
                 let mut acc_s = acc.at(&step);
-                acc_s.mma(&a_p.at(&step), &b_p.at(&step));
+                acc_s.mma(&a_p.at(&step), &b_p.at(&step), Pipelining::SINGLE);
             }
             acc.drained_into(&c_p);
         }
@@ -641,7 +641,7 @@ fn block_matmul_two_levels_smem_below<E: Numeric>(
         stages.walk(walk, |slot, cell| {
             let mut acc_r = acc_o.at(cell);
             slot.consume(|a_s, b_s| {
-                acc_r.mma(a_s, b_s);
+                acc_r.mma(a_s, b_s, Pipelining::SINGLE);
             });
         });
     }
@@ -680,7 +680,7 @@ fn cmma_matmul_k_walk<E: Numeric>(
     stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
-            acc_r.mma(a_s, b_s);
+            acc_r.mma(a_s, b_s, Pipelining::SINGLE);
         });
     });
     acc.drained_into(&c);
@@ -728,7 +728,7 @@ fn cmma_matmul_two_levels_planes<E: Numeric>(
         slot.consume(|a_s, b_s| {
             for region in region.over(&inner) {
                 let mut acc_p = acc_o.at(&region);
-                acc_p.mma(&a_s.at(&region), &b_s.at(&region));
+                acc_p.mma(&a_s.at(&region), &b_s.at(&region), Pipelining::SINGLE);
             }
         });
     });
@@ -782,7 +782,7 @@ fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
                 let b_p = b_s.at(&region);
                 for frag in region.over(&fragment).unrolled() {
                     let mut acc_f = acc_p.at(&frag);
-                    acc_f.mma(&a_p.at(&frag), &b_p.at(&frag));
+                    acc_f.mma(&a_p.at(&frag), &b_p.at(&frag), Pipelining::SINGLE);
                 }
             }
         });
@@ -832,7 +832,7 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
                 let mut acc_p = acc_o.at(&region);
-                acc_p.mma(&a_s.at(&region), &b_s.at(&region));
+                acc_p.mma(&a_s.at(&region), &b_s.at(&region), Pipelining::SINGLE);
             }
         });
     });
@@ -898,7 +898,7 @@ fn cmma_matmul_five_levels<E: Numeric>(
                     let b_k = b_p.at(&step);
                     for col in step.over(&col).unrolled() {
                         let mut acc_n = acc_k.at(&col);
-                        acc_n.mma(&a_k.at(&col), &b_k.at(&col));
+                        acc_n.mma(&a_k.at(&col), &b_k.at(&col), Pipelining::SINGLE);
                     }
                 }
             }
@@ -2731,7 +2731,7 @@ fn plane_staged_matmul<E: Numeric>(
             stages.walk(walk, |slot, step| {
                 let mut acc_s = acc.at(step);
                 slot.consume(|a_s, b_s| {
-                    acc_s.mma(a_s, b_s);
+                    acc_s.mma(a_s, b_s, Pipelining::SINGLE);
                 });
             });
             acc.drained_into(&c_p);
@@ -2769,7 +2769,7 @@ fn matmul_on_either_sum<EA: Numeric>(
             };
             for step in plane {
                 let mut acc_s = acc.at(&step);
-                acc_s.mma(&a_p.at(&step), &b_p.at(&step));
+                acc_s.mma(&a_p.at(&step), &b_p.at(&step), Pipelining::SINGLE);
             }
             acc.drained_into(&c_p);
         }
@@ -3690,7 +3690,7 @@ fn staged_matmul_on_either_sum<E: Numeric>(
     stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
-            acc_r.mma(a_s, b_s);
+            acc_r.mma(a_s, b_s, Pipelining::SINGLE);
         });
     });
     acc.drained_into(&c);

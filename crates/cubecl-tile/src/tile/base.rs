@@ -87,8 +87,9 @@ impl Tile {
     /// `c = a · b`, under the semiring the accumulator was opened with, or a memory window stated
     /// [`accumulating`](Tile::accumulating). A memory window starts the sum fresh rather than
     /// reading the cell.
-    pub fn mm(&mut self, lhs: &Tile, rhs: &Tile) {
-        matmul::mm(self, lhs, rhs)
+    /// Its fragments load as [`mma`](Tile::mma)'s do.
+    pub fn mm(&mut self, lhs: &Tile, rhs: &Tile, #[comptime] pipelining: Pipelining) {
+        matmul::mm(self, lhs, rhs, pipelining)
     }
 
     /// `operand` dequantized at `element` for this accumulator to contract: the plane-level
@@ -120,9 +121,12 @@ impl Tile {
     /// whichever order they are handed over in: the one carrying the accumulator's rows fills the
     /// instruction's `A` ([`Tile::accumulator`] lays them along the factor it was opened on first).
     ///
+    /// Its fragments load out of shared memory as `pipelining`'s
+    /// [`fragments`](crate::stage::Pipelining::fragments) says; its stage count is the walk's.
+    ///
     /// It reaches the IR as one `tile.mma` op.
-    pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
-        matmul::mma(self, lhs, rhs)
+    pub fn mma(&mut self, lhs: &Tile, rhs: &Tile, #[comptime] pipelining: Pipelining) {
+        matmul::mma(self, lhs, rhs, pipelining.fragments)
     }
 
     /// This plane-resident accumulator back at its semiring's identity, as it was opened.

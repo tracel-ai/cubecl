@@ -7,13 +7,15 @@ use cubecl::prelude::*;
 use crate::tile::kind::plane::mma::widths::{NA, NL, NR};
 use crate::*;
 
-/// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction.
+/// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction, its
+/// fragments loaded out of shared memory as `fragments` says.
 #[cube]
 pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
     this: &mut MmaData,
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] k: usize,
+    #[comptime] fragments: FragmentLoads,
 ) {
     let spec = comptime!(this.spec());
     let shape = comptime!(MmaShape { k, ..spec.shape });
@@ -40,11 +42,21 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
     });
     let depth = instruction_depth::<L>(shape);
     let stepped = contracts_as_it_loads(lhs, rhs, operands, load, depth, shape);
-    if stepped {
+    if comptime!(stepped && fragments != FragmentLoads::Whole) {
+        let steps_ahead = comptime!(match fragments {
+            FragmentLoads::Ahead { steps_ahead } => steps_ahead,
+            FragmentLoads::Whole => 0,
+        });
         match this.fragment_mut() {
-            MmaFragment::Acc(acc) => {
-                mma_as_it_loads::<A, L, R>(lhs, rhs, acc.at_mut::<A>(), lhs_spec, rhs_spec, depth)
-            }
+            MmaFragment::Acc(acc) => mma_as_it_loads::<A, L, R>(
+                lhs,
+                rhs,
+                acc.at_mut::<A>(),
+                lhs_spec,
+                rhs_spec,
+                depth,
+                steps_ahead,
+            ),
             MmaFragment::Lhs(_)
             | MmaFragment::Rhs(_)
             | MmaFragment::LhsBlockScaled(..)
@@ -58,9 +70,8 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
 }
 
 /// Whether a contraction of `lhs · rhs` under `operands`, loaded as `load` says, is `shape.k`
-/// deep, deeper than its `depth`-deep instruction, out of two plain shared-memory windows: each
-/// step then loads its own fragments and contracts them before the next step loads, rather than
-/// both factors loading whole first, which would hold every step of both in registers at once.
+/// deep, deeper than its `depth`-deep instruction, out of two plain shared-memory windows: the
+/// contraction whose steps can each load their own fragments, ahead of their instruction.
 #[cube]
 fn contracts_as_it_loads(
     lhs: &Tile,
@@ -84,8 +95,10 @@ fn contracts_as_it_loads(
 }
 
 /// `acc += lhs · rhs` out of two plain shared-memory windows `lhs_spec.shape.k` deep, a
-/// `depth`-deep instruction at a time: each step's fragments are loaded, then contracted, so a
-/// unit holds one step of each factor rather than every step of both.
+/// `depth`-deep instruction at a time, each step's fragments loaded `steps_ahead` steps before its
+/// instruction into a ring of `steps_ahead + 1` slots of each factor. The scheduler is fenced
+/// around each instruction, so no load moves across one and the unit holds the ring alone, rather
+/// than every step of both factors.
 #[cube]
 fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
     lhs: &Tile,
@@ -94,42 +107,160 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
     #[comptime] lhs_spec: MmaFragmentSpec,
     #[comptime] rhs_spec: MmaFragmentSpec,
     #[comptime] depth: usize,
+    #[comptime] steps_ahead: usize,
 ) {
     let MmaShape { m, n, k } = lhs_spec.shape;
     let def = MmaDefinition::<L, R, A>::new(m, n, depth);
     register_lhs_size::<L>(&MmaDefinition::<L, L, L>::new(m, n, depth));
     register_rhs_size::<R>(&MmaDefinition::<R, R, R>::new(m, n, depth));
-    let a_registers = def.vectors_per_lane(MatrixIdent::A);
-    let b_registers = def.vectors_per_lane(MatrixIdent::B);
+    let a_vectors = def.vectors_per_lane(MatrixIdent::A);
+    let b_vectors = def.vectors_per_lane(MatrixIdent::B);
+    let ring = comptime!(FragmentRing::new(
+        k / depth,
+        steps_ahead,
+        a_vectors,
+        b_vectors
+    ));
+    let mut a_ring = Array::<Vector<L, NL>>::new(comptime!(ring.slots * ring.a_vectors));
+    let mut b_ring = Array::<Vector<R, NR>>::new(comptime!(ring.slots * ring.b_vectors));
     #[unroll]
-    for s in 0..k / depth {
-        let mut a = Array::<Vector<L, NL>>::new(a_registers);
-        load_fragment(
+    for step in 0..ring.ahead {
+        load_step::<A, L, R>(
             lhs,
-            &mut a,
-            &def,
-            comptime!(FragmentWindow {
-                ident: MatrixIdent::A,
-                layout: lhs_spec.layout,
-                edges: (m, k),
-                k_offset: s * depth,
-            }),
-            lhs_spec.io,
-        );
-        let mut b = Array::<Vector<R, NR>>::new(b_registers);
-        load_fragment(
             rhs,
-            &mut b,
+            &mut a_ring,
+            &mut b_ring,
             &def,
-            comptime!(FragmentWindow {
-                ident: MatrixIdent::B,
-                layout: rhs_spec.layout,
-                edges: (k, n),
-                k_offset: s * depth,
-            }),
-            rhs_spec.io,
+            lhs_spec,
+            rhs_spec,
+            depth,
+            ring,
+            step,
         );
+    }
+    #[unroll]
+    for step in 0..ring.steps {
+        let loaded = comptime!(step + ring.ahead);
+        if comptime!(loaded < ring.steps) {
+            load_step::<A, L, R>(
+                lhs,
+                rhs,
+                &mut a_ring,
+                &mut b_ring,
+                &def,
+                lhs_spec,
+                rhs_spec,
+                depth,
+                ring,
+                loaded,
+            );
+        }
+        schedule_barrier();
+        let mut a = Array::<Vector<L, NL>>::new(ring.a_vectors);
+        let mut b = Array::<Vector<R, NR>>::new(ring.b_vectors);
+        #[unroll]
+        for i in 0..ring.a_vectors {
+            a[i] = a_ring[comptime!(ring.a_slot(step) + i)];
+        }
+        #[unroll]
+        for i in 0..ring.b_vectors {
+            b[i] = b_ring[comptime!(ring.b_slot(step) + i)];
+        }
         def.execute_inplace(&a, &b, acc);
+        schedule_barrier();
+    }
+}
+
+/// Where the fragments of each step of a contraction `steps` instructions deep lie in the rings
+/// [`mma_as_it_loads`] keeps, `ahead` steps loading while one is contracted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FragmentRing {
+    /// The contraction's instructions.
+    steps: usize,
+    /// The steps loaded ahead of the one contracted, fewer than `steps`.
+    ahead: usize,
+    /// The steps each ring holds.
+    slots: usize,
+    /// The vectors of the `A` factor's fragment, per step.
+    a_vectors: usize,
+    /// The vectors of the `B` factor's fragment, per step.
+    b_vectors: usize,
+}
+
+impl FragmentRing {
+    /// The ring of a contraction `steps` instructions deep, loading `steps_ahead` of them ahead
+    /// where it has that many after the first, `a_vectors` and `b_vectors` a step.
+    fn new(steps: usize, steps_ahead: usize, a_vectors: usize, b_vectors: usize) -> Self {
+        let ahead = steps_ahead.min(steps.saturating_sub(1));
+        Self {
+            steps,
+            ahead,
+            slots: ahead + 1,
+            a_vectors,
+            b_vectors,
+        }
+    }
+
+    /// The first vector of step `step`'s `A` fragment in its ring.
+    fn a_slot(&self, step: usize) -> usize {
+        (step % self.slots) * self.a_vectors
+    }
+
+    /// The first vector of step `step`'s `B` fragment in its ring.
+    fn b_slot(&self, step: usize) -> usize {
+        (step % self.slots) * self.b_vectors
+    }
+}
+
+/// Step `step`'s fragments of both factors, loaded into their slots of `a_ring` and `b_ring`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_step<A: Numeric, L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    a_ring: &mut Array<Vector<L, NL>>,
+    b_ring: &mut Array<Vector<R, NR>>,
+    def: &MmaDefinition<L, R, A>,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] depth: usize,
+    #[comptime] ring: FragmentRing,
+    #[comptime] step: usize,
+) {
+    let MmaShape { m, n, k } = lhs_spec.shape;
+    let mut a = Array::<Vector<L, NL>>::new(ring.a_vectors);
+    load_fragment(
+        lhs,
+        &mut a,
+        def,
+        comptime!(FragmentWindow {
+            ident: MatrixIdent::A,
+            layout: lhs_spec.layout,
+            edges: (m, k),
+            k_offset: step * depth,
+        }),
+        lhs_spec.io,
+    );
+    let mut b = Array::<Vector<R, NR>>::new(ring.b_vectors);
+    load_fragment(
+        rhs,
+        &mut b,
+        def,
+        comptime!(FragmentWindow {
+            ident: MatrixIdent::B,
+            layout: rhs_spec.layout,
+            edges: (k, n),
+            k_offset: step * depth,
+        }),
+        rhs_spec.io,
+    );
+    #[unroll]
+    for i in 0..ring.a_vectors {
+        a_ring[comptime!(ring.a_slot(step) + i)] = a[i];
+    }
+    #[unroll]
+    for i in 0..ring.b_vectors {
+        b_ring[comptime!(ring.b_slot(step) + i)] = b[i];
     }
 }
 
@@ -303,6 +434,28 @@ fn window_layout(own: &Space, other: &Space, layouts: [MatrixLayout; 2]) -> Matr
         layouts[0]
     } else {
         layouts[1]
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::FragmentRing;
+
+    /// Each step lands in the slot its index wraps to, the ring holding one step more than it
+    /// loads ahead.
+    #[test]
+    fn a_step_lands_in_its_wrapped_slot() {
+        let ring = FragmentRing::new(8, 1, 4, 2);
+        assert_eq!((ring.ahead, ring.slots), (1, 2));
+        assert_eq!([ring.a_slot(0), ring.a_slot(1), ring.a_slot(2)], [0, 4, 0]);
+        assert_eq!([ring.b_slot(0), ring.b_slot(3)], [0, 2]);
+    }
+
+    /// A contraction loads ahead no further than its last step.
+    #[test]
+    fn ahead_stops_at_the_last_step() {
+        assert_eq!(FragmentRing::new(2, 5, 4, 4).ahead, 1);
+        assert_eq!(FragmentRing::new(1, 3, 4, 4).ahead, 0);
     }
 }
 

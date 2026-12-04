@@ -14,6 +14,7 @@ use cubecl::{
     prelude::*,
     zspace::shape,
 };
+use cubecl_tile::stage::Pipelining;
 
 use cubecl_tile::kind::{Boundary, Write};
 use cubecl_tile::launch::{
@@ -56,7 +57,7 @@ fn launch_unit_matmul<O: Destination>(
         );
         for step in &unit {
             let mut sum_step = sum.at(&step);
-            sum_step.mma(&a_unit.at(&step), &b_unit.at(&step));
+            sum_step.mma(&a_unit.at(&step), &b_unit.at(&step), Pipelining::SINGLE);
         }
         sum.consumed_by::<O::Served<f32>>(&dest, &unit);
     }

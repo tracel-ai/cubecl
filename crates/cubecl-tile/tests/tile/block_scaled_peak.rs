@@ -103,7 +103,7 @@ fn block_scaled_peak<E: Numeric>(
                     for _ in 0..repeats {
                         for step in plane.walk().unrolled() {
                             let mut acc_s = acc_p.at(&step);
-                            acc_s.mma(&a_p.at(&step), &b_p.at(&step));
+                            acc_s.mma(&a_p.at(&step), &b_p.at(&step), Pipelining::SINGLE);
                         }
                     }
                 }
@@ -149,7 +149,7 @@ fn float_peak(
                     for _ in 0..repeats {
                         for step in plane.walk().unrolled() {
                             let mut acc_s = acc_p.at(&step);
-                            acc_s.mma(&a_p.at(&step), &b_p.at(&step));
+                            acc_s.mma(&a_p.at(&step), &b_p.at(&step), Pipelining::SINGLE);
                         }
                     }
                 }

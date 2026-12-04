@@ -94,7 +94,7 @@ fn by_queries(
                 let (value_s, out_gradient_s) = (value_u.at(&step), out_gradient_u.at(&step));
                 let mut score =
                     bias_s.register_accumulator::<f32>(&query_s, &key_s, config, Semiring::SumProd);
-                score.mma(&query_s, &key_s);
+                score.mma(&query_s, &key_s, Pipelining::SINGLE);
                 score
                     .along(S)
                     .probabilities::<f32>(scale, &bias_s, &logsumexp_u);
@@ -104,7 +104,7 @@ fn by_queries(
                     config,
                     Semiring::SumProd,
                 );
-                gradient.mma(&out_gradient_s, &value_s);
+                gradient.mma(&out_gradient_s, &value_s, Pipelining::SINGLE);
                 gradient
                     .along(S)
                     .softmax_gradient::<f32>(&score.along(S), &delta_u);
@@ -154,7 +154,7 @@ fn by_keys(
                 let (value_s, out_gradient_s) = (value_u.at(&step), out_gradient_u.at(&step));
                 let mut score =
                     bias_s.register_accumulator::<f32>(&key_s, &query_s, config, Semiring::SumProd);
-                score.mma(&key_s, &query_s);
+                score.mma(&key_s, &query_s, Pipelining::SINGLE);
                 score
                     .along(Q)
                     .probabilities::<f32>(scale, &bias_s, &logsumexp_u.at(&step));
@@ -164,7 +164,7 @@ fn by_keys(
                     config,
                     Semiring::SumProd,
                 );
-                gradient.mma(&value_s, &out_gradient_s);
+                gradient.mma(&value_s, &out_gradient_s, Pipelining::SINGLE);
                 gradient
                     .along(Q)
                     .softmax_gradient::<f32>(&score.along(Q), &delta_u.at(&step));
@@ -259,7 +259,11 @@ fn by_plane_fragments(
                     score.reset();
                     for fragment in stage.walk().routed(V, 0).unrolled() {
                         let mut cell = score.at(&fragment);
-                        cell.mma(&rows_s.at(&fragment), &cols_s.at(&fragment));
+                        cell.mma(
+                            &rows_s.at(&fragment),
+                            &cols_s.at(&fragment),
+                            Pipelining::SINGLE,
+                        );
                     }
                     score.along(walked).probabilities::<f32>(
                         scale,
@@ -273,6 +277,7 @@ fn by_plane_fragments(
                         cell.mma(
                             &rows_gradient_s.at(&fragment),
                             &cols_gradient_s.at(&fragment),
+                            Pipelining::SINGLE,
                         );
                     }
                     gradient
@@ -319,7 +324,7 @@ fn logsumexp_of(
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
                 let mut score =
                     bias_s.register_accumulator::<f32>(&query_s, &key_s, config, Semiring::SumProd);
-                score.mma(&query_s, &key_s);
+                score.mma(&query_s, &key_s, Pipelining::SINGLE);
                 softmax.step(&score, &bias_s, scale);
             }
             softmax.store_logsumexp(&bias_u, &mut logsumexp.at(&unit));

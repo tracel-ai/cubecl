@@ -105,7 +105,7 @@ fn separable_kernel<E: Float>(
         let mut out = output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out.mm(&weights.at(&region), &input.at(&region));
+        out.mm(&weights.at(&region), &input.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -144,7 +144,7 @@ fn separable_kernel_staged<E: Float>(
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         let weights = weights.at(region);
         slot.consume(|input| {
-            out.mm(&weights, input);
+            out.mm(&weights, input, Pipelining::SINGLE);
         });
     });
 }
@@ -399,7 +399,7 @@ fn resample_kernel<E: Float>(
         let mut out = output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out.mm(&weights.at(&region), &input.at(&region));
+        out.mm(&weights.at(&region), &input.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -523,7 +523,7 @@ fn procedural_mask_kernel<E: Float>(
         output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd)
-            .mma(&weights, &rhs);
+            .mma(&weights, &rhs, Pipelining::SINGLE);
     }
 }
 
@@ -594,7 +594,7 @@ fn resample_kernel_masked<E: Float>(
         let mut out = output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out.mm(&weights.at(&region), &input.at(&region));
+        out.mm(&weights.at(&region), &input.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -634,7 +634,7 @@ fn resample_kernel_masked_staged<E: Float>(
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         let weights = weights.at(region);
         slot.consume(|input| {
-            out.mm(&weights, input);
+            out.mm(&weights, input, Pipelining::SINGLE);
         });
     });
 }
@@ -833,7 +833,7 @@ fn column_spanning_resample_kernel<E: Float>(
         let mut out = output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out.mm(&weights.at(&region), &input.at(&region));
+        out.mm(&weights.at(&region), &input.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -933,7 +933,7 @@ fn column_spanning_resample_kernel_masked<E: Float>(
         let mut out = output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out.mm(&weights.at(&region), &input.at(&region));
+        out.mm(&weights.at(&region), &input.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -1048,7 +1048,7 @@ fn zero_sum_fallback_kernel<E: Float>(
         let mut out = output
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        out.mm(&weights.at(&region), &input.at(&region));
+        out.mm(&weights.at(&region), &input.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -1145,7 +1145,7 @@ fn separable_scaled_kernel<E: Float>(
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         let weights = weights.at(region);
         slot.consume(|input| {
-            out.mm(&weights, input);
+            out.mm(&weights, input, Pipelining::SINGLE);
         });
     });
 }

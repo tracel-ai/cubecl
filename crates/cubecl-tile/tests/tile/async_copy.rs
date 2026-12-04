@@ -15,6 +15,7 @@ use cubecl::{
 use cubecl_tile::kind::Boundary;
 use cubecl_tile::launch::BoundaryPolicy;
 use cubecl_tile::layout::PhysicalAxisMap;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 use super::references;
@@ -67,7 +68,7 @@ fn ring_matmul(
                 let mut c_cell = c_block
                     .at(&cell)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                c_cell.mma(&a_s.at(&cell), &b_s.at(&cell));
+                c_cell.mma(&a_s.at(&cell), &b_s.at(&cell), Pipelining::SINGLE);
             }
         });
     });
@@ -107,7 +108,7 @@ fn ring_matmul_rounds(
                     let mut c_cell = c_block
                         .at(&cell)
                         .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                    c_cell.mma(&a_s.at(&cell), &b_s.at(&cell));
+                    c_cell.mma(&a_s.at(&cell), &b_s.at(&cell), Pipelining::SINGLE);
                 }
             });
         });

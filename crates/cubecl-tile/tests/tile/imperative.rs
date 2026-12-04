@@ -52,7 +52,7 @@ fn ring_matmul(
                 let mut c_cell = c_block
                     .at(&cell)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                c_cell.mma(&a_s.at(&cell), &b_s.at(&cell));
+                c_cell.mma(&a_s.at(&cell), &b_s.at(&cell), Pipelining::SINGLE);
             }
         });
     });
@@ -99,7 +99,7 @@ fn role_split_matmul(
                         let mut c_cell = c_block
                             .at(&cell)
                             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                        c_cell.mma(&a_s.at(&cell), &b_s.at(&cell));
+                        c_cell.mma(&a_s.at(&cell), &b_s.at(&cell), Pipelining::SINGLE);
                     }
                 });
             }

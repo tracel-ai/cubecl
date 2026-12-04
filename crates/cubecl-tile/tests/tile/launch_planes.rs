@@ -19,6 +19,7 @@ use cubecl::{
     prelude::*,
     zspace::shape,
 };
+use cubecl_tile::stage::Pipelining;
 
 use cubecl_tile::kind::{Boundary, Write};
 use cubecl_tile::launch::{
@@ -104,7 +105,7 @@ fn plane_product<D: ServedDestination>(plane: &Region, a: &Tile, b: &Tile, dest:
         );
         for step in &unit {
             let mut sum_step = sum.at(&step);
-            sum_step.mma(&a_unit.at(&step), &b_unit.at(&step));
+            sum_step.mma(&a_unit.at(&step), &b_unit.at(&step), Pipelining::SINGLE);
         }
         sum.consumed_by::<D>(dest, &unit);
     }

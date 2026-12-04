@@ -31,6 +31,7 @@ use cubecl_tile::procedural::Procedural;
 use cubecl_tile::procedural::Recipe;
 use cubecl_tile::procedural::RecipeCoords;
 use cubecl_tile::procedural::RecipeExpand;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -289,7 +290,7 @@ fn buffer_matmul<EA: Numeric>(
     // The K steps select the one fragment by comptime coordinate, so the walk unrolls.
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(&a.at(&region), &b.at(&region));
+        acc_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
     acc.drained_into(&c);
 }
@@ -328,7 +329,7 @@ fn sink_matmul<E: Numeric, EA: Numeric>(
     // The K steps select the one fragment by comptime coordinate, so the walk unrolls.
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(&a.at(&region), &b.at(&region));
+        acc_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
     acc.drained_into(&c);
 }
@@ -366,7 +367,7 @@ fn source_matmul<E: Numeric, EA: Numeric>(
     // The K steps select the one fragment by comptime coordinate, so the walk unrolls.
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
-        acc_region.mma(&a.at(&region), &b.at(&region));
+        acc_region.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
     acc.drained_into(&c);
 }

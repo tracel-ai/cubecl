@@ -260,7 +260,7 @@ const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16)
 #[cube]
 fn contract(acc: &Tile, a: &Tile, b: &Tile, region: &Region) {
     let mut acc_cell = acc.at(region);
-    acc_cell.mma(&a.at(region), &b.at(region));
+    acc_cell.mma(&a.at(region), &b.at(region), Pipelining::SINGLE);
 }
 
 /// The streamed contraction: each cube takes its run of the joint index over the output's tiles
@@ -351,7 +351,7 @@ fn stream_matmul_staged_rhs<E: Numeric>(
             let mut acc_cell = acc.at(cell);
             let a_cell = a_region.at(cell);
             slot.consume(|b_s| {
-                acc_cell.mma(&a_cell, b_s);
+                acc_cell.mma(&a_cell, b_s, Pipelining::SINGLE);
             });
         });
         acc.drained_into(&c_region);

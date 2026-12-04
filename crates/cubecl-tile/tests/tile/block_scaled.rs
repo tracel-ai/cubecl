@@ -75,7 +75,11 @@ fn block_scaled_matmul<E: Numeric>(
         let a_scales_r = a_scales.at(region);
         let b_scales_r = b_scales.at(region);
         slot.consume(|a_s, b_s| {
-            acc_r.mma(&a_s.mul(&a_scales_r), &b_s.mul(&b_scales_r));
+            acc_r.mma(
+                &a_s.mul(&a_scales_r),
+                &b_s.mul(&b_scales_r),
+                Pipelining::SINGLE,
+            );
         });
     });
     c.dequantize_from(&acc);
@@ -111,7 +115,7 @@ fn block_scaled_matmul_under_words<E: Numeric>(
     stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
-            acc_r.mma(a_s, b_s);
+            acc_r.mma(a_s, b_s, Pipelining::SINGLE);
         });
     });
     c.dequantize_from(&acc.mul(&a_global).mul(&b_global));

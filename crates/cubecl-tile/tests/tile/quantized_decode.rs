@@ -17,6 +17,7 @@ use cubecl::{
     zspace::shape,
 };
 use cubecl_tile::layout::PhysicalAxisMap;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 /// The weight's output dimension: rows of the lhs.
@@ -67,6 +68,7 @@ fn quantized_decode(
                 out_unit.mma(
                     &w_plane.at(&unit).mul(&scale_plane.at(&unit)),
                     &x_plane.at(&unit),
+                    Pipelining::SINGLE,
                 );
             }
         }
@@ -114,6 +116,7 @@ fn quantized_decode_promoted<E: Numeric>(
                 acc_unit.mma(
                     &w_plane.at(&unit).mul(&scale_plane.at(&unit)),
                     &x_plane.at(&unit),
+                    Pipelining::SINGLE,
                 );
             }
         }

@@ -60,10 +60,10 @@ fn conv_dense_stage_kernel<E: Numeric>(
                 if planes > 1 {
                     for plane in region {
                         let mut acc_p = acc_r.at(&plane);
-                        acc_p.mma(&i.at(&plane), &w.at(&plane));
+                        acc_p.mma(&i.at(&plane), &w.at(&plane), Pipelining::SINGLE);
                     }
                 } else {
-                    acc_r.mma(i, w);
+                    acc_r.mma(i, w, Pipelining::SINGLE);
                 }
             });
         });

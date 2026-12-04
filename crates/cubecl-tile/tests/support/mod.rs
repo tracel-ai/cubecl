@@ -21,5 +21,6 @@ pub fn in_flight(count: usize) -> cubecl_tile::stage::Pipelining {
     cubecl_tile::stage::Pipelining {
         in_flight_stage_count: core::num::NonZeroUsize::new(count)
             .expect("in_flight: a walk keeps at least one stage in flight"),
+        fragments: cubecl_tile::stage::FragmentLoads::Whole,
     }
 }

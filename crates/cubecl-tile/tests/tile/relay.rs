@@ -10,6 +10,7 @@ use cubecl_tile::kind::Write;
 use cubecl_tile::launch::{
     Buffered, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand,
 };
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -221,7 +222,7 @@ fn relayed_split_matmul(
     for cube in &space {
         for step in cube.walk() {
             let mut acc_step = acc.at(&step);
-            acc_step.mma(&a.at(&step), &b.at(&step));
+            acc_step.mma(&a.at(&step), &b.at(&step), Pipelining::SINGLE);
         }
     }
     relay.take();
