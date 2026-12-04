@@ -616,19 +616,6 @@ impl MetalEvent {
         self.fault()
     }
 
-    /// Whether the event has been signaled, without blocking.
-    ///
-    /// # Errors
-    ///
-    /// The stream's recorded GPU-time fault, once the event is signaled, as
-    /// [`sync_host`](Self::sync_host) reports it.
-    pub fn is_reached(&self) -> Result<bool, ServerError> {
-        if !self.is_complete() {
-            return Ok(false);
-        }
-        self.fault().map(|()| true)
-    }
-
     /// Make the work `queue` submits from here wait for this event.
     pub fn sync_device(self, queue: &mut MetalQueue) {
         if std::ptr::eq(
@@ -673,8 +660,13 @@ impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
         self.sync_host()
     }
 
+    /// The stream's recorded GPU-time fault answers once the event is
+    /// signaled, as [`sync_host`](MetalEvent::sync_host) reports it.
     fn is_reached(&self) -> Result<bool, ServerError> {
-        self.is_reached()
+        if !self.is_complete() {
+            return Ok(false);
+        }
+        self.fault().map(|()| true)
     }
 }
 

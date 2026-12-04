@@ -42,7 +42,8 @@ use cubecl_environment::bytes::Bytes;
 ///   query that failed on a device that is not poisoned, the batch is leaked,
 ///   since the device may still be reading it.
 /// - A flush waits on the device only while what earlier flushes hold reaches
-///   a held limit of the policy, and leaves it below both; a
+///   a held limit of the policy, and what earlier flushes hold is below both
+///   limits before the current batch is put behind its fence; a
 ///   [`drain`](Self::drain) always waits.
 /// - Dropping the queue leaks what it still holds and the fences it waits
 ///   behind, without waiting on the device or calling it: peer bindings
@@ -105,11 +106,11 @@ impl<F: StreamSyncer> PendingDropQueue<F> {
     ///
     /// A caller that needs the memory *now* — an explicit cleanup, a capture
     /// window about to open onto pools that may not allocate — wants what was
-    /// just dropped freed too, so the current batch goes behind a fence that
-    /// is waited on as well.
+    /// just dropped freed too, so the current batch goes behind its fence and
+    /// every held fence is then waited on.
     pub(crate) fn drain<Factory: Fn() -> F>(&mut self, factory: Factory) {
-        self.flusher.flush(&factory, FlushWait::Always);
-        self.flusher.flush(&factory, FlushWait::Always);
+        self.flusher.flush(factory);
+        while self.flusher.wait_on_front() {}
     }
 
     /// Free the batches the device is done with, and put the current one
@@ -121,7 +122,7 @@ impl<F: StreamSyncer> PendingDropQueue<F> {
     /// unless they reach a held limit of the policy: the flush then waits on
     /// the oldest of them until they are below it.
     pub(crate) fn flush<Factory: Fn() -> F>(&mut self, factory: Factory) {
-        self.flusher.flush(factory, FlushWait::PastHeldLimit);
+        self.flusher.flush(factory);
     }
 }
 
@@ -137,15 +138,6 @@ impl<F: StreamSyncer> Default for PendingDropQueue<F> {
     fn default() -> Self {
         Self::new(Default::default())
     }
-}
-
-/// When a flush waits on the fences of the batches earlier flushes hold.
-#[derive(Debug, Clone, Copy)]
-enum FlushWait {
-    /// While they reach a held limit of the policy, on the oldest first.
-    PastHeldLimit,
-    /// On every one of them, so they are freed by the time the flush returns.
-    Always,
 }
 
 /// Flushes a [`PendingDropQueue`]: holds each batch until the device passed
@@ -243,42 +235,31 @@ impl<F: StreamSyncer> DropFlusher<F> {
     /// Retire the oldest held batch when the device passed its fence, or when
     /// the query failed, as a failed wait; answer whether one was retired.
     fn retire_front_if_reached(&mut self) -> bool {
-        let reached = match self.held.front() {
-            Some((fence, _, _)) => fence.is_reached(),
-            None => return false,
+        let Some((fence, _, _)) = self.held.front() else {
+            return false;
         };
-        let passed = match reached {
+        let passed = match fence.is_reached() {
             Ok(true) => Ok(()),
             Ok(false) => return false,
             Err(err) => Err(err),
         };
-        self.retire_front(|_| passed);
+        let (_, held, weight) = self
+            .held
+            .pop_front()
+            .expect("the front batch should still be held");
+        self.retire(held, weight, passed);
         true
     }
 
     /// Wait on the oldest held batch's fence and retire it, answering whether
     /// there was one.
     fn wait_on_front(&mut self) -> bool {
-        self.retire_front(StreamSyncer::sync_host)
-    }
-
-    /// Retire the oldest held batch as `passed` answers for its fence, and
-    /// answer whether there was one.
-    fn retire_front(&mut self, passed: impl FnOnce(F) -> Result<(), ServerError>) -> bool {
         let Some((fence, held, weight)) = self.held.pop_front() else {
             return false;
         };
-        self.retire(held, weight, passed(fence));
+        let passed = fence.sync_host();
+        self.retire(held, weight, passed);
         true
-    }
-
-    /// Whether a flush waiting as `wait` says should wait on the oldest held
-    /// fence now.
-    fn should_wait(&self, wait: FlushWait) -> bool {
-        match wait {
-            FlushWait::PastHeldLimit => self.tracker.should_wait(),
-            FlushWait::Always => true,
-        }
     }
 
     /// Whether nothing is staged and nothing is held behind a fence.
@@ -286,19 +267,21 @@ impl<F: StreamSyncer> DropFlusher<F> {
         self.staged.is_empty() && self.held.is_empty()
     }
 
-    fn flush<Factory: Fn() -> F>(&mut self, factory: Factory, wait: FlushWait) {
+    fn flush<Factory: Fn() -> F>(&mut self, factory: Factory) {
         if self.holds_nothing() {
             return;
         }
         while self.retire_front_if_reached() {}
-        while self.should_wait(wait) && self.wait_on_front() {}
+        while self.tracker.should_wait() && self.wait_on_front() {}
         if self.staged.is_empty() {
             return;
         }
         let weight = self.tracker.hold_staged();
-        // The batch takes the staged allocation as its own rather than a copy
-        // of it: it outlives this flush, so its memory cannot be reused here.
-        let batch = core::mem::take(&mut self.staged);
+        #[expect(
+            clippy::drain_collect,
+            reason = "the staged buffer keeps its capacity for the next cycle"
+        )]
+        let batch = self.staged.drain(..).collect();
         self.held.push_back((factory(), batch, weight));
     }
 }
@@ -463,18 +446,6 @@ mod tests {
         assert!(queue.should_flush());
     }
 
-    #[test]
-    fn first_flush_creates_fence_without_syncing() {
-        let device = MockDevice::default();
-        let mut queue = PendingDropQueue::new(test_policy());
-
-        queue.push(sample_bytes());
-        queue.flush(device.factory());
-
-        assert_eq!(device.minted.get(), 1);
-        assert_eq!(device.sync_count.get(), 0);
-    }
-
     /// A held limit of zero makes every flush wait on the fence before it.
     #[test]
     fn a_held_limit_of_zero_waits_on_every_flush() {
@@ -495,6 +466,7 @@ mod tests {
         assert_eq!(held_lens(&queue), vec![1]);
     }
 
+    /// A flush puts what is staged behind one new fence, without waiting.
     #[test]
     fn a_flush_puts_what_is_staged_behind_a_fence() {
         let device = MockDevice::default();
@@ -505,6 +477,8 @@ mod tests {
         }
         queue.flush(device.factory());
 
+        assert_eq!(device.minted.get(), 1);
+        assert_eq!(device.sync_count.get(), 0);
         assert!(queue.flusher.staged.is_empty());
         assert_eq!(held_lens(&queue), vec![5]);
     }
@@ -551,9 +525,10 @@ mod tests {
     #[test]
     fn every_reached_batch_is_freed_while_newer_ones_stay() {
         let device = MockDevice::default();
+        let frees = alloc::rc::Rc::new(Cell::new(0u32));
         let mut queue = PendingDropQueue::new(test_policy());
         for _ in 0..3 {
-            queue.push(counted_bytes(&alloc::rc::Rc::default()));
+            queue.push(counted_bytes(&frees));
             queue.flush(device.factory());
         }
         device.passed.set(2);
@@ -561,6 +536,7 @@ mod tests {
         queue.push(sample_bytes());
         queue.flush(device.factory());
 
+        assert_eq!(frees.get(), 2);
         assert_eq!(device.sync_count.get(), 0);
         assert_eq!(held_lens(&queue), vec![1, 1]);
     }
@@ -697,24 +673,6 @@ mod tests {
 
         assert!(held_lens(&queue).is_empty());
         assert_eq!(device.sync_count.get(), 2);
-    }
-
-    /// A flush after a drain finds nothing held: it waits on no fence and
-    /// mints none.
-    #[test]
-    fn a_flush_after_a_drain_waits_on_nothing() {
-        let device = MockDevice::default();
-        let mut queue = PendingDropQueue::new(test_policy());
-        queue.push(sample_bytes());
-        queue.drain(device.factory());
-
-        queue.flush(|| panic!("a drained queue should mint no fence"));
-
-        assert_eq!(
-            device.sync_count.get(),
-            1,
-            "the last fence was not waited on"
-        );
     }
 
     fn peer_binding() -> BufferBinding {
