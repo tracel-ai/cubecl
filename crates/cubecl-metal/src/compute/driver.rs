@@ -87,7 +87,11 @@ impl Driver for Metal {
         // Plain host memory serves as pinned: the copies into and out of it
         // are the host's own.
         let (ptr, len) = resource.get_write_ptr_and_length();
-        let resource = PinnedMemoryResource { ptr, size: len };
+        let resource = PinnedMemoryResource {
+            ptr,
+            size: len,
+            owner: None,
+        };
         let provider = Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
         // at least `size` bytes, within the resource, and the provider never

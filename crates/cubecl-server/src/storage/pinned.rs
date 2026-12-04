@@ -7,6 +7,8 @@
 //! whichever driver page-locked it.
 
 use crate::memory_management::ManagedMemoryBinding;
+use alloc::sync::Arc;
+use core::any::Any;
 use cubecl_common::bytes::{
     AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider,
 };
@@ -24,6 +26,9 @@ pub struct PinnedMemoryResource {
     pub ptr: *mut u8,
     /// Size of the memory resource in bytes.
     pub size: usize,
+    /// What the memory belongs to, kept alive as long as the resource is: the context a driver
+    /// frees its pinned memory with, so bytes a caller still holds outlive the server.
+    pub owner: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 // SAFETY: the pointer is to page-locked host memory, which stays valid and

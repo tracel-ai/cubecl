@@ -1,3 +1,4 @@
+use crate::compute::context::RetainedContext;
 use crate::compute::{
     events::{Fence, driver_error},
     storage::{cpu::PinnedMemoryStorage, gpu::GpuStorage},
@@ -64,6 +65,8 @@ pub struct CudaStreamBackend {
     priority: StreamPriority,
     /// The device's captures, which every stream this creates takes its capture state from.
     captures: DeviceCaptures,
+    /// The context every stream's pinned allocations keep alive.
+    context: Arc<RetainedContext>,
 }
 
 /// Create a non-blocking CUDA stream, applying the requested priority hint.
@@ -148,7 +151,7 @@ impl EventStreamBackend for CudaStreamBackend {
         // expect the CPU to have at least the same amount of RAM as GPU memory.
         // The host was never measured, so this pool states no capacity.
         let memory_management_cpu = MemoryManagement::from_configuration(
-            PinnedMemoryStorage::new(),
+            PinnedMemoryStorage::new(self.context.clone()),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,

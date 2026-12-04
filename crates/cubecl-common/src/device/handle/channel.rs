@@ -618,10 +618,21 @@ pub(crate) fn shutdown_device(device_id: DeviceId) {
     #[cfg(multi_threading)]
     exit::forget_device(device_id);
 
-    for (runner_id, runner) in runners {
-        runner.client.request_shutdown();
-        drop(runner.client);
-        join_runner(runner_id, runner.thread);
+    // Every runner is asked to stop before any is joined. A runner exits only once no client of
+    // it is left, and one runner's service may hold clients of another's, as an upstream service
+    // holds the downstream server's: joining that other first would wait out the timeout on
+    // clients the first, not yet asked to stop, still holds.
+    let threads: Vec<_> = runners
+        .into_iter()
+        .map(|(runner_id, runner)| {
+            runner.client.request_shutdown();
+            drop(runner.client);
+            (runner_id, runner.thread)
+        })
+        .collect();
+
+    for (runner_id, thread) in threads {
+        join_runner(runner_id, thread);
 
         // Cleared even on a timeout, otherwise every later handle for this device would
         // wait on a runner that is never coming back.
@@ -1461,6 +1472,26 @@ mod tests {
         }
     }
 
+    /// An upstream service holding a client of the [`MockService`] on its device, as a fusion
+    /// server holds the device server's.
+    struct UpstreamHolder {
+        downstream: Option<DeviceHandle<MockService, ChannelDeviceHandle>>,
+    }
+
+    impl DeviceService for UpstreamHolder {
+        fn init(_id: DeviceId) -> Self {
+            Self { downstream: None }
+        }
+
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            Arc::new(())
+        }
+
+        fn stage() -> DeviceServiceStage {
+            DeviceServiceStage::Upstream
+        }
+    }
+
     /// A [`MockService`] handle on a device of its own, whose runner is shut down when
     /// the returned value drops.
     fn mock_fixture() -> DeviceFixture<DeviceHandle<MockService, ChannelDeviceHandle>> {
@@ -1595,6 +1626,29 @@ mod tests {
 
         drop(handle);
         shutdown_device(device_id);
+    }
+
+    /// A device whose upstream service holds a client of its downstream one shuts down without
+    /// waiting out the join timeout, whichever runner the shutdown reaches first.
+    #[test]
+    fn test_shutdown_stops_an_upstream_holding_a_downstream_client_promptly() {
+        for _ in 0..4 {
+            let device_id = crate::device::handle::next_test_device_id();
+            DeviceHandle::<UpstreamHolder, ChannelDeviceHandle>::new(device_id)
+                .submit_blocking(move |state| {
+                    state.downstream = Some(DeviceHandle::new(device_id));
+                })
+                .expect("the upstream service should run the task");
+
+            let started = std::time::Instant::now();
+            shutdown_device(device_id);
+
+            assert!(
+                started.elapsed() < SHUTDOWN_JOIN_TIMEOUT / 2,
+                "the shutdown took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

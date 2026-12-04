@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use cubecl_common::device::{Device, DeviceId};
+use cubecl_common::device_handle::DeviceHandle;
 use cubecl_ir::TargetProperties;
 use cubecl_zspace::{Shape, Strides};
 
@@ -21,6 +22,20 @@ pub trait Runtime: Sized + Send + Sync + 'static + core::fmt::Debug + Clone {
     /// server on first use.
     fn client(device: &Self::Device) -> Client {
         Client::load::<Self::Server>(device.to_id())
+    }
+
+    /// Release what the process holds on `device`: its server is dropped with what it allocated,
+    /// and the next client of the device starts a new one.
+    ///
+    /// Device-wide: every service started on the device's id goes, those of another runtime
+    /// that names the same id included.
+    ///
+    /// # Assumptions
+    ///
+    /// Nothing holds a client of the device, a tensor's included. While one does, the release
+    /// waits for it up to a timeout, then gives up and leaves the device serving.
+    fn release(device: &Self::Device) {
+        DeviceHandle::<Self::Server>::shutdown(device.to_id());
     }
 
     /// Whether a tensor with `shape` and `strides` can be read as is. If the result is false, the
