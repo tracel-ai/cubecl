@@ -72,7 +72,7 @@ pub use key::autotune_key::AutotuneKey;
 pub use log::context::LoggedTune;
 pub use log::context::{AutotuneLogContext, AutotuneLogEvent, CheckResult};
 pub use measure::outcome::{AutotuneOutcome, AutotuneResult};
-pub use plan::group::{OrderedSettings, Patience, TuneGroup};
+pub use plan::group::{OrderedSettings, PRIORITY_LEVEL_RATIO, Patience, TuneGroup};
 pub use set::tunable::Tunable;
 pub use set::tunable_set::TunableSet;
 pub use tune_inputs::TuneInputs;
