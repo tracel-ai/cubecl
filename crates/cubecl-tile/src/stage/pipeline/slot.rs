@@ -41,9 +41,8 @@ impl<T: CubeType> Slot<T> {
 impl Slot<OperandPair> {
     /// Wait for the slot's fill, pass its two tiles to `compute`, then free the slot.
     pub fn consume(&mut self, compute: impl FnOnce(&Tile, &Tile)) {
-        self.meeting.acquire_read();
-        compute(&self.data.lhs, &self.data.rhs);
-        self.meeting.release_read();
+        self.meeting
+            .read_with(|| compute(&self.data.lhs, &self.data.rhs));
     }
 }
 
@@ -51,9 +50,7 @@ impl Slot<OperandPair> {
 impl Slot<Tile> {
     /// [`consume`](Slot::consume) for the sole operand.
     pub fn consume(&mut self, compute: impl FnOnce(&Tile)) {
-        self.meeting.acquire_read();
-        compute(&self.data);
-        self.meeting.release_read();
+        self.meeting.read_with(|| compute(&self.data));
     }
 }
 

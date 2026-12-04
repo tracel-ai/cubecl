@@ -699,6 +699,36 @@ pub fn anon_lifetime_to_static(mut ty: Type) -> Type {
 mod tests {
     use super::*;
 
+    fn tokens(ty: &Type) -> String {
+        quote::quote!(#ty).to_string()
+    }
+
+    #[test]
+    fn a_closure_parameter_takes_the_scope_first() {
+        let ty: Type = parse_quote!(impl FnMut(u32) -> u32);
+        let expanded = expand_closure_ty(&ty).unwrap().unwrap();
+        let expected: Type = parse_quote!(
+            impl FnMut(
+                &cubecl::prelude::Scope,
+                <u32 as cubecl::prelude::CubeType>::ExpandType,
+            ) -> <u32 as cubecl::prelude::CubeType>::ExpandType
+        );
+        assert_eq!(tokens(&expanded), tokens(&expected));
+    }
+
+    #[test]
+    fn an_impl_trait_of_no_fn_bound_is_no_closure() {
+        let ty: Type = parse_quote!(impl Iterator<Item = u32>);
+        assert!(!is_closure_ty(&ty));
+        assert!(expand_closure_ty(&ty).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_fn_bound_without_arguments_is_no_closure() {
+        let ty: Type = parse_quote!(impl FnMut);
+        assert!(!is_closure_ty(&ty));
+    }
+
     // Each `HashMap` is seeded separately, so a hash-ordered expansion differs between calls.
     #[test]
     fn kernel_expansion_is_deterministic() {

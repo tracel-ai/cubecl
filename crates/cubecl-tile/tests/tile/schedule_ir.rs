@@ -117,6 +117,15 @@ fn ir_ring_steps(
     }
 }
 
+/// `lhs · rhs`, the stage at `region`, added into `sum` at `region`.
+#[cube]
+fn contract_whole(sum: &Tile, region: &Region, lhs: &Tile, rhs: &Tile) {
+    let mut sum = sum
+        .at(region)
+        .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+    sum.mma(lhs, rhs);
+}
+
 /// A stage contracted whole, or a step of `inner` at a time with the lhs read where it lies.
 #[derive(CubeType)]
 struct LeafSteps {
@@ -138,11 +147,7 @@ impl LeafSteps {
 #[cube]
 impl StepContractor for LeafSteps {
     fn contract_stage(&self, region: &Region, lhs: &Tile, rhs: &Tile) {
-        let mut sum = self
-            .sum
-            .at(region)
-            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(lhs, rhs);
+        contract_whole(&self.sum, region, lhs, rhs);
     }
 
     fn steps(&self, region: &Region) -> comptime_type!(usize) {
@@ -221,11 +226,7 @@ const BOTH_STAGED: &str = "a walk staging both operands reads none where it lies
 #[cube]
 impl StepContractor for WholeStages {
     fn contract_stage(&self, region: &Region, lhs: &Tile, rhs: &Tile) {
-        let mut sum = self
-            .sum
-            .at(region)
-            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(lhs, rhs);
+        contract_whole(&self.sum, region, lhs, rhs);
     }
 
     fn steps(&self, _region: &Region) -> comptime_type!(usize) {
@@ -835,61 +836,61 @@ const fn fragments(stub: FragmentStub, global: bool) -> Kernel {
 /// stage held in registers, `ahead` the operand read in place loaded a step ahead, the number the
 /// slots.
 const BASELINE: &[(&str, u64)] = &[
-    ("units_small_slots_1", 0x3c274419c59d10cc),
+    ("units_small_slots_1", 0x76a4afb7c9e86c09),
     ("units_small_slots_2", 0x8ec9ce62eb04cf0f),
     ("units_small_slots_3", 0xf7992da4b125be81),
-    ("units_small_registers_1", 0x370a0df633234e6a),
-    ("units_small_registers_2", 0x45acd1283e135c0a),
-    ("units_small_tight_slots_1", 0x3c274419c59d10cc),
-    ("units_small_tight_registers_1", 0x370a0df633234e6a),
-    ("units_big_slots_1", 0x06ac2af570a84f8d),
+    ("units_small_registers_1", 0xb9e5470961f810f5),
+    ("units_small_registers_2", 0x1ef81a28aad00036),
+    ("units_small_tight_slots_1", 0x76a4afb7c9e86c09),
+    ("units_small_tight_registers_1", 0xb9e5470961f810f5),
+    ("units_big_slots_1", 0x5f6c4786f8dafd0f),
     ("units_big_slots_2", 0x9293a64292a9d129),
-    ("units_big_registers_1", 0x06ac2af570a84f8d),
+    ("units_big_registers_1", 0x5f6c4786f8dafd0f),
     ("units_big_registers_2", 0x9293a64292a9d129),
-    ("async_small_slots_1", 0xc394d7a754064c49),
-    ("async_small_slots_2", 0x716fb30d8d7508a7),
-    ("async_small_slots_3", 0xd49602de5c2d9009),
-    ("h100_units_small_slots_1", 0x3c274419c59d10cc),
+    ("async_small_slots_1", 0x8f21cbe72782fd41),
+    ("async_small_slots_2", 0x87ebf0dfc783df2b),
+    ("async_small_slots_3", 0xd7b2dfaba67f4881),
+    ("h100_units_small_slots_1", 0x76a4afb7c9e86c09),
     ("h100_units_small_slots_2", 0x8ec9ce62eb04cf0f),
-    ("h100_units_small_registers_2", 0x45acd1283e135c0a),
-    ("steps_slots_1", 0x61c9e84e3aa85ee3),
+    ("h100_units_small_registers_2", 0x1ef81a28aad00036),
+    ("steps_slots_1", 0x881336da26b62fa3),
     ("steps_ahead_1", 0xb1c716cb2b740f61),
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0x6599c1c8e60912ec),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),
-    ("fragments_cuda_stage", 0x7fd1220973615e9a),
+    ("fragments_cuda_stage", 0x1e38ddb640e25cf5),
     ("fragments_cuda_global", 0xb5dc1bf483cf993a),
-    ("fragments_rdna4_stage", 0x02ab223fb7181876),
+    ("fragments_rdna4_stage", 0x6d1a6bf9a0a2fe6d),
     ("fragments_rdna4_global", 0x8db31d39d287830c),
 ];
 
 /// The hash each row's IR has now, by name.
 const RECORDED: &[(&str, u64)] = &[
-    ("units_small_slots_1", 0x3c274419c59d10cc),
-    ("units_small_slots_2", 0x45acd1283e135c0a),
-    ("units_small_slots_3", 0x45640dcd385a6236),
-    ("units_small_registers_1", 0x45acd1283e135c0a),
-    ("units_small_registers_2", 0x45acd1283e135c0a),
-    ("units_small_tight_slots_1", 0x3c274419c59d10cc),
-    ("units_small_tight_registers_1", 0x370a0df633234e6a),
-    ("units_big_slots_1", 0x06ac2af570a84f8d),
-    ("units_big_slots_2", 0xef6516fad3cbc53f),
-    ("units_big_registers_1", 0xef6516fad3cbc53f),
-    ("units_big_registers_2", 0xef6516fad3cbc53f),
-    ("async_small_slots_1", 0xc394d7a754064c49),
-    ("async_small_slots_2", 0x716fb30d8d7508a7),
-    ("async_small_slots_3", 0xd49602de5c2d9009),
-    ("h100_units_small_slots_1", 0xc394d7a754064c49),
-    ("h100_units_small_slots_2", 0x716fb30d8d7508a7),
-    ("h100_units_small_registers_2", 0x716fb30d8d7508a7),
-    ("steps_slots_1", 0x61c9e84e3aa85ee3),
-    ("steps_ahead_1", 0x6730ce42d390768a),
+    ("units_small_slots_1", 0x76a4afb7c9e86c09),
+    ("units_small_slots_2", 0x1ef81a28aad00036),
+    ("units_small_slots_3", 0x4deae2499c704150),
+    ("units_small_registers_1", 0x1ef81a28aad00036),
+    ("units_small_registers_2", 0x1ef81a28aad00036),
+    ("units_small_tight_slots_1", 0x76a4afb7c9e86c09),
+    ("units_small_tight_registers_1", 0xb9e5470961f810f5),
+    ("units_big_slots_1", 0x5f6c4786f8dafd0f),
+    ("units_big_slots_2", 0x1096b9fe974e6b32),
+    ("units_big_registers_1", 0x1096b9fe974e6b32),
+    ("units_big_registers_2", 0x1096b9fe974e6b32),
+    ("async_small_slots_1", 0x8f21cbe72782fd41),
+    ("async_small_slots_2", 0x87ebf0dfc783df2b),
+    ("async_small_slots_3", 0xd7b2dfaba67f4881),
+    ("h100_units_small_slots_1", 0x8f21cbe72782fd41),
+    ("h100_units_small_slots_2", 0x87ebf0dfc783df2b),
+    ("h100_units_small_registers_2", 0x87ebf0dfc783df2b),
+    ("steps_slots_1", 0x881336da26b62fa3),
+    ("steps_ahead_1", 0xb75f2ec944e113f5),
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0xdf5b51ed6e57d634),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),
-    ("fragments_cuda_stage", 0x7fd1220973615e9a),
+    ("fragments_cuda_stage", 0x1e38ddb640e25cf5),
     ("fragments_cuda_global", 0xb5dc1bf483cf993a),
-    ("fragments_rdna4_stage", 0x02ab223fb7181876),
+    ("fragments_rdna4_stage", 0x6d1a6bf9a0a2fe6d),
     ("fragments_rdna4_global", 0x8db31d39d287830c),
 ];
 

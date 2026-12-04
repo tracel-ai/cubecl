@@ -1,8 +1,10 @@
 //! Closure parameters of `#[cube]` functions: the caller's closure is called with the scope
-//! first, passed on to another function as it is or borrowed, and reached from a method.
+//! first, passed on to another function as it is or borrowed, reached from a method, and handed
+//! cube structs.
 
 use crate::prelude::*;
 use crate::{self as cubecl};
+use alloc::vec::Vec;
 use cubecl_runtime::runtime::Runtime;
 
 /// `f` applied to `value` twice, the results summed.
@@ -31,6 +33,18 @@ fn step_in_loop(value: &mut u32, count: u32, mut f: impl FnMut(&mut u32)) {
     }
 }
 
+/// `f` applied to `value` once, through `Fn`.
+#[cube]
+fn apply(value: u32, f: impl Fn(u32) -> u32) -> u32 {
+    f(value)
+}
+
+/// `f` handed `item`, a cube value of a type the caller names.
+#[cube]
+fn apply_to<T: CubeType>(item: &mut T, f: impl FnOnce(&mut T)) {
+    f(item);
+}
+
 #[derive(CubeType)]
 struct Counter {
     total: u32,
@@ -44,30 +58,31 @@ impl Counter {
     }
 }
 
+/// Every case at once, each into a cell of its own; `input` holds `[scale, count]`.
 #[cube(launch_unchecked)]
 fn kernel_closure_parameters(input: &[u32], output: &mut [u32]) {
     if UNIT_POS == 0 {
         let scale = input[0];
-        // Captures a runtime value: (5 * 3) * 2.
         output[0] = sum_twice(5u32, |x| x * scale);
-        // Passed on before it is called: (7 + 3) * 2.
         output[1] = sum_twice_passed_on(7u32, |x| x + scale);
-        // A `&mut` argument, written through in a runtime loop: 1 + 3 * 4.
         let mut value = 1u32;
         step_in_loop(&mut value, input[1], |v| *v += scale);
         output[2] = value;
-        // Called from a method: 10 * 3.
         let mut counter = Counter { total: 10u32 };
         counter.update(|total| total * scale);
         output[3] = counter.total;
-        // Lent before it is called again: (5 * 3) * 3.
         output[4] = sum_thrice(5u32, |x| x * scale);
+        output[5] = apply(6u32, |x| x + scale);
+        let mut bumped = Counter { total: 2u32 };
+        apply_to::<Counter>(&mut bumped, |c| c.total += scale);
+        output[6] = bumped.total;
     }
 }
 
-pub fn test_closure_parameters<R: Runtime>(client: Client) {
+/// The cells [`kernel_closure_parameters`] writes, with a scale of 3 and a count of 4.
+fn closure_cells<R: Runtime>(client: Client) -> Vec<u32> {
     let input = client.create_from_slice(u32::as_bytes(&[3, 4]));
-    let output = client.create_from_slice(u32::as_bytes(&[0, 0, 0, 0, 0]));
+    let output = client.create_from_slice(u32::as_bytes(&[0; 7]));
 
     unsafe {
         kernel_closure_parameters::launch_unchecked(
@@ -75,12 +90,46 @@ pub fn test_closure_parameters<R: Runtime>(client: Client) {
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
             BufferArg::from_raw_parts(input, 2),
-            BufferArg::from_raw_parts(output.clone(), 5),
+            BufferArg::from_raw_parts(output.clone(), 7),
         );
     }
 
-    let actual = client.read_one(output).unwrap();
-    assert_eq!(u32::from_bytes(&actual), [30, 20, 13, 30, 45]);
+    u32::from_bytes(&client.read_one(output).unwrap()).to_vec()
+}
+
+/// A closure capturing a runtime value, called twice: (5 * 3) * 2.
+pub fn test_closure_captures<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[0], 30);
+}
+
+/// A closure passed on before it is called: (7 + 3) * 2.
+pub fn test_closure_passed_on<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[1], 20);
+}
+
+/// A `&mut` argument written through in a runtime loop: 1 + 3 * 4.
+pub fn test_closure_in_runtime_loop<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[2], 13);
+}
+
+/// A closure parameter of a method: 10 * 3.
+pub fn test_closure_of_method<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[3], 30);
+}
+
+/// A closure lent before it is called again: (5 * 3) * 3.
+pub fn test_closure_lent<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[4], 45);
+}
+
+/// An `Fn` closure: 6 + 3.
+pub fn test_closure_fn<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[5], 9);
+}
+
+/// A closure handed a cube struct of a generic type: 2 + 3.
+pub fn test_closure_takes_cube_struct<R: Runtime>(client: Client) {
+    assert_eq!(closure_cells::<R>(client)[6], 5);
 }
 
 #[allow(missing_docs)]
@@ -90,11 +139,24 @@ macro_rules! testgen_closure {
         mod closure {
             use super::*;
 
-            #[$crate::runtime_tests::test_log::test]
-            fn test_closure_parameters() {
-                let client = TestRuntime::client(&Default::default());
-                cubecl_core::runtime_tests::closure::test_closure_parameters::<TestRuntime>(client);
-            }
+            $crate::testgen_closure!(@cases
+                test_closure_captures,
+                test_closure_passed_on,
+                test_closure_in_runtime_loop,
+                test_closure_of_method,
+                test_closure_lent,
+                test_closure_fn,
+                test_closure_takes_cube_struct
+            );
         }
+    };
+    (@cases $($case:ident),*) => {
+        $(
+            #[$crate::runtime_tests::test_log::test]
+            fn $case() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::closure::$case::<TestRuntime>(client);
+            }
+        )*
     };
 }

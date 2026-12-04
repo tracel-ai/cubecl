@@ -250,7 +250,8 @@ impl Expression {
                 span,
                 ..
             } if closure_variable(func).is_some() => {
-                let name = closure_variable(func).expect("checked by the guard");
+                let name = closure_variable(func)
+                    .expect("the match guard should have found a closure parameter");
                 let mut operands = Operands::new(context);
                 let arg_tokens = operands.track_args(context, args);
                 let args =
