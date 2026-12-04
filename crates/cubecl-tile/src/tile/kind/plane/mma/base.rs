@@ -1741,6 +1741,13 @@ fn held_cell<A: Numeric, B: Numeric, CD: Numeric>(
 /// the lane half a plane away, one exchange a cell.
 ///
 /// The `A` lies row-major, as the accumulators hold their rows, whatever layout `spec` states.
+///
+/// # Assumptions
+///
+/// - The target reads an accumulator as the next product's `A` in registers
+///   ([`MmaProperties::accumulator_as_a`](cubecl::ir::MmaProperties::accumulator_as_a) is
+///   `Some`).
+/// - Each accumulator is one instruction deep: `spec`'s `k` is its instruction's depth.
 #[cube]
 pub fn accumulators_as_a<L: Numeric>(
     accs: &Sequence<PlaneTile>,
@@ -1751,7 +1758,32 @@ pub fn accumulators_as_a<L: Numeric>(
         Some(AccumulatorAsA::HalvesByParity) => {
             accumulators_across_halves_as_a::<L>(accs, spec, target.mma.const_plane_lane_count)
         }
-        _ => accumulators_held_as_a::<L>(accs, spec),
+        Some(AccumulatorAsA::AsHeld) => accumulators_held_as_a::<L>(accs, spec),
+        None => panic!(
+            "accumulators_as_a: the target should read an accumulator as the A operand in registers"
+        ),
+    }
+}
+
+/// Accumulator `j` of `accs`, the registers [`accumulators_as_a`] rereads.
+#[cube]
+fn accumulator_at<L: Numeric>(
+    accs: &Sequence<PlaneTile>,
+    #[comptime] j: usize,
+) -> &Array<Vector<L, NA>> {
+    match accs.index(j) {
+        PlaneTile::Mma(data) => match &data.fragment {
+            MmaFragment::Acc(acc) => acc.at::<L>(),
+            MmaFragment::Lhs(_)
+            | MmaFragment::Rhs(_)
+            | MmaFragment::LhsBlockScaled(..)
+            | MmaFragment::RhsBlockScaled(..) => {
+                panic!("accumulators_as_a: only an accumulator is reread as the A operand")
+            }
+        },
+        PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+            panic!("accumulators_as_a: only a manual-mma accumulator is reread as an operand")
+        }
     }
 }
 
@@ -1811,20 +1843,7 @@ fn accumulators_held_as_a<L: Numeric>(
     let mut registers = Array::<Vector<L, NL>>::new(a_regs);
     #[unroll]
     for j in 0..count {
-        let acc = match accs.index(j) {
-            PlaneTile::Mma(data) => match &data.fragment {
-                MmaFragment::Acc(acc) => acc.at::<L>(),
-                MmaFragment::Lhs(_)
-                | MmaFragment::Rhs(_)
-                | MmaFragment::LhsBlockScaled(..)
-                | MmaFragment::RhsBlockScaled(..) => {
-                    panic!("accumulators_as_a: only an accumulator is reread as the A operand")
-                }
-            },
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                panic!("accumulators_as_a: only a manual-mma accumulator is reread as an operand")
-            }
-        };
+        let acc = accumulator_at::<L>(accs, j);
         #[unroll]
         for i in 0..acc_regs {
             #[unroll]
@@ -1863,6 +1882,12 @@ fn accumulators_across_halves_as_a<L: Numeric>(
     #[comptime] lanes: u32,
 ) -> MmaData {
     let MmaShape { m, n, k } = spec.shape;
+    let depth = instruction_depth::<L>(spec.shape);
+    comptime!(assert!(
+        depth == k,
+        "accumulators_as_a: accumulators read as the A operand are one instruction deep; a \
+         {k}-deep contraction of them would hold `k` in lane runs, which their cells do not lie in"
+    ));
     let count = comptime!(accs.len());
     comptime!(assert!(
         k.is_multiple_of(count),
@@ -1888,20 +1913,7 @@ fn accumulators_across_halves_as_a<L: Numeric>(
     let mut registers = Array::<Vector<L, NL>>::new(a_regs);
     #[unroll]
     for j in 0..count {
-        let acc = match accs.index(j) {
-            PlaneTile::Mma(data) => match &data.fragment {
-                MmaFragment::Acc(acc) => acc.at::<L>(),
-                MmaFragment::Lhs(_)
-                | MmaFragment::Rhs(_)
-                | MmaFragment::LhsBlockScaled(..)
-                | MmaFragment::RhsBlockScaled(..) => {
-                    panic!("accumulators_as_a: only an accumulator is reread as the A operand")
-                }
-            },
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                panic!("accumulators_as_a: only a manual-mma accumulator is reread as an operand")
-            }
-        };
+        let acc = accumulator_at::<L>(accs, j);
         #[unroll]
         for i in 0..acc_regs {
             #[unroll]
@@ -1910,7 +1922,7 @@ fn accumulators_across_halves_as_a<L: Numeric>(
                 let sent = plane_shuffle_xor(held, half);
                 let even = select(second_half, sent, held);
                 let odd = select(second_half, held, sent);
-                let column = comptime!(j * width + 2 * (i * acc_width + e));
+                let column = comptime!(even_column_across_halves(j, width, i * acc_width + e));
                 let (register, slot) = comptime!(register_slot(column, a_width));
                 let mut vector = registers[register];
                 vector.insert(slot, even);
@@ -1979,6 +1991,13 @@ fn mma_execute_once<L: Numeric, R: Numeric, A: Numeric>(
     for i in 0..num {
         acc[i] = out[i];
     }
+}
+
+/// The column of the `A` that the first half of the plane's `cell` of accumulator `accumulator`
+/// lands in, each accumulator `width` columns wide and each half holding every other column of a
+/// row: the second half's same cell lands a column after it.
+fn even_column_across_halves(accumulator: usize, width: usize, cell: usize) -> usize {
+    accumulator * width + 2 * cell
 }
 
 /// The register and slot of an `A` vector `a_width` long that the operand's `cell` lands in.
@@ -2101,6 +2120,17 @@ mod tests {
     use cubecl::ir::{CoordinatePart, ElementIndex};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    /// Across the halves of a plane, an accumulator's cell `n` is its row's column `2n`, after the
+    /// columns of the accumulators before it.
+    #[test]
+    fn a_cell_across_halves_lands_at_twice_its_place_in_its_accumulator() {
+        let columns: Vec<usize> = (0..8)
+            .map(|cell| even_column_across_halves(0, 16, cell))
+            .collect();
+        assert_eq!(columns, [0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(even_column_across_halves(1, 8, 3), 14);
+    }
 
     /// Read as laid, a `B` reads each row where it lies.
     #[test]

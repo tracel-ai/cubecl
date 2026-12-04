@@ -406,7 +406,7 @@ mod tests {
     /// transposed, one row of its columns' parity: a line across them is regrouped among the
     /// `width` lanes that hold its cells.
     #[test]
-    fn lanes_holding_a_column_regroup_a_line_among_them() {
+    fn lanes_sharing_a_line_regroup_it_among_them() {
         let four = Some(CellLines {
             width: 4,
             holders: 4,

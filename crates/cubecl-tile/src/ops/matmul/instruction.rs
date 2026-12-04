@@ -467,12 +467,9 @@ impl Instruction {
         // A sum contracted again is kept in the crate's transport wherever the target reads it as
         // the next product's `A` in registers, even where the fragment API offers the same calls:
         // the softmax then reads the score where its units hold it, and the value product takes it
-        // without a round trip through shared memory. On a Radeon 8060S (Qwen3-8B's prompt of
-        // 2048, 32/8 heads, head dim 128, f16) that halved every staged attention setting that
-        // keeps its score in fragments, 4.33 to 2.28 ms for the leader. On an M2 the unrolled
-        // walk the next product reads the held cells in tripled the compile time of attention's
-        // autotune (417 s against 1360 s, 1.4 against 2.6 GB) when Metal's one `8 × 8 × 8` was
-        // kept here, for a speed not measured there.
+        // without a round trip through shared memory. This holds on every such target, RDNA4,
+        // Metal and the HIP C++ backend's fragment API included, where the next product then reads
+        // the held cells in an unrolled walk that costs autotune compile time.
         // An 8-bit float product carries its range in scales outside its values, a row's and a
         // column's, which its sum applies cell by cell as it drains: only this crate's transport
         // holds each unit's cells where it can read them, the fragment API where only it knows.

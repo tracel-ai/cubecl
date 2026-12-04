@@ -122,14 +122,23 @@ impl MmaProperties {
     }
 
     /// How a lane's accumulator cells become its cells of the next product's `A` in registers, or
-    /// `None` where they cannot: where the target states no positions, or lays them otherwise.
+    /// `None` where they cannot.
+    ///
+    /// # Assumptions
+    ///
+    /// - A target that copies `A` and the accumulator across a different count of lanes places
+    ///   their cells alike at every shape and element of its manual mma, so its positions at a
+    ///   `16 × 16 × 16` contraction of 16-bit values stand for all of them.
     ///
     /// # Guarantees
     ///
     /// - [`AsHeld`](AccumulatorAsA::AsHeld) where `A` and the accumulator lie along the same
     ///   layout, each cell held by as many lanes.
-    /// - [`HalvesByParity`](AccumulatorAsA::HalvesByParity) only where the target's element
-    ///   positions of a `16 × 16 × 16` contraction place every lane's cells as it says.
+    /// - [`HalvesByParity`](AccumulatorAsA::HalvesByParity) where they lie along the same layout
+    ///   but are copied across a different count of lanes, and the target's element positions
+    ///   place every lane's cells as that variant says.
+    /// - `None` otherwise: where the layouts differ, or where the copy counts differ and the
+    ///   target states no positions or places its cells otherwise.
     pub fn accumulator_as_a(&self) -> Option<AccumulatorAsA> {
         if self.register_layout_a != self.register_layout_acc {
             return None;
@@ -235,10 +244,21 @@ mod tests {
         assert_eq!(cdna3.accumulator_as_a(), None);
     }
 
-    /// RDNA3's copy counts alone, its positions laid as the halves do not split them, say
+    /// RDNA3's copy counts over positions the halves do not split by parity, RDNA4's, say
     /// nothing: the positions decide.
     #[test]
     fn copy_counts_alone_make_no_a_across_the_halves() {
+        let rdna4_positions = MmaProperties {
+            register_copy_count_a: 2,
+            ..AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties()
+        };
+
+        assert_eq!(rdna4_positions.accumulator_as_a(), None);
+    }
+
+    /// Copy counts that differ where the target states no positions say nothing either.
+    #[test]
+    fn copy_counts_without_positions_make_no_a_across_the_halves() {
         let unstated = MmaProperties {
             register_copy_count_a: 2,
             ..MmaProperties::default()
