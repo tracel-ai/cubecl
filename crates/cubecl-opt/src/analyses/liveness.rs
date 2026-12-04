@@ -87,8 +87,9 @@ pub mod shared {
         /// Map of all shared memories by their ID. Populated during the first pass with all
         /// accessed shared memories.
         pub shared_memories: HashMap<Value, MemoryResource>,
-        /// Allocations keyed by shared memory ID, in declaration order so lowering assigns
-        /// reproducible names to the slices it creates.
+        /// Map of allocations for each shared memory by its ID. Populated after the analysis, and
+        /// should contain all memories from `shared_memories`.
+        /// Iteration follows declaration order so lowering assigns stable names to the slices.
         pub allocations: IMap<Value, SmemAllocation>,
     }
 
