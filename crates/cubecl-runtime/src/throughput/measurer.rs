@@ -1,5 +1,7 @@
 use super::{CachedThroughput, ThroughputCache, ThroughputError, ThroughputKey, ThroughputValue};
 use crate::client::Client;
+use crate::config::CubeClRuntimeConfig;
+use cubecl_environment::config::RuntimeConfig;
 
 /// Measures the peak throughput of a client's device, once per key and device.
 pub struct ThroughputMeasurer<'a> {
@@ -22,6 +24,9 @@ impl<'a> ThroughputMeasurer<'a> {
 
         if let Some(value) = throughputs.cached(key) {
             return Ok(value);
+        }
+        if CubeClRuntimeConfig::get().throughput.disable_probes {
+            return Err(ThroughputError::Disabled);
         }
 
         // Kernels queued for compilation compile now, together, rather than in the probe's
