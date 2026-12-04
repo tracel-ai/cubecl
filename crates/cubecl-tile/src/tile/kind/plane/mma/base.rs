@@ -1184,17 +1184,9 @@ fn load_operand<T: Numeric, N: Size>(
     if comptime!(steps > 1 || one_deep_run) {
         load_deep(src, fragment, ident, spec, load)
     } else {
-        // The sum takes the part of packed codes' scales lane runs and steps leave it; read one
-        // fragment at a time, every level would apply twice.
-        let kept = super::lane_runs::kept_levels(src);
-        let levels = src.factor_levels();
-        comptime!(assert!(
-            kept == levels,
-            "MmaData::load: packed codes whose sum takes their coarser scales should load in \
-             lane runs or steps"
-        ));
+        // One fragment at a time, under the scales the decode keeps of the sum's split.
         load_fragment(
-            src,
+            &src.kept_by_decode(),
             fragment,
             def,
             comptime!(FragmentWindow {

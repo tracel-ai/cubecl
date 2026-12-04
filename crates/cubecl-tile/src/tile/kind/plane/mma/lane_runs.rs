@@ -249,7 +249,7 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// the target's [`LaneMap`]; its window runs along `k`; and it is plain, or `e2m1` codes under
 /// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
 /// of two, a unit's run of them whole words and whole loads. Every coarser level is one value over
-/// the operand, which the sum takes ([`SumShare::Opened`]).
+/// the operand, which the sum opened over it takes ([`ScaleSplit`]).
 #[cube]
 pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
@@ -320,23 +320,22 @@ pub fn lane_runs_decline<T: Numeric>(
 }
 
 /// The decoder of `src`'s codes as lane runs and steps decode them into fragments: under the
-/// split the sum they feed decided ([`Tile::read_following_sum`]), every scale kept where none.
+/// split the sum they feed decided ([`Tile::read_following_sum`]).
 #[cube]
-pub(crate) fn fragment_decoder(src: &Tile) -> Decoder {
-    intrinsic!(|scope| {
-        let split = src.carried_scales().decode_split().unwrap_or_default();
-        Decoder::of(src, scope, DecodeSite::Fragment, split)
-    })
+pub fn fragment_decoder(src: &Tile) -> Decoder {
+    intrinsic!(|scope| Decoder::of(
+        scope,
+        src.clone().__expand_packing_method(scope),
+        DecodeSite::Fragment,
+        src.carried_scales().decode_split(),
+    ))
 }
 
 /// The levels of `src`'s scales lane runs and steps multiply in: every level but those the sum
 /// takes.
 #[cube]
-pub(crate) fn kept_levels(src: &Tile) -> comptime_type!(usize) {
-    intrinsic!(|_| {
-        let taken = src.carried_scales().decode_split().unwrap_or_default().sum;
-        src.carried_scales().depth() - taken.outer_levels
-    })
+pub fn kept_levels(src: &Tile) -> comptime_type!(usize) {
+    intrinsic!(|_| src.carried_scales().decoded_depth())
 }
 
 /// Values one load of `src` reads where it holds packed codes, whose run reads whole loads; `1` for

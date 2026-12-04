@@ -57,7 +57,7 @@ fn staged_operand(
     #[comptime] refill: Refill,
 ) -> Tile {
     match refill {
-        Refill::EveryRegion | Refill::Once => stage_one(operand, spec).feeding_sum(operand),
+        Refill::EveryRegion | Refill::Once => stage_one(operand, spec),
         Refill::Shared => first.clone(),
         Refill::InPlace => operand.clone(),
     }

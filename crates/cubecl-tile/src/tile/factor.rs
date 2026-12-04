@@ -30,12 +30,13 @@ pub struct FactorExpand {
     /// The element a stage holds the values in once its fill decodes them under these scales,
     /// where the reader stated it ([`Tile::decoded_into`](crate::Tile::decoded_into)).
     decoded_into: Option<ElemType>,
-    /// The split a decode of these values follows ([`ScaleSplit`]): a stage's fill's, or a
-    /// contraction's read of codes, as the sum they feed decided it.
-    split: Option<ScaleSplit>,
-    /// The splits a sum opened over its operands decided, its `lhs`'s then its `rhs`'s; `None`
-    /// for a sum that takes none ([`Tile::with_operand_scales`](crate::Tile::with_operand_scales)).
-    taken: Option<(ScaleSplit, ScaleSplit)>,
+    /// The split a decode of these values follows ([`ScaleSplit`]): a contraction's read of
+    /// codes, or the fragments it loaded ahead, as the sum they feed decided it; every scale kept
+    /// by default.
+    split: ScaleSplit,
+    /// The splits a sum opened over its operands decided, its `lhs`'s then its `rhs`'s; none
+    /// taken by default ([`Tile::with_operand_scales`](crate::Tile::with_operand_scales)).
+    taken: (ScaleSplit, ScaleSplit),
 }
 
 #[cube]
@@ -242,31 +243,57 @@ impl FactorExpand {
 
     /// This factor, its values decoded as `split` says.
     pub fn following(self, split: ScaleSplit) -> Self {
-        FactorExpand {
-            split: Some(split),
-            ..self
-        }
+        FactorExpand { split, ..self }
     }
 
     /// The split a decode of these values follows ([`following`](Self::following)).
-    pub fn decode_split(&self) -> Option<ScaleSplit> {
+    pub fn decode_split(&self) -> ScaleSplit {
         self.split
     }
 
     /// This factor, a sum's that decided `lhs` and `rhs` for its operands' decodes.
     pub fn taking(self, lhs: ScaleSplit, rhs: ScaleSplit) -> Self {
         FactorExpand {
-            taken: Some((lhs, rhs)),
+            taken: (lhs, rhs),
             ..self
         }
     }
 
     /// The split a sum decided for its operand on `side` ([`taking`](Self::taking)).
-    pub fn taken_on(&self, side: Side) -> Option<ScaleSplit> {
-        self.taken.map(|(lhs, rhs)| match side {
-            Side::Lhs => lhs,
-            Side::Rhs => rhs,
-        })
+    pub fn taken_on(&self, side: Side) -> ScaleSplit {
+        match side {
+            Side::Lhs => self.taken.0,
+            Side::Rhs => self.taken.1,
+        }
+    }
+
+    /// How many scales a decode of these values multiplies in: every level but those the sum
+    /// takes under the split it follows.
+    pub fn decoded_depth(&self) -> usize {
+        self.depth()
+            .checked_sub(self.split.sum.outer_level_count)
+            .expect("Factor: a split should leave the sum no more levels than the values carry")
+    }
+
+    /// The scales a decode of these values multiplies in under the split it follows, each read
+    /// alone, for a reader that knows no split: every level the sum does not take, and the power
+    /// of two of the codes' lift the sum takes divided back out.
+    pub fn kept_by_decode(&self, scope: &Scope) -> FactorExpand {
+        if self.split == ScaleSplit::default() {
+            return self.clone();
+        }
+        let lift_log2 = self.split.sum.lift_log2;
+        let lift = (lift_log2 != 0)
+            .then(|| Procedural::__expand_constant_tile::<f32>(scope, 2f64.powi(-lift_log2)));
+        FactorExpand {
+            scales: self
+                .alone()
+                .take(self.decoded_depth())
+                .chain(lift)
+                .collect(),
+            split: ScaleSplit::default(),
+            ..self.clone()
+        }
     }
 
     /// Each scale a value is read under, the innermost first, as a [`ScaleSplit`] reads it.
@@ -280,8 +307,8 @@ impl FactorExpand {
     }
 
     /// Every level outside the innermost, each read alone, the innermost first.
-    pub fn coarser(&self) -> Vec<TileExpand> {
-        self.each_alone().into_iter().skip(1).collect()
+    pub fn coarser(&self) -> impl Iterator<Item = TileExpand> + '_ {
+        self.alone().skip(1)
     }
 
     /// This factor, its scales kept beside the values by a stage.
@@ -294,9 +321,7 @@ impl FactorExpand {
 
     /// Every scale tile, the innermost first, under no scale of its own.
     pub fn each_alone(&self) -> Vec<TileExpand> {
-        self.leaves()
-            .map(|scale| scale.with_factor(FactorExpand::default()))
-            .collect()
+        self.alone().collect()
     }
 
     /// The innermost scale tile, under no scale of its own.
@@ -372,8 +397,11 @@ impl FactorExpand {
             ..spec.clone()
         };
         let staged = stage_one::expand(scope, &self.beside(), spec);
+        let coarser = self
+            .coarser()
+            .map(|scale| refuse_varying_coarser(scope, scale));
         FactorExpand {
-            scales: core::iter::once(staged).chain(self.coarser()).collect(),
+            scales: core::iter::once(staged).chain(coarser).collect(),
             ..self.clone()
         }
     }
@@ -412,6 +440,12 @@ impl FactorExpand {
     /// `at_step`.
     fn windowed(&self, scope: &Scope, step: &StepExpand) -> FactorExpand {
         self.mapped(|scale| scale.clone().__expand_at_step_method(scope, step))
+    }
+
+    /// Each scale tile read for a value ([`leaves`](Self::leaves)), under no scale of its own.
+    fn alone(&self) -> impl Iterator<Item = TileExpand> + '_ {
+        self.leaves()
+            .map(|scale| scale.with_factor(FactorExpand::default()))
     }
 
     /// The scale tiles read for a value, each read alone: every scale before the ones it is
@@ -644,6 +678,17 @@ fn block_scale_dtype(scope: &Scope, scale: &TileExpand) -> Option<ScaleDtype> {
         Fp8Format::UE8M0 => Some(ScaleDtype::UE8M0),
         _ => None,
     }
+}
+
+/// `scale`, a level outside the innermost of values a stage keeps beside their scales, refused
+/// where it varies along a dimension: unstaged, it would be read at the stage's coordinates.
+fn refuse_varying_coarser(scope: &Scope, scale: TileExpand) -> TileExpand {
+    assert!(
+        !addresses_any(scope, &scale),
+        "Factor: a level outside the block scales a stage keeps beside the values should be one \
+         value over the operand; take it out for the sum (`Tile::factor`)"
+    );
+    scale
 }
 
 /// Whether `scale` varies along any dimension it spans.

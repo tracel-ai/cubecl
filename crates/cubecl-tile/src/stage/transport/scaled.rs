@@ -11,14 +11,15 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::*;
 
-/// Where the lines of a decoded load land: the `load` it reads over `space`, and the window over
-/// `dst` they are written into, in `lands`.
+/// Where the lines of a decoded load land: the `load` it reads over `space`, its values stored
+/// as `stored_as`, and the window over `dst` they are written into, in `lands`.
 #[derive(Clone, Debug)]
 struct DecodedLanding {
     pub load: VectorTile,
     pub space: Space,
     pub dst: Space,
     pub lands: VectorTile,
+    pub stored_as: Packing,
 }
 
 #[cube]
@@ -92,13 +93,11 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
-    let decoder = fill_decoder(&*this, src);
     let mut out = this.nd_mut::<O, VW>();
     // The loads dealt to the units that fill, as a straight fill's lines are.
     for load in Walk::copy(&fill, comptime!(loads).runtime()) {
         decode_load_into::<S, O, I, WP, VW>(
             src,
-            &decoder,
             &stored,
             &mut out,
             load.coord(COPIED_LINE_DIMENSION) as u32,
@@ -113,7 +112,6 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
 #[cube]
 fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     this: &Tile,
-    decoder: &Decoder,
     stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
     out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
     line: u32,
@@ -142,14 +140,15 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         space: space.clone(),
         dst: dst.clone(),
         lands: lands.clone(),
+        stored_as,
     });
     #[unroll]
     for s in 0..scales {
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
         let decode = ScaledDecode::under::<O>(
-            kept_scale_at(this, decoder, &first, space.clone()),
+            this.carried_scales()
+                .at_coords(&first, space.clone(), comptime!(Guard::Checked)),
             through_products,
-            decoder,
         );
         decode.write_lines::<S, O, I, WP, VW>(
             held,
@@ -175,33 +174,6 @@ fn scales_per_load(this: &Tile, #[comptime] lands: VectorTile) -> comptime_type!
     } else {
         load.values() / lands.values()
     })
-}
-
-/// The decoder a fill of this stage from `src` decodes with: as the stage's mark says
-/// ([`Tile::feeding_sum`]), every scale kept where it has none.
-#[cube]
-fn fill_decoder(this: &Tile, src: &Tile) -> Decoder {
-    intrinsic!(|scope| {
-        let split = this.carried_scales().decode_split().unwrap_or_default();
-        Decoder::of(src, scope, DecodeSite::Stage, split)
-    })
-}
-
-/// The scale `decoder` multiplies the value at `at` of this source over `space` by: every level,
-/// or the innermost alone where the sum takes the rest.
-#[cube]
-fn kept_scale_at(
-    this: &Tile,
-    decoder: &Decoder,
-    at: &Coords<u32>,
-    #[comptime] space: Space,
-) -> f32 {
-    let guard = comptime!(Guard::Checked);
-    if decoder.leaves_outer_levels() {
-        this.innermost_factor().at_coords(at, space.clone(), guard)
-    } else {
-        this.carried_scales().at_coords(at, space.clone(), guard)
-    }
 }
 
 /// What a load's decode reads at compile time.
@@ -257,16 +229,11 @@ struct ScaledDecode {
     pub products_high: u32,
     #[cube(comptime)]
     pub through_products: bool,
-    pub decoder: Decoder,
 }
 
 #[cube]
 impl ScaledDecode {
-    fn under<O: Numeric>(
-        scale: f32,
-        #[comptime] through_products: bool,
-        decoder: &Decoder,
-    ) -> ScaledDecode {
+    fn under<O: Numeric>(scale: f32, #[comptime] through_products: bool) -> ScaledDecode {
         let (products_low, products_high) = if through_products {
             e2m1_products_scaled_by::<O>(scale)
         } else {
@@ -277,7 +244,6 @@ impl ScaledDecode {
             products_low,
             products_high,
             through_products,
-            decoder: *decoder,
         }
     }
 
@@ -305,7 +271,7 @@ impl ScaledDecode {
             );
             out.write(
                 landed.lands.index(&to, &landed.dst),
-                self.line::<S, O, I, WP, VW>(held, offset, mem),
+                self.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as),
             );
         }
     }
@@ -316,11 +282,12 @@ impl ScaledDecode {
         held: Vector<I, WP>,
         #[comptime] offset: usize,
         mem: &Memory,
+        #[comptime] stored_as: Packing,
     ) -> Vector<O, VW> {
         if comptime!(self.through_products) {
             self.looked_up::<O, I, WP, VW>(held, offset)
         } else {
-            decode_line::<S, O, I, WP, VW>(held, offset, mem, &self.decoder, self.scale)
+            decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
         }
     }
 
@@ -522,13 +489,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     // Every scale outside the block scales, one value a region, as `Factor::at_coords`
     // multiplies them in after the innermost.
     let inner = src.carried_scales().innermost_scale();
-    let decoder = fill_decoder(&*this, src);
-    // Where the sum takes them, the coarser levels are no part of the fill's scale.
-    let coarse = if decoder.leaves_outer_levels() {
-        1f32.runtime()
-    } else {
-        src.carried_scales().coarse()
-    };
+    let coarse = src.carried_scales().coarse();
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::store_decoded: a decoding fill fetched into registers should have a known share"
@@ -553,6 +514,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         space: space.clone(),
         dst: dst.clone(),
         lands: lands.clone(),
+        stored_as,
     });
     #[unroll]
     for t in 0..turns {
@@ -565,7 +527,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
                 &lines,
                 coarse,
                 through_products,
-                &decoder,
                 mem,
                 t,
                 &landed,
@@ -587,7 +548,6 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     lines: &Walk,
     coarse: f32,
     #[comptime] through_products: bool,
-    decoder: &Decoder,
     mem: &Memory,
     #[comptime] t: usize,
     #[comptime] landed: &DecodedLanding,
@@ -605,7 +565,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &landed.space,
         );
         let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
-        let decode = ScaledDecode::under::<O>(block * coarse, through_products, decoder);
+        let decode = ScaledDecode::under::<O>(block * coarse, through_products);
         decode.write_lines::<S, O, I, WP, VW>(
             held,
             out,
@@ -693,22 +653,18 @@ pub fn check_scaled_copy(
 }
 
 /// The `VW` values of `held` from `offset` on, each looked up in its table where it has one, under
-/// `scale`, as `decoder` decodes them for a stage: straight into `O` where it is narrow, which
-/// no table is.
+/// `scale`, as a stage takes them ([`DecodeSite::Stage`]).
 #[cube]
 fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     held: Vector<I, WP>,
     #[comptime] offset: usize,
     mem: &Memory,
-    decoder: &Decoder,
+    #[comptime] stored_as: Packing,
     scale: f32,
 ) -> Vector<O, VW> {
-    if decoder.narrow() {
-        decoder.scaled::<O, O, VW>(decoder.decode::<O, I, WP, VW>(held, offset), scale)
-    } else {
-        let values = decoder.decode::<S, I, WP, VW>(held, offset);
-        decoder.scaled::<S, O, VW>(mem.codebook().entries(values), scale)
-    }
+    let decoder = Decoder::new(stored_as, comptime!(DecodeSite::Stage));
+    let values = decoder.decode::<S, I, WP, VW>(held, offset);
+    decoder.scaled::<S, O, VW>(mem.codebook().entries(values), scale)
 }
 
 /// `e2m1` codes a packed word holds.

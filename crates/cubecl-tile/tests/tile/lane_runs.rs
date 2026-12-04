@@ -75,8 +75,9 @@ enum Outer {
     /// The kernel: it takes them out of `b` (`Tile::factor`) and multiplies the drained sum by
     /// them, so the fragments read `b` under its block scales alone.
     Factored,
-    /// The accumulator: opened over `b` with every level, it takes the levels its lane runs or
-    /// steps leave it, with the part of the codes' lift their decode leaves.
+    /// The accumulator: opened over `b` with every level, its codes decoded as each fragment
+    /// loads them (`Tile::scales_kept_beside`), it takes the levels their decode leaves it, with
+    /// the part of the codes' lift the decode leaves.
     LeftToSum,
 }
 
@@ -116,7 +117,7 @@ fn lane_run_matmul(
     let (b_inner, b_global) = b_whole.factor();
     let b = match outer {
         Outer::Factored => b_inner,
-        Outer::LeftToSum => b_whole,
+        Outer::LeftToSum => b_whole.scales_kept_beside(),
     };
     // `b` decodes as its fragments load, so the accumulator picks the manual mma, which decodes in
     // its registers.
@@ -1007,6 +1008,30 @@ fn a_per_tensor_scale_left_on_a_staged_nvfp4_weight_scales_the_sum_of_its_steps(
         .columns(2)
         .staged(Staged::Both)
         .global_left_to_sum(3.5)
+        .check();
+}
+
+/// **A per-tensor scale left to the sum holds however the weight's fragments load.** Loaded
+/// ahead of each instruction out of a stage, and read a word at a time, the decode and the sum
+/// split the scales as the sum's opening decided.
+#[test]
+fn a_per_tensor_scale_left_to_the_sum_holds_however_the_fragments_load() {
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .fragments(FragmentLoads::Ahead { steps_ahead: 0 })
+        .global_left_to_sum(0.37)
+        .check();
+    Nvfp4::new(WINDOW)
+        .width_a(4)
+        .words(1)
+        .global_left_to_sum(3.5)
+        .check();
+    Nvfp4::new(2 * WINDOW)
+        .width_a(1)
+        .words(1)
+        .global_left_to_sum(0.37)
         .check();
 }
 

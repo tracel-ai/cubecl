@@ -2,6 +2,7 @@
 
 use cubecl::prelude::*;
 
+use crate::ops::matmul::base::decodes_codes_as_loaded;
 use crate::ops::matmul::instruction::FragmentSource;
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
 use crate::*;
@@ -309,138 +310,98 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
     })
 }
 
-/// [`Tile::feeding_sum`].
-#[cube]
-pub fn feeding_sum(this: &Tile, operand: &Tile) -> Tile {
-    intrinsic!(|scope| {
-        let mut stage = this.clone();
-        let packing = this.clone().__expand_packing_method(scope);
-        if operand.__expand_decodes_into_method(scope, packing) {
-            let into = Some(this.element());
-            let split = Decoder::split_of(operand, scope, into, SumShare::Opened);
-            let following = stage.carried_scales().clone().following(split);
-            *stage.carried_scales_mut() = following;
-        }
-        stage
-    })
-}
-
 /// [`Tile::with_operand_scales`].
 #[cube]
-pub fn with_operand_scales(
-    sum: &Tile,
-    lhs: &Tile,
-    rhs: &Tile,
-    #[comptime] decodes_as_loaded: bool,
-) -> Tile {
+pub fn with_operand_scales(sum: &Tile, lhs: &Tile, rhs: &Tile) -> Tile {
     intrinsic!(|scope| {
-        let mut out = sum.clone();
-        let lhs_split = opened_split(lhs, scope, rhs, decodes_as_loaded);
-        let rhs_split = opened_split(rhs, scope, lhs, decodes_as_loaded);
-        for (operand, split) in [(lhs, lhs_split), (rhs, rhs_split)] {
-            if split.sum.outer_levels > 0 {
-                for scale in operand.carried_scales().coarser() {
-                    out = mul::expand(scope, &out, &scale);
-                }
-            }
-        }
+        let lhs_split = opened_split(scope, sum, lhs, rhs);
+        let rhs_split = opened_split(scope, sum, rhs, lhs);
         let lift_log2 = lhs_split.sum.and(rhs_split.sum).lift_log2;
-        if lift_log2 != 0 {
-            let lift = Procedural::__expand_power_of_two_tile(scope, lift_log2);
-            out = mul::expand(scope, &out, &lift);
-        }
-        let taking = match Side::of(&lhs.placement().space, &sum.placement().space) {
-            Side::Lhs => out.carried_scales().clone().taking(lhs_split, rhs_split),
-            Side::Rhs => out.carried_scales().clone().taking(rhs_split, lhs_split),
+        let levels =
+            [(lhs, lhs_split), (rhs, rhs_split)]
+                .into_iter()
+                .flat_map(|(operand, split)| {
+                    operand
+                        .carried_scales()
+                        .coarser()
+                        .take(split.sum.outer_level_count)
+                });
+        let lift = (lift_log2 != 0)
+            .then(|| Procedural::__expand_constant_tile::<f32>(scope, 2f64.powi(lift_log2)));
+        let out = levels
+            .chain(lift)
+            .fold(sum.clone(), |out, scale| mul::expand(scope, &out, &scale));
+        let (own, other) = match Side::of(&lhs.placement().space, &sum.placement().space) {
+            Side::Lhs => (lhs_split, rhs_split),
+            Side::Rhs => (rhs_split, lhs_split),
         };
-        *out.carried_scales_mut() = taking;
-        out
+        out.with_factor(out.carried_scales().clone().taking(own, other))
     })
 }
 
-/// The split a sum opened over `operand` and `other` decides for `operand`'s decode: lane runs
-/// or steps decoding packed codes as they load (`decodes_as_loaded`), or a fill decoding packed
-/// values into a stage of `other`'s element. Every scale kept for plain values, codes a
-/// block-scaled instruction reads as stored, or a product held in fragments.
+/// The Scale Split of `operand` that `sum`, opened over it and `other`, decides once: a split
+/// whose sum takes its share only where the sum's contraction and the operand's fragment loads
+/// both decode its codes as they load them ([`FragmentSource::decodes_as_loaded`]), landing at
+/// the element the contraction decodes them at. Every other operand keeps every scale.
 fn opened_split(
-    operand: &TileExpand,
     scope: &Scope,
+    sum: &TileExpand,
+    operand: &TileExpand,
     other: &TileExpand,
-    decodes_as_loaded: bool,
 ) -> ScaleSplit {
     let source = fragment_source::expand(scope, operand);
-    let against = fragment_source::expand(scope, other);
-    let packed = matches!(
+    let takes = decodes_codes_as_loaded::expand(scope, sum) && source.decodes_as_loaded();
+    ScaleSplit::of(
         operand.clone().__expand_packing_method(scope),
-        Packing::Packed { .. }
-    );
-    let share = match source {
-        _ if !packed => SumShare::Nothing,
-        FragmentSource::Codes { .. } | FragmentSource::StoredCodes(_) if decodes_as_loaded => {
-            SumShare::Opened
-        }
-        FragmentSource::Decoded | FragmentSource::Values(_) => SumShare::Opened,
-        _ => SumShare::Nothing,
-    };
-    Decoder::split_of(operand, scope, source.element(against), share)
+        &operand.carried_scales().scale_levels(scope),
+        source.element(fragment_source::expand(scope, other)),
+        takes.then(|| sum.element()),
+        DecodeFacts::of_scope(scope),
+    )
 }
 
 /// [`Tile::read_following_sum`].
 #[cube]
-pub fn read_following_sum(
-    this: &Tile,
-    operand: &Tile,
-    #[comptime] decodes_as_loaded: bool,
-) -> Tile {
+pub fn read_following_sum(this: &Tile, operand: &Tile) -> Tile {
     intrinsic!(|scope| {
         let side = Side::of(&operand.placement().space, &this.placement().space);
         let taken = this.carried_scales().taken_on(side);
-        let marked = operand.carried_scales().decode_split();
-        let packed = matches!(
-            operand.clone().__expand_packing_method(scope),
-            Packing::Packed { .. }
-        );
-        let source = fragment_source::expand(scope, operand);
-        // Packed values the contraction reads where they lie, whose fragments decode them.
-        let codes = matches!(
-            source,
-            FragmentSource::Codes { .. } | FragmentSource::StoredCodes(_) | FragmentSource::Decoded
-        );
-        // Lane runs and steps decode the codes as the sum decided, and so did the loads of
-        // fragments handed over loaded (`Tile::factor_fragments`); a stage's fill as its mark
-        // says; any other read keeps every scale.
-        let follows = marked.is_none() && packed && codes && decodes_as_loaded;
-        let loaded = matches!(source, FragmentSource::Fragments { .. });
-        let owed = match (marked, follows || loaded) {
-            (Some(split), _) => split.sum,
-            (None, true) => taken.unwrap_or_default().sum,
-            (None, false) => SumPart::default(),
+        // Codes this contraction decodes as it loads them follow the sum; fragments loaded ahead
+        // were loaded under the split they carry; any other read keeps every scale.
+        let read = match fragment_source::expand(scope, operand).decodes_as_loaded() {
+            true => taken,
+            false => operand.carried_scales().decode_split(),
         };
-        check_sum_takes_owed_scales(taken.map(|split| split.sum), owed);
-        match follows {
-            true => operand.with_factor(
-                operand
-                    .carried_scales()
-                    .clone()
-                    .following(taken.unwrap_or_default()),
-            ),
-            false => operand.clone(),
-        }
+        refuse_disagreeing_split(taken, read);
+        operand.with_factor(operand.carried_scales().clone().following(read))
     })
 }
 
-/// Refuses a read that leaves the sum `owed` of its operand's scales into a sum that takes
-/// `taken` of them (`None` for one that takes none): a scale either would drop, or would apply
-/// twice.
-pub(crate) fn check_sum_takes_owed_scales(taken: Option<SumPart>, owed: SumPart) {
+/// Refuses a read that decodes its operand under `read` into a sum that decided `taken` for it:
+/// a scale would drop, or apply twice.
+fn refuse_disagreeing_split(taken: ScaleSplit, read: ScaleSplit) {
     assert!(
-        taken.unwrap_or_default() == owed,
-        "Tile::mma: the sum should take exactly the scales its operands' reads leave it: one \
-         leaves {owed:?} (levels outside the block scales, and a power of two of the codes' lift), \
-         and the sum takes {taken:?}. Open the sum with `accumulator` or `rescaled_accumulator` \
-         over the operands it contracts, stage a decoded operand with both of a contraction's, or \
-         take its outer scales out for the sum (`Tile::factor`)"
+        taken == read,
+        "Tile::mma: an operand should be read under the split the sum opened over it decided: \
+         the sum decided {taken:?}, and the read decodes under {read:?}. Open the sum over the \
+         operands it contracts, and hand it fragments loaded for it (`factor_fragments`)"
     );
+}
+
+/// [`Tile::decoded_as`].
+#[cube]
+pub fn decoded_as(this: &Tile, read: &Tile) -> Tile {
+    intrinsic!(|_| this.with_factor(
+        this.carried_scales()
+            .clone()
+            .following(read.carried_scales().decode_split())
+    ))
+}
+
+/// [`Tile::kept_by_decode`].
+#[cube]
+pub fn kept_by_decode(this: &Tile) -> Tile {
+    intrinsic!(|scope| this.with_factor(this.carried_scales().kept_by_decode(scope)))
 }
 
 /// [`Tile::fill_scales_from`].
@@ -791,30 +752,107 @@ fn packed_value_in_line<S: Numeric>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scope::test_scope;
+    use cubecl::ir::Scope;
 
-    const OWED: SumPart = SumPart {
-        outer_levels: 1,
-        lift_log2: 7,
+    const TAKEN: ScaleSplit = ScaleSplit {
+        narrow_lift_log2: Some(7),
+        sum: SumPart {
+            outer_level_count: 1,
+            lift_log2: 7,
+        },
     };
 
-    /// A sum opened taking its operands' scales takes what their reads leave it.
+    /// A sum that took nothing refuses a read that leaves a scale, which would drop it.
     #[test]
-    fn a_sum_taking_what_its_operands_leave_contracts_them() {
-        check_sum_takes_owed_scales(Some(OWED), OWED);
-        check_sum_takes_owed_scales(None, SumPart::default());
+    #[should_panic(expected = "should be read under the split the sum opened over it decided")]
+    fn a_sum_taking_nothing_refuses_a_read_that_leaves_a_scale() {
+        refuse_disagreeing_split(ScaleSplit::default(), TAKEN);
     }
 
-    /// A sum taking none, a stage's or one in memory, refuses an operand that leaves it a scale.
-    #[test]
-    #[should_panic(expected = "the sum should take exactly the scales")]
-    fn a_sum_taking_none_refuses_an_owing_operand() {
-        check_sum_takes_owed_scales(None, OWED);
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+    const K: Dimension = Dimension(2);
+
+    fn shared(scope: &Scope, space: &[(Dimension, usize)]) -> TileExpand {
+        Tile::__expand_shared::<f32>(scope, Space::new(space), StageStorage::STRIDED)
     }
 
-    /// A sum that took a scale refuses a read that keeps it, which would apply it twice.
+    /// A `4 × 8` sum over `M × N` that decided `TAKEN` for its `lhs` over `M × K`.
+    fn sum_taking(scope: &Scope) -> TileExpand {
+        let sum = shared(scope, &[(M, 4), (N, 8)]);
+        sum.with_factor(
+            sum.carried_scales()
+                .clone()
+                .taking(TAKEN, ScaleSplit::default()),
+        )
+    }
+
+    /// `e2m1` codes over `M × K`, under block scales and one value over the operand.
+    fn nvfp4_codes(scope: &Scope) -> TileExpand {
+        let codes = shared(scope, &[(M, 4), (K, 16)]).__expand_served_as_method(
+            scope,
+            Packing::Packed {
+                field: Field::Placed {
+                    value: cubecl::quant::scheme::QuantValue::E2M1,
+                    lifted: true,
+                },
+            },
+        );
+        let blocks = shared(scope, &[(M, 4), (K, 16)]);
+        let global = Procedural::__expand_constant_tile::<f32>(scope, 0.5);
+        codes
+            .__expand_mul_method(scope, &blocks)
+            .__expand_mul_method(scope, &global)
+    }
+
+    /// Codes decoded as they load follow the split the sum decided, read where they lie or out
+    /// of a stage that keeps their scales beside them alike.
     #[test]
-    #[should_panic(expected = "the sum should take exactly the scales")]
-    fn a_sum_taking_a_scale_refuses_a_read_that_keeps_it() {
-        check_sum_takes_owed_scales(Some(OWED), SumPart::default());
+    fn a_direct_read_and_a_stage_of_codes_follow_one_split() {
+        let scope = test_scope();
+        let sum = sum_taking(&scope);
+        let codes = nvfp4_codes(&scope).__expand_scales_kept_beside_method(&scope);
+        let stage = shared(&scope, &[(M, 4), (K, 16)])
+            .__expand_served_as_method(&scope, codes.clone().__expand_packing_method(&scope))
+            .with_factor(codes.carried_scales().clone());
+
+        let direct = read_following_sum::expand(&scope, &sum, &codes);
+        let staged = read_following_sum::expand(&scope, &sum, &stage);
+
+        assert_eq!(direct.carried_scales().decode_split(), TAKEN);
+        assert_eq!(staged.carried_scales().decode_split(), TAKEN);
+    }
+
+    /// Values a fill decoded keep every scale, so a sum that took some refuses them: the scale
+    /// would apply twice.
+    #[test]
+    #[should_panic(expected = "should be read under the split the sum opened over it decided")]
+    fn a_sum_that_took_scales_refuses_a_decoded_read() {
+        let scope = test_scope();
+        let decoded = shared(&scope, &[(M, 4), (K, 16)]);
+        read_following_sum::expand(&scope, &sum_taking(&scope), &decoded);
+    }
+
+    /// Read one fragment at a time, codes the sum took the outer level and `2^7` of keep their
+    /// block scales and `2^-7`, which the drain's `2^7` takes back.
+    #[test]
+    fn a_one_fragment_read_keeps_the_block_scales_and_divides_the_taken_lift_out() {
+        let scope = test_scope();
+        let codes = nvfp4_codes(&scope).__expand_scales_kept_beside_method(&scope);
+        let read = read_following_sum::expand(&scope, &sum_taking(&scope), &codes);
+
+        let kept = read.carried_scales().kept_by_decode(&scope);
+
+        assert_eq!(kept.depth(), 2);
+        assert_eq!(kept.decode_split(), ScaleSplit::default());
+    }
+
+    /// Read one fragment at a time, codes whose sum took nothing keep every level.
+    #[test]
+    fn a_one_fragment_read_under_no_split_keeps_every_level() {
+        let scope = test_scope();
+        let kept = nvfp4_codes(&scope).carried_scales().kept_by_decode(&scope);
+        assert_eq!(kept.depth(), 2);
     }
 }
