@@ -1554,6 +1554,37 @@ impl Tile {
         scales::with_scales_staged(self, operand, spec)
     }
 
+    /// This stage of one of a contraction's operands, marked with what its fill leaves the sum
+    /// where it decodes `operand` ([`ScaleSplit`]): the fill multiplies in the rest.
+    pub(crate) fn feeding_sum(&self, operand: &Tile) -> Tile {
+        scales::feeding_sum(self, operand)
+    }
+
+    /// This sum, opened over `lhs · rhs`, carrying what their reads leave it of their scales:
+    /// every level outside their block scales and the part of their codes' lift a decode leaves
+    /// ([`ScaleSplit`]), for a contraction that decodes its codes as it loads them where
+    /// `decodes_as_loaded`. The drain applies them once a cell.
+    pub(crate) fn with_operand_scales(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] decodes_as_loaded: bool,
+    ) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs, decodes_as_loaded)
+    }
+
+    /// `operand` as a contraction into this sum reads it: its codes marked with the split the
+    /// sum decided for them, where lane runs or steps decode them as they load
+    /// (`decodes_as_loaded`). Refuses, as the kernel expands, a read that leaves the sum other
+    /// than what it takes of the operand's scales: a scale would drop, or apply twice.
+    pub(crate) fn read_following_sum(
+        &self,
+        operand: &Tile,
+        #[comptime] decodes_as_loaded: bool,
+    ) -> Tile {
+        scales::read_following_sum(self, operand, decodes_as_loaded)
+    }
+
     /// Fill the scales this stage keeps beside its values from `src`'s, under `meeting`; nothing
     /// where it keeps none.
     pub(crate) fn fill_scales_from(&self, src: &Tile, meeting: &Meeting) {

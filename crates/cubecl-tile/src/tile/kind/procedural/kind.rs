@@ -4,6 +4,7 @@ use cubecl_std::tensor::{ViewOperations, ViewOperationsExpand, layout::CoordsDyn
 
 use crate::*;
 
+use super::constant::Constant;
 use super::{ErasedRecipe, FactorReads, Identity, RecipeCoords, Separable, SeparableExpand};
 
 /// Runtime state of a procedural source. `origin` tracks regions selected by `Tile::at`. Its
@@ -388,6 +389,25 @@ impl Procedural {
     #[allow(dead_code)] // Reached through its expand, from [`Tile::factor`].
     pub(crate) fn one_tile() -> Tile {
         Procedural::one::<f32>(comptime!(Space::new(&[]))).tile::<f32>()
+    }
+
+    /// A tile that is `2^exponent` everywhere, along no dimension: the part of a decoded
+    /// operand's lift its sum takes ([`ScaleSplit`]).
+    #[allow(dead_code)] // Reached through its expand, from the opening of a sum.
+    pub(crate) fn power_of_two_tile(#[comptime] exponent: i32) -> Tile {
+        Procedural::constant_tile::<f32>(comptime!(2f64.powi(exponent)))
+    }
+
+    /// A tile that is `value` everywhere, along no dimension, computing at `T`.
+    #[allow(dead_code)] // Reached through its expand, from `power_of_two_tile`.
+    fn constant_tile<T: Float>(#[comptime] value: f64) -> Tile {
+        Procedural::new::<T, Constant<T>>(
+            comptime!(Space::new(&[])),
+            Constant::<T> {
+                value: T::new(value),
+            },
+        )
+        .tile::<T>()
     }
 }
 

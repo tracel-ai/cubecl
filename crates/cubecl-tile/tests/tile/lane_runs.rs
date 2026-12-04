@@ -69,6 +69,17 @@ enum Staged {
     },
 }
 
+/// Who multiplies the sum by the scales `b` carries above its block scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outer {
+    /// The kernel: it takes them out of `b` (`Tile::factor`) and multiplies the drained sum by
+    /// them, so the fragments read `b` under its block scales alone.
+    Factored,
+    /// The accumulator: opened over `b` with every level, it takes the levels its lane runs or
+    /// steps leave it, with the part of the codes' lift their decode leaves.
+    LeftToSum,
+}
+
 /// Which factor the accumulator is opened on first: the one filling the instruction's `A`,
 /// whose free dimension the accumulator's rows lie along. The contraction names the factors `a · b`
 /// either way.
@@ -83,11 +94,10 @@ enum First {
 /// `c = a · b`, a leaf of `WINDOW` along `k` at a time, through the manual-mma instruction the
 /// accumulator picks for an operand decoded as it loads, `b`
 /// dequantized at `decoded` into the fragments it meets. An operand under block scales carries
-/// them; a per-tensor scale above them leaves `b` for the sum (`Tile::factor`). Each operand read
-/// straight, or out of a stage in shared memory as `staged` says, its fragments loaded as
-/// `fragments` says.
+/// them; a per-tensor scale above them is taken out by the kernel or left to the sum as `outer`
+/// says. Each operand read straight, or out of a stage in shared memory as `staged` says, its
+/// fragments loaded as `fragments` says.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn lane_run_matmul(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
@@ -98,10 +108,16 @@ fn lane_run_matmul(
     #[comptime] decoded: ElemType,
     #[comptime] first: First,
     #[comptime] fragments: FragmentLoads,
+    #[comptime] outer: Outer,
 ) {
     let a = a.tile(&space);
     let mut c = c.tile_mut(&space);
-    let (b, b_global) = b.tile(&space).factor();
+    let b_whole = b.tile(&space);
+    let (b_inner, b_global) = b_whole.factor();
+    let b = match outer {
+        Outer::Factored => b_inner,
+        Outer::LeftToSum => b_whole,
+    };
     // `b` decodes as its fragments load, so the accumulator picks the manual mma, which decodes in
     // its registers.
     let acc = match first {
@@ -167,7 +183,10 @@ fn lane_run_matmul(
             });
         }
     }
-    c.dequantize_from(&acc.mul(&b_global));
+    match outer {
+        Outer::Factored => c.dequantize_from(&acc.mul(&b_global)),
+        Outer::LeftToSum => c.dequantize_from(&acc),
+    }
 }
 
 /// The `m × n` of the 16-bit, 16-deep instruction the device lays lane runs out on, as its
@@ -319,6 +338,7 @@ fn check_plain_loaded(
         f16::elem_type_native(),
         first,
         fragments,
+        Outer::Factored,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -365,6 +385,8 @@ struct Nvfp4 {
     staged: Staged,
     /// A per-tensor scale the weight carries above its block scales.
     global: Option<f32>,
+    /// Who multiplies the sum by the per-tensor scale.
+    outer: Outer,
     /// The factor handed over first: the weight first decodes its codes into the instruction's
     /// `A`, and its columns are the fragment's rows.
     first: First,
@@ -387,6 +409,7 @@ impl Nvfp4 {
             columns: 1,
             staged: Staged::Nothing,
             global: None,
+            outer: Outer::Factored,
             first: First::Activation,
             weight_rows: None,
             window: WINDOW,
@@ -428,6 +451,16 @@ impl Nvfp4 {
         }
     }
 
+    /// The per-tensor scale `global`, left to the sum the accumulator opens over the weight
+    /// rather than taken out by the kernel.
+    fn global_left_to_sum(self, global: f32) -> Self {
+        Self {
+            global: Some(global),
+            outer: Outer::LeftToSum,
+            ..self
+        }
+    }
+
     fn weight_first(self) -> Self {
         Self {
             first: First::Weight,
@@ -453,6 +486,7 @@ impl Nvfp4 {
             columns,
             staged,
             global,
+            outer,
             first,
             weight_rows,
             window,
@@ -642,6 +676,7 @@ impl Nvfp4 {
             f16::elem_type_native(),
             first,
             fragments,
+            outer,
         );
         let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
         let decoded = |code: u8| e2m1::from_bits(code).to_f32();
@@ -672,9 +707,10 @@ impl Nvfp4 {
                     Staged::BothKeptTiled { .. } =>
                         ", both out of tiled stages, byte scales kept beside",
                 },
-                match global {
-                    None => "",
-                    Some(_) => ", under a per-tensor scale",
+                match (global, outer) {
+                    (None, _) => "",
+                    (Some(_), Outer::Factored) => ", under a per-tensor scale the kernel takes out",
+                    (Some(_), Outer::LeftToSum) => ", under a per-tensor scale left to the sum",
                 }
             ),
         );
@@ -754,6 +790,7 @@ fn check_plain_split(k: usize, width: usize) {
         f16::elem_type_native(),
         First::Activation,
         FragmentLoads::Whole,
+        Outer::Factored,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -929,6 +966,47 @@ fn a_per_tensor_scale_above_lane_runs_scales_the_sum() {
     Nvfp4::new(WINDOW)
         .staged(Staged::Both)
         .global(0.375)
+        .check();
+}
+
+/// **A per-tensor scale the kernel leaves on the weight is the sum's.** The accumulator opened
+/// over the weight under both levels takes the per-tensor scale, and the part of the codes' lift
+/// their decode leaves, while the lane runs decode the codes under their `e4m3` block scales
+/// alone: read straight, out of a stage that keeps the byte scales beside the codes, and with the
+/// weight handed over first.
+#[test]
+fn a_per_tensor_scale_left_on_an_nvfp4_weight_scales_the_sum_of_its_lane_runs() {
+    Nvfp4::new(2 * WINDOW).global_left_to_sum(0.37).check();
+    Nvfp4::new(WINDOW)
+        .rows(3)
+        .columns(2)
+        .global_left_to_sum(3.5)
+        .check();
+    Nvfp4::new(2 * WINDOW)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .global_left_to_sum(0.37)
+        .check();
+    Nvfp4::new(WINDOW)
+        .weight_first()
+        .global_left_to_sum(3.5)
+        .check();
+}
+
+/// **A per-tensor scale left on a weight staged as it is stored is the sum's.** Out of shared
+/// memory the weight's fragments decode a step at a time under their scale words alone, and the
+/// sum takes the per-tensor scale and the lift the decode leaves.
+#[test]
+fn a_per_tensor_scale_left_on_a_staged_nvfp4_weight_scales_the_sum_of_its_steps() {
+    Nvfp4::new(WINDOW)
+        .staged(Staged::Both)
+        .global_left_to_sum(0.37)
+        .check();
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::Both)
+        .global_left_to_sum(3.5)
         .check();
 }
 

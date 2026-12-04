@@ -253,6 +253,39 @@ impl MinifloatRange {
         }
     }
 
+    /// A block scale dtype's: `ue4m3` reaches `2^-9` through its subnormals, `ue8m0` holds every
+    /// power of two in `2^-127..=2^127`; `None` for a whole float.
+    fn of_scale(dtype: ScaleDtype) -> Option<Self> {
+        match dtype {
+            ScaleDtype::UE4M3 => Some(Self::new(3, -6, 8)),
+            ScaleDtype::UE8M0 => Some(Self::new(0, -127, 127)),
+            ScaleDtype::F32 | ScaleDtype::F16 | ScaleDtype::BF16 => None,
+        }
+    }
+
+    /// This format's values times `2^by`.
+    fn shifted(self, by: i32) -> Self {
+        Self::new(
+            self.mantissa_bits,
+            self.lowest_exponent + by,
+            self.highest_exponent + by,
+        )
+    }
+
+    /// A format holding every product of one of this format's values with one of `other`'s:
+    /// their significands' bits together, from the product of the finest steps up to that of the
+    /// largest values.
+    fn product(self, other: Self) -> Self {
+        let mantissa_bits = self.mantissa_bits + other.mantissa_bits + 1;
+        let finest =
+            self.lowest_exponent - self.mantissa_bits + other.lowest_exponent - other.mantissa_bits;
+        Self::new(
+            mantissa_bits,
+            finest + mantissa_bits,
+            self.highest_exponent + other.highest_exponent + 1,
+        )
+    }
+
     const fn new(mantissa_bits: i32, lowest_exponent: i32, highest_exponent: i32) -> Self {
         Self {
             mantissa_bits,
@@ -278,6 +311,33 @@ impl MinifloatRange {
 }
 
 impl Field {
+    /// The `p` a scale of `dtype` is multiplied into this field's codes by, times `2^p`, in `f16`
+    /// with every product exact: an `e2m1` code placed, `2^14` short of its value. The largest
+    /// such `p` up to that lift, which leaves `2^(14 - p)` to the sum. `None` for any other field,
+    /// or a scale no `p` keeps exact.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every scale of `dtype`, subnormals included, times `2^p` is an `f16`, and so is its
+    ///   product with every placed code.
+    pub(crate) fn f16_scale_lift_log2(self, dtype: ScaleDtype) -> Option<i32> {
+        let Field::Placed {
+            value: QuantValue::E2M1,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let lift_log2 = E2M1_F16_LIFT.log2() as i32;
+        let placed = MinifloatRange::of_value(QuantValue::E2M1)?.shifted(-lift_log2);
+        let scale = MinifloatRange::of_scale(dtype)?;
+        let f16 = MinifloatRange::of_element(ElemType::Float(FloatKind::F16))?;
+        let products = placed.product(scale);
+        (0..=lift_log2)
+            .rev()
+            .find(|&p| scale.shifted(p).within(f16) && products.shifted(p).within(f16))
+    }
+
     /// This field read placed ([`Tile::placed`](crate::Tile::placed)): a float code decoded
     /// from its bits, its lift left to the reader's factor; every other field as it is.
     fn placed(self) -> Field {
@@ -675,6 +735,42 @@ mod tests {
         ] {
             assert!(!field.holds_e2m1(), "{field:?}");
         }
+    }
+
+    /// NVFP4's `ue4m3` scale is multiplied into a placed `e2m1` code in `f16` times `2^7`;
+    /// `ue8m0` spans more powers of two than `f16` does, and a code read from its bits is no
+    /// placed one.
+    #[test]
+    fn a_ue4m3_scale_is_multiplied_into_placed_e2m1_times_2_to_the_7() {
+        let placed = Field::Placed {
+            value: QuantValue::E2M1,
+            lifted: true,
+        };
+        assert_eq!(placed.f16_scale_lift_log2(ScaleDtype::UE4M3), Some(7));
+        assert_eq!(placed.f16_scale_lift_log2(ScaleDtype::UE8M0), None);
+        assert_eq!(
+            Field::from(QuantValue::E2M1).f16_scale_lift_log2(ScaleDtype::UE4M3),
+            None
+        );
+    }
+
+    /// Every placed `e2m1` code times every `ue4m3` scale, its subnormals and 448 included,
+    /// times `2^7`, is exact in `f16`, and so is the scale times `2^7`; at `2^8` the largest
+    /// scale is past `f16`'s range.
+    #[test]
+    fn every_placed_e2m1_times_every_ue4m3_scale_is_exact_in_f16() {
+        use cubecl::e4m3;
+        use half::f16;
+        let lift = E2M1_F16_LIFT as f32;
+        let exact = |value: f32| f16::from_f32(value).to_f32() == value;
+        for scale in (0u8..=0x7E).map(|bits| e4m3::from_bits(bits).to_f32()) {
+            assert!(exact(scale * 128.0), "scale {scale}");
+            for code in (0u8..16).map(|bits| cubecl::e2m1::from_bits(bits).to_f32()) {
+                let product = (code / lift) * (scale * 128.0);
+                assert!(exact(code / lift) && exact(product), "{code} x {scale}");
+            }
+        }
+        assert!(!exact(448.0 * 256.0));
     }
 
     /// A float code placed is the field it was, decoded from its bits, and read placed it is

@@ -172,11 +172,14 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: Fragm
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
 fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
-    let reversed = factors_reversed(&*this, lhs, rhs);
+    let manual = contracts_through_mma(&*this);
+    let lhs = this.read_following_sum(lhs, manual);
+    let rhs = this.read_following_sum(rhs, manual);
+    let reversed = factors_reversed(&*this, &lhs, &rhs);
     if reversed {
-        mma_in_order(this, rhs, lhs, fragments)
+        mma_in_order(this, &rhs, &lhs, fragments)
     } else {
-        mma_in_order(this, lhs, rhs, fragments)
+        mma_in_order(this, &lhs, &rhs, fragments)
     }
 }
 
@@ -200,7 +203,10 @@ fn factors_reversed(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(bool)
 /// factors after.
 #[cube]
 pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
-    let reversed = factors_reversed(this, lhs, rhs);
+    let manual = contracts_through_mma(this);
+    let lhs = this.read_following_sum(lhs, manual);
+    let rhs = this.read_following_sum(rhs, manual);
+    let reversed = factors_reversed(this, &lhs, &rhs);
     // As `mma_in_order` takes them: `a` fills the instruction's `A`.
     let (a, b) = if comptime!(reversed) {
         (rhs.clone(), lhs.clone())

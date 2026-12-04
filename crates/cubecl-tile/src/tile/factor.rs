@@ -8,7 +8,7 @@ use cubecl::frontend::{
 };
 use cubecl::ir::{ExpandValue, Scope, types::Fp8Format};
 use cubecl::prelude::*;
-use cubecl::quant::scheme::QuantValue;
+use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
 use crate::stage::pipeline::payload::base::{StageOperand, StageRequest, StageSpec, stage_one};
@@ -30,6 +30,12 @@ pub struct FactorExpand {
     /// The element a stage holds the values in once its fill decodes them under these scales,
     /// where the reader stated it ([`Tile::decoded_into`](crate::Tile::decoded_into)).
     decoded_into: Option<ElemType>,
+    /// The split a decode of these values follows ([`ScaleSplit`]): a stage's fill's, or a
+    /// contraction's read of codes, as the sum they feed decided it.
+    split: Option<ScaleSplit>,
+    /// The splits a sum opened over its operands decided, its `lhs`'s then its `rhs`'s; `None`
+    /// for a sum that takes none ([`Tile::with_operand_scales`](crate::Tile::with_operand_scales)).
+    taken: Option<(ScaleSplit, ScaleSplit)>,
 }
 
 #[cube]
@@ -234,6 +240,50 @@ impl FactorExpand {
         self.decoded_into
     }
 
+    /// This factor, its values decoded as `split` says.
+    pub fn following(self, split: ScaleSplit) -> Self {
+        FactorExpand {
+            split: Some(split),
+            ..self
+        }
+    }
+
+    /// The split a decode of these values follows ([`following`](Self::following)).
+    pub fn decode_split(&self) -> Option<ScaleSplit> {
+        self.split
+    }
+
+    /// This factor, a sum's that decided `lhs` and `rhs` for its operands' decodes.
+    pub fn taking(self, lhs: ScaleSplit, rhs: ScaleSplit) -> Self {
+        FactorExpand {
+            taken: Some((lhs, rhs)),
+            ..self
+        }
+    }
+
+    /// The split a sum decided for its operand on `side` ([`taking`](Self::taking)).
+    pub fn taken_on(&self, side: Side) -> Option<ScaleSplit> {
+        self.taken.map(|(lhs, rhs)| match side {
+            Side::Lhs => lhs,
+            Side::Rhs => rhs,
+        })
+    }
+
+    /// Each scale a value is read under, the innermost first, as a [`ScaleSplit`] reads it.
+    pub fn scale_levels(&self, scope: &Scope) -> Vec<ScaleLevel> {
+        self.leaves()
+            .map(|scale| ScaleLevel {
+                whole: !addresses_any(scope, scale),
+                dtype: block_scale_dtype(scope, scale),
+            })
+            .collect()
+    }
+
+    /// Every level outside the innermost, each read alone, the innermost first.
+    pub fn coarser(&self) -> Vec<TileExpand> {
+        self.each_alone().into_iter().skip(1).collect()
+    }
+
     /// This factor, its scales kept beside the values by a stage.
     pub fn kept_beside(self) -> Self {
         FactorExpand {
@@ -307,9 +357,10 @@ impl FactorExpand {
         self.scaled() && (self.kept_beside || self.innermost_word_field(scope).is_some())
     }
 
-    /// This factor's stage as `spec` shapes the values': the scales staged beside them, laid out
-    /// plain whatever the values' storage and contraction, since no instruction fragment-loads
-    /// them.
+    /// This factor's stage as `spec` shapes the values': the innermost scales staged beside them,
+    /// laid out plain whatever the values' storage and contraction, since no instruction
+    /// fragment-loads them; every coarser level as it is, unstaged, one value over the operand,
+    /// which the sum opened over the stage takes.
     pub fn staged(&self, scope: &Scope, spec: &StageSpec) -> FactorExpand {
         let spec = StageSpec {
             request: StageRequest {
@@ -320,15 +371,16 @@ impl FactorExpand {
             },
             ..spec.clone()
         };
+        let staged = stage_one::expand(scope, &self.beside(), spec);
         FactorExpand {
-            scales: vec![stage_one::expand(scope, self.beside(), spec)],
+            scales: core::iter::once(staged).chain(self.coarser()).collect(),
             ..self.clone()
         }
     }
 
     /// Fill this factor's stage from `src`, the factor it stages windowed as the values are.
     pub fn fill_from(&self, scope: &Scope, src: &FactorExpand, meeting: &MeetingExpand) {
-        meeting.__expand_fill_method(scope, &mut self.beside().clone(), src.beside());
+        meeting.__expand_fill_method(scope, &mut self.beside(), &src.beside());
     }
 
     /// The scales as a slot plans them, beside the values they scale.
@@ -343,7 +395,7 @@ impl FactorExpand {
 
     /// Free the shared memory this factor's stage holds.
     pub fn free_stage(&self, scope: &Scope) {
-        self.beside().clone().__expand_free_stage_method(scope);
+        self.beside().__expand_free_stage_method(scope);
     }
 }
 
@@ -372,19 +424,12 @@ impl FactorExpand {
         )
     }
 
-    /// The scale tile staged beside the values, which are under it alone.
-    fn beside(&self) -> &TileExpand {
-        let mut scales = self.leaves();
-        let scale = scales
-            .next()
-            .expect("Factor: these values should carry a scale to stage beside them");
-        assert!(
-            scales.next().is_none(),
-            "Factor: values under words of block scales carry no other scale, since the \
-             block-scaled instruction that reads them holds one; take the coarser one out for the \
-             sum (`Tile::factor`)"
-        );
-        scale
+    /// The innermost scale tile, the one staged beside the values, read alone. A coarser level
+    /// stays where it lies ([`staged`](FactorExpand::staged)): a lane run or a step leaves it to
+    /// the sum, and a block-scaled instruction, which holds one scale, refuses values under one.
+    fn beside(&self) -> TileExpand {
+        self.innermost_tile()
+            .expect("Factor: these values should carry a scale to stage beside them")
     }
 
     /// The innermost scale tile, which a write or a calibration fills.
@@ -587,6 +632,17 @@ fn word_field(scope: &Scope, scale: &TileExpand) -> Option<Field> {
     match scale.__expand_packing_method(scope) {
         Packing::Words { field } => Some(field),
         Packing::Plain | Packing::Packed { .. } => None,
+    }
+}
+
+/// The block scale dtype `scale` is stored as, packed, plain or in words: an `e4m3` scale is a
+/// `ue4m3` one, its sign bit clear. `None` for any other.
+fn block_scale_dtype(scope: &Scope, scale: &TileExpand) -> Option<ScaleDtype> {
+    let format = fp8_format(scope, scale).or_else(|| word_field(scope, scale)?.fp8());
+    match format? {
+        Fp8Format::E4M3 => Some(ScaleDtype::UE4M3),
+        Fp8Format::UE8M0 => Some(ScaleDtype::UE8M0),
+        _ => None,
     }
 }
 
