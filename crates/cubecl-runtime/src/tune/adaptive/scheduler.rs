@@ -93,6 +93,13 @@ pub struct ScheduleOptions {
     ///
     /// [`CompilationConfig::parallelism`]: crate::config::compilation::CompilationConfig::parallelism
     pub compile_parallelism_count: usize,
+    /// How many times the first pass places a candidate refused for spilling registers again
+    /// rather than fail it: the race launches a kernel is refused to
+    /// ([`CompilationConfig::race_spill_refusal_count`]), and none where every launch refuses
+    /// spills, since a refusal then never runs out.
+    ///
+    /// [`CompilationConfig::race_spill_refusal_count`]: crate::config::compilation::CompilationConfig::race_spill_refusal_count
+    pub spill_deferral_count: u32,
 }
 
 /// Schedules a tune's candidates: round robin benchmarking with early elimination.
@@ -252,7 +259,7 @@ impl<'i> Scheduler<'i> {
         <F as TuneInputs>::At<'a>: Clone,
     {
         let windows = self.compile_windows(batch.entries.len(), !batch.patience.is_empty());
-        let mut planner = FirstPassPlanner::new(&batch, windows);
+        let mut planner = FirstPassPlanner::new(&batch, windows, self.options.spill_deferral_count);
         let mut candidates: Vec<CandidateTracker> = batch
             .entries
             .into_iter()
@@ -312,7 +319,7 @@ impl<'i> Scheduler<'i> {
             let candidate = candidates
                 .get_mut(slot)
                 .expect("a slot should be one of the batch's candidates");
-            self.first_pass(autotunables, inputs, candidate, sampler)
+            self.first_pass(autotunables, inputs, candidate, planner, slot, sampler)
                 .await;
             candidate.track_cost_since(launched);
 
@@ -443,13 +450,16 @@ impl<'i> Scheduler<'i> {
         len
     }
 
-    /// Warm up a candidate and take its first sample. A candidate that rejected the problem while
-    /// compiling is out of the round already.
+    /// Warm up a candidate, at `slot` of `planner`'s pass, and take its first sample. A candidate
+    /// that rejected the problem while compiling is out of the round already. One refused for
+    /// spilling registers is [deferred](defer_or_fail), unmeasured.
     async fn first_pass<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
         inputs: &<F as TuneInputs>::At<'a>,
         candidate: &mut CandidateTracker,
+        planner: &mut FirstPassPlanner,
+        slot: usize,
         sampler: CandidateSampler<'_>,
     ) where
         <F as TuneInputs>::At<'a>: Clone,
@@ -458,11 +468,14 @@ impl<'i> Scheduler<'i> {
             return;
         }
         let operation = operation_at(autotunables, candidate.state().index);
-        if let Err(err) = sampler.warmup_once(operation, inputs.clone()) {
-            return candidate.fail(err);
+        let queued = sampler
+            .warmup_once(operation, inputs.clone())
+            .and_then(|()| self.sample(operation, inputs, sampler));
+        match queued.map(|profile| candidate.track_queued(profile)) {
+            Ok(profile) => candidate.track_ticks(profile.resolve().await),
+            Err(err) if err.refused_for_spilling() => defer_or_fail(planner, slot, candidate, err),
+            Err(err) => candidate.fail(err),
         }
-        self.take_sample(operation, inputs, candidate, sampler)
-            .await;
     }
 
     /// The slot of the first of `candidates`, in priority order, confirmed under the time limit,
@@ -728,6 +741,23 @@ impl RoundEnd {
 }
 
 /// What every candidate of `candidates` still in the round knows of itself.
+/// Place `candidate`, at `slot` of `planner`'s pass and `refused` for spilling registers, again
+/// behind the candidates its estimate, slowed by the spill, now ranks ahead of it, its kernel
+/// loaded for when it comes back; or fail it on `refused` where the planner places it no more.
+fn defer_or_fail(
+    planner: &mut FirstPassPlanner,
+    slot: usize,
+    candidate: &mut CandidateTracker,
+    refused: AutotuneError,
+) {
+    let deferred = refused
+        .spill_report()
+        .is_some_and(|report| planner.defer(slot, &report));
+    if !deferred {
+        candidate.fail(refused);
+    }
+}
+
 fn live(candidates: &[CandidateTracker]) -> impl Iterator<Item = CandidateState<'_>> {
     candidates
         .iter()
@@ -806,6 +836,7 @@ mod tests {
             short_circuit_limit: None,
             track_steps: false,
             compile_parallelism_count: 1,
+            spill_deferral_count: 1,
         }
     }
 
@@ -831,6 +862,7 @@ mod tests {
             ScheduleOptions {
                 short_circuit_limit,
                 compile_parallelism_count: 8,
+                spill_deferral_count: 1,
                 ..options(1.5)
             },
             None,

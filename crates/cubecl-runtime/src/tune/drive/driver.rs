@@ -111,6 +111,7 @@ where
                 short_circuit_limit: self.short_circuit_limit,
                 track_steps: self.track_steps,
                 compile_parallelism_count: config.compilation.parallelism(),
+                spill_deferral_count: config.compilation.race_spill_retry_count(),
             },
             self.evictor.take(),
             self.stage_enterer.take(),
@@ -137,19 +138,46 @@ where
     }
 
     /// Benchmark every candidate with a fixed sample count, batch by batch until one measures a
-    /// candidate, resolving each batch's samples before the next.
+    /// candidate, resolving each batch's samples before the next. A batch that measured none
+    /// benchmarks its candidates refused for spilling registers again before the plan moves on,
+    /// as often as a race's launches are refused a kernel: the count keeps no order to place them
+    /// in, and their kernels are loaded by then.
     #[cfg(not(target_family = "wasm"))]
     fn drive_fixed(mut self, client: &Client) -> TuneAnswer {
         let sampler = CandidateSampler::new(client, self.access);
+        let mut retries_left = crate::config::CubeClRuntimeConfig::get()
+            .compilation
+            .race_spill_retry_count();
+        let mut retry = None;
         loop {
-            let batch = self.plan.plan_next();
+            let batch = retry.take().unwrap_or_else(|| self.plan.plan_next());
             if batch.is_empty() {
                 return self.exhausted(client);
             }
             if self.bench_batch(&batch, sampler) {
                 return self.committer.commit(Vec::new(), None);
             }
+            retry = self.refused_again(&batch, &mut retries_left);
         }
+    }
+
+    /// The candidates of `batch`, which measured none, refused for spilling registers, to
+    /// benchmark again with their kernels loaded, taking one of `retries_left`: none where none
+    /// is left or none was refused.
+    #[cfg(not(target_family = "wasm"))]
+    fn refused_again(&self, batch: &Batch, retries_left: &mut u32) -> Option<Batch> {
+        if *retries_left == 0 {
+            return None;
+        }
+        let refused: Vec<usize> = batch
+            .indices()
+            .filter(|index| self.committer.results()[*index].refused_for_spilling())
+            .collect();
+        if refused.is_empty() {
+            return None;
+        }
+        *retries_left -= 1;
+        Some(Batch::unconditional(refused))
     }
 
     /// Benchmark every candidate with a fixed sample count, on wasm, where nothing can be awaited

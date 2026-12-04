@@ -138,6 +138,7 @@ where
 {
     #[cfg(feature = "autotune-checks")]
     {
+        use crate::config::RuntimeConfig;
         use crate::execution::{ProcessMode, StreamMode, StreamModeOverride};
         use crate::tune::CandidateGathering;
         use crate::tune::measure::candidate_sampler::CandidateSampler;
@@ -150,19 +151,32 @@ where
         let sampler = CandidateSampler::new(client, operations.device_access());
         let inputs = inputs.clone();
         let raced = sampler.hold(move || {
-            // The checks compare every candidate the work could run, a spilling one included, so
-            // their races refuse no kernel for spilling.
-            crate::execution::share_races(|| {
-                // Inside the hold, as a measurement's override is: the stream executes only while the
-                // checks hold the device.
-                let executing = StreamModeOverride::new(StreamMode::Execute, sampler.client());
-                let outputs: Vec<_> = operations
-                    .autotunables()
-                    .map(|operation| sampler.contain_race(operation, inputs.clone()))
-                    .collect();
-                core::mem::drop(executing);
-                outputs
-            })
+            // Inside the hold, as a measurement's override is: the stream executes only while the
+            // checks hold the device.
+            let executing = StreamModeOverride::new(StreamMode::Execute, sampler.client());
+            // The checks compare every candidate the work could run, a spilling one included: a
+            // candidate refused for spilling is raced again, once more than races refuse a kernel.
+            let retry_count = crate::config::CubeClRuntimeConfig::get()
+                .compilation
+                .race_spill_retry_count();
+            let outputs: Vec<_> = operations
+                .autotunables()
+                .map(|operation| {
+                    let mut raced = sampler.contain_race(operation, inputs.clone());
+                    let mut retries_left = retry_count;
+                    while retries_left > 0
+                        && raced
+                            .as_ref()
+                            .is_err_and(AutotuneError::refused_for_spilling)
+                    {
+                        retries_left -= 1;
+                        raced = sampler.contain_race(operation, inputs.clone());
+                    }
+                    raced
+                })
+                .collect();
+            core::mem::drop(executing);
+            outputs
         });
         let mut raced = raced.map(Vec::into_iter).inspect_err(|reason| {
             log::warn!(
@@ -222,10 +236,8 @@ where
     first_served(order.iter().copied(), |index| {
         // Run as the work, but before the tune decided: a candidate whose kernel fails to compile
         // is the tune's to drop, not the work's failure.
-        crate::execution::run_decided(|| {
-            crate::execution::run_provisionally(|| {
-                operations.function_at(index).execute(inputs.clone())
-            })
+        crate::execution::run_provisionally(|| {
+            operations.function_at(index).execute(inputs.clone())
         })
     })
 }
@@ -255,8 +267,7 @@ fn execute_winner<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     inputs: <I as TuneInputs>::At<'a>,
 ) -> Out {
     let spare = I::spare(&inputs);
-    let decided_run =
-        crate::execution::run_decided(|| operations.function_at(decided).execute(inputs));
+    let decided_run = operations.function_at(decided).execute(inputs);
     let rejection = match decided_run {
         Ok(output) => return output,
         Err(rejection) => rejection,
@@ -269,7 +280,7 @@ fn execute_winner<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     let order = operations.order_candidates(key);
     let others = order.iter().copied().filter(|&index| index != decided);
     first_served(others, |index| {
-        crate::execution::run_decided(|| operations.function_at(index).execute(spare.clone()))
+        operations.function_at(index).execute(spare.clone())
     })
     .unwrap_or_else(|failures| {
         panic!(

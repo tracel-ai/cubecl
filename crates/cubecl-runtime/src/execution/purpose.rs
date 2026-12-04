@@ -16,14 +16,11 @@ pub enum LaunchPurpose {
     /// The work: a call of an operation, its tuned pick included.
     Work,
     /// An autotune race: a candidate run to be measured, or to gather its
-    /// kernels before it is.
+    /// kernels before it is. The only purpose a server refuses a kernel for
+    /// by default, as one that spills registers, and only for its first
+    /// launches (see
+    /// [`race_spill_refusal_count`](crate::config::compilation::CompilationConfig::race_spill_refusal_count)).
     Race,
-    /// An autotune race run while its sampler holds the device to itself, so
-    /// no launch but the race's loads a kernel meanwhile: the only purpose a
-    /// server may refuse a kernel for by default, as one that spills registers
-    /// (see
-    /// [`refuse_register_spills_in_races`](crate::config::compilation::CompilationConfig::refuse_register_spills_in_races)).
-    ExclusiveRace,
     /// The work, run by a candidate of a tune that has not decided its pick
     /// yet — its kernels only gathered, or its measurement still pending. The
     /// work's as far as what it launched goes, but a kernel of it that fails
@@ -38,20 +35,24 @@ impl LaunchPurpose {
     pub fn is_works(self) -> bool {
         match self {
             Self::Work | Self::Provisional => true,
-            Self::Race | Self::ExclusiveRace => false,
+            Self::Race => false,
         }
+    }
+
+    /// Whether it is an autotune race's: a launch whose result only its race
+    /// reads.
+    pub fn is_race(self) -> bool {
+        self == Self::Race
     }
 
     /// The purpose of a kernel two launches asked for, one issued for
     /// `self` and one for `other`: the work's when either was, provisional
-    /// when either was otherwise, a shared race's when either was otherwise,
-    /// and an exclusive race's only when both were.
+    /// when either was otherwise, and a race's only when both were.
     pub fn joined(self, other: Self) -> Self {
         match (self, other) {
             (Self::Work, _) | (_, Self::Work) => Self::Work,
             (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
-            (Self::Race, _) | (_, Self::Race) => Self::Race,
-            (Self::ExclusiveRace, Self::ExclusiveRace) => Self::ExclusiveRace,
+            (Self::Race, Self::Race) => Self::Race,
         }
     }
 
@@ -70,23 +71,11 @@ impl LaunchPurpose {
         issuing::get().unwrap_or(Self::Work)
     }
 
-    /// The purpose of a race issued on this thread now: an exclusive race
-    /// inside [`hold_for_races`] and outside [`share_races`], a race
-    /// otherwise.
-    fn raced() -> Self {
-        match holding::get() {
-            true => Self::ExclusiveRace,
-            false => Self::Race,
-        }
-    }
-
     /// The purpose of a launch issued inside a run for `inner` opened while
-    /// `self` was in force: a race's anywhere inside a race, an exclusive
-    /// one's when either is, provisional anywhere inside a provisional run
-    /// otherwise.
+    /// `self` was in force: a race's anywhere inside a race, provisional
+    /// anywhere inside a provisional run otherwise.
     fn nested(self, inner: Self) -> Self {
         match (self, inner) {
-            (Self::ExclusiveRace, _) | (_, Self::ExclusiveRace) => Self::ExclusiveRace,
             (Self::Race, _) | (_, Self::Race) => Self::Race,
             (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
             (Self::Work, Self::Work) => Self::Work,
@@ -98,36 +87,7 @@ impl LaunchPurpose {
 /// on this thread are issued for the race. The thread is the one that
 /// issues them, the device's own when the race runs there.
 pub fn race<R>(candidate: impl FnOnce() -> R) -> R {
-    issue_for(LaunchPurpose::raced(), candidate)
-}
-
-/// Runs `task`, run while a race's sampler holds the device to itself: the
-/// races it runs on this thread issue their launches as
-/// [exclusive races](LaunchPurpose::ExclusiveRace). The thread is the one the
-/// hold runs on, the device's own when the device runs work on a thread of
-/// its own.
-pub fn hold_for_races<R>(task: impl FnOnce() -> R) -> R {
-    with_value(holding::replace, true, task)
-}
-
-/// Runs `task`, whose races judge their kernels as the work would load them
-/// even while a race's sampler holds the device: the races it runs on this
-/// thread issue their launches as shared [races](LaunchPurpose::Race).
-#[cfg(any(test, feature = "autotune-checks"))]
-pub fn share_races<R>(task: impl FnOnce() -> R) -> R {
-    with_value(holding::replace, false, task)
-}
-
-/// Runs `task`, a tune's run of its winner for a call, or of a candidate it
-/// runs as the work before it decided one: inside an exclusive race its
-/// launches are issued as a shared [race](LaunchPurpose::Race)'s, and as
-/// before otherwise. A race whose candidate nests that tune then measures
-/// the kernel the work would run, spills included, rather than refuse it.
-pub fn run_decided<R>(task: impl FnOnce() -> R) -> R {
-    match LaunchPurpose::issued() {
-        LaunchPurpose::ExclusiveRace => with_value(issuing::replace, LaunchPurpose::Race, task),
-        _ => task(),
-    }
+    issue_for(LaunchPurpose::Race, candidate)
 }
 
 /// Runs `candidate`, a candidate of a tune not decided yet run as the
@@ -164,39 +124,6 @@ mod issuing {
 
     pub fn get() -> Option<LaunchPurpose> {
         ISSUING.with(Cell::get)
-    }
-}
-
-/// Whether this thread runs inside [`hold_for_races`], and not inside a
-/// [`share_races`] opened in it.
-#[cfg(feature = "std")]
-mod holding {
-    use core::cell::Cell;
-
-    std::thread_local! {
-        static HOLDING: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Sets the flag to `holding`, cleared for `None`, and returns what it was.
-    pub fn replace(holding: Option<bool>) -> Option<bool> {
-        Some(HOLDING.with(|cell| cell.replace(holding.unwrap_or(false))))
-    }
-
-    pub fn get() -> bool {
-        HOLDING.with(Cell::get)
-    }
-}
-
-/// Without std no launch is a race's, as [`issuing`] says: nothing is held
-/// for one either.
-#[cfg(not(feature = "std"))]
-mod holding {
-    pub fn replace(_holding: Option<bool>) -> Option<bool> {
-        None
-    }
-
-    pub fn get() -> bool {
-        false
     }
 }
 
@@ -249,81 +176,6 @@ mod tests {
     fn a_provisional_run_inside_a_race_is_still_a_race() {
         let nested = race(|| run_provisionally(LaunchPurpose::issued));
         assert_eq!(nested, LaunchPurpose::Race);
-    }
-
-    #[test]
-    fn a_race_inside_a_hold_is_an_exclusive_race() {
-        let held = hold_for_races(|| race(LaunchPurpose::issued));
-        assert_eq!(held, LaunchPurpose::ExclusiveRace);
-    }
-
-    #[test]
-    fn a_launch_inside_a_hold_outside_a_race_is_the_works() {
-        assert_eq!(hold_for_races(LaunchPurpose::issued), LaunchPurpose::Work);
-    }
-
-    #[test]
-    fn a_race_after_a_hold_is_not_exclusive() {
-        hold_for_races(|| ());
-        assert_eq!(race(LaunchPurpose::issued), LaunchPurpose::Race);
-    }
-
-    #[test]
-    fn a_kernel_a_shared_and_an_exclusive_race_asked_for_is_a_shared_races() {
-        assert_eq!(
-            LaunchPurpose::ExclusiveRace.joined(LaunchPurpose::Race),
-            LaunchPurpose::Race
-        );
-    }
-
-    #[test]
-    fn a_kernel_only_exclusive_races_asked_for_is_an_exclusive_races() {
-        assert_eq!(
-            LaunchPurpose::ExclusiveRace.joined(LaunchPurpose::ExclusiveRace),
-            LaunchPurpose::ExclusiveRace
-        );
-    }
-
-    #[test]
-    fn a_provisional_run_inside_an_exclusive_race_is_still_exclusive() {
-        let nested = hold_for_races(|| race(|| run_provisionally(LaunchPurpose::issued)));
-        assert_eq!(nested, LaunchPurpose::ExclusiveRace);
-    }
-
-    /// A tune nested in an exclusive race's candidate runs its winner as the
-    /// work would, so the outer race measures it rather than refuse it.
-    #[test]
-    fn a_decided_run_inside_an_exclusive_race_is_a_shared_race() {
-        let decided = hold_for_races(|| race(|| run_decided(LaunchPurpose::issued)));
-        assert_eq!(decided, LaunchPurpose::Race);
-    }
-
-    #[test]
-    fn a_decided_run_outside_a_race_is_the_works() {
-        assert_eq!(run_decided(LaunchPurpose::issued), LaunchPurpose::Work);
-    }
-
-    #[test]
-    fn a_decided_run_inside_a_shared_race_is_a_race() {
-        assert_eq!(
-            race(|| run_decided(LaunchPurpose::issued)),
-            LaunchPurpose::Race
-        );
-    }
-
-    #[test]
-    fn a_race_inside_a_hold_shared_again_is_a_shared_race() {
-        let shared = hold_for_races(|| share_races(|| race(LaunchPurpose::issued)));
-        assert_eq!(shared, LaunchPurpose::Race);
-    }
-
-    #[test]
-    fn a_race_after_sharing_inside_a_hold_is_exclusive_again() {
-        let after = hold_for_races(|| {
-            share_races(|| ());
-            race(LaunchPurpose::issued)
-        });
-        assert_eq!(after, LaunchPurpose::ExclusiveRace);
     }
 
     #[test]

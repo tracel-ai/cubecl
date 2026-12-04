@@ -86,7 +86,7 @@ pub struct TuneTableName<'a> {
     /// Whether the answers were measured with
     /// [register spills refused](crate::config::compilation::CompilationConfig::refuse_register_spills),
     /// which drops the candidates that spill from the race. Refusing spills
-    /// [in races alone](crate::config::compilation::CompilationConfig::refuse_register_spills_in_races)
+    /// [to a race's first launches](crate::config::compilation::CompilationConfig::race_spill_refusal_count)
     /// does not key it.
     pub refuses_register_spills: bool,
 }

@@ -2,8 +2,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use crate::compiler::SpillReport;
 use crate::tune::adaptive::patience_tracker::PatienceTracker;
 use crate::tune::plan::batch::Batch;
+use crate::tune::plan::spill_penalty::spill_levels;
 
 /// The next candidate a batch's first pass measures, and the candidates to compile before it.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,7 +25,9 @@ pub struct CompileWindows {
 }
 
 /// Plans a batch's first pass: its candidates are measured one at a time in priority order, past
-/// the ones their groups' patience skips, and compiled ahead of measuring, a window at a time.
+/// the ones their groups' patience skips, and compiled ahead of measuring, a window at a time. A
+/// candidate a race refused for spilling registers is [deferred](Self::defer): placed again by its
+/// priority lowered for the spill, among the slots not planned yet.
 ///
 /// Which candidates are measured, and so which can win, depends only on their order and their
 /// measurements: the windows decide how many compile together, never what is measured. A pass
@@ -33,8 +37,18 @@ pub struct FirstPassPlanner {
     patience: PatienceTracker,
     /// Whether each slot's kernels were compiled, by slot (Position Usage).
     compiled: Vec<bool>,
-    /// The first slot not planned yet.
+    /// The slots in the order they are planned (Arrival Usage), a deferred one inserted again
+    /// after the planned ones (Position Usage).
+    order: Vec<usize>,
+    /// The position in `order` of the first slot not planned yet.
     next: usize,
+    /// Each slot's priority, lowered by each deferral, `None` for an ungrouped slot (Position
+    /// Usage).
+    priorities: Vec<Option<i32>>,
+    /// How many times each slot was deferred (Position Usage).
+    deferral_counts: Vec<u32>,
+    /// How many times a slot may be deferred, the refusals a race's launches of a kernel get.
+    max_deferral_count: u32,
     measured_count: usize,
     min_measured_count: usize,
     /// The size of the next window to compile, `later_window` once one was.
@@ -43,14 +57,24 @@ pub struct FirstPassPlanner {
 }
 
 impl FirstPassPlanner {
-    /// A planner that compiles `windows` candidates together, at least one a window.
-    pub fn new(batch: &Batch, windows: CompileWindows) -> Self {
+    /// A planner that compiles `windows` candidates together, at least one a window, and defers a
+    /// slot at most `max_deferral_count` times.
+    pub fn new(batch: &Batch, windows: CompileWindows, max_deferral_count: u32) -> Self {
         let patience = PatienceTracker::new(batch);
+        let len = batch.entries.len();
         Self {
             min_measured_count: batch.min_measured_count(),
-            compiled: vec![false; batch.entries.len()],
-            patience,
+            compiled: vec![false; len],
+            order: (0..len).collect(),
             next: 0,
+            priorities: batch
+                .entries
+                .iter()
+                .map(|entry| entry.priority.map(i32::from))
+                .collect(),
+            deferral_counts: vec![0; len],
+            max_deferral_count,
+            patience,
             measured_count: 0,
             window: windows.first_count.max(1),
             later_window: windows.later_count.max(1),
@@ -58,19 +82,48 @@ impl FirstPassPlanner {
     }
 
     /// The next slot to measure, with the window to compile first when that slot is not compiled
-    /// yet: the next slots from it that are neither compiled nor skipped, as many as the window
-    /// holds. `None` once every remaining slot is skipped.
+    /// yet: the next slots in order from it that are neither compiled nor skipped, as many as the
+    /// window holds. `None` once every remaining slot is skipped.
     pub fn plan_next(&mut self) -> Option<FirstPassStep> {
-        let slot =
-            (self.next..self.compiled.len()).find(|slot| !self.patience.skips_slot(*slot))?;
-        self.next = slot + 1;
+        let position = (self.next..self.order.len())
+            .find(|position| !self.patience.skips_slot(self.order[*position]))?;
+        self.next = position + 1;
+        let slot = self.order[position];
         let compiled = self.compiled.get(slot).copied();
         let compile = if compiled.expect("a slot should be one of the batch's candidates") {
             Vec::new()
         } else {
-            self.claim_window_from_slot(slot)
+            self.claim_window_from(position)
         };
         Some(FirstPassStep { slot, compile })
+    }
+
+    /// Place `slot`, just refused for spilling registers as `report` says, again among the slots
+    /// not planned yet: before the first whose priority is at or below its own lowered by the
+    /// spill's [levels](spill_levels), or last where it has none. Answers whether it was placed: a slot
+    /// deferred as many times as the planner allows is not, and fails as refused.
+    pub fn defer(&mut self, slot: usize, report: &SpillReport) -> bool {
+        let deferrals = self
+            .deferral_counts
+            .get_mut(slot)
+            .expect("a slot should be one of the batch's candidates");
+        if *deferrals >= self.max_deferral_count {
+            return false;
+        }
+        *deferrals += 1;
+        let priority = self.priorities[slot].map(|priority| priority - spill_levels(report));
+        self.priorities[slot] = priority;
+        let priorities = &self.priorities;
+        let behind = |other: usize| match (priority, priorities[other]) {
+            (Some(priority), Some(other)) => other <= priority,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let position = (self.next..self.order.len())
+            .find(|position| behind(self.order[*position]))
+            .unwrap_or(self.order.len());
+        self.order.insert(position, slot);
+        true
     }
 
     /// Count the candidate at `slot` as measured, by its best first-pass time.
@@ -86,18 +139,19 @@ impl FirstPassPlanner {
 }
 
 impl FirstPassPlanner {
-    /// Mark the window starting at `slot` compiled, and return it.
-    fn claim_window_from_slot(&mut self, slot: usize) -> Vec<usize> {
+    /// Mark the window starting at `position` in the order compiled, and return its slots,
+    /// ascending.
+    fn claim_window_from(&mut self, position: usize) -> Vec<usize> {
         let patience = &self.patience;
-        let window: Vec<usize> = self
-            .compiled
+        let compiled = &self.compiled;
+        let mut window: Vec<usize> = self.order[position..]
             .iter()
-            .enumerate()
-            .skip(slot)
-            .filter(|(slot, compiled)| !**compiled && !patience.skips_slot(*slot))
-            .map(|(slot, _)| slot)
+            .copied()
+            .filter(|slot| !compiled[*slot] && !patience.skips_slot(*slot))
             .take(self.window)
             .collect();
+        window.sort_unstable();
+        window.dedup();
         for slot in &window {
             *self
                 .compiled
@@ -152,7 +206,7 @@ mod tests {
         windows: CompileWindows,
         times: &[u64],
     ) -> (Vec<usize>, Vec<Vec<usize>>) {
-        let mut planner = FirstPassPlanner::new(batch, windows);
+        let mut planner = FirstPassPlanner::new(batch, windows, 1);
         let mut measured = Vec::new();
         let mut windows = Vec::new();
         while let Some(step) = planner.plan_next() {
@@ -234,6 +288,7 @@ mod tests {
         let mut planner = FirstPassPlanner::new(
             &batch(times.len(), Some(patience(1, 2))),
             windows(times.len(), times.len()),
+            1,
         );
         let mut tried = Vec::new();
         while let Some(step) = planner.plan_next() {
@@ -248,7 +303,8 @@ mod tests {
 
     #[test]
     fn the_short_circuit_waits_for_the_minimum_measured() {
-        let mut planner = FirstPassPlanner::new(&batch(10, Some(patience(3, 100))), windows(4, 4));
+        let mut planner =
+            FirstPassPlanner::new(&batch(10, Some(patience(3, 100))), windows(4, 4), 1);
 
         for _ in 0..2 {
             let step = planner.plan_next().expect("the group should not stop yet");
@@ -261,9 +317,139 @@ mod tests {
         assert!(planner.may_short_circuit());
     }
 
+    /// A batch of one ordered group without patience whose slots sit at `priorities`.
+    fn prioritized(priorities: &[i8]) -> Batch {
+        let group = GroupId(0);
+        Batch {
+            entries: priorities
+                .iter()
+                .enumerate()
+                .map(|(index, priority)| BatchEntry {
+                    index,
+                    groups: vec![group],
+                    priority: Some(*priority),
+                })
+                .collect(),
+            patience: Default::default(),
+        }
+    }
+
+    fn spilling(spill_store_bytes: u64) -> SpillReport {
+        SpillReport {
+            spill_store_bytes,
+            scratch_bytes: spill_store_bytes,
+        }
+    }
+
+    /// The slots a pass measures, each slot in `refused` deferred for its spill the first time it
+    /// is planned.
+    fn walk_refusing(planner: &mut FirstPassPlanner, refused: &[(usize, u64)]) -> Vec<usize> {
+        let mut planned = Vec::new();
+        let mut deferred = Vec::new();
+        while let Some(step) = planner.plan_next() {
+            let refusal = refused.iter().find(|(slot, _)| *slot == step.slot);
+            if let Some((slot, bytes)) = refusal
+                && !deferred.contains(slot)
+            {
+                deferred.push(*slot);
+                assert!(planner.defer(*slot, &spilling(*bytes)));
+                continue;
+            }
+            planner.record(step.slot, Duration::from_micros(1));
+            planned.push(step.slot);
+        }
+        planned
+    }
+
+    /// A small spill costs one level: the slot goes behind the ones level with it, ahead of the
+    /// one a level lower.
+    #[test]
+    fn a_slot_refused_for_a_small_spill_goes_behind_its_level() {
+        let mut planner = FirstPassPlanner::new(&prioritized(&[9, 9, 9, 8, 7]), windows(5, 5), 1);
+
+        let planned = walk_refusing(&mut planner, &[(0, 8)]);
+
+        assert_eq!(planned, vec![1, 2, 0, 3, 4]);
+    }
+
+    /// A spill of a kilobyte costs five levels: the slot goes behind every one predicted within
+    /// sixty percent of it.
+    #[test]
+    fn a_slot_refused_for_a_large_spill_goes_further_back() {
+        let mut planner =
+            FirstPassPlanner::new(&prioritized(&[9, 8, 7, 6, 5, 4, 3]), windows(7, 7), 1);
+
+        let planned = walk_refusing(&mut planner, &[(0, 1024)]);
+
+        assert_eq!(planned, vec![1, 2, 3, 4, 0, 5, 6]);
+    }
+
+    /// When every slot spills, each is placed again, and every one is measured.
+    #[test]
+    fn a_pass_whose_every_slot_spills_measures_every_slot() {
+        let mut planner = FirstPassPlanner::new(&prioritized(&[9, 8, 7]), windows(3, 3), 1);
+
+        let planned = walk_refusing(&mut planner, &[(0, 8), (1, 8), (2, 8)]);
+
+        assert_eq!(planned, vec![0, 1, 2]);
+    }
+
+    /// An ungrouped slot states no priority: deferred, it goes last.
+    #[test]
+    fn an_ungrouped_slot_refused_goes_last() {
+        let mut planner = FirstPassPlanner::new(&batch_ungrouped(3), windows(3, 3), 1);
+
+        let planned = walk_refusing(&mut planner, &[(0, 8)]);
+
+        assert_eq!(planned, vec![1, 2, 0]);
+    }
+
+    /// A batch of `len` ungrouped candidates.
+    fn batch_ungrouped(len: usize) -> Batch {
+        Batch {
+            entries: (0..len)
+                .map(|index| BatchEntry {
+                    index,
+                    groups: vec![],
+                    priority: None,
+                })
+                .collect(),
+            patience: Default::default(),
+        }
+    }
+
+    /// A slot is deferred as many times as the planner allows, and no more.
+    #[test]
+    fn a_slot_is_deferred_at_most_its_allowed_count() {
+        let mut planner = FirstPassPlanner::new(&prioritized(&[9, 8]), windows(2, 2), 2);
+        let report = spilling(8);
+
+        assert!(planner.defer(0, &report));
+        assert!(planner.defer(0, &report));
+        assert!(!planner.defer(0, &report));
+    }
+
+    /// A deferred slot was compiled with its window: reaching it again compiles nothing.
+    #[test]
+    fn a_deferred_slot_compiles_nothing_again() {
+        let mut planner = FirstPassPlanner::new(&prioritized(&[9, 9, 8]), windows(3, 3), 1);
+        let first = planner
+            .plan_next()
+            .expect("the pass should plan its first slot");
+        assert_eq!(first.compile, vec![0, 1, 2]);
+        assert!(planner.defer(first.slot, &spilling(8)));
+
+        let mut compiled = Vec::new();
+        while let Some(step) = planner.plan_next() {
+            compiled.extend(step.compile);
+        }
+
+        assert!(compiled.is_empty(), "compiled again: {compiled:?}");
+    }
+
     #[test]
     fn without_patience_the_first_measured_may_short_circuit() {
-        let mut planner = FirstPassPlanner::new(&batch(10, None), windows(4, 10));
+        let mut planner = FirstPassPlanner::new(&batch(10, None), windows(4, 10), 1);
         assert!(!planner.may_short_circuit());
 
         let step = planner

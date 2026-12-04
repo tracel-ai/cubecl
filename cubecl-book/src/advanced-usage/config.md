@@ -120,15 +120,15 @@ assembler's log, both for their LLVM and C++ backends. wgpu, Metal and the CPU r
 none, so they never refuse a kernel. Autotune results measured with spills refused are stored
 apart from the others, so turning the option on retunes rather than serving a winner that spills.
 
-**Register spills in races** (`refuse_register_spills_in_races`, default `true`): the same
-refusal, only for the launches of an autotune race that holds its device exclusively (the default
-device access of a tunable set). A race drops a candidate that spills, while every other launch of
-the kernel, a plain launch, a race sharing the device or a tune nested in a candidate, loads it as
-before. When a race measured no candidate and none ran with only its timing failed, the first
-candidate in plan order refused for spilling wins unmeasured, with a warning, and runs with its
-spills. This option does not store its autotune results apart: results
-stored before it existed, spilling winners included, are still served; only keys tuned from now on
-drop spilling candidates.
+**Register spill refusals in races** (`race_spill_refusal_count`, default `1`): how many launches
+of autotune races a kernel that spills registers is refused to before every later race launch of
+it loads it with its spills; `0` refuses none. The kernel loads and is stored at its first refusal,
+so it never compiles twice, and a plain launch of it always loads it. Each refusal carries what the
+compiler reported, and the race places the candidate again by its priority lowered for the spill,
+an estimated slowdown of 5% for a few spilled values up to 15% at 128 bytes a unit, and 15% more for
+each doubling past that: a candidate that fits is measured first, and a spilling one only where the
+race still reaches it. A race whose every candidate spills measures them all and keeps the fastest
+like any winner. This option does not store its autotune results apart.
 
 **Example:**
 
@@ -251,8 +251,8 @@ CubeCL supports several environment variables to override configuration at runti
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_REFUSE_REGISTER_SPILLS`: Sets `compilation.refuse_register_spills`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
-- `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`: Sets `compilation.refuse_register_spills_in_races`.
-  - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
+- `CUBECL_RACE_SPILL_REFUSAL_COUNT`: Sets `compilation.race_spill_refusal_count`.
+  - A count, `"0"` to refuse none
 - `CUBECL_JIT_SYMBOLS`: The profiler symbol files of the `cpu` runtime (see
   [Profiling Kernels](./profiling.md)).
   - `"perf"`, `"perfmap"`, `"jitdump"`

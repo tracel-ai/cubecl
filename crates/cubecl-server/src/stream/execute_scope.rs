@@ -34,6 +34,7 @@ use crate::server::{BufferBinding, ServerError};
 use crate::stream::{FailureStore, StreamCapture};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
+use cubecl_runtime::execution::LaunchPurpose;
 
 /// A server whose device work runs inside an [`ExecuteScope`].
 ///
@@ -245,9 +246,17 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
                 Err(error) => capture.fail(error.clone()),
             }
         }
+        // A race's kernel refused before it ran wrote nothing and broke
+        // nothing: its buffers hold what they held, and the race's next
+        // candidate writes them again. Tainting them would make every later
+        // candidate that reads one skip and report this refusal as its own.
+        let failure = result
+            .as_ref()
+            .err()
+            .filter(|error| !(error.is_refusal() && LaunchPurpose::running().is_race()));
         self.server
             .write_streams()
-            .exit_write(provisional, written, result.as_ref().err());
+            .exit_write(provisional, written, failure);
         match result {
             Ok(result) => ScopedOutcome::Executed(result),
             Err(error) => {

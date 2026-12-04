@@ -61,7 +61,7 @@ pub struct CompilationConfig {
     /// for every launch. An autotune then drops the candidate as it drops any that fails to
     /// compile, and a launch of the kernel fails. Off by default: a kernel with no candidate that
     /// fits in registers would fail where it now runs slowly, which
-    /// [`refuse_register_spills_in_races`](Self::refuse_register_spills_in_races) avoids. Set by
+    /// [`race_spill_refusal_count`](Self::race_spill_refusal_count) avoids. Set by
     /// `CUBECL_REFUSE_REGISTER_SPILLS`.
     ///
     /// HIP reports spills for both of its backends, from the code object's metadata, and CUDA
@@ -73,27 +73,24 @@ pub struct CompilationConfig {
     /// off, so turning it on never serves a winner that spills.
     #[serde(default)]
     pub refuse_register_spills: bool,
-    /// Whether a kernel that spills registers fails to compile, as
-    /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, only for the
-    /// launches of an autotune race that holds its device to itself
-    /// ([`TuneDeviceAccess::Exclusive`](crate::tune::TuneDeviceAccess::Exclusive)). A race then
-    /// drops a candidate that spills, while every other launch of the kernel loads it, a tune
-    /// nested in a candidate included. When a race measured no candidate and none ran with only
-    /// its timing failed, the first candidate in plan order refused for spilling wins unmeasured,
-    /// and runs with its spills. On by default. Set by
-    /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
+    /// How many launches of autotune races a kernel that spills registers is refused to, as
+    /// [`refuse_register_spills`](Self::refuse_register_spills) refuses it, before every later
+    /// race launch of it loads it with its spills, as the work's always does. Each refusal names
+    /// the spill, and the race places the candidate again behind the ones its estimate, slowed by
+    /// the spill, now ranks ahead of it: a candidate that fits is measured first, and a spilling
+    /// one is measured only where the race still reaches it. Zero refuses none. One by default.
+    /// Set by `CUBECL_RACE_SPILL_REFUSAL_COUNT`.
     ///
-    /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its
-    /// tunes apart: a tune an earlier build stored with spills accepted, a spilling winner
-    /// included, is still served, and races only for the keys with no stored tune refuse spills.
-    #[serde(default = "refuse_register_spills_in_races_by_default")]
-    pub refuse_register_spills_in_races: bool,
+    /// The kernel loads and is stored at its first refusal, so a later launch of it compiles
+    /// nothing. Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep
+    /// its tunes apart: a winner that spills is measured like any other.
+    #[serde(default = "race_spill_refusal_count_by_default")]
+    pub race_spill_refusal_count: u32,
 }
 
-/// Races refuse spilling candidates unless told otherwise: their launches are the only ones a
-/// refusal can fail, and a race falls back on a refused candidate when it has nothing else.
-fn refuse_register_spills_in_races_by_default() -> bool {
-    true
+/// A race refuses a spilling kernel once: enough to measure the candidates that fit before it.
+fn race_spill_refusal_count_by_default() -> u32 {
+    1
 }
 
 impl Default for CompilationConfig {
@@ -113,7 +110,7 @@ impl Default for CompilationConfig {
             source_cache: Default::default(),
             parallelism: Default::default(),
             refuse_register_spills: Default::default(),
-            refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
+            race_spill_refusal_count: race_spill_refusal_count_by_default(),
         }
     }
 }
@@ -138,6 +135,17 @@ impl CompilationConfig {
         let threads = 1;
 
         threads.max(1)
+    }
+
+    /// How many times a race may run a candidate refused for spilling registers again, its
+    /// kernel then loaded: the [race launches it is refused to](Self::race_spill_refusal_count),
+    /// and none where [every launch refuses spills](Self::refuse_register_spills), since such a
+    /// refusal never runs out.
+    pub fn race_spill_retry_count(&self) -> u32 {
+        match self.refuse_register_spills {
+            true => 0,
+            false => self.race_spill_refusal_count,
+        }
     }
 }
 
@@ -282,24 +290,45 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn races_refuse_register_spills_by_default() {
+    fn races_refuse_a_spilling_kernel_once_by_default() {
         let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
 
-        assert!(config.compilation.refuse_register_spills_in_races);
+        assert_eq!(config.compilation.race_spill_refusal_count, 1);
     }
 
     #[test]
-    fn races_refuse_register_spills_in_a_default_config() {
-        assert!(CompilationConfig::default().refuse_register_spills_in_races);
+    fn races_refuse_a_spilling_kernel_once_in_a_default_config() {
+        assert_eq!(CompilationConfig::default().race_spill_refusal_count, 1);
+    }
+
+    #[test]
+    fn a_race_retries_a_refused_candidate_as_often_as_it_is_refused() {
+        let config = CompilationConfig {
+            race_spill_refusal_count: 3,
+            ..Default::default()
+        };
+
+        assert_eq!(config.race_spill_retry_count(), 3);
+    }
+
+    #[test]
+    fn a_race_never_retries_when_every_launch_refuses_spills() {
+        let config = CompilationConfig {
+            refuse_register_spills: true,
+            race_spill_refusal_count: 3,
+            ..Default::default()
+        };
+
+        assert_eq!(config.race_spill_retry_count(), 0);
     }
 
     #[cfg(feature = "std")]
     #[test]
-    fn races_can_accept_register_spills() {
+    fn races_can_refuse_a_spilling_kernel_several_times() {
         let config: crate::config::CubeClRuntimeConfig =
-            toml::from_str("[compilation]\nrefuse_register_spills_in_races = false").unwrap();
+            toml::from_str("[compilation]\nrace_spill_refusal_count = 3").unwrap();
 
-        assert!(!config.compilation.refuse_register_spills_in_races);
+        assert_eq!(config.compilation.race_spill_refusal_count, 3);
     }
 
     #[cfg(feature = "std")]

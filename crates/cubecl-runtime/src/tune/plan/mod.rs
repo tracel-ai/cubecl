@@ -4,3 +4,4 @@ pub mod batch;
 pub mod group;
 pub mod membership;
 pub mod planner;
+pub mod spill_penalty;
