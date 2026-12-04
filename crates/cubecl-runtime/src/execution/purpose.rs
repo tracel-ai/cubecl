@@ -42,6 +42,12 @@ impl LaunchPurpose {
         }
     }
 
+    /// Whether it is an autotune race's, shared or exclusive: a launch whose
+    /// result only its race reads.
+    pub fn is_race(self) -> bool {
+        matches!(self, Self::Race | Self::ExclusiveRace)
+    }
+
     /// The purpose of a kernel two launches asked for, one issued for
     /// `self` and one for `other`: the work's when either was, provisional
     /// when either was otherwise, a shared race's when either was otherwise,
@@ -112,9 +118,10 @@ pub fn hold_for_races<R>(task: impl FnOnce() -> R) -> R {
 
 /// Runs `task`, whose races judge their kernels as the work would load them
 /// even while a race's sampler holds the device: the races it runs on this
-/// thread issue their launches as shared [races](LaunchPurpose::Race).
+/// thread issue their launches as shared [races](LaunchPurpose::Race), those
+/// of a tune nested in an exclusive race's candidate included.
 pub fn share_races<R>(task: impl FnOnce() -> R) -> R {
-    with_value(holding::replace, false, task)
+    with_value(holding::replace, false, || run_decided(task))
 }
 
 /// Runs `task`, a tune's run of its winner for a call, or of a candidate it
@@ -313,6 +320,14 @@ mod tests {
     #[test]
     fn a_race_inside_a_hold_shared_again_is_a_shared_race() {
         let shared = hold_for_races(|| share_races(|| race(LaunchPurpose::issued)));
+        assert_eq!(shared, LaunchPurpose::Race);
+    }
+
+    /// A tune nested in an exclusive race's candidate that shares its own
+    /// races measures them as shared races, not as the outer race's.
+    #[test]
+    fn a_race_shared_inside_an_exclusive_race_is_a_shared_race() {
+        let shared = hold_for_races(|| race(|| share_races(|| race(LaunchPurpose::issued))));
         assert_eq!(shared, LaunchPurpose::Race);
     }
 
