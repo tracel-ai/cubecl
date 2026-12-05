@@ -2121,6 +2121,126 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
+    /// The `16 × 16` cells of the reread test, a side of the accumulator and of its `A`.
+    const SIDE: usize = 16;
+
+    /// Each unit's cells of the `A` that an accumulator of `SIDE × SIDE` `f16` cells is reread as,
+    /// written as `(value, row, col)` triples, the accumulator's cell at `(row, col)` holding
+    /// `SIDE · row + col`.
+    #[cube(launch_unchecked)]
+    fn reread_cells(out: &mut [f32]) {
+        let spec = comptime!(MmaFragmentSpec {
+            shape: MmaShape {
+                m: SIDE,
+                n: SIDE,
+                k: SIDE,
+            },
+            layout: MatrixLayout::RowMajor,
+            io: MmaIo::default(),
+            operands: MmaOperands::Plain,
+        });
+        let def = MmaDefinition::<half::f16, half::f16, half::f16>::new(SIDE, SIDE, SIDE);
+        register_acc_size::<half::f16>(&def);
+        let acc_regs = def.vectors_per_lane(MatrixIdent::Accumulator);
+        let acc_width = def.vector_size(MatrixIdent::Accumulator);
+        let mut cells = Array::<Vector<half::f16, NA>>::new(acc_regs);
+        #[unroll]
+        for i in 0..acc_regs {
+            let mut vector = Vector::<half::f16, NA>::empty();
+            #[unroll]
+            for e in 0..acc_width {
+                let nth = comptime!((i * acc_width + e) as u32);
+                let (row, col) = def.position_of_nth(UNIT_POS_PLANE, nth, MatrixIdent::Accumulator);
+                vector.insert(e, half::f16::cast_from(row * comptime!(SIDE as u32) + col));
+            }
+            cells[i] = vector;
+        }
+        let mut run = Sequence::<PlaneTile>::new();
+        run.push(PlaneTile::new_Mma(MmaData {
+            fragment: MmaFragment::new_Acc(Raw::<Registers<NA>>::of::<half::f16>(cells)),
+            spec,
+        }));
+        let a = accumulators_as_a::<half::f16>(&run, spec);
+        let a_regs = def.vectors_per_lane(MatrixIdent::A);
+        let a_width = def.vector_size(MatrixIdent::A);
+        let a_cells = comptime!(a_regs * a_width);
+        match &a.fragment {
+            MmaFragment::Lhs(raw) => {
+                let registers = raw.at::<half::f16>();
+                #[unroll]
+                for i in 0..a_regs {
+                    #[unroll]
+                    for e in 0..a_width {
+                        let nth = comptime!(i * a_width + e);
+                        let (row, col) =
+                            def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::A);
+                        let at = (UNIT_POS_PLANE as usize * a_cells + nth) * 3;
+                        out[at] = f32::cast_from(registers[i].extract(e));
+                        out[at + 1] = f32::cast_from(row);
+                        out[at + 2] = f32::cast_from(col);
+                    }
+                }
+            }
+            MmaFragment::Acc(_)
+            | MmaFragment::Rhs(_)
+            | MmaFragment::LhsBlockScaled(..)
+            | MmaFragment::RhsBlockScaled(..) => {
+                panic!("reread_cells: an accumulator should be reread as an A fragment")
+            }
+        }
+    }
+
+    /// Every cell of the `A` an accumulator is reread as holds the accumulator's cell at the same
+    /// row and column, on a device that contracts `16 × 16 × 16` `f16` sums in the manual mma and
+    /// reads its accumulator as the next `A` in registers: as it lies, or across the halves of
+    /// the plane on RDNA3. Elsewhere there is nothing to reread, and the test says so.
+    #[test]
+    fn an_accumulator_reread_as_a_holds_its_cells_where_a_does() {
+        use cubecl::ir::features::MmaConfig;
+        use cubecl::ir::FloatKind;
+
+        let client = cubecl_runtime::test_device().client();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let offered = client.features().matmul.mma.contains(&MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f16,
+            m: SIDE as u32,
+            n: SIDE as u32,
+            k: SIDE as u32,
+        });
+        let mma = &client.target_properties().mma;
+        if !offered || mma.accumulator_as_a().is_none() {
+            std::eprintln!(
+                "skipped: the device rereads no 16x16x16 f16 manual-mma accumulator as an A"
+            );
+            return;
+        }
+        let lanes = mma.const_plane_lane_count as usize;
+        let a_cells = mma.elems_per_lane(MatrixIdent::A, SIDE * SIDE);
+        let count = lanes * a_cells * 3;
+        let output = client.empty(count * size_of::<f32>());
+        unsafe {
+            reread_cells::launch_unchecked(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(lanes as u32),
+                BufferArg::from_raw_parts(output.clone(), count),
+            );
+        }
+        let got = f32::from_bytes(&client.read_one_unchecked(output)).to_vec();
+        for (lane, cells) in got.chunks(a_cells * 3).enumerate() {
+            for (nth, cell) in cells.chunks(3).enumerate() {
+                let (value, row, col) = (cell[0], cell[1], cell[2]);
+                assert_eq!(
+                    value,
+                    row * SIDE as f32 + col,
+                    "lane {lane}, A cell {nth} at ({row}, {col})"
+                );
+            }
+        }
+    }
+
     /// Across the halves of a plane, an accumulator's cell `n` is its row's column `2n`, after the
     /// columns of the accumulators before it.
     #[test]
