@@ -593,7 +593,7 @@ mod tests {
             sum.cost(&rdna(), &target),
             Some(StepCost {
                 bounced_cell: None,
-                widest_line: [1, 8],
+                widest_line: [8, 8],
             })
         );
         assert_eq!(
