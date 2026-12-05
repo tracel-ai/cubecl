@@ -112,6 +112,23 @@ impl Tile {
     /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
     /// handing `mma` both factors' fragments after. The factor as it is where the contraction
     /// loads no grid of its own.
+    ///
+    /// # Assumptions
+    ///
+    /// - An operand packed under scales is the one this sum was opened over, a window of it, a
+    ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
+    ///   loaded of it for this sum.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every level of an operand's scales, and every power of two of its codes' lift,
+    ///   multiplies its product exactly once: in the operand's decode, or once a cell when the
+    ///   sum drains, as the sum's opening decided ([`accumulator`](Tile::accumulator)).
+    ///
+    /// # Panics
+    ///
+    /// - Expansion panics when an operand is decoded under another split than the one this sum
+    ///   decided for it, which breaks the Assumption.
     pub fn factor_fragments(&self, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
         matmul::factor_fragments(self, lhs, rhs, side)
     }
@@ -128,6 +145,23 @@ impl Tile {
     /// Its fragments load [`Whole`](FragmentLoads::Whole).
     ///
     /// It reaches the IR as one `tile.mma` op.
+    ///
+    /// # Assumptions
+    ///
+    /// - An operand packed under scales is the one this sum was opened over, a window of it, a
+    ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
+    ///   loaded of it for this sum.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every level of an operand's scales, and every power of two of its codes' lift,
+    ///   multiplies its product exactly once: in the operand's decode, or once a cell when the
+    ///   sum drains, as the sum's opening decided ([`accumulator`](Tile::accumulator)).
+    ///
+    /// # Panics
+    ///
+    /// - Expansion panics when an operand is decoded under another split than the one this sum
+    ///   decided for it, which breaks the Assumption.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -203,6 +237,26 @@ impl Tile {
     /// instruction the device offers for the product, picked as the kernel expands
     /// ([`Instruction::for_accumulator`](crate::Instruction::for_accumulator)), or the plane group
     /// MMA where plane groups of four hold it.
+    ///
+    /// The opening decides once what the sum takes of each operand's scales. Where it contracts
+    /// through the manual-mma instruction and an operand's codes are decoded as its fragments
+    /// load them, it takes every level outside the innermost that is one value over the operand
+    /// and the part of the codes' lift a narrow decode leaves, if the element the codes land in
+    /// holds every code times every innermost scale; of every other operand it takes nothing.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every operand contracted into the sum is `lhs` or `rhs`, a window of one, a stage of
+    ///   one, or fragments of one loaded for this sum ([`mma`](Tile::mma)).
+    ///
+    /// # Guarantees
+    ///
+    /// - The drain multiplies every cell once by every level and power of two the sum takes.
+    ///
+    /// # Panics
+    ///
+    /// - Expansion panics in [`mma`](Tile::mma) when the Assumption is broken by a read under
+    ///   another split.
     pub fn accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -217,7 +271,20 @@ impl Tile {
     /// wherever the device offers that at the fragment API's call
     /// ([`Instruction::for_rescaled_accumulator`](crate::Instruction::for_rescaled_accumulator)).
     /// Held in the fragment API, it bounces each scale through `scratch`
-    /// ([`with_scratch`](Tile::with_scratch)); held otherwise, it takes none.
+    /// ([`with_scratch`](Tile::with_scratch)); held otherwise, it takes none. It takes of its
+    /// operands' scales what [`accumulator`](Tile::accumulator) takes.
+    ///
+    /// # Assumptions
+    ///
+    /// - As [`accumulator`](Tile::accumulator)'s.
+    ///
+    /// # Guarantees
+    ///
+    /// - As [`accumulator`](Tile::accumulator)'s.
+    ///
+    /// # Panics
+    ///
+    /// - As [`accumulator`](Tile::accumulator)'s.
     pub fn rescaled_accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -738,6 +805,9 @@ impl Tile {
     /// The two tiles this one is the product of ([`mul`](Tile::mul)), the inverse of it: stored
     /// values are the product of themselves and one ([`Procedural::one`]). Values that index a
     /// table are read with their scales, so they too are the product of themselves and one.
+    ///
+    /// Taking a per-tensor scale out for the kernel to apply is the kernel-side route being
+    /// retired: a sum opened over the operand takes it itself ([`accumulator`](Tile::accumulator)).
     pub fn factor(&self) -> (Tile, Tile) {
         scales::factor(self)
     }
@@ -753,9 +823,9 @@ impl Tile {
 
     /// These values with their scales kept beside them by a stage, which then holds the values as
     /// they are stored rather than decoded by its fill: for a reader that decodes as it loads, a
-    /// manual-mma contraction's lane runs of `e2m1` codes under one level of block scales. Take
-    /// the coarser scales out for the sum first ([`factor`](Tile::factor)). Values that carry no
-    /// scale are staged as before.
+    /// manual-mma contraction's lane runs of `e2m1` codes under block scales, every coarser level
+    /// one value over the operand, which a sum opened over it takes
+    /// ([`accumulator`](Tile::accumulator)). Values that carry no scale are staged as before.
     pub fn scales_kept_beside(&self) -> Tile {
         scales::scales_kept_beside(self)
     }
@@ -1552,6 +1622,35 @@ impl Tile {
     /// where a stage keeps them beside it ([`decodes`](Tile::decodes)); itself otherwise.
     pub(crate) fn with_scales_staged(&self, operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
         scales::with_scales_staged(self, operand, spec)
+    }
+
+    /// This sum, opened over `lhs · rhs`, carrying what it takes of their scales: the one Scale
+    /// Split of each operand, decided here and recorded on the sum, which every read of the
+    /// operand into it and its drain follow ([`ScaleSplit`]). The drain applies what it takes
+    /// once a cell.
+    pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs)
+    }
+
+    /// `operand` as a contraction into this sum reads it, marked with the split its decode
+    /// follows: the sum's where the contraction decodes its codes as it loads them, the one it
+    /// carries otherwise. Refuses, as the kernel expands, a read whose split is not the one the
+    /// sum decided: a scale would drop, or apply twice.
+    pub(crate) fn read_following_sum(&self, operand: &Tile) -> Tile {
+        scales::read_following_sum(self, operand)
+    }
+
+    /// These fragments, marked with the split `read`, the operand they were loaded from, was
+    /// decoded under.
+    pub(crate) fn decoded_as(&self, read: &Tile) -> Tile {
+        scales::decoded_as(self, read)
+    }
+
+    /// These values under the scales their decode keeps of the split they follow, for a reader
+    /// that decodes them whole: every level the sum does not take, and the part of the codes'
+    /// lift it takes divided back out.
+    pub(crate) fn kept_by_decode(&self) -> Tile {
+        scales::kept_by_decode(self)
     }
 
     /// Fill the scales this stage keeps beside its values from `src`'s, under `meeting`; nothing

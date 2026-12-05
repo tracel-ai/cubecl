@@ -1184,8 +1184,9 @@ fn load_operand<T: Numeric, N: Size>(
     if comptime!(steps > 1 || one_deep_run) {
         load_deep(src, fragment, ident, spec, load)
     } else {
+        // One fragment at a time, under the scales the decode keeps of the sum's split.
         load_fragment(
-            src,
+            &src.kept_by_decode(),
             fragment,
             def,
             comptime!(FragmentWindow {

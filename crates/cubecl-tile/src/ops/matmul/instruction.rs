@@ -213,6 +213,16 @@ pub enum FragmentSource {
 }
 
 impl FragmentSource {
+    /// Whether these are packed codes a contraction's fragment loads decode as they load them,
+    /// in lane runs or steps, or one fragment at a time where neither applies: the reads whose
+    /// decode follows the [`ScaleSplit`](crate::ScaleSplit) the sum opened over them decided.
+    pub(crate) fn decodes_as_loaded(self) -> bool {
+        matches!(
+            self,
+            FragmentSource::Codes { .. } | FragmentSource::StoredCodes(_)
+        )
+    }
+
     /// The element fragments of this operand contract at, against `other`: its own, or the other
     /// operand's for packed values decoded on the way or codes decoded as they load. `None` where
     /// neither operand names one.

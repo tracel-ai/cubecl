@@ -49,6 +49,7 @@ pub fn steps_decline<T: Numeric>(
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
+    let kept = super::lane_runs::kept_levels(src);
     let word_field = src.innermost_factor().word_field();
     let e2m1_weight = comptime!(
         ident == MatrixIdent::B
@@ -69,9 +70,10 @@ pub fn steps_decline<T: Numeric>(
         ),
         (
             !plain
-                && (!e2m1_weight || levels != 1 || word_field != Some(Field::Fp8(Fp8Format::E4M3))),
+                && (!e2m1_weight || kept != 1 || word_field != Some(Field::Fp8(Fp8Format::E4M3))),
             "a packed window loads a step at a time only as a B of e2m1 codes along `k` \
-                 under words of e4m3 block scales",
+                 under words of e4m3 block scales, every level outside them one value over the \
+                 operand, which the sum takes",
         ),
         (
             !plain && !k.is_multiple_of(E2M1_SCALE_BLOCK * SCALES_PER_WORD),
@@ -180,7 +182,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     let size!(WP) = per_line;
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
     let factor = src.innermost_factor();
-    let decoder = Decoder::new(src.packing(), comptime!(DecodeSite::Fragment));
+    let decoder = super::lane_runs::fragment_decoder(src);
 
     // The unit's column, and its byte of every word as a shift: a runtime index into a vector of
     // registers lowers to local memory, a shift stays in registers.

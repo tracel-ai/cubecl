@@ -172,11 +172,13 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: Fragm
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
 fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
-    let reversed = factors_reversed(&*this, lhs, rhs);
+    let lhs = this.read_following_sum(lhs);
+    let rhs = this.read_following_sum(rhs);
+    let reversed = factors_reversed(&*this, &lhs, &rhs);
     if reversed {
-        mma_in_order(this, rhs, lhs, fragments)
+        mma_in_order(this, &rhs, &lhs, fragments)
     } else {
-        mma_in_order(this, lhs, rhs, fragments)
+        mma_in_order(this, &lhs, &rhs, fragments)
     }
 }
 
@@ -200,7 +202,9 @@ fn factors_reversed(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(bool)
 /// factors after.
 #[cube]
 pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
-    let reversed = factors_reversed(this, lhs, rhs);
+    let lhs = this.read_following_sum(lhs);
+    let rhs = this.read_following_sum(rhs);
+    let reversed = factors_reversed(this, &lhs, &rhs);
     // As `mma_in_order` takes them: `a` fills the instruction's `A`.
     let (a, b) = if comptime!(reversed) {
         (rhs.clone(), lhs.clone())
@@ -215,8 +219,9 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
     match comptime!(descent) {
         Descent::Cells(instruction) => {
             let load = deep_load(&a, &b);
+            // The fragments carry the split they were decoded under, for `mma` to check.
             if in_a {
-                PlanePartition::operand::<A>(&a, this, instruction, load)
+                PlanePartition::operand::<A>(&a, this, instruction, load).decoded_as(&a)
             } else {
                 let keys = a.rhs_keys();
                 PlanePartition::operand::<B>(
@@ -225,6 +230,7 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
                     comptime!(instruction.reading_keys(keys)),
                     load,
                 )
+                .decoded_as(&b)
             }
         }
         Descent::Here | Descent::Steps(_) => {
@@ -325,6 +331,15 @@ fn contracts_through_mma(this: &Tile) -> comptime_type!(bool) {
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// Whether this accumulator's contraction decodes its factors' packed codes as its fragments load
+/// them: through the manual MMA, unless the instruction reads them as stored.
+#[cube]
+pub fn decodes_codes_as_loaded(this: &Tile) -> comptime_type!(bool) {
+    let mma = contracts_through_mma(this);
+    let stored = reads_codes_as_stored(this);
+    comptime!(mma && !stored)
 }
 
 /// Whether this accumulator's fragments read their factors' packed codes as stored; a memory
