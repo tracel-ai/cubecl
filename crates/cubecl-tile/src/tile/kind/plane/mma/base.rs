@@ -2196,8 +2196,8 @@ mod tests {
     /// the plane on RDNA3. Elsewhere there is nothing to reread, and the test says so.
     #[test]
     fn an_accumulator_reread_as_a_holds_its_cells_where_a_does() {
-        use cubecl::ir::features::MmaConfig;
         use cubecl::ir::FloatKind;
+        use cubecl::ir::features::MmaConfig;
 
         let client = cubecl_runtime::test_device().client();
         let f16 = ElemType::Float(FloatKind::F16);
