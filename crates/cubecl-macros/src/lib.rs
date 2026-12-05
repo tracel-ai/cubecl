@@ -61,6 +61,26 @@ mod statement;
 /// # Trait arguments
 /// * `expand_base_traits` - base traits for the expanded "second half" of a trait with methods.
 ///
+/// # Closure parameters
+///
+/// A parameter typed `impl Fn(..)`, `impl FnMut(..)` or `impl FnOnce(..)` takes a closure the
+/// caller writes in its own `#[cube]` code. Calling the parameter expands the closure's body where
+/// the call stands; the parameter can also be passed on to another `#[cube]` function, as it is or
+/// borrowed (`&mut f`). Its arguments and return value are cube types, mapped to their expand
+/// types like any parameter's.
+///
+/// ```ignored
+/// #[cube]
+/// fn twice(x: u32, mut f: impl FnMut(u32) -> u32) -> u32 {
+///     f(x) + f(x)
+/// }
+///
+/// #[cube]
+/// fn caller(x: u32, scale: u32) -> u32 {
+///     twice(x, |v| v * scale)
+/// }
+/// ```
+///
 /// # Example
 ///
 /// ```ignored

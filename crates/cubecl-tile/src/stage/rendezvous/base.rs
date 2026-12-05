@@ -208,6 +208,13 @@ impl Meeting {
         }
     }
 
+    /// Read behind this meeting: wait for the slot's fill, run `read`, then free the slot.
+    pub fn read_with(&mut self, read: impl FnOnce()) {
+        self.acquire_read();
+        read();
+        self.release_read();
+    }
+
     /// Consumer release: free the slot.
     pub fn release_read(&mut self) {
         match self {

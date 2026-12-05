@@ -11,6 +11,7 @@ pub mod bf16;
 pub mod binary;
 pub mod branch;
 pub mod capture_status;
+pub mod closure;
 pub mod cluster;
 pub mod cmma;
 pub mod cmma2;
@@ -194,6 +195,7 @@ macro_rules! testgen_untyped {
         cubecl_core::testgen_peer!();
 
         cubecl_core::testgen_control_flow!();
+        cubecl_core::testgen_closure!();
         cubecl_core::testgen_remainder!();
         cubecl_core::testgen_contraction!();
         cubecl_core::testgen_native_array!();

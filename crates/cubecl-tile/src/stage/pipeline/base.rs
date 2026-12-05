@@ -2,14 +2,11 @@
 //! waiting in a [`Slot`] or in the units' registers, as the Lowering chooses; built, filled and
 //! consumed here, driven by the [`schedule`](super::schedule).
 
-use cubecl::ir::Scope;
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
-use super::schedule::{StagesFill, StagesWalk};
 use crate::stage::pipeline::async_stage;
 use crate::stage::pipeline::schedule;
 use crate::stage::transport::transposed::RunBlocks;
@@ -223,19 +220,95 @@ impl Stages<Tile> {
     }
 }
 
-// `consume` is spelled per payload shape, as [`Slot::consume`] is.
+// `consume` and `walk` are spelled per payload shape, as [`Slot::consume`] is.
+#[cube]
 impl Stages<OperandPair> {
     /// Consume slot `slot`, filled for `region`: one step of a [`Compute`](Role::Compute) plane's
     /// walk.
-    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile, &Tile)) {
-        unexpanded!()
+    ///
+    /// # Assumptions
+    ///
+    /// - Slot `slot` was filled for `region`.
+    ///
+    /// # Guarantees
+    ///
+    /// - `compute` runs once, after the slot's fill lands, on its tiles placed at `region`; the
+    ///   slot is free to fill again once it returns.
+    pub fn consume(
+        &mut self,
+        #[comptime] slot: usize,
+        region: &Region,
+        compute: impl FnOnce(&Tile, &Tile),
+    ) {
+        self.placed_slot(slot, region).consume(compute);
+    }
+
+    /// Walk `walk`'s regions, each stage's loads issued as early as the stages' [`Pipelining`]
+    /// allows and waited on just before `compute` consumes it through [`consume`](Slot::consume).
+    ///
+    /// # Assumptions
+    ///
+    /// - `walk` walks the regions these stages were built for.
+    ///
+    /// # Guarantees
+    ///
+    /// - `compute` runs once for each region of `walk`, in its order, with the slot holding the
+    ///   sources at that region.
+    pub fn walk(&mut self, walk: Walk, compute: impl FnMut(&mut Slot<OperandPair>, &Region)) {
+        schedule::walk_pair(self, walk, compute);
+    }
+
+    /// [`walk`](Stages::walk), `contractor` contracting each stage: step by step where more than
+    /// one stage is in flight and the stages hold one operand alone, the other, read where it
+    /// lies, loaded a step ahead of the contraction reading it; whole where one stage is in
+    /// flight or both operands are staged, as no step then has a load to issue ahead.
+    ///
+    /// # Assumptions
+    ///
+    /// - `walk` walks the regions these stages were built for.
+    ///
+    /// # Guarantees
+    ///
+    /// - `contractor` contracts each region of `walk` once, in its order, whole or every step of
+    ///   it.
+    pub fn walk_steps<C: StepContractor>(&mut self, walk: Walk, contractor: C) {
+        schedule::StepWalker::walk::<C>(self, walk, &contractor);
     }
 }
 
+#[cube]
 impl Stages<Tile> {
     /// [`consume`](Stages::consume) for the sole operand.
-    pub fn consume(&mut self, _slot: usize, _region: &Region, _compute: impl FnOnce(&Tile)) {
-        unexpanded!()
+    ///
+    /// # Assumptions
+    ///
+    /// - Slot `slot` was filled for `region`.
+    ///
+    /// # Guarantees
+    ///
+    /// - `compute` runs once, after the slot's fill lands, on its tile placed at `region`; the
+    ///   slot is free to fill again once it returns.
+    pub fn consume(
+        &mut self,
+        #[comptime] slot: usize,
+        region: &Region,
+        compute: impl FnOnce(&Tile),
+    ) {
+        self.placed_slot(slot, region).consume(compute);
+    }
+
+    /// [`walk`](Stages::walk) for the sole operand.
+    ///
+    /// # Assumptions
+    ///
+    /// - `walk` walks the regions these stages were built for.
+    ///
+    /// # Guarantees
+    ///
+    /// - `compute` runs once for each region of `walk`, in its order, with the slot holding the
+    ///   source at that region.
+    pub fn walk(&mut self, walk: Walk, compute: impl FnMut(&mut Slot<Tile>, &Region)) {
+        schedule::walk_one(self, walk, compute);
     }
 }
 
@@ -247,27 +320,6 @@ impl Stages<OperandPair> {
     /// the ring holds more than one slot; a ring of one waits for them at once.
     pub fn consume_async<S: AsyncStage>(&mut self, walk: &Walk, stage: &S) {
         async_stage::consume_async::<S>(self, walk, stage)
-    }
-}
-
-impl<T: CubeType> Stages<T> {
-    /// Walk `walk`'s regions, each stage's loads issued as early as the stages' [`Pipelining`]
-    /// allows and waited on just before `compute` consumes it through [`consume`](Slot::consume).
-    pub fn walk<F>(&mut self, _walk: Walk, _compute: F)
-    where
-        F: FnMut(&mut Slot<T>, &Region),
-    {
-        unexpanded!()
-    }
-}
-
-impl Stages<OperandPair> {
-    /// [`walk`](Stages::walk), `contractor` contracting each stage: step by step where more than
-    /// one stage is in flight and the stages hold one operand alone, the other, read where it
-    /// lies, loaded a step ahead of the contraction reading it; whole where one stage is in
-    /// flight or both operands are staged, as no step then has a load to issue ahead.
-    pub fn walk_steps<C>(&mut self, _walk: Walk, _contractor: C) {
-        unexpanded!()
     }
 }
 
@@ -825,7 +877,7 @@ fn register_store_blocks<T: Numeric, W: Size>(this: &mut Tile, lines: &Array<Vec
 /// rewidens, gathers or packs its source or masks its stage, a decoding fill whose scales are not
 /// held as words, a stage whose per-unit share is unknown).
 #[cube]
-pub(crate) fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
+pub fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option<usize>) {
     let beside = src.scales_beside();
     let engine = src.delivery();
     let registers = stage.register_fetched_registers(src);
@@ -994,71 +1046,59 @@ impl Stages<OperandPair> {
     }
 }
 
-impl<T: CubeType> StagesExpand<T>
-where
-    StagesExpand<T>: StagesFill + StagesWalk<T>,
-{
-    pub fn __expand_walk_method<F>(&mut self, scope: &Scope, walk: WalkExpand, compute: F)
-    where
-        F: FnMut(&Scope, &mut SlotExpand<T>, &RegionExpand),
-    {
-        StagesWalk::walk(self, scope, walk, compute)
+#[cube]
+impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
+    /// Whether any operand's window is fixed across the walk.
+    pub(crate) fn has_fixed(&self) -> comptime_type!(bool) {
+        self.slots.index(FIRST_SLOT).has_fixed()
+    }
+
+    /// Fill slot `slot`'s fixed operands from `region`'s window.
+    pub(crate) fn fill_fixed(&mut self, #[comptime] slot: usize, region: &Region) {
+        self.slots
+            .index_mut(slot)
+            .refill(&self.sources, region, Refill::Once);
+    }
+
+    /// Fill slot `slot`'s streamed operands from `region`'s window.
+    pub(crate) fn fill_streamed(&mut self, #[comptime] slot: usize, region: &Region) {
+        self.slots
+            .index_mut(slot)
+            .refill(&self.sources, region, Refill::EveryRegion);
+    }
+
+    /// [`fill_streamed`](Stages::fill_streamed) for a region the walk proves inside the runs its
+    /// operands hold ([`Payload::inside_runs`]).
+    pub(crate) fn fill_inside_run(&mut self, #[comptime] slot: usize, region: &Region) {
+        let sources = self.sources.inside_runs();
+        self.refill_slot(slot, &sources, region, Refill::EveryRegion);
+    }
+
+    /// Publish slot `slot`'s last fill where no later fill will (see [`Slot::publish`]).
+    pub(crate) fn publish_slot(&mut self, #[comptime] slot: usize) {
+        self.slots.index_mut(slot).publish();
+    }
+
+    /// Slot `slot`, what it reads where it lies placed at `region`, which it is about to be read
+    /// for.
+    pub(crate) fn placed_slot(&mut self, #[comptime] slot: usize, region: &Region) -> &mut Slot<P> {
+        let held = self.slots.index_mut(slot);
+        held.place(&self.sources, region);
+        held
     }
 }
 
-impl StagesExpand<OperandPair> {
-    pub fn __expand_consume_method<F>(
+#[cube]
+impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
+    /// Refill slot `slot` from `sources` at `region`, the operands whose refill is `refill`.
+    fn refill_slot(
         &mut self,
-        scope: &Scope,
-        slot: usize,
-        region: &RegionExpand,
-        compute: F,
-    ) where
-        F: FnOnce(&Scope, &TileExpand, &TileExpand),
-    {
-        self.placed_slot(scope, slot, region)
-            .__expand_consume_method(scope, compute);
-    }
-}
-
-impl StagesExpand<OperandPair> {
-    pub fn __expand_walk_steps_method(
-        &mut self,
-        scope: &Scope,
-        walk: WalkExpand,
-        contractor: BoxedStepContractor<'_>,
+        #[comptime] slot: usize,
+        sources: &P,
+        region: &Region,
+        #[comptime] refill: Refill,
     ) {
-        schedule::expand_walk_steps(self, scope, walk, contractor)
-    }
-}
-
-impl StagesExpand<Tile> {
-    pub fn __expand_consume_method<F>(
-        &mut self,
-        scope: &Scope,
-        slot: usize,
-        region: &RegionExpand,
-        compute: F,
-    ) where
-        F: FnOnce(&Scope, &TileExpand),
-    {
-        self.placed_slot(scope, slot, region)
-            .__expand_consume_method(scope, compute);
-    }
-}
-
-impl<T: CubeType> StagesExpand<T>
-where
-    StagesExpand<T>: StagesFill,
-{
-    /// Slot `slot` as it is read for `region`.
-    pub(crate) fn placed_slot(
-        &mut self,
-        scope: &Scope,
-        slot: usize,
-        region: &RegionExpand,
-    ) -> &mut SlotExpand<T> {
-        schedule::placed_slot::<T>(self, scope, slot, region)
+        self.slots.index_mut(slot).refill(sources, region, refill);
     }
 }
 
@@ -1088,10 +1128,6 @@ impl<T: CubeType> StagesExpand<T> {
 
     pub(crate) fn fillers(&self) -> usize {
         self.fillers
-    }
-
-    pub(crate) fn slots(&self) -> &<Sequence<Slot<T>> as CubeType>::ExpandType {
-        &self.slots
     }
 
     pub(crate) fn sources(&self) -> &<T as CubeType>::ExpandType {
