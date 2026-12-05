@@ -966,7 +966,8 @@ fn opened_accumulator<EA: Numeric>(
         register_cells: None,
         accumulation: Accumulation::Contraction(semiring),
     });
-    accumulator_in::<EA>(&place, lhs, spec)
+    // The sum decides what it takes of its operands' scales.
+    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs)
 }
 
 /// The instruction a plane-held sum at `out` of `lhs · rhs`, summed in `EA`, contracts

@@ -187,6 +187,9 @@ pub enum ThroughputError {
     /// the device faulted under it.
     #[error("launch failed")]
     Launch,
+    /// The configuration turns probes off, and the cache holds no value for the key.
+    #[error("probes disabled")]
+    Disabled,
 }
 
 /// A measured throughput: how many operations a pass did, and how long the fastest pass took.

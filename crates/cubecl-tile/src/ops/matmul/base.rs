@@ -9,19 +9,19 @@ use crate::ops::matmul::leaf::{FragmentRead, window_layouts};
 use crate::*;
 
 #[cube]
-pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     let in_memory = this.is_memory();
     if comptime!(in_memory) {
-        mm_into_window(this, lhs, rhs)
+        mm_into_window(this, lhs, rhs, fragments)
     } else {
-        reset_then_mma(this, lhs, rhs)
+        reset_then_mma(this, lhs, rhs, fragments)
     }
 }
 
 /// [`mm`] into a memory window: its first contraction seeds it with the semiring's identity,
 /// every later one adds to it.
 #[cube]
-fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     // A clone holds the same window: reading it reads `this`.
     let acc = this.clone();
     let contraction = match &acc.kind() {
@@ -41,15 +41,15 @@ fn mm_into_window(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
         InitFrom::Identity => {}
         InitFrom::Cell => this.init_identity::<Served>(comptime!(semiring.add())),
     }
-    this.mma(lhs, rhs);
+    mma(this, lhs, rhs, fragments);
     this.request_init_from(comptime!(InitFrom::Cell));
 }
 
 /// [`mm`] into a plane-resident accumulator: back to its identity, then contracted into.
 #[cube]
-fn reset_then_mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+fn reset_then_mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     this.reset();
-    this.mma(lhs, rhs);
+    mma(this, lhs, rhs, fragments);
 }
 
 #[cube]
@@ -163,18 +163,22 @@ fn cmma_fragment_for<T: Numeric>(this: &Tile, #[comptime] out: &Space) -> PlaneT
 }
 
 #[cube]
-pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
-    intrinsic!(|scope| MmaOp::trace(scope, |scope| { contract::expand(scope, this, lhs, rhs) }))
+pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
+    intrinsic!(|scope| MmaOp::trace(scope, |scope| {
+        contract::expand(scope, this, lhs, rhs, fragments)
+    }))
 }
 
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
-fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
-    let reversed = factors_reversed(&*this, lhs, rhs);
+fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
+    let lhs = this.read_following_sum(lhs);
+    let rhs = this.read_following_sum(rhs);
+    let reversed = factors_reversed(&*this, &lhs, &rhs);
     if reversed {
-        mma_in_order(this, rhs, lhs)
+        mma_in_order(this, &rhs, &lhs, fragments)
     } else {
-        mma_in_order(this, lhs, rhs)
+        mma_in_order(this, &lhs, &rhs, fragments)
     }
 }
 
@@ -198,7 +202,9 @@ fn factors_reversed(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(bool)
 /// factors after.
 #[cube]
 pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
-    let reversed = factors_reversed(this, lhs, rhs);
+    let lhs = this.read_following_sum(lhs);
+    let rhs = this.read_following_sum(rhs);
+    let reversed = factors_reversed(this, &lhs, &rhs);
     // As `mma_in_order` takes them: `a` fills the instruction's `A`.
     let (a, b) = if comptime!(reversed) {
         (rhs.clone(), lhs.clone())
@@ -213,8 +219,9 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
     match comptime!(descent) {
         Descent::Cells(instruction) => {
             let load = deep_load(&a, &b);
+            // The fragments carry the split they were decoded under, for `mma` to check.
             if in_a {
-                PlanePartition::operand::<A>(&a, this, instruction, load)
+                PlanePartition::operand::<A>(&a, this, instruction, load).decoded_as(&a)
             } else {
                 let keys = a.rhs_keys();
                 PlanePartition::operand::<B>(
@@ -223,6 +230,7 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
                     comptime!(instruction.reading_keys(keys)),
                     load,
                 )
+                .decoded_as(&b)
             }
         }
         Descent::Here | Descent::Steps(_) => {
@@ -248,14 +256,14 @@ fn decoded_against(mma: bool, own: (ElemType, bool), other: (ElemType, bool)) ->
 
 /// [`mma`](Tile::mma) with `lhs` filling the instruction's `A`.
 #[cube]
-fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile) {
+fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
     let mma = contracts_through_mma(&*this);
     refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
     let (lhs_element, rhs_element) = read_elements(&*this, lhs, rhs);
     let define!(Served) = this.element();
     let define!(Lhs) = lhs_element;
     let define!(Rhs) = rhs_element;
-    Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs)
+    Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs, fragments)
 }
 
 /// The elements this accumulator's contraction reads `lhs` and `rhs` at, `lhs` filling the
@@ -323,6 +331,15 @@ fn contracts_through_mma(this: &Tile) -> comptime_type!(bool) {
         | TileKind::Procedural(_)
         | TileKind::Lines(_) => comptime!(false),
     }
+}
+
+/// Whether this accumulator's contraction decodes its factors' packed codes as its fragments load
+/// them: through the manual MMA, unless the instruction reads them as stored.
+#[cube]
+pub fn decodes_codes_as_loaded(this: &Tile) -> comptime_type!(bool) {
+    let mma = contracts_through_mma(this);
+    let stored = reads_codes_as_stored(this);
+    comptime!(mma && !stored)
 }
 
 /// Whether this accumulator's fragments read their factors' packed codes as stored; a memory
@@ -417,10 +434,11 @@ impl PlaneTile {
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] out: &Space,
+        #[comptime] fragments: FragmentLoads,
     ) {
         match self {
             PlaneTile::Cmma(d) => cmma_mma::<E, EL, ER>(d, lhs, rhs, out),
-            PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out),
+            PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out, fragments),
             PlaneTile::Wgmma(d) => wgmma_mma::<E, EL, ER>(d, lhs, rhs, out),
             PlaneTile::Registers(d) => match &lhs.kind() {
                 TileKind::PlaneTile(block) => match block {
@@ -495,6 +513,7 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] out: &Space,
+    #[comptime] fragments: FragmentLoads,
 ) {
     let (m, n) = comptime!((d.m(), d.n()));
     let k = manual_mma_depth(&*d, lhs, out);
@@ -515,7 +534,7 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     refuse_factor_for_mma_where(lhs, comptime!(refuses && !lhs_run));
     refuse_factor_for_mma_where(rhs, comptime!(refuses && !rhs_run));
     flattened_k(lhs, rhs, out);
-    d.mma::<E, EL, ER>(lhs, rhs, k)
+    d.mma::<E, EL, ER>(lhs, rhs, k, fragments)
 }
 
 /// Asserts that `factor` fits the block-scaled instruction `form`, where there is one and

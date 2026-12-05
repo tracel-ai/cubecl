@@ -17,6 +17,6 @@ pub use base::{RowChunks, UnitRead};
 pub use pipeline::async_stage::{AsyncStage, AsyncStageExpand};
 pub use pipeline::base::{RingShape, Role};
 pub use pipeline::payload::pair::{OperandPair, StagedOperands};
-pub use pipeline::pipelining::Pipelining;
+pub use pipeline::pipelining::{FragmentLoads, Pipelining};
 pub use pipeline::slot::{Slot, SlotExpand};
-pub use pipeline::step_contractor::{BoxedStepContractor, StepContractor};
+pub use pipeline::step_contractor::{StepContractor, StepContractorExpand};

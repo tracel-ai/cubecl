@@ -17,6 +17,9 @@
 //! change to the schedules. `CUBECL_TILE_RECORD_IR=1` prints the table to
 //! record instead of checking it, `CUBECL_TILE_ROW=<name>` expands that row alone, and
 //! `CUBECL_TILE_DUMP_IR=<path>` writes the IR last hashed there, to diff against another tree's.
+//! The hash reads the IR's text, its values' names and numbers with it: a change that only
+//! renames them (the schedules written as `#[cube]` code name the constants they bind) re-records
+//! each hash it moved, in both tables, once the dumps of every row show the same operations.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -31,7 +34,7 @@ use cubecl::prelude::*;
 use cubecl::profile::TimingMethod;
 use cubecl::zspace::shape;
 use cubecl_tile::launch::Grid;
-use cubecl_tile::stage::{StagedOperands, StepContractor};
+use cubecl_tile::stage::{StagedOperands, StepContractor, StepContractorExpand};
 use cubecl_tile::*;
 
 use crate::support::TestInput;
@@ -110,13 +113,21 @@ fn ir_ring_steps(
             None,
         );
         let contractor = LeafSteps::new(&c, inner.clone());
-        stages.walk_steps(walk, contractor);
+        stages.walk_steps::<LeafSteps>(walk, contractor);
     }
+}
+
+/// `lhs · rhs`, the stage at `region`, added into `sum` at `region`.
+#[cube]
+fn contract_whole(sum: &Tile, region: &Region, lhs: &Tile, rhs: &Tile) {
+    let mut sum = sum
+        .at(region)
+        .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+    sum.mma(lhs, rhs);
 }
 
 /// A stage contracted whole, or a step of `inner` at a time with the lhs read where it lies.
 #[derive(CubeType)]
-#[allow(dead_code)] // Read through its expand, by the walk.
 struct LeafSteps {
     sum: Tile,
     #[cube(comptime)]
@@ -131,80 +142,42 @@ impl LeafSteps {
             inner,
         }
     }
+}
 
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn contract_whole(&self, stage: &Region, a: &Tile, b: &Tile) {
-        let mut sum = self
-            .sum
-            .at(stage)
-            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(a, b);
+#[cube]
+impl StepContractor for LeafSteps {
+    fn contract_stage(&self, region: &Region, lhs: &Tile, rhs: &Tile) {
+        contract_whole(&self.sum, region, lhs, rhs);
     }
 
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn step_count(&self, stage: &Region) -> comptime_type!(usize) {
+    fn steps(&self, region: &Region) -> comptime_type!(usize) {
         let mut count = comptime!(0usize);
-        for _ in stage.over(&self.inner).unrolled() {
+        for _ in region.over(&self.inner).unrolled() {
             comptime!(count += 1);
         }
         comptime!(count)
     }
 
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn load_step(&self, stage: &Region, a: &Tile, #[comptime] index: usize) -> Tile {
-        let walk = stage.over(&self.inner);
-        a.at(&walk.region(index))
+    fn load(&self, region: &Region, lhs: &Tile, _rhs: &Tile, #[comptime] step: usize) -> Tile {
+        let walk = region.over(&self.inner);
+        lhs.at(&walk.region(step))
     }
 
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn contract_step(&self, stage: &Region, b: &Tile, #[comptime] index: usize, held: &Tile) {
-        let walk = stage.over(&self.inner);
-        let step = walk.region(index);
+    fn contract(
+        &self,
+        region: &Region,
+        _lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] step: usize,
+        held: &Tile,
+    ) {
+        let walk = region.over(&self.inner);
+        let step = walk.region(step);
         let mut sum = self
             .sum
             .at(&step)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(held, &b.at(&step));
-    }
-}
-
-impl StepContractor for LeafStepsExpand {
-    fn contract_stage(
-        &mut self,
-        scope: &cubecl::ir::Scope,
-        slot: &mut cubecl_tile::stage::SlotExpand<cubecl_tile::stage::OperandPair>,
-        region: &RegionExpand,
-    ) {
-        slot.__expand_consume_method(scope, |scope, a, b| {
-            self.__expand_contract_whole_method(scope, region, a, b)
-        });
-    }
-
-    fn steps(&mut self, scope: &cubecl::ir::Scope, region: &RegionExpand) -> usize {
-        self.__expand_step_count_method(scope, region)
-    }
-
-    fn load(
-        &mut self,
-        scope: &cubecl::ir::Scope,
-        lhs: &TileExpand,
-        _rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-    ) -> TileExpand {
-        self.__expand_load_step_method(scope, region, lhs, step)
-    }
-
-    fn contract(
-        &mut self,
-        scope: &cubecl::ir::Scope,
-        _lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-        held: TileExpand,
-    ) {
-        self.__expand_contract_step_method(scope, region, rhs, step, &held)
+        sum.mma(held, &rhs.at(&step));
     }
 }
 
@@ -230,14 +203,13 @@ fn ir_ring_both_steps(
         let pipelining = comptime!(crate::support::in_flight(depth));
         let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, pipelining, None);
         let contractor = WholeStages::new(&c);
-        stages.walk_steps(walk, contractor);
+        stages.walk_steps::<WholeStages>(walk, contractor);
     }
 }
 
 /// A stage contracted whole, and never step by step: the stages hold both operands, so no step
 /// has an operand read where it lies to load ahead.
 #[derive(CubeType)]
-#[allow(dead_code)] // Read through its expand, by the walk.
 struct WholeStages {
     sum: Tile,
 }
@@ -247,56 +219,33 @@ impl WholeStages {
     fn new(sum: &Tile) -> WholeStages {
         WholeStages { sum: sum.clone() }
     }
-
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn contract_whole(&self, stage: &Region, a: &Tile, b: &Tile) {
-        let mut sum = self
-            .sum
-            .at(stage)
-            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        sum.mma(a, b);
-    }
 }
 
 const BOTH_STAGED: &str = "a walk staging both operands reads none where it lies";
 
-impl StepContractor for WholeStagesExpand {
-    fn contract_stage(
-        &mut self,
-        scope: &cubecl::ir::Scope,
-        slot: &mut cubecl_tile::stage::SlotExpand<cubecl_tile::stage::OperandPair>,
-        region: &RegionExpand,
-    ) {
-        slot.__expand_consume_method(scope, |scope, a, b| {
-            self.__expand_contract_whole_method(scope, region, a, b)
-        });
+#[cube]
+impl StepContractor for WholeStages {
+    fn contract_stage(&self, region: &Region, lhs: &Tile, rhs: &Tile) {
+        contract_whole(&self.sum, region, lhs, rhs);
     }
 
-    fn steps(&mut self, _scope: &cubecl::ir::Scope, _region: &RegionExpand) -> usize {
-        panic!("{BOTH_STAGED}")
+    fn steps(&self, _region: &Region) -> comptime_type!(usize) {
+        intrinsic!(|_| panic!("{BOTH_STAGED}"))
     }
 
-    fn load(
-        &mut self,
-        _scope: &cubecl::ir::Scope,
-        _lhs: &TileExpand,
-        _rhs: &TileExpand,
-        _region: &RegionExpand,
-        _step: usize,
-    ) -> TileExpand {
-        panic!("{BOTH_STAGED}")
+    fn load(&self, _region: &Region, _lhs: &Tile, _rhs: &Tile, #[comptime] _step: usize) -> Tile {
+        intrinsic!(|_| panic!("{BOTH_STAGED}"))
     }
 
     fn contract(
-        &mut self,
-        _scope: &cubecl::ir::Scope,
-        _lhs: &TileExpand,
-        _rhs: &TileExpand,
-        _region: &RegionExpand,
-        _step: usize,
-        _held: TileExpand,
+        &self,
+        _region: &Region,
+        _lhs: &Tile,
+        _rhs: &Tile,
+        #[comptime] _step: usize,
+        _held: &Tile,
     ) {
-        panic!("{BOTH_STAGED}")
+        intrinsic!(|_| panic!("{BOTH_STAGED}"))
     }
 }
 
@@ -821,7 +770,9 @@ const ROWS: &[Row] = &[
         2,
         Expect::Changed(
             "the step lead is the contraction of two in flight: the staged operand is held in \
-             registers behind two slots, step 0 loaded in the contraction",
+             registers behind two slots, step 0 loaded in the contraction, each later step's \
+             loads issued before the step ahead of it is contracted, a pipeline boundary on \
+             either side of the contraction",
         ),
     ),
     row(
@@ -885,61 +836,61 @@ const fn fragments(stub: FragmentStub, global: bool) -> Kernel {
 /// stage held in registers, `ahead` the operand read in place loaded a step ahead, the number the
 /// slots.
 const BASELINE: &[(&str, u64)] = &[
-    ("units_small_slots_1", 0x6162dfdb3da389f8),
+    ("units_small_slots_1", 0x76a4afb7c9e86c09),
     ("units_small_slots_2", 0x8ec9ce62eb04cf0f),
     ("units_small_slots_3", 0xf7992da4b125be81),
-    ("units_small_registers_1", 0x52aadc56951a760b),
-    ("units_small_registers_2", 0xb3fbfa94f34d1d66),
-    ("units_small_tight_slots_1", 0x6162dfdb3da389f8),
-    ("units_small_tight_registers_1", 0x52aadc56951a760b),
-    ("units_big_slots_1", 0xd53fa1ab0f1d9f6e),
+    ("units_small_registers_1", 0xb9e5470961f810f5),
+    ("units_small_registers_2", 0x1ef81a28aad00036),
+    ("units_small_tight_slots_1", 0x76a4afb7c9e86c09),
+    ("units_small_tight_registers_1", 0xb9e5470961f810f5),
+    ("units_big_slots_1", 0x5f6c4786f8dafd0f),
     ("units_big_slots_2", 0x9293a64292a9d129),
-    ("units_big_registers_1", 0xd53fa1ab0f1d9f6e),
+    ("units_big_registers_1", 0x5f6c4786f8dafd0f),
     ("units_big_registers_2", 0x9293a64292a9d129),
-    ("async_small_slots_1", 0xcb2f2f6159d46c19),
-    ("async_small_slots_2", 0x959d30472c7c62eb),
-    ("async_small_slots_3", 0x8d852c6a4c7511fe),
-    ("h100_units_small_slots_1", 0x6162dfdb3da389f8),
+    ("async_small_slots_1", 0x8f21cbe72782fd41),
+    ("async_small_slots_2", 0x87ebf0dfc783df2b),
+    ("async_small_slots_3", 0xd7b2dfaba67f4881),
+    ("h100_units_small_slots_1", 0x76a4afb7c9e86c09),
     ("h100_units_small_slots_2", 0x8ec9ce62eb04cf0f),
-    ("h100_units_small_registers_2", 0xb3fbfa94f34d1d66),
-    ("steps_slots_1", 0xe5aeb4d4ee74dda6),
+    ("h100_units_small_registers_2", 0x1ef81a28aad00036),
+    ("steps_slots_1", 0x881336da26b62fa3),
     ("steps_ahead_1", 0xb1c716cb2b740f61),
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0x6599c1c8e60912ec),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),
-    ("fragments_cuda_stage", 0xd8bce204f2e44b81),
+    ("fragments_cuda_stage", 0x1e38ddb640e25cf5),
     ("fragments_cuda_global", 0xb5dc1bf483cf993a),
-    ("fragments_rdna4_stage", 0xb6b7c631ebe715c3),
+    ("fragments_rdna4_stage", 0x6d1a6bf9a0a2fe6d),
     ("fragments_rdna4_global", 0x8db31d39d287830c),
 ];
 
 /// The hash each row's IR has now, by name.
 const RECORDED: &[(&str, u64)] = &[
-    ("units_small_slots_1", 0x6162dfdb3da389f8),
-    ("units_small_slots_2", 0xb3fbfa94f34d1d66),
-    ("units_small_slots_3", 0xc22a1de741bbaf97),
-    ("units_small_registers_1", 0xb3fbfa94f34d1d66),
-    ("units_small_registers_2", 0xb3fbfa94f34d1d66),
-    ("units_small_tight_slots_1", 0x6162dfdb3da389f8),
-    ("units_small_tight_registers_1", 0x52aadc56951a760b),
-    ("units_big_slots_1", 0xd53fa1ab0f1d9f6e),
-    ("units_big_slots_2", 0xfee57061a83fd6ef),
-    ("units_big_registers_1", 0xfee57061a83fd6ef),
-    ("units_big_registers_2", 0xfee57061a83fd6ef),
-    ("async_small_slots_1", 0xcb2f2f6159d46c19),
-    ("async_small_slots_2", 0x959d30472c7c62eb),
-    ("async_small_slots_3", 0x8d852c6a4c7511fe),
-    ("h100_units_small_slots_1", 0xcb2f2f6159d46c19),
-    ("h100_units_small_slots_2", 0x959d30472c7c62eb),
-    ("h100_units_small_registers_2", 0x959d30472c7c62eb),
-    ("steps_slots_1", 0xe5aeb4d4ee74dda6),
-    ("steps_ahead_1", 0x06187e6b6ef0f8d9),
+    ("units_small_slots_1", 0x76a4afb7c9e86c09),
+    ("units_small_slots_2", 0x1ef81a28aad00036),
+    ("units_small_slots_3", 0x4deae2499c704150),
+    ("units_small_registers_1", 0x1ef81a28aad00036),
+    ("units_small_registers_2", 0x1ef81a28aad00036),
+    ("units_small_tight_slots_1", 0x76a4afb7c9e86c09),
+    ("units_small_tight_registers_1", 0xb9e5470961f810f5),
+    ("units_big_slots_1", 0x5f6c4786f8dafd0f),
+    ("units_big_slots_2", 0x1096b9fe974e6b32),
+    ("units_big_registers_1", 0x1096b9fe974e6b32),
+    ("units_big_registers_2", 0x1096b9fe974e6b32),
+    ("async_small_slots_1", 0x8f21cbe72782fd41),
+    ("async_small_slots_2", 0x87ebf0dfc783df2b),
+    ("async_small_slots_3", 0xd7b2dfaba67f4881),
+    ("h100_units_small_slots_1", 0x8f21cbe72782fd41),
+    ("h100_units_small_slots_2", 0x87ebf0dfc783df2b),
+    ("h100_units_small_registers_2", 0x87ebf0dfc783df2b),
+    ("steps_slots_1", 0x881336da26b62fa3),
+    ("steps_ahead_1", 0xb75f2ec944e113f5),
     ("decoded_slots_1", 0x7155e468eb3dc262),
     ("decoded_registers_1", 0xdf5b51ed6e57d634),
     ("decoded_registers_2", 0xdf5b51ed6e57d634),
-    ("fragments_cuda_stage", 0xd8bce204f2e44b81),
+    ("fragments_cuda_stage", 0x1e38ddb640e25cf5),
     ("fragments_cuda_global", 0xb5dc1bf483cf993a),
-    ("fragments_rdna4_stage", 0xb6b7c631ebe715c3),
+    ("fragments_rdna4_stage", 0x6d1a6bf9a0a2fe6d),
     ("fragments_rdna4_global", 0x8db31d39d287830c),
 ];
 

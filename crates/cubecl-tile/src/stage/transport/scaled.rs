@@ -652,10 +652,8 @@ pub fn check_scaled_copy(
     );
 }
 
-/// The `VW` values of `held` that `line` names, decoded and multiplied by `scale` in `f32`,
-/// rounded to `O` once. Read placed: an `e2m1` value decoded without its lift, which the scale
-/// carries, one multiply a line rather than one a value; the lift times a scale is past a half's
-/// range where its product with the value is not.
+/// The `VW` values of `held` from `offset` on, each looked up in its table where it has one, under
+/// `scale`, as a stage takes them ([`DecodeSite::Stage`]).
 #[cube]
 fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     held: Vector<I, WP>,
@@ -664,12 +662,9 @@ fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] stored_as: Packing,
     scale: f32,
 ) -> Vector<O, VW> {
-    let packing = stored_as.placed();
-    let lift = comptime!(packing.lift() as f32);
-    let values = values_at::<S, I, WP, VW>(held, offset, packing);
-    let scaled = Vector::<f32, VW>::cast_from(mem.codebook().entries(values))
-        * Vector::<f32, VW>::cast_from(scale * lift);
-    Vector::<O, VW>::cast_from(scaled)
+    let decoder = Decoder::new(stored_as, comptime!(DecodeSite::Stage));
+    let values = decoder.decode::<S, I, WP, VW>(held, offset);
+    decoder.scaled::<S, O, VW>(mem.codebook().entries(values), scale)
 }
 
 /// `e2m1` codes a packed word holds.

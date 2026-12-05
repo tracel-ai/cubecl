@@ -22,6 +22,7 @@ use cubecl::{
     zspace::Shape,
 };
 use cubecl_common::{e2m1, e4m3};
+use cubecl_tile::stage::FragmentLoads;
 use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::RowChunks;
 use cubecl_tile::{
@@ -68,6 +69,18 @@ enum Staged {
     },
 }
 
+/// Who multiplies the sum by the scales `b` carries above its block scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outer {
+    /// The kernel: it takes them out of `b` (`Tile::factor`) and multiplies the drained sum by
+    /// them, so the fragments read `b` under its block scales alone.
+    Factored,
+    /// The accumulator: opened over `b` with every level, its codes decoded as each fragment
+    /// loads them (`Tile::scales_kept_beside`), it takes the levels their decode leaves it, with
+    /// the part of the codes' lift the decode leaves.
+    LeftToSum,
+}
+
 /// Which factor the accumulator is opened on first: the one filling the instruction's `A`,
 /// whose free dimension the accumulator's rows lie along. The contraction names the factors `a · b`
 /// either way.
@@ -82,8 +95,9 @@ enum First {
 /// `c = a · b`, a leaf of `WINDOW` along `k` at a time, through the manual-mma instruction the
 /// accumulator picks for an operand decoded as it loads, `b`
 /// dequantized at `decoded` into the fragments it meets. An operand under block scales carries
-/// them; a per-tensor scale above them leaves `b` for the sum (`Tile::factor`). Each operand read
-/// straight, or out of a stage in shared memory as `staged` says.
+/// them; a per-tensor scale above them is taken out by the kernel or left to the sum as `outer`
+/// says. Each operand read straight, or out of a stage in shared memory as `staged` says, its
+/// fragments loaded as `fragments` says.
 #[cube(launch)]
 fn lane_run_matmul(
     a: &TileTensor<'_>,
@@ -94,10 +108,17 @@ fn lane_run_matmul(
     #[comptime] staged: Staged,
     #[comptime] decoded: ElemType,
     #[comptime] first: First,
+    #[comptime] fragments: FragmentLoads,
+    #[comptime] outer: Outer,
 ) {
     let a = a.tile(&space);
     let mut c = c.tile_mut(&space);
-    let (b, b_global) = b.tile(&space).factor();
+    let b_whole = b.tile(&space);
+    let (b_inner, b_global) = b_whole.factor();
+    let b = match outer {
+        Outer::Factored => b_inner,
+        Outer::LeftToSum => b_whole.scales_kept_beside(),
+    };
     // `b` decodes as its fragments load, so the accumulator picks the manual mma, which decodes in
     // its registers.
     let acc = match first {
@@ -109,7 +130,7 @@ fn lane_run_matmul(
             for region in space.over(&level) {
                 let mut acc_r = acc.at(&region);
                 let b_r = acc_r.dequantized(&b.at(&region), decoded);
-                acc_r.mma(&a.at(&region), &b_r);
+                acc_r.mma_loading(&a.at(&region), &b_r, fragments);
             }
         }
         Staged::Activation => {
@@ -120,7 +141,7 @@ fn lane_run_matmul(
                 let mut acc_r = acc.at(region);
                 let b_r = acc_r.dequantized(&b.at(region), decoded);
                 slot.consume(|a_r| {
-                    acc_r.mma(a_r, &b_r);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -138,7 +159,7 @@ fn lane_run_matmul(
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
-                    acc_r.mma(a_r, &b_r);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
@@ -158,12 +179,15 @@ fn lane_run_matmul(
                 let mut acc_r = acc.at(region);
                 slot.consume(|a_r, b_r| {
                     let b_r = acc_r.dequantized(b_r, decoded);
-                    acc_r.mma(a_r, &b_r);
+                    acc_r.mma_loading(a_r, &b_r, fragments);
                 });
             });
         }
     }
-    c.dequantize_from(&acc.mul(&b_global));
+    match outer {
+        Outer::Factored => c.dequantize_from(&acc.mul(&b_global)),
+        Outer::LeftToSum => c.dequantize_from(&acc),
+    }
 }
 
 /// The `m × n` of the 16-bit, 16-deep instruction the device lays lane runs out on, as its
@@ -243,6 +267,25 @@ fn check_plain(k: usize, width_a: usize, width_b: usize) {
 /// [`check_plain`] with the factors handed over as `first` says, the product as many rows and
 /// columns as the accumulator's rows and columns then lie along.
 fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
+    check_plain_loaded(
+        k,
+        width_a,
+        width_b,
+        first,
+        Staged::Nothing,
+        FragmentLoads::Whole,
+    )
+}
+
+/// [`check_plain_handed`] read as `staged` says, its fragments loaded as `fragments` says.
+fn check_plain_loaded(
+    k: usize,
+    width_a: usize,
+    width_b: usize,
+    first: First,
+    staged: Staged,
+    fragments: FragmentLoads,
+) {
     let client = cubecl::test_device().client();
     if skip_without_instruction(&client) {
         return;
@@ -292,9 +335,11 @@ fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
         ),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        Staged::Nothing,
+        staged,
         f16::elem_type_native(),
         first,
+        fragments,
+        Outer::Factored,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -302,7 +347,10 @@ fn check_plain_handed(k: usize, width_a: usize, width_b: usize, first: First) {
         rows,
         cols,
         |i, j| (0..k).map(|l| a[i * k + l] * b[j * k + l]).sum(),
-        &format!("plain, k = {k}, served {width_a} and {width_b} wide, {first:?} first"),
+        &format!(
+            "plain, k = {k}, served {width_a} and {width_b} wide, {first:?} first, {staged:?}, \
+             {fragments:?}"
+        ),
     );
 }
 
@@ -338,6 +386,8 @@ struct Nvfp4 {
     staged: Staged,
     /// A per-tensor scale the weight carries above its block scales.
     global: Option<f32>,
+    /// Who multiplies the sum by the per-tensor scale.
+    outer: Outer,
     /// The factor handed over first: the weight first decodes its codes into the instruction's
     /// `A`, and its columns are the fragment's rows.
     first: First,
@@ -346,6 +396,8 @@ struct Nvfp4 {
     weight_rows: Option<usize>,
     /// The leaf's depth along `k`.
     window: usize,
+    /// How its contractions load their fragments.
+    fragments: FragmentLoads,
 }
 
 impl Nvfp4 {
@@ -358,10 +410,16 @@ impl Nvfp4 {
             columns: 1,
             staged: Staged::Nothing,
             global: None,
+            outer: Outer::Factored,
             first: First::Activation,
             weight_rows: None,
             window: WINDOW,
+            fragments: FragmentLoads::Whole,
         }
+    }
+
+    fn fragments(self, fragments: FragmentLoads) -> Self {
+        Self { fragments, ..self }
     }
 
     fn rows(self, rows: usize) -> Self {
@@ -394,6 +452,16 @@ impl Nvfp4 {
         }
     }
 
+    /// The per-tensor scale `global`, left to the sum the accumulator opens over the weight
+    /// rather than taken out by the kernel.
+    fn global_left_to_sum(self, global: f32) -> Self {
+        Self {
+            global: Some(global),
+            outer: Outer::LeftToSum,
+            ..self
+        }
+    }
+
     fn weight_first(self) -> Self {
         Self {
             first: First::Weight,
@@ -419,9 +487,11 @@ impl Nvfp4 {
             columns,
             staged,
             global,
+            outer,
             first,
             weight_rows,
             window,
+            fragments,
         } = self;
         let client = cubecl::test_device().client();
         if skip_without_instruction(&client) {
@@ -606,6 +676,8 @@ impl Nvfp4 {
             staged,
             f16::elem_type_native(),
             first,
+            fragments,
+            outer,
         );
         let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
         let decoded = |code: u8| e2m1::from_bits(code).to_f32();
@@ -636,9 +708,10 @@ impl Nvfp4 {
                     Staged::BothKeptTiled { .. } =>
                         ", both out of tiled stages, byte scales kept beside",
                 },
-                match global {
-                    None => "",
-                    Some(_) => ", under a per-tensor scale",
+                match (global, outer) {
+                    (None, _) => "",
+                    (Some(_), Outer::Factored) => ", under a per-tensor scale the kernel takes out",
+                    (Some(_), Outer::LeftToSum) => ", under a per-tensor scale left to the sum",
                 }
             ),
         );
@@ -717,6 +790,8 @@ fn check_plain_split(k: usize, width: usize) {
         Staged::Nothing,
         f16::elem_type_native(),
         First::Activation,
+        FragmentLoads::Whole,
+        Outer::Factored,
     );
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
     assert_product(
@@ -747,6 +822,42 @@ fn a_walk_of_plain_windows_contracts_in_lane_runs() {
     check_plain(4 * WINDOW, 8, 8);
     check_plain(2 * WINDOW, 2, 4);
     check_plain(WINDOW, 1, 1);
+}
+
+/// **Plain windows out of shared memory load their fragments ahead of each instruction.** Both
+/// operands staged, each window eight instructions deep: every step's fragments loaded whole
+/// first, or each step's loaded none, one or two steps ahead of its instruction.
+#[test]
+fn staged_plain_windows_load_their_fragments_ahead() {
+    let loads = [
+        FragmentLoads::Whole,
+        FragmentLoads::Ahead { steps_ahead: 0 },
+        FragmentLoads::Ahead { steps_ahead: 1 },
+        FragmentLoads::Ahead { steps_ahead: 2 },
+    ];
+    for fragments in loads {
+        check_plain_loaded(2 * WINDOW, 8, 8, First::Activation, Staged::Both, fragments);
+        check_plain_loaded(WINDOW, 8, 8, First::Weight, Staged::Both, fragments);
+    }
+}
+
+/// **A grid of fragments out of shared memory loads each cell's fragments at that cell when they
+/// load ahead.** Two and four columns of the weight's fragments, staged with its byte scales
+/// kept beside it.
+#[test]
+fn a_staged_grid_loads_each_cell_ahead() {
+    let fragments = FragmentLoads::Ahead { steps_ahead: 0 };
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .fragments(fragments)
+        .check();
+    Nvfp4::new(WINDOW)
+        .columns(4)
+        .staged(Staged::BothKept)
+        .fragments(fragments)
+        .check();
 }
 
 /// NVFP4 codes read a block, two words, a load, decoded and scaled in registers: in rows, a
@@ -856,6 +967,71 @@ fn a_per_tensor_scale_above_lane_runs_scales_the_sum() {
     Nvfp4::new(WINDOW)
         .staged(Staged::Both)
         .global(0.375)
+        .check();
+}
+
+/// **A per-tensor scale the kernel leaves on the weight is the sum's.** The accumulator opened
+/// over the weight under both levels takes the per-tensor scale, and the part of the codes' lift
+/// their decode leaves, while the lane runs decode the codes under their `e4m3` block scales
+/// alone: read straight, out of a stage that keeps the byte scales beside the codes, and with the
+/// weight handed over first.
+#[test]
+fn a_per_tensor_scale_left_on_an_nvfp4_weight_scales_the_sum_of_its_lane_runs() {
+    Nvfp4::new(2 * WINDOW).global_left_to_sum(0.37).check();
+    Nvfp4::new(WINDOW)
+        .rows(3)
+        .columns(2)
+        .global_left_to_sum(3.5)
+        .check();
+    Nvfp4::new(2 * WINDOW)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .global_left_to_sum(0.37)
+        .check();
+    Nvfp4::new(WINDOW)
+        .weight_first()
+        .global_left_to_sum(3.5)
+        .check();
+}
+
+/// **A per-tensor scale left on a weight staged as it is stored is the sum's.** Out of shared
+/// memory the weight's fragments decode a step at a time under their scale words alone, and the
+/// sum takes the per-tensor scale and the lift the decode leaves.
+#[test]
+fn a_per_tensor_scale_left_on_a_staged_nvfp4_weight_scales_the_sum_of_its_steps() {
+    Nvfp4::new(WINDOW)
+        .staged(Staged::Both)
+        .global_left_to_sum(0.37)
+        .check();
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::Both)
+        .global_left_to_sum(3.5)
+        .check();
+}
+
+/// **A per-tensor scale left to the sum holds however the weight's fragments load.** Loaded
+/// ahead of each instruction out of a stage, and read a word at a time, the decode and the sum
+/// split the scales as the sum's opening decided.
+#[test]
+fn a_per_tensor_scale_left_to_the_sum_holds_however_the_fragments_load() {
+    Nvfp4::new(2 * WINDOW)
+        .rows(3)
+        .columns(2)
+        .staged(Staged::BothKept)
+        .fragments(FragmentLoads::Ahead { steps_ahead: 0 })
+        .global_left_to_sum(0.37)
+        .check();
+    Nvfp4::new(WINDOW)
+        .width_a(4)
+        .words(1)
+        .global_left_to_sum(3.5)
+        .check();
+    Nvfp4::new(2 * WINDOW)
+        .width_a(1)
+        .words(1)
+        .global_left_to_sum(0.37)
         .check();
 }
 

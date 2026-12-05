@@ -695,9 +695,9 @@ fn emit_product(
 /// its half's run of `k`, so a slice pairs `k` from both halves the instruction would not, but A
 /// and B are sliced alike and the products summed are the same.
 ///
-/// On RDNA4, A and B hold their registers alike, so the instruction is given B as its A and A as
-/// its B: it computes the transposed product, which leaves each lane one row of the accumulator,
-/// as A holds it (see `AmdMatrixCore::mma_properties`).
+/// On RDNA, A and B hold their registers alike, so the instruction is given B as its A and A as
+/// its B: it computes the transposed product, which leaves each lane cells of one row of the
+/// accumulator, as A holds it (see `AmdMatrixCore::mma_properties`).
 fn emit_wmma(
     ctx: &mut Context,
     rw: &mut DialectConversionRewriter,
@@ -708,8 +708,8 @@ fn emit_wmma(
 ) -> Option<Value> {
     let steps = instruction_steps(shape, INSTRUCTION_K)?;
     let (form, a_val, b_val) = match matrix_core(ctx) {
-        AmdMatrixCore::Wmma(AmdWmma::Rdna4) => (form.swapped(), b_val, a_val),
-        AmdMatrixCore::Wmma(AmdWmma::Rdna3) | AmdMatrixCore::Mfma(_) => (form, a_val, b_val),
+        AmdMatrixCore::Wmma(_) => (form.swapped(), b_val, a_val),
+        AmdMatrixCore::Mfma(_) => (form, a_val, b_val),
     };
     let slice_width = matrix_core(ctx).frag_ab_elems_at_depth(INSTRUCTION_K);
 

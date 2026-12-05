@@ -521,6 +521,13 @@ fn a_fragment_drains_into_a_wide_window_the_edge_cuts_short() {
     short_window_matmul(false, 4);
 }
 
+/// The same product drained eight values a line, as wide as a unit's run of a row once units
+/// that split a row between them have regrouped it.
+#[test]
+fn a_fragment_drains_into_a_window_eight_wide_the_edge_cuts_short() {
+    short_window_matmul(false, 8);
+}
+
 /// The same product stored with `copy_from`, which bounces a fragment into a short window just as
 /// the drain does.
 #[test]
