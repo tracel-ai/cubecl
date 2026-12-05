@@ -150,9 +150,39 @@ fn s_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Vector<
 
 lower_binary_math_arith!(SModFloorOp => s_mod_floor);
 
+/// `asinh(x) = sign(x) · ln(|x| + sqrt(x² + 1))`, evaluated on `|x|` so that the sum doesn't
+/// cancel for negative `x`.
+///
+/// - Above `2^28`, `sqrt(x² + 1)` is `|x|` to rounding in `f32` and `f64`, so the result is
+///   `ln(|x|) + ln(2)`. This also keeps `x²` from overflowing.
+/// - Below that, the argument of the logarithm is `u = 1 + y` with
+///   `y = |x| + x² / (1 + sqrt(x² + 1))`, and `ln(1 + y)` is computed as `ln(u) · y / (u - 1)`,
+///   which cancels the rounding error of `u` for small `y`.
+/// - Below `2^-28`, `asinh(x)` is `x` to rounding, which also keeps the sign of `-0`.
+///
+/// The first two cases share one logarithm.
 #[cube]
 fn arc_sinh<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
-    (x + (x * x + Vector::one()).sqrt()).ln()
+    let one = Vector::<F, N>::one();
+    let zero = Vector::<F, N>::zero();
+    let a = x.abs();
+    let large = a.greater_than(&Vector::new(F::new(268_435_456.0)));
+
+    let square = a * a;
+    let y = a + square / (one + (square + one).sqrt());
+    let u = one + y;
+
+    let log = select_many(large, a, u).ln();
+    let scale = select_many(large, one, y / (u - one));
+    let offset = select_many(large, Vector::new(F::new(core::f64::consts::LN_2)), zero);
+    let magnitude = select_many(u.equal(&one), y, log * scale + offset);
+
+    let signed = select_many(x.less_than(&zero), -magnitude, magnitude);
+    select_many(
+        a.less_than(&Vector::new(F::new(3.725_290_298_461_914e-9))),
+        x,
+        signed,
+    )
 }
 
 lower_unary_math_arith!(ArcSinhOp => arc_sinh);
