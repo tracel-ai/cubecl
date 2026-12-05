@@ -18,6 +18,7 @@ use cubecl_core::{
         bf16::LowerWideBf16CastPass,
         bitwise::PromoteBitwisePass,
         checked_io::{CheckedIo, CheckedIoPass},
+        half_math::PromoteHalfMathPass,
         minifloat::{
             Fp8Container, LowerMinifloatCast, LowerMinifloatCastPass, LowerMinifloatCompare,
             LowerMinifloatComparePass,
@@ -212,6 +213,7 @@ impl SpirvCompiler {
             settings.kernel_name,
         )));
         func_passes.add_pass(UnrollPass::new(comp_opts.vulkan.max_vector_size));
+        func_passes.add_pass(PromoteHalfMathPass::default());
         func_passes.add_pass(AllocateSharedMemoryBlockPass);
         func_passes.add_pass(LowerSaturatingArithmeticPass::default());
         // The two the extension actually provides, named rather than `EnumSet::all()`: `ue8m0`
