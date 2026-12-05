@@ -1066,10 +1066,11 @@ pub(crate) mod tests {
             widest(Instruction::Cmma, amd(rdna4, AsElementPositions)),
             [8, 8]
         );
-        // RDNA3 runs its instruction transposed: a lane holds every other column of a row.
+        // RDNA3 runs its instruction transposed: a lane holds every other column of a row, which
+        // it regroups with the lane half a plane away.
         assert_eq!(
             widest(Instruction::Cmma, amd(rdna3, AsElementPositions)),
-            [8, 1]
+            [8, 8]
         );
         assert_eq!(
             widest(Instruction::Cmma, amd(cdna3, AsElementPositions)),
