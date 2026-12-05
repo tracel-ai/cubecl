@@ -613,14 +613,7 @@ impl MetalEvent {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             });
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        if let Some(reason) = self.fault.lock().clone() {
-            return Err(ServerError::Generic {
-                reason: format!("the Metal stream faulted at execution time: {reason}"),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
-        Ok(())
+        self.fault()
     }
 
     /// Make the work `queue` submits from here wait for this event.
@@ -646,9 +639,34 @@ impl MetalEvent {
     }
 }
 
+impl MetalEvent {
+    /// The stream's sticky fault slot, as the error a wait on a signaled
+    /// event fails with. Read after an acquire fence, so it sees every fault
+    /// recorded before the event was signaled.
+    fn fault(&self) -> Result<(), ServerError> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        match self.fault.lock().clone() {
+            Some(reason) => Err(ServerError::Generic {
+                reason: format!("the Metal stream faulted at execution time: {reason}"),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
     fn sync_host(self) -> Result<(), ServerError> {
         self.sync_host()
+    }
+
+    /// The stream's recorded GPU-time fault answers once the event is
+    /// signaled, as [`sync_host`](MetalEvent::sync_host) reports it.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        if !self.is_complete() {
+            return Ok(false);
+        }
+        self.fault().map(|()| true)
     }
 }
 
