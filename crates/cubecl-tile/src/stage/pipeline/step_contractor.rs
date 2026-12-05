@@ -7,17 +7,17 @@ use crate::*;
 /// How a kernel contracts each stage step by step ([`Stages::walk_steps`]), so the walk can load
 /// the operand its stages do not hold a step ahead of the contraction that reads it, wherever
 /// more than one stage is in flight ([`Pipelining`]). With one stage in flight, the walk
-/// contracts each stage whole ([`contract_stage`](Self::contract_stage)).
+/// contracts each stage whole ([`contract_stage`](StepContractor::contract_stage)).
 ///
 /// # Assumptions
 ///
-/// - [`steps`](Self::steps) is the same for every region of one walk.
-/// - [`load`](Self::load) reads only the operand the stages do not hold, never a stage.
+/// - [`steps`](StepContractor::steps) is the same for every region of one walk.
+/// - [`load`](StepContractor::load) reads only the operand the stages do not hold, never a stage.
 ///
 /// # Guarantees
 ///
-/// - [`contract_stage`](Self::contract_stage), and [`contract`](Self::contract) of every step
-///   with the tile [`load`](Self::load) of that step returned, each add the region's product
+/// - [`contract_stage`](StepContractor::contract_stage), and [`contract`](StepContractor::contract) of every step
+///   with the tile [`load`](StepContractor::load) of that step returned, each add the region's product
 ///   once, in whatever order the steps' loads and contractions interleave, each contraction
 ///   after its load.
 #[cube]
@@ -32,7 +32,7 @@ pub trait StepContractor: CubeType {
     /// `region`.
     fn load(&self, region: &Region, lhs: &Tile, rhs: &Tile, #[comptime] step: usize) -> Tile;
 
-    /// Contract step `step` of `region` with `held`, what [`load`](Self::load) returned for it,
+    /// Contract step `step` of `region` with `held`, what [`load`](StepContractor::load) returned for it,
     /// out of `lhs` and `rhs` placed at `region`.
     fn contract(
         &self,
