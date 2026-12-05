@@ -707,12 +707,12 @@ mod tests {
     fn a_closure_parameter_takes_the_scope_first() {
         let ty: Type = parse_quote!(impl FnMut(u32) -> u32);
         let expanded = expand_closure_ty(&ty).unwrap().unwrap();
-        let expected: Type = parse_quote!(
-            impl FnMut(
-                &cubecl::prelude::Scope,
-                <u32 as cubecl::prelude::CubeType>::ExpandType,
-            ) -> <u32 as cubecl::prelude::CubeType>::ExpandType
-        );
+        // Parsed from a string: formatting would add a trailing comma to a quoted argument list.
+        let expected: Type = syn::parse_str(
+            "impl FnMut(&cubecl::prelude::Scope, <u32 as cubecl::prelude::CubeType>::ExpandType) \
+             -> <u32 as cubecl::prelude::CubeType>::ExpandType",
+        )
+        .unwrap();
         assert_eq!(tokens(&expanded), tokens(&expected));
     }
 
