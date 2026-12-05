@@ -1,5 +1,6 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
+use crate::compute::events::driver_error;
 use crate::compute::modules::CudaCompiledKernel;
 use crate::compute::{Captures, Command, Window, context::CudaContext, stream::CudaStreamBackend};
 use cubecl_common::device::Device;
@@ -24,6 +25,7 @@ use cubecl_environment::stream::StreamId;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
 use cubecl_server::device::CudaDevice;
+use cubecl_server::memory_management::relocation::DeviceRelocator;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -38,9 +40,11 @@ use cubecl_server::{
         failed_writing,
     },
 };
+use cudarc::driver::result::ctx as cuda_ctx;
 use cudarc::driver::sys::{
-    CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
-    CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col, cuTensorMapEncodeTiled,
+    CUlimit, CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill,
+    CUtensorMapInterleave, CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col,
+    cuTensorMapEncodeTiled,
 };
 use std::collections::HashSet;
 use std::{ffi::c_void, sync::Arc};
@@ -461,9 +465,11 @@ impl Server for CudaServer {
         self.streams.stream_ids().collect()
     }
 
+    /// The pools first, then the stack launches grew. The client cleans every stream in turn;
+    /// the first sets the stack back and the others find nothing to give.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
-        command.memory_cleanup()
+        self.command_no_inputs(stream_id)?.memory_cleanup()?;
+        self.release_grown_stack(stream_id)
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
@@ -758,6 +764,30 @@ impl CudaServer {
 
     fn command_no_inputs(&mut self, stream_id: StreamId) -> Result<Command<'_>, ServerError> {
         self.command(stream_id, [].into_iter())
+    }
+
+    /// Release the local memory of per-thread stacks. The stack size is set back to the size the
+    /// context was created with.
+    ///
+    /// # Errors
+    ///
+    /// Refused while any stream records a graph. The driver's error when it refuses to read or
+    /// set the limit.
+    fn release_grown_stack(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        // Makes this context current, and refuses while a graph records.
+        self.command_no_inputs(stream_id)?
+            .refuse_while_recording()?;
+        let stack_bytes = cuda_ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
+            .map_err(|err| driver_error("cuCtxGetLimit", err))?;
+        if stack_bytes <= self.ctx.stack_bytes_at_creation() {
+            return Ok(());
+        }
+        cuda_ctx::set_limit(
+            CUlimit::CU_LIMIT_STACK_SIZE,
+            self.ctx.stack_bytes_at_creation(),
+        )
+        .map_err(|err| driver_error("cuCtxSetLimit", err))?;
+        Ok(())
     }
 
     fn unsafe_set_current(&self) {

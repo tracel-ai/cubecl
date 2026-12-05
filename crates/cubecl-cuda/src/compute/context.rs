@@ -12,7 +12,8 @@ use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
-use cudarc::driver::sys::{CUctx_st, CUfunction_attribute, CUstream};
+use cudarc::driver::result::ctx;
+use cudarc::driver::sys::{CUctx_st, CUfunction_attribute, CUlimit, CUstream};
 use std::os::raw::c_void;
 
 #[derive(Debug)]
@@ -32,6 +33,8 @@ pub struct CudaContext {
     /// The options kernels are compiled with.
     compilation_options: CudaCompilationOptions,
     pub profiler: EventProfiler,
+    /// The per-thread stack the context was created with, which an explicit cleanup sets back.
+    stack_bytes_at_creation: usize,
 }
 
 impl CudaContext {
@@ -71,6 +74,8 @@ impl CudaContext {
             kernels: KernelLoader::new(CudaModules::new(compiler, backend)),
             compilation_options,
             profiler: EventProfiler::default(),
+            stack_bytes_at_creation: ctx::get_limit(CUlimit::CU_LIMIT_STACK_SIZE)
+                .expect("A current context should answer its own stack limit."),
         }
     }
 
@@ -78,6 +83,12 @@ impl CudaContext {
     /// to pass arguments the way the compiled code expects them.
     pub fn compilation_options(&self) -> &CudaCompilationOptions {
         &self.compilation_options
+    }
+
+    /// The per-thread stack, in bytes, the context was created with: what an explicit cleanup
+    /// sets the stack back to once launches grew it.
+    pub fn stack_bytes_at_creation(&self) -> usize {
+        self.stack_bytes_at_creation
     }
 
     /// Switches the current CUDA context to this context.
