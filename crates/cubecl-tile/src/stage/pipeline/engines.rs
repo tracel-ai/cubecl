@@ -14,7 +14,7 @@ use crate::*;
 /// [`CopyEngine::for_move`] chooses for it on the device the kernel expands for. A source the
 /// units do not fill (a tensor map's box), one that is not a memory window, and a kernel expanded
 /// with no device keep the engine they carry.
-pub(crate) fn moved_by_lowering(
+pub fn moved_by_lowering(
     scope: &Scope,
     operand: &TileExpand,
     level: &Level,

@@ -248,8 +248,8 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// contraction holds packed codes (`load`, [`DeepLoad::CodeRuns`]), a 16-bit one whose shape is
 /// the target's [`LaneMap`]; its window runs along `k`; and it is plain, or `e2m1` codes under
 /// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
-/// of two, a unit's run of them whole words and whole loads. A coarser level is the product's to
-/// apply to the accumulator.
+/// of two, a unit's run of them whole words and whole loads. Every coarser level is one value over
+/// the operand, which the sum opened over it takes ([`ScaleSplit`]).
 #[cube]
 pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
@@ -264,6 +264,7 @@ pub fn lane_runs_decline<T: Numeric>(
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
+    let kept = kept_levels(src);
     let scales = src.innermost_factor().inner_fp8();
     let one_step = comptime!(load == DeepLoad::CodeRuns);
     // Values of `k` a unit's run holds, which a packed run reads in whole words and whole loads.
@@ -301,9 +302,10 @@ pub fn lane_runs_decline<T: Numeric>(
             "a packed or scaled window loads in lane runs only as e2m1 codes",
         ),
         (
-            !plain && (levels != 1 || !exact_scales),
+            !plain && (kept != 1 || !exact_scales),
             "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
-                 whose product with a code is exact in 16 bits",
+                 whose product with a code is exact in 16 bits, every level outside it one value \
+                 over the operand, which the sum takes",
         ),
         (
             !plain && !run.is_multiple_of(E2M1_PER_WORD),
@@ -315,6 +317,25 @@ pub fn lane_runs_decline<T: Numeric>(
             "a unit's run of e2m1 codes reads whole loads, and this window's load reaches past it",
         ),
     ]))
+}
+
+/// The decoder of `src`'s codes as lane runs and steps decode them into fragments: under the
+/// split the sum they feed decided ([`Tile::read_following_sum`]).
+#[cube]
+pub fn fragment_decoder(src: &Tile) -> Decoder {
+    intrinsic!(|scope| Decoder::of(
+        scope,
+        src.clone().__expand_packing_method(scope),
+        DecodeSite::Fragment,
+        src.carried_scales().decode_split(),
+    ))
+}
+
+/// The levels of `src`'s scales lane runs and steps multiply in: every level but those the sum
+/// takes.
+#[cube]
+pub fn kept_levels(src: &Tile) -> comptime_type!(usize) {
+    intrinsic!(|_| src.carried_scales().decoded_depth())
 }
 
 /// Values one load of `src` reads where it holds packed codes, whose run reads whole loads; `1` for
@@ -648,8 +669,9 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     ));
     let size!(WP) = comptime!(values / E2M1_PER_WORD);
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
-    // Each value is whole, since its block's scale is all this run multiplies it by.
-    let decoder = Decoder::new(src.packing(), comptime!(DecodeSite::Fragment));
+    // Under its block's scale alone: the sum takes every coarser level, and the lift a narrow
+    // decode leaves.
+    let decoder = fragment_decoder(src);
     let first = LaneRun::first(run);
     #[unroll]
     for held_row in 0..run.rows_per_unit() {

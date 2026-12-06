@@ -1,106 +1,45 @@
 //! What a walk that contracts its stages step by step asks of the kernel at each step.
 
-use cubecl::ir::Scope;
+use cubecl::prelude::*;
 
-use super::payload::pair::OperandPair;
 use crate::*;
 
 /// How a kernel contracts each stage step by step ([`Stages::walk_steps`]), so the walk can load
 /// the operand its stages do not hold a step ahead of the contraction that reads it, wherever
 /// more than one stage is in flight ([`Pipelining`]). With one stage in flight, the walk
-/// contracts each stage whole ([`contract_stage`](Self::contract_stage)).
+/// contracts each stage whole ([`contract_stage`](StepContractor::contract_stage)).
 ///
 /// # Assumptions
 ///
-/// - [`steps`](Self::steps) answers at expansion, the same for every region of one walk.
-/// - [`load`](Self::load) reads only the operand the stages do not hold, never a stage.
+/// - [`steps`](StepContractor::steps) is the same for every region of one walk.
+/// - [`load`](StepContractor::load) reads only the operand the stages do not hold, never a stage.
 ///
 /// # Guarantees
 ///
-/// - [`contract_stage`](Self::contract_stage), and [`contract`](Self::contract) of every step
-///   with the tile [`load`](Self::load) of that step returned, each add the region's product
+/// - [`contract_stage`](StepContractor::contract_stage), and [`contract`](StepContractor::contract) of every step
+///   with the tile [`load`](StepContractor::load) of that step returned, each add the region's product
 ///   once, in whatever order the steps' loads and contractions interleave, each contraction
 ///   after its load.
-pub trait StepContractor {
-    /// Contract the stage `slot` holds for `region`, reading it whole.
-    fn contract_stage(
-        &mut self,
-        scope: &Scope,
-        slot: &mut SlotExpand<OperandPair>,
-        region: &RegionExpand,
-    );
+#[cube]
+pub trait StepContractor: CubeType {
+    /// Contract the stage `lhs` and `rhs` hold for `region`, reading it whole.
+    fn contract_stage(&self, region: &Region, lhs: &Tile, rhs: &Tile);
 
     /// The steps it contracts `region` in, one at a time.
-    fn steps(&mut self, scope: &Scope, region: &RegionExpand) -> usize;
+    fn steps(&self, region: &Region) -> comptime_type!(usize);
 
     /// Load step `step` of the operand the stages do not hold, out of `lhs` and `rhs` placed at
     /// `region`.
-    fn load(
-        &mut self,
-        scope: &Scope,
-        lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-    ) -> TileExpand;
+    fn load(&self, region: &Region, lhs: &Tile, rhs: &Tile, #[comptime] step: usize) -> Tile;
 
-    /// Contract step `step` of `region` with `held`, what [`load`](Self::load) returned for it,
+    /// Contract step `step` of `region` with `held`, what [`load`](StepContractor::load) returned for it,
     /// out of `lhs` and `rhs` placed at `region`.
     fn contract(
-        &mut self,
-        scope: &Scope,
-        lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-        held: TileExpand,
+        &self,
+        region: &Region,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] step: usize,
+        held: &Tile,
     );
-}
-
-/// Any [`StepContractor`], as [`Stages::walk_steps`] takes it. A kernel hands the walk its
-/// contractor as it would any argument, which converts it into this.
-pub struct BoxedStepContractor<'a>(Box<dyn StepContractor + 'a>);
-
-impl<'a, C: StepContractor + 'a> From<C> for BoxedStepContractor<'a> {
-    fn from(contractor: C) -> Self {
-        Self(Box::new(contractor))
-    }
-}
-
-impl BoxedStepContractor<'_> {
-    pub(crate) fn contract_stage(
-        &mut self,
-        scope: &Scope,
-        slot: &mut SlotExpand<OperandPair>,
-        region: &RegionExpand,
-    ) {
-        self.0.contract_stage(scope, slot, region)
-    }
-
-    pub(crate) fn steps(&mut self, scope: &Scope, region: &RegionExpand) -> usize {
-        self.0.steps(scope, region)
-    }
-
-    pub(crate) fn load(
-        &mut self,
-        scope: &Scope,
-        lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-    ) -> TileExpand {
-        self.0.load(scope, lhs, rhs, region, step)
-    }
-
-    pub(crate) fn contract(
-        &mut self,
-        scope: &Scope,
-        lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-        held: TileExpand,
-    ) {
-        self.0.contract(scope, lhs, rhs, region, step, held)
-    }
 }

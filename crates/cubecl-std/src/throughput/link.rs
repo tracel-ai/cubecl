@@ -1,8 +1,9 @@
 use alloc::vec::Vec;
 use core::cell::OnceCell;
-use cubecl_environment::sync::Mutex;
+use cubecl_environment::{config::RuntimeConfig, sync::Mutex};
 use cubecl_runtime::{
     client::{Client, ClientGroup},
+    config::CubeClRuntimeConfig,
     execution::{StreamMode, StreamModeOverride},
     logging::TransferRoute,
     throughput::{
@@ -108,6 +109,9 @@ impl<'a> LinkProber<'a> {
                 ThroughputCache::get_for_link(first.name(), &properties).map(CachedThroughput::new);
             if let Some(value) = benchmarker.as_ref().and_then(|cached| cached.cached(key)) {
                 return Ok(value);
+            }
+            if CubeClRuntimeConfig::get().throughput.disable_probes {
+                return Err(ThroughputError::Disabled);
             }
 
             let _probing = LINK_PROBES.lock();

@@ -11,7 +11,7 @@ use crate::config::autotune::BenchConfig;
 use crate::execution::{StreamMode, StreamModeOverride};
 use crate::server::ServerError;
 use crate::tune::adaptive::candidate_tracker::{CandidateState, CandidateTracker};
-use crate::tune::adaptive::first_pass_planner::{CompileWindows, FirstPassPlanner};
+use crate::tune::adaptive::first_pass_planner::{CompileWindows, FirstPassPlanner, FirstPassStep};
 use crate::tune::hook::hook_binder::{BoundEvictor, BoundStageEnterer, enter_stage};
 use crate::tune::measure::candidate_sampler::CandidateSampler;
 use crate::tune::measure::outcome::best_scored;
@@ -312,7 +312,7 @@ impl<'i> Scheduler<'i> {
             let candidate = candidates
                 .get_mut(slot)
                 .expect("a slot should be one of the batch's candidates");
-            self.first_pass(autotunables, inputs, candidate, sampler)
+            self.first_pass(autotunables, inputs, candidate, planner, &step, sampler)
                 .await;
             candidate.track_cost_since(launched);
 
@@ -322,7 +322,13 @@ impl<'i> Scheduler<'i> {
 
             if planner.may_short_circuit()
                 && let Some(confirmed) = self
-                    .confirm_under_limit(autotunables, inputs, &mut candidates[..=slot], sampler)
+                    .confirm_under_limit(
+                        autotunables,
+                        inputs,
+                        candidates,
+                        planner.planned(),
+                        sampler,
+                    )
                     .await
             {
                 return Some(confirmed);
@@ -443,13 +449,18 @@ impl<'i> Scheduler<'i> {
         len
     }
 
-    /// Warm up a candidate and take its first sample. A candidate that rejected the problem while
-    /// compiling is out of the round already.
+    /// Warm up a candidate, planned by `step` of `planner`'s pass, and take its first sample. A
+    /// candidate that rejected the problem while compiling is out of the round already. One whose
+    /// warmup was refused for spilling registers is [deferred](defer_or_fail), unmeasured, and
+    /// when the pass reaches it again it is sampled without a warmup: the refused one loaded its
+    /// kernels.
     async fn first_pass<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
         inputs: &<F as TuneInputs>::At<'a>,
         candidate: &mut CandidateTracker,
+        planner: &mut FirstPassPlanner,
+        step: &FirstPassStep,
         sampler: CandidateSampler<'_>,
     ) where
         <F as TuneInputs>::At<'a>: Clone,
@@ -458,33 +469,40 @@ impl<'i> Scheduler<'i> {
             return;
         }
         let operation = operation_at(autotunables, candidate.state().index);
-        if let Err(err) = sampler.warmup_once(operation, inputs.clone()) {
-            return candidate.fail(err);
+        let warmed = match step.deferred {
+            true => Ok(()),
+            false => sampler.warmup_once(operation, inputs.clone()),
+        };
+        let queued = warmed.and_then(|()| self.sample(operation, inputs, sampler));
+        match queued.map(|profile| candidate.track_queued(profile)) {
+            Ok(profile) => candidate.track_ticks(profile.resolve().await),
+            Err(err) if err.refused_for_spilling() => defer_or_fail(planner, candidate, err),
+            Err(err) => candidate.fail(err),
         }
-        self.take_sample(operation, inputs, candidate, sampler)
-            .await;
     }
 
-    /// The slot of the first of `candidates`, in priority order, confirmed under the time limit,
-    /// each one that has a sample under it first taking the confirmation samples it lacks. `None`
-    /// without a limit or with the short circuit off.
+    /// The slot of the first of `candidates` at the slots `planned`, in the order they were
+    /// planned, confirmed under the time limit, each one that has a sample under it first taking
+    /// the confirmation samples it lacks. `None` without a limit or with the short circuit off.
     async fn confirm_under_limit<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
         inputs: &<F as TuneInputs>::At<'a>,
         candidates: &mut [CandidateTracker],
+        planned: &[usize],
         sampler: CandidateSampler<'_>,
     ) -> Option<usize>
     where
         <F as TuneInputs>::At<'a>: Clone,
     {
         let (limit, required) = self.confirmation_bar()?;
-
-        for (slot, candidate) in candidates
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, candidate)| candidate.state().live && candidate.any_under(limit))
-        {
+        for &slot in planned {
+            let candidate = candidates
+                .get_mut(slot)
+                .expect("a planned slot should be one of the batch's candidates");
+            if !candidate.state().live || !candidate.any_under(limit) {
+                continue;
+            }
             let operation = operation_at(autotunables, candidate.state().index);
             let launched = self.options.track_steps.then(Instant::now);
             while candidate.state().summary.count < required
@@ -724,6 +742,23 @@ impl RoundEnd {
         } else {
             Self::Continue
         }
+    }
+}
+
+/// Place `candidate`, the slot `planner` planned last, its warmup `refused` for spilling
+/// registers, again behind the candidates its estimate, slowed by the spill, now ranks ahead of
+/// it, its kernels loaded for when it comes back; or fail it on `refused` where the planner
+/// places it no more.
+fn defer_or_fail(
+    planner: &mut FirstPassPlanner,
+    candidate: &mut CandidateTracker,
+    refused: AutotuneError,
+) {
+    let deferred = refused
+        .spill_report()
+        .is_some_and(|report| planner.defer(&report));
+    if !deferred {
+        candidate.fail(refused);
     }
 }
 

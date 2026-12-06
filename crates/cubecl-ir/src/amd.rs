@@ -86,10 +86,12 @@ impl AmdMatrixCore {
     /// columns. RDNA3 holds every A/B cell in both halves of its 32-lane wavefront, RDNA4 once;
     /// CDNA splits `k` between the four 16-lane groups of its 64-lane wavefront.
     ///
-    /// The accumulator lies along its columns, except on RDNA4: there A and B hold their
-    /// registers alike, so the backends run the instruction with them swapped and get the
-    /// transposed accumulator, along its rows as A is. A product then feeds the next one as its
-    /// A in registers, and each lane holds whole rows for a factor per row.
+    /// The accumulator lies along its columns on CDNA. On RDNA, A and B hold their registers alike,
+    /// so the backends run the instruction with them swapped and get the transposed accumulator,
+    /// along its rows as A is: each lane holds cells of one row, a factor per row reaching it in
+    /// the lane, and a product feeds the next one as its A in registers. On RDNA4 a lane holds its
+    /// row's cells as A holds them; on RDNA3 the two halves of the wavefront split a row's columns
+    /// by their parity, where A holds the whole row in both halves.
     ///
     /// # Guarantees
     ///
@@ -146,13 +148,13 @@ impl AmdMatrixCore {
     /// # Guarantees
     ///
     /// - A lane names a row of A and a column of B, on every core.
-    /// - A lane names a row of the accumulator only on RDNA4, which runs the instruction
-    ///   transposed and holds the accumulator as it holds A.
+    /// - A lane names a row of the accumulator on RDNA, which runs the instruction transposed,
+    ///   and a column on CDNA.
     pub fn lane_names_row(self, ident: MatrixIdent) -> bool {
         match ident {
             MatrixIdent::A => true,
             MatrixIdent::B => false,
-            MatrixIdent::Accumulator => self == AmdMatrixCore::Wmma(AmdWmma::Rdna4),
+            MatrixIdent::Accumulator => matches!(self, AmdMatrixCore::Wmma(_)),
         }
     }
 
@@ -472,30 +474,29 @@ mod tests {
     }
 
     /// A lane's run lies along the side it names: A's rows, B's columns, and the accumulator's
-    /// columns except on RDNA4.
+    /// columns on CDNA.
     #[test]
     fn a_lane_run_is_contiguous_along_the_side_it_names() {
         use MatrixIdent::{A, Accumulator, B};
         use MatrixLayout::{ColMajor, RowMajor};
 
-        for core in [
-            AmdMatrixCore::Wmma(AmdWmma::Rdna3),
-            AmdMatrixCore::Mfma(AmdMfma::Cdna3),
-        ] {
-            assert_eq!(core.run_layout(A), RowMajor, "{core:?}");
-            assert_eq!(core.run_layout(B), ColMajor, "{core:?}");
-            assert_eq!(core.run_layout(Accumulator), ColMajor, "{core:?}");
-        }
+        let cdna3 = AmdMatrixCore::Mfma(AmdMfma::Cdna3);
+        assert_eq!(cdna3.run_layout(A), RowMajor);
+        assert_eq!(cdna3.run_layout(B), ColMajor);
+        assert_eq!(cdna3.run_layout(Accumulator), ColMajor);
     }
 
-    /// RDNA4 runs the instruction transposed, so its accumulator is held along its rows.
+    /// RDNA runs the instruction transposed, so its accumulator is held along its rows.
     #[test]
-    fn an_rdna4_accumulator_run_is_contiguous_along_its_rows() {
-        let rdna4 = AmdMatrixCore::Wmma(AmdWmma::Rdna4);
-        assert_eq!(
-            rdna4.run_layout(MatrixIdent::Accumulator),
-            MatrixLayout::RowMajor
-        );
+    fn an_rdna_accumulator_run_is_contiguous_along_its_rows() {
+        for generation in [AmdWmma::Rdna3, AmdWmma::Rdna4] {
+            let core = AmdMatrixCore::Wmma(generation);
+            assert_eq!(
+                core.run_layout(MatrixIdent::Accumulator),
+                MatrixLayout::RowMajor,
+                "{core:?}"
+            );
+        }
     }
 
     /// An architecture the table has never heard of reports no width rather than guessing
