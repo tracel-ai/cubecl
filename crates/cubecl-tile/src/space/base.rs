@@ -346,6 +346,24 @@ impl Space {
         }
     }
 
+    /// This space with `dimension`'s extent divided by `factor`, `None` where `factor` does not
+    /// divide a static one; a dynamic extent stays dynamic, its runtime size divided where a
+    /// kernel reads it ([`Region::folded_along`](crate::Region::folded_along)).
+    ///
+    /// # Assumptions
+    ///
+    /// `factor` is positive, and the space holds `dimension`.
+    pub(crate) fn folded(&self, dimension: Dimension, factor: usize) -> Option<Space> {
+        let extent = match self.shape.extent_raw(dimension) {
+            Extent::Static(n) if n.is_multiple_of(factor) => Extent::Static(n / factor),
+            Extent::Static(_) => return None,
+            Extent::Dynamic => Extent::Dynamic,
+        };
+        let mut shape = self.shape.clone();
+        shape.extents.entries[self.shape.position(dimension)].1 = extent;
+        Some(Space::from_shape(shape))
+    }
+
     /// The leaf `levels` reach below this space.
     pub(crate) fn leaf(&self, levels: &[Level]) -> Space {
         LevelCutter::new(self, levels).cut_to_leaf()

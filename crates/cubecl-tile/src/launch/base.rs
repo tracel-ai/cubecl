@@ -125,15 +125,43 @@ impl Launcher {
         }
         .spawns(cube_dim, &cube_count)?;
         fillers_served(client, partitioning.fillers())?;
-        Ok(Launcher {
-            client: client.clone(),
-            partitioning: Arc::new(partitioning),
-            concrete: Arc::new(concrete.clone()),
+        Ok(Launcher::on_grid(
+            client.clone(),
+            partitioning,
+            &over_concrete,
             cube_count,
             cube_dim,
-            overhanging: over_concrete.as_stated().overhanging().into(),
-            leaf: Arc::new(over_concrete.leaf()),
-        })
+        ))
+    }
+
+    /// This launch over its partitioning folded by `factor` along `dimension`
+    /// ([`Partitioning::folded`]), at the concrete extent along `dimension` divided by `factor`:
+    /// what binds an operand `factor` times narrower along `dimension` beside the kernel's own,
+    /// each cube's box of it the cube's region folded
+    /// ([`Region::folded_along`](crate::Region::folded_along)).
+    ///
+    /// # Guarantees
+    ///
+    /// The same client, [`cube_count`](Self::cube_count) and [`cube_dim`](Self::cube_dim) as this
+    /// launch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Partitioning::folded`], of the kernel-form partitioning or of the concrete extents.
+    pub fn folded(&self, dimension: Dimension, factor: usize) -> Result<Launcher, Decline> {
+        let partitioning = self.partitioning.folded(dimension, factor)?;
+        let over_concrete = Partitioning::new(
+            self.concrete.as_ref().clone(),
+            self.partitioning.levels().to_vec(),
+        )
+        .folded(dimension, factor)?;
+        Ok(Launcher::on_grid(
+            self.client.clone(),
+            partitioning,
+            &over_concrete,
+            self.cube_count.clone(),
+            self.cube_dim,
+        ))
     }
 
     /// This launch, each cube holding `bytes` of shared memory, or the [`Decline`] saying the
@@ -227,6 +255,26 @@ impl Launcher {
 }
 
 impl Launcher {
+    /// `partitioning` launched on `cube_count` cubes of `cube_dim` units, `over_concrete` being its
+    /// levels over the real extents.
+    fn on_grid(
+        client: Client,
+        partitioning: Partitioning,
+        over_concrete: &Partitioning,
+        cube_count: CubeCount,
+        cube_dim: CubeDim,
+    ) -> Launcher {
+        Launcher {
+            client,
+            partitioning: Arc::new(partitioning),
+            concrete: Arc::new(over_concrete.space().clone()),
+            cube_count,
+            cube_dim,
+            overhanging: over_concrete.as_stated().overhanging().into(),
+            leaf: Arc::new(over_concrete.leaf()),
+        }
+    }
+
     /// The kernel-form space as a kernel argument.
     fn space_arg(&self) -> SpaceLaunch {
         let kernel = self.partitioning.space();
@@ -283,4 +331,38 @@ fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
         return Err(Decline::FillersWithoutBarriers { fillers });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate cubecl as test_cubecl;
+
+    use cubecl::prelude::*;
+
+    use crate::launch::test_launches::{Form, K, M, N, implied};
+    use crate::{Levels, Partitioning, Space};
+
+    /// A launch folded along `N` runs the grid it was folded from, over half the columns.
+    #[test]
+    fn a_folded_launcher_spawns_the_same_grid() {
+        let client = test_cubecl::test_device().client();
+        let product = implied(
+            &client,
+            Partitioning::new(
+                Space::new(&[(M, 300), (N, 512), (K, 64)]),
+                Levels::leaf(&[(M, 16), (N, 32), (K, 32)])
+                    .planes(&[(M, 2), (N, 2)])
+                    .walk_every(&[K])
+                    .cubes(&[M, N])
+                    .build(),
+            ),
+            Form::Dynamic,
+        );
+        let half = product.folded(N, 2).unwrap();
+
+        assert!(matches!(product.cube_count(), CubeCount::Static(10, 8, 1)));
+        assert!(matches!(half.cube_count(), CubeCount::Static(10, 8, 1)));
+        assert_eq!(half.cube_dim(), product.cube_dim());
+        assert_eq!(half.space().extent(N), 256);
+    }
 }

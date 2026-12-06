@@ -1,5 +1,6 @@
 //! A kernel prepared to store through a destination bound afterwards: the [`SinkLaunch`].
 
+use crate::Launcher;
 use crate::launch::Unbound;
 use crate::launch::arg::destination::DestinationLaunch;
 
@@ -22,6 +23,11 @@ pub trait SinkLaunch {
 
     /// The dense output's element count, which a destination standing for it must cover exactly.
     fn elements(&self) -> usize;
+
+    /// The launch the kernel's own operands were bound under: what a sink binds operands of its
+    /// own under, or under a folding of ([`Launcher::folded`]), so they share the kernel's grid.
+    /// Every implementation returns the launcher it bound the kernel's operands through.
+    fn launcher(&self) -> &Launcher;
 
     /// Launch through the destination `O`, `sink` building the output's argument from its derived
     /// spec and geometry.
