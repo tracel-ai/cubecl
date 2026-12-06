@@ -9,8 +9,8 @@ use std::{
 use cubecl_server::{
     server::Handle,
     tune::{
-        AutotuneBound, Bounds, OrderedSettings, Patience, ResourceBound, Tunable, TunableSet,
-        TuneDeviceAccess, TuneGroup, TuneStage,
+        AutotuneBound, BoundReach, Bounds, OrderedSettings, Patience, ResourceBound, Tunable,
+        TunableSet, TuneDeviceAccess, TuneGroup, TuneStage,
     },
 };
 use std::sync::Mutex;
@@ -145,6 +145,46 @@ pub fn bounded_addition_set_slow_first(
                     peak_per_s: throughput,
                 },
                 threshold_fraction: threshold,
+            }],
+            launch_overhead: Duration::ZERO,
+        }
+    }))
+}
+
+/// [`bounded_addition_set_slow_first`]'s two candidates, each the one member of an
+/// [ordered](TuneGroup::ordered) group of its own whose bound ends what `bound_reach` names, both
+/// groups at one priority so they share a batch, the slow and wrong one measured first.
+pub fn bounded_addition_set_in_two_groups(
+    client: DummyClient,
+    shapes: Vec<Vec<usize>>,
+    bound_reach: BoundReach,
+) -> TestSet {
+    let settings = OrderedSettings::default().with_bound_reach(bound_reach);
+    let slow_group = TuneGroup::ordered("slow", |_| 1, settings);
+    let fast_group = TuneGroup::ordered("fast", |_| 1, settings);
+    let op_add_slow = OneKernelAutotuneOperation::new(
+        KernelTask::new(DummyElementwiseAdditionSlowWrong),
+        client.clone(),
+    );
+    let op_add =
+        OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
+
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "add_two_groups", log_shape_input_key(&shapes))
+    })
+    .with(
+        Tunable::new("add_slow_wrong", move |inputs| op_add_slow.run(inputs))
+            .group(&slow_group, |_| 1),
+    )
+    .with(Tunable::new("add", move |inputs| op_add.run(inputs)).group(&fast_group, |_| 1))
+    .with_bounds(Arc::new(move |_key: &String, _inputs: &Vec<Handle>| {
+        Bounds {
+            bounds: vec![AutotuneBound {
+                resource: ResourceBound {
+                    amount: 1,
+                    peak_per_s: 1.0,
+                },
+                threshold_fraction: 1.0,
             }],
             launch_overhead: Duration::ZERO,
         }

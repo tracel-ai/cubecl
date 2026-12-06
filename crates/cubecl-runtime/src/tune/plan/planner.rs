@@ -10,7 +10,7 @@ use cubecl_environment::collections::{HashMap, HashSet};
 use crate::tune::cache::record::{Placement, PlannedCandidate};
 use crate::tune::panic_containment::caught;
 use crate::tune::plan::batch::Batch;
-use crate::tune::plan::group::{GroupId, Patience, TuneGroup};
+use crate::tune::plan::group::{BoundReach, GroupId, Patience, TuneGroup};
 use crate::tune::plan::membership::GroupMembership;
 
 /// Plans which tunables a tune benchmarks, and in what order: a batch at a time, each the round
@@ -28,6 +28,8 @@ pub struct TunePlanner {
     returned: HashSet<usize>,
     /// The [`Patience`] of every group that has one, by group (Keyed Usage).
     patience: HashMap<GroupId, Patience>,
+    /// The groups whose bound ends them alone (Membership Usage).
+    ending_alone: HashSet<GroupId>,
     /// Each tunable's place in each of its groups, as the key priced it, by tunable index
     /// (Position Usage).
     #[cfg(persistence)]
@@ -127,6 +129,11 @@ impl TunePlanner {
                 .iter()
                 .filter_map(|priced| Some((priced.group.id(), priced.group.patience()?)))
                 .collect(),
+            ending_alone: priced
+                .iter()
+                .filter(|priced| priced.group.bound_reach() == BoundReach::Group)
+                .map(|priced| priced.group.id())
+                .collect(),
             #[cfg(persistence)]
             placements: placements(&priced, memberships.len()),
         }
@@ -219,7 +226,8 @@ impl TunePlanner {
                 .cloned(),
             self.ungrouped.drain(..),
             &self.patience,
-        );
+        )
+        .ending_alone(&self.ending_alone);
         // A level whose every tunable was skipped or already returned says nothing of the levels
         // under it.
         if batch.is_empty() && grouped.is_some() {

@@ -24,7 +24,7 @@ use cubecl_server::server::{
 };
 use cubecl_server::{
     local_tuner,
-    tune::{LocalTuner, TunableSet},
+    tune::{BoundReach, LocalTuner, TunableSet},
 };
 use dummy::*;
 use std::sync::Arc;
@@ -2472,6 +2472,60 @@ fn autotune_bounds_unreachable_limit_benchmarks_all() {
     let obtained = client.read_one(out).unwrap().to_vec();
 
     assert_eq!(obtained, vec![4, 5, 6]);
+}
+
+/// A generous bound in a group whose bound ends it alone stops that group only: the other
+/// group's faster, correct `add` is still measured, and wins.
+#[test_log::test]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[serial_test::serial]
+fn autotune_bound_ending_its_group_lets_the_other_group_measure() {
+    static TUNER: LocalTuner<String, String> = local_tuner!("autotune_bound_ending_its_group");
+
+    let client = test_client(&DummyDevice);
+
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.empty(3);
+    let handles = vec![lhs, rhs, out.clone()];
+
+    let test_set = TUNER.init(&"test".to_string(), || {
+        let client = test_client(&DummyDevice);
+        let shapes = vec![vec![1, 3], vec![1, 3], vec![1, 3]];
+        dummy::bounded_addition_set_in_two_groups(client, shapes, BoundReach::Group)
+    });
+    TUNER.execute(&"test".to_string(), &client, test_set, handles);
+
+    let obtained = client.read_one(out).unwrap().to_vec();
+
+    assert_eq!(obtained, vec![4, 5, 6]);
+}
+
+/// The default bound ends the whole batch: the first group's slow candidate under the limit
+/// wins, and the other group's is never measured.
+#[test_log::test]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[serial_test::serial]
+fn autotune_bound_ending_the_batch_stops_every_group() {
+    static TUNER: LocalTuner<String, String> = local_tuner!("autotune_bound_ending_the_batch");
+
+    let client = test_client(&DummyDevice);
+
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.empty(3);
+    let handles = vec![lhs, rhs, out.clone()];
+
+    let test_set = TUNER.init(&"test".to_string(), || {
+        let client = test_client(&DummyDevice);
+        let shapes = vec![vec![1, 3], vec![1, 3], vec![1, 3]];
+        dummy::bounded_addition_set_in_two_groups(client, shapes, BoundReach::Batch)
+    });
+    TUNER.execute(&"test".to_string(), &client, test_set, handles);
+
+    let obtained = client.read_one(out).unwrap().to_vec();
+
+    assert_eq!(obtained, vec![0, 1, 2]);
 }
 
 /// `with_short_circuit(false)` disables early exit even when the bound is generous.

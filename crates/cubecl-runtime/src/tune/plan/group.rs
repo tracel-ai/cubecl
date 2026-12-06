@@ -50,6 +50,8 @@ enum GroupOrder {
 pub struct OrderedSettings {
     /// When to stop measuring the group's members. Without one, every member is measured.
     pub patience: Option<Patience>,
+    /// What a member confirmed under the [bounds](crate::tune::Bounds)' time limit ends.
+    pub bound_reach: BoundReach,
 }
 
 impl OrderedSettings {
@@ -57,8 +59,36 @@ impl OrderedSettings {
     pub fn with_patience(self, patience: Patience) -> Self {
         Self {
             patience: Some(patience),
+            ..self
         }
     }
+
+    /// A member confirmed under the bounds' time limit ends what `bound_reach` names.
+    pub fn with_bound_reach(self, bound_reach: BoundReach) -> Self {
+        Self {
+            bound_reach,
+            ..self
+        }
+    }
+}
+
+/// What a member of an [ordered](TuneGroup::ordered) group confirmed under the
+/// [bounds](crate::tune::Bounds)' time limit ends, in the adaptive scheduler's first pass.
+///
+/// A batch can hold the members of several groups, each a family of kernels whose best member may
+/// reach the time limit: one family's member near the roofline says nothing of whether another
+/// family's runs closer still. A group whose bound ends it alone lets the batch go on measuring the
+/// other groups' members, and the batch is then won by the fastest member confirmed under the
+/// limit, every member not confirmed having no sample under it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BoundReach {
+    /// The whole batch: its first member confirmed under the limit wins it.
+    #[default]
+    Batch,
+    /// This group alone, as running out of [`Patience`] ends it: its members after the confirmed
+    /// one are skipped, and the other groups' members are measured as if it had ended there. A
+    /// member several groups brought in is skipped once every one of them ended.
+    Group,
 }
 
 /// When to stop measuring an [ordered](TuneGroup::ordered) group: once at least
@@ -185,6 +215,11 @@ impl<K> TuneGroup<K> {
     pub(crate) fn patience(&self) -> Option<Patience> {
         self.order.patience()
     }
+
+    /// What a member under the bounds' time limit ends: the batch for a cutoff group.
+    pub(crate) fn bound_reach(&self) -> BoundReach {
+        self.order.bound_reach()
+    }
 }
 
 impl GroupOrder {
@@ -200,6 +235,13 @@ impl GroupOrder {
         match self {
             Self::Ordered(settings) => settings.patience,
             Self::Cutoff => None,
+        }
+    }
+
+    fn bound_reach(&self) -> BoundReach {
+        match self {
+            Self::Ordered(settings) => settings.bound_reach,
+            Self::Cutoff => BoundReach::Batch,
         }
     }
 }
