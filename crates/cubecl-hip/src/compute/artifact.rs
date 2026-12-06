@@ -141,6 +141,10 @@ impl ArtifactCompiler for HipArtifactCompiler {
             }
         };
 
+        // R17 spike: `R17_TRACE` prints the shared memory each kernel launches with.
+        if std::env::var("R17_TRACE").is_ok() {
+            eprintln!("R17 shared {} bytes {}", lowered.entrypoint_name, shared_mem_bytes);
+        }
         Ok(HipArtifact {
             entrypoint_name: lowered.entrypoint_name,
             shared_mem_bytes,
