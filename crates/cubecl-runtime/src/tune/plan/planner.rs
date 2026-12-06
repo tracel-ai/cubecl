@@ -10,7 +10,7 @@ use cubecl_environment::collections::{HashMap, HashSet};
 use crate::tune::cache::record::{Placement, PlannedCandidate};
 use crate::tune::panic_containment::caught;
 use crate::tune::plan::batch::Batch;
-use crate::tune::plan::group::{GroupId, Patience, TuneGroup};
+use crate::tune::plan::group::{BoundReach, GroupId, Patience, TuneGroup};
 use crate::tune::plan::membership::GroupMembership;
 
 /// Plans which tunables a tune benchmarks, and in what order: a batch at a time, each the round
@@ -28,6 +28,8 @@ pub struct TunePlanner {
     returned: HashSet<usize>,
     /// The [`Patience`] of every group that has one, by group (Keyed Usage).
     patience: HashMap<GroupId, Patience>,
+    /// The groups whose bound ends them alone (Membership Usage).
+    ending_alone: HashSet<GroupId>,
     /// Each tunable's place in each of its groups, as the key priced it, by tunable index
     /// (Position Usage).
     #[cfg(persistence)]
@@ -127,6 +129,11 @@ impl TunePlanner {
                 .iter()
                 .filter_map(|priced| Some((priced.group.id(), priced.group.patience()?)))
                 .collect(),
+            ending_alone: priced
+                .iter()
+                .filter(|priced| priced.group.bound_reach() == BoundReach::Group)
+                .map(|priced| priced.group.id())
+                .collect(),
             #[cfg(persistence)]
             placements: placements(&priced, memberships.len()),
         }
@@ -219,7 +226,8 @@ impl TunePlanner {
                 .cloned(),
             self.ungrouped.drain(..),
             &self.patience,
-        );
+        )
+        .ending_alone(&self.ending_alone);
         // A level whose every tunable was skipped or already returned says nothing of the levels
         // under it.
         if batch.is_empty() && grouped.is_some() {
@@ -286,7 +294,8 @@ fn priced<'g, K: Debug>(
 }
 
 /// The plan of each group priority of `priced`, an ordered group as one level at its best
-/// member's priority.
+/// member's priority, and the ordered groups whose bound ends them alone as one level at the best
+/// of theirs: those race in one batch ([`BoundReach::Group`]).
 fn group_plans<K>(priced: &[PricedMembership<'_, K>]) -> BTreeMap<i8, GroupPlan> {
     let mut ordered_levels = HashMap::<GroupId, i8>::new();
     for member in priced
@@ -298,6 +307,7 @@ fn group_plans<K>(priced: &[PricedMembership<'_, K>]) -> BTreeMap<i8, GroupPlan>
             .and_modify(|level| *level = (*level).max(member.priority))
             .or_insert(member.priority);
     }
+    raise_groups_ending_alone(priced, &mut ordered_levels);
 
     let mut groups = BTreeMap::<i8, GroupPlan>::new();
     for member in priced {
@@ -321,6 +331,33 @@ fn group_plans<K>(priced: &[PricedMembership<'_, K>]) -> BTreeMap<i8, GroupPlan>
         tunables.insert(at, planned);
     }
     groups
+}
+
+/// Raise every ordered group whose bound ends it alone to the highest level among those of its
+/// group priority, so they share one batch: one family's member reaching the bound in an earlier
+/// batch would otherwise win the tune before a later family's members are measured.
+fn raise_groups_ending_alone<K>(
+    priced: &[PricedMembership<'_, K>],
+    ordered_levels: &mut HashMap<GroupId, i8>,
+) {
+    let ending_alone = |member: &&PricedMembership<'_, K>| {
+        member.group.bound_reach() == BoundReach::Group
+            && ordered_levels.contains_key(&member.group.id())
+    };
+    let mut shared = HashMap::<i8, i8>::new();
+    for member in priced.iter().filter(ending_alone) {
+        let level = ordered_levels[&member.group.id()];
+        shared
+            .entry(member.group_priority)
+            .and_modify(|best| *best = (*best).max(level))
+            .or_insert(level);
+    }
+    let raised: Vec<(GroupId, i8)> = priced
+        .iter()
+        .filter(ending_alone)
+        .map(|member| (member.group.id(), shared[&member.group_priority]))
+        .collect();
+    ordered_levels.extend(raised);
 }
 
 /// The placements of each of `len` tunables, in the order it joined its groups.
@@ -719,6 +756,30 @@ mod tests {
 
         assert_eq!(indices(&plan.plan_next()), vec![1, 3, 4, 0]);
         assert!(plan.plan_next().is_empty());
+    }
+
+    #[test]
+    fn test_plan_groups_ending_alone_share_one_batch() {
+        // Two ordered groups of one group priority, their best members at different levels: each
+        // is a batch of its own, unless both end alone, when they share the higher level's batch,
+        // each member still ordered by its own priority.
+        let batches = |bound_reach: BoundReach| {
+            let settings = OrderedSettings::default().with_bound_reach(bound_reach);
+            let high = TuneGroup::<FakeAutotuneKey>::ordered("high", |_| 1, settings);
+            let low = TuneGroup::<FakeAutotuneKey>::ordered("low", |_| 1, settings);
+            let tunables = [
+                Tunable::<FakeAutotuneKey, (), ()>::new("fake", fake_kernel).group(&low, |_| 0),
+                Tunable::new("fake", fake_kernel).group(&high, |_| 9),
+                Tunable::new("fake", fake_kernel).group(&high, |_| 5),
+            ];
+            let mut plan = plan_of(&FakeAutotuneKey, &tunables);
+            core::iter::from_fn(|| Some(plan.plan_next()).filter(|batch| !batch.is_empty()))
+                .map(|batch| indices(&batch))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(batches(BoundReach::Batch), vec![vec![1, 2], vec![0]]);
+        assert_eq!(batches(BoundReach::Group), vec![vec![1, 2, 0]]);
     }
 
     #[test]
