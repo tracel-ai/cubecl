@@ -30,6 +30,21 @@ fn sum<F: Float>(input: &[F], output: &mut [F], #[comptime] end: Option<u32>) {
 Note that if you provide a variable `end` that can't be determined at compile time, a panic will
 arise when trying to execute that kernel.
 
+## Keeping Work Inside a Branch
+
+At a divergent branch, the optimizer may hoist work out of the branches so it runs once for every
+unit instead of once on each path. When each branch reads different memory, such as one input out of
+many, that turns one read into a read per branch. Mark the `if` with `no_speculate` to keep its work
+inside the branch.
+
+```rust
+#[cube]
+fn select<F: Float>(lhs: &Tensor<F>, rhs: &Tensor<F>, pos: usize, take_lhs: bool) -> F {
+    #[no_speculate]
+    if take_lhs { lhs[pos % lhs.len()] } else { rhs[pos % rhs.len()] }
+}
+```
+
 ## Feature Specialization
 
 You could also achieve the sum using plane operations. We will write a kernel that uses that
