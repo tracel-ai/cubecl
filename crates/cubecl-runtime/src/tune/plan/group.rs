@@ -88,6 +88,10 @@ pub enum BoundReach {
     /// This group alone, as running out of [`Patience`] ends it: its members after the confirmed
     /// one are skipped, and the other groups' members are measured as if it had ended there. A
     /// member several groups brought in is skipped once every one of them ended.
+    ///
+    /// The groups of one group priority that end alone are planned in one batch, at the level of
+    /// the best member among them, each member still placed by its own priority: a tune stops at
+    /// the first batch a member serves, so a group in a later batch would never be measured.
     Group,
 }
 

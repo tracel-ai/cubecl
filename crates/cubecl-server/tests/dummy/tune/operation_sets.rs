@@ -176,7 +176,9 @@ pub fn bounded_addition_set_in_two_groups(
         Tunable::new("add_slow_wrong", move |inputs| op_add_slow.run(inputs))
             .group(&slow_group, |_| 1),
     )
-    .with(Tunable::new("add", move |inputs| op_add.run(inputs)).group(&fast_group, |_| 1))
+    // Below the slow member, as a family listed after another's: alone, its group is a batch of
+    // its own after the slow one's.
+    .with(Tunable::new("add", move |inputs| op_add.run(inputs)).group(&fast_group, |_| 0))
     .with_bounds(Arc::new(move |_key: &String, _inputs: &Vec<Handle>| {
         Bounds {
             bounds: vec![AutotuneBound {
