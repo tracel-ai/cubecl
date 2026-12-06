@@ -692,6 +692,15 @@ fn e2m1_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32) {
 /// [`e2m1_products_scaled_by`] of the four codes from `first` on.
 #[cube]
 fn e2m1_products_from<O: Numeric>(scale: f32, #[comptime] first: usize) -> u32 {
+    // R17 spike: `R17_NODECODE` drops the scale and takes the unscaled magnitudes' bytes, as no
+    // decode could cost less: wrong products, for timing only.
+    if comptime!(std::env::var("R17_NODECODE").is_ok()) {
+        let unscaled = comptime!((0..FP8_PER_WORD).fold(0u32, |word, code| {
+            let magnitude = e2m1::from_bits((first + code) as u8).to_f32();
+            word | (u32::from(cubecl::e4m3::from_f32(magnitude).to_bits()) << (8 * code))
+        }));
+        return unscaled.runtime();
+    }
     let size!(W) = FP8_PER_WORD;
     let mut magnitudes = Vector::<f32, W>::empty();
     #[unroll]

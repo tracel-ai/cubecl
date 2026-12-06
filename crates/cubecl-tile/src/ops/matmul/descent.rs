@@ -204,7 +204,10 @@ impl Descent {
         // expanded step by step.
         let contraction_only = comptime!(steps_contraction_only(&acc.placement()));
         let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
-        let walk = if comptime!(contraction_only && lhs_memory && rhs_memory) {
+        // R17 spike: `R17_UNROLL` unrolls the walk, so the next step's loads can rise above
+        // this step's instructions.
+        let unroll_all = comptime!(std::env::var("R17_UNROLL").is_ok());
+        let walk = if comptime!(contraction_only && lhs_memory && rhs_memory && !unroll_all) {
             walk
         } else {
             walk.unrolled()
