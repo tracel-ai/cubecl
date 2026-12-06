@@ -2,11 +2,24 @@
 
 use cubecl::{prelude::*, unexpanded};
 
-use crate::{ComputeScope, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk};
+use crate::{
+    ComputeScope, Decline, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk,
+};
 
 use super::StatedPartitioning;
 use crate::launch::arg::last_arrival;
 use crate::launch::arg::relay;
+
+/// Why a partitioning does not fold by a factor of zero.
+const FOLDED_BY_NOTHING: &str = "a partitioning folds by a positive factor";
+
+/// Why a partitioning does not fold where the factor does not divide the extent.
+const FOLD_CUTS_THE_EXTENT: &str =
+    "the folding factor should divide the extent along the folded dimension";
+
+/// Why a partitioning does not fold where the factor does not divide a level's tile.
+const FOLD_CUTS_A_TILE: &str =
+    "the folding factor should divide every level's tile along the folded dimension";
 
 /// A space with the levels that partition it, outermost first: what a kernel's loops iterate.
 ///
@@ -99,6 +112,54 @@ impl Partitioning {
         }
         .assert_valid();
         Self { space, levels }
+    }
+
+    /// This partitioning folded by `factor` along `dimension`: `dimension`'s extent and every
+    /// level's tile along it divided by `factor`, everything else as it is. What an operand
+    /// `factor` times narrower along `dimension` than the space is cut by, each of its boxes the
+    /// one a region of this partitioning covers, folded
+    /// ([`Region::folded_along`](crate::Region::folded_along)).
+    ///
+    /// # Assumptions
+    ///
+    /// The space holds `dimension`.
+    ///
+    /// # Guarantees
+    ///
+    /// - The same levels, in the same cube order, so the same cube count and cube dim.
+    /// - Every level's count of tiles along `dimension` is unchanged, so a region's step
+    ///   coordinates name the same cube and the same instances in both.
+    /// - A dynamic extent stays dynamic.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Unserved`] where `factor` is zero, or does not divide a level's tile along
+    /// `dimension` or a static extent along it.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimension` breaks the Assumption.
+    pub fn folded(&self, dimension: Dimension, factor: usize) -> Result<Partitioning, Decline> {
+        if factor == 0 {
+            return Err(Decline::Unserved {
+                why: FOLDED_BY_NOTHING,
+            });
+        }
+        let space = self
+            .space
+            .folded(dimension, factor)
+            .ok_or(Decline::Unserved {
+                why: FOLD_CUTS_THE_EXTENT,
+            })?;
+        let levels = self
+            .levels
+            .iter()
+            .map(|level| level.folded(dimension, factor))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Decline::Unserved {
+                why: FOLD_CUTS_A_TILE,
+            })?;
+        Ok(Partitioning::new(space, levels))
     }
 
     /// This partitioning with every extent `Dynamic`.
@@ -417,6 +478,78 @@ mod tests {
         let partitioning = cpu_matmul_nest(64, 64, 18);
         assert!(partitioning.overhangs(K));
         assert!(!partitioning.overhangs(M));
+    }
+
+    /// The cubes a static count launches along x, y and z.
+    fn grid(count: CubeCount) -> Option<(u32, u32, u32)> {
+        match count {
+            CubeCount::Static(x, y, z) => Some((x, y, z)),
+            CubeCount::Dynamic(_) => None,
+        }
+    }
+
+    /// A cube grid over `M`/`N` in snaking strips, planes and a `K` walk below it, at an `N` the
+    /// cube tile overhangs.
+    fn swizzled_grid(n: usize, leaf_n: usize) -> Partitioning {
+        Partitioning::new(
+            Space::new(&[(M, 192), (N, n), (K, 64)]),
+            Levels::leaf(&[(M, 16), (N, leaf_n), (K, 32)])
+                .planes(&[(M, 2), (N, 2)])
+                .walk_every(&[K])
+                .cubes(&[M, N])
+                .ordered(crate::CubeOrder::SwizzleRow(2))
+                .build(),
+        )
+    }
+
+    /// Folding by 2 along `N` halves its extent and every tile along it, and keeps the grid: the
+    /// count of cubes along `N` is the same at the halved overhanging extent.
+    #[test]
+    fn a_folded_partitioning_keeps_the_grid_and_order() {
+        let product = swizzled_grid(200, 32);
+        let folded = product.folded(N, 2).unwrap();
+
+        assert_eq!(folded, swizzled_grid(100, 16));
+        assert_eq!(grid(folded.cube_count()), grid(product.cube_count()));
+        assert_eq!(folded.cube_dim(32), product.cube_dim(32));
+        assert_eq!(folded.levels()[0].order(), product.levels()[0].order());
+    }
+
+    #[test]
+    fn folding_declines_a_tile_the_factor_does_not_divide() {
+        assert_eq!(
+            swizzled_grid(192, 24).folded(N, 16),
+            Err(Decline::Unserved {
+                why: FOLD_CUTS_A_TILE
+            })
+        );
+    }
+
+    #[test]
+    fn folding_declines_an_extent_the_factor_does_not_divide() {
+        assert_eq!(
+            swizzled_grid(201, 32).folded(N, 2),
+            Err(Decline::Unserved {
+                why: FOLD_CUTS_THE_EXTENT
+            })
+        );
+    }
+
+    #[test]
+    fn folding_by_nothing_declines() {
+        assert_eq!(
+            swizzled_grid(200, 32).folded(N, 0),
+            Err(Decline::Unserved {
+                why: FOLDED_BY_NOTHING
+            })
+        );
+    }
+
+    /// A dynamic extent has no size to divide on the host, and stays dynamic.
+    #[test]
+    fn a_dynamic_extent_folds_to_a_dynamic_one() {
+        let dynamic = swizzled_grid(200, 32).all_dynamic();
+        assert!(dynamic.folded(N, 2).unwrap().space().is_dynamic(N));
     }
 
     #[test]

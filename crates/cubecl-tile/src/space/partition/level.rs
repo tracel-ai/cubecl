@@ -496,6 +496,28 @@ impl Level {
         self.named_cut(dimension).map(|cut| cut.spread)
     }
 
+    /// This level with its tile along `dimension` divided by `factor`, its count and everything
+    /// else unchanged; `None` where `factor` does not divide that tile. A level that does not name
+    /// `dimension` folds to itself.
+    ///
+    /// # Assumptions
+    ///
+    /// `factor` is positive.
+    pub(crate) fn folded(&self, dimension: Dimension, factor: usize) -> Option<Level> {
+        let Some(cut) = self.named_cut(dimension) else {
+            return Some(self.clone());
+        };
+        if !cut.tile.is_multiple_of(factor) {
+            return None;
+        }
+        let mut folded = self.clone();
+        folded.cuts.entries[self.cuts.position(dimension)].1 = Cut {
+            tile: cut.tile / factor,
+            ..cut
+        };
+        Some(folded)
+    }
+
     /// The cut of `dimension`, where the level names it.
     fn named_cut(&self, dimension: Dimension) -> Option<Cut> {
         if self.cuts.contains(dimension) {

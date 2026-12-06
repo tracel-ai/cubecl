@@ -80,6 +80,36 @@ impl Region {
     pub fn over(&self, #[comptime] level: &Level) -> Walk {
         Walk::of(&self.child(), level.clone(), self.clone())
     }
+
+    /// This region under its partitioning folded by `factor` along `dimension`
+    /// ([`Partitioning::folded`]): the same step coordinates, so the box an operand bound under the
+    /// folded partitioning holds for the same cube and instances. A product whose columns pair up
+    /// reaches its half-width output at its own region folded by 2 along its columns.
+    ///
+    /// # Assumptions
+    ///
+    /// The region's partitioning, and every level its path took, fold by `factor` along
+    /// `dimension` ([`Partitioning::folded`] returns `Ok`).
+    ///
+    /// # Guarantees
+    ///
+    /// [`origin`](Self::origin) along `dimension` is this region's divided by `factor`, and along
+    /// every other dimension this region's.
+    ///
+    /// # Panics
+    ///
+    /// While the kernel expands, where the region breaks the Assumption.
+    pub fn folded_along(
+        &self,
+        #[comptime] dimension: Dimension,
+        #[comptime] factor: usize,
+    ) -> Region {
+        Region::new(
+            self.step_coords.clone(),
+            self.folded_sizes(dimension, factor),
+            comptime!(self.path.folded(dimension, factor)),
+        )
+    }
 }
 
 #[cube]
@@ -191,6 +221,26 @@ impl Region {
         self.coord(COPIED_LINE_DIMENSION)
     }
 
+    /// The root's runtime sizes with `dimension`'s divided by `factor`.
+    fn folded_sizes(
+        &self,
+        #[comptime] dimension: Dimension,
+        #[comptime] factor: usize,
+    ) -> Sequence<usize> {
+        let n = comptime!(self.sizes.len());
+        let at = comptime!(self.path.root_position(dimension));
+        let mut sizes = Sequence::<usize>::new();
+        #[unroll]
+        for i in 0..n {
+            sizes.push(folded_size(
+                *self.sizes.index(i),
+                comptime!(i == at),
+                factor,
+            ));
+        }
+        sizes
+    }
+
     /// This path with one more level's coordinates below it.
     pub(crate) fn below(&self, coords: Coords<u32>, #[comptime] level: &Level) -> Region {
         let n = comptime!(self.step_coords.len());
@@ -224,6 +274,17 @@ fn col_coordinate(c1: usize, #[comptime] leads: bool) -> u32 {
 #[cube(harness)]
 fn origin_past(origin: usize, coord: usize, #[comptime] tile: usize) -> usize {
     origin.plus(coord.times(tile.runtime()))
+}
+
+/// A root dimension's runtime size under a fold: `size` divided by `factor` where it `folds`, as
+/// it is elsewhere.
+#[cube(harness)]
+fn folded_size(size: usize, #[comptime] folds: bool, #[comptime] factor: usize) -> usize {
+    if folds {
+        size.divided_by(factor.runtime())
+    } else {
+        size
+    }
 }
 
 /// Host-side stand-in for `for plane in cube`; never runs.
@@ -323,5 +384,63 @@ mod tests {
     #[test]
     fn a_position_off_the_column_group_takes_zero() {
         assert_eq!(col_coordinate::harness::<TestRuntime>(5, false), 0);
+    }
+
+    #[test]
+    fn a_folded_size_is_divided_by_the_factor() {
+        assert_eq!(folded_size::harness::<TestRuntime>(300, true, 2), 150);
+    }
+
+    #[test]
+    fn a_size_off_the_folded_dimension_is_kept() {
+        assert_eq!(folded_size::harness::<TestRuntime>(300, false, 2), 300);
+    }
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    /// The origins along `M` and `N` of the region at cube `(cube_m, cube_n)` and plane
+    /// `(plane_m, plane_n)` of `partitioning`, a cube level then a plane level over `[M, N]`,
+    /// folded by `factor` along `N`.
+    #[cube(harness)]
+    fn folded_origins(
+        cube_m: u32,
+        cube_n: u32,
+        plane_m: u32,
+        plane_n: u32,
+        #[comptime] partitioning: Partitioning,
+        #[comptime] factor: usize,
+    ) -> (usize, usize) {
+        let space = Space::with_sizes(&comptime!(partitioning.space().clone()), Sequence::new());
+        let cubes = comptime!(partitioning.level(0));
+        let planes = comptime!(partitioning.level(1));
+        let mut cube = Coords::<u32>::new();
+        cube.push(cube_m);
+        cube.push(cube_n);
+        let mut plane = Coords::<u32>::new();
+        plane.push(plane_m);
+        plane.push(plane_n);
+        let region = Region::rooted(&space, comptime!(partitioning.levels().to_vec()), 0usize)
+            .below(cube, &cubes)
+            .below(plane, &planes)
+            .folded_along(N, factor);
+        (region.origin(M), region.origin(N))
+    }
+
+    /// Cubes of `32 × 64`, planes of `16 × 32`: plane `(1, 1)` of cube `(3, 2)` starts at
+    /// `(112, 160)`, which folds by 2 along `N` to `(112, 80)`.
+    #[test]
+    fn a_folded_region_divides_its_origin_along_the_dimension() {
+        let partitioning = Partitioning::new(
+            Space::new(&[(M, 256), (N, 512)]),
+            crate::Levels::leaf(&[(M, 16), (N, 32)])
+                .planes(&[(M, 2), (N, 2)])
+                .cubes(&[M, N])
+                .build(),
+        );
+        assert_eq!(
+            folded_origins::harness::<TestRuntime>(3, 2, 1, 1, partitioning, 2),
+            (112, 80)
+        );
     }
 }

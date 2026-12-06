@@ -118,6 +118,34 @@ impl Path {
         self.depth() == self.root.levels().len()
     }
 
+    /// This path under its root's partitioning folded by `factor` along `dimension`
+    /// ([`Partitioning::folded`]), every level it took folded alike.
+    ///
+    /// # Panics
+    ///
+    /// Where the root's partitioning or a level the path took does not fold by `factor`.
+    pub(crate) fn folded(&self, dimension: Dimension, factor: usize) -> Path {
+        let root = self
+            .root
+            .folded(dimension, factor)
+            .expect("the region's partitioning should fold by the factor");
+        let levels = self
+            .levels
+            .iter()
+            .map(|level| {
+                level
+                    .folded(dimension, factor)
+                    .expect("every level the region's path took should fold by the factor")
+            })
+            .collect();
+        Path::new(self.base, root, levels)
+    }
+
+    /// Where `dimension` sits in the root's space: the position of its runtime size.
+    pub(crate) fn root_position(&self, dimension: Dimension) -> usize {
+        self.root.space().position(dimension)
+    }
+
     /// This path one level further down.
     pub fn below(&self, level: Level) -> Path {
         let mut levels = self.levels.clone();
