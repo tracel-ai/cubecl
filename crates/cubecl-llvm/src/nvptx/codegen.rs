@@ -295,7 +295,10 @@ fn compile(
 unsafe fn lower_to_device_libs(module: llvm_sys::prelude::LLVMModuleRef) -> Result<(), String> {
     unsafe {
         lower_printf_to_vprintf(module)?;
-        if redirect_intrinsics(module, &Libdevice)? {
+        let redirected = redirect_intrinsics(module, &Libdevice)?;
+        let uses_fmod =
+            !llvm_sys::core::LLVMGetNamedFunction(module, c"__nv_fmodf".as_ptr()).is_null();
+        if redirected || uses_fmod {
             link_libdevice(module)?;
         }
         Ok(())
