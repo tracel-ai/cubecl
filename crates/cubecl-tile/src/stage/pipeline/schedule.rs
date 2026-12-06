@@ -504,6 +504,9 @@ fn run_laps(
     body: &mut dyn FnMut(&Scope, NativeExpand<usize>),
 ) {
     let range = RangeExpand::new(from, to);
+    if std::env::var("R17_TRACE").is_ok() {
+        eprintln!("R17 run_laps unroll {unroll}");
+    }
     if unroll {
         range.expand_unroll(scope, body);
     } else {

@@ -59,6 +59,14 @@ impl Descent {
         // A clone holds the same fragments: writes through it land in `acc`.
         let grid = acc.clone();
         let descent = Self::of_tile(&grid, lhs, rhs);
+        comptime!(if std::env::var("R17_TRACE").is_ok() {
+            eprintln!(
+                "R17 descent {descent:?} acc levels {:?} lhs {:?} rhs {:?}",
+                grid.placement().levels,
+                lhs.placement().levels,
+                rhs.placement().levels
+            );
+        });
         match comptime!(descent) {
             Descent::Here => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs),
             Descent::Steps(instruction) => Self::steps::<E, Lhs, Rhs>(&grid, lhs, rhs, instruction),
@@ -207,6 +215,11 @@ impl Descent {
         // R17 spike: `R17_UNROLL` unrolls the walk, so the next step's loads can rise above
         // this step's instructions.
         let unroll_all = comptime!(std::env::var("R17_UNROLL").is_ok());
+        comptime!(if std::env::var("R17_TRACE").is_ok() {
+            eprintln!(
+                "R17 steps contraction_only {contraction_only} lhs memory {lhs_memory} rhs memory {rhs_memory} unroll {unroll_all}"
+            );
+        });
         let walk = if comptime!(contraction_only && lhs_memory && rhs_memory && !unroll_all) {
             walk
         } else {
