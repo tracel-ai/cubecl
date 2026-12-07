@@ -370,12 +370,13 @@ mod tests {
 
     /// Bytes that count how many times they were freed.
     struct CountingAllocationController {
-        frees: alloc::rc::Rc<Cell<u32>>,
+        frees: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
     }
 
     impl Drop for CountingAllocationController {
         fn drop(&mut self) {
-            self.frees.set(self.frees.get() + 1);
+            self.frees
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -408,7 +409,7 @@ mod tests {
         }
     }
 
-    fn counted_bytes(frees: &alloc::rc::Rc<Cell<u32>>) -> Bytes {
+    fn counted_bytes(frees: &alloc::sync::Arc<core::sync::atomic::AtomicU32>) -> Bytes {
         // SAFETY: the controller holds zero bytes, all of them initialized.
         unsafe {
             Bytes::from_controller(
@@ -424,7 +425,7 @@ mod tests {
     #[test]
     fn a_dropped_queue_frees_nothing_it_holds() {
         let device = MockDevice::default();
-        let frees = alloc::rc::Rc::new(Cell::new(0u32));
+        let frees = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
         let mut queue = PendingDropQueue::new(test_policy());
         queue.push(counted_bytes(&frees));
         queue.flush(device.factory());
@@ -432,7 +433,7 @@ mod tests {
 
         drop(queue);
 
-        assert_eq!(frees.get(), 0);
+        assert_eq!(frees.load(core::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -488,7 +489,7 @@ mod tests {
     #[test]
     fn a_reached_batch_is_freed_without_waiting() {
         let device = MockDevice::default();
-        let frees = alloc::rc::Rc::new(Cell::new(0u32));
+        let frees = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
         let mut queue = PendingDropQueue::new(test_policy());
         queue.push(counted_bytes(&frees));
         queue.flush(device.factory());
@@ -497,7 +498,7 @@ mod tests {
         queue.push(sample_bytes());
         queue.flush(device.factory());
 
-        assert_eq!(frees.get(), 1);
+        assert_eq!(frees.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(device.sync_count.get(), 0);
         assert_eq!(held_lens(&queue), vec![1]);
     }
@@ -507,7 +508,7 @@ mod tests {
     #[test]
     fn an_unreached_batch_stays_held() {
         let device = MockDevice::default();
-        let frees = alloc::rc::Rc::new(Cell::new(0u32));
+        let frees = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
         let mut queue = PendingDropQueue::new(test_policy());
         queue.push(counted_bytes(&frees));
         queue.flush(device.factory());
@@ -515,7 +516,7 @@ mod tests {
         queue.push(sample_bytes());
         queue.flush(device.factory());
 
-        assert_eq!(frees.get(), 0);
+        assert_eq!(frees.load(core::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(device.sync_count.get(), 0);
         assert_eq!(held_lens(&queue), vec![1, 1]);
     }
@@ -525,7 +526,7 @@ mod tests {
     #[test]
     fn every_reached_batch_is_freed_while_newer_ones_stay() {
         let device = MockDevice::default();
-        let frees = alloc::rc::Rc::new(Cell::new(0u32));
+        let frees = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
         let mut queue = PendingDropQueue::new(test_policy());
         for _ in 0..3 {
             queue.push(counted_bytes(&frees));
@@ -536,7 +537,7 @@ mod tests {
         queue.push(sample_bytes());
         queue.flush(device.factory());
 
-        assert_eq!(frees.get(), 2);
+        assert_eq!(frees.load(core::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(device.sync_count.get(), 0);
         assert_eq!(held_lens(&queue), vec![1, 1]);
     }
@@ -604,7 +605,7 @@ mod tests {
     #[test]
     fn a_failed_query_retires_the_batch() {
         let device = MockDevice::default();
-        let frees = alloc::rc::Rc::new(Cell::new(0u32));
+        let frees = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
         let mut queue = PendingDropQueue::new(test_policy());
         queue.push(counted_bytes(&frees));
         queue.flush(device.factory());
@@ -613,7 +614,7 @@ mod tests {
         queue.push(sample_bytes());
         queue.flush(device.factory());
 
-        assert_eq!(frees.get(), 1);
+        assert_eq!(frees.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(device.sync_count.get(), 0);
         assert_eq!(held_lens(&queue), vec![1]);
     }

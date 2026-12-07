@@ -225,25 +225,9 @@ impl AllocationController for SharedBytesAllocationController {
 
     unsafe fn copy_into(&self, buf: &mut [u8]) {
         match self.controller.get() {
-            Some(controller) => {
-                // Use the mutable controller's data
-                let memory = controller
-                    .memory(AccessPolicy::default())
-                    .expect("shared: host access failed");
-                let copy_len = buf.len().min(memory.len());
-                let memory_slice = &memory[..copy_len];
-                // SAFETY: By construction, bytes are initialized.
-                let data = unsafe {
-                    core::slice::from_raw_parts(memory_slice.as_ptr().cast(), memory_slice.len())
-                };
-                buf[..copy_len].copy_from_slice(data);
-            }
-            None => {
-                // Copy directly from shared bytes
-                let src: &[u8] = &self.bytes;
-                let copy_len = buf.len().min(src.len());
-                buf[..copy_len].copy_from_slice(&src[..copy_len]);
-            }
+            // SAFETY: the caller's `buf` is no longer than the bytes, all of them initialized.
+            Some(controller) => unsafe { controller.copy_into(buf) },
+            None => buf.copy_from_slice(&self.bytes[..buf.len()]),
         }
     }
 

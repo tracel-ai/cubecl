@@ -21,7 +21,8 @@
 //! ```
 
 use super::{
-    AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes, SplitError,
+    AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes, Reader,
+    SplitError,
     default_controller::{MAX_ALIGN, NativeAllocationController},
 };
 use crate::sync::Arc;
@@ -59,21 +60,21 @@ impl SharedAllocationController {
         }
     }
 
-    /// The shared view, valid as long as no copy-on-write has occurred.
-    fn view(&self) -> &[u8] {
-        &self.inner[self.offset..self.offset + self.len]
+    /// The shared view, read from `inner` as `policy` allows.
+    fn view(&self, policy: AccessPolicy) -> Result<&[u8], AccessError> {
+        Ok(&self.inner.read(Reader { policy })?[self.offset..self.offset + self.len])
     }
 
     /// Copy the shared view into a private, writable native allocation on first call.
     /// Called lazily on first mutable access (copy-on-write).
-    fn init_mutable(&self) -> &dyn AllocationController {
-        &**self.controller.call_once(|| {
+    fn init_mutable(&self, policy: AccessPolicy) -> Result<&dyn AllocationController, AccessError> {
+        let controller = self.controller.try_call_once(|| {
             // Allocate with `MAX_ALIGN` to keep the data usable for any element type.
-            Box::new(
-                NativeAllocationController::alloc_with_data(self.view(), MAX_ALIGN)
-                    .expect("failed to allocate copy-on-write buffer for shared bytes"),
-            ) as Box<dyn AllocationController>
-        })
+            let controller = NativeAllocationController::alloc_with_data(self.view(policy)?, MAX_ALIGN)
+                .expect("a copy of shared bytes should have a valid layout");
+            Ok::<_, AccessError>(Box::new(controller) as Box<dyn AllocationController>)
+        })?;
+        Ok(&**controller)
     }
 }
 
@@ -82,9 +83,13 @@ impl AllocationController for SharedAllocationController {
         if self.controller.is_completed() {
             MAX_ALIGN
         } else {
-            // Report the inner allocation's alignment. `try_into_vec` still
-            // fails because `try_detach` is never implemented for shared bytes.
-            self.inner.align()
+            // The view's first byte is `offset` bytes into the inner one.
+            // `try_into_vec` still fails because `try_detach` is never
+            // implemented for shared bytes.
+            match self.offset {
+                0 => self.inner.align(),
+                offset => self.inner.align().min(1 << offset.trailing_zeros()),
+            }
         }
     }
 
@@ -109,8 +114,8 @@ impl AllocationController for SharedAllocationController {
             // After copy-on-write, read from the private controller.
             Some(controller) => controller.memory(policy),
             None => {
-                // Reading the shared view is always zero-copy, so no policy check is needed.
-                let slice = self.view();
+                // Reading the shared view copies only what reading `inner` copies.
+                let slice = self.view(policy)?;
                 // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` share a layout, and every
                 // byte of the shared view is initialized.
                 Ok(unsafe { core::slice::from_raw_parts(slice.as_ptr().cast(), slice.len()) })
@@ -127,7 +132,7 @@ impl AllocationController for SharedAllocationController {
             return Err(AccessError::WouldCopy);
         }
         // Trigger copy-on-write so we never mutate the shared allocation.
-        self.init_mutable();
+        self.init_mutable(policy)?;
 
         // SAFETY: `init_mutable` guarantees the private controller is set, and `&mut self` is
         // exclusive.
@@ -192,21 +197,13 @@ impl AllocationController for SharedAllocationController {
 
     unsafe fn copy_into(&self, buf: &mut [u8]) {
         match self.controller.get() {
-            Some(controller) => {
-                let memory = controller
-                    .memory(AccessPolicy::default())
-                    .expect("shared: host access failed");
-                let copy_len = buf.len().min(memory.len());
-                // SAFETY: every byte of the private buffer up to its length is initialized.
-                let data =
-                    unsafe { core::slice::from_raw_parts(memory.as_ptr().cast::<u8>(), copy_len) };
-                buf[..copy_len].copy_from_slice(data);
-            }
-            None => {
-                let src = self.view();
-                let copy_len = buf.len().min(src.len());
-                buf[..copy_len].copy_from_slice(&src[..copy_len]);
-            }
+            // SAFETY: the caller's `buf` is no longer than the view, all of it initialized.
+            Some(controller) => unsafe { controller.copy_into(buf) },
+            None => buf.copy_from_slice(
+                &self
+                    .view(AccessPolicy::default())
+                    .expect("the shared bytes should read")[..buf.len()],
+            ),
         }
     }
 }

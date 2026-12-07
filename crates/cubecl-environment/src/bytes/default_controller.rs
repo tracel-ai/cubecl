@@ -228,6 +228,12 @@ impl AllocationController for NativeAllocationController<'_> {
     }
 }
 
+// SAFETY: the controller owns its allocation alone, and hands out `&mut` access
+// only through `&mut self`.
+unsafe impl Send for NativeAllocationController<'_> {}
+// SAFETY: as `Send`; `&self` only reads the allocation.
+unsafe impl Sync for NativeAllocationController<'_> {}
+
 impl Drop for NativeAllocationController<'_> {
     fn drop(&mut self) {
         let layout = unsafe {

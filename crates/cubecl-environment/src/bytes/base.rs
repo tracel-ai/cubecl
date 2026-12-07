@@ -86,7 +86,7 @@ pub enum SplitPolicy {
 ///
 /// This trait enables type erasure of the allocator after an ``Allocation`` is created, while still
 /// providing methods to modify or manage an existing ``Allocation``.
-pub trait AllocationController {
+pub trait AllocationController: Send + Sync {
     /// The alignment this allocation was created with.
     fn alloc_align(&self) -> usize;
 
@@ -179,7 +179,7 @@ pub trait AllocationController {
     ///
     /// # Safety
     ///
-    /// Ensures the length provided reflect initialized values in the current allocation controller.
+    /// `buf.len()` is at most the initialized length of the allocation.
     unsafe fn copy_into(&self, buf: &mut [u8]) {
         let len = buf.len();
         let memory = self
@@ -387,8 +387,8 @@ impl Bytes {
         let controller = crate::bytes::file::FileAllocationController::new(file, size, offset);
 
         Self {
+            len: controller.capacity(),
             controller: Box::new(controller),
-            len: size as usize,
         }
     }
 
@@ -407,8 +407,8 @@ impl Bytes {
         );
 
         Self {
+            len: controller.capacity(),
             controller: Box::new(controller),
-            len: size as usize,
         }
     }
 
@@ -508,6 +508,11 @@ impl Bytes {
 
     /// Copy the data from the current allocation to the provided [Bytes].
     pub fn copy_into(&self, other: &mut Self) {
+        assert_eq!(
+            other.len, self.len,
+            "the bytes copied into should be as long as the bytes copied"
+        );
+        // SAFETY: `other` is `self.len` bytes long, all of them initialized here.
         unsafe {
             self.controller.copy_into(other);
         }
@@ -559,9 +564,9 @@ impl Bytes {
     /// Prefer this over [`Self::from_elems`] when the datatype is not statically known and erased at runtime.
     pub fn from_bytes_vec(bytes: Vec<u8>) -> Self {
         let mut bytes = Self::from_elems(bytes);
-        // TODO: this method could be datatype aware and enforce a less strict alignment.
-        // On most platforms, this alignment check is fulfilled either way though, so
-        // the benefits of potentially saving a memcopy are negligible.
+        // A `Vec<u8>` is laid out at alignment 1, so this always copies into an
+        // allocation at `MAX_ALIGN`. A caller that needs no alignment uses
+        // `from_elems` and saves the copy.
         bytes
             .try_enforce_runtime_align(default_controller::MAX_ALIGN)
             .unwrap();
@@ -661,7 +666,9 @@ impl Bytes {
     /// Extend the byte buffer from a slice of bytes.
     ///
     /// This is used internally to preserve the alignment of the memory layout when matching elements
-    /// are extended. Prefer [`Self::extend_from_byte_slice`] otherwise.
+    /// are extended. Prefer [`Self::extend_from_byte_slice`] otherwise. An allocation the global
+    /// allocator grows in place may keep its earlier, smaller alignment, which [`Self::align`]
+    /// then reports.
     pub fn extend_from_byte_slice_aligned(&mut self, bytes: &[u8], align: usize) {
         debug_assert!(align.is_power_of_two(), "alignment must be a power of two");
         debug_assert!(
@@ -737,6 +744,7 @@ impl Bytes {
         // guarantee exponential growth for amortization
         let new_cap = required_cap.max(self.capacity() * 2);
         let new_cap = new_cap.max(align); // Small allocations would be pointless
+        let new_cap = new_cap.next_multiple_of(align);
 
         match self.controller.grow(new_cap, align) {
             Ok(()) => {}
@@ -777,11 +785,6 @@ impl DerefMut for Bytes {
         unsafe { core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), memory.len()) }
     }
 }
-
-// SAFETY: Bytes behaves like a Box<[u8]> and can contain only elements that are themselves Send
-unsafe impl Send for Bytes {}
-// SAFETY: Bytes behaves like a Box<[u8]> and can contain only elements that are themselves Sync
-unsafe impl Sync for Bytes {}
 
 fn debug_from_fn<F: Fn(&mut core::fmt::Formatter<'_>) -> core::fmt::Result>(
     f: F,

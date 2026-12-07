@@ -82,6 +82,12 @@ impl AllocationController for AlignedAllocationController {
     }
 }
 
+// SAFETY: the controller owns its allocation alone, and hands out `&mut` access
+// only through `&mut self`.
+unsafe impl Send for AlignedAllocationController {}
+// SAFETY: as `Send`; `&self` only reads the allocation.
+unsafe impl Sync for AlignedAllocationController {}
+
 impl Drop for AlignedAllocationController {
     fn drop(&mut self) {
         if self.layout.size() == 0 {

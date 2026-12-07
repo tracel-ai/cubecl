@@ -15,6 +15,10 @@ pub struct CpuAllocController {
     private: Option<Bytes>,
 }
 
+// SAFETY: `&self` only reads the pool's bytes, which the binding keeps alive
+// whichever thread reads them, or the private copy.
+unsafe impl Sync for CpuAllocController {}
+
 impl AllocationController for CpuAllocController {
     fn alloc_align(&self) -> usize {
         match &self.private {

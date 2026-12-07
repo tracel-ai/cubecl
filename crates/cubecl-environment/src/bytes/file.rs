@@ -1,8 +1,9 @@
 use super::{AllocationProperty, file_reads, held_file::HeldFile};
 use crate::bytes::{
-    AccessError, AccessPolicy, AllocationController,
-    default_controller::{MAX_ALIGN, NativeAllocationController},
+    AccessError, AccessPolicy, AllocationController, aligned::AlignedAllocationController,
+    default_controller::MAX_ALIGN,
 };
+use core::alloc::Layout;
 use spin::Once;
 use std::{
     boxed::Box,
@@ -10,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
     string::ToString,
     sync::Arc,
-    vec,
 };
 
 /// Where bytes read lazily from a file lie in it: the file they are read
@@ -111,6 +111,8 @@ impl FileSource {
 pub(crate) struct FileAllocationController {
     source: Arc<FileSource>,
     size: u64,
+    /// `size` in memory, checked to fit at construction.
+    len: usize,
     offset: u64,
     controller: Once<Box<dyn AllocationController>>,
 }
@@ -126,6 +128,7 @@ impl FileAllocationController {
         Self {
             source,
             size,
+            len: usize::try_from(size).expect("a file window should fit in memory"),
             controller: Once::new(),
             offset,
         }
@@ -147,13 +150,21 @@ impl FileAllocationController {
 
         let controller = self.controller.try_call_once(
             || -> Result<Box<dyn AllocationController>, AccessError> {
-                let mut buf = vec![0u8; self.size as usize];
+                let layout = Layout::from_size_align(self.len, MAX_ALIGN)
+                    .map_err(|e| AccessError::Read(e.to_string()))?;
+                let mut buffer = AlignedAllocationController::zeroed(layout)
+                    .ok_or_else(|| AccessError::Read("out of memory".to_string()))?;
+                let memory = unsafe { buffer.memory_mut(AccessPolicy::default()) }?;
+                // SAFETY: the allocation is zeroed, so every byte is initialized.
+                let buf = unsafe {
+                    core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), memory.len())
+                };
                 self.source
-                    .read_at(self.offset, &mut buf)
+                    .read_at(self.offset, buf)
                     .map_err(|e| AccessError::Read(e.to_string()))?;
                 file_reads::count(self.source.path(), self.size);
 
-                Ok(Box::new(NativeAllocationController::from_elems(buf)))
+                Ok(Box::new(buffer))
             },
         )?;
         Ok(&**controller)
@@ -170,6 +181,11 @@ impl AllocationController for FileAllocationController {
         offset: usize,
     ) -> Result<(Box<dyn AllocationController>, Box<dyn AllocationController>), super::SplitError>
     {
+        if self.controller.is_completed() {
+            // Once materialized, the in-memory buffer may have been written
+            // since, so the halves can't re-read the file.
+            return Err(super::SplitError::Unsupported);
+        }
         // Use `<` (not `<=`) to allow boundary splits where one side is empty.
         // This is symmetric: both offset==0 (empty left) and offset==size (empty right) are valid.
         if self.size < offset as u64 {
@@ -216,7 +232,7 @@ impl AllocationController for FileAllocationController {
 
     // The file region size, known without reading the file (never materializes).
     fn capacity(&self) -> usize {
-        self.size as usize
+        self.len
     }
 
     unsafe fn memory_mut(

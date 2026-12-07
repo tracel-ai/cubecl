@@ -51,6 +51,10 @@ impl PinnedMemoryAllocController {
     }
 }
 
+// SAFETY: `&self` only reads the pinned pages, which stay valid and pinned
+// whichever thread reads them while the binding is alive.
+unsafe impl Sync for PinnedMemoryAllocController {}
+
 impl AllocationController for PinnedMemoryAllocController {
     fn alloc_align(&self) -> usize {
         PINNED_MEMORY_ALIGNMENT
