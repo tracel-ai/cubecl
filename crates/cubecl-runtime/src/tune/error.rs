@@ -1,7 +1,7 @@
 use alloc::string::{String, ToString};
 use derive_more::Display;
 
-use crate::compiler::{CompilationError, SpillReport};
+use crate::compiler::SpillReport;
 use crate::server::{LaunchError, ProfileError, ServerError};
 
 /// Why a candidate has no measurement.
@@ -155,14 +155,7 @@ impl AutotuneError {
     /// refused, where one was refused for spilling registers.
     pub(crate) fn spill_report(&self) -> Option<SpillReport> {
         match self {
-            Self::LaunchFailed {
-                error: LaunchError::CompilationError(CompilationError::RegisterSpill { report, .. }),
-                ..
-            }
-            | Self::Launch(LaunchError::CompilationError(CompilationError::RegisterSpill {
-                report,
-                ..
-            })) => Some(*report),
+            Self::LaunchFailed { error, .. } | Self::Launch(error) => error.spill_report(),
             _ => None,
         }
     }
@@ -195,7 +188,7 @@ impl core::fmt::Debug for AutotuneError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::SpillReport;
+    use crate::compiler::{CompilationError, SpillReport};
     use alloc::{boxed::Box, vec::Vec};
 
     #[test]

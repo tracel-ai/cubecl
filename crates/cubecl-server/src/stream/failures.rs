@@ -136,6 +136,18 @@ pub trait FailureStore {
         })
     }
 
+    /// Log `error`, which refused a race's launch before it ran, at once: a
+    /// refusal claims nothing, so no read ever reports it. A kernel refused
+    /// for spilling registers is not logged: a race's warmup refuses one on
+    /// purpose, and places its candidate again by its estimate.
+    fn log_race_refusal(&self, error: &ServerError) {
+        if is_spill_refusal(error) {
+            return;
+        }
+        let (_, failures) = self.parts();
+        failures.logger.log_failure(error);
+    }
+
     /// Taint every allocation in `written` with `error`: the work that was
     /// going to write those buffers did not run, so a read of any of them
     /// fails on this failure until something writes them again.
@@ -268,6 +280,11 @@ pub trait FailureStore {
     }
 }
 
+/// Whether `error` refused a kernel for spilling registers.
+fn is_spill_refusal(error: &ServerError) -> bool {
+    matches!(error, ServerError::Launch(launch) if launch.spill_report().is_some())
+}
+
 /// Tell the kernels on other devices that bind any of `written` how the work
 /// writing it here ended: a buffer shared with peers carries the failure that
 /// stopped that work, so a peer kernel reading it does not run on stale bytes,
@@ -280,5 +297,41 @@ fn tell_peers<'a>(written: impl Iterator<Item = &'a BufferBinding>, error: Optio
                 peer.repair();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::{CompilationError, SpillReport};
+    use crate::server::{LaunchError, ResourceLimitError};
+    use cubecl_environment::backtrace::BackTrace;
+
+    #[test]
+    fn a_kernel_refused_for_spilling_is_a_spill_refusal() {
+        let spilled = ServerError::Launch(LaunchError::CompilationError(
+            CompilationError::RegisterSpill {
+                kernel: "spills".into(),
+                report: SpillReport {
+                    spill_store_bytes: 4,
+                    scratch_bytes: 64,
+                },
+            },
+        ));
+
+        assert!(is_spill_refusal(&spilled));
+    }
+
+    #[test]
+    fn a_kernel_refused_for_its_shared_memory_is_no_spill_refusal() {
+        let oversized = ServerError::Launch(LaunchError::TooManyResources(
+            ResourceLimitError::SharedMemory {
+                requested: 7_151_808,
+                max: 101_376,
+                backtrace: BackTrace::capture(),
+            },
+        ));
+
+        assert!(!is_spill_refusal(&oversized));
     }
 }
