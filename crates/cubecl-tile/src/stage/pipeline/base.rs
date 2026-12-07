@@ -146,21 +146,29 @@ impl Stages<OperandPair> {
             contracted: None,
             decoded,
         });
-        Stages::pair(walk, lhs, rhs, staged, request, pipelining)
+        Stages::pair(walk, lhs, rhs, staged, request, pipelining, None)
     }
 
     /// [`smem_staging`](Stages::smem_staging) for the factors of a contraction summed along
     /// `contracted`, whose stages are laid out in the order the fragments reading them take
-    /// ([`StageStorage::ordered_for_fragments`]).
+    /// ([`StageStorage::ordered_for_fragments`]), their ring laid out in `room` where the caller
+    /// counted one ([`RingRoom`]): the room a Kernel Selection counted the launch's shared memory
+    /// in, knowing the operands' widths only at their most. Where `room` is `None`, the ring is
+    /// laid out in the room of the stages built and the cube's whole shared memory.
     ///
     /// # Assumptions
     ///
     /// - Both operands span `contracted`.
+    /// - A stated `room` counts each slot at no fewer bytes than its stages declare, and gives
+    ///   the ring no more shared memory than the kernel leaves it beside what it holds while the
+    ///   stages are live.
     ///
     /// # Guarantees
     ///
     /// - Each operand `staged` names is staged as [`smem_staging`](Stages::smem_staging) stages
     ///   it, but for the order its stage is laid out in.
+    /// - Where `room` is stated, the ring is [`RingRoom::layout`] of `room` at `pipelining` for
+    ///   the fill the Lowering finds, so its slots declare at most `room.stage_bytes` each.
     #[allow(clippy::too_many_arguments)]
     pub fn smem_factors(
         walk: &Walk,
@@ -170,6 +178,7 @@ impl Stages<OperandPair> {
         #[comptime] contracted: Dimension,
         #[comptime] storage: StageStorage,
         #[comptime] pipelining: Pipelining,
+        #[comptime] room: Option<RingRoom>,
         #[comptime] decoded: Option<ElemType>,
     ) -> Stages<OperandPair> {
         let request = comptime!(StageRequest {
@@ -178,7 +187,7 @@ impl Stages<OperandPair> {
             contracted: Some(contracted),
             decoded,
         });
-        Stages::pair(walk, lhs, rhs, staged, request, pipelining)
+        Stages::pair(walk, lhs, rhs, staged, request, pipelining, room)
     }
 }
 
@@ -198,7 +207,7 @@ impl Stages<Tile> {
             contracted: None,
             decoded,
         });
-        Stages::new(walk, input, request, pipelining)
+        Stages::new(walk, input, request, pipelining, None)
     }
 
     /// [`smem_single`](Stages::smem_single) with the stage served in `width`-wide lines.
@@ -216,7 +225,7 @@ impl Stages<Tile> {
             contracted: None,
             decoded,
         });
-        Stages::new(walk, input, request, pipelining)
+        Stages::new(walk, input, request, pipelining, None)
     }
 }
 
@@ -395,32 +404,6 @@ impl RingShape {
             held: false,
         }
     }
-
-    /// The ring of `in_flight` stages the units fill, one slot taking `stage_bytes` of a cube's
-    /// `shared_bytes` where the device states them, its waiting stages in registers where
-    /// `holds_in_registers`: `in_flight - 1` register buffers behind two slots where two fit, so
-    /// a slot is stored while the other is read, else one.
-    pub(crate) fn by_units(
-        in_flight: usize,
-        holds_in_registers: bool,
-        stage_bytes: usize,
-        shared_bytes: Option<usize>,
-    ) -> Self {
-        let two_fit = shared_bytes.is_none_or(|most| 2 * stage_bytes <= most);
-        match (in_flight > 1 && holds_in_registers, two_fit) {
-            (true, true) => RingShape {
-                in_flight,
-                slot_count: 2,
-                held: true,
-            },
-            (true, false) => RingShape {
-                in_flight,
-                slot_count: 1,
-                held: true,
-            },
-            (false, _) => RingShape::in_slots(in_flight),
-        }
-    }
 }
 
 /// The shared memory a cube of the device the kernel expands for holds, where it states one.
@@ -440,13 +423,14 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// for it, and the ring laid out by it.
     ///
     /// `request.width` overrides the stage's line width; the operand must then be scalar and
-    /// unpacked.
+    /// unpacked. The ring is laid out in `room` where the caller counted one.
     #[allow(dead_code)]
     fn new(
         walk: &Walk,
         sources: &P,
         #[comptime] request: StageRequest,
         #[comptime] pipelining: Pipelining,
+        #[comptime] room: Option<RingRoom>,
     ) -> Stages<P> {
         let level = walk.level();
         let owner = walk.stage_owner();
@@ -473,7 +457,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         // Later slots share buffers the first slot owns, so it is built first, and the ring is
         // sized by what it holds.
         let first = sources.staged(&sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
-        let ring = Stages::<P>::ring_of(&first, &sources, plan.clone(), in_flight);
+        let ring = Stages::<P>::ring_of(&first, &sources, plan.clone(), pipelining, room);
         let slots = Stages::<P>::slots_over(
             &sources,
             &first,
@@ -485,15 +469,18 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         Stages::wrap(slots, sources.clone(), ring, plan.fillers())
     }
 
-    /// How the ring of `in_flight` stages whose first slot holds `first`, filled from `sources`
-    /// as `plan` says, is laid out: where the units fill every stage of more than one in flight
-    /// and hold each fill in registers, its waiting stages wait there; elsewhere in slots.
+    /// How the ring of `pipelining`'s stages whose first slot holds `first`, filled from
+    /// `sources` as `plan` says, is laid out: where the units fill every stage of more than one in
+    /// flight, as [`ring_filled_by_units`](Stages::ring_filled_by_units) lays it out in `room`;
+    /// elsewhere in slots.
     fn ring_of(
         first: &P,
         sources: &P,
         #[comptime] plan: StagePlan,
-        #[comptime] in_flight: usize,
+        #[comptime] pipelining: Pipelining,
+        #[comptime] room: Option<RingRoom>,
     ) -> comptime_type!(RingShape) {
+        let in_flight = pipelining.stage_count();
         let by_units = comptime!(
             in_flight > 1
                 && plan.sync() != Rendezvous::Barrier
@@ -501,13 +488,32 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
                 && !plan.refills(FIRST_SLOT).contains(&Refill::Once)
         );
         if by_units {
-            let fetched = first.holds_fill_in_registers(sources);
-            let bytes = first.stage_bytes();
-            let shared = shared_memory_bytes();
-            comptime!(RingShape::by_units(in_flight, fetched, bytes, shared))
+            Stages::<P>::ring_filled_by_units(first, sources, pipelining, room)
         } else {
             comptime!(RingShape::in_slots(in_flight))
         }
+    }
+
+    /// The ring of `pipelining`'s stages the units fill, whose first slot holds `first`, filled
+    /// from `sources`, laid out by what the units hold of each fill ([`Payload::ring_fill`]) in
+    /// `room` where the caller counted one, else in the room of `first`'s stages and the shared
+    /// memory of a cube of the device the kernel expands for.
+    fn ring_filled_by_units(
+        first: &P,
+        sources: &P,
+        #[comptime] pipelining: Pipelining,
+        #[comptime] room: Option<RingRoom>,
+    ) -> comptime_type!(RingShape) {
+        let fill = first.ring_fill(sources);
+        let bytes = first.stage_bytes();
+        let shared = shared_memory_bytes();
+        comptime!({
+            let built = RingRoom {
+                stage_bytes: bytes,
+                budget_bytes: shared.unwrap_or(usize::MAX),
+            };
+            room.unwrap_or(built).layout(pipelining, fill)
+        })
     }
 
     /// The rendezvous of `count` slots as `plan` says.
@@ -557,7 +563,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
 #[cube]
 impl Stages<OperandPair> {
     /// The stages of the operands `staged` names as `request` asks, `pipelining` of them in
-    /// flight.
+    /// flight, their ring laid out in `room` where the caller counted one.
     fn pair(
         walk: &Walk,
         lhs: &Tile,
@@ -565,13 +571,14 @@ impl Stages<OperandPair> {
         #[comptime] staged: StagedOperands,
         #[comptime] request: StageRequest,
         #[comptime] pipelining: Pipelining,
+        #[comptime] room: Option<RingRoom>,
     ) -> Stages<OperandPair> {
         let sources = OperandPair {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
             staged,
         };
-        Stages::new(walk, &sources, request, pipelining)
+        Stages::new(walk, &sources, request, pipelining, room)
     }
 }
 
@@ -882,6 +889,20 @@ pub fn registers_holding_fill(stage: &Tile, src: &Tile) -> comptime_type!(Option
     let engine = src.delivery();
     let registers = stage.register_fetched_registers(src);
     comptime!(registers.filter(|_| !beside && engine == CopyEngine::Units))
+}
+
+/// What the units hold of `stage`'s fill from `src` between its loads and its stores: nothing
+/// where they cannot hold it ([`registers_holding_fill`]), the packed words and scales of a fetch
+/// that decodes them as it stores them, the lines they loaded otherwise.
+#[cube]
+pub fn ring_fill_of(stage: &Tile, src: &Tile) -> comptime_type!(RingFill) {
+    let registers = registers_holding_fill(stage, src);
+    let fetch = stage.register_fetch(src);
+    comptime!(match (registers, fetch) {
+        (None, _) => RingFill::Unheld,
+        (Some(_), Some(FetchedFill::Decoded)) => RingFill::Decoded,
+        (Some(_), _) => RingFill::Copied,
+    })
 }
 
 #[cube]

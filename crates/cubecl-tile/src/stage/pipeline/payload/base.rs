@@ -67,9 +67,10 @@ pub trait Payload<Me: CubeType>: CubeType {
         #[comptime] owner: StageOwner,
     ) -> Me;
 
-    /// Whether every unit can hold its share of this slot's fill from `src` in registers between
-    /// the fill's loads and its stores, for every operand it stages.
-    fn holds_fill_in_registers(&self, src: &Me) -> comptime_type!(bool);
+    /// What every unit holds of its share of this slot's fill from `src` between the fill's loads
+    /// and its stores, over every operand it stages ([`RingFill::beside`]): what the ring's
+    /// waiting stages can wait in.
+    fn ring_fill(&self, src: &Me) -> comptime_type!(RingFill);
 
     /// The bytes of shared memory this slot's stages take.
     fn stage_bytes(&self) -> comptime_type!(usize);

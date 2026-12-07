@@ -6,6 +6,7 @@ pub(crate) mod engines;
 pub(crate) mod payload;
 pub(crate) mod pipelining;
 pub(crate) mod plan;
+pub(crate) mod room;
 pub(crate) mod schedule;
 pub(crate) mod slot;
 pub(crate) mod step_contractor;
