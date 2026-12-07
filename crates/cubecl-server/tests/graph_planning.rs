@@ -76,6 +76,19 @@ impl FakeServer {
         self.work_of(stream, MIB)
     }
 
+    /// [`work`](Self::work) after `temporary_count` buffers of its output's size, each let go
+    /// before the next allocation.
+    fn work_after_temporaries(
+        &mut self,
+        stream: StreamId,
+        temporary_count: usize,
+    ) -> Result<Handle, IoError> {
+        for _ in 0..temporary_count {
+            drop(self.work(stream)?);
+        }
+        self.work(stream)
+    }
+
     /// [`work`](Self::work) with an output of `size_bytes`.
     fn work_of(&mut self, stream: StreamId, size_bytes: u64) -> Result<Handle, IoError> {
         self.command(stream).empty(size_bytes)
@@ -196,6 +209,30 @@ fn an_output_placed_after_a_reclaim_is_where_the_recording_finds_it() {
         "the recorded output lands where the last planning run's did"
     );
     graph.expect("the recording seals");
+}
+
+/// A planning run that allocates fewer buffers than the run before it keeps its output where that
+/// run's plan placed a temporary, on the shared room, and still settles. The recording follows its
+/// plan and places the output apart, in room no planning run grew, which the window makes before
+/// it opens.
+#[test]
+fn an_output_the_last_planning_run_kept_on_the_shared_room_is_recorded_apart() {
+    let mut server = FakeServer::new();
+    server.prepare(OWNER);
+    let first = server.work_after_temporaries(OWNER, 3).unwrap();
+    assert!(!server.end_run(OWNER).unwrap(), "a first run");
+    drop(first);
+
+    server.start_run(OWNER).unwrap();
+    let second = server.work_after_temporaries(OWNER, 1).unwrap();
+    assert!(server.end_run(OWNER).unwrap(), "two runs kept alike");
+    drop(second);
+
+    server.begin(OWNER);
+    let recorded = server.work_after_temporaries(OWNER, 1);
+    let graph = server.seal(OWNER);
+    recorded.expect("the recorded output should find room apart");
+    graph.expect("the recording should seal");
 }
 
 /// An output with no page size left in the room apart from the shared one fails, rather than

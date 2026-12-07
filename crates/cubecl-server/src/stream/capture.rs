@@ -197,8 +197,8 @@ impl StreamCapture {
 
     /// Where the next allocation of `size_bytes` goes: while a capture is under way, one the
     /// plan matches to an output is placed off the shared room, in the planning runs as in the
-    /// recording, so the recording lands where the last planning did (see
-    /// `AllocationPlanner::place_bytes`).
+    /// recording, so the recording lands where the last planning did, the window having grown the
+    /// room apart for the plan's outputs (see `AllocationPlanner::place_bytes`).
     ///
     /// Only the capture's own logical `stream` follows the plan, as in
     /// [`allocated`](Self::allocated).
@@ -284,6 +284,11 @@ impl StreamCapture {
     /// planning carves that room as the recording does.
     pub fn drain_planned_kept(&mut self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
         self.planner.drain_kept()
+    }
+
+    /// See `AllocationPlanner::planned_output_sizes`.
+    pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.planner.planned_output_sizes()
     }
 
     /// Whether the window may open: a recording with no plan could put an output on room

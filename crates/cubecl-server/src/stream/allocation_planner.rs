@@ -14,7 +14,8 @@
 //! graphs pinned, a temporary on it. The planning runs repeat until two runs in a row keep the
 //! same buffers, since a first run can take another path than the steady state (a tune, a fused
 //! optimization being built). The recorded run then allocates under the same plan, so it lands
-//! where the last planning did, in room that planning grew.
+//! where the last planning did. The window grows the room apart for the plan's outputs before it
+//! opens, since the last planning run may have kept one on the shared room.
 //!
 //! A run need not allocate its temporaries as the run before did. A framework writes in place
 //! into a buffer nothing else holds and into a fresh one otherwise, and what else holds a buffer
@@ -155,6 +156,12 @@ impl AllocationPlanner {
     /// Whether a recording has a plan to follow: a planning run of this capture finished.
     pub fn has_plan(&self) -> bool {
         self.origin == PlanOrigin::PlanningRun
+    }
+
+    /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
+    /// places apart.
+    pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        output_sizes(&self.last)
     }
 
     /// Whether the last recording was refused, and its allocations wait for a retry
