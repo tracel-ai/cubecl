@@ -1330,17 +1330,31 @@ mod tests {
         arg.__expand_lines_method::<f32, Const<1>>(&builder.scope);
     }
 
-    #[test]
-    fn check_paged_axes_ignores_clamp_and_declines_vectorized_innermost() {
-        const S: Dimension = Dimension(0);
-        const P: Dimension = Dimension(1);
-        let mut spec = TileSpec::direct(&[S, P]).with_modes(&[Some(Boundary::Clamp), None]);
+    const S: Dimension = Dimension(0);
+    const P: Dimension = Dimension(1);
+
+    /// A pool keyed `[S, P]` over a spec whose only stated mode clamps `S`.
+    fn clamped_pool() -> (TileSpec, Paging) {
+        let spec = TileSpec::direct(&[S, P]).with_modes(&[Some(Boundary::Clamp), None]);
         let paging = Paging::of_pool(S, P, &[4, 8], spec.projection(), spec.stored_tiles())
             .expect("pool paging should build");
+        (spec, paging)
+    }
+
+    /// The position axis is innermost, so a vectorized read could not check it.
+    #[test]
+    fn check_paged_axes_declines_a_vectorized_innermost_axis() {
+        let (mut spec, paging) = clamped_pool();
         assert_eq!(
             check_paged_axes(&mut spec, &paging, 4),
             Err(Decline::UncheckableVectorEdge)
         );
+    }
+
+    /// A clamp masks nothing, so the paged axes read zeros past the table instead.
+    #[test]
+    fn check_paged_axes_checks_with_zeros_past_a_clamp() {
+        let (mut spec, paging) = clamped_pool();
         check_paged_axes(&mut spec, &paging, 1).expect("scalar paged axes should be accepted");
         assert_eq!(
             spec.boundary_modes(),

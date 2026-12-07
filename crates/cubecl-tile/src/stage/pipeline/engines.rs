@@ -103,53 +103,19 @@ fn staged_move(
 mod tests {
     use std::sync::Arc;
 
-    use cubecl::ir::features::Features;
-    use cubecl::ir::{
-        DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties, OpaqueType,
-        VectorSize,
-    };
-    use cubecl::profile::TimingMethod;
+    use cubecl::ir::{DeviceProperties, OpaqueType};
     use cubecl::quant::scheme::QuantValue;
 
     use super::*;
     use crate::test_scope::test_scope;
 
+    /// [`bare_device`](crate::test_scope::bare_device) with `cp.async` and the barrier its copies
+    /// land on.
     fn async_copy_device() -> DeviceProperties {
-        let mut features = Features {
-            copy_async: true,
-            ..Default::default()
-        };
-        features.types.opaque.insert(OpaqueType::Barrier);
-        let hardware = HardwareProperties {
-            load_width: 128,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 32,
-            max_shared_memory_size: 48 * 1024,
-            max_cube_count: (65535, 65535, 65535),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 64),
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
-            vector_register_count: None,
-        };
-        DeviceProperties::new(
-            features,
-            MemoryDeviceProperties::new(u64::MAX, 256),
-            hardware,
-            TimingMethod::Device,
-            DeviceIdentity {
-                name: "test".to_string(),
-                fingerprint: "test".to_string(),
-                physical: None,
-            },
-        )
+        let mut device = crate::test_scope::bare_device();
+        device.features.copy_async = true;
+        device.features.types.opaque.insert(OpaqueType::Barrier);
+        device
     }
 
     fn global_memory_tile(

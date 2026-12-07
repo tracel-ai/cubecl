@@ -138,23 +138,27 @@ impl Transaction {
 
     /// The loads `taken` along each dimension, doubled along the innermost until they fill this
     /// transaction or no longer divide that dimension's `counts`.
+    ///
+    /// # Assumptions
+    ///
+    /// `counts` and `taken` name one or more dimensions, the same ones, and the innermost count
+    /// and loads taken are positive, as a window's are.
     pub fn filled_innermost(self, counts: &[usize], taken: &[usize]) -> Vec<usize> {
         let mut filled = taken.to_vec();
-        let Some(innermost) = filled.len().checked_sub(1) else {
-            return filled;
-        };
-        let Some(&count) = counts.get(innermost) else {
-            return filled;
-        };
-        if count == 0 || filled[innermost] == 0 {
-            return filled;
-        }
-        while !self.is_filled_by(&filled)
-            && let Some(next) = filled[innermost].checked_mul(2)
-            && next <= count
-            && count.is_multiple_of(next)
-        {
-            filled[innermost] = next;
+        let innermost = filled
+            .len()
+            .checked_sub(1)
+            .expect("a transaction should be filled along a window of one or more dimensions");
+        let count = counts[innermost];
+        assert!(
+            count > 0 && filled[innermost] > 0,
+            "Transaction::filled_innermost: a window should hold and take loads along its innermost \
+             dimension, not {count} and {}",
+            filled[innermost]
+        );
+        // `count` is positive, so a `next` that divides it is at most `count` and cannot overflow.
+        while !self.is_filled_by(&filled) && count.is_multiple_of(filled[innermost] * 2) {
+            filled[innermost] *= 2;
         }
         filled
     }
@@ -1056,14 +1060,13 @@ mod tests {
     }
 
     #[test]
-    fn transaction_filled_innermost_handles_empty_and_zero_counts() {
+    #[should_panic(expected = "a window should hold and take loads along its innermost dimension")]
+    fn transaction_filled_innermost_refuses_an_empty_innermost_dimension() {
         let transaction = Transaction {
             load_bits: 32,
             bits: 1024,
         };
-        assert_eq!(transaction.filled_innermost(&[], &[]), Vec::<usize>::new());
-        assert_eq!(transaction.filled_innermost(&[0], &[1]), vec![1]);
-        assert_eq!(transaction.filled_innermost(&[8], &[0]), vec![0]);
+        transaction.filled_innermost(&[0], &[1]);
     }
 
     #[test]

@@ -884,47 +884,16 @@ fn best_call<'a>(
 pub(crate) mod tests {
     use super::*;
     use cubecl::ir::{
-        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, MmaLanes, VectorSize,
+        MmaLanes,
         amd::{AmdMatrixCore, AmdMfma, AmdWmma},
-        features::Features,
     };
-    use cubecl::profile::TimingMethod;
 
     pub const F16: ElemType = ElemType::Float(FloatKind::F16);
     pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     /// A device of 32-unit planes offering no instruction.
     pub fn plain() -> DeviceProperties {
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 32,
-            max_shared_memory_size: 65536,
-            max_cube_count: (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX)),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
-        };
-        let mut device = DeviceProperties::new(
-            Features::default(),
-            MemoryDeviceProperties::new(u64::MAX, 256),
-            hardware,
-            TimingMethod::Device,
-            DeviceIdentity {
-                name: "test".to_string(),
-                fingerprint: "test".to_string(),
-                physical: None,
-            },
-        );
+        let mut device = crate::test_scope::bare_device();
         device.features.plane.insert(Plane::Ops);
         device
     }

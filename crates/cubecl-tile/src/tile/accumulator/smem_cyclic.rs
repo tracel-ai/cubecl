@@ -297,13 +297,31 @@ mod tests {
     use super::*;
     use crate::test_scope::test_scope;
 
+    /// The width of the line one read of `source` at `index` produces.
+    fn read_width(
+        scope: &Scope,
+        source: &impl ErasedTensorOperationsExpand<f32>,
+        index: usize,
+    ) -> usize {
+        let index: NativeExpand<usize> = index.into_expand(scope);
+        let line: NativeExpand<f32> = source.__expand_read_line_method(scope, index).into();
+        line.__expand_vector_size_method(scope)
+    }
+
+    /// Two sources of one kernel read at their own widths, however their reads interleave: each
+    /// read binds its width, rather than the last source built.
     #[test]
-    fn distinct_widths_keep_their_own_vector_size() {
+    fn interleaved_reads_keep_their_own_width() {
         let scope = test_scope();
         let values = Shared::<[f32]>::__expand_new_slice(&scope, 16usize);
-        let wide = smem_plain_load_source::expand::<f32, f32>(&scope, &values, 4);
-        let narrow = smem_plain_load_source::expand::<f32, f32>(&scope, &values, 1);
-        assert_eq!(wide.__expand_vector_size_method(&scope), 4);
-        assert_eq!(narrow.__expand_vector_size_method(&scope), 1);
+        let source = |width| SmemPlainLoad::<f32, f32> {
+            values: ExpandTypeClone::clone_unchecked(&values),
+            width,
+            _t: PhantomData,
+        };
+        let (wide, narrow) = (source(4), source(1));
+        assert_eq!(read_width(&scope, &wide, 0), 4);
+        assert_eq!(read_width(&scope, &narrow, 0), 1);
+        assert_eq!(read_width(&scope, &wide, 1), 4);
     }
 }

@@ -391,45 +391,12 @@ impl CopyEngine {
 mod tests {
     use super::*;
     use crate::Monoid;
+    use cubecl::ir::FloatKind;
     use cubecl::ir::features::Tma;
-    use cubecl::ir::{
-        DeviceIdentity, FloatKind, HardwareProperties, MemoryDeviceProperties, VectorSize,
-        features::Features,
-    };
-    use cubecl::profile::TimingMethod;
 
     /// A device with no copy engine, no TMA and no barrier type.
     fn bare() -> DeviceProperties {
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 32,
-            max_shared_memory_size: 65536,
-            max_cube_count: (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX)),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
-        };
-        DeviceProperties::new(
-            Features::default(),
-            MemoryDeviceProperties::new(u64::MAX, 256),
-            hardware,
-            TimingMethod::Device,
-            DeviceIdentity {
-                name: "test".to_string(),
-                fingerprint: "test".to_string(),
-                physical: None,
-            },
-        )
+        crate::test_scope::bare_device()
     }
 
     const HALF: ElemType = ElemType::Float(FloatKind::F16);

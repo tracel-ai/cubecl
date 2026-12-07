@@ -679,43 +679,50 @@ mod tests {
     use super::*;
     use crate::test_scope::test_scope;
 
+    /// A block of `2 × 4` cells in lines `vector_size` wide.
+    fn block(scope: &Scope, vector_size: usize) -> RegisterDataExpand {
+        let space = Space::new(&[(Dimension(0), 2), (Dimension(1), 4)]);
+        RegisterData::__expand_alloc::<f32>(
+            scope,
+            2,
+            4,
+            MatrixDimensions::trailing(&space),
+            vector_size,
+            1,
+            SoftwareMatmul::with_register_budget(16),
+            Accumulation::Contraction(Semiring::SumProd),
+        )
+    }
+
+    /// Two blocks of one kernel in lines of different widths: each access to one binds the width
+    /// `RA` its lines are named at to its own, whichever block was allocated or read last.
     #[test]
-    fn multi_width_register_blocks_rebind_their_own_line_width() {
-        const M: Dimension = Dimension(0);
-        const N: Dimension = Dimension(1);
+    fn each_access_binds_its_own_line_width() {
         let scope = test_scope();
-        let space = Space::new(&[(M, 2), (N, 4)]);
-        let dimensions = MatrixDimensions::trailing(&space);
-        let acc = Accumulation::Contraction(Semiring::SumProd);
-        let mut narrow = RegisterData::__expand_alloc::<f32>(
-            &scope,
-            2,
-            4,
-            dimensions,
-            1,
-            1,
-            SoftwareMatmul::with_register_budget(16),
-            acc,
-        );
-        let wide = RegisterData::__expand_alloc::<f32>(
-            &scope,
-            2,
-            4,
-            dimensions,
-            4,
-            1,
-            SoftwareMatmul::with_register_budget(16),
-            acc,
-        );
-        // `wide` bound `RA = 4`; calling `*_along` on `narrow` must re-bind `RA = 1`.
+        let mut narrow = block(&scope, 1);
+        let wide = block(&scope, 4);
+        let bound = || RA::__expand_value(&scope);
         let seed = Array::<f32>::__expand_new(&scope, 2usize);
-        let _ = narrow.__expand_maxima_along_method::<f32>(&scope, &seed);
-        let _ = narrow.__expand_sums_along_method::<f32>(&scope);
+
+        narrow.__expand_lines_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_lines_mut_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_maxima_along_method::<f32>(&scope, &seed);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
         narrow.__expand_exp2_scaled_minus_along_method::<f32>(
             &scope,
             1.0f32.into_expand(&scope),
             &seed,
         );
-        let _ = wide.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 4);
     }
 }

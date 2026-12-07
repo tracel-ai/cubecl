@@ -1016,11 +1016,6 @@ impl MemoryExpand {
         self.address
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_address(&mut self, address: AddressSpace) {
-        self.address = address;
-    }
-
     /// What the bytes are and mean, readable as the kernel expands.
     pub fn store(&self) -> &StoreExpand {
         &self.store
@@ -1107,6 +1102,15 @@ impl MemoryExpand {
     /// Places this window through `index`.
     pub fn set_index(&mut self, index: ComptimeOptionExpand<IndexTable>) {
         self.index = index;
+    }
+}
+
+#[cfg(test)]
+impl MemoryExpand {
+    /// Moves this window into `address`: a test's stand-in for a buffer of global memory, which
+    /// only a launch argument binds.
+    pub(crate) fn set_address(&mut self, address: AddressSpace) {
+        self.address = address;
     }
 }
 

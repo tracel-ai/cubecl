@@ -153,10 +153,11 @@ fn portion_bounds(
     let run_length = steps.div_ceil(instances);
     let start = (run * run_length).min(steps);
     let end = (start + run_length).min(steps);
+    // `regions` and `stride` are runtime counts, zero on a dynamic extent of an empty operand.
+    // `first` is read unguarded and both operands of `select` evaluate, so the divisor is clamped
+    // to one and `end - 1` kept from wrapping; an empty portion still touches nothing.
     let safe_stride = stride.max(1);
     let first = start / safe_stride;
-    // `end` is exclusive; an empty portion touches nothing. Both operands of `select` evaluate on
-    // GPU, so `end` and `stride` are clamped to 1 to prevent underflow and div-by-zero.
     let last = (end.max(1) - 1) / safe_stride;
     let touched = select(start < end, last + 1 - first, 0);
     PortionBounds {

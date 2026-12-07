@@ -23,9 +23,20 @@ pub struct Stagger {
 impl Stagger {
     /// The stagger by transactions of `transaction_bits` over elements of `element_bits`; `None`
     /// where an element does not divide a transaction, which no whole number of elements pads.
+    ///
+    /// # Assumptions
+    ///
+    /// A transaction moves at least one bit.
+    ///
+    /// # Panics
+    ///
+    /// Where `transaction_bits` breaks that Assumption: every pitch would divide by zero.
     pub fn new(transaction_bits: usize, element_bits: usize) -> Option<Self> {
-        if transaction_bits > 0 && element_bits > 0 && transaction_bits.is_multiple_of(element_bits)
-        {
+        assert!(
+            transaction_bits > 0,
+            "Stagger::new: a memory transaction should move at least one bit"
+        );
+        if element_bits > 0 && transaction_bits.is_multiple_of(element_bits) {
             Some(Self {
                 transaction_bits,
                 element_bits,
@@ -71,8 +82,13 @@ mod tests {
     fn an_element_that_does_not_divide_a_transaction_is_refused() {
         assert_eq!(Stagger::new(1024, 3), None);
         assert_eq!(Stagger::new(1024, 0), None);
-        assert_eq!(Stagger::new(0, 4), None);
         assert_eq!(values().over(3), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a memory transaction should move at least one bit")]
+    fn a_transaction_of_no_bits_is_refused() {
+        Stagger::new(0, 4);
     }
 
     #[test]

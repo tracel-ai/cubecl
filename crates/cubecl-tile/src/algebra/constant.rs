@@ -248,14 +248,29 @@ mod tests {
     use super::*;
     use crate::test_scope::test_scope;
 
+    fn u32_constant(scope: &Scope, value: u64) -> NativeExpand<u32> {
+        ExpandValue::constant(value.into(), u32::elem_type(scope)).into()
+    }
+
+    /// Two constants whose sum passes `i32::MAX` stay an addition: folded, the sum would not fit
+    /// an `i32` operand.
     #[test]
-    fn simplified_add_does_not_overflow_large_constants() {
+    fn a_sum_past_i32_max_is_not_folded() {
         let scope = test_scope();
-        let huge: NativeExpand<u32> =
-            ExpandValue::constant(u64::MAX.into(), u32::elem_type(&scope)).into();
-        let one: NativeExpand<u32> =
-            ExpandValue::constant(1u64.into(), u32::elem_type(&scope)).into();
-        let sum = simplified_add(&scope, huge, one);
-        assert!(constant(&sum).is_none());
+        let half = 1u64 << 30;
+        let sum = simplified_add(
+            &scope,
+            u32_constant(&scope, half),
+            u32_constant(&scope, half),
+        );
+        assert_eq!(constant(&sum), None);
+    }
+
+    /// Two constants whose sum fits an `i32` fold into one.
+    #[test]
+    fn a_sum_within_i32_max_is_folded() {
+        let scope = test_scope();
+        let sum = simplified_add(&scope, u32_constant(&scope, 2), u32_constant(&scope, 3));
+        assert_eq!(constant(&sum), Some(5));
     }
 }
