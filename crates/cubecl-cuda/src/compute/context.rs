@@ -173,10 +173,9 @@ fn launch_failed(op: &'static str, err: cudarc::driver::DriverError) -> LaunchEr
     }
 }
 
-/// The process's one retain of a device's primary context. The server holds it, and so does
-/// every pinned allocation handed out as bytes: the context is released when the last of them
-/// drops, and releasing it destroys it with everything allocated in it, device and pinned host
-/// memory, loaded kernels, streams and the per-thread stack.
+/// The process's one retain of a device's primary context. Held by the server and pinned
+/// allocations. The context is released when the last reference drops. Releasing it destroys
+/// everything allocated in it: device and pinned host memory, loaded kernels, streams, etc.
 #[derive(Debug)]
 pub struct RetainedContext {
     device: CUdevice,
