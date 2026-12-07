@@ -114,7 +114,9 @@ impl ArtifactRoot {
             Self::Vulkan => "vulkan",
         }
     }
+}
 
+impl ArtifactRoot {
     /// What the namespaces under the root stored as `spelling` hold:
     /// [`Other`](NamespaceContent::Other) when no compiler keeps artifacts
     /// under it.

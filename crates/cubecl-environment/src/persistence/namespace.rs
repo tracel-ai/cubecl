@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::EntryKeeper;
@@ -52,12 +51,6 @@ impl Namespace {
     /// or, when that can't be opened, memory scoped to the environment, which is logged.
     pub fn open_keeper(&self) -> Box<dyn EntryKeeper> {
         super::active::open(self)
-    }
-
-    /// Every namespace the active environment holds durably: none without a durable
-    /// backend, since memory does not outlive the process that wrote it.
-    pub fn durable_names() -> Vec<String> {
-        super::active::durable_names()
     }
 
     /// Deletes every namespace in `namespaces`, compared as bytes, that the active

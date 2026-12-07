@@ -348,10 +348,11 @@ impl<K: StoreKey, V: StoreValue> Display for Store<K, V> {
 /// What a store holds in memory, and the keys it knows its keeper holds without holding
 /// their values.
 struct Memoizer<K, V> {
-    /// The values held, by key, and whether the keeper holds each too.
+    /// The values held, and whether the keeper holds each too: a Keyed Usage by key, and
+    /// visits of every value in no order (`for_each`).
     entries: HashMap<K, MemoryEntry<V>>,
-    /// Keys this process interacted with without the map holding their value, asked
-    /// whether they hold a key: [`CacheOption::Lazy`] inserts, which drop the value rather
+    /// Keys this process interacted with without the map holding their value, a Membership
+    /// Usage: [`CacheOption::Lazy`] inserts, which drop the value rather
     /// than retain megabytes of compiled artifacts never read again, and
     /// [`remove`](Store::remove)d entries. What tells a reinsert collision
     /// [`StoreError::DuplicatedKey`] apart from [`StoreError::KeyOutOfSync`].
@@ -595,11 +596,11 @@ impl<K, V> Memoizer<K, V> {
         persister: &Persister,
     ) -> core::fmt::Result {
         f.debug_struct("Store")
-            .field("namespace", &persister.namespace)
+            .field("namespace", &persister.namespace())
             .field("cache", &self.cache)
             .field("entries", &self.entries.len())
             .field("known", &self.known.len())
-            .field("keeper", &persister.keeper)
+            .field("keeper", &persister.keeper())
             .finish()
     }
 }
@@ -678,12 +679,16 @@ impl Persister {
             // Bytes that don't decode are bytes no later write could ever agree with, so
             // leaving them in place would refuse every write for this key forever — a
             // permanent recompile for a lazily read key. Repair the row instead.
-            None => WriteOutcome::repaired(keeper.replace(key, encode(value), Origin::Local)),
+            None => WriteOutcome::from_repair(keeper.replace(key, encode(value), Origin::Local)),
         }
     }
 
     fn namespace(&self) -> Option<&Namespace> {
         self.namespace.as_ref()
+    }
+
+    fn keeper(&self) -> Option<&dyn EntryKeeper> {
+        self.keeper.as_deref()
     }
 
     fn is_durable(&self) -> bool {
@@ -796,7 +801,7 @@ enum WriteOutcome<V> {
 
 impl<V> WriteOutcome<V> {
     /// What a repair that wrote `insertion` did.
-    fn repaired(insertion: Insertion) -> Self {
+    fn from_repair(insertion: Insertion) -> Self {
         match insertion {
             Insertion::Failed(error) => Self::Failed(error),
             _ => Self::Stored,

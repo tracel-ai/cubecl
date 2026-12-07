@@ -117,7 +117,8 @@ pub enum TransactionStart {
 }
 
 impl TransactionStart {
-    fn begin(self) -> &'static str {
+    /// The statement that begins a transaction so.
+    fn as_begin_statement(self) -> &'static str {
         match self {
             Self::Deferred => "BEGIN DEFERRED",
             Self::Immediate => "BEGIN IMMEDIATE",
@@ -139,7 +140,7 @@ impl<'c> Transaction<'c> {
     ///
     /// The engine refused to begin, in its words.
     pub fn new(connection: &'c Connection, start: TransactionStart) -> Result<Self, SqlError> {
-        connection.execute(start.begin(), &[])?;
+        connection.execute(start.as_begin_statement(), &[])?;
         Ok(Self {
             connection,
             open: true,

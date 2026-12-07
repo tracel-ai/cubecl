@@ -12,7 +12,7 @@ impl<'r> Row<'r> {
         Self(row)
     }
 
-    /// The text of column `index`.
+    /// The text of column `index`, which the engine copies.
     ///
     /// # Errors
     ///
@@ -21,7 +21,7 @@ impl<'r> Row<'r> {
         self.0.get(index).map_err(SqlError::from)
     }
 
-    /// The bytes of column `index`.
+    /// The bytes of column `index`, which the engine copies.
     ///
     /// # Errors
     ///

@@ -137,7 +137,9 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         refuses_register_spills: false,
     });
 
-    let mut left = Namespace::durable_names();
+    let mut left = persistence::Database::open_active()
+        .expect("the active environment's database should open")
+        .namespaces();
     left.retain(|namespace| *namespace == stale || kept.contains(namespace));
     left.sort();
     kept.sort();

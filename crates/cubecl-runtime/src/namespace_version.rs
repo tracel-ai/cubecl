@@ -151,7 +151,9 @@ mod tests {
 
         NamespaceVersion::new("purge-test", "layout-v", 2).drop_earlier();
 
-        let mut left = Namespace::durable_names();
+        let mut left = persistence::Database::open_active()
+            .expect("the active environment's database should open")
+            .namespaces();
         left.retain(|namespace| stale.contains(namespace) || kept.contains(namespace));
         left.sort();
         kept.sort();

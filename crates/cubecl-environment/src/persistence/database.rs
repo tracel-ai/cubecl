@@ -131,7 +131,7 @@ type DatabaseResult = Result<Arc<sql::Database>, String>;
 
 /// Where one location of the registry stands.
 enum DatabaseState {
-    /// An opener is at work; each sender waits on its result, in the order it arrived.
+    /// An opener is at work; each sender waits on its result, an Arrival Usage.
     Opening(Vec<async_channel::Sender<DatabaseResult>>),
     /// Open, and served to every keeper of the location.
     Ready(Arc<sql::Database>),
@@ -225,31 +225,19 @@ impl Database {
 
     /// The value stored under `key` in `namespace`; a read that fails is a miss.
     pub fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
-        self.runner
-            .run("read", namespace, |connection| {
-                select_on(connection, namespace, key)
-            })
-            .unwrap_or_default()
+        self.runner.get(namespace, key)
     }
 
     /// Stores `value` under `key` in `namespace`, under the rules of
     /// [`EntryKeeper::keep`](super::EntryKeeper::keep): a local value replaces an imported
     /// one and nothing else overwrites.
     pub fn insert(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
-        self.runner
-            .run("write", namespace, |connection| {
-                insert_on(connection, namespace, key, value, origin)
-            })
-            .unwrap_or_else(Insertion::Failed)
+        self.runner.insert(namespace, key, value, origin)
     }
 
     /// Stores `value` under `key` in `namespace`, overwriting whatever is there.
     pub fn replace(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
-        self.runner
-            .run("replace", namespace, |connection| {
-                replace_on(connection, namespace, key, value, origin)
-            })
-            .unwrap_or_else(Insertion::Failed)
+        self.runner.replace(namespace, key, value, origin)
     }
 
     /// Stores every entry of `entries` in `namespace` under the rules of
@@ -338,9 +326,7 @@ impl Database {
     /// Deletes every entry of each namespace in `namespaces`, compared as bytes, failing
     /// as [`purge_namespace`](Self::purge_namespace) does.
     pub fn purge_range(&self, namespaces: Range<&str>) {
-        let _ = self.runner.run("purge the namespaces from", namespaces.start, |connection| {
-            purge_range_on(connection, namespaces.clone())
-        });
+        self.runner.purge_range(namespaces);
     }
 
     /// Visits every entry of `namespace` with the [`Origin`] it was stored
@@ -504,6 +490,37 @@ impl Runner {
     #[cfg(native_cache)]
     fn with_connection<T>(&self, operation: impl FnOnce(&sql::Connection) -> T) -> T {
         operation(&self.connection.lock())
+    }
+
+    /// [`Database::get`].
+    fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
+        self.run("read", namespace, |connection| {
+            select_on(connection, namespace, key)
+        })
+        .unwrap_or_default()
+    }
+
+    /// [`Database::insert`].
+    fn insert(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
+        self.run("write", namespace, |connection| {
+            insert_on(connection, namespace, key, value, origin)
+        })
+        .unwrap_or_else(Insertion::Failed)
+    }
+
+    /// [`Database::replace`].
+    fn replace(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
+        self.run("replace", namespace, |connection| {
+            replace_on(connection, namespace, key, value, origin)
+        })
+        .unwrap_or_else(Insertion::Failed)
+    }
+
+    /// [`Database::purge_range`].
+    fn purge_range(&self, namespaces: Range<&str>) {
+        let _ = self.run("purge the namespaces from", namespaces.start, |connection| {
+            purge_range_on(connection, namespaces.clone())
+        });
     }
 
     /// [`Database::insert_many`].
@@ -743,7 +760,7 @@ fn select_on(
     key: &[u8],
 ) -> Result<Option<Bytes>, SqlError> {
     first_row(connection, SELECT, &[namespace.into(), key.into()], |row| {
-        row.blob_at(0).map(Bytes::from_elems)
+        row.blob_at(0).map(|value| Bytes::from_elems(Vec::from(value)))
     })
 }
 
@@ -778,7 +795,7 @@ fn purge_range_on(connection: &sql::Connection, namespaces: Range<&str>) -> Resu
 
 /// The names of every namespace of the database behind `connection`.
 fn namespaces_on(connection: &sql::Connection) -> Result<Vec<String>, SqlError> {
-    collect_rows(connection, NAMESPACES, &[], |row| row.text_at(0))
+    collect_rows(connection, NAMESPACES, &[], |row| row.text_at(0).map(String::from))
 }
 
 /// Every row `sql` returns on `connection`, each read with `read`.
@@ -829,7 +846,7 @@ pub fn database() -> DatabaseResult {
 
     #[cfg(native_cache)]
     {
-        crate::future::block_on(Opener::open_at(&location))
+        crate::future::block_on(shared_database(&location))
     }
 
     #[cfg(browser_cache)]
@@ -848,7 +865,34 @@ pub fn database() -> DatabaseResult {
 ///
 /// When the database can't be opened.
 pub async fn open_ahead() -> Result<(), String> {
-    Opener::open_at(&location()?).await.map(drop)
+    shared_database(&location()?).await.map(drop)
+}
+
+/// The database at `location`, shared by every caller: opened here when no other opener is
+/// at work on it, awaited from the one at work otherwise.
+///
+/// The location is registered and its opener made in the same poll, so no cancellation
+/// leaves the registry claiming an opener that does not exist.
+async fn shared_database(location: &str) -> DatabaseResult {
+    match register_location(location) {
+        Registration::Ready(database) => Ok(database),
+        Registration::Waiting(receiver) => receiver
+            .recv()
+            .await
+            .map_err(|error| format!("database initialization was cancelled: {error}"))?,
+        Registration::Opening => Opener::new(location).open().await,
+    }
+}
+
+/// Where `location` stands in the registry, registered as `Opening` when nobody is at work
+/// on it.
+fn register_location(location: &str) -> Registration {
+    let mut databases = DATABASES.lock();
+    match databases.get_mut(location) {
+        Some(DatabaseState::Ready(database)) => Registration::Ready(database.clone()),
+        Some(DatabaseState::Opening(waiters)) => Registration::Waiting(waiter_of(waiters)),
+        None => register_opening(&mut databases, location),
+    }
 }
 
 /// The registry's `Opening` entry for one location, which opens the database there and
@@ -862,45 +906,24 @@ struct Opener<'a> {
 }
 
 impl<'a> Opener<'a> {
-    /// The database at `location`, shared by every caller: opened here when no other
-    /// opener is at work on it, awaited from the one at work otherwise.
-    pub async fn open_at(location: &'a str) -> DatabaseResult {
-        match Self::register_location(location) {
-            Registration::Ready(database) => Ok(database),
-            Registration::Waiting(receiver) => receiver
-                .recv()
-                .await
-                .map_err(|error| format!("database initialization was cancelled: {error}"))?,
-            Registration::Opening => Self::opening_at(location).await,
-        }
-    }
-}
-
-impl<'a> Opener<'a> {
-    /// Where `location` stands in the registry, registered as `Opening` when nobody is at
-    /// work on it.
-    fn register_location(location: &str) -> Registration {
-        let mut databases = DATABASES.lock();
-        match databases.get_mut(location) {
-            Some(DatabaseState::Ready(database)) => Registration::Ready(database.clone()),
-            Some(DatabaseState::Opening(waiters)) => Registration::Waiting(waiter_of(waiters)),
-            None => register_opening(&mut databases, location),
-        }
-    }
-
-    /// Opens the database at `location` writable, or read-only when it can't be written.
-    async fn opening_at(location: &'a str) -> DatabaseResult {
-        let mut opener = Self {
+    /// The opener of the database at `location`, which this caller registered as opening.
+    pub fn new(location: &'a str) -> Self {
+        Self {
             location,
             result: Err("database initialization was cancelled".to_string()),
             cached: false,
-        };
-        let writable = match open_database_at(location).await {
+        }
+    }
+
+    /// Opens the database writable, or read-only when it can't be written, and settles the
+    /// registry with the result.
+    pub async fn open(mut self) -> DatabaseResult {
+        let writable = match open_database_at(self.location).await {
             Ok(database) => migrate(&database).map(|()| database),
             Err(err) => Err(err),
         };
-        opener.cached = writable.is_ok();
-        opener.result = match writable {
+        self.cached = writable.is_ok();
+        self.result = match writable {
             Ok(database) => Ok(Arc::new(database)),
             // A lock another process holds is not a read-only location. Report
             // it and cache nothing, so the next open tries the writable path
@@ -910,11 +933,11 @@ impl<'a> Opener<'a> {
             // Served but not cached, so a later open tries the writable path
             // again once the file can be written.
             #[cfg(native_cache)]
-            Err(err) => read_only_after(location, &err).await,
+            Err(err) => read_only_after(self.location, &err).await,
             #[cfg(not(native_cache))]
             Err(err) => Err(error(err)),
         };
-        opener.result.clone()
+        self.result.clone()
     }
 }
 
@@ -1137,7 +1160,9 @@ fn rebuild(
 ///
 /// The engine refused the read, in its words.
 pub fn meta_get(connection: &sql::Connection, key: &str) -> Result<Option<String>, SqlError> {
-    first_row(connection, META_GET, &[key.into()], |row| row.text_at(0))
+    first_row(connection, META_GET, &[key.into()], |row| {
+        row.text_at(0).map(String::from)
+    })
 }
 
 /// Writes a `meta` row, replacing the key's previous value.
@@ -1161,14 +1186,6 @@ pub fn summary() -> Result<Vec<NamespaceSummary>, String> {
     Database::open_active().map_or_else(|| Ok(Vec::new()), |database| database.summary())
 }
 
-/// The names of every namespace of the active environment's database. Empty
-/// when the database isn't open.
-pub fn namespaces() -> Vec<String> {
-    Database::open_active()
-        .map(|database| database.namespaces())
-        .unwrap_or_default()
-}
-
 /// Deletes each namespace in `namespaces` from the active environment's database. Nothing when
 /// the database isn't open.
 pub fn purge_range(namespaces: Range<&str>) {
@@ -1186,7 +1203,7 @@ pub fn purge_range(namespaces: Range<&str>) {
 pub fn summarize(connection: &sql::Connection) -> Result<Vec<NamespaceSummary>, SqlError> {
     collect_rows(connection, SUMMARY, &[], |row| {
         Ok(NamespaceSummary {
-            namespace: row.text_at(0)?,
+            namespace: String::from(row.text_at(0)?),
             entry_count: row.integer_at(1)? as u64,
             bytes: row.integer_at(2)? as u64,
         })
@@ -1254,7 +1271,7 @@ pub fn make_standalone(connection: sql::Connection, path: &std::path::Path) -> R
     let mut mode = String::new();
     connection
         .pragma("journal_mode = DELETE", &mut |row| {
-            mode = row.text_at(0).unwrap_or_default();
+            mode = row.text_at(0).map(String::from).unwrap_or_default();
         })
         .map_err(error)?;
     if !mode.eq_ignore_ascii_case("delete") {

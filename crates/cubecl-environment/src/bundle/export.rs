@@ -309,7 +309,11 @@ fn collect(
 ) -> Result<usize, BundleError> {
     let mut accepted = 0;
     connection.query(query, params, &mut |row| {
-        accepted += sink.push(row.text_at(0)?, row.blob_at(1)?, row.blob_at(2)?)?;
+        accepted += sink.push(
+            String::from(row.text_at(0)?),
+            Vec::from(row.blob_at(1)?),
+            Vec::from(row.blob_at(2)?),
+        )?;
         Ok::<_, BundleError>(())
     })?;
     Ok(accepted)

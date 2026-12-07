@@ -229,7 +229,7 @@ impl File for BrowserFile {
 /// synchronous access handle.
 #[derive(Debug)]
 pub struct BrowserIo {
-    /// The files, by path: the engine opens and removes each by its path.
+    /// The files, a Keyed Usage by path: the engine opens and removes each by its path.
     files: Mutex<HashMap<String, Arc<BrowserFile>>>,
 }
 

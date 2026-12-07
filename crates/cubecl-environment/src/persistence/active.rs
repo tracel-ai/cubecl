@@ -2,8 +2,6 @@
 //! be opened.
 
 use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::{EntryKeeper, MemoryEntryKeeper, Namespace};
@@ -32,17 +30,6 @@ fn memory_after(namespace: &Namespace, error: &str) -> Box<dyn EntryKeeper> {
         super::sql::ENGINE
     );
     Box::new(MemoryEntryKeeper::in_environment(namespace))
-}
-
-/// Every namespace the active environment holds durably: none without a durable backend.
-pub fn durable_names() -> Vec<String> {
-    cfg_if::cfg_if! {
-        if #[cfg(any(native_cache, browser_cache))] {
-            super::database::namespaces()
-        } else {
-            Vec::new()
-        }
-    }
 }
 
 /// Deletes every namespace in `namespaces`, compared as bytes, that the active environment

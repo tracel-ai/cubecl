@@ -11,7 +11,7 @@ fn tables(location: &str) -> Vec<String> {
         &connection,
         "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
         &[],
-        |row| row.text_at(0),
+        |row| row.text_at(0).map(String::from),
     )
     .unwrap()
 }
