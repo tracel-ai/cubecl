@@ -66,10 +66,8 @@ pub struct CudaServer {
 }
 
 impl Drop for CudaServer {
-    /// Waits for the device, cleans every stream and destroys every graph, so the fields can drop
-    /// in any order. A stream's drop queue leaks what it still holds when it drops, pinned staging
-    /// among it, which would keep the context. A graph is the only field whose drop calls the
-    /// driver, and must call it before the context goes.
+    /// Waits for the device, cleans every stream and destroys every graph. Needed before dropping
+    /// the context.
     fn drop(&mut self) {
         if self.ctx.unsafe_set_current().is_ok() {
             let _ = cudarc::driver::result::ctx::synchronize();
