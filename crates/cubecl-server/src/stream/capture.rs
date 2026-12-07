@@ -197,8 +197,8 @@ impl StreamCapture {
 
     /// Where the next allocation of `size_bytes` goes: while a capture is under way, one the
     /// plan matches to an output is placed off the shared room, in the planning runs as in the
-    /// recording, so the recording lands where the last planning did, the window having grown the
-    /// room apart for the plan's outputs (see `AllocationPlanner::place_bytes`).
+    /// recording, so the recording lands where the last planning did (see
+    /// `AllocationPlanner::place_bytes`).
     ///
     /// Only the capture's own logical `stream` follows the plan, as in
     /// [`allocated`](Self::allocated).

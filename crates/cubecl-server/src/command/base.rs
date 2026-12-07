@@ -847,7 +847,8 @@ impl<D: Driver> Command<'_, D> {
     ///
     /// # Errors
     ///
-    /// Whatever the reservation of one of them reports.
+    /// When the device is out of memory, or the room apart has no page size left
+    /// ([`IoError::PageSizesExhausted`]).
     pub fn reserve_room_apart(&mut self, sizes: &[u64]) -> Result<(), IoError> {
         let reserved = sizes
             .iter()

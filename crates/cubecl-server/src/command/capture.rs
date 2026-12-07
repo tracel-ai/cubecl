@@ -332,8 +332,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // may sit there. Nothing recorded its address yet: move it apart.
         let kept: Vec<_> = self.stream().capturing().drain_planned_kept().collect();
         self.command.move_apart(&kept)?;
-        // The outputs the plan places apart need room there too: the last planning run may have
-        // kept one on the shared room, and never grew it.
+        // The outputs the plan places apart need room there too.
         let outputs: Vec<u64> = self.stream().capturing().planned_output_sizes().collect();
         self.command.reserve_room_apart(&outputs)?;
         // The recording allocates nothing, so the info memory holds room for as many misses of
