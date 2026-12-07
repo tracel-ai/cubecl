@@ -92,9 +92,10 @@ impl<'a> Reader<'a> {
         source: CopyDescriptor<Handle>,
     ) -> core::future::Ready<Result<Bytes, ServerError>> {
         let checked = self.check_source(&source);
-        core::future::ready(checked.map(|()| {
-            LazyDeviceMemoryProvider::new(self.client.clone(), source).into_bytes()
-        }))
+        core::future::ready(
+            checked
+                .map(|()| LazyDeviceMemoryProvider::new(self.client.clone(), source).into_bytes()),
+        )
     }
 
     /// `source` read at once: on `wasm` the deferred copy cannot run inside the synchronous

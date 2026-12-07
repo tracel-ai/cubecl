@@ -318,9 +318,11 @@ impl Database {
     /// Deletes the entry of `namespace` under `key`, failing as
     /// [`purge_namespace`](Self::purge_namespace) does.
     pub fn purge_key(&self, namespace: &str, key: &[u8]) {
-        let _ = self.runner.run("purge a key from", namespace, |connection| {
-            purge_key_on(connection, namespace, key)
-        });
+        let _ = self
+            .runner
+            .run("purge a key from", namespace, |connection| {
+                purge_key_on(connection, namespace, key)
+            });
     }
 
     /// Deletes every entry of each namespace in `namespaces`, compared as bytes, failing
@@ -457,8 +459,7 @@ impl Runner {
         namespace: &str,
         operation: impl FnOnce(&sql::Connection) -> Result<T, SqlError>,
     ) -> Result<T, String> {
-        operation(&self.connection.lock())
-            .map_err(|error| self.failed(name, namespace, &error))
+        operation(&self.connection.lock()).map_err(|error| self.failed(name, namespace, &error))
     }
 }
 
@@ -518,9 +519,11 @@ impl Runner {
 
     /// [`Database::purge_range`].
     fn purge_range(&self, namespaces: Range<&str>) {
-        let _ = self.run("purge the namespaces from", namespaces.start, |connection| {
-            purge_range_on(connection, namespaces.clone())
-        });
+        let _ = self.run(
+            "purge the namespaces from",
+            namespaces.start,
+            |connection| purge_range_on(connection, namespaces.clone()),
+        );
     }
 
     /// [`Database::insert_many`].
@@ -760,7 +763,8 @@ fn select_on(
     key: &[u8],
 ) -> Result<Option<Bytes>, SqlError> {
     first_row(connection, SELECT, &[namespace.into(), key.into()], |row| {
-        row.blob_at(0).map(|value| Bytes::from_elems(Vec::from(value)))
+        row.blob_at(0)
+            .map(|value| Bytes::from_elems(Vec::from(value)))
     })
 }
 
@@ -789,13 +793,18 @@ fn purge_key_on(connection: &sql::Connection, namespace: &str, key: &[u8]) -> Re
 
 fn purge_range_on(connection: &sql::Connection, namespaces: Range<&str>) -> Result<(), SqlError> {
     connection
-        .execute(PURGE_RANGE, &[namespaces.start.into(), namespaces.end.into()])
+        .execute(
+            PURGE_RANGE,
+            &[namespaces.start.into(), namespaces.end.into()],
+        )
         .map(drop)
 }
 
 /// The names of every namespace of the database behind `connection`.
 fn namespaces_on(connection: &sql::Connection) -> Result<Vec<String>, SqlError> {
-    collect_rows(connection, NAMESPACES, &[], |row| row.text_at(0).map(String::from))
+    collect_rows(connection, NAMESPACES, &[], |row| {
+        row.text_at(0).map(String::from)
+    })
 }
 
 /// Every row `sql` returns on `connection`, each read with `read`.
@@ -820,7 +829,9 @@ fn first_row<T>(
     params: &[Param<'_>],
     read: impl FnMut(&sql::Row<'_>) -> Result<T, SqlError>,
 ) -> Result<Option<T>, SqlError> {
-    Ok(collect_rows(connection, sql, params, read)?.into_iter().next())
+    Ok(collect_rows(connection, sql, params, read)?
+        .into_iter()
+        .next())
 }
 
 /// A namespace of the database at `location`, as messages name it.
@@ -977,7 +988,10 @@ enum Registration {
 }
 
 /// `location` registered in `databases` as opening, by this caller.
-fn register_opening(databases: &mut HashMap<String, DatabaseState>, location: &str) -> Registration {
+fn register_opening(
+    databases: &mut HashMap<String, DatabaseState>,
+    location: &str,
+) -> Registration {
     databases.insert(location.to_string(), DatabaseState::Opening(Vec::new()));
     Registration::Opening
 }
@@ -1002,10 +1016,12 @@ async fn read_only_after(location: &str, err: &SqlError) -> DatabaseResult {
 #[cfg(native_cache)]
 async fn open_database_at(location: &str) -> Result<sql::Database, SqlError> {
     if let Some(parent) = std::path::Path::new(location).parent() {
-        std::fs::create_dir_all(parent).map_err(|error| SqlError::Io(format!(
-            "creating the cache directory {}: {error}",
-            parent.display()
-        )))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            SqlError::Io(format!(
+                "creating the cache directory {}: {error}",
+                parent.display()
+            ))
+        })?;
     }
     sql::Database::open(location, Opening::Shared).await
 }

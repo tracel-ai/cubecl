@@ -219,7 +219,10 @@ mod tests {
 
         assert_eq!(description.name, "fixture");
         assert_eq!(description.summary.tunes, 1);
-        assert!(bundle.bytes.whole_file().is_some(), "the bytes are still unread");
+        assert!(
+            bundle.bytes.whole_file().is_some(),
+            "the bytes are still unread"
+        );
     }
 
     /// A file shortened after the bundle was opened fails to read, as an

@@ -57,8 +57,9 @@ pub struct ImportReport {
 /// [`environment::activate`](crate::environment::activate) beforehand to
 /// target another one.
 pub fn import(bundle: &dyn Bundle) -> ImportReport {
-    let opened: Result<_, Infallible> =
-        import_into(bundle, |namespace| Ok(Namespace::from(namespace).open_keeper()));
+    let opened: Result<_, Infallible> = import_into(bundle, |namespace| {
+        Ok(Namespace::from(namespace).open_keeper())
+    });
     let Ok(report) = opened;
     report
 }

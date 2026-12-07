@@ -74,8 +74,9 @@ fn target_root() -> PathBuf {
     // outside a workspace. Joining `target` onto the current directory gave `/target`
     // when it was `/`, which most platforms refuse, failing the whole autotune pipeline;
     // the platform's user cache directory takes it instead.
-    outermost_manifest_dir(&start)
-        .map_or_else(user_cache_dir, |root| root.join("target").join("environment"))
+    outermost_manifest_dir(&start).map_or_else(user_cache_dir, |root| {
+        root.join("target").join("environment")
+    })
 }
 
 /// The outermost directory holding a `Cargo.toml`, from `start` up.
@@ -130,7 +131,8 @@ mod tests {
     #[test]
     fn the_outermost_manifest_is_the_root() {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let workspace = outermost_manifest_dir(crate_dir).expect("the crate should hold a manifest");
+        let workspace =
+            outermost_manifest_dir(crate_dir).expect("the crate should hold a manifest");
         assert!(crate_dir.starts_with(workspace) && crate_dir != workspace);
     }
 }

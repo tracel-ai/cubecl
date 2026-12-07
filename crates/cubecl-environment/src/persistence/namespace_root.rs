@@ -149,7 +149,10 @@ mod tests {
     fn only_a_compilers_namespace_holds_artifacts() {
         for root in ArtifactRoot::ALL {
             let namespace = alloc::format!("{}/0.12.0/fingerprint", root.as_str());
-            assert!(NamespaceRoot::of_namespace(&namespace).holds_artifacts(), "{root:?}");
+            assert!(
+                NamespaceRoot::of_namespace(&namespace).holds_artifacts(),
+                "{root:?}"
+            );
         }
         for namespace in [
             "autotune/0.12.0/matmul",

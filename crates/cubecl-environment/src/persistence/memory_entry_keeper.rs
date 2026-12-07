@@ -250,6 +250,9 @@ mod tests {
     fn keepers_of_one_namespace_share_its_entries() {
         let namespace = Namespace::from("memory-entry-keeper-tests/shared");
         MemoryEntryKeeper::new(&namespace).keep(b"key", value(1), Origin::Local);
-        assert_eq!(MemoryEntryKeeper::new(&namespace).get(b"key"), Some(value(1)));
+        assert_eq!(
+            MemoryEntryKeeper::new(&namespace).get(b"key"),
+            Some(value(1))
+        );
     }
 }

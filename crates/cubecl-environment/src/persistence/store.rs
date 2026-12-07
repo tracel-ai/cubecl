@@ -426,13 +426,13 @@ impl<K: StoreKey, V: StoreValue> Memoizer<K, V> {
             Some(MemoryEntry::Stored(existing)) if existing == &value => return Ok(()),
             Some(MemoryEntry::Stored(_)) => true,
             // Only memory holds the value, so only memory arbitrates.
-            Some(MemoryEntry::Unwritten(existing)) if existing != &value => return Err(
-                StoreError::DuplicatedKey {
+            Some(MemoryEntry::Unwritten(existing)) if existing != &value => {
+                return Err(StoreError::DuplicatedKey {
                     value_previous: existing.clone(),
                     value_updated: value,
                     key,
-                },
-            ),
+                });
+            }
             // The same value again retries the write. The keeper never took it, so the
             // key is as fresh as it was before the refusal.
             Some(MemoryEntry::Unwritten(_)) | None => self.known.contains(&key),
@@ -623,7 +623,11 @@ impl Persister {
     /// The keeper decides what a collision does: it lets a local value replace an imported
     /// one, and otherwise refuses to overwrite. Eager and lazy stores both write through
     /// here, so the rule is the same for both.
-    pub fn persist<K: Serialize, V: StoreValue>(&self, key: &K, value: &V) -> Option<WriteOutcome<V>> {
+    pub fn persist<K: Serialize, V: StoreValue>(
+        &self,
+        key: &K,
+        value: &V,
+    ) -> Option<WriteOutcome<V>> {
         let keeper = self.keeper.as_deref()?;
         let key = encode(key);
         Some(match keeper.keep(&key, encode(value), Origin::Local) {
@@ -752,11 +756,9 @@ impl Persister {
     /// Writes the store `Display` shows, holding `len` entries.
     fn fmt_store(&self, f: &mut core::fmt::Formatter<'_>, len: usize) -> core::fmt::Result {
         match (&self.namespace, &self.keeper) {
-            (Some(namespace), Some(keeper)) => write!(
-                f,
-                "{namespace} ({len} entries in {})",
-                keeper.describe()
-            ),
+            (Some(namespace), Some(keeper)) => {
+                write!(f, "{namespace} ({len} entries in {})", keeper.describe())
+            }
             _ => write!(f, "in-memory ({len} entries)"),
         }
     }
@@ -1071,9 +1073,16 @@ mod tests {
     #[test]
     fn an_undecodable_entry_is_repaired_by_a_write() {
         let keeper = Counting::accepting();
-        keeper.keep(&encode(&key()), Bytes::from_elems(alloc::vec![0xffu8]), Origin::Local);
+        keeper.keep(
+            &encode(&key()),
+            Bytes::from_elems(alloc::vec![0xffu8]),
+            Origin::Local,
+        );
         let mut store = keeper.store(CacheOption::Lazy);
         store.insert(key(), 1).unwrap();
-        assert_eq!(keeper.store(CacheOption::Lazy).get_mut(&key()), Some(&mut 1));
+        assert_eq!(
+            keeper.store(CacheOption::Lazy).get_mut(&key()),
+            Some(&mut 1)
+        );
     }
 }

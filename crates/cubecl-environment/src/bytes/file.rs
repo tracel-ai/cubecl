@@ -1,6 +1,7 @@
 use super::{
-    AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider, aligned::AlignedMemoryProvider,
-    file_reads, held_file::HeldFile, initialized_mut, native::MAX_ALIGN_BYTES,
+    AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider,
+    aligned::AlignedMemoryProvider, file_reads, held_file::HeldFile, initialized_mut,
+    native::MAX_ALIGN_BYTES,
 };
 use alloc::boxed::Box;
 use core::{alloc::Layout, mem::MaybeUninit};
@@ -141,7 +142,8 @@ impl FileMemoryProvider {
 
     /// Fills `buf` from the file, starting at the window's first byte, and counts the read.
     fn read_into(&self, buf: &mut [u8]) -> Result<(), AccessError> {
-        read_at(&self.source, self.offset, buf).map_err(|error| AccessError::Read(error.to_string()))?;
+        read_at(&self.source, self.offset, buf)
+            .map_err(|error| AccessError::Read(error.to_string()))?;
         file_reads::count(self.source.path(), buf.len() as u64);
         Ok(())
     }
@@ -187,7 +189,11 @@ impl MemoryProvider for FileMemoryProvider {
         }
         let offset = offset as u64;
         let left = Self::new(self.source.clone(), offset, self.offset);
-        let right = Self::new(self.source.clone(), self.size - offset, self.offset + offset);
+        let right = Self::new(
+            self.source.clone(),
+            self.size - offset,
+            self.offset + offset,
+        );
         Ok((Box::new(left), Box::new(right)))
     }
 
@@ -208,7 +214,11 @@ impl MemoryProvider for FileMemoryProvider {
         if self.materialized.is_completed() {
             return None;
         }
-        Some(Box::new(Self::new(self.source.clone(), self.size, self.offset)))
+        Some(Box::new(Self::new(
+            self.source.clone(),
+            self.size,
+            self.offset,
+        )))
     }
 
     unsafe fn copy_into(&self, buf: &mut [u8]) {

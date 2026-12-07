@@ -6,9 +6,9 @@ mod copier;
 mod file;
 #[cfg(feature = "std")]
 mod file_reads;
+mod heap_memory;
 #[cfg(feature = "std")]
 mod held_file;
-mod heap_memory;
 mod initialized;
 mod memory_facts;
 mod memory_provider;

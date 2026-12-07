@@ -33,8 +33,8 @@ impl NativeMemoryProvider {
         // needs dropping; the memory is taken over below, before anything can panic.
         unsafe { elems.set_len(0) };
         let layout = Layout::for_value(elems.spare_capacity_mut());
-        let ptr = NonNull::new(elems.as_mut_ptr().cast())
-            .expect("a vector's pointer should not be null");
+        let ptr =
+            NonNull::new(elems.as_mut_ptr().cast()).expect("a vector's pointer should not be null");
         // SAFETY: a `Vec`'s memory is the global allocator's, at the layout of its capacity,
         // or dangling and aligned when it holds none; the vector is forgotten.
         let memory = unsafe { HeapMemory::from_raw(ptr, layout) };
@@ -157,7 +157,10 @@ mod tests {
         let memory = provider.provide(AccessPolicy::default()).unwrap();
         assert_eq!(memory.len(), 16);
         // SAFETY: the first `data.len()` bytes were copied from `data`.
-        assert_eq!(unsafe { super::super::initialized(&memory[..data.len()]) }, data);
+        assert_eq!(
+            unsafe { super::super::initialized(&memory[..data.len()]) },
+            data
+        );
     }
 
     #[test_log::test]
@@ -176,7 +179,10 @@ mod tests {
         let memory = provider.provide(AccessPolicy::default()).unwrap();
         assert!(memory.len() >= 64);
         // SAFETY: the first 32 bytes were copied in, and kept by the growth.
-        assert_eq!(unsafe { super::super::initialized(&memory[..32]) }, &[7; 32]);
+        assert_eq!(
+            unsafe { super::super::initialized(&memory[..32]) },
+            &[7; 32]
+        );
     }
 
     #[test_log::test]
@@ -188,6 +194,9 @@ mod tests {
 
         let memory = provider.provide(AccessPolicy::default()).unwrap();
         // SAFETY: the first two bytes were written above.
-        assert_eq!(unsafe { super::super::initialized(&memory[..2]) }, &[42, 84]);
+        assert_eq!(
+            unsafe { super::super::initialized(&memory[..2]) },
+            &[42, 84]
+        );
     }
 }

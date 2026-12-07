@@ -151,7 +151,8 @@ impl BrowserFile {
         completion: Completion,
         result: Result<f64, JsValue>,
     ) -> turso::core::Result<Completion> {
-        let count = result.map_or_else(|error| self.failed(operation, &error), |count| count as i32);
+        let count =
+            result.map_or_else(|error| self.failed(operation, &error), |count| count as i32);
         completion.complete(count);
         Ok(completion)
     }
@@ -211,12 +212,15 @@ impl File for BrowserFile {
     }
 
     fn size(&self) -> turso::core::Result<u64> {
-        self.handle.get_size().map(|size| size as u64).map_err(|error| {
-            internal(format!(
-                "unable to read the size of browser database file {}: {error:?}",
-                self.path
-            ))
-        })
+        self.handle
+            .get_size()
+            .map(|size| size as u64)
+            .map_err(|error| {
+                internal(format!(
+                    "unable to read the size of browser database file {}: {error:?}",
+                    self.path
+                ))
+            })
     }
 
     fn truncate(&self, size: u64, completion: Completion) -> turso::core::Result<Completion> {

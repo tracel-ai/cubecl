@@ -382,8 +382,12 @@ fn a_replacement_leaves_its_log_restarted() {
     let dir = tempfile::tempdir().unwrap();
     let source = Database::open_at(&dir.path().join("saved.db"), Access::ReadWrite).unwrap();
     let value = Bytes::from_bytes_vec(vec![7u8; 64 * 1024]);
-    let mut entries = (0..40u32 * 16)
-        .map(|index| (Bytes::from_bytes_vec(index.to_le_bytes().to_vec()), value.clone()));
+    let mut entries = (0..40u32 * 16).map(|index| {
+        (
+            Bytes::from_bytes_vec(index.to_le_bytes().to_vec()),
+            value.clone(),
+        )
+    });
     source.insert_many("kernels", &mut entries, Origin::Local);
 
     let path = dir.path().join("building.db");
@@ -405,7 +409,10 @@ fn a_replacement_copies_every_entry() {
 
     target.replace_with(Some(&source)).unwrap();
 
-    assert_eq!(target.get("kernels", b"key"), Some(Bytes::from_elems(vec![b'1'])));
+    assert_eq!(
+        target.get("kernels", b"key"),
+        Some(Bytes::from_elems(vec![b'1']))
+    );
 }
 
 /// Replacing a database with itself would lock its connection twice.

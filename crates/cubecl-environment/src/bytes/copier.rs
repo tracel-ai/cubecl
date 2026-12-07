@@ -39,10 +39,7 @@ impl Copier {
         if self.copy.is_none() && !policy.copy_allowed() {
             return Err(AccessError::WouldCopy);
         }
-        let copy = self
-            .copy
-            .take()
-            .map_or_else(|| shared().map(copy_of), Ok)?;
+        let copy = self.copy.take().map_or_else(|| shared().map(copy_of), Ok)?;
         Ok(self.copy.insert(copy))
     }
 }
@@ -100,7 +97,11 @@ mod tests {
     fn a_failed_read_leaves_no_copy() {
         let mut copier = Copier::new();
         let read = || Err(AccessError::Read("unreadable".to_string()));
-        assert!(copier.copy_for_write(AccessPolicy::allow_copy(), read).is_err());
+        assert!(
+            copier
+                .copy_for_write(AccessPolicy::allow_copy(), read)
+                .is_err()
+        );
         assert!(copier.copied().is_none());
     }
 }

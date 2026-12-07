@@ -84,8 +84,8 @@ mod tests {
 
     #[test_log::test]
     fn empty_zeroed_memory_lies_at_its_alignment() {
-        let provider = AlignedMemoryProvider::zeroed(Layout::from_size_align(0, 4096).unwrap())
-            .unwrap();
+        let provider =
+            AlignedMemoryProvider::zeroed(Layout::from_size_align(0, 4096).unwrap()).unwrap();
         let memory = provider.provide(AccessPolicy::default()).unwrap();
         assert_eq!(memory.as_ptr().align_offset(4096), 0);
     }

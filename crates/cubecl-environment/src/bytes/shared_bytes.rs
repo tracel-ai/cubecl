@@ -141,7 +141,10 @@ mod tests {
 
     #[test_log::test]
     fn the_bytes_read_their_buffer() {
-        assert_eq!(&shared(&[1, 2, 3, 4, 5], AllocationProperty::Other)[..], &[1, 2, 3, 4, 5]);
+        assert_eq!(
+            &shared(&[1, 2, 3, 4, 5], AllocationProperty::Other)[..],
+            &[1, 2, 3, 4, 5]
+        );
     }
 
     #[test_log::test]
@@ -215,9 +218,7 @@ mod tests {
             bytes::Bytes::from_static(&[7; 16]),
             AllocationProperty::Other,
         );
-        let ptr = provider
-            .try_detach()
-            .expect("a copy should be handed over");
+        let ptr = provider.try_detach().expect("a copy should be handed over");
         let layout = core::alloc::Layout::from_size_align(16, MAX_ALIGN_BYTES)
             .expect("the copy's layout should be valid");
         // SAFETY: the copy was allocated with `layout` and handed over.

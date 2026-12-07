@@ -164,7 +164,8 @@ impl Bytes {
     #[cfg(feature = "std")]
     pub fn from_file<P: Into<std::path::PathBuf>>(file: P, size: u64, offset: u64) -> Self {
         let source = super::file::FileSource::Path(file.into());
-        let provider = super::file::FileMemoryProvider::new(alloc::sync::Arc::new(source), size, offset);
+        let provider =
+            super::file::FileMemoryProvider::new(alloc::sync::Arc::new(source), size, offset);
         Self {
             accessor: Accessor::whole(Box::new(provider)),
         }
@@ -554,7 +555,10 @@ impl Accessor {
         if start > end || end > self.len {
             return Err(ViewError::InvalidRange);
         }
-        let provider = self.provider.view(start, end).ok_or(ViewError::Unsupported)?;
+        let provider = self
+            .provider
+            .view(start, end)
+            .ok_or(ViewError::Unsupported)?;
         Ok(Self {
             provider,
             len: end - start,
@@ -681,8 +685,16 @@ impl Accessor {
         let right_len = self.len - offset;
         match self.provider.split_at(offset) {
             Ok((left, right)) => (
-                Self { provider: left, len: offset }.into_bytes(),
-                Self { provider: right, len: right_len }.into_bytes(),
+                Self {
+                    provider: left,
+                    len: offset,
+                }
+                .into_bytes(),
+                Self {
+                    provider: right,
+                    len: right_len,
+                }
+                .into_bytes(),
             ),
             Err(_) => self.shared_halves_at(offset),
         }
@@ -702,7 +714,10 @@ impl Accessor {
         let window = SharedWindow::of_all(self.into_bytes());
         let left = window.window(0, offset);
         let right = window.window(offset, window.len_bytes);
-        (Self::shared(left).into_bytes(), Self::shared(right).into_bytes())
+        (
+            Self::shared(left).into_bytes(),
+            Self::shared(right).into_bytes(),
+        )
     }
 
     /// Each half copied into memory of its own, at the bytes' alignment.
@@ -757,7 +772,11 @@ impl core::fmt::Debug for Accessor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let data = self.read();
         let preview = core::fmt::from_fn(|f| match data.len() > PREVIEW_COUNT {
-            true => f.debug_list().entries(&data[..PREVIEW_COUNT]).entry(&"...").finish(),
+            true => f
+                .debug_list()
+                .entries(&data[..PREVIEW_COUNT])
+                .entry(&"...")
+                .finish(),
             false => f.debug_list().entries(data).finish(),
         });
         f.debug_struct("Bytes")
@@ -846,8 +865,7 @@ mod tests {
             Bytes::from_elems(vec![0xdead, 0xbeaf]),
         ] {
             let mut serialized = Vec::new();
-            ciborium::ser::into_writer(&bytes, &mut serialized)
-                .expect("bytes should serialize");
+            ciborium::ser::into_writer(&bytes, &mut serialized).expect("bytes should serialize");
             let deserialized: Bytes = ciborium::de::from_reader(&mut serialized.as_slice())
                 .expect("serialized bytes should deserialize");
             assert_eq!(bytes, deserialized);
@@ -941,7 +959,10 @@ mod tests {
     fn a_shared_split_holds_each_half() {
         let bytes = Bytes::from_elems(vec![0u8, 1, 2, 3, 4, 5, 6, 7]);
         let (left, right) = bytes.split(4, SplitPolicy::Shared).unwrap();
-        assert_eq!((&left[..], &right[..]), (&[0, 1, 2, 3][..], &[4, 5, 6, 7][..]));
+        assert_eq!(
+            (&left[..], &right[..]),
+            (&[0, 1, 2, 3][..], &[4, 5, 6, 7][..])
+        );
     }
 
     #[test_log::test]

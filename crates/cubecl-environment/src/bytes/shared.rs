@@ -166,8 +166,8 @@ fn offset_align(align: usize, offset: usize) -> usize {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::super::{
-        AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider,
-        Reader, SplitPolicy, ViewError, Writer,
+        AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider, Reader,
+        SplitPolicy, ViewError, Writer,
     };
     use alloc::{boxed::Box, string::ToString, vec};
     use core::mem::MaybeUninit;
@@ -258,7 +258,10 @@ mod tests {
     fn a_no_copy_write_after_a_copy_is_served() {
         let mut shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
         shared.write(Writer::new()).unwrap()[0] = 9;
-        assert_eq!(shared.write(Writer::new().no_copy()).unwrap(), &[9, 2, 3, 4]);
+        assert_eq!(
+            shared.write(Writer::new().no_copy()).unwrap(),
+            &[9, 2, 3, 4]
+        );
     }
 
     #[test_log::test]
@@ -266,7 +269,10 @@ mod tests {
         let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
         let mut clone = shared.clone();
         clone[0] = 99;
-        assert_eq!((&clone[..], &shared[..]), (&[99, 2, 3, 4][..], &[1, 2, 3, 4][..]));
+        assert_eq!(
+            (&clone[..], &shared[..]),
+            (&[99, 2, 3, 4][..], &[1, 2, 3, 4][..])
+        );
     }
 
     #[test_log::test]
@@ -279,7 +285,10 @@ mod tests {
     fn shared_bytes_split_into_their_halves() {
         let shared = Bytes::from_elems(vec![0u8, 1, 2, 3, 4, 5, 6, 7]).into_shared();
         let (left, right) = shared.split(3, SplitPolicy::Shared).unwrap();
-        assert_eq!((&left[..], &right[..]), (&[0, 1, 2][..], &[3, 4, 5, 6, 7][..]));
+        assert_eq!(
+            (&left[..], &right[..]),
+            (&[0, 1, 2][..], &[3, 4, 5, 6, 7][..])
+        );
     }
 
     #[test_log::test]

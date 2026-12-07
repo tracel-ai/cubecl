@@ -1,6 +1,4 @@
-use super::super::{
-    AccessError, Bytes, Reader, SplitPolicy, ViewError, native::MAX_ALIGN_BYTES,
-};
+use super::super::{AccessError, Bytes, Reader, SplitPolicy, ViewError, native::MAX_ALIGN_BYTES};
 use std::{io::Write, path::PathBuf, vec::Vec};
 use tempfile::TempDir;
 
