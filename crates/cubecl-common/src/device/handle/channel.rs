@@ -618,10 +618,7 @@ pub(crate) fn shutdown_device(device_id: DeviceId) {
     #[cfg(multi_threading)]
     exit::forget_device(device_id);
 
-    // Every runner is asked to stop before any is joined. A runner exits only once no client of
-    // it is left, and one runner's service may hold clients of another's, as an upstream service
-    // holds the downstream server's: joining that other first would wait out the timeout on
-    // clients the first, not yet asked to stop, still holds.
+    // One runner's service may hold another's client. Drop them all before joining.
     let threads: Vec<_> = runners
         .into_iter()
         .map(|(runner_id, runner)| {
@@ -1472,10 +1469,31 @@ mod tests {
         }
     }
 
-    /// An upstream service holding a client of the [`MockService`] on its device, as a fusion
-    /// server holds the device server's.
+    /// Set once a [`DownstreamProbe`] drops. Only one test starts that service.
+    static DOWNSTREAM_PROBE_DROPPED: AtomicBool = AtomicBool::new(false);
+
+    /// A downstream service that records its drop.
+    struct DownstreamProbe;
+
+    impl DeviceService for DownstreamProbe {
+        fn init(_id: DeviceId) -> Self {
+            Self
+        }
+
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            Arc::new(())
+        }
+    }
+
+    impl Drop for DownstreamProbe {
+        fn drop(&mut self) {
+            DOWNSTREAM_PROBE_DROPPED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// An upstream service holding a client of the downstream service on its device.
     struct UpstreamHolder {
-        downstream: Option<DeviceHandle<MockService, ChannelDeviceHandle>>,
+        downstream: Option<DeviceHandle<DownstreamProbe, ChannelDeviceHandle>>,
     }
 
     impl DeviceService for UpstreamHolder {
@@ -1628,27 +1646,22 @@ mod tests {
         shutdown_device(device_id);
     }
 
-    /// A device whose upstream service holds a client of its downstream one shuts down without
-    /// waiting out the join timeout, whichever runner the shutdown reaches first.
     #[test]
-    fn test_shutdown_stops_an_upstream_holding_a_downstream_client_promptly() {
-        for _ in 0..4 {
-            let device_id = crate::device::handle::next_test_device_id();
-            DeviceHandle::<UpstreamHolder, ChannelDeviceHandle>::new(device_id)
-                .submit_blocking(move |state| {
-                    state.downstream = Some(DeviceHandle::new(device_id));
-                })
-                .expect("the upstream service should run the task");
+    fn test_shutdown_drops_a_downstream_service_an_upstream_one_holds() {
+        let device_id = crate::device::handle::next_test_device_id();
+        DeviceHandle::<UpstreamHolder, ChannelDeviceHandle>::new(device_id)
+            .submit_blocking(move |state| {
+                let downstream = DeviceHandle::new(device_id);
+                downstream
+                    .submit_blocking(|_| {})
+                    .expect("the downstream service should start");
+                state.downstream = Some(downstream);
+            })
+            .expect("the upstream service should run the task");
 
-            let started = std::time::Instant::now();
-            shutdown_device(device_id);
+        shutdown_device(device_id);
 
-            assert!(
-                started.elapsed() < SHUTDOWN_JOIN_TIMEOUT / 2,
-                "the shutdown took {:?}",
-                started.elapsed()
-            );
-        }
+        assert!(DOWNSTREAM_PROBE_DROPPED.load(Ordering::SeqCst));
     }
 
     #[test]

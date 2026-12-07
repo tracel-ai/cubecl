@@ -24,16 +24,19 @@ pub trait Runtime: Sized + Send + Sync + 'static + core::fmt::Debug + Clone {
         Client::load::<Self::Server>(device.to_id())
     }
 
-    /// Release what the process holds on `device`: its server is dropped with what it allocated,
-    /// and the next client of the device starts a new one.
+    /// Release what the process holds on `device`, with everything its server allocated.
     ///
     /// Device-wide: every service started on the device's id goes, those of another runtime
     /// that names the same id included.
     ///
     /// # Assumptions
     ///
-    /// Nothing holds a client of the device, a tensor's included. While one does, the release
-    /// waits for it up to a timeout, then gives up and leaves the device serving.
+    /// Nothing holds a client of the device, a tensor's included.
+    ///
+    /// # Guarantees
+    ///
+    /// Every service of the device has dropped once this returns. The next client starts the
+    /// device anew.
     fn release(device: &Self::Device) {
         DeviceHandle::<Self::Server>::shutdown(device.to_id());
     }

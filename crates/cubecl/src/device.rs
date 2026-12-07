@@ -347,13 +347,16 @@ impl Device {
         }
     }
 
-    /// Release what the process holds on this device: its server is dropped with what it
-    /// allocated, and the next client starts a new one. See [`Runtime::release`].
+    /// Release what the process holds on this device. See [`Runtime::release`].
     ///
     /// # Assumptions
     ///
-    /// Nothing holds a client of the device, a tensor's included. While one does, the release
-    /// waits for it up to a timeout, then gives up and leaves the device serving.
+    /// Nothing holds a client of the device, a tensor's included.
+    ///
+    /// # Guarantees
+    ///
+    /// Every service of the device has dropped once this returns. The next client starts the
+    /// device anew.
     ///
     /// # Panics
     ///

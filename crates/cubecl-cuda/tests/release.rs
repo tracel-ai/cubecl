@@ -40,16 +40,25 @@ fn read_back(client: &Client, values: &[f32]) -> cubecl_common::bytes::Bytes {
 }
 
 #[test]
-fn a_released_device_holds_no_context_and_starts_again() {
+fn a_released_device_holds_no_context() {
     let _device = hold_the_device();
     let device = CudaDevice::new(0);
     drop(read_back(&CudaRuntime::client(&device), &[1.0, 2.0]));
 
     CudaRuntime::release(&device);
-    let released = primary_context_is_active();
+
+    assert!(!primary_context_is_active());
+}
+
+#[test]
+fn a_released_device_starts_again() {
+    let _device = hold_the_device();
+    let device = CudaDevice::new(0);
+    drop(read_back(&CudaRuntime::client(&device), &[1.0, 2.0]));
+    CudaRuntime::release(&device);
+
     let after = read_back(&CudaRuntime::client(&device), &[3.0, 4.0]);
 
-    assert!(!released, "the release should destroy the primary context");
     assert_eq!(f32::from_bytes(&after), &[3.0, 4.0]);
     drop(after);
     CudaRuntime::release(&device);
