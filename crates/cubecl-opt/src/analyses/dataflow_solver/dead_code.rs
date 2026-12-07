@@ -161,7 +161,9 @@ impl AnalysisState for Executable {
     }
 
     fn add_dependency(&self, dependent: SolverWorkItem) {
-        self.dependents.borrow_mut().insert(dependent);
+        if !self.is_live {
+            self.dependents.borrow_mut().insert(dependent);
+        }
     }
 
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver) {
