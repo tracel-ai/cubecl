@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct CudaContext {
-    pub context: *mut CUctx_st,
-    /// The retain `context` is held by, shared with every pinned allocation handed out.
+    /// The device's context, shared with every pinned allocation handed out.
     retained: Arc<RetainedContext>,
     /// The stream collectives run on. Kept on the context so a relocation —
     /// which reaches the context, not the server — can wait on it.
@@ -66,7 +65,6 @@ impl CudaContext {
         );
 
         Self {
-            context: retained.context(),
             retained,
             comm_stream,
             transfer_stream,
@@ -96,9 +94,8 @@ impl CudaContext {
 
     /// Switches the current CUDA context to this context.
     pub fn unsafe_set_current(&self) -> Result<(), DriverError> {
-        // SAFETY: `self.context` is a valid CUDA context obtained from `primary_ctx::retain`
-        // during server initialization and remains valid for the server's lifetime.
-        unsafe { cudarc::driver::result::ctx::set_current(self.context) }
+        // SAFETY: `self.retained` keeps the context alive for as long as `self` is.
+        unsafe { cudarc::driver::result::ctx::set_current(self.retained.context()) }
     }
 
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
@@ -170,6 +167,14 @@ fn launch_failed(op: &'static str, err: cudarc::driver::DriverError) -> LaunchEr
             reason: format!("{err}"),
             backtrace: BackTrace::capture(),
         },
+    }
+}
+
+impl Drop for CudaContext {
+    /// Destroys the profiler's events and stream before `retained` can release the context they
+    /// live in.
+    fn drop(&mut self) {
+        self.profiler = EventProfiler::default();
     }
 }
 

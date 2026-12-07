@@ -71,7 +71,6 @@ impl StorageAllocator for PinnedMemoryStorage {
             PinnedMemoryResource {
                 ptr: memory.ptr.cast::<u8>().add(offset as usize),
                 size: size as usize,
-                owner: None,
             }
         }
     }

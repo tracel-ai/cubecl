@@ -160,6 +160,11 @@ impl<D: GraphDriver> Captures<D> {
         self.graphs.insert(id, graph);
     }
 
+    /// Destroys every graph, as [`destroy`](Self::destroy) does without a stream.
+    pub fn clear(&mut self) {
+        self.graphs.clear();
+    }
+
     /// Whether `id` still names a live graph.
     pub fn contains(&self, id: GraphId) -> bool {
         self.graphs.contains_key(&id)

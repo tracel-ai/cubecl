@@ -42,17 +42,12 @@ use cudarc::driver::sys::{
     CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
     CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col, cuTensorMapEncodeTiled,
 };
-use std::collections::HashSet;
 use std::{ffi::c_void, sync::Arc};
 
 #[derive(Debug)]
 pub struct CudaServer {
     ctx: CudaContext,
     device_id: DeviceId,
-    /// The devices whose memory kernels here can address: peer access is
-    /// enabled once per pair, the first time a kernel binds that device's
-    /// memory.
-    peers: HashSet<DeviceId>,
     streams: MultiStream<CudaStreamBackend>,
     utilities: Arc<ServerUtilities>,
     /// The groups this device has joined — see [`Collectives`].
@@ -69,15 +64,17 @@ impl Drop for CudaServer {
     /// Waits for the device, cleans every stream and destroys every graph. Needed before dropping
     /// the context.
     fn drop(&mut self) {
-        if self.ctx.unsafe_set_current().is_ok() {
-            let _ = cudarc::driver::result::ctx::synchronize();
+        // Every command makes the context current, and panics when it cannot.
+        if self.ctx.unsafe_set_current().is_err() {
+            return;
         }
+        let _ = cudarc::driver::result::ctx::synchronize();
         for stream_id in self.stream_ids() {
             if let Ok(mut command) = self.command_no_inputs(stream_id) {
                 let _ = command.memory_cleanup();
             }
         }
-        self.graphs = Captures::default();
+        self.graphs.clear();
     }
 }
 
@@ -627,15 +624,13 @@ fn cuda_device(device_id: DeviceId) -> Result<cudarc::driver::sys::CUdevice, Ser
 }
 
 impl CudaServer {
-    /// Let kernels on this device address the memory of `peer`, once.
+    /// Let kernels on this device address the memory of `peer`.
     ///
     /// Unified addressing maps every allocation of the peer, present and
     /// future, into this context, so the address the peer resolved is the one
-    /// a kernel here dereferences.
+    /// a kernel here dereferences. Asked at every launch that binds the peer's
+    /// memory, never remembered: a released peer comes back with a new context.
     fn enable_peer(&mut self, peer: DeviceId) -> Result<(), ServerError> {
-        if self.peers.contains(&peer) {
-            return Ok(());
-        }
         let device = cuda_device(peer)?;
         // Access is granted to the current context, so this device's is made
         // current first rather than trusting whatever the thread last set.
@@ -669,7 +664,6 @@ impl CudaServer {
                 backtrace: BackTrace::capture(),
             })?;
         }
-        self.peers.insert(peer);
         Ok(())
     }
 }
@@ -753,7 +747,6 @@ impl CudaServer {
 
         Self {
             device_id,
-            peers: HashSet::new(),
             streams: MultiStream::new(
                 utilities.logger.clone(),
                 CudaStreamBackend::new(

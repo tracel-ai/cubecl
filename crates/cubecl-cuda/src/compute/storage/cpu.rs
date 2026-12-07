@@ -18,6 +18,16 @@ pub struct PinnedMemoryStorage {
     context: Arc<RetainedContext>,
 }
 
+/// A range of pinned memory, with the context it is allocated in: pinned memory is the
+/// context's, and goes when the context does.
+#[derive(Debug)]
+pub struct PinnedResource {
+    /// The range.
+    pub memory: PinnedMemoryResource,
+    /// The context the range is allocated in.
+    pub context: Arc<RetainedContext>,
+}
+
 /// Internal representation of pinned memory with associated pointers.
 #[derive(Debug)]
 struct PinnedMemory {
@@ -50,7 +60,7 @@ impl PinnedMemoryStorage {
 unsafe impl Send for PinnedMemoryStorage {}
 
 impl StorageAllocator for PinnedMemoryStorage {
-    type Resource = PinnedMemoryResource;
+    type Resource = PinnedResource;
 
     fn get(&mut self, handle: &StorageHandle) -> Self::Resource {
         let memory = self
@@ -69,12 +79,15 @@ impl StorageAllocator for PinnedMemoryStorage {
 
         // SAFETY: `memory.ptr` was allocated by `cuMemAllocHost_v2` with `memory.size`
         // bytes, and the assert above keeps `offset + size` within them.
-        unsafe {
+        let memory = unsafe {
             PinnedMemoryResource {
                 ptr: memory.ptr.cast::<u8>().add(offset as usize),
                 size: size as usize,
-                owner: Some(self.context.clone()),
             }
+        };
+        PinnedResource {
+            memory,
+            context: self.context.clone(),
         }
     }
 
