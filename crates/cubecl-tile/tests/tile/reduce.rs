@@ -1430,9 +1430,6 @@ fn resident_max_over_unit_split_contraction() {
 /// All the data is negative, so an identity leaking in from an unwritten cell wins the maximum
 /// and the assert catches it.
 #[test]
-#[ignore = "known-failing reproducer: the segmented share is still wrong on this path, and \
-            whether that is a cubek defect or an unsupported combination is not yet established \
-            , it is not what the walk fix addresses"]
 fn resident_max_over_unit_group_k() {
     let client = cubecl::test_device().client();
     let plane_size = client.properties().hardware.plane_size_max as usize;
