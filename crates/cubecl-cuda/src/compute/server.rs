@@ -47,6 +47,7 @@ use std::{ffi::c_void, sync::Arc};
 
 #[derive(Debug)]
 pub struct CudaServer {
+    ctx: CudaContext,
     device_id: DeviceId,
     /// The devices whose memory kernels here can address: peer access is
     /// enabled once per pair, the first time a kernel binds that device's
@@ -62,15 +63,13 @@ pub struct CudaServer {
     /// buffers it retained). Referencing graphs by id keeps the raw
     /// `CUgraphExec` inside the server, never boxed across the actor boundary.
     graphs: Captures,
-    /// Declared last, so it drops last: releasing it can destroy the context every other field
-    /// allocated in.
-    ctx: CudaContext,
 }
 
 impl Drop for CudaServer {
-    /// Waits for the device, then cleans every stream, before the fields drop. The work still
-    /// queued uses the memory the context's release frees, and a stream's drop queue leaks what
-    /// it still holds when it drops: pinned staging among it, which would keep the context.
+    /// Waits for the device, cleans every stream and destroys every graph, so the fields can drop
+    /// in any order. A stream's drop queue leaks what it still holds when it drops, pinned staging
+    /// among it, which would keep the context. A graph is the only field whose drop calls the
+    /// driver, and must call it before the context goes.
     fn drop(&mut self) {
         if self.ctx.unsafe_set_current().is_ok() {
             let _ = cudarc::driver::result::ctx::synchronize();
@@ -80,6 +79,7 @@ impl Drop for CudaServer {
                 let _ = command.memory_cleanup();
             }
         }
+        self.graphs = Captures::default();
     }
 }
 
