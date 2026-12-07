@@ -318,11 +318,10 @@ fn an_open_environments_file_is_not_made_standalone() {
     assert!(written.into_standalone().is_err());
 }
 
-/// A standalone file is still an environment: opened writable it takes
-/// writes, and opening it so puts it back in WAL mode.
+/// A standalone file is still an environment: opened writable it takes writes.
 #[test_log::test]
 #[cfg_attr(miri, ignore)]
-fn a_standalone_file_reopens_writable() {
+fn a_standalone_file_reopened_writable_takes_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("standalone.db");
     standalone_with_two_entries(&path);
@@ -332,6 +331,17 @@ fn a_standalone_file_reopens_writable() {
         reopened.insert("kernels", b"second", b"2", Origin::Local),
         Insertion::Stored
     );
+}
+
+/// Opening a standalone file writable puts it back in WAL mode.
+#[test_log::test]
+#[cfg_attr(miri, ignore)]
+fn a_standalone_file_reopened_writable_is_no_longer_standalone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("standalone.db");
+    standalone_with_two_entries(&path);
+
+    let reopened = Database::open_at(&path, Access::ReadWrite).unwrap();
     assert!(!reopened.is_standalone());
 }
 

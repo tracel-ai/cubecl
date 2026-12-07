@@ -3,7 +3,7 @@ use alloc::vec;
 use super::*;
 use crate::persistence::EntryKeeper;
 
-/// A fresh environment root, active until the directory drops.
+/// A fresh environment root, made active; the directory is removed when it drops.
 fn root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("a temporary directory should be created");
     crate::environment::set_root(dir.path());

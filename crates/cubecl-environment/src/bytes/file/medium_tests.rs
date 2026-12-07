@@ -1,9 +1,11 @@
-use super::super::{AccessError, Bytes, Reader, SplitPolicy, ViewError, native::MAX_ALIGN_BYTES};
+use super::super::{
+    AccessError, Bytes, FileReads, Reader, SplitPolicy, ViewError, native::MAX_ALIGN_BYTES,
+};
 use std::{io::Write, path::PathBuf, vec::Vec};
 use tempfile::TempDir;
 
 /// A file holding `len` bytes, each differing from its neighbors, in a fresh directory.
-fn file_of(len: u8) -> (TempDir, PathBuf, Vec<u8>) {
+fn file_of_length(len: u8) -> (TempDir, PathBuf, Vec<u8>) {
     let content: Vec<u8> = (0..len).collect();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test");
@@ -16,7 +18,7 @@ fn file_of(len: u8) -> (TempDir, PathBuf, Vec<u8>) {
 
 #[test_log::test]
 fn a_no_copy_read_of_unread_file_bytes_is_refused() {
-    let (_dir, path, content) = file_of(120);
+    let (_dir, path, content) = file_of_length(120);
     let bytes = Bytes::from_file(&path, content.len() as u64, 0);
     assert_eq!(
         bytes.read(Reader::new().no_copy()),
@@ -26,18 +28,18 @@ fn a_no_copy_read_of_unread_file_bytes_is_refused() {
 
 #[test_log::test]
 fn the_length_and_capacity_read_no_file() {
-    let (_dir, path, content) = file_of(120);
+    let (_dir, path, content) = file_of_length(120);
+    let reads = FileReads::new(&path);
     let bytes = Bytes::from_file(&path, content.len() as u64, 0);
-    assert_eq!((bytes.len(), bytes.capacity()), (120, 120));
     assert_eq!(
-        bytes.read(Reader::new().no_copy()),
-        Err(AccessError::WouldCopy)
+        (bytes.len(), bytes.capacity(), reads.read_bytes()),
+        (120, 120, 0)
     );
 }
 
 #[test_log::test]
 fn a_no_copy_read_after_a_read_is_served() {
-    let (_dir, path, content) = file_of(120);
+    let (_dir, path, content) = file_of_length(120);
     let bytes = Bytes::from_file(&path, content.len() as u64, 0);
     bytes.read(Reader::new()).unwrap();
     assert_eq!(bytes.read(Reader::new().no_copy()).unwrap(), &content[..]);
@@ -45,13 +47,13 @@ fn a_no_copy_read_after_a_read_is_served() {
 
 #[test_log::test]
 fn file_bytes_read_the_file() {
-    let (_dir, path, content) = file_of(250);
+    let (_dir, path, content) = file_of_length(250);
     assert_eq!(&Bytes::from_file(&path, 250, 0)[..], &content[..]);
 }
 
 #[test_log::test]
 fn read_file_bytes_are_aligned_as_reported() {
-    let (_dir, path, _) = file_of(250);
+    let (_dir, path, _) = file_of_length(250);
     let bytes = Bytes::from_file(&path, 250, 0);
     assert_eq!(bytes.as_ptr() as usize % bytes.align(), 0);
     assert_eq!(bytes.align(), MAX_ALIGN_BYTES);
@@ -59,7 +61,7 @@ fn read_file_bytes_are_aligned_as_reported() {
 
 #[test_log::test]
 fn a_split_reads_each_half() {
-    let (_dir, path, content) = file_of(250);
+    let (_dir, path, content) = file_of_length(250);
     let bytes = Bytes::from_file(&path, 250, 0);
     let (left, right) = bytes.split(40, SplitPolicy::Shared).unwrap();
     assert_eq!((&left[..], &right[..]), (&content[..40], &content[40..]));
@@ -67,7 +69,7 @@ fn a_split_reads_each_half() {
 
 #[test_log::test]
 fn a_split_at_zero_leaves_the_left_half_empty() {
-    let (_dir, path, content) = file_of(100);
+    let (_dir, path, content) = file_of_length(100);
     let bytes = Bytes::from_file(&path, 100, 0);
     let (left, right) = bytes.split(0, SplitPolicy::Shared).unwrap();
     assert_eq!((left.len(), &right[..]), (0, &content[..]));
@@ -75,7 +77,7 @@ fn a_split_at_zero_leaves_the_left_half_empty() {
 
 #[test_log::test]
 fn a_split_at_the_length_leaves_the_right_half_empty() {
-    let (_dir, path, content) = file_of(100);
+    let (_dir, path, content) = file_of_length(100);
     let bytes = Bytes::from_file(&path, 100, 0);
     let (left, right) = bytes.split(100, SplitPolicy::Shared).unwrap();
     assert_eq!((&left[..], right.len()), (&content[..], 0));
@@ -84,7 +86,7 @@ fn a_split_at_the_length_leaves_the_right_half_empty() {
 /// Written bytes are no longer the file's, so the halves read them, not the file.
 #[test_log::test]
 fn a_split_after_a_write_keeps_the_write() {
-    let (_dir, path, _) = file_of(100);
+    let (_dir, path, _) = file_of_length(100);
     let mut bytes = Bytes::from_file(&path, 100, 0);
     bytes[0] = 200;
     let (left, _) = bytes.split(50, SplitPolicy::Shared).unwrap();
@@ -93,7 +95,7 @@ fn a_split_after_a_write_keeps_the_write() {
 
 #[test_log::test]
 fn a_view_reads_its_window() {
-    let (_dir, path, content) = file_of(100);
+    let (_dir, path, content) = file_of_length(100);
     let bytes = Bytes::from_file(&path, 100, 0);
     assert_eq!(&bytes.view(10, 20).unwrap()[..], &content[10..20]);
 }
@@ -101,7 +103,7 @@ fn a_view_reads_its_window() {
 /// Read, the bytes in memory may be written, so no window of the file is offered for them.
 #[test_log::test]
 fn a_view_after_a_read_is_refused() {
-    let (_dir, path, _) = file_of(100);
+    let (_dir, path, _) = file_of_length(100);
     let bytes = Bytes::from_file(&path, 100, 0);
     bytes.read(Reader::new()).unwrap();
     assert!(matches!(bytes.view(10, 20), Err(ViewError::Unsupported)));
@@ -110,7 +112,7 @@ fn a_view_after_a_read_is_refused() {
 /// Read, the bytes are copied rather than read from the file again.
 #[test_log::test]
 fn a_clone_after_a_read_reads_no_file() {
-    let (dir, path, content) = file_of(100);
+    let (dir, path, content) = file_of_length(100);
     let bytes = Bytes::from_file(&path, 100, 0);
     bytes.read(Reader::new()).unwrap();
     drop(dir);
@@ -119,7 +121,7 @@ fn a_clone_after_a_read_reads_no_file() {
 
 #[test_log::test]
 fn writing_a_clone_leaves_the_file_bytes_unchanged() {
-    let (_dir, path, content) = file_of(250);
+    let (_dir, path, content) = file_of_length(250);
     let bytes = Bytes::from_file(&path, 250, 0);
     let mut clone = bytes.clone();
     clone[0] = 5;

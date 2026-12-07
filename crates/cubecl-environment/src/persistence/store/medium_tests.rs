@@ -16,7 +16,7 @@ fn key(name: &str) -> String {
     name.to_string()
 }
 
-/// A fresh environment root, active until the directory drops.
+/// A fresh environment root, made active; the directory is removed when it drops.
 fn root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     crate::environment::set_root(dir.path());
@@ -57,7 +57,10 @@ fn a_different_value_for_a_stored_key_is_refused() {
     let _root = root();
     let mut cache = Store::<String, String>::new(eager("test"));
     cache.insert(key("key1"), key("value1")).unwrap();
-    assert!(cache.insert(key("key1"), key("value2")).is_err());
+    assert!(matches!(
+        cache.insert(key("key1"), key("value2")),
+        Err(StoreError::DuplicatedKey { .. })
+    ));
 }
 
 /// Guards the on-disk contract: the exact namespace a given set of options resolves to.
@@ -138,26 +141,44 @@ fn a_reopened_lazy_store_reads_nothing_until_asked() {
 #[test_log::test]
 #[serial_test::serial]
 #[cfg_attr(miri, ignore)]
-fn get_mut_on_a_lazy_store_reads_through_and_memoizes() {
+fn get_mut_on_a_lazy_store_reads_through() {
     let _root = root();
     let mut cache = lazy_kernels("ptx_sm90");
     assert_eq!(
         cache.get_mut(&key("a")).map(|value| value.to_vec()),
         Some(vec![1, 2, 3])
     );
+}
+
+#[test_log::test]
+#[serial_test::serial]
+#[cfg_attr(miri, ignore)]
+fn get_mut_on_a_lazy_store_memoizes_what_it_read() {
+    let _root = root();
+    let mut cache = lazy_kernels("ptx_sm90");
+    cache.get_mut(&key("a"));
     assert_eq!(cache.len(), 1);
 }
 
 #[test_log::test]
 #[serial_test::serial]
 #[cfg_attr(miri, ignore)]
-fn remove_on_a_lazy_store_reads_through_without_memoizing() {
+fn remove_on_a_lazy_store_reads_through() {
     let _root = root();
     let mut cache = lazy_kernels("ptx_sm90");
     assert_eq!(
         cache.remove(&key("b")).map(|value| value.to_vec()),
         Some(vec![4, 5])
     );
+}
+
+#[test_log::test]
+#[serial_test::serial]
+#[cfg_attr(miri, ignore)]
+fn remove_on_a_lazy_store_memoizes_nothing() {
+    let _root = root();
+    let mut cache = lazy_kernels("ptx_sm90");
+    cache.remove(&key("b"));
     assert!(cache.is_empty());
 }
 
