@@ -288,8 +288,19 @@ pub fn calibrate<F: Float>(
     let (within, units, fillers) = fill.copied_units();
     let unit = DimensionDistribution::unit_within(within, fillers) as u32;
     let width = DimensionDistribution::units_within(within, units, fillers) as u32;
-    for turn in 0..shares.div_ceil(width) {
-        let calibrated = calibrated_block(turn, width, unit, shares, per, comptime!(n as u32));
+    // A block too wide to scan unrolled, one scale a row, is scanned by a team of a plane's
+    // lanes rather than by one unit while the others wait: lanes share no word of scales there.
+    let wide = comptime!(block_lines(&space, &from, &line) > UNROLLED_BLOCK_LINES);
+    let team = if wide {
+        select(lanes, 1u32, block_team(shares, width, PLANE_DIM))
+    } else {
+        1u32.runtime()
+    };
+    let team_unit = unit / team;
+    let member = unit % team;
+    let teams = width / team;
+    for turn in 0..shares.div_ceil(teams) {
+        let calibrated = calibrated_block(turn, teams, team_unit, shares, per, comptime!(n as u32));
         let start = load.start(calibrated.load, &space);
         let in_load = calibrated.in_load;
         let held = calibrated.held;
@@ -302,16 +313,70 @@ pub fn calibrate<F: Float>(
             in_load,
             per,
             coarse,
+            member,
+            team,
             &from,
             line.clone(),
             value,
             two_levels,
         );
+        merge_team::<N>(&mut scales, team);
         share_across_lanes::<N>(&mut scales, in_load, lanes);
-        if held && in_load == 0 {
+        if held && in_load == 0 && member == 0 {
             this.write_scales::<N>(&start, scales);
         }
     }
+}
+
+/// Units scanning one block together where `shares` blocks are dealt to `width` units, lanes of
+/// a `plane` wide plane: the largest power of two that the units left over per block hold, that
+/// fits in a plane and that divides `width`, so a team never spans two planes. One where every
+/// unit already has a block of its own.
+#[cube(harness)]
+fn block_team(shares: u32, width: u32, plane: u32) -> u32 {
+    let spare = width / max(shares, 1u32);
+    let mut team = 1u32;
+    #[unroll]
+    for _ in 0..MAX_TEAM_DOUBLINGS {
+        let next = team * 2u32;
+        if next <= spare && next <= plane && width % next == 0u32 {
+            team = next;
+        }
+    }
+    team
+}
+
+/// Doublings of a team past which no plane is wider: 64 lanes.
+const MAX_TEAM_DOUBLINGS: u32 = 6;
+
+/// The scales each lane of a team calibrated from its share of the lines, merged across the
+/// team: a block's scale grows with its largest magnitude, so the largest of the shares' scales
+/// is the block's.
+#[cube]
+fn merge_team<N: Size>(scales: &mut Vector<f32, N>, team: u32) {
+    #[unroll]
+    for step in 0..MAX_TEAM_DOUBLINGS {
+        let mask = 1u32 << step;
+        if mask < team {
+            #[unroll]
+            for k in 0..N::value() {
+                let mine = scales.extract(k);
+                scales.insert(k, max(mine, plane_shuffle_xor(mine, mask)));
+            }
+        }
+    }
+}
+
+/// The lines one block covers of a source spanning `from` in `line`s, under scales spanning
+/// `space`.
+fn block_lines(space: &Space, from: &Space, line: &VectorTile) -> usize {
+    block_of(space, from).tiles(&line.space())
+}
+
+/// The space one block of the scales over `space` covers of a source spanning `from`: the
+/// dimensions the scales omit.
+fn block_of(space: &Space, from: &Space) -> Space {
+    from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>())
 }
 
 /// The block of scales a unit calibrates at one turn of a fill, and where its scale lies.
@@ -361,7 +426,8 @@ fn lanes_share_words(#[comptime] n: usize, #[comptime] holder: ComputeScope) -> 
 }
 
 /// Calibrate into `scales` the first `per` of the word of `N` scales starting at the `c`-th
-/// block of this tile's load of scales starting at `start` ([`calibrate_block`]).
+/// block of this tile's load of scales starting at `start` ([`calibrate_block`]), from every
+/// `team`-th line from the `member`-th, the share of one lane of a team scanning it together.
 #[cube]
 fn calibrate_word<F: Float, N: Size, LW: Size>(
     scales: &mut Vector<f32, N>,
@@ -371,6 +437,8 @@ fn calibrate_word<F: Float, N: Size, LW: Size>(
     c: u32,
     per: u32,
     coarse: f32,
+    member: u32,
+    team: u32,
     #[comptime] from: &Space,
     #[comptime] line: VectorTile,
     #[comptime] value: QuantValue,
@@ -387,6 +455,8 @@ fn calibrate_word<F: Float, N: Size, LW: Size>(
                     start,
                     c + comptime!(k as u32),
                     coarse,
+                    member,
+                    team,
                     from,
                     line.clone(),
                     value,
@@ -432,8 +502,8 @@ struct ScaleBlocks {
     pub line: VectorTile,
 }
 
-/// The scale of the `c`-th block of this tile's load of scales starting at `start`,
-/// calibrated: the block read out of `read`, a source spanning `from` in `line`s, every value
+/// The scale of the `c`-th block of this tile's load of scales starting at `start`, calibrated
+/// from every `team`-th line from the `member`-th (every line of a block scanned unrolled): the block read out of `read`, a source spanning `from` in `line`s, every value
 /// at its scale's coordinates along the dimensions the scales span and every position along the
 /// ones they omit.
 #[cube]
@@ -443,6 +513,8 @@ fn calibrate_block<F: Float, LW: Size>(
     start: &Coords<u32>,
     c: u32,
     coarse: f32,
+    member: u32,
+    team: u32,
     #[comptime] from: &Space,
     #[comptime] line: VectorTile,
     #[comptime] value: QuantValue,
@@ -453,7 +525,7 @@ fn calibrate_block<F: Float, LW: Size>(
     let dtype = comptime!(packing.scale_dtype(this.element()));
     let space = comptime!(this.placement().space.clone());
     let (along, _) = comptime!(load.as_stated().along_one_dimension("Tile::quantize_from"));
-    let block = from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>());
+    let block = comptime!(block_of(&space, from));
     let lines = block.tiles(&line.space());
     let blocks = comptime!(ScaleBlocks {
         along,
@@ -465,7 +537,7 @@ fn calibrate_block<F: Float, LW: Size>(
     let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
         block_largest_unrolled::<F, LW>(read, start, c, &blocks, lines)
     } else {
-        block_largest_looped::<F, LW>(read, start, c, &blocks, lines)
+        block_largest_looped::<F, LW>(read, start, c, member, team, &blocks, lines)
     };
     f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels))
 }
@@ -492,17 +564,21 @@ fn block_largest_unrolled<F: Float, LW: Size>(
     most
 }
 
-/// [`block_largest_unrolled`] scanned in a loop, each line's place unravelled at run time.
+/// [`block_largest_unrolled`] over every `team`-th line from the `member`-th, scanned
+/// in a loop, each line's place unravelled at run time.
 #[cube]
 fn block_largest_looped<F: Float, LW: Size>(
     read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
     start: &Coords<u32>,
     c: u32,
+    member: u32,
+    team: u32,
     #[comptime] blocks: &ScaleBlocks,
     #[comptime] lines: usize,
 ) -> F {
     let mut most = F::new(0.0);
-    for l in 0..comptime!(lines as u32) {
+    for turn in 0..(comptime!(lines as u32) - member).div_ceil(team) {
+        let l = member + turn * team;
         let at = block_line_at(start, c, comptime!(None), l, blocks);
         most = max(
             most,
@@ -771,6 +847,26 @@ mod tests {
                 held: false,
             }
         );
+    }
+
+    #[test]
+    fn a_unit_with_a_block_of_its_own_scans_it_alone() {
+        assert_eq!(block_team::harness::<TestRuntime>(256, 256, 32), 1);
+    }
+
+    #[test]
+    fn units_left_over_scan_a_block_together_within_a_plane() {
+        assert_eq!(block_team::harness::<TestRuntime>(4, 256, 32), 32);
+    }
+
+    #[test]
+    fn a_team_holds_only_the_units_left_over_per_block() {
+        assert_eq!(block_team::harness::<TestRuntime>(24, 256, 32), 8);
+    }
+
+    #[test]
+    fn a_team_divides_the_units_so_it_never_spans_two_planes() {
+        assert_eq!(block_team::harness::<TestRuntime>(1, 96, 64), 32);
     }
 
     #[test]
