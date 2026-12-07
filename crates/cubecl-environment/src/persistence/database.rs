@@ -143,13 +143,9 @@ pub enum Access {
     /// Safe to point at a file another process is writing, and at one in a
     /// directory nobody may write.
     ///
-    /// The engine keeps one database object per file for the whole process,
-    /// configured by the first open: while a read-only handle lives, every
-    /// other open of that file in the process is read-only too, including the
-    /// stores of an environment activated on it meanwhile, for as long as they
-    /// live. The active environment's own file is the exception: a read-only
-    /// handle to it shares the active environment's database rather than
-    /// downgrading it.
+    /// Natively each handle is a connection of its own, so a read-only one
+    /// changes nothing for the other connections to the file, the active
+    /// environment's stores included.
     ReadOnly,
     /// Read and written, and brought to this build's schema on open exactly
     /// as the active environment's database is: a file of another schema has
@@ -215,12 +211,9 @@ impl Database {
     /// The environment database file at `path`, whichever environment is
     /// active: a saved environment, one a build ran in, another process's.
     ///
-    /// The engine shares one database object per file across the process, so
-    /// opening a file a store of the active environment already has open is
-    /// the same database, not a second writer beside it. The active
-    /// environment's own file is opened as its stores open it, whatever
-    /// `access` asks: a read-only open there would leave its stores unable to
-    /// write.
+    /// The handle is a connection of its own, beside any other to the file:
+    /// the stores of the active environment, when `path` is its file, and
+    /// other processes. The file's locks coordinate them.
     ///
     /// # Errors
     ///
@@ -229,20 +222,11 @@ impl Database {
     /// build's schema.
     #[cfg(native_cache)]
     pub fn open_at(path: &std::path::Path, access: Access) -> Result<Self, String> {
-        let active = location()
-            .ok()
-            .filter(|active| same_file(path, std::path::Path::new(active)));
-        let (location, database) = if let Some(active) = active {
-            let database = crate::future::block_on(shared_database(&active))?;
-            (active, database)
-        } else {
-            let location = path
-                .to_str()
-                .ok_or_else(|| format!("database path {path:?} is not valid UTF-8"))?
-                .to_string();
-            let database = crate::future::block_on(open_at_path(&location, access))?;
-            (location, Arc::new(database))
-        };
+        let location = path
+            .to_str()
+            .ok_or_else(|| format!("database path {path:?} is not valid UTF-8"))?
+            .to_string();
+        let database = crate::future::block_on(open_at_path(&location, access))?;
         let connection = connect(&database).map_err(error)?;
 
         Ok(Self {
@@ -268,8 +252,8 @@ impl Database {
         operation: impl FnOnce(&sql::Connection) -> Result<T, SqlError>,
     ) -> Result<T, String> {
         let connection = self.connection.lock();
-        caught(|| operation(&connection))
-            .map_err(|fault| self.failed(name, namespace, fault.explain(&self.location)))
+        operation(&connection)
+            .map_err(|fault| self.failed(name, namespace, explain(&fault, &self.location)))
     }
 
     /// The failure to `name` `namespace` for `reason`, which names the file, the cause and
@@ -337,10 +321,20 @@ impl Database {
         };
 
         let mut summary = InsertSummary::default();
-        for (key, value) in entries {
+        while let Some((key, value)) = entries.next() {
             match insert_on(&transaction, namespace, &key, &value, origin) {
                 Ok(insertion) => summary.record(&insertion),
-                Err(_) => summary.failed += 1,
+                // The engine may have rolled the whole transaction back, so
+                // nothing of it is durable, and what follows would land
+                // outside it: the batch stops here.
+                Err(err) => {
+                    self.failed("batch write", namespace, error(err));
+                    return InsertSummary {
+                        stored: 0,
+                        conflict: summary.conflict,
+                        failed: summary.failed + summary.stored + 1 + entries.count(),
+                    };
+                }
             }
         }
         if let Err(err) = transaction.commit() {
@@ -367,11 +361,24 @@ impl Database {
     /// old entries held are free for later writes, the next replacement's
     /// among them, but not given back.
     ///
+    /// # Assumptions
+    ///
+    /// - `source` is another handle than this one, and no other thread
+    ///   replaces `source` with this one meanwhile.
+    ///
     /// # Errors
     ///
     /// When `source` can't be read or this database can't be written.
+    ///
+    /// # Panics
+    ///
+    /// When `source` is this handle, which breaks the Assumption above.
     #[cfg(native_cache)]
     pub fn replace_with(&self, source: Option<&Database>) -> Result<(), String> {
+        assert!(
+            source.is_none_or(|source| !core::ptr::eq(self, source)),
+            "a database should be replaced with another one's entries"
+        );
         let connection = self.connection.lock();
         let source = source.map(|source| source.connection.lock());
         copy_in_batches(&connection, source.as_deref())
@@ -381,6 +388,11 @@ impl Database {
     }
 
     /// Visits every entry of `namespace`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `visit` makes no call on this database, which is busy until the
+    ///   scan returns.
     pub fn scan(&self, namespace: &str, visit: &mut dyn FnMut(&[u8], &[u8])) {
         self.scan_with_origin(namespace, &mut |key, value, _| visit(key, value));
     }
@@ -422,6 +434,11 @@ impl Database {
 
     /// Visits every entry of `namespace` with the [`Origin`] it was stored
     /// under: whether this environment computed it or imported it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `visit` makes no call on this database, which is busy until the
+    ///   scan returns.
     pub fn scan_with_origin(&self, namespace: &str, visit: &mut OriginVisitor<'_>) {
         let _ = self.run("scan", namespace, |connection| {
             connection.query(SCAN, &[namespace.into()], &mut |row| {
@@ -646,7 +663,7 @@ fn select_on(
 ) -> Result<Option<Bytes>, SqlError> {
     let mut value = None;
     connection.query(SELECT, &[namespace.into(), key.into()], &mut |row| {
-        value = Some(Bytes::from_bytes_vec(row.blob(0)?));
+        value = Some(Bytes::from_elems(row.blob(0)?));
         Ok::<_, SqlError>(())
     })?;
     Ok(value)
@@ -809,9 +826,8 @@ async fn shared_database(location: &str) -> DatabaseResult {
         // again rather than serving a read-only file for the rest of the
         // process.
         Err(err @ SqlError::Busy(_)) => Err(error(err)),
-        // Served but not cached: a file is read-only here also while a
-        // read-only handle from `Database::open_at` holds it, and caching
-        // would keep it read-only for the rest of the process.
+        // Served but not cached, so a later open tries the writable path
+        // again once the file can be written.
         #[cfg(native_cache)]
         Err(err) => {
             log::debug!("cubecl cache: {location} is not writable ({err}); opening read-only");
@@ -1155,95 +1171,28 @@ fn error(error: SqlError) -> String {
     error.to_string()
 }
 
-/// `operation`'s result, with a panic inside the engine caught as a [`StorageFault`] rather than
-/// left to unwind through the thread that called it, which may be a device's runner thread
-/// a load is waiting on.
-fn caught<T>(operation: impl FnOnce() -> Result<T, SqlError>) -> Result<T, StorageFault> {
-    match std::panic::catch_unwind(core::panic::AssertUnwindSafe(operation)) {
-        Ok(result) => result.map_err(StorageFault::Refused),
-        Err(payload) => Err(StorageFault::Panicked(panic_message(payload.as_ref()))),
-    }
-}
-
-/// The message a panic was raised with, when it is text.
-fn panic_message(payload: &(dyn core::any::Any + Send)) -> String {
-    match (
-        payload.downcast_ref::<&str>(),
-        payload.downcast_ref::<String>(),
-    ) {
-        (Some(message), _) => message.to_string(),
-        (_, Some(message)) => message.clone(),
-        _ => "a panic without a message".to_string(),
-    }
-}
-
-/// Why a call on an environment's database failed.
-enum StorageFault {
-    /// The engine refused the call.
-    Refused(SqlError),
-    /// The engine panicked during the call, with this message.
-    Panicked(String),
-}
-
-/// The cause of a [`StorageFault`], named for what fixes it.
-enum FaultCause {
-    /// Another connection held the file past the busy timeout.
-    Locked,
-    /// The file is not a database, or is damaged.
-    Damaged,
-    /// The disk refused the write: full, or failing.
-    Disk,
-    /// The file was opened read-only.
-    ReadOnly,
-    /// The engine panicked.
-    Panicked,
-    /// Anything else, which the error's own words describe.
-    Other,
-}
-
-impl StorageFault {
-    fn cause(&self) -> FaultCause {
-        match self {
-            Self::Refused(SqlError::Busy(_)) => FaultCause::Locked,
-            Self::Refused(SqlError::Corrupt(_) | SqlError::NotADatabase(_)) => FaultCause::Damaged,
-            Self::Refused(SqlError::Full(_) | SqlError::Io(_)) => FaultCause::Disk,
-            Self::Refused(SqlError::ReadOnly(_)) => FaultCause::ReadOnly,
-            Self::Panicked(_) => FaultCause::Panicked,
-            Self::Refused(SqlError::Other(_)) => FaultCause::Other,
-        }
-    }
-
-    /// What failed in `location`, why, and what to do.
-    fn explain(&self, location: &str) -> String {
-        let said = match self {
-            Self::Refused(error) => error.to_string(),
-            Self::Panicked(message) => format!("{} panicked: {message}", sql::ENGINE),
-        };
-        let directory = std::path::Path::new(location)
-            .parent()
-            .map_or_else(|| location.to_string(), |dir| dir.display().to_string());
-        match self.cause() {
-            FaultCause::Locked => format!(
-                "{said}: another connection to {location}, of this process or another, held it \
-                 past the {BUSY_TIMEOUT:?} busy timeout. It succeeds once that one finishes; if \
-                 none is running, moving {directory} aside with no process using it starts \
-                 afresh"
-            ),
-            FaultCause::Damaged => format!(
-                "{said}: {location} is not a readable database. Moving {directory} aside with no \
-                 process using it starts afresh, rebuilding what it held"
-            ),
-            FaultCause::Disk => format!(
-                "{said}: the disk under {location} refused it. Free space there, or check the \
-                 disk"
-            ),
-            FaultCause::ReadOnly => format!("{said}: {location} is open read-only"),
-            FaultCause::Panicked => format!(
-                "{said}, while working on {location}. The file may be in a state the engine does not \
-                 expect; moving {directory} aside with no process using it starts afresh"
-            ),
-            FaultCause::Other => format!("{said} ({location})"),
-        }
+/// What failed in `location` for `error`, why, and what to do.
+fn explain(error: &SqlError, location: &str) -> String {
+    let directory = std::path::Path::new(location)
+        .parent()
+        .map_or_else(|| location.to_string(), |dir| dir.display().to_string());
+    match error {
+        SqlError::Busy(_) => format!(
+            "{error}: another connection to {location}, of this process or another, held it \
+             past the {BUSY_TIMEOUT:?} busy timeout. It succeeds once that one finishes; if \
+             none is running, moving {directory} aside with no process using it starts \
+             afresh"
+        ),
+        SqlError::Corrupt(_) | SqlError::NotADatabase(_) => format!(
+            "{error}: {location} is not a readable database. Moving {directory} aside with no \
+             process using it starts afresh, rebuilding what it held"
+        ),
+        SqlError::Full(_) | SqlError::Io(_) => format!(
+            "{error}: the disk under {location} refused it. Free space there, or check the \
+             disk"
+        ),
+        SqlError::ReadOnly(_) => format!("{error}: {location} is open read-only"),
+        SqlError::Other(_) => format!("{error} ({location})"),
     }
 }
 
@@ -1451,10 +1400,8 @@ mod tests {
         );
     }
 
-    /// A read-only handle on the active environment's file must not leave its
-    /// stores unable to write: the engine hands every open of a file the object
-    /// the first one configured, so a read-only first open would otherwise be
-    /// the database the environment writes through.
+    /// A read-only handle on the active environment's file leaves its stores
+    /// able to write: each handle is a connection of its own.
     #[test_log::test]
     #[cfg_attr(miri, ignore)]
     #[serial_test::serial]
@@ -1501,6 +1448,7 @@ mod tests {
         assert!(read.into_standalone().is_err());
 
         let active = std::path::PathBuf::from(active_location(dir.path()));
+        let _store = DatabaseStorage::open("kernels".to_string()).unwrap();
         let written = Database::open_at(&active, Access::ReadWrite).unwrap();
         assert!(written.into_standalone().is_err());
     }
@@ -1673,18 +1621,5 @@ mod tests {
             other => panic!("the write landed while another connection held the lock: {other:?}"),
         }
         holder.with_connection(|connection| connection.execute("ROLLBACK", &[]).unwrap());
-    }
-
-    /// A panic inside the engine becomes the call's failure, with its message.
-    #[test]
-    fn a_panic_inside_the_storage_is_a_failure() {
-        let fault = caught::<()>(|| panic!("reader slot released by non-owner")).unwrap_err();
-        let explained = fault.explain("/cache/building.db");
-        let panicked = format!(
-            "{} panicked: reader slot released by non-owner",
-            sql::ENGINE
-        );
-        assert!(explained.contains(&panicked), "{explained}");
-        assert!(explained.contains("/cache/building.db"), "{explained}");
     }
 }

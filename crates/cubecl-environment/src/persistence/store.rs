@@ -735,8 +735,8 @@ pub(crate) fn write_through<K: StoreKey, V: StoreValue>(
 /// `StoreValue` impl, a bug to surface loudly, not a cache miss to swallow.
 pub(crate) fn encode<T: Serialize>(value: &T) -> Bytes {
     let mut bytes = Vec::new();
-    ciborium::ser::into_writer(value, &mut bytes).expect("Can serialize data");
-    Bytes::from_bytes_vec(bytes)
+    ciborium::ser::into_writer(value, &mut bytes).expect("a store key or value should serialize");
+    Bytes::from_elems(bytes)
 }
 
 /// Deserializes a key or a value, reporting corrupted content instead of

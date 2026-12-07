@@ -83,10 +83,9 @@ impl InsertSummary {
 ///   than passing for success, so a caller can tell "someone else got there
 ///   first" from "the write did not happen". Implementations log failures but
 ///   never panic on them.
-/// - [`scan`](Storage::scan) may run the visitor while holding the backend's
-///   lock, and several namespaces of one environment share that lock. The
-///   visitor must therefore not touch any other store of the same
-///   environment: doing so deadlocks.
+/// - [`scan`](Storage::scan) may run the visitor while holding the storage's
+///   lock, so the visitor must make no call on the same storage: doing so
+///   deadlocks.
 ///
 /// Methods take `&self` because reads happen behind shared references on the
 /// hot path; implementations use interior mutability.
@@ -124,8 +123,7 @@ pub trait Storage: Send + core::fmt::Debug {
 
     /// Visits every entry of the namespace.
     ///
-    /// The visitor must not read or write another store of the same
-    /// environment; see the trait contract.
+    /// The visitor must make no call on this storage; see the trait contract.
     fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8]));
 
     /// Deletes every entry of the namespace, durably.
@@ -252,6 +250,21 @@ impl MemoryStorage {
         }
     }
 
+    /// Deletes every namespace in `namespaces`, compared as bytes, that the
+    /// active environment holds in memory.
+    fn purge_range(namespaces: core::ops::Range<&str>) {
+        let prefix = alloc::format!("{}\u{1f}", crate::environment::scope());
+        let memory = MEMORY.lock();
+
+        memory
+            .iter()
+            .filter(|(key, _)| {
+                key.strip_prefix(&prefix)
+                    .is_some_and(|namespace| namespaces.contains(&namespace))
+            })
+            .for_each(|(_, entries)| entries.lock().clear());
+    }
+
     /// Every namespace the active environment holds in memory.
     ///
     /// Only the active environment's entries are reported: the process-wide map
@@ -343,16 +356,12 @@ pub fn namespaces() -> Vec<String> {
     }
 }
 
-/// Deletes every namespace in `namespaces`, compared as bytes, that the active environment holds
-/// durably. Nothing without a durable backend, for the reason [`namespaces`] gives.
+/// Deletes every namespace in `namespaces`, compared as bytes, that the active environment holds,
+/// durably and in the memory a database that failed to open falls back to.
 pub fn purge_range(namespaces: core::ops::Range<&str>) {
-    cfg_if::cfg_if! {
-        if #[cfg(any(native_cache, browser_cache))] {
-            super::database::purge_range(namespaces)
-        } else {
-            let _ = namespaces;
-        }
-    }
+    #[cfg(any(native_cache, browser_cache))]
+    super::database::purge_range(namespaces.clone());
+    MemoryStorage::purge_range(namespaces);
 }
 
 /// The storage serving `namespace` in the active environment, degrading to
