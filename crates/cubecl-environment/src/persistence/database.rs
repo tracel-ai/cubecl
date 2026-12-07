@@ -1380,7 +1380,7 @@ fn explain(error: &SqlError, location: &str) -> String {
     }
 }
 
-#[cfg(all(test, native_cache))]
+#[cfg(all(test, native_cache, not(miri)))]
 mod medium_tests;
 
 #[cfg(test)]

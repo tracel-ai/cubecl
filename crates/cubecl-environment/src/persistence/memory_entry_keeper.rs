@@ -170,7 +170,7 @@ impl EntryKeeper for MemoryEntryKeeper {
     }
 }
 
-#[cfg(all(test, std_io))]
+#[cfg(all(test, std_io, not(miri)))]
 mod medium_tests;
 
 /// Every namespace the active environment holds in memory, with its entries, taken from

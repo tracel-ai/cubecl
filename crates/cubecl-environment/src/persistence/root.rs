@@ -121,6 +121,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn a_local_root_is_the_current_directory() {
         assert_eq!(
             CacheConfig::Local.root(),
@@ -129,6 +130,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn the_outermost_manifest_is_the_root() {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let workspace =
