@@ -2,6 +2,7 @@
 
 use super::{
     AccessError, AccessPolicy, AllocationError, AllocationProperty, MemoryFacts, MemoryProvider,
+    heap_memory::HeapMemory,
 };
 use alloc::alloc::Layout;
 use alloc::vec::Vec;
@@ -13,14 +14,8 @@ pub const MAX_ALIGN_BYTES: usize = core::mem::align_of::<u128>();
 
 /// Memory the global allocator gave out, which a `Vec` of elements at its alignment can take
 /// over.
-///
-/// An empty allocation holds no memory, only a pointer aligned to its layout, as an empty
-/// `Vec` does.
 pub struct NativeMemoryProvider {
-    /// The first byte, or a dangling pointer aligned to `layout` when `layout` is empty.
-    ptr: NonNull<u8>,
-    /// What the memory was allocated with, and is freed with.
-    layout: Layout,
+    memory: HeapMemory,
 }
 
 impl NativeMemoryProvider {
@@ -40,7 +35,10 @@ impl NativeMemoryProvider {
         let layout = Layout::for_value(elems.spare_capacity_mut());
         let ptr = NonNull::new(elems.as_mut_ptr().cast())
             .expect("a vector's pointer should not be null");
-        Self { ptr, layout }
+        // SAFETY: a `Vec`'s memory is the global allocator's, at the layout of its capacity,
+        // or dangling and aligned when it holds none; the vector is forgotten.
+        let memory = unsafe { HeapMemory::from_raw(ptr, layout) };
+        Self { memory }
     }
 
     /// A copy of `data` at the start of `data.len()` bytes rounded up to a multiple of
@@ -59,9 +57,7 @@ impl NativeMemoryProvider {
     /// When `align` is above [`MAX_ALIGN_BYTES`], which breaks the Assumption above.
     pub fn with_data(data: &[u8], align: usize) -> Result<Self, LayoutError> {
         let mut provider = Self::with_capacity(data.len().next_multiple_of(align), align)?;
-        // SAFETY: only the initialized bytes of `data` are written.
-        let memory = unsafe { provider.memory_mut() };
-        memory[..data.len()].write_copy_of_slice(data);
+        provider.memory.memory_mut()[..data.len()].write_copy_of_slice(data);
         Ok(provider)
     }
 
@@ -91,48 +87,33 @@ impl NativeMemoryProvider {
         );
         let layout = Layout::from_size_align(capacity, align)?;
         Ok(Self {
-            ptr: buffer_alloc(layout),
-            layout,
+            memory: HeapMemory::uninit(layout),
         })
-    }
-}
-
-impl NativeMemoryProvider {
-    /// The whole allocation, for writing.
-    ///
-    /// # Safety
-    ///
-    /// The caller writes only initialized bytes where initialized bytes are read.
-    unsafe fn memory_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        // SAFETY: `ptr` holds `layout.size()` bytes for as long as `self` lives, and
-        // `&mut self` excludes every other reader.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.layout.size()) }
     }
 }
 
 impl MemoryProvider for NativeMemoryProvider {
     fn facts(&self) -> MemoryFacts {
+        let layout = self.memory.layout();
         MemoryFacts {
-            align_bytes: self.layout.align(),
-            capacity_bytes: self.layout.size(),
+            align_bytes: layout.align(),
+            capacity_bytes: layout.size(),
             property: AllocationProperty::Native,
             may_alias_mutable_storage: false,
-            detach_align_bytes: Some(self.layout.align()),
+            detach_align_bytes: Some(layout.align()),
         }
     }
 
     // Native memory is resident: the policy never forces a copy.
     fn provide(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
-        // SAFETY: `ptr` holds `layout.size()` bytes for as long as `self` lives.
-        Ok(unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.layout.size()) })
+        Ok(self.memory.memory())
     }
 
     unsafe fn provide_mut(
         &mut self,
         _policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
-        // SAFETY: the caller writes only initialized bytes.
-        Ok(unsafe { self.memory_mut() })
+        Ok(self.memory.memory_mut())
     }
 
     fn grow(&mut self, size: usize, align: usize) -> Result<(), AllocationError> {
@@ -141,138 +122,18 @@ impl MemoryProvider for NativeMemoryProvider {
             "a native allocation's alignment should be at most MAX_ALIGN_BYTES"
         );
         assert!(
-            size > self.layout.size(),
+            size > self.memory.layout().size(),
             "a grown allocation should be larger than it was"
         );
         let min = Layout::from_size_align(size, align).map_err(|_| AllocationError::OutOfMemory)?;
-        (self.layout, self.ptr) = buffer_grow(self.layout, self.ptr, min);
+        self.memory.grow(min);
         Ok(())
     }
 
-    // The memory came from the global allocator with `layout`, which `facts` reports.
+    // The memory came from the global allocator with the layout `facts` reports.
     fn try_detach(&mut self) -> Option<NonNull<u8>> {
-        let empty = Layout::from_size_align(0, self.layout.align())
-            .expect("an empty layout at an allocation's alignment should be valid");
-        self.layout = empty;
-        Some(core::mem::replace(&mut self.ptr, dangling(empty)))
+        Some(self.memory.take())
     }
-}
-
-// SAFETY: the provider owns its allocation alone, and lends it for writing only through
-// `&mut self`.
-unsafe impl Send for NativeMemoryProvider {}
-// SAFETY: as `Send`; `&self` only reads the allocation.
-unsafe impl Sync for NativeMemoryProvider {}
-
-impl Drop for NativeMemoryProvider {
-    fn drop(&mut self) {
-        buffer_dealloc(self.layout, self.ptr);
-    }
-}
-
-/// A pointer aligned to `layout`, standing for an allocation of none of its bytes, as an
-/// empty `Vec`'s does.
-pub fn dangling(layout: Layout) -> NonNull<u8> {
-    NonNull::new(core::ptr::without_provenance_mut(layout.align()))
-        .expect("an alignment should not be zero")
-}
-
-/// Memory for `layout` from the global allocator, or a dangling pointer when it is empty.
-fn buffer_alloc(layout: Layout) -> NonNull<u8> {
-    if layout.size() == 0 {
-        return dangling(layout);
-    }
-    // SAFETY: the layout is not empty.
-    let ptr = unsafe { alloc::alloc::alloc(layout) };
-    NonNull::new(ptr).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout))
-}
-
-/// Frees `buffer`, allocated with `layout`; an empty one holds nothing to free.
-fn buffer_dealloc(layout: Layout, buffer: NonNull<u8>) {
-    if layout.size() == 0 {
-        return;
-    }
-    // SAFETY: `buffer` was allocated with `layout`, and is freed once, here.
-    unsafe { alloc::alloc::dealloc(buffer.as_ptr(), layout) }
-}
-
-/// `buffer`, allocated with `old`, grown to `min.size()` bytes rounded up to its alignment,
-/// at `min`'s alignment or `old`'s, whichever is larger: the layout it then has, and where
-/// its bytes now are.
-fn buffer_grow(old: Layout, buffer: NonNull<u8>, min: Layout) -> (Layout, NonNull<u8>) {
-    let align = min.align().max(old.align());
-    let grown = Layout::from_size_align(min.size().next_multiple_of(align), align)
-        .expect("a grown allocation's layout should be valid");
-    if old.size() == 0 {
-        return (grown, buffer_alloc(grown));
-    }
-    if align == old.align() {
-        return realloc(old, buffer, grown.size())
-            .unwrap_or_else(|| alloc::alloc::handle_alloc_error(grown));
-    }
-    realloc_aligned(old, buffer, grown)
-}
-
-/// `buffer`, allocated with `old`, reallocated to `size` bytes at `old`'s alignment, or
-/// `None` when the allocator refused, leaving `buffer` as it was.
-fn realloc(old: Layout, buffer: NonNull<u8>, size: usize) -> Option<(Layout, NonNull<u8>)> {
-    let layout = Layout::from_size_align(size, old.align())
-        .expect("a reallocation's layout should be valid");
-    // SAFETY: `buffer` was allocated with `old`, which is not empty, and `size` is larger.
-    let ptr = unsafe { alloc::alloc::realloc(buffer.as_ptr(), old, size) };
-    NonNull::new(ptr).map(|ptr| (layout, ptr))
-}
-
-/// `buffer`, allocated with `old`, moved into `grown`, whose alignment is larger.
-///
-/// `realloc` can't change an allocation's alignment, but most allocators align what they
-/// hand out more than they were asked to: the reallocation is tried first, and kept when it
-/// happens to be aligned. Its layout keeps `old`'s alignment, which the provider reports.
-/// The first time it isn't, the process stops trying and copies instead.
-fn realloc_aligned(old: Layout, buffer: NonNull<u8>, grown: Layout) -> (Layout, NonNull<u8>) {
-    let speculated = alignment_speculation::allowed()
-        .then(|| realloc(old, buffer, grown.size()))
-        .flatten();
-    if let Some((layout, ptr)) = speculated
-        && ptr.align_offset(grown.align()) == 0
-    {
-        return (layout, ptr);
-    }
-    let (old, buffer) = speculated
-        .inspect(|_| alignment_speculation::refute())
-        .unwrap_or((old, buffer));
-    let moved = buffer_alloc(grown);
-    // SAFETY: two distinct allocations, of which `grown` is the larger.
-    unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(), moved.as_ptr(), old.size()) };
-    buffer_dealloc(old, buffer);
-    (grown, moved)
-}
-
-/// Whether a reallocation may still be expected to come back aligned more than asked: a
-/// relaxed flag, since getting it wrong costs only a copy.
-#[cfg(target_has_atomic = "8")]
-mod alignment_speculation {
-    use crate::sync::{AtomicBool, Ordering};
-
-    static SPECULATE: AtomicBool = AtomicBool::new(true);
-
-    pub fn allowed() -> bool {
-        SPECULATE.load(Ordering::Relaxed)
-    }
-
-    pub fn refute() {
-        SPECULATE.store(false, Ordering::Relaxed)
-    }
-}
-
-/// A target without atomics never speculates, and always copies.
-#[cfg(not(target_has_atomic = "8"))]
-mod alignment_speculation {
-    pub fn allowed() -> bool {
-        false
-    }
-
-    pub fn refute() {}
 }
 
 // The type is no-std; its tests need std (test_log, std collections).
@@ -316,26 +177,6 @@ mod tests {
         assert!(memory.len() >= 64);
         // SAFETY: the first 32 bytes were copied in, and kept by the growth.
         assert_eq!(unsafe { super::super::initialized(&memory[..32]) }, &[7; 32]);
-    }
-
-    #[test_log::test]
-    fn an_empty_allocation_is_an_aligned_dangling_pointer() {
-        let layout = Layout::from_size_align(0, 8).unwrap();
-        let ptr = buffer_alloc(layout);
-        assert_eq!(ptr.as_ptr().align_offset(8), 0);
-        buffer_dealloc(layout, ptr);
-    }
-
-    #[test_log::test]
-    fn an_empty_allocation_grows_into_a_new_one() {
-        let old = Layout::from_size_align(0, 8).unwrap();
-        let buffer = buffer_alloc(old);
-        let min = Layout::from_size_align(64, 8).unwrap();
-
-        let (grown, grown_buffer) = buffer_grow(old, buffer, min);
-
-        assert_eq!((grown.size(), grown.align()), (64, 8));
-        buffer_dealloc(grown, grown_buffer);
     }
 
     #[test_log::test]

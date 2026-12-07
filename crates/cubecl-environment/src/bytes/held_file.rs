@@ -37,14 +37,7 @@ impl HeldFile {
         #[cfg(any(unix, windows))]
         return read_exact_at(&self.file, offset, buf);
         #[cfg(not(any(unix, windows)))]
-        return read_exact_at(
-            &mut self
-                .file
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            offset,
-            buf,
-        );
+        return read_exact_at(&mut self.locked(), offset, buf);
     }
 
     /// The held file's metadata.
@@ -54,11 +47,18 @@ impl HeldFile {
         #[cfg(any(unix, windows))]
         return self.file.metadata();
         #[cfg(not(any(unix, windows)))]
-        return self
-            .file
+        return self.locked().metadata();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl HeldFile {
+    /// The file, locked for one call: a call that panicked holding it left it as usable as
+    /// any other.
+    fn locked(&self) -> std::sync::MutexGuard<'_, File> {
+        self.file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .metadata();
     }
 }
 

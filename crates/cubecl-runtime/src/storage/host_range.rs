@@ -177,7 +177,7 @@ mod tests {
 
     fn foreign(property: AllocationProperty, aliases: bool) -> Bytes {
         let provider = ForeignMemoryProvider { property, aliases };
-        // SAFETY: the provider holds no bytes.
+        // SAFETY: the provider holds no bytes, and never hands memory over.
         unsafe { Bytes::from_provider(Box::new(provider), 0) }
     }
 

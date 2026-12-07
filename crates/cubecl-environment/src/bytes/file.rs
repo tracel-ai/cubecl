@@ -90,21 +90,24 @@ impl FileMemoryProvider {
     }
 
     /// The file to open in place, when these bytes are still read from it and are the
-    /// whole of the one at its path, `size_bytes` long. A file opened and held proves it
-    /// is still the one at its path only where the platform says which file a path names
-    /// (Unix); elsewhere it answers `None`, and the caller reads the bytes instead.
+    /// whole of the one at its path. A file opened and held proves it is still the one at
+    /// its path only where the platform says which file a path names (Unix); elsewhere it
+    /// answers `None`, and the caller reads the bytes instead.
+    ///
+    /// Asked of this provider alone, not of every [`MemoryProvider`]: no other provider
+    /// reads a file it could hand over.
     ///
     /// The path is checked when this is called, not when the caller opens
     /// it: a file renamed over the path between the two is the one opened.
     // Read only by the bundle readers, which the native cache builds.
     #[cfg_attr(not(native_cache), allow(dead_code))]
-    pub fn whole_file_of_size_bytes(&self, size_bytes: u64) -> Option<&Path> {
+    pub fn whole_file(&self) -> Option<&Path> {
         if self.materialized.is_completed() || self.offset != 0 {
             return None;
         }
         let at_path = std::fs::metadata(self.source.path()).ok()?;
         self.source
-            .is_whole_file_at(size_bytes, &at_path)?
+            .is_whole_file_at(self.size, &at_path)?
             .then(|| self.source.path())
     }
 }

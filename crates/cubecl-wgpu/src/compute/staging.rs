@@ -61,16 +61,8 @@ impl MemoryProvider for WgpuMemoryProvider {
 }
 
 impl WgpuMemoryProvider {
-    /// Creates a new memory provider for a managed wgpu staging buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `binding` - The memory binding for the managed buffer.
-    /// * `buffer` - The wgpu buffer.
-    ///
-    /// # Returns
-    ///
-    /// The controller.
+    /// The memory of the mapped staging `buffer`, whose pool slot `binding` holds until the
+    /// provider drops and unmaps it.
     pub fn init(binding: ManagedMemoryBinding, buffer: wgpu::Buffer) -> Self {
         // Needs immutable as of wgpu v29, mutable doesn't allow dereferencing as slice.
         // This only affects wgpu's internal overlap checks so it should be fine as long as we
@@ -140,7 +132,8 @@ impl MappingStaging {
             .take()
             .expect("taken once");
         let provider = Box::new(WgpuMemoryProvider::init(binding, buffer));
-        // SAFETY: The binding has initialized memory for at least `size` bytes.
+        // SAFETY: the binding has initialized memory for at least `size` bytes, its capacity,
+        // and the provider never hands it over.
         unsafe { Bytes::from_provider(provider, self.size) }
     }
 }

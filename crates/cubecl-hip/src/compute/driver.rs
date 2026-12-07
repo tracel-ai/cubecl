@@ -73,11 +73,11 @@ impl Driver for Hip {
         resource: <PinnedMemoryStorage as cubecl_server::storage::StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let controller =
-            alloc::boxed::Box::new(PinnedMemoryProvider::init(binding, resource));
+        let provider = alloc::boxed::Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_provider(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(

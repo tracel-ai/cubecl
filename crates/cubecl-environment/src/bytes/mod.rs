@@ -8,12 +8,13 @@ mod file;
 mod file_reads;
 #[cfg(feature = "std")]
 mod held_file;
+mod heap_memory;
+mod initialized;
+mod memory_facts;
 mod memory_provider;
 mod native;
 #[cfg(feature = "std")]
 mod opened_file;
-#[cfg(all(test, feature = "std", not(miri)))]
-mod opened_file_tests;
 mod reader;
 mod shared;
 #[cfg(feature = "shared-bytes")]
@@ -24,10 +25,11 @@ pub use access_policy::{AccessError, AccessPolicy};
 pub use base::{AllocationProperty, Bytes, SplitError, SplitPolicy, ViewError};
 #[cfg(feature = "std")]
 pub use file_reads::FileReads;
-pub use memory_provider::{AllocationError, MemoryFacts, MemoryProvider};
+pub use memory_facts::{AllocationError, MemoryFacts};
+pub use memory_provider::MemoryProvider;
 #[cfg(feature = "std")]
 pub use opened_file::OpenedFile;
 pub use reader::Reader;
 pub use writer::Writer;
 
-use memory_provider::{as_uninit, initialized, initialized_mut};
+use initialized::{as_uninit, initialized, initialized_mut};

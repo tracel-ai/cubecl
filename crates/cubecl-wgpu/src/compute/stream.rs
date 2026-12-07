@@ -8,7 +8,7 @@ use crate::compute::device_poison::PoisonWatch;
 use crate::compute::relocation_copier::WgpuRelocationCopier;
 use crate::{
     WgpuResource, WgpuStorage,
-    controller::MappingStaging,
+    staging::MappingStaging,
     schedule::{Addresses, ScheduleTask},
 };
 use core::iter;

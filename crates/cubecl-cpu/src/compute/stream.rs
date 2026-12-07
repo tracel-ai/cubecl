@@ -1,5 +1,5 @@
 use crate::compute::{
-    alloc_controller::CpuMemoryProvider,
+    memory_provider::CpuMemoryProvider,
     relocation_copier::CpuRelocationCopier,
     schedule::ScheduleTask,
     threadpool::{Threadpool, completion_counter::LaunchProgress},
@@ -220,8 +220,8 @@ impl CpuStream {
         ) -> Result<Bytes, IoError> {
             let len = descriptor.handle.size_in_used() as usize;
             let provider = Box::new(CpuMemoryProvider::init(descriptor.handle, mem)?);
-            // SAFETY:
-            // - The binding has initialized memory for at least `len` bytes.
+            // SAFETY: the binding has initialized memory for at least `len` bytes, within the
+            // resource, and the provider never hands it over.
             Ok(unsafe { Bytes::from_provider(provider, len) })
         }
 

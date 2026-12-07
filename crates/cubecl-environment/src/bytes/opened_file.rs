@@ -60,3 +60,6 @@ impl OpenedFile {
         &self.source
     }
 }
+
+#[cfg(all(test, not(miri)))]
+mod medium_tests;

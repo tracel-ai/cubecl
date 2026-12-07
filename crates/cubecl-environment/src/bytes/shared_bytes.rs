@@ -132,7 +132,7 @@ fn address_align(address: *const u8) -> usize {
 // The type is no-std; its tests need std (test_log, std collections).
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use super::super::{Bytes, SplitPolicy};
+    use super::super::{Bytes, SplitPolicy, ViewError};
     use super::*;
 
     fn shared(data: &'static [u8], property: AllocationProperty) -> Bytes {
@@ -224,6 +224,20 @@ mod tests {
         unsafe { alloc::alloc::dealloc(ptr.as_ptr(), layout) };
     }
 
+    /// Four bytes fill no allocation at `MAX_ALIGN_BYTES` exactly, so nothing is handed
+    /// over, as the facts say.
+    #[test_log::test]
+    fn bytes_of_no_multiple_of_max_align_are_not_handed_over() {
+        let mut provider = SharedBytesMemoryProvider::new(
+            bytes::Bytes::from_static(&[1, 2, 3, 4]),
+            AllocationProperty::Other,
+        );
+        assert_eq!(
+            (provider.facts().detach_align_bytes, provider.try_detach()),
+            (None, None)
+        );
+    }
+
     /// Four bytes fill no allocation at `MAX_ALIGN_BYTES` exactly.
     #[test_log::test]
     fn bytes_of_no_multiple_of_max_align_never_turn_into_a_vec() {
@@ -243,5 +257,22 @@ mod tests {
         let mut bytes = shared(&[1, 2, 3], AllocationProperty::Other);
         bytes[0] = 99;
         assert_eq!(&bytes.clone()[..], &[99, 2, 3]);
+    }
+
+    /// Written, the bytes are no longer the buffer's, which a view would read.
+    #[test_log::test]
+    fn a_view_after_a_write_is_refused() {
+        let mut bytes = shared(&[1, 2, 3], AllocationProperty::Other);
+        bytes[0] = 99;
+        assert!(matches!(bytes.view(0, 2), Err(ViewError::Unsupported)));
+    }
+
+    /// Written, the bytes are no longer the buffer's, so the halves share the written ones.
+    #[test_log::test]
+    fn a_split_after_a_write_keeps_the_write() {
+        let mut bytes = shared(&[1, 2, 3, 4], AllocationProperty::Other);
+        bytes[0] = 99;
+        let (left, _) = bytes.split(2, SplitPolicy::Shared).unwrap();
+        assert_eq!(&left[..], &[99, 2]);
     }
 }

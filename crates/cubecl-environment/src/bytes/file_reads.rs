@@ -36,13 +36,13 @@ static COUNTER: ReadCounter = ReadCounter {
 ///   canonicalized.
 /// - Two of one file each count every read of it.
 pub struct FileReads {
-    counted: Arc<Counted>,
+    counted: Arc<FileReadCount>,
 }
 
 impl FileReads {
     /// Starts counting the reads of `path`, from zero.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        let counted = Arc::new(Counted {
+        let counted = Arc::new(FileReadCount {
             path: path.into(),
             read_bytes: AtomicU64::new(0),
         });
@@ -68,7 +68,7 @@ pub fn count(path: &Path, size: u64) {
 }
 
 /// One file's count, shared by its [`FileReads`] and the counter.
-struct Counted {
+struct FileReadCount {
     /// The path the reads are counted under.
     pub path: PathBuf,
     /// The bytes read so far.
@@ -81,9 +81,9 @@ struct Counted {
 /// The orderings are `Relaxed` throughout: the lock orders the list of counts, and a count
 /// is read on its own.
 struct ReadCounter {
-    /// Every count made, in the order it was made: each read visits all of them, a
-    /// registration pushes one, and the dropped ones are retained out as one registers.
-    counted: Mutex<Vec<Weak<Counted>>>,
+    /// Every count made, an Arrival Usage: each read visits all of them, a registration
+    /// pushes one, and the dropped ones are retained out as one registers.
+    counted: Mutex<Vec<Weak<FileReadCount>>>,
     /// How many counts are alive.
     alive: AtomicUsize,
 }
@@ -105,7 +105,7 @@ impl ReadCounter {
 }
 
 impl ReadCounter {
-    fn register(&self, counted: &Arc<Counted>) {
+    fn register(&self, counted: &Arc<FileReadCount>) {
         let mut all = self.lock();
         all.retain(|counted| counted.strong_count() > 0);
         all.push(Arc::downgrade(counted));
@@ -116,7 +116,7 @@ impl ReadCounter {
         self.alive.fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Counted>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Weak<FileReadCount>>> {
         self.counted
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())

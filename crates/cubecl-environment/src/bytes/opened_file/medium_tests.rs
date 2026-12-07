@@ -1,4 +1,4 @@
-use super::{Bytes, FileReads, OpenedFile, Reader};
+use super::super::{Bytes, FileReads, OpenedFile, Reader};
 use std::{fs::File, io::Write, path::PathBuf, sync::Barrier, vec::Vec};
 use tempfile::TempDir;
 

@@ -167,7 +167,7 @@ fn offset_align(align: usize, offset: usize) -> usize {
 mod tests {
     use super::super::{
         AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider,
-        Reader, SplitPolicy, Writer,
+        Reader, SplitPolicy, ViewError, Writer,
     };
     use alloc::{boxed::Box, string::ToString, vec};
     use core::mem::MaybeUninit;
@@ -205,7 +205,7 @@ mod tests {
     }
 
     fn unreadable() -> Bytes {
-        // SAFETY: no byte is ever read.
+        // SAFETY: the four bytes are never read, and the provider never hands memory over.
         unsafe { Bytes::from_provider(Box::new(Unreadable), 4) }.into_shared()
     }
 
@@ -292,6 +292,32 @@ mod tests {
     fn a_view_at_an_offset_reports_the_alignment_of_its_first_byte() {
         let shared = Bytes::zeroed_aligned(4096, 4096).unwrap().into_shared();
         assert_eq!(shared.view(3, 100).unwrap().align(), 1);
+    }
+
+    /// Written, the bytes are no longer the shared ones, which a view would read.
+    #[test_log::test]
+    fn a_view_after_a_write_is_refused() {
+        let mut shared = Bytes::from_elems(vec![0u8, 1, 2, 3]).into_shared();
+        shared[0] = 9;
+        assert!(matches!(shared.view(0, 2), Err(ViewError::Unsupported)));
+    }
+
+    /// Written, the bytes are no longer the shared ones, so the halves share the written
+    /// ones.
+    #[test_log::test]
+    fn a_split_after_a_write_keeps_the_write() {
+        let mut shared = Bytes::from_elems(vec![0u8, 1, 2, 3]).into_shared();
+        shared[0] = 9;
+        let (left, _) = shared.split(2, SplitPolicy::Shared).unwrap();
+        assert_eq!(&left[..], &[9, 1]);
+    }
+
+    /// Written, the bytes are no longer the shared ones, so a clone copies the written ones.
+    #[test_log::test]
+    fn a_clone_after_a_write_copies_the_written_bytes() {
+        let mut shared = Bytes::from_elems(vec![0u8, 1, 2, 3]).into_shared();
+        shared[0] = 9;
+        assert_eq!(&shared.clone()[..], &[9, 1, 2, 3]);
     }
 
     #[test_log::test]

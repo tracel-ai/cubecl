@@ -1,30 +1,25 @@
+//! Zeroed memory at any alignment.
+
 use super::{
     AccessError, AccessPolicy, AllocationError, AllocationProperty, MemoryFacts, MemoryProvider,
-    native::dangling,
+    heap_memory::HeapMemory,
 };
-use alloc::alloc::{Layout, LayoutError, alloc_zeroed, dealloc};
+use alloc::alloc::{Layout, LayoutError};
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 
 /// Zeroed memory allocated at an alignment of its own, which may exceed what a `Vec` can be
-/// handed, freed when it drops.
+/// handed.
 pub struct AlignedMemoryProvider {
-    /// The first byte, or a dangling pointer aligned to `layout` when `layout` is empty.
-    ptr: NonNull<u8>,
-    /// What the memory was allocated with, and is freed with.
-    layout: Layout,
+    /// Zeroed when allocated, so every byte is initialized whatever is written.
+    memory: HeapMemory,
 }
 
 impl AlignedMemoryProvider {
     /// `layout`'s bytes, zeroed, or `None` when the host cannot allocate them.
     pub fn zeroed(layout: Layout) -> Option<Self> {
-        let ptr = match layout.size() {
-            // Never allocated, so never freed: an empty allocation only needs an aligned address.
-            0 => dangling(layout),
-            // SAFETY: the layout's size is not zero.
-            _ => NonNull::new(unsafe { alloc_zeroed(layout) })?,
-        };
-        Some(Self { ptr, layout })
+        Some(Self {
+            memory: HeapMemory::zeroed(layout)?,
+        })
     }
 
     /// A copy of `data`, its first byte aligned to `align`.
@@ -36,26 +31,17 @@ impl AlignedMemoryProvider {
         let layout = Layout::from_size_align(data.len(), align)?;
         let mut provider =
             Self::zeroed(layout).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout));
-        provider.memory_mut().write_copy_of_slice(data);
+        provider.memory.memory_mut().write_copy_of_slice(data);
         Ok(provider)
-    }
-}
-
-impl AlignedMemoryProvider {
-    /// The whole allocation, for writing: its bytes are zeroed, so initialized, and stay so
-    /// whatever is written.
-    fn memory_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        // SAFETY: `ptr` holds `layout.size()` bytes for as long as `self` lives, and
-        // `&mut self` excludes every other reader.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.layout.size()) }
     }
 }
 
 impl MemoryProvider for AlignedMemoryProvider {
     fn facts(&self) -> MemoryFacts {
+        let layout = self.memory.layout();
         MemoryFacts {
-            align_bytes: self.layout.align(),
-            capacity_bytes: self.layout.size(),
+            align_bytes: layout.align(),
+            capacity_bytes: layout.size(),
             property: AllocationProperty::Native,
             may_alias_mutable_storage: false,
             detach_align_bytes: None,
@@ -64,41 +50,57 @@ impl MemoryProvider for AlignedMemoryProvider {
 
     // Aligned memory is resident: the policy never forces a copy.
     fn provide(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
-        // SAFETY: `ptr` holds `layout.size()` bytes for as long as `self` lives.
-        Ok(unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.layout.size()) })
+        Ok(self.memory.memory())
     }
 
     unsafe fn provide_mut(
         &mut self,
         _policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
-        Ok(self.memory_mut())
+        Ok(self.memory.memory_mut())
     }
 
     fn grow(&mut self, size: usize, align: usize) -> Result<(), AllocationError> {
-        let align = align.max(self.layout.align());
-        let layout =
-            Layout::from_size_align(size, align).map_err(|_| AllocationError::OutOfMemory)?;
-        let mut grown = Self::zeroed(layout).ok_or(AllocationError::OutOfMemory)?;
-        let kept = self.layout.size();
-        grown.memory_mut()[..kept].copy_from_slice(&self.memory_mut()[..kept]);
+        let layout = self.memory.layout();
+        let grown = Layout::from_size_align(size, align.max(layout.align()))
+            .map_err(|_| AllocationError::OutOfMemory)?;
+        let mut grown = Self::zeroed(grown).ok_or(AllocationError::OutOfMemory)?;
+        grown.memory.memory_mut()[..layout.size()].copy_from_slice(self.memory.memory());
         *self = grown;
         Ok(())
     }
 }
 
-// SAFETY: the provider owns its allocation alone, and lends it for writing only through
-// `&mut self`.
-unsafe impl Send for AlignedMemoryProvider {}
-// SAFETY: as `Send`; `&self` only reads the allocation.
-unsafe impl Sync for AlignedMemoryProvider {}
+// The type is no-std; its tests need std (test_log).
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
 
-impl Drop for AlignedMemoryProvider {
-    fn drop(&mut self) {
-        if self.layout.size() == 0 {
-            return;
-        }
-        // SAFETY: `ptr` was allocated with `layout` and is freed once, here.
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+    fn bytes_of(provider: &AlignedMemoryProvider) -> &[u8] {
+        let memory = provider.provide(AccessPolicy::default()).unwrap();
+        // SAFETY: aligned memory is zeroed, so initialized.
+        unsafe { super::super::initialized(memory) }
+    }
+
+    #[test_log::test]
+    fn empty_zeroed_memory_lies_at_its_alignment() {
+        let provider = AlignedMemoryProvider::zeroed(Layout::from_size_align(0, 4096).unwrap())
+            .unwrap();
+        let memory = provider.provide(AccessPolicy::default()).unwrap();
+        assert_eq!(memory.as_ptr().align_offset(4096), 0);
+    }
+
+    #[test_log::test]
+    fn grown_memory_keeps_its_bytes_and_zeroes_the_rest() {
+        let mut provider = AlignedMemoryProvider::with_data(&[7, 9], 4096).unwrap();
+        provider.grow(4, 4096).unwrap();
+        assert_eq!(bytes_of(&provider), &[7, 9, 0, 0]);
+    }
+
+    #[test_log::test]
+    fn grown_memory_keeps_its_alignment() {
+        let mut provider = AlignedMemoryProvider::with_data(&[7, 9], 4096).unwrap();
+        provider.grow(4, 1).unwrap();
+        assert_eq!(provider.facts().align_bytes, 4096);
     }
 }

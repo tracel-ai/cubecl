@@ -408,7 +408,7 @@ mod tests {
     }
 
     fn counted_bytes(frees: &alloc::sync::Arc<core::sync::atomic::AtomicU32>) -> Bytes {
-        // SAFETY: the controller holds zero bytes, all of them initialized.
+        // SAFETY: the provider holds zero bytes, and never hands memory over.
         unsafe {
             Bytes::from_provider(
                 alloc::boxed::Box::new(CountingMemoryProvider {
