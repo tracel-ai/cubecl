@@ -45,7 +45,7 @@ fn a_released_device_holds_no_context() {
     let device = CudaDevice::new(0);
     drop(read_back(&CudaRuntime::client(&device), &[1.0, 2.0]));
 
-    CudaRuntime::release(&device);
+    CudaRuntime::release(&device).expect("the release should reach the device's runner");
 
     assert!(!primary_context_is_active());
 }
@@ -55,19 +55,19 @@ fn a_released_device_starts_again() {
     let _device = hold_the_device();
     let device = CudaDevice::new(0);
     drop(read_back(&CudaRuntime::client(&device), &[1.0, 2.0]));
-    CudaRuntime::release(&device);
+    CudaRuntime::release(&device).expect("the release should reach the device's runner");
 
     let after = read_back(&CudaRuntime::client(&device), &[3.0, 4.0]);
 
     assert_eq!(f32::from_bytes(&after), &[3.0, 4.0]);
     drop(after);
-    CudaRuntime::release(&device);
+    CudaRuntime::release(&device).expect("the release should reach the device's runner");
 }
 
 /// Bytes read back into pinned memory stay readable after the release: they keep the context
-/// that holds their memory, which goes once they drop.
+/// that holds their memory.
 #[test]
-fn pinned_bytes_keep_a_released_device_s_context_until_they_drop() {
+fn pinned_bytes_keep_a_released_device_s_context() {
     let _device = hold_the_device();
     let device = CudaDevice::new(0);
     let bytes = read_back(&CudaRuntime::client(&device), &[5.0, 6.0]);
@@ -77,16 +77,11 @@ fn pinned_bytes_keep_a_released_device_s_context_until_they_drop() {
         "the read should land in pinned memory, or the test checks nothing"
     );
 
-    CudaRuntime::release(&device);
+    CudaRuntime::release(&device).expect("the release should reach the device's runner");
 
     assert_eq!(f32::from_bytes(&bytes), &[5.0, 6.0]);
     assert!(
         primary_context_is_active(),
         "the bytes should keep the context"
-    );
-    drop(bytes);
-    assert!(
-        !primary_context_is_active(),
-        "the last bytes should release it"
     );
 }

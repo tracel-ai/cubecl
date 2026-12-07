@@ -10,6 +10,7 @@
 
 use cubecl_core::client::Client;
 use cubecl_core::device::Device as DeviceIdentity;
+use cubecl_core::device_handle::ServiceCloseError;
 use cubecl_core::zspace::{Shape, Strides};
 #[cfg(any_runtime)]
 use cubecl_runtime::runtime::Runtime;
@@ -355,13 +356,17 @@ impl Device {
     ///
     /// # Guarantees
     ///
-    /// Every service of the device has dropped once this returns. The next client starts the
-    /// device anew.
+    /// On success, the device's server has dropped. The next client starts the device anew.
+    ///
+    /// # Errors
+    ///
+    /// When the device's runner does not reach the release in time. The server may still be
+    /// serving.
     ///
     /// # Panics
     ///
     /// Where this build does not link the device's runtime.
-    pub fn release(&self) {
+    pub fn release(&self) -> Result<(), ServiceCloseError> {
         match *self {
             #[cfg(feature = "cuda")]
             Self::Cuda(ref device) => cubecl_cuda::CudaRuntime::release(device),
