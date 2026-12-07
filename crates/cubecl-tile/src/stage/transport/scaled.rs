@@ -687,7 +687,8 @@ fn e2m1_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32) {
     let mut high = 0u32.runtime();
     // R24 spike: under a power of two whose products e4m3 holds as normals (2^-5 to 2^6), each
     // product's byte is its code's at 2^0 with the exponent added: integers, no f32 product.
-    let fast = if comptime!(is_e4m3::<O>()) {
+    let e4m3 = is_e4m3::<O>();
+    let fast = if e4m3 {
         let bits = u32::reinterpret(scale);
         let exponent = i32::cast_from((bits >> 23u32) & 0xffu32) - 127i32;
         (bits & 0x807f_ffffu32) == 0u32 && exponent >= -5i32 && exponent <= 6i32
