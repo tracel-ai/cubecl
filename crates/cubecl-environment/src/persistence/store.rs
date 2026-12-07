@@ -88,6 +88,7 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::error::Error for StoreError
 ///
 /// # Assumptions
 ///
+/// - A key serializes without failing.
 /// - Equal keys serialize to equal bytes: a keeper arbitrates writes by the bytes.
 /// - A key's bytes deserialize back to an equal key.
 pub trait StoreKey: Serialize + DeserializeOwned + PartialEq + Eq + Hash + Clone {}
@@ -95,13 +96,14 @@ pub trait StoreKey: Serialize + DeserializeOwned + PartialEq + Eq + Hash + Clone
 ///
 /// # Assumptions
 ///
+/// - A value serializes without failing.
 /// - A value's bytes deserialize back to an equal value.
 pub trait StoreValue: Serialize + DeserializeOwned + PartialEq + Eq + Clone {}
 
 impl<T: Serialize + DeserializeOwned + PartialEq + Eq + Clone + Hash> StoreKey for T {}
 impl<T: Serialize + DeserializeOwned + PartialEq + Eq + Clone> StoreValue for T {}
 
-/// A typed key-value map in memory, over an [`EntryKeeper`]: an `SQLite` database on
+/// A typed key-value map in memory, over a keeper of its entries: an `SQLite` database on
 /// native targets and a Turso one in the browser (feature `persistence`), this process's
 /// memory, or nothing at all.
 ///
@@ -123,8 +125,7 @@ impl<T: Serialize + DeserializeOwned + PartialEq + Eq + Clone> StoreValue for T 
 ///
 /// - A stored value never changes: there is no update, and reinserting a key with a
 ///   different value is an error. The one exception is an imported entry, which a locally
-///   computed value replaces, so a shipped bundle never wedges the application that
-///   imported it.
+///   computed value replaces.
 /// - Mutating a value through [`get_mut`](Store::get_mut) changes only the in-memory
 ///   copy, never the keeper.
 /// - A store opened on the active environment follows it, not the keeper it opened: once
@@ -161,10 +162,6 @@ impl<K: StoreKey, V: StoreValue> Store<K, V> {
     /// Never touches the keeper: on an eager store the map is complete, so a miss is a
     /// miss. On a lazy store this only serves entries a previous
     /// [`get_mut`](Store::get_mut) faulted in; use `get_mut` to read through.
-    ///
-    /// After an environment switch everything in memory belongs to the old environment, so
-    /// this misses rather than serve it — a miss costs a recompute, a stale hit would be
-    /// wrong.
     pub fn get(&self, key: &K) -> Option<&V> {
         if self.persister.is_stale() {
             return None;
@@ -285,8 +282,8 @@ impl<K: StoreKey, V: StoreValue> Store<K, V> {
     ///
     /// # Assumptions
     ///
-    /// - `func` makes no call on another store over the same keeper, which may be busy
-    ///   until the visit returns.
+    /// - `func` makes no call on any store of this namespace: every store of a namespace kept
+    ///   in memory shares one lock, which the visit holds.
     pub fn scan<F: FnMut(K, V)>(&mut self, func: F) {
         self.memoizer.scan(func, &mut self.persister);
     }
@@ -381,10 +378,15 @@ impl<K: StoreKey, V: StoreValue> Memoizer<K, V> {
             known: HashSet::new(),
             cache,
         };
-        if cache == CacheOption::Eager {
-            memoizer.ingest(persister);
-        }
+        memoizer.ingest_when_eager(persister);
         memoizer
+    }
+
+    /// Ingests everything `persister` holds when the cache is eager.
+    fn ingest_when_eager(&mut self, persister: &Persister) {
+        if self.cache == CacheOption::Eager {
+            self.ingest(persister);
+        }
     }
 
     fn get(&self, key: &K) -> Option<&V> {
@@ -581,9 +583,7 @@ impl<K: StoreKey, V: StoreValue> Memoizer<K, V> {
         }
         self.entries.clear();
         self.known.clear();
-        if self.cache == CacheOption::Eager {
-            self.ingest(persister);
-        }
+        self.ingest_when_eager(persister);
         true
     }
 }
@@ -827,10 +827,10 @@ mod tests {
     /// A keeper that refuses writes until told to accept them, counts the calls made of
     /// it, and is shared between a test and its store.
     #[derive(Debug, Clone, Default)]
-    struct Counting(Arc<CountingKeeper>);
+    struct CountingEntryKeeper(Arc<Counts>);
 
     #[derive(Debug, Default)]
-    struct CountingKeeper {
+    struct Counts {
         entries: Mutex<HashMap<Vec<u8>, Bytes>>,
         accepts: AtomicBool,
         gets: AtomicUsize,
@@ -838,7 +838,7 @@ mod tests {
         scans: AtomicUsize,
     }
 
-    impl Counting {
+    impl CountingEntryKeeper {
         fn accepting() -> Self {
             let keeper = Self::default();
             keeper.accept();
@@ -883,7 +883,7 @@ mod tests {
         }
     }
 
-    impl EntryKeeper for Counting {
+    impl EntryKeeper for CountingEntryKeeper {
         fn get(&self, key: &[u8]) -> Option<Bytes> {
             self.0.gets.fetch_add(1, Ordering::Relaxed);
             self.0.entries.lock().get(key).cloned()
@@ -968,7 +968,7 @@ mod tests {
     /// The refusal is reported, and an eager store serves the value from then on.
     #[test]
     fn an_eager_store_serves_a_refused_value() {
-        let keeper = Counting::default();
+        let keeper = CountingEntryKeeper::default();
         let mut store = keeper.store(CacheOption::Eager);
         assert!(matches!(
             store.insert(key(), 1),
@@ -980,7 +980,7 @@ mod tests {
     /// Reinserting a refused value retries the write.
     #[test]
     fn a_refused_value_is_written_again_on_reinsert() {
-        let keeper = Counting::default();
+        let keeper = CountingEntryKeeper::default();
         let mut store = keeper.store(CacheOption::Eager);
         assert!(store.insert(key(), 1).is_err());
         keeper.accept();
@@ -991,7 +991,7 @@ mod tests {
     /// Once durable, a reinsert is the usual in-memory no-op.
     #[test]
     fn a_durable_value_is_not_written_again() {
-        let keeper = Counting::accepting();
+        let keeper = CountingEntryKeeper::accepting();
         let mut store = keeper.store(CacheOption::Eager);
         store.insert(key(), 1).unwrap();
         store.insert(key(), 1).unwrap();
@@ -1002,7 +1002,7 @@ mod tests {
     /// took the first one, and the keeper isn't asked.
     #[test]
     fn a_different_value_after_a_refusal_is_a_duplicate() {
-        let keeper = Counting::default();
+        let keeper = CountingEntryKeeper::default();
         let mut store = keeper.store(CacheOption::Eager);
         assert!(store.insert(key(), 1).is_err());
         assert!(matches!(
@@ -1016,7 +1016,7 @@ mod tests {
     /// insert is a fresh one.
     #[test]
     fn a_removed_refused_value_leaves_the_key_fresh() {
-        let keeper = Counting::default();
+        let keeper = CountingEntryKeeper::default();
         let mut store = keeper.store(CacheOption::Eager);
         assert!(store.insert(key(), 1).is_err());
         store.remove(&key());
@@ -1029,7 +1029,7 @@ mod tests {
     /// own map in front of it, and retaining compiled artifacts here would hold them twice.
     #[test]
     fn a_lazy_store_does_not_retain_a_refused_value() {
-        let keeper = Counting::default();
+        let keeper = CountingEntryKeeper::default();
         let mut store = keeper.store(CacheOption::Lazy);
         assert!(store.insert(key(), 1).is_err());
         assert_eq!(store.get_mut(&key()), None);
@@ -1039,7 +1039,7 @@ mod tests {
     /// take a lock and possibly the disk, on the autotune and kernel-launch paths.
     #[test]
     fn reads_never_reach_the_keeper() {
-        let keeper = Counting::accepting();
+        let keeper = CountingEntryKeeper::accepting();
         let mut store = keeper.store(CacheOption::Eager);
         for index in 0..100u32 {
             store.insert(alloc::format!("key{index}"), index).unwrap();
@@ -1055,24 +1055,11 @@ mod tests {
         assert_eq!((keeper.gets(), keeper.scans()), (0, scans));
     }
 
-    /// Re-inserting a value the store holds stays in memory: autotune does it on every
-    /// duplicate tune.
-    #[test]
-    fn reinserting_a_held_value_stays_in_memory() {
-        let keeper = Counting::accepting();
-        let mut store = keeper.store(CacheOption::Eager);
-        store.insert(key(), 1).unwrap();
-        for _ in 0..100 {
-            store.insert(key(), 1).unwrap();
-        }
-        assert_eq!(keeper.writes(), 1);
-    }
-
     /// Bytes that no longer decode are repaired by the next write, rather than refuse it
     /// forever.
     #[test]
     fn an_undecodable_entry_is_repaired_by_a_write() {
-        let keeper = Counting::accepting();
+        let keeper = CountingEntryKeeper::accepting();
         keeper.keep(
             &encode(&key()),
             Bytes::from_elems(alloc::vec![0xffu8]),
@@ -1084,5 +1071,28 @@ mod tests {
             keeper.store(CacheOption::Lazy).get_mut(&key()),
             Some(&mut 1)
         );
+    }
+
+    /// A key this store never saw, held by the keeper under another value, was stored by
+    /// someone else first.
+    #[test]
+    fn a_different_value_kept_by_someone_else_is_out_of_sync() {
+        let keeper = CountingEntryKeeper::accepting();
+        keeper.keep(&encode(&key()), encode(&2u32), Origin::Local);
+        let mut store = keeper.store(CacheOption::Lazy);
+        assert!(matches!(
+            store.insert(key(), 1),
+            Err(StoreError::KeyOutOfSync { .. })
+        ));
+    }
+
+    /// With no keeper, what memory holds is all there is to visit.
+    #[test]
+    fn a_scan_with_no_keeper_visits_what_memory_holds() {
+        let mut store = Store::<String, u32>::new(StoreOptions::new());
+        store.insert(key(), 1).unwrap();
+        let mut visited = Vec::new();
+        store.scan(|key, value| visited.push((key, value)));
+        assert_eq!(visited, alloc::vec![(key(), 1)]);
     }
 }

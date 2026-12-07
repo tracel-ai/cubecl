@@ -289,10 +289,10 @@ mod storage {
         /// # Guarantees
         ///
         /// - The active environment's is the database its stores write, created
-        ///   and brought to this build's schema whichever `access` says: there
-        ///   `access` decides only whether
-        ///   [`Database::into_standalone`](crate::persistence::Database::into_standalone)
-        ///   refuses, and a read-only handle can still write.
+        ///   and brought to this build's schema whichever `access` says: its
+        ///   handle can always write, and is never made standalone
+        ///   ([`Database::into_standalone`](crate::persistence::Database::into_standalone)
+        ///   refuses it), whatever `access` says.
         ///
         /// # Errors
         ///

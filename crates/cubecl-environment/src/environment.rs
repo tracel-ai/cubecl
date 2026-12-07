@@ -151,8 +151,7 @@ pub fn activate<N: AsRef<str>>(name: N) {
 /// another for backends that key by it rather than by a file path.
 ///
 /// The database backend already isolates environments by their file path; the
-/// in-memory fallback (a memory [`EntryKeeper`](crate::persistence::EntryKeeper))
-/// has no file, so it scopes its process-wide entries by this instead, and a
+/// in-memory fallback has no file, so it scopes its process-wide entries by this instead, and a
 /// switch reaches it the same way. On targets with a file system the identity
 /// is the database path, which folds in the name, the root and any mounted
 /// file; elsewhere the name is the whole identity, since [`load`]/[`set_root`]

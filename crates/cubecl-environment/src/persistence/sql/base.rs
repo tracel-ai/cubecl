@@ -170,7 +170,7 @@ impl Deref for Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.open {
-            let _ = self.connection.execute("ROLLBACK", &[]);
+            self.connection.execute("ROLLBACK", &[]).ok();
         }
     }
 }

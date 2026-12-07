@@ -29,8 +29,8 @@ impl Database {
     /// The engine refused to open the file, or to put it in WAL mode.
     pub async fn open(location: &str, opening: Opening) -> Result<Self, SqlError> {
         match opening {
-            Opening::ReadOnly => Self::open_read_only(location),
-            Opening::Shared | Opening::Staging => Self::open_writable(location),
+            Opening::ReadOnly => Self::open_read_only_at(location),
+            Opening::Shared | Opening::Staging => Self::open_writable_at(location),
         }
     }
 
@@ -40,13 +40,13 @@ impl Database {
     ///
     /// The engine refused to open the file.
     pub fn connect(&self) -> Result<Connection, SqlError> {
-        self.open_connection().map(Connection::new)
+        self.open_connection().map(Connection::from_engine)
     }
 }
 
 impl Database {
     /// Opens a file for reading and writing, in WAL mode.
-    fn open_writable(location: &str) -> Result<Self, SqlError> {
+    fn open_writable_at(location: &str) -> Result<Self, SqlError> {
         let database = Self {
             path: location.to_string(),
             flags: OpenFlags::default(),
@@ -68,7 +68,7 @@ impl Database {
     /// open at all. The URI `immutable=1` form skips locking and the index
     /// entirely, which is right for a file nobody can write, and wrong for one
     /// another process is appending to: it is only ever a fallback.
-    fn open_read_only(location: &str) -> Result<Self, SqlError> {
+    fn open_read_only_at(location: &str) -> Result<Self, SqlError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let in_place = Self {
             path: location.to_string(),

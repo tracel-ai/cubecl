@@ -235,7 +235,7 @@ impl MemoryProvider for FileMemoryProvider {
 /// Fills `buf` from `source`, starting `offset` bytes in.
 fn read_at(source: &FileSource, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     match source {
-        FileSource::Path(path) => HeldFile::new(File::open(path)?).read_exact_at(offset, buf),
+        FileSource::Path(path) => HeldFile::from_file(File::open(path)?).read_exact_at(offset, buf),
         FileSource::Opened { file, .. } => file.read_exact_at(offset, buf),
     }
 }

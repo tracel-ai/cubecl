@@ -108,7 +108,6 @@ fn a_reset_drops_the_tunes_of_the_switched_environment() {
 #[serial_test::serial]
 fn opening_a_table_drops_the_earlier_layouts_only() {
     use crate::config::RuntimeConfig;
-    use cubecl_environment::bytes::Bytes;
     use cubecl_environment::persistence::{self, NamespaceRoot};
 
     let root = tempfile::tempdir().unwrap();
@@ -123,12 +122,10 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         at("layout-v2/cuda_l4/conv"),
         "throughput/0.11.0/probe-v2/cuda_l4".to_string(),
     ];
+    let database = persistence::Database::open_active()
+        .expect("the active environment's database should open");
     for namespace in core::iter::once(&stale).chain(&kept) {
-        Namespace::from(namespace.as_str()).open_keeper().keep(
-            b"key",
-            Bytes::from_bytes_vec(alloc::vec![1]),
-            persistence::Origin::Local,
-        );
+        database.insert(namespace, b"key", &[1], persistence::Origin::Local);
     }
 
     TuneTracker::<String>::open(TuneTableName {

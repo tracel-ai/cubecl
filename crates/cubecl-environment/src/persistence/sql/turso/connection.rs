@@ -11,7 +11,7 @@ pub struct Connection(::turso::Connection);
 
 impl Connection {
     /// The engine's connection, wrapped.
-    pub fn new(connection: ::turso::Connection) -> Self {
+    pub fn from_engine(connection: ::turso::Connection) -> Self {
         Self(connection)
     }
 
@@ -21,7 +21,7 @@ impl Connection {
     ///
     /// The engine refused the statement, in its words.
     pub fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64, SqlError> {
-        drive(self.0.execute(sql, values(params))).map_err(SqlError::from)
+        execute_on(&self.0, sql, params)
     }
 
     /// Runs `sql`, visiting each row it returns, in order.
@@ -35,11 +35,7 @@ impl Connection {
         params: &[Param<'_>],
         visit: &mut dyn FnMut(&Row<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut rows = drive(self.0.query(sql, values(params))).map_err(SqlError::from)?;
-        while let Some(row) = drive(rows.next()).map_err(SqlError::from)? {
-            visit(&Row::new(&row))?;
-        }
-        Ok(())
+        query_on(&self.0, sql, params, visit)
     }
 
     /// Runs `PRAGMA <pragma>`, visiting each row it returns. An assignment
@@ -49,11 +45,7 @@ impl Connection {
     ///
     /// The engine refused the pragma, in its words.
     pub fn pragma(&self, pragma: &str, visit: &mut dyn FnMut(&Row<'_>)) -> Result<(), SqlError> {
-        drive(self.0.pragma_query(pragma, |row| {
-            visit(&Row::new(row));
-            Ok(())
-        }))
-        .map_err(SqlError::from)
+        pragma_on(&self.0, pragma, visit)
     }
 
     /// How long a statement waits on a lock another connection holds before
@@ -65,6 +57,42 @@ impl Connection {
     pub fn busy_timeout(&self, timeout: Duration) -> Result<(), SqlError> {
         self.0.busy_timeout(timeout).map_err(SqlError::from)
     }
+}
+
+/// [`Connection::execute`].
+fn execute_on(
+    connection: &::turso::Connection,
+    sql: &str,
+    params: &[Param<'_>],
+) -> Result<u64, SqlError> {
+    drive(connection.execute(sql, values(params))).map_err(SqlError::from)
+}
+
+/// [`Connection::query`].
+fn query_on<E: From<SqlError>>(
+    connection: &::turso::Connection,
+    sql: &str,
+    params: &[Param<'_>],
+    visit: &mut dyn FnMut(&Row<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut rows = drive(connection.query(sql, values(params))).map_err(SqlError::from)?;
+    while let Some(row) = drive(rows.next()).map_err(SqlError::from)? {
+        visit(&Row::from_engine(&row))?;
+    }
+    Ok(())
+}
+
+/// [`Connection::pragma`].
+fn pragma_on(
+    connection: &::turso::Connection,
+    pragma: &str,
+    visit: &mut dyn FnMut(&Row<'_>),
+) -> Result<(), SqlError> {
+    drive(connection.pragma_query(pragma, |row| {
+        visit(&Row::from_engine(row));
+        Ok(())
+    }))
+    .map_err(SqlError::from)
 }
 
 /// `params` as the engine binds them.

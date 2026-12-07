@@ -97,22 +97,18 @@ impl MemoryEntryKeeper {
     /// environment's, though the process holds other environments' and unscoped ones too,
     /// and none emptied, by a purge or otherwise.
     pub fn namespaces() -> Vec<NamespaceSummary> {
-        let prefix = scoped_namespace_key("");
-        let memory = MEMORY.lock();
-
-        memory
-            .iter()
-            .filter_map(|(key, entries)| {
-                let namespace = key.strip_prefix(&prefix)?;
+        active_entries()
+            .into_iter()
+            .map(|(namespace, entries)| {
                 let entries = entries.lock();
-                Some(NamespaceSummary {
-                    namespace: namespace.to_string(),
+                NamespaceSummary {
+                    namespace,
                     entry_count: entries.len() as u64,
                     bytes: entries
                         .iter()
                         .map(|(key, (value, _))| (key.len() + value.len()) as u64)
                         .sum(),
-                })
+                }
             })
             .filter(|summary| summary.entry_count > 0)
             .collect()
@@ -121,15 +117,9 @@ impl MemoryEntryKeeper {
     /// Deletes every namespace in `namespaces`, compared as bytes, that the active
     /// environment holds in memory.
     pub fn purge_range(namespaces: Range<&str>) {
-        let prefix = scoped_namespace_key("");
-        let memory = MEMORY.lock();
-
-        memory
-            .iter()
-            .filter(|(key, _)| {
-                key.strip_prefix(&prefix)
-                    .is_some_and(|namespace| namespaces.contains(&namespace))
-            })
+        active_entries()
+            .into_iter()
+            .filter(|(namespace, _)| namespaces.contains(&namespace.as_str()))
             .for_each(|(_, entries)| entries.lock().clear());
     }
 }
@@ -183,6 +173,20 @@ impl EntryKeeper for MemoryEntryKeeper {
 #[cfg(all(test, std_io))]
 mod medium_tests;
 
+/// Every namespace the active environment holds in memory, with its entries, taken from
+/// `MEMORY` and let go of it before any entries are locked: a visit that opens a keeper
+/// while it holds a namespace's entries takes `MEMORY` after them.
+fn active_entries() -> Vec<(String, Arc<Mutex<Entries>>)> {
+    let prefix = scoped_namespace_key("");
+    MEMORY
+        .lock()
+        .iter()
+        .filter_map(|(key, entries)| {
+            Some((key.strip_prefix(&prefix)?.to_string(), entries.clone()))
+        })
+        .collect()
+}
+
 /// The key `MEMORY` holds `namespace` under for the active environment.
 ///
 /// `\u{1f}` (unit separator) can appear in neither a `/`-separated namespace nor a
@@ -197,14 +201,14 @@ mod tests {
 
     use super::*;
 
-    fn value(byte: u8) -> Bytes {
+    fn value_of_byte(byte: u8) -> Bytes {
         Bytes::from_elems(vec![byte])
     }
 
-    /// Entries holding `value(1)` under `b"key"`, kept with `origin`.
+    /// Entries holding `value_of_byte(1)` under `b"key"`, kept with `origin`.
     fn holding(origin: Origin) -> Entries {
         let mut entries = Entries::new();
-        entries::keep(&mut entries, b"key", value(1), origin);
+        entries::keep(&mut entries, b"key", value_of_byte(1), origin);
         entries
     }
 
@@ -212,18 +216,18 @@ mod tests {
     fn a_local_value_replaces_an_imported_one() {
         let mut entries = holding(Origin::Imported);
         assert_eq!(
-            entries::keep(&mut entries, b"key", value(2), Origin::Local),
+            entries::keep(&mut entries, b"key", value_of_byte(2), Origin::Local),
             Insertion::Stored
         );
-        assert_eq!(entries::get(&entries, b"key"), Some(value(2)));
+        assert_eq!(entries::get(&entries, b"key"), Some(value_of_byte(2)));
     }
 
     #[test]
     fn an_imported_value_conflicts_with_a_local_one() {
         let mut entries = holding(Origin::Local);
         assert_eq!(
-            entries::keep(&mut entries, b"key", value(2), Origin::Imported),
-            Insertion::Conflict(value(1))
+            entries::keep(&mut entries, b"key", value_of_byte(2), Origin::Imported),
+            Insertion::Conflict(value_of_byte(1))
         );
     }
 
@@ -231,8 +235,8 @@ mod tests {
     fn a_local_value_conflicts_with_a_local_one() {
         let mut entries = holding(Origin::Local);
         assert_eq!(
-            entries::keep(&mut entries, b"key", value(2), Origin::Local),
-            Insertion::Conflict(value(1))
+            entries::keep(&mut entries, b"key", value_of_byte(2), Origin::Local),
+            Insertion::Conflict(value_of_byte(1))
         );
     }
 
@@ -240,7 +244,7 @@ mod tests {
     fn a_replacement_never_conflicts() {
         let mut entries = holding(Origin::Local);
         assert_eq!(
-            entries::replace(&mut entries, b"key", value(2), Origin::Imported),
+            entries::replace(&mut entries, b"key", value_of_byte(2), Origin::Imported),
             Insertion::Stored
         );
     }
@@ -249,10 +253,10 @@ mod tests {
     #[test]
     fn keepers_of_one_namespace_share_its_entries() {
         let namespace = Namespace::from("memory-entry-keeper-tests/shared");
-        MemoryEntryKeeper::new(&namespace).keep(b"key", value(1), Origin::Local);
+        MemoryEntryKeeper::new(&namespace).keep(b"key", value_of_byte(1), Origin::Local);
         assert_eq!(
             MemoryEntryKeeper::new(&namespace).get(b"key"),
-            Some(value(1))
+            Some(value_of_byte(1))
         );
     }
 }

@@ -7,7 +7,7 @@ pub struct Row<'r>(&'r ::rusqlite::Row<'r>);
 
 impl<'r> Row<'r> {
     /// The engine's row, wrapped.
-    pub fn new(row: &'r ::rusqlite::Row<'r>) -> Self {
+    pub fn from_engine(row: &'r ::rusqlite::Row<'r>) -> Self {
         Self(row)
     }
 

@@ -6,8 +6,7 @@ use core::ops::Range;
 
 use super::{EntryKeeper, MemoryEntryKeeper, Namespace};
 
-/// The keeper serving `namespace` in the active environment, degrading to memory scoped to
-/// the environment when the database can't be opened.
+/// [`Namespace::open_keeper`].
 pub fn open(namespace: &Namespace) -> Box<dyn EntryKeeper> {
     cfg_if::cfg_if! {
         if #[cfg(any(native_cache, browser_cache))] {
@@ -32,8 +31,7 @@ fn memory_after(namespace: &Namespace, error: &str) -> Box<dyn EntryKeeper> {
     Box::new(MemoryEntryKeeper::in_environment(namespace))
 }
 
-/// Deletes every namespace in `namespaces`, compared as bytes, that the active environment
-/// holds, durably and in the memory a database that failed to open falls back to.
+/// [`Namespace::purge_range`].
 pub fn purge_range(namespaces: Range<&str>) {
     #[cfg(any(native_cache, browser_cache))]
     super::database::purge_range(namespaces.clone());

@@ -61,7 +61,7 @@ impl NamespaceContent {
         match root {
             NamespaceRoot::AUTOTUNE => Self::Tunes,
             crate::records::EVERY_LAYOUT => Self::Records,
-            root => ArtifactRoot::content_of(root),
+            root => ArtifactRoot::content_of_spelling(root),
         }
     }
 }
@@ -120,7 +120,7 @@ impl ArtifactRoot {
     /// What the namespaces under the root stored as `spelling` hold:
     /// [`Other`](NamespaceContent::Other) when no compiler keeps artifacts
     /// under it.
-    fn content_of(spelling: &str) -> NamespaceContent {
+    fn content_of_spelling(spelling: &str) -> NamespaceContent {
         Self::ALL
             .into_iter()
             .find(|root| root.as_str() == spelling)
@@ -182,6 +182,14 @@ mod tests {
         assert_eq!(
             NamespaceRoot::of_namespace("autotune/0.12.0/matmul").content(),
             NamespaceContent::Tunes
+        );
+    }
+
+    #[test]
+    fn a_sources_root_holds_kernel_sources() {
+        assert_eq!(
+            NamespaceRoot::of_namespace("cuda-second-line/0.12.0/ptx_sm89").content(),
+            NamespaceContent::KernelSources
         );
     }
 }

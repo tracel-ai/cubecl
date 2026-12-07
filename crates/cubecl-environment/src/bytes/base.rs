@@ -8,6 +8,7 @@ use super::{
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     alloc::{Layout, LayoutError},
+    mem::MaybeUninit,
     ops::{Deref, DerefMut},
 };
 
@@ -15,7 +16,7 @@ use core::{
 /// use, a device's staging buffer, bytes shared with other ones. Like a `Box<[u8]>`, but at
 /// any alignment, with room past its length, and cloneable.
 ///
-/// Lazy memory is read the first time the bytes are, through `Deref` or
+/// Lazy memory is read the first time the bytes are, through `Deref`, `Debug` or
 /// [`read`](Self::read); [`len`](Self::len), [`capacity`](Self::capacity),
 /// [`align`](Self::align), [`property`](Self::property) and
 /// [`may_alias_mutable_storage`](Self::may_alias_mutable_storage) answer what the
@@ -23,8 +24,7 @@ use core::{
 ///
 /// # Assumptions
 ///
-/// - Lazy memory read through `Deref` or `DerefMut` materializes: the file holds the window,
-///   the device answers.
+/// - Lazy memory that is read materializes: the file holds the window, the device answers.
 ///
 /// # Guarantees
 ///
@@ -32,8 +32,10 @@ use core::{
 ///
 /// # Panics
 ///
-/// `Deref` and `DerefMut` panic when lazy memory fails to materialize, which breaks the
-/// Assumption above; [`read`](Self::read) and [`write`](Self::write) answer an error instead.
+/// `Deref`, `DerefMut`, `Clone`, `Debug`, `PartialEq` and `Serialize` panic when lazy memory
+/// fails to materialize, which breaks the Assumption above; [`read`](Self::read),
+/// [`write`](Self::write), [`split`](Self::split) and [`try_into_vec`](Self::try_into_vec)
+/// answer an error instead.
 ///
 /// # Examples
 ///
@@ -72,8 +74,11 @@ pub enum AllocationProperty {
 pub enum SplitError {
     /// The offset is past the bytes' length.
     InvalidOffset,
-    /// The memory can't be split.
+    /// An owned copy could not be allocated.
     Unsupported,
+    /// Lazy memory an owned split copies failed to materialize; [`Bytes::read`] of the bytes
+    /// handed back says why.
+    Unreadable,
 }
 
 /// Why [`Bytes::view`] failed.
@@ -85,33 +90,22 @@ pub enum ViewError {
     Unsupported,
 }
 
-/// How [`Bytes::split`] behaves when the memory can't be split in place.
+/// How [`Bytes::split`] splits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitPolicy {
-    /// Prefer zero-copy splits, allowing the allocation to be shared behind an
-    /// [`Arc`](alloc::sync::Arc) when it can't be split natively.
-    ///
-    /// Writing a resulting half then copies it. This is the best choice for read-only or
-    /// clone-heavy use cases, where the copy is never paid.
+    /// Copies nothing: memory that splits in place, a file's not read yet or shared bytes'
+    /// not written yet, does; any other is shared behind an [`Arc`](alloc::sync::Arc), and
+    /// a half copies only when it is written. For halves that are read.
     Shared,
-    /// Ensure both halves are independently owned, copying eagerly when a native split isn't
-    /// possible.
-    ///
-    /// This avoids a later copy on write when the halves will be written. Prefer it when you
-    /// split *in order to* write, so the copy is paid once, up front.
+    /// Each half in memory of its own: memory a `Vec<u8>` can take over keeps the left half
+    /// and copies the right one; any other, lazy memory included, is read and each half
+    /// copied at the bytes' alignment. For halves that are written, which then copy
+    /// nothing more.
     Owned,
 }
 
 impl Bytes {
-    /// The bytes before `offset` and from it, as `policy` says:
-    ///
-    /// - [`SplitPolicy::Shared`] splits memory that splits in place, a file's not read yet
-    ///   or shared bytes' not written yet, and otherwise shares the bytes behind an
-    ///   [`Arc`](alloc::sync::Arc): both halves read them without a copy until one is
-    ///   written.
-    /// - [`SplitPolicy::Owned`] hands memory a `Vec<u8>` can take over to one, which keeps
-    ///   the left half and copies the right half into memory of its own; otherwise it copies
-    ///   each half into memory of its own at the bytes' alignment.
+    /// The bytes before `offset` and from it, as `policy` says.
     ///
     /// # Errors
     ///
@@ -120,6 +114,8 @@ impl Bytes {
     /// - [`SplitError::InvalidOffset`] when `offset` is past [`len`](Self::len).
     /// - [`SplitError::Unsupported`] when an owned copy can't be allocated at the bytes'
     ///   alignment.
+    /// - [`SplitError::Unreadable`] when lazy memory an owned split copies fails to
+    ///   materialize.
     pub fn split(
         self,
         offset: usize,
@@ -167,7 +163,7 @@ impl Bytes {
         let provider =
             super::file::FileMemoryProvider::new(alloc::sync::Arc::new(source), size, offset);
         Self {
-            accessor: Accessor::whole(Box::new(provider)),
+            accessor: Accessor::from_whole_provider(Box::new(provider)),
         }
     }
 
@@ -185,7 +181,7 @@ impl Bytes {
     pub fn from_opened_file(file: &super::OpenedFile, size: u64, offset: u64) -> Self {
         let provider = super::file::FileMemoryProvider::new(file.source().clone(), size, offset);
         Self {
-            accessor: Accessor::whole(Box::new(provider)),
+            accessor: Accessor::from_whole_provider(Box::new(provider)),
         }
     }
 
@@ -196,7 +192,7 @@ impl Bytes {
     pub fn from_shared(bytes: bytes::Bytes, property: AllocationProperty) -> Self {
         let provider = super::shared_bytes::SharedBytesMemoryProvider::new(bytes, property);
         Self {
-            accessor: Accessor::whole(Box::new(provider)),
+            accessor: Accessor::from_whole_provider(Box::new(provider)),
         }
     }
 
@@ -289,18 +285,18 @@ impl Bytes {
             Layout::from_size_align(size_bytes, align).map_err(|_| AllocationError::OutOfMemory)?;
         let provider = AlignedMemoryProvider::zeroed(layout).ok_or(AllocationError::OutOfMemory)?;
         Ok(Self {
-            accessor: Accessor::whole(Box::new(provider)),
+            accessor: Accessor::from_whole_provider(Box::new(provider)),
         })
     }
 
-    /// `bytes`, copied into memory at [`MAX_ALIGN_BYTES`], so that a `Vec` of any element
-    /// type at that alignment can take them over. [`from_elems`](Self::from_elems) takes a
-    /// `Vec<u8>` over without the copy, at alignment 1.
+    /// `bytes`, copied into memory at 16 bytes, `u128`'s alignment, so that a `Vec` of any
+    /// element type at that alignment or less can take them over.
+    /// [`from_elems`](Self::from_elems) takes a `Vec<u8>` over without the copy, at
+    /// alignment 1.
     ///
     /// # Assumptions
     ///
-    /// - `bytes.len()` rounded up to a multiple of [`MAX_ALIGN_BYTES`] is at most
-    ///   `isize::MAX`.
+    /// - `bytes.len()` rounded up to a multiple of 16 is at most `isize::MAX`.
     ///
     /// # Panics
     ///
@@ -323,8 +319,8 @@ impl Bytes {
     }
 
     /// Appends `bytes`, growing the memory as
-    /// [`extend_from_byte_slice_aligned`](Self::extend_from_byte_slice_aligned) does at
-    /// [`MAX_ALIGN_BYTES`].
+    /// [`extend_from_byte_slice_aligned`](Self::extend_from_byte_slice_aligned) does at 16
+    /// bytes, `u128`'s alignment.
     ///
     /// # Panics
     ///
@@ -338,9 +334,11 @@ impl Bytes {
         self.accessor.facts().capacity_bytes
     }
 
-    /// The bytes as a `Vec` of `E`, taking their memory over without a copy, or the bytes
-    /// back when that can't be done: memory the global allocator gave out at `E`'s
-    /// alignment, of a whole number of `E`, whose bytes read as `E`.
+    /// The bytes as a `Vec` of `E`, taking their memory over, or the bytes back when that
+    /// can't be done: memory the global allocator gave out at `E`'s alignment, of a whole
+    /// number of `E`, whose bytes read as `E`. It copies nothing, except for shared
+    /// [`bytes::Bytes`](https://docs.rs/bytes) not written yet, which hand over a copy of
+    /// their buffer.
     pub fn try_into_vec<E: bytemuck::CheckedBitPattern + bytemuck::NoUninit>(
         self,
     ) -> Result<Vec<E>, Self> {
@@ -362,14 +360,14 @@ impl Bytes {
     ///
     /// # Assumptions
     ///
-    /// - `align` is a power of two at most [`MAX_ALIGN_BYTES`].
+    /// - `align` is a power of two.
     /// - Lazy memory materializes.
     /// - The extended length fits in a `usize`.
     ///
     /// # Panics
     ///
-    /// When `align` is not a power of two at most [`MAX_ALIGN_BYTES`], lazy memory fails
-    /// to materialize, or the extended length overflows a `usize`, which breaks the
+    /// When the memory has to grow at an `align` that is not a power of two, lazy memory
+    /// fails to materialize, or the extended length overflows a `usize`, which breaks the
     /// Assumptions above.
     pub fn extend_from_byte_slice_aligned(&mut self, bytes: &[u8], align: usize) {
         self.accessor.extend(bytes, align);
@@ -475,7 +473,7 @@ struct Accessor {
 
 impl Accessor {
     /// All of `provider`'s memory, initialized.
-    pub fn whole(provider: Box<dyn MemoryProvider>) -> Self {
+    pub fn from_whole_provider(provider: Box<dyn MemoryProvider>) -> Self {
         Self {
             len: provider.facts().capacity_bytes,
             provider,
@@ -561,7 +559,7 @@ impl Accessor {
 
     /// [`Bytes::into_shared`].
     pub fn into_shared(self) -> Bytes {
-        Self::shared(SharedWindow::of_all(self.into_bytes())).into_bytes()
+        Self::shared(SharedWindow::from_bytes(self.into_bytes())).into_bytes()
     }
 
     /// The same bytes, sharing the memory when the provider can, copied otherwise.
@@ -589,15 +587,10 @@ impl Accessor {
 
     /// [`Bytes::extend_from_byte_slice_aligned`].
     pub fn extend(&mut self, bytes: &[u8], align: usize) {
-        assert!(
-            align.is_power_of_two() && align <= MAX_ALIGN_BYTES,
-            "an extension's alignment should be a power of two at most MAX_ALIGN_BYTES"
-        );
         self.reserve(bytes.len(), align);
         let start = self.len;
         // SAFETY: only the initialized bytes of `bytes` are written.
-        let memory = unsafe { self.provider.provide_mut(AccessPolicy::allow_copy()) }
-            .expect("the bytes should be writable on the host");
+        let memory = unsafe { writable(self.provider.as_mut()) };
         memory[start..start + bytes.len()].write_copy_of_slice(bytes);
         self.len = start + bytes.len();
     }
@@ -718,7 +711,7 @@ impl Accessor {
     /// The bytes shared behind an [`Arc`](alloc::sync::Arc), as two windows split at
     /// `offset`.
     fn shared_halves_at(self, offset: usize) -> (Bytes, Bytes) {
-        let window = SharedWindow::of_all(self.into_bytes());
+        let window = SharedWindow::from_bytes(self.into_bytes());
         let left = window.window(0, offset);
         let right = window.window(offset, window.len_bytes);
         (
@@ -730,7 +723,9 @@ impl Accessor {
     /// Each half copied into memory of its own, at the bytes' alignment.
     fn copy_halves_at(self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
         let align = self.facts().align_bytes;
-        let data = self.read();
+        let Ok(data) = self.access(AccessPolicy::allow_copy()) else {
+            return Err((self.into_bytes(), SplitError::Unreadable));
+        };
         match (
             Self::copy_of(&data[..offset], align),
             Self::copy_of(&data[offset..], align),
@@ -768,8 +763,7 @@ impl Accessor {
         let mut provider = NativeMemoryProvider::with_capacity(capacity, align)
             .expect("a grown allocation's layout should be valid");
         // SAFETY: only the initialized bytes below `len` are written.
-        let memory = unsafe { provider.provide_mut(AccessPolicy::allow_copy()) }
-            .expect("native memory should be writable");
+        let memory = unsafe { writable(&mut provider) };
         memory[..self.len].write_copy_of_slice(self.read());
         self.provider = Box::new(provider);
     }
@@ -793,6 +787,17 @@ impl core::fmt::Debug for Accessor {
     }
 }
 
+/// The whole memory of `provider`, for writing, copied first if it has to be.
+///
+/// # Safety
+///
+/// The caller writes only initialized bytes into the memory.
+unsafe fn writable(provider: &mut dyn MemoryProvider) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: the caller writes only initialized bytes.
+    unsafe { provider.provide_mut(AccessPolicy::allow_copy()) }
+        .expect("the bytes should be writable on the host")
+}
+
 /// How many bytes `Debug` lists before it elides the rest.
 const PREVIEW_COUNT: usize = 3;
 
@@ -806,6 +811,7 @@ fn halves_of(mut vec: Vec<u8>, offset: usize) -> (Bytes, Bytes) {
 // The type is no-std; its tests need std (test_log, std collections).
 #[cfg(all(test, feature = "std"))]
 mod tests {
+    use super::super::unreadable::UnreadableMemoryProvider;
     use super::{AllocationError, Bytes, SplitError, SplitPolicy, ViewError};
     use alloc::{vec, vec::Vec};
 
@@ -957,7 +963,7 @@ mod tests {
     }
 
     #[test_log::test]
-    #[should_panic(expected = "a power of two")]
+    #[should_panic(expected = "layout should be valid")]
     fn an_extension_off_a_power_of_two_panics() {
         Bytes::from_elems::<u8>(vec![]).extend_from_byte_slice_aligned(&[1], 3);
     }
@@ -993,14 +999,11 @@ mod tests {
         assert!(matches!(refused, (_, SplitError::InvalidOffset)));
     }
 
-    /// Native memory at an element alignment above one can't be handed over to a
-    /// `Vec<u8>`, so a shared split shares it.
+    /// Lazy memory an owned split copies and that fails to read is an error, not a panic.
     #[test_log::test]
-    fn native_memory_aligned_above_one_splits_shared() {
-        let bytes = Bytes::from_elems(vec![0u32, 1, 2, 3]);
-        let (left, right) = bytes.split(8, SplitPolicy::Shared).unwrap();
-        assert_eq!(&left[..], &[0, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(&right[..], &[2, 0, 0, 0, 3, 0, 0, 0]);
+    fn an_owned_split_of_unreadable_bytes_hands_them_back() {
+        let split = UnreadableMemoryProvider::bytes().split(2, SplitPolicy::Owned);
+        assert!(matches!(split, Err((_, SplitError::Unreadable))));
     }
 
     /// An owned split copies, so each half is written in place.

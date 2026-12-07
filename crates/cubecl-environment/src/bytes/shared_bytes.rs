@@ -4,7 +4,7 @@
 
 use super::{
     AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider, SplitError,
-    as_uninit, copier::Copier, native::MAX_ALIGN_BYTES,
+    as_uninit, copier::Copier, native::MAX_ALIGN_BYTES, shared::offset_align,
 };
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
@@ -15,17 +15,29 @@ use core::ptr::NonNull;
 pub struct SharedBytesMemoryProvider {
     /// The buffer read, until a write copies it.
     bytes: bytes::Bytes,
-    /// What the buffer's memory is, as its maker says.
-    property: AllocationProperty,
+    /// What the buffer is, fixed for its life: its property, as its maker says.
+    buffer_facts: MemoryFacts,
     copier: Copier,
 }
 
 impl SharedBytesMemoryProvider {
     /// The memory of `bytes`, which is `property`.
     pub fn new(bytes: bytes::Bytes, property: AllocationProperty) -> Self {
+        let buffer_facts = MemoryFacts {
+            align_bytes: offset_align(MAX_ALIGN_BYTES, bytes.as_ptr().addr()),
+            capacity_bytes: bytes.len(),
+            property,
+            may_alias_mutable_storage: false,
+            // A detach copies the bytes into an allocation at `MAX_ALIGN_BYTES`, which they
+            // fill exactly only when they are a multiple of it.
+            detach_align_bytes: bytes
+                .len()
+                .is_multiple_of(MAX_ALIGN_BYTES)
+                .then_some(MAX_ALIGN_BYTES),
+        };
         Self {
             bytes,
-            property,
+            buffer_facts,
             copier: Copier::new(),
         }
     }
@@ -36,22 +48,10 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         match self.copier.copied() {
             // The private copy is what the bytes are now, and what a detach hands over.
             Some(copy) => MemoryFacts {
-                property: self.property,
+                property: self.buffer_facts.property,
                 ..copy.facts()
             },
-            None => MemoryFacts {
-                align_bytes: address_align(self.bytes.as_ptr()),
-                capacity_bytes: self.bytes.len(),
-                property: self.property,
-                may_alias_mutable_storage: false,
-                // A detach copies the bytes into an allocation at `MAX_ALIGN_BYTES`, which
-                // they fill exactly only when they are a multiple of it.
-                detach_align_bytes: self
-                    .bytes
-                    .len()
-                    .is_multiple_of(MAX_ALIGN_BYTES)
-                    .then_some(MAX_ALIGN_BYTES),
-            },
+            None => self.buffer_facts,
         }
     }
 
@@ -79,8 +79,8 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         if self.copier.copied().is_some() {
             return Err(SplitError::Unsupported);
         }
-        let left = Self::new(self.bytes.slice(..offset), self.property);
-        let right = Self::new(self.bytes.slice(offset..), self.property);
+        let left = Self::new(self.bytes.slice(..offset), self.buffer_facts.property);
+        let right = Self::new(self.bytes.slice(offset..), self.buffer_facts.property);
         Ok((Box::new(left), Box::new(right)))
     }
 
@@ -91,7 +91,7 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         }
         Some(Box::new(Self::new(
             self.bytes.slice(start..end),
-            self.property,
+            self.buffer_facts.property,
         )))
     }
 
@@ -100,15 +100,10 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         if self.copier.copied().is_some() {
             return None;
         }
-        Some(Box::new(Self::new(self.bytes.clone(), self.property)))
-    }
-
-    unsafe fn copy_into(&self, buf: &mut [u8]) {
-        let Some(copy) = self.copier.copied() else {
-            return buf.copy_from_slice(&self.bytes[..buf.len()]);
-        };
-        // SAFETY: the caller's `buf` is no longer than the bytes, all of them initialized.
-        unsafe { copy.copy_into(buf) }
+        Some(Box::new(Self::new(
+            self.bytes.clone(),
+            self.buffer_facts.property,
+        )))
     }
 
     // The copy is the global allocator's, at `MAX_ALIGN_BYTES`, as `facts` reports, and
@@ -120,13 +115,6 @@ impl MemoryProvider for SharedBytesMemoryProvider {
             .ok()?
             .try_detach()
     }
-}
-
-/// The alignment of the byte at `address`, up to [`MAX_ALIGN_BYTES`].
-fn address_align(address: *const u8) -> usize {
-    1 << (address as usize)
-        .trailing_zeros()
-        .min(MAX_ALIGN_BYTES.trailing_zeros())
 }
 
 // The type is no-std; its tests need std (test_log, std collections).
@@ -237,13 +225,6 @@ mod tests {
             (provider.facts().detach_align_bytes, provider.try_detach()),
             (None, None)
         );
-    }
-
-    /// Four bytes fill no allocation at `MAX_ALIGN_BYTES` exactly.
-    #[test_log::test]
-    fn bytes_of_no_multiple_of_max_align_never_turn_into_a_vec() {
-        let bytes = shared(&[1, 2, 3, 4], AllocationProperty::Other);
-        assert!(bytes.try_into_vec::<u8>().is_err());
     }
 
     #[test_log::test]

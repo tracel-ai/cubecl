@@ -68,12 +68,24 @@ impl HeapMemory {
     /// Grows the memory to `min.size()` bytes rounded up to its alignment, at `min`'s
     /// alignment or its own, whichever is larger, keeping its bytes.
     ///
+    /// # Assumptions
+    ///
+    /// - `min.size()` is above the memory's size, which the reallocation relies on.
+    ///
     /// # Guarantees
     ///
-    /// - [`layout`](Self::layout)'s alignment may stay the smaller one when a reallocation
-    ///   happened to land aligned to the larger: the memory then is, but is freed at the
-    ///   alignment it was allocated at.
+    /// - The first byte lies at the larger of the two alignments, and
+    ///   [`layout`](Self::layout) answers the alignment the memory is freed at, which is
+    ///   the smaller one when a reallocation happened to land aligned to the larger.
+    ///
+    /// # Panics
+    ///
+    /// When `min.size()` is not above the memory's size, which breaks the Assumption above.
     pub fn grow(&mut self, min: Layout) {
+        assert!(
+            min.size() > self.memory.len(),
+            "grown memory should be larger than it was"
+        );
         grow(self, min);
     }
 

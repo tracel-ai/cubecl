@@ -8,7 +8,7 @@ pub struct Row<'r>(&'r ::turso::Row);
 
 impl<'r> Row<'r> {
     /// The engine's row, wrapped.
-    pub fn new(row: &'r ::turso::Row) -> Self {
+    pub fn from_engine(row: &'r ::turso::Row) -> Self {
         Self(row)
     }
 

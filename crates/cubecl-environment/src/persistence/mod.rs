@@ -1,7 +1,7 @@
 //! Key-value persistence.
 //!
 //! A [`Store`] is a typed in-memory map that syncs its content to an optional
-//! [`EntryKeeper`]: an embedded SQL database (feature `persistence`) on a file
+//! keeper: an embedded SQL database (feature `persistence`) on a file
 //! system natively and on OPFS in the browser, this process's memory, or nothing
 //! at all. [`CacheOption`] decides whether the whole namespace is ingested at
 //! open or entries are faulted in one key at a time.
@@ -24,7 +24,7 @@ mod store;
 mod store_options;
 
 pub use entry::{InsertSummary, Insertion, NamespaceSummary, Origin};
-pub use entry_keeper::EntryKeeper;
+pub(crate) use entry_keeper::EntryKeeper;
 pub use namespace::Namespace;
 pub use namespace_root::{ArtifactRoot, NamespaceContent, NamespaceRoot};
 pub use store::{Store, StoreError, StoreKey, StoreValue};

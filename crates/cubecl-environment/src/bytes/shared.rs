@@ -25,7 +25,7 @@ pub struct SharedWindow {
 
 impl SharedWindow {
     /// The whole of `bytes`, shared.
-    pub fn of_all(bytes: Bytes) -> Self {
+    pub fn from_bytes(bytes: Bytes) -> Self {
         Self {
             len_bytes: bytes.len(),
             inner: Arc::new(bytes),
@@ -140,22 +140,10 @@ impl MemoryProvider for SharedMemoryProvider {
         }
         Some(Box::new(Self::new(self.window.clone())))
     }
-
-    unsafe fn copy_into(&self, buf: &mut [u8]) {
-        let Some(copy) = self.copier.copied() else {
-            let shared = self
-                .window
-                .read(AccessPolicy::default())
-                .expect("the shared bytes should be readable on the host");
-            return buf.copy_from_slice(&shared[..buf.len()]);
-        };
-        // SAFETY: the caller's `buf` is no longer than the bytes, all of them initialized.
-        unsafe { copy.copy_into(buf) }
-    }
 }
 
 /// The alignment of the byte `offset` bytes past one aligned to `align`.
-fn offset_align(align: usize, offset: usize) -> usize {
+pub fn offset_align(align: usize, offset: usize) -> usize {
     match offset {
         0 => align,
         _ => align.min(1 << offset.trailing_zeros()),
@@ -166,53 +154,13 @@ fn offset_align(align: usize, offset: usize) -> usize {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::super::{
-        AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider, Reader,
-        SplitPolicy, ViewError, Writer,
+        AccessError, Bytes, Reader, SplitPolicy, ViewError, Writer,
+        unreadable::UnreadableMemoryProvider,
     };
-    use alloc::{boxed::Box, string::ToString, vec};
-    use core::mem::MaybeUninit;
-
-    /// Lazy memory that never materializes.
-    struct Unreadable;
-
-    impl MemoryProvider for Unreadable {
-        fn facts(&self) -> MemoryFacts {
-            MemoryFacts {
-                align_bytes: 1,
-                capacity_bytes: 4,
-                property: AllocationProperty::Device,
-                may_alias_mutable_storage: false,
-                detach_align_bytes: None,
-            }
-        }
-
-        fn provide(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
-            match policy.copy_allowed() {
-                true => Err(AccessError::Read("unreadable".to_string())),
-                false => Err(AccessError::WouldCopy),
-            }
-        }
-
-        unsafe fn provide_mut(
-            &mut self,
-            policy: AccessPolicy,
-        ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
-            match policy.copy_allowed() {
-                true => Err(AccessError::Read("unreadable".to_string())),
-                false => Err(AccessError::WouldCopy),
-            }
-        }
-    }
+    use alloc::vec;
 
     fn unreadable() -> Bytes {
-        // SAFETY: the four bytes are never read, and the provider never hands memory over.
-        unsafe { Bytes::from_provider(Box::new(Unreadable), 4) }.into_shared()
-    }
-
-    #[test_log::test]
-    fn shared_bytes_read_as_they_were() {
-        let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
-        assert_eq!(&shared[..], &[1, 2, 3, 4]);
+        UnreadableMemoryProvider::bytes().into_shared()
     }
 
     #[test_log::test]

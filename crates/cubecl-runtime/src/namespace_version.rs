@@ -126,7 +126,6 @@ mod tests {
     #[serial_test::serial]
     fn dropping_earlier_layouts_leaves_every_other_namespace_in_the_store() {
         use crate::config::RuntimeConfig;
-        use cubecl_environment::bytes::Bytes;
         use cubecl_environment::persistence;
 
         let root = tempfile::tempdir().unwrap();
@@ -141,12 +140,10 @@ mod tests {
             "purge-test/0.10.0/cuda_dev0/matmul".to_string(),
             "kernels/0.11.0/ptx_sm89".to_string(),
         ];
+        let database = persistence::Database::open_active()
+            .expect("the active environment's database should open");
         for namespace in stale.iter().chain(&kept) {
-            Namespace::from(namespace.as_str()).open_keeper().keep(
-                b"key",
-                Bytes::from_bytes_vec(vec![1]),
-                persistence::Origin::Local,
-            );
+            database.insert(namespace, b"key", &[1], persistence::Origin::Local);
         }
 
         NamespaceVersion::new("purge-test", "layout-v", 2).drop_earlier();

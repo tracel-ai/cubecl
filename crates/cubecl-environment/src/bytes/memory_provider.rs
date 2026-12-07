@@ -16,7 +16,6 @@ use core::{any::Any, mem::MaybeUninit, ptr::NonNull};
 /// - [`provide`](Self::provide) and [`provide_mut`](Self::provide_mut) serve the whole
 ///   allocation, [`MemoryFacts::capacity_bytes`] long, and copy only where the policy
 ///   allows.
-/// - A provider serves every thread that holds the bytes, which is why it is `Send + Sync`.
 pub trait MemoryProvider: Any + Send + Sync {
     /// What the memory is as it stands, which materializing lazy memory, copying shared
     /// memory on write, [`grow`](Self::grow) and [`try_detach`](Self::try_detach) may
@@ -53,6 +52,10 @@ pub trait MemoryProvider: Any + Send + Sync {
     /// # Assumptions
     ///
     /// - `offset` is at most [`MemoryFacts::capacity_bytes`].
+    ///
+    /// # Guarantees
+    ///
+    /// - On error, the provider and its memory are as they were.
     ///
     /// # Errors
     ///
@@ -108,11 +111,20 @@ pub trait MemoryProvider: Any + Send + Sync {
     /// Grows the allocation to `size` bytes at least, its first byte aligned to `align` at
     /// least, keeping its bytes.
     ///
+    /// # Assumptions
+    ///
+    /// - `size` is above [`MemoryFacts::capacity_bytes`].
+    /// - `align` is a power of two.
+    ///
     /// # Errors
     ///
     /// - [`AllocationError::UnsupportedOperation`] when the memory can't grow, which a
     ///   provider answers by default.
     /// - [`AllocationError::OutOfMemory`] when the host can't allocate the grown memory.
+    ///
+    /// # Panics
+    ///
+    /// An implementation may panic when an Assumption above is broken.
     fn grow(&mut self, _size: usize, _align: usize) -> Result<(), AllocationError> {
         Err(AllocationError::UnsupportedOperation)
     }

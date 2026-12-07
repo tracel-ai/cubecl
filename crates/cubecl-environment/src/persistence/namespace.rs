@@ -15,7 +15,7 @@ use super::EntryKeeper;
 /// addressing a namespace another build wrote, or one of their own naming.
 ///
 /// It also reaches the active environment's entries by namespace, beneath any
-/// [`Store`](super::Store): listing them, deleting a range of them, writing them raw.
+/// [`Store`](super::Store): deleting a range of them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Namespace {
     full: String,
@@ -47,17 +47,19 @@ impl Namespace {
         &self.full
     }
 
-    /// The keeper of this namespace's entries in the active environment: its database's,
-    /// or, when that can't be opened, memory scoped to the environment, which is logged.
-    pub fn open_keeper(&self) -> Box<dyn EntryKeeper> {
-        super::active::open(self)
-    }
-
     /// Deletes every namespace in `namespaces`, compared as bytes, that the active
     /// environment holds, durably and in the memory a database that failed to open falls
     /// back to.
     pub fn purge_range(namespaces: Range<&str>) {
         super::active::purge_range(namespaces);
+    }
+}
+
+impl Namespace {
+    /// The keeper of this namespace's entries in the active environment: its database's,
+    /// or, when that can't be opened, memory scoped to the environment, which is logged.
+    pub(crate) fn open_keeper(&self) -> Box<dyn EntryKeeper> {
+        super::active::open(self)
     }
 }
 
@@ -88,14 +90,18 @@ mod tests {
     #[test]
     fn constructors_inject_the_version() {
         let version = env!("CARGO_PKG_VERSION");
-
-        assert_eq!(
-            Namespace::new("/device0/matmul/").as_str(),
-            alloc::format!("cubecl/{version}/device0/matmul")
-        );
         assert_eq!(
             Namespace::scoped("autotune", "cuda-0/matmul").as_str(),
             alloc::format!("autotune/{version}/cuda-0/matmul")
+        );
+    }
+
+    #[test]
+    fn the_path_is_trimmed_of_slashes_under_the_default_name() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            Namespace::new("/device0/matmul/").as_str(),
+            alloc::format!("cubecl/{version}/device0/matmul")
         );
     }
 

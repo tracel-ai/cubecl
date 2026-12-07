@@ -229,9 +229,9 @@ impl Database {
         self.runner.get(namespace, key)
     }
 
-    /// Stores `value` under `key` in `namespace`, under the rules of
-    /// [`EntryKeeper::keep`](super::EntryKeeper::keep): a local value replaces an imported
-    /// one and nothing else overwrites.
+    /// Stores `value` under `key` in `namespace` unless a value is stored there already, in
+    /// one step for every connection: a local value replaces an imported one, and nothing
+    /// else overwrites.
     pub fn insert(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
         self.runner.insert(namespace, key, value, origin)
     }
@@ -268,7 +268,7 @@ impl Database {
     /// [`Origin::Imported`], or with nothing without one.
     ///
     /// The entries of `source` are copied into a table beside the entries in
-    /// batches of at most [`COPY_BATCH_BYTES`], each its own write, and that
+    /// batches of at most 16 MiB, each its own write, and that
     /// table then takes the entries' place in one small write, so the log
     /// never holds more than a batch, where a whole environment copied in one
     /// write would grow it by about twice the environment's size. The file
@@ -308,8 +308,7 @@ impl Database {
         self.scan_with_origin(namespace, &mut |key, value, _| visit(key, value));
     }
 
-    /// Deletes every entry of `namespace`; a delete that fails is logged, not reported,
-    /// as [`EntryKeeper::purge`](super::EntryKeeper::purge) does.
+    /// Deletes every entry of `namespace`; a delete that fails is logged, not reported.
     pub fn purge_namespace(&self, namespace: &str) {
         let _ = self.runner.run("purge", namespace, |connection| {
             purge_namespace_on(connection, namespace)
@@ -522,7 +521,7 @@ impl Runner {
     fn purge_range(&self, namespaces: Range<&str>) {
         let _ = self.run(
             "purge the namespaces from",
-            namespaces.start,
+            &format!("{}..{}", namespaces.start, namespaces.end),
             |connection| purge_range_on(connection, namespaces.clone()),
         );
     }
@@ -644,7 +643,7 @@ fn copy_in_batches(
     connection.execute(CREATE_INCOMING, &[])?;
     let copied = copy_into_incoming(connection, source).and_then(|()| swap_incoming(connection));
     if copied.is_err() {
-        let _ = connection.execute(DROP_INCOMING, &[]);
+        connection.execute(DROP_INCOMING, &[]).ok();
     }
     copied
 }
@@ -858,7 +857,7 @@ pub fn database() -> DatabaseResult {
 
     #[cfg(native_cache)]
     {
-        crate::future::block_on(shared_database(&location))
+        crate::future::block_on(database_at_location(&location))
     }
 
     #[cfg(browser_cache)]
@@ -877,7 +876,7 @@ pub fn database() -> DatabaseResult {
 ///
 /// When the database can't be opened.
 pub async fn open_ahead() -> Result<(), String> {
-    shared_database(&location()?).await.map(drop)
+    database_at_location(&location()?).await.map(drop)
 }
 
 /// The database at `location`, shared by every caller: opened here when no other opener is
@@ -885,14 +884,14 @@ pub async fn open_ahead() -> Result<(), String> {
 ///
 /// The location is registered and its opener made in the same poll, so no cancellation
 /// leaves the registry claiming an opener that does not exist.
-async fn shared_database(location: &str) -> DatabaseResult {
+async fn database_at_location(location: &str) -> DatabaseResult {
     match register_location(location) {
         Registration::Ready(database) => Ok(database),
         Registration::Waiting(receiver) => receiver
             .recv()
             .await
             .map_err(|error| format!("database initialization was cancelled: {error}"))?,
-        Registration::Opening => Opener::new(location).open().await,
+        Registration::Opening => Opener::at_location(location).open().await,
     }
 }
 
@@ -919,7 +918,7 @@ struct Opener<'a> {
 
 impl<'a> Opener<'a> {
     /// The opener of the database at `location`, which this caller registered as opening.
-    pub fn new(location: &'a str) -> Self {
+    pub fn at_location(location: &'a str) -> Self {
         Self {
             location,
             result: Err("database initialization was cancelled".to_string()),
@@ -978,7 +977,7 @@ impl Drop for Opener<'_> {
     }
 }
 
-/// Where one location stands for a caller of [`shared_database`].
+/// Where one location stands for a caller of [`database_at_location`].
 enum Registration {
     /// Open.
     Ready(Arc<sql::Database>),
@@ -1045,11 +1044,11 @@ async fn open_read_only_at(location: &str) -> Result<sql::Database, String> {
         .map_err(error)?;
     let connection = connect(&database).map_err(error)?;
 
-    let expected = SCHEMA_VERSION.to_string();
-    match meta_get(&connection, SCHEMA_VERSION_KEY).map_err(error)? {
-        Some(found) if found == expected => Ok(database),
-        found => Err(format!(
-            "read-only database at {location} has schema {found:?}, expected {expected}"
+    let found = schema_of(&connection).map_err(error)?;
+    match is_current_schema(found.as_deref()) {
+        true => Ok(database),
+        false => Err(format!(
+            "read-only database at {location} has schema {found:?}, expected {SCHEMA_VERSION}"
         )),
     }
 }
@@ -1139,15 +1138,23 @@ pub fn migrate(database: &sql::Database) -> Result<(), SqlError> {
 
     let transaction = Transaction::new(&connection, write_transaction())?;
 
-    let expected = SCHEMA_VERSION.to_string();
-    let found = meta_get(&transaction, SCHEMA_VERSION_KEY)?;
-
-    if found.as_deref() != Some(expected.as_str()) {
-        rebuild(&transaction, found.as_deref(), &expected)?;
+    let found = schema_of(&transaction)?;
+    if !is_current_schema(found.as_deref()) {
+        rebuild(&transaction, found.as_deref(), &SCHEMA_VERSION.to_string())?;
     }
 
     transaction.execute(CREATE_ENTRIES, &[])?;
     transaction.commit()
+}
+
+/// The schema version the file behind `connection` records, `None` when it records none.
+fn schema_of(connection: &sql::Connection) -> Result<Option<String>, SqlError> {
+    meta_get(connection, SCHEMA_VERSION_KEY)
+}
+
+/// Whether `found` is this build's schema version.
+fn is_current_schema(found: Option<&str>) -> bool {
+    found.is_some_and(|found| found == SCHEMA_VERSION.to_string())
 }
 
 /// Drops the entries table of the schema `found`, if any, and records `expected`.
@@ -1383,6 +1390,12 @@ mod tests {
     fn a_damaged_file_is_explained_as_one_to_move_aside() {
         let explained = explain(&SqlError::Corrupt("malformed".to_string()), LOCATION);
         assert!(explained.contains("not a readable database"), "{explained}");
+    }
+
+    #[test]
+    fn a_held_lock_is_explained_with_the_wait_and_the_way_out() {
+        let explained = explain(&SqlError::Busy("database is locked".to_string()), LOCATION);
+        assert!(explained.contains("busy timeout"), "{explained}");
     }
 
     #[test]

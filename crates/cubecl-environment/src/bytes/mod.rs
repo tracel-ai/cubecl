@@ -19,6 +19,8 @@ mod reader;
 mod shared;
 #[cfg(feature = "shared-bytes")]
 mod shared_bytes;
+#[cfg(all(test, feature = "std"))]
+mod unreadable;
 mod writer;
 
 pub use access_policy::{AccessError, AccessPolicy};

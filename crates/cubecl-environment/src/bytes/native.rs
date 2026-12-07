@@ -46,15 +46,15 @@ impl NativeMemoryProvider {
     ///
     /// # Assumptions
     ///
-    /// - `align` is a power of two at most [`MAX_ALIGN_BYTES`].
+    /// - `align` is not zero.
     ///
     /// # Errors
     ///
-    /// When the rounded size is too large for a layout.
+    /// When `align` is not a power of two, or the rounded size is too large for a layout.
     ///
     /// # Panics
     ///
-    /// When `align` is above [`MAX_ALIGN_BYTES`], which breaks the Assumption above.
+    /// When `align` is zero, which breaks the Assumption above.
     pub fn with_data(data: &[u8], align: usize) -> Result<Self, LayoutError> {
         let mut provider = Self::with_capacity(data.len().next_multiple_of(align), align)?;
         provider.memory.memory_mut()[..data.len()].write_copy_of_slice(data);
@@ -63,28 +63,10 @@ impl NativeMemoryProvider {
 
     /// `capacity` bytes, none of them initialized, the first aligned to `align`.
     ///
-    /// # Assumptions
-    ///
-    /// - `align` is a power of two at most [`MAX_ALIGN_BYTES`], and `capacity` a multiple of
-    ///   it.
-    ///
     /// # Errors
     ///
-    /// When `capacity` is too large for a layout at `align`.
-    ///
-    /// # Panics
-    ///
-    /// When `align` is above [`MAX_ALIGN_BYTES`] or `capacity` not a multiple of it, which
-    /// breaks the Assumption above.
+    /// When `capacity` at `align` is not a valid layout.
     pub fn with_capacity(capacity: usize, align: usize) -> Result<Self, LayoutError> {
-        assert!(
-            align <= MAX_ALIGN_BYTES,
-            "a native allocation's alignment should be at most MAX_ALIGN_BYTES"
-        );
-        assert!(
-            capacity.is_multiple_of(align),
-            "a native allocation's capacity should be a multiple of its alignment"
-        );
         let layout = Layout::from_size_align(capacity, align)?;
         Ok(Self {
             memory: HeapMemory::uninit(layout),
@@ -117,14 +99,6 @@ impl MemoryProvider for NativeMemoryProvider {
     }
 
     fn grow(&mut self, size: usize, align: usize) -> Result<(), AllocationError> {
-        assert!(
-            align <= MAX_ALIGN_BYTES,
-            "a native allocation's alignment should be at most MAX_ALIGN_BYTES"
-        );
-        assert!(
-            size > self.memory.layout().size(),
-            "a grown allocation should be larger than it was"
-        );
         let min = Layout::from_size_align(size, align).map_err(|_| AllocationError::OutOfMemory)?;
         self.memory.grow(min);
         Ok(())

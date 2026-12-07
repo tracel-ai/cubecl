@@ -52,6 +52,15 @@ pub trait EntryKeeper: Send + core::fmt::Debug {
     ///
     /// A keeper that can commit a batch as a whole does; the default keeps one entry at a
     /// time.
+    ///
+    /// # Assumptions
+    ///
+    /// - `entries` makes no call on this keeper, which may be busy until they are all kept.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every entry is counted once: stored only when it is kept, and failed when the
+    ///   keeper refused it, or when a refusal stopped or undid the batch it was in.
     fn keep_many(
         &self,
         entries: &mut dyn Iterator<Item = (Bytes, Bytes)>,
@@ -66,7 +75,8 @@ pub trait EntryKeeper: Send + core::fmt::Debug {
     ///
     /// # Assumptions
     ///
-    /// - `visit` makes no call on this keeper, which may hold its lock while `visit` runs.
+    /// - `visit` makes no call on any keeper of this namespace, nor on any store over one:
+    ///   every memory keeper of a namespace shares one lock, which the visit holds.
     ///
     /// # Guarantees
     ///

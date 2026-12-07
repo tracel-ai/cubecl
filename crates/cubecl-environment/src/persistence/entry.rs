@@ -13,7 +13,7 @@ pub enum Origin {
     Imported,
 }
 
-/// What an [`EntryKeeper::keep`](super::EntryKeeper::keep) did.
+/// What keeping an entry did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Insertion {
     /// The keeper now holds the value that was passed in.
@@ -28,7 +28,7 @@ pub enum Insertion {
     Failed(String),
 }
 
-/// What a [`keep_many`](super::EntryKeeper::keep_many) did, counted per outcome.
+/// What keeping a batch of entries did, counted per outcome.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct InsertSummary {
     /// Entries written.
@@ -132,10 +132,20 @@ mod tests {
 
     #[test]
     fn summaries_add_up_per_outcome() {
-        let summary: InsertSummary = [Insertion::Stored, Insertion::Stored]
-            .iter()
-            .map(InsertSummary::from_insertion)
-            .sum();
-        assert_eq!(summary.stored_count, 2);
+        let outcomes = [
+            Insertion::Stored,
+            Insertion::Conflict(Bytes::from_elems(vec![1u8])),
+            Insertion::Failed("refused".to_string()),
+            Insertion::Stored,
+        ];
+        let summary: InsertSummary = outcomes.iter().map(InsertSummary::from_insertion).sum();
+        assert_eq!(
+            summary,
+            InsertSummary {
+                stored_count: 2,
+                conflict_count: 1,
+                failed_count: 1,
+            }
+        );
     }
 }

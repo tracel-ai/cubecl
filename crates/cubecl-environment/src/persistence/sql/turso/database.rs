@@ -38,11 +38,16 @@ impl Database {
     ///
     /// The engine refused the connection.
     pub fn connect(&self) -> Result<Connection, SqlError> {
-        self.0
-            .connect()
-            .map(Connection::new)
-            .map_err(SqlError::from)
+        connect_to(&self.0)
     }
+}
+
+/// [`Database::connect`].
+fn connect_to(database: &::turso::Database) -> Result<Connection, SqlError> {
+    database
+        .connect()
+        .map(Connection::from_engine)
+        .map_err(SqlError::from)
 }
 
 impl From<::turso::Error> for SqlError {

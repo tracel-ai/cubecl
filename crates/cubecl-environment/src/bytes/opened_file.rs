@@ -46,7 +46,7 @@ impl OpenedFile {
     pub fn new(file: File, path: impl Into<PathBuf>) -> Self {
         let source = FileSource::Opened {
             path: path.into(),
-            file: HeldFile::new(file),
+            file: HeldFile::from_file(file),
         };
         Self {
             source: Arc::new(source),

@@ -16,8 +16,10 @@ pub struct CpuMemoryProvider {
     private: Option<Bytes>,
 }
 
-// SAFETY: `&self` only reads the pool's bytes, which the binding keeps alive
-// whichever thread reads them, or the private copy.
+// SAFETY: `&self` lends the pool's bytes, which the binding keeps alive whichever thread
+// reads them, or the private copy. Before the copy those bytes alias pool memory a later
+// kernel may write, which `may_alias_mutable_storage` reports: a reader synchronizes with
+// the stream before reading them, as it would on one thread.
 unsafe impl Sync for CpuMemoryProvider {}
 
 impl MemoryProvider for CpuMemoryProvider {

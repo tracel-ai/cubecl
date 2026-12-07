@@ -19,7 +19,7 @@ pub struct HeldFile {
 
 impl HeldFile {
     /// Hold `file` to read it at positions.
-    pub fn new(file: File) -> Self {
+    pub fn from_file(file: File) -> Self {
         Self {
             #[cfg(any(unix, windows))]
             file,
