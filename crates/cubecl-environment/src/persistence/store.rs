@@ -124,8 +124,7 @@ impl<T: Serialize + DeserializeOwned + PartialEq + Eq + Clone> StoreValue for T 
 /// # Guarantees
 ///
 /// - A stored value never changes: there is no update, and reinserting a key with a
-///   different value is an error. The one exception is an imported entry, which a locally
-///   computed value replaces.
+///   different value is an error, except as [`insert`](Store::insert) says.
 /// - Mutating a value through [`get_mut`](Store::get_mut) changes only the in-memory
 ///   copy, never the keeper.
 /// - A store opened on the active environment follows it, not the keeper it opened: once

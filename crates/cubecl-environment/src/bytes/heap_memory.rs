@@ -70,7 +70,7 @@ impl HeapMemory {
     ///
     /// # Assumptions
     ///
-    /// - `min.size()` is above the memory's size, which the reallocation relies on.
+    /// - `min.size()` is above the memory's size.
     ///
     /// # Guarantees
     ///

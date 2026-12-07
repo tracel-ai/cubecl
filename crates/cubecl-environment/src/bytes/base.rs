@@ -74,7 +74,8 @@ pub enum AllocationProperty {
 pub enum SplitError {
     /// The offset is past the bytes' length.
     InvalidOffset,
-    /// An owned copy could not be allocated.
+    /// The memory can't be split as asked: a provider can't split it without a copy, or an
+    /// owned copy could not be allocated.
     Unsupported,
     /// Lazy memory an owned split copies failed to materialize; [`Bytes::read`] of the bytes
     /// handed back says why.
@@ -289,8 +290,8 @@ impl Bytes {
         })
     }
 
-    /// `bytes`, copied into memory at 16 bytes, `u128`'s alignment, so that a `Vec` of any
-    /// element type at that alignment or less can take them over.
+    /// `bytes`, copied into memory at 16 bytes, `u128`'s alignment, which a `Vec` of an
+    /// element type at that alignment can take over.
     /// [`from_elems`](Self::from_elems) takes a `Vec<u8>` over without the copy, at
     /// alignment 1.
     ///
@@ -336,9 +337,10 @@ impl Bytes {
 
     /// The bytes as a `Vec` of `E`, taking their memory over, or the bytes back when that
     /// can't be done: memory the global allocator gave out at `E`'s alignment, of a whole
-    /// number of `E`, whose bytes read as `E`. It copies nothing, except for shared
-    /// [`bytes::Bytes`](https://docs.rs/bytes) not written yet, which hand over a copy of
-    /// their buffer.
+    /// number of `E`, whose bytes read as `E`. It reads lazy memory first, copying it in,
+    /// before it decides whether the memory can be handed over; shared
+    /// [`bytes::Bytes`](https://docs.rs/bytes) not written yet hand over a copy of their
+    /// buffer.
     pub fn try_into_vec<E: bytemuck::CheckedBitPattern + bytemuck::NoUninit>(
         self,
     ) -> Result<Vec<E>, Self> {
