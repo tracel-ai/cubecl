@@ -3,7 +3,7 @@ use crate::kernel::BufferIOAttr;
 use crate::storage::HostRange;
 use crate::{
     client::Client,
-    compiler::{CompilationError, SpillReport},
+    compiler::CompilationError,
     config::{CubeClRuntimeConfig, RuntimeConfig, compilation::BoundsCheckMode},
     execution::LaunchMode,
     id::GraphId,
@@ -484,15 +484,6 @@ impl LaunchError {
             Self::CompilationError(error) => error.is_refusal(),
             Self::TooManyResources(_) => true,
             _ => false,
-        }
-    }
-
-    /// What the compiler reported of the spills of a kernel refused for spilling registers,
-    /// where this refused one for that.
-    pub fn spill_report(&self) -> Option<SpillReport> {
-        match self {
-            Self::CompilationError(CompilationError::RegisterSpill { report, .. }) => Some(*report),
-            _ => None,
         }
     }
 

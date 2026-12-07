@@ -267,7 +267,7 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
 /// keep the claims they carried, and the race's next candidate writes them
 /// again. Claiming them would make every later candidate that reads one skip
 /// and report this refusal as its own. A measurement in flight and a recording
-/// window still hear of it, and it is logged, as no read will report it.
+/// window still hear of it.
 pub fn failed_writing<S: WriteScoped>(
     server: &mut S,
     stream: StreamId,
@@ -281,12 +281,10 @@ pub fn failed_writing<S: WriteScoped>(
 }
 
 /// Tell the measurement in flight on `stream` and its recording window of a
-/// race's launch `error` refused, and log it, leaving every buffer's claims as
-/// they were.
+/// race's launch `error` refused, leaving every buffer's claims as they were.
 fn refused_to_race<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerError) {
     if let Some(capture) = server.capturing(stream) {
         capture.fail(error.clone());
     }
-    server.write_streams().log_race_refusal(error);
     server.on_failure(stream, error);
 }

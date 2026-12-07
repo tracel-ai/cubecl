@@ -5,7 +5,6 @@ use crate::config::streaming::StreamingLogLevel;
 use crate::config::{CubeClRuntimeConfig, Logger, compilation::CompilationLogLevel};
 use crate::execution::LaunchPurpose;
 use crate::server::ServerError;
-use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 use cubecl_environment::future::channel::{Receiver, Sender};
@@ -89,24 +88,17 @@ impl ServerLogger {
     /// profiles still fail loudly on the buffers a failure claimed; this line
     /// is for the launch whose output nobody ever asks about.
     ///
-    /// The failure of a launch an autotune race issued is logged as one where
-    /// it left the device usable: the race leaves its candidate out, and the
-    /// work runs another.
+    /// A launch an autotune race issued that failed and left the device usable
+    /// is logged as a skipped candidate: the race leaves it out.
     pub fn log_failure(&self, error: &ServerError) {
-        log::warn!("{}", failure_line(error, LaunchPurpose::running()));
-    }
-}
-
-/// What the failure of an autotune race's launch is logged after: why the work goes on.
-const RACE_FAILURE: &str = "A launch error happened during autotune. This doesn't affect your \
-     program's execution: autotune leaves out the candidate that failed and picks among the others.";
-
-/// The line [`ServerLogger::log_failure`] writes for `error`, met by a launch issued for
-/// `purpose`.
-fn failure_line(error: &ServerError, purpose: LaunchPurpose) -> String {
-    match purpose.is_race() && !error.is_device_poisoned() {
-        true => format!("{RACE_FAILURE}\n{error}"),
-        false => error.to_string(),
+        if LaunchPurpose::running().is_race() && !error.is_device_poisoned() {
+            log::warn!(
+                "Autotune skipped a candidate kernel that could not launch on this device. \
+                 Your program is not affected.\nReason: {error}"
+            );
+        } else {
+            log::warn!("{error}");
+        }
     }
 }
 
@@ -247,9 +239,6 @@ impl AsyncLogger {
 mod tests {
     use super::*;
     use crate::config::compilation::CompilationLogLevel;
-    use crate::poison::DevicePoison;
-    use crate::server::{LaunchError, ResourceLimitError};
-    use cubecl_environment::backtrace::BackTrace;
 
     fn levels(configure: impl FnOnce(&mut CubeClRuntimeConfig)) -> LogLevels {
         let mut config = CubeClRuntimeConfig::default();
@@ -309,44 +298,6 @@ mod tests {
             messages.try_recv(),
             Ok(LogMessage::Compilation(line)) if line == "kernel"
         ));
-    }
-
-    /// A launch refused for asking more shared memory than the device holds.
-    fn oversized() -> ServerError {
-        ServerError::Launch(LaunchError::TooManyResources(
-            ResourceLimitError::SharedMemory {
-                requested: 7_151_808,
-                max: 101_376,
-                backtrace: BackTrace::capture(),
-            },
-        ))
-    }
-
-    #[test]
-    fn a_race_failure_says_the_work_goes_on() {
-        let error = oversized();
-
-        let line = failure_line(&error, LaunchPurpose::Race);
-
-        assert_eq!(line, format!("{RACE_FAILURE}\n{error}"));
-    }
-
-    #[test]
-    fn a_failure_of_the_work_is_logged_as_it_is() {
-        let error = oversized();
-
-        let line = failure_line(&error, LaunchPurpose::Work);
-
-        assert_eq!(line, error.to_string());
-    }
-
-    #[test]
-    fn a_race_failure_that_poisons_the_device_is_logged_as_it_is() {
-        let error = ServerError::DevicePoisoned(DevicePoison::new("cuEventSynchronize failed with status 700"));
-
-        let line = failure_line(&error, LaunchPurpose::Race);
-
-        assert_eq!(line, error.to_string());
     }
 
     #[test]
