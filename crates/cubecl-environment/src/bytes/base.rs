@@ -37,18 +37,14 @@ use core::{
 /// # Examples
 ///
 /// ```
-/// use cubecl_environment::bytes::{AllocationProperty, Bytes};
+/// use cubecl_environment::bytes::{Bytes, Reader};
 ///
-/// // Clones of shared bytes share their memory until one of them is written.
+/// // Clones and views of shared bytes share their memory until one of them is written.
 /// let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
 /// let mut clone = shared.clone();
 /// clone[0] = 9;
 /// assert_eq!((shared[0], clone[0]), (1, 9));
-///
-/// // Memory another library holds, a memory-mapped file for instance, is read in place.
-/// let mapped = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-/// let bytes = Bytes::from_shared(mapped, AllocationProperty::File);
-/// assert_eq!(bytes.property(), AllocationProperty::File);
+/// assert_eq!(shared.view(1, 3).unwrap().read(Reader::new().no_copy()).unwrap(), &[2, 3]);
 /// ```
 pub struct Bytes {
     accessor: Accessor,
