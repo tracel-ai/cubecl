@@ -858,7 +858,7 @@ impl TileTensorLaunch {
         position: Dimension,
         covering: bool,
     ) -> Result<TileSpec, Decline> {
-        let ValuesLaunch::Tensor { tensor, .. } = &self.values else {
+        let ValuesLaunch::Tensor { tensor, width } = &self.values else {
             return Err(Decline::PagingMovedByRuns);
         };
         let mut spec = TileSpec::clone(&self.spec);
@@ -870,7 +870,7 @@ impl TileTensorLaunch {
             spec.stored_tiles(),
         )?;
         if !covering {
-            check_paged_axes(&mut spec, &paging)?;
+            check_paged_axes(&mut spec, &paging, *width)?;
         }
         *spec.paging_mut() = Some(paging);
         spec.servable()?;
@@ -888,8 +888,6 @@ impl TileTensorLaunch {
     }
 }
 
-/// `spec` with the two dimensions `paging` resolves checked on every read, as its first checked
-/// edge reads or with [`Boundary::Zero`], their extents being the table's.
 /// The `[sequence, position]` keys of a table that reads a pool of pages: one keyed first by the
 /// coordinate `indexing` places, then by one more.
 fn pool_keys(indexing: &Indexing, keys: &[Dimension]) -> Option<(Dimension, Dimension)> {
@@ -902,17 +900,22 @@ fn pool_keys(indexing: &Indexing, keys: &[Dimension]) -> Option<(Dimension, Dime
     Some((first, position))
 }
 
-fn check_paged_axes(spec: &mut TileSpec, paging: &Paging) -> Result<(), Decline> {
-    let boundary = spec.boundary_modes().iter().flatten().next().copied();
-    if spec.boundary_modes().is_empty() {
-        *spec.boundary_modes_mut() = (0..spec.projection().coordinate_rank())
-            .map(|_| None)
-            .collect();
-    }
+/// `spec` with the two dimensions `paging` resolves checked on every read, as its first masking
+/// edge reads or with [`Boundary::Zero`], their extents being the table's.
+fn check_paged_axes(spec: &mut TileSpec, paging: &Paging, width: usize) -> Result<(), Decline> {
+    let boundary = spec
+        .boundary_modes()
+        .iter()
+        .flatten()
+        .find(|boundary| boundary.masks())
+        .copied()
+        .unwrap_or(Boundary::Zero);
     let (sequence_axis, position_axis) = paging.axes(spec.projection())?;
-    for axis in [sequence_axis, position_axis] {
-        spec.boundary_modes_mut()[axis] = Some(boundary.unwrap_or(Boundary::Zero));
-    }
+    let mut stated = vec![None; spec.projection().coordinate_rank()];
+    stated[sequence_axis] = Some(boundary);
+    stated[position_axis] = Some(boundary);
+    let merged = spec.edges().with_stated(&stated, width)?;
+    *spec.boundary_modes_mut() = merged.into();
     Ok(())
 }
 
@@ -1325,5 +1328,23 @@ mod tests {
         let mut builder = KernelBuilder::new(builder_settings());
         let arg = expanded_f32_buffer(&mut builder);
         arg.__expand_lines_method::<f32, Const<1>>(&builder.scope);
+    }
+
+    #[test]
+    fn check_paged_axes_ignores_clamp_and_declines_vectorized_innermost() {
+        const S: Dimension = Dimension(0);
+        const P: Dimension = Dimension(1);
+        let mut spec = TileSpec::direct(&[S, P]).with_modes(&[Some(Boundary::Clamp), None]);
+        let paging = Paging::of_pool(S, P, &[4, 8], spec.projection(), spec.stored_tiles())
+            .expect("pool paging should build");
+        assert_eq!(
+            check_paged_axes(&mut spec, &paging, 4),
+            Err(Decline::UncheckableVectorEdge)
+        );
+        check_paged_axes(&mut spec, &paging, 1).expect("scalar paged axes should be accepted");
+        assert_eq!(
+            spec.boundary_modes(),
+            &[Some(Boundary::Zero), Some(Boundary::Zero)]
+        );
     }
 }

@@ -55,11 +55,6 @@ impl<C: Int> Coords<C> {
 
 #[cube]
 impl<C: Int> Coords<C> {
-    /// Re-view as boundary [`CoordsDyn`].
-    pub(crate) fn to_dyn(&self) -> CoordsDyn {
-        intrinsic!(|scope| self.as_sequence(scope))
-    }
-
     /// Product of the elements at comptime `picks` (empty picks give `1`).
     pub(crate) fn product(&self, #[comptime] picks: Vec<usize>) -> C {
         intrinsic!(|scope| self.folded(scope, &picks, 1, simplified_mul))
@@ -87,6 +82,11 @@ impl<C: Int> Coords<C> {
 
 #[cube]
 impl Coords<u32> {
+    /// Re-view as boundary [`CoordsDyn`].
+    pub(crate) fn to_dyn(&self) -> CoordsDyn {
+        intrinsic!(|scope| self.as_sequence(scope))
+    }
+
     /// Constant coordinates holding comptime `values`.
     // `#[unroll]` needs a range loop; an iterator has no expansion.
     #[allow(clippy::needless_range_loop)]
@@ -271,15 +271,6 @@ impl<C: Int> CoordsExpand<C> {
         self.values[i]
     }
 
-    /// These entries as a [`CoordsDyn`].
-    fn as_sequence(&self, scope: &Scope) -> SequenceExpand<u32> {
-        let mut out = Sequence::<u32>::__expand_new(scope);
-        for v in &self.values {
-            out.__expand_push_method(scope, unsafe { *v.as_type_ref_unchecked::<u32>() });
-        }
-        out
-    }
-
     /// The entries at `picks` combined by `combine`, starting from the constant `identity`.
     fn folded(
         &self,
@@ -316,5 +307,16 @@ impl<C: Int> CoordsExpand<C> {
         for (dst, src) in self.values.iter_mut().zip(&src.values) {
             dst.__expand_assign_method(scope, *src);
         }
+    }
+}
+
+impl CoordsExpand<u32> {
+    /// These entries as a [`CoordsDyn`].
+    fn as_sequence(&self, scope: &Scope) -> SequenceExpand<u32> {
+        let mut out = Sequence::<u32>::__expand_new(scope);
+        for &v in &self.values {
+            out.__expand_push_method(scope, v);
+        }
+        out
     }
 }

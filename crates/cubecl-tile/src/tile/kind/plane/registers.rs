@@ -152,11 +152,13 @@ impl RegisterData {
 
     /// The block's `mr * nr` lines, at the element `T` it holds.
     pub fn lines<T: Numeric>(&self) -> &Array<Vector<T, RA>> {
+        register_line_width(self.vector_size);
         self.data.at::<T>()
     }
 
     /// The block's `mr * nr` lines, at the element `T` it holds, to write.
     pub fn lines_mut<T: Numeric>(&mut self) -> &mut Array<Vector<T, RA>> {
+        register_line_width(self.vector_size);
         self.data.at_mut::<T>()
     }
 
@@ -313,6 +315,7 @@ impl RegisterData {
         bias: &Procedural,
         #[comptime] space: &Space,
     ) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -334,6 +337,7 @@ impl RegisterData {
     /// `self[i, s] = self[i, s] · exp(bias[i, s])` at every cell, the bias read at the cell of a
     /// tile over `space` that the block holds ([`DimensionSlices::mul_exp`]).
     pub fn mul_exp_along<E: Float>(&mut self, bias: &Procedural, #[comptime] space: &Space) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -354,6 +358,7 @@ impl RegisterData {
 
     /// Each slice's max, starting from `seed`'s.
     pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+        register_line_width(self.vector_size);
         let data = self.data.at::<E>();
         let mut maxima = Array::<E>::new(self.mr);
         #[unroll]
@@ -375,6 +380,7 @@ impl RegisterData {
     /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])`
     /// ([`DimensionSlices::exp2_scaled_minus_cell`]).
     pub fn exp2_scaled_minus_along<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -409,6 +415,7 @@ impl RegisterData {
         #[comptime] space: &Space,
         #[comptime] broadcast: Broadcast,
     ) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -454,6 +461,7 @@ impl RegisterData {
             self.nr,
             self.vector_size
         ));
+        register_line_width(self.vector_size);
         let read = probabilities.data.at::<E>();
         let data = self.data.at_mut::<E>();
         #[unroll]
@@ -476,6 +484,7 @@ impl RegisterData {
 
     /// Each slice's sum.
     pub fn sums_along<E: Float>(&self) -> Array<E> {
+        register_line_width(self.vector_size);
         let data = self.data.at::<E>();
         let mut sums = Array::<E>::new(self.mr);
         #[unroll]
@@ -662,5 +671,51 @@ impl RegisterDataExpand {
     /// What the block accumulates, readable as the kernel expands.
     pub fn accumulation(&self) -> Accumulation {
         self.accumulation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scope::test_scope;
+
+    #[test]
+    fn multi_width_register_blocks_rebind_their_own_line_width() {
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        let scope = test_scope();
+        let space = Space::new(&[(M, 2), (N, 4)]);
+        let dimensions = MatrixDimensions::trailing(&space);
+        let acc = Accumulation::Contraction(Semiring::SumProd);
+        let mut narrow = RegisterData::__expand_alloc::<f32>(
+            &scope,
+            2,
+            4,
+            dimensions,
+            1,
+            1,
+            SoftwareMatmul::with_register_budget(16),
+            acc,
+        );
+        let wide = RegisterData::__expand_alloc::<f32>(
+            &scope,
+            2,
+            4,
+            dimensions,
+            4,
+            1,
+            SoftwareMatmul::with_register_budget(16),
+            acc,
+        );
+        // `wide` bound `RA = 4`; calling `*_along` on `narrow` must re-bind `RA = 1`.
+        let seed = Array::<f32>::__expand_new(&scope, 2usize);
+        let _ = narrow.__expand_maxima_along_method::<f32>(&scope, &seed);
+        let _ = narrow.__expand_sums_along_method::<f32>(&scope);
+        narrow.__expand_exp2_scaled_minus_along_method::<f32>(
+            &scope,
+            1.0f32.into_expand(&scope),
+            &seed,
+        );
+        let _ = wide.__expand_sums_along_method::<f32>(&scope);
     }
 }

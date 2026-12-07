@@ -52,7 +52,6 @@ pub fn smem_cyclic_accumulation<A: Numeric>(
     let define!(Served) = this.element();
     let space = comptime!(this.placement().space.clone());
     let width = this.vector_size();
-    let size!(W) = width;
     let form = comptime!(StageForm::dense(
         &space,
         width,
@@ -70,9 +69,9 @@ pub fn smem_cyclic_accumulation<A: Numeric>(
         &space,
         width,
         comptime!(Level::copied_by_cube(units)),
-        Backing::new_ReadCall(RawCall::of::<Served>(
-            smem_plain_load_source::<A, Served, W>(&values),
-        )),
+        Backing::new_ReadCall(RawCall::of::<Served>(smem_plain_load_source::<A, Served>(
+            &values, width,
+        ))),
         comptime!(Packing::Plain),
         form.clone(),
         RuntimeMap::integral(form.physical_rank()),
@@ -127,7 +126,6 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     fn sink_of_round(&self, round: usize) -> Tile {
         let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
-        let size!(W) = width;
         let form = comptime!(StageForm::dense(
             &space,
             width,
@@ -139,9 +137,10 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
             &space,
             width,
             comptime!(Level::copied_by_cube(units)),
-            Backing::new_WriteCall(RawCall::of::<A>(smem_cyclic_sink::<A, W>(
+            Backing::new_WriteCall(RawCall::of::<A>(smem_cyclic_sink::<A>(
                 &self.values,
                 round == 0,
+                width,
             ))),
             comptime!(Packing::Plain),
             form.clone(),
@@ -154,50 +153,58 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     }
 }
 
-/// The sink that writes into `values`, a shared buffer of plain values, in lines `W` scalars wide,
-/// replacing each cell where `first` and adding into it otherwise.
+// The line width a cyclic backing reads or writes at, re-bound before every access so
+// accumulators of distinct widths in one kernel never alias each other's scope slot.
+define_size!(CyclicWidth);
+
+/// The sink that writes into `values`, a shared buffer of plain values, in lines `width` scalars
+/// wide, replacing each cell where `first` and adding into it otherwise.
 #[cube]
-#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
-fn smem_cyclic_sink<E: Numeric, W: Size>(
+fn smem_cyclic_sink<E: Numeric>(
     values: &Shared<[E]>,
     first: bool,
+    #[comptime] width: VectorSize,
 ) -> ErasedTensor<E, WriteOnly> {
-    intrinsic!(|_| ErasedTensorExpand::new(SmemCyclic::<E, W> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemCyclic::<E> {
         values: ExpandTypeClone::clone_unchecked(values),
         first,
+        width,
         _e: PhantomData,
     }))
 }
 
-/// The source that loads `values`, a shared buffer of plain `A`, cast to `T`, in lines `W`
+/// The source that loads `values`, a shared buffer of plain `A`, cast to `T`, in lines `width`
 /// scalars wide.
 #[cube]
-#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
-fn smem_plain_load_source<A: Numeric, T: Numeric, W: Size>(
+fn smem_plain_load_source<A: Numeric, T: Numeric>(
     values: &Shared<[A]>,
+    #[comptime] width: VectorSize,
 ) -> ErasedTensor<T, ReadOnly> {
-    intrinsic!(|_| ErasedTensorExpand::new(SmemPlainLoad::<A, T, W> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemPlainLoad::<A, T> {
         values: ExpandTypeClone::clone_unchecked(values),
+        width,
         _t: PhantomData,
     }))
 }
 
 /// A backing that replaces each cell it is handed, or adds into it, in a shared buffer read in
-/// lines `W` scalars wide: a read and a write, not an atomic, so it declares [`WritesLines`]
+/// lines `width` scalars wide: a read and a write, not an atomic, so it declares [`WritesLines`]
 /// alone. The rounds keep one writer at a cell at a time.
-struct SmemCyclic<E: Numeric, W: Size> {
+struct SmemCyclic<E: Numeric> {
     values: <Shared<[E]> as CubeType>::ExpandType,
     first: NativeExpand<bool>,
-    _e: PhantomData<(E, W)>,
+    width: VectorSize,
+    _e: PhantomData<E>,
 }
 
-impl<E: Numeric, W: Size> ErasedTensorOperationsExpand<E> for SmemCyclic<E, W> {
-    fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
-        W::__expand_value(scope)
+impl<E: Numeric> ErasedTensorOperationsExpand<E> for SmemCyclic<E> {
+    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
+        self.width
     }
 
     fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
-        lines_of::expand::<E, W>(scope, &self.values)
+        scope.register_size::<CyclicWidth>(self.width);
+        lines_of::expand::<E, CyclicWidth>(scope, &self.values)
     }
 
     fn __expand_write_line_method(
@@ -206,34 +213,44 @@ impl<E: Numeric, W: Size> ErasedTensorOperationsExpand<E> for SmemCyclic<E, W> {
         index: NativeExpand<usize>,
         value: ExpandValue,
     ) {
-        cyclic_line::expand::<E, W>(scope, &mut self.values, index, value.into(), self.first);
+        scope.register_size::<CyclicWidth>(self.width);
+        cyclic_line::expand::<E, CyclicWidth>(
+            scope,
+            &mut self.values,
+            index,
+            value.into(),
+            self.first,
+        );
     }
 }
 
-impl<E: Numeric, W: Size> WritesLines<E> for SmemCyclic<E, W> {}
+impl<E: Numeric> WritesLines<E> for SmemCyclic<E> {}
 
-/// A backing that loads out of a shared buffer of plain `A` in lines `W` scalars wide, casting
-/// to `T`.
-struct SmemPlainLoad<A: Numeric, T: Numeric, W: Size> {
+/// A backing that loads out of a shared buffer of plain `A` in lines `width` scalars wide,
+/// casting to `T`.
+struct SmemPlainLoad<A: Numeric, T: Numeric> {
     values: <Shared<[A]> as CubeType>::ExpandType,
-    _t: PhantomData<(T, W)>,
+    width: VectorSize,
+    _t: PhantomData<T>,
 }
 
-impl<A: Numeric, T: Numeric, W: Size> ErasedTensorOperationsExpand<T> for SmemPlainLoad<A, T, W> {
-    fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
-        W::__expand_value(scope)
+impl<A: Numeric, T: Numeric> ErasedTensorOperationsExpand<T> for SmemPlainLoad<A, T> {
+    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
+        self.width
     }
 
     fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
-        lines_of::expand::<A, W>(scope, &self.values)
+        scope.register_size::<CyclicWidth>(self.width);
+        lines_of::expand::<A, CyclicWidth>(scope, &self.values)
     }
 
     fn __expand_read_line_method(&self, scope: &Scope, index: NativeExpand<usize>) -> ExpandValue {
-        load_plain_line::expand::<A, T, W>(scope, &self.values, index).expand
+        scope.register_size::<CyclicWidth>(self.width);
+        load_plain_line::expand::<A, T, CyclicWidth>(scope, &self.values, index).expand
     }
 }
 
-impl<A: Numeric, T: Numeric, W: Size> ReadsLines<T> for SmemPlainLoad<A, T, W> {}
+impl<A: Numeric, T: Numeric> ReadsLines<T> for SmemPlainLoad<A, T> {}
 
 /// The lines `W` scalars wide `values` holds.
 #[cube]
@@ -273,4 +290,20 @@ fn load_plain_line<A: Numeric, T: Numeric, W: Size>(
         line.insert(j, T::cast_from(values[line_cell(index, W::value(), j)]));
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scope::test_scope;
+
+    #[test]
+    fn distinct_widths_keep_their_own_vector_size() {
+        let scope = test_scope();
+        let values = Shared::<[f32]>::__expand_new_slice(&scope, 16usize);
+        let wide = smem_plain_load_source::expand::<f32, f32>(&scope, &values, 4);
+        let narrow = smem_plain_load_source::expand::<f32, f32>(&scope, &values, 1);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 4);
+        assert_eq!(narrow.__expand_vector_size_method(&scope), 1);
+    }
 }

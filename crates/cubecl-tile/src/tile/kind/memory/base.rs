@@ -1016,6 +1016,11 @@ impl MemoryExpand {
         self.address
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_address(&mut self, address: AddressSpace) {
+        self.address = address;
+    }
+
     /// What the bytes are and mean, readable as the kernel expands.
     pub fn store(&self) -> &StoreExpand {
         &self.store

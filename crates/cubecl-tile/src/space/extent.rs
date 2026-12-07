@@ -346,13 +346,19 @@ impl Shape {
         divisors: impl IntoIterator<Item = &'a Shape> + Clone,
         dimension: Dimension,
     ) -> usize {
-        (1..)
-            .find(|count| {
-                divisors.clone().into_iter().all(|divisor| {
-                    (self.along(dimension) * count).is_multiple_of(divisor.along(dimension))
-                })
-            })
-            .expect("some count of a box should be a multiple of every divisor")
+        let own = self.along(dimension);
+        if own == 0 {
+            return 1;
+        }
+        divisors.into_iter().fold(1usize, |count, divisor| {
+            let d = divisor.along(dimension);
+            assert!(
+                d > 0,
+                "Shape::count_whole_for: no positive multiple of {own} is divisible by 0"
+            );
+            let need = d / gcd(own, d);
+            count / gcd(count, need) * need
+        })
     }
 }
 
@@ -622,5 +628,15 @@ mod tests {
         let input = shape(&[(M, 4), (K, 1), (K2, 1), (N, 4)]);
         let out = shape(&[(M, 4), (N, 4)]);
         assert_eq!(&Shape::contracted([&weights, &input], &out)[..], &[K, K2]);
+    }
+
+    #[test]
+    fn count_whole_for_handles_zero_and_large_coprimes() {
+        let zero = shape(&[(M, 0)]);
+        let d1 = shape(&[(M, 997)]);
+        let d2 = shape(&[(M, 991)]);
+        assert_eq!(zero.count_whole_for([&d1], M), 1);
+        let unit = shape(&[(M, 1)]);
+        assert_eq!(unit.count_whole_for([&d1, &d2], M), 997 * 991);
     }
 }

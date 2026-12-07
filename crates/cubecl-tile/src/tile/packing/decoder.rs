@@ -21,7 +21,8 @@ pub enum DecodeSite {
     /// multiplied in `f32` and rounded once.
     Registers,
     /// An instruction's fragment: a float code read lifted to its value, or placed where the
-    /// split is narrow, multiplied in the fragment's element.
+    /// split is narrow, multiplied in the fragment's element only when the split is narrow and in
+    /// `f32` otherwise.
     Fragment,
     /// An accumulator: values read as the tile serves them, multiplied in the accumulator's
     /// element.
@@ -51,7 +52,7 @@ impl DecodeSite {
 
     /// Whether values landing here are multiplied in their own element rather than in `f32`.
     fn multiplies_in_element(self) -> bool {
-        matches!(self, DecodeSite::Fragment | DecodeSite::Accumulator)
+        matches!(self, DecodeSite::Accumulator)
     }
 }
 
@@ -461,5 +462,14 @@ mod tests {
             true,
         );
         assert_eq!(decoded, [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, -6.0]);
+    }
+
+    #[test]
+    fn fragment_multiplies_in_element_only_when_narrow() {
+        assert!(!ScaleSplit::default().multiplies_in_element(DecodeSite::Fragment));
+        let narrow = nvfp4_split(F16, Some(F32), native());
+        assert!(narrow.multiplies_in_element(DecodeSite::Fragment));
+        let wide = nvfp4_split(F16, Some(F16), native());
+        assert!(!wide.multiplies_in_element(DecodeSite::Fragment));
     }
 }

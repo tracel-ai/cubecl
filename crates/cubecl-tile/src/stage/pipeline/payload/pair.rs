@@ -84,9 +84,10 @@ fn moved_if_staged(
     #[comptime] staged: bool,
     #[comptime] level: &Level,
     #[comptime] request: &StageRequest,
+    #[comptime] owner: StageOwner,
 ) -> Tile {
     if staged {
-        moved_by_lowering(operand, level, request)
+        moved_by_lowering(operand, level, request, owner)
     } else {
         operand.clone()
     }
@@ -165,10 +166,23 @@ impl Payload<OperandPair> for OperandPair {
         &self,
         #[comptime] level: Level,
         #[comptime] request: StageRequest,
+        #[comptime] owner: StageOwner,
     ) -> OperandPair {
         OperandPair {
-            lhs: moved_if_staged(&self.lhs, comptime!(self.staged.lhs()), &level, &request),
-            rhs: moved_if_staged(&self.rhs, comptime!(self.staged.rhs()), &level, &request),
+            lhs: moved_if_staged(
+                &self.lhs,
+                comptime!(self.staged.lhs()),
+                &level,
+                &request,
+                owner,
+            ),
+            rhs: moved_if_staged(
+                &self.rhs,
+                comptime!(self.staged.rhs()),
+                &level,
+                &request,
+                owner,
+            ),
             staged: comptime!(self.staged),
         }
     }

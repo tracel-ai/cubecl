@@ -162,6 +162,7 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         this.vector_size()
     ));
     let (mr, nr, lw) = (this.mr(), this.nr(), lhs.vector_size());
+    let this_width = this.vector_size();
     let kc = comptime!(lhs.nr() * lw);
     // A block over budget walks its columns at runtime: unrolled, every cell's read and step
     // is spelled out once per step of the contraction.
@@ -182,7 +183,9 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         #[unroll]
         for i in 0..mr {
             let line = lhs.lines::<EL>()[i * lhs.nr() + k / lw];
-            let a = Vector::<T, RA>::cast_from(line.extract(comptime!(k % lw)));
+            let scalar = line.extract(comptime!(k % lw));
+            register_line_width(this_width);
+            let a = Vector::<T, RA>::cast_from(scalar);
             #[unroll(unroll)]
             for n in 0..nr {
                 let at = block_cell(i, n, nr);

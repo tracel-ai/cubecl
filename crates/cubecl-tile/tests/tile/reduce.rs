@@ -1430,9 +1430,6 @@ fn resident_max_over_unit_split_contraction() {
 /// All the data is negative, so an identity leaking in from an unwritten cell wins the maximum
 /// and the assert catches it.
 #[test]
-#[ignore = "known-failing reproducer: the segmented share is still wrong on this path, and \
-            whether that is a cubek defect or an unsupported combination is not yet established \
-            , it is not what the walk fix addresses"]
 fn resident_max_over_unit_group_k() {
     let client = cubecl::test_device().client();
     let plane_size = client.properties().hardware.plane_size_max as usize;
@@ -1492,6 +1489,173 @@ fn resident_max_over_unit_group_k() {
                 .map(|p| values[(i * n + j) * k + p])
                 .fold(f32::NEG_INFINITY, f32::max);
             assert_eq!(got.get_f32(&[i, j]), want, "max mismatch at ({i}, {j})");
+        }
+    }
+}
+
+/// Reversed level-vs-space dimension order (`units([(K, ...), (M, ...)])` over `[M, N, K]`):
+/// verifies `DimensionDistribution::inner` and `UnitShare::unit_bits` agree on `level.dimensions()`
+/// order.
+#[test]
+fn resident_max_over_unit_group_k_reversed_level_order() {
+    let client = cubecl::test_device().client();
+    let plane_size = client.properties().hardware.plane_size_max as usize;
+    let (group_units, kr, n) = (8usize, 2usize, 2usize);
+    let (groups, k) = (plane_size / group_units, group_units * kr);
+    let m = groups;
+
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(K, kr), (M, 1)])
+                .units(&[(K, group_units), (M, groups)])
+                .interleaved(K)
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    let values: Vec<f32> = (0..m * n * k).map(|i| -1.0 - ((i % 13) as f32)).collect();
+    let f32_ty = f32::elem_type_native();
+    let (in_handle, _) = TestInput::builder(client.clone(), shape![m, n, k])
+        .dtype(f32_ty)
+        .custom(values.clone())
+        .generate_with_f32_host_data();
+    let out_handle = TestInput::builder(client.clone(), shape![m, n])
+        .dtype(f32_ty)
+        .uniform(7, 1.0, 2.0)
+        .generate_without_host_data();
+
+    resident_reduce_kernel::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        TileTensorLaunch::new(
+            in_handle.binding().into_tensor_arg(),
+            f32_ty,
+            1,
+            TileSpec::direct(&[M, N, K]),
+        ),
+        TileTensorLaunch::new(
+            out_handle.clone().binding().into_tensor_arg(),
+            f32_ty,
+            1,
+            TileSpec::direct(&[M, N]),
+        ),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        Monoid::Max,
+        f32_ty,
+    );
+
+    let got = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+    for i in 0..m {
+        for j in 0..n {
+            let want = (0..k)
+                .map(|p| values[(i * n + j) * k + p])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(got.get_f32(&[i, j]), want, "max mismatch at ({i}, {j})");
+        }
+    }
+}
+
+/// Software matmul with `split_edge: true`, `K` split across the plane's units, and overhanging `K`
+/// so some lanes are in bounds while others are at the edge: `seed` and `commit` must remain
+/// converged outside the edge-split branch.
+#[cube(launch)]
+fn unit_split_overhang_matmul_kernel(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] level: Level,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let mut c = c.tile_mut(&space);
+    c.zero();
+    for region in space.over(&level) {
+        let mut c_region = c.at(&region).accumulating(
+            comptime!(SoftwareMatmul::with_register_budget(16).split_edge()),
+            Semiring::SumProd,
+        );
+        c_region.mma(&a.at(&region), &b.at(&region));
+    }
+}
+
+#[test]
+fn unit_split_overhang_matmul_converges_across_edge_split() {
+    let client = cubecl::test_device().client();
+    let plane_size = client.properties().hardware.plane_size_max as usize;
+    let (m, n, kr) = (2usize, 2usize, 2usize);
+    // Overhangs `plane_size * kr` by half a plane so half the lanes are in bounds and half are not.
+    let k = plane_size * kr - (plane_size / 2) * kr + 1;
+
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(K, kr)]).units(&[(K, plane_size)]).build(),
+        ),
+        Form::Static,
+    );
+
+    let f32_ty = f32::elem_type_native();
+    let (a_handle, a_data) = TestInput::builder(client.clone(), shape![m, k])
+        .dtype(f32_ty)
+        .uniform(11, -1.0, 1.0)
+        .generate_with_f32_host_data();
+    let (b_handle, b_data) = TestInput::builder(client.clone(), shape![k, n])
+        .dtype(f32_ty)
+        .uniform(13, -1.0, 1.0)
+        .generate_with_f32_host_data();
+    let c_handle = TestInput::builder(client.clone(), shape![m, n])
+        .dtype(f32_ty)
+        .zeros()
+        .generate_without_host_data();
+
+    let a_bound = launcher
+        .arg(a_handle.binding(), f32_ty)
+        .dimensions(&[M, K])
+        .vectorize(1)
+        .build()
+        .unwrap();
+    let b_bound = launcher
+        .arg(b_handle.binding(), f32_ty)
+        .dimensions(&[K, N])
+        .vectorize(1)
+        .build()
+        .unwrap();
+    let c_bound = launcher
+        .arg(c_handle.clone().binding(), f32_ty)
+        .dimensions(&[M, N])
+        .vectorize(1)
+        .build()
+        .unwrap();
+
+    unit_split_overhang_matmul_kernel::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a_bound.arg(),
+        b_bound.arg(),
+        c_bound.arg(),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+    );
+
+    let got = HostData::from_tensor_handle(&client, c_handle, HostDataType::F32);
+    for i in 0..m {
+        for j in 0..n {
+            let want: f32 = (0..k)
+                .map(|p| a_data.get_f32(&[i, p]) * b_data.get_f32(&[p, j]))
+                .sum();
+            assert!(
+                (got.get_f32(&[i, j]) - want).abs() < 1e-3,
+                "mismatch at ({i}, {j}): got {}, want {want}",
+                got.get_f32(&[i, j])
+            );
         }
     }
 }

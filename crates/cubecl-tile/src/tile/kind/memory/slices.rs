@@ -198,15 +198,23 @@ pub fn mul_along<E: Float>(
     #[comptime] space: &Space,
     #[comptime] dimension: Dimension,
 ) {
-    let (length, cells) = comptime!((space.extent(dimension), space.cells()));
+    let (slices, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
     let width = this.load_width(space, length, "DimensionSlices::mul");
     let loads = comptime!(length / width);
     let size!(W) = width;
     let mut view = this.flat_mut::<E, W>();
-    let mut at = UNIT_POS_PLANE as usize;
-    while at < cells / width {
-        view.write(at, view.read(at) * Vector::cast_from(factors[at / loads]));
-        at += PLANE_DIM as usize;
+    #[unroll]
+    for i in 0..slices {
+        let factor = Vector::cast_from(factors[i]);
+        let mut l = UNIT_POS_PLANE as usize;
+        while l < loads {
+            let at = slice_load(i, l, loads);
+            view.write(at, view.read(at) * factor);
+            l += PLANE_DIM as usize;
+        }
     }
 }
 

@@ -180,7 +180,11 @@ impl Descent {
         #[comptime] grid: Option<Instruction>,
         #[comptime] fragment: Instruction,
     ) -> comptime_type!(Descent) {
-        let loads_deep = fragment_loads_deep(fragment, lhs.element());
+        let lhs_source = lhs.fragment_source();
+        let rhs_source = rhs.fragment_source();
+        let raw = lhs.element();
+        let element = comptime!(lhs_source.element(rhs_source).unwrap_or(raw));
+        let loads_deep = fragment_loads_deep(fragment, element);
         comptime!(Descent::of(
             grid,
             fragment,
@@ -209,6 +213,8 @@ impl Descent {
         boundary: PipelineBoundary,
     ) {
         let out = comptime!(acc.placement().space.clone());
+        let lhs_lands = super::leaf::cmma::needs_landing(lhs, instruction);
+        let rhs_lands = super::leaf::cmma::needs_landing(rhs, instruction);
         let lhs = lhs.landed_for::<Lhs>(comptime!(Side::Lhs), &out, instruction);
         let rhs = rhs.landed_for::<Rhs>(comptime!(Side::Rhs), &out, instruction);
         let operands = comptime!(Space::merge(&[
@@ -242,6 +248,9 @@ impl Descent {
                 fragments,
             );
             boundary.mark();
+        }
+        if comptime!(lhs_lands || rhs_lands) {
+            sync_plane();
         }
     }
 

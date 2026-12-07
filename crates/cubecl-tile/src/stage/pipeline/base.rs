@@ -449,9 +449,9 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         #[comptime] pipelining: Pipelining,
     ) -> Stages<P> {
         let level = walk.level();
-        let sources = sources.moved_by_lowering(comptime!(level.clone()), request.clone());
-        let operands = sources.operands();
         let owner = walk.stage_owner();
+        let sources = sources.moved_by_lowering(comptime!(level.clone()), request.clone(), owner);
+        let operands = sources.operands();
         let plan = comptime!(StagePlan::new(
             &operands,
             &walk.space(),

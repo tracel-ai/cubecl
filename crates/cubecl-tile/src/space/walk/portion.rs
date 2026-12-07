@@ -153,9 +153,12 @@ fn portion_bounds(
     let run_length = steps.div_ceil(instances);
     let start = (run * run_length).min(steps);
     let end = (start + run_length).min(steps);
-    let first = start / stride;
-    // `end` is exclusive; an empty portion touches nothing.
-    let touched = select(start < end, (end - 1) / stride + 1 - first, 0);
+    let safe_stride = stride.max(1);
+    let first = start / safe_stride;
+    // `end` is exclusive; an empty portion touches nothing. Both operands of `select` evaluate on
+    // GPU, so `end` and `stride` are clamped to 1 to prevent underflow and div-by-zero.
+    let last = (end.max(1) - 1) / safe_stride;
+    let touched = select(start < end, last + 1 - first, 0);
     PortionBounds {
         first,
         start,
@@ -242,6 +245,24 @@ mod tests {
     fn a_run_past_the_steps_touches_nothing() {
         let bounds = bounds_of_run(4);
         assert_eq!((bounds.start, bounds.end, bounds.touched), (12, 12, 0));
+    }
+
+    #[test]
+    fn zero_stride_touches_nothing() {
+        let bounds = portion_bounds::harness::<TestRuntime>(3, 0, 0, 4);
+        assert_eq!(
+            (bounds.first, bounds.start, bounds.end, bounds.touched),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn zero_regions_touches_nothing() {
+        let bounds = portion_bounds::harness::<TestRuntime>(0, 4, 0, 4);
+        assert_eq!(
+            (bounds.first, bounds.start, bounds.end, bounds.touched),
+            (0, 0, 0, 0)
+        );
     }
 
     /// Thirteen steps in runs of three: the last run holds the one step left.

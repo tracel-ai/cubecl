@@ -59,8 +59,13 @@ pub trait Payload<Me: CubeType>: CubeType {
     fn free(&self);
 
     /// These operands, each one staged moved by the engine the Lowering chooses for its stage of
-    /// `level` as `request` asks ([`CopyEngine::for_move`]).
-    fn moved_by_lowering(&self, #[comptime] level: Level, #[comptime] request: StageRequest) -> Me;
+    /// `level` as `request` asks and `owner` owns ([`CopyEngine::for_move`]).
+    fn moved_by_lowering(
+        &self,
+        #[comptime] level: Level,
+        #[comptime] request: StageRequest,
+        #[comptime] owner: StageOwner,
+    ) -> Me;
 
     /// Whether every unit can hold its share of this slot's fill from `src` in registers between
     /// the fill's loads and its stores, for every operand it stages.
@@ -125,16 +130,17 @@ pub fn bring_if_refilled(
     }
 }
 
-/// `operand` moved into its stage of `level`, asked as `request`, by the engine the Lowering
-/// chooses for it ([`CopyEngine::for_move`]).
+/// `operand` moved into its stage of `level`, asked as `request` and owned by `owner`, by the
+/// engine the Lowering chooses for it ([`CopyEngine::for_move`]).
 #[cube]
 pub fn moved_by_lowering(
     operand: &Tile,
     #[comptime] level: &Level,
     #[comptime] request: &StageRequest,
+    #[comptime] owner: StageOwner,
 ) -> Tile {
     intrinsic!(|scope| crate::stage::pipeline::engines::moved_by_lowering(
-        scope, operand, level, request
+        scope, operand, level, request, owner
     ))
 }
 

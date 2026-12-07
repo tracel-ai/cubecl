@@ -459,6 +459,46 @@ pub fn spread_guard(spread: usize, cols: usize) -> bool {
     spread > 1 && !cols.is_multiple_of(spread)
 }
 
+/// Seed the register block from `acc`, run `in_bounds` or `edge` depending on `inside` (or `edge`
+/// alone where `!split`), then commit the block back. Both [`seed`] and [`commit`] stay outside
+/// the runtime branch so a unit-split accumulator's plane reduction stays converged across lanes.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_split<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] block: RegisterBlock,
+    #[comptime] spread: usize,
+    #[comptime] accumulator_width: usize,
+    #[comptime] cols: usize,
+    #[comptime] split: bool,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    let mut c = seed::<E, V, A>(acc, block, spread, accumulator_width, cols);
+    if split {
+        run_split(&mut c, inside, in_bounds, edge);
+    } else {
+        edge(&mut c);
+    }
+    commit::<E, V, A>(acc, c, block, spread, accumulator_width, cols);
+}
+
+/// Run `in_bounds` on `c` where `inside`, else `edge`.
+#[cube]
+fn run_split<E: Numeric, V: Size>(
+    c: &mut Array<Vector<E, V>>,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    if inside {
+        in_bounds(c);
+    } else {
+        edge(c);
+    }
+}
+
 /// Seed the `mr × nr` register block from the accumulator. Summed partials seed unit 0 and start
 /// the rest at the identity; at `spread > 1` each block column gathers `spread` sink cells.
 #[cube]

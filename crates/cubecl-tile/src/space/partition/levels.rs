@@ -252,7 +252,16 @@ impl Levels {
     /// Where no level is stated yet.
     pub fn batches(self, dimensions: &[Dimension]) -> Self {
         let sized = self.stated.sized(dimensions);
-        self.modifying("batches", |stated| stated.batches.extend(sized))
+        let reopened: Vec<Dimension> = dimensions
+            .iter()
+            .copied()
+            .filter(|&dimension| self.stated.is_closed(dimension))
+            .collect();
+        self.modifying("batches", |stated| {
+            stated.batches.extend(sized);
+            stated.closes.extend_from_slice(dimensions);
+            stated.reopened.extend(reopened);
+        })
     }
 
     /// The workers of the level just stated take `dimension`'s tiles in turns rather than in runs.

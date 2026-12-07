@@ -58,35 +58,51 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
 
         let acc_check = acc.check();
         let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);
+        let block = comptime!(RegisterBlock {
+            mr: problem.block.mr,
+            nr: problem.block.nr,
+            contracted_per_step: problem.block.contracted_per_step,
+            unroll: split_operands || unroll,
+        });
 
-        // Interior instances prove the operand box once and read unguarded. The accumulator stays
-        // guarded on both sides: it must never write outside the output.
-        if split_operands {
-            walk_split_at_box::<E, EL, L, ER, V, A>(
-                lhs,
-                rhs,
-                &lhs_view,
-                &rhs_view,
-                &mut acc,
-                &batch,
-                operands_inside,
-                problem.clone(),
-                config,
-                semiring,
-            );
-        } else {
-            walk::<E, EL, L, ER, V, A>(
-                lhs,
-                &lhs_view,
-                &rhs_view,
-                &mut acc,
-                &batch,
-                problem.clone(),
-                config,
-                unroll,
-                semiring,
-            );
-        }
+        // Interior instances prove the operand box once and read unguarded. Seed and commit stay
+        // outside the runtime branch so unit-split plane reductions remain converged, and the
+        // accumulator stays guarded on both sides.
+        registers::accumulate_split::<E, V, A>(
+            &mut acc,
+            block,
+            problem.block.spread,
+            problem.block.aw,
+            comptime!(problem.block.cols),
+            split_operands,
+            operands_inside,
+            |c| {
+                walk::<E, EL, L, ER, V>(
+                    lhs,
+                    &lhs.nd_packed::<EL, L>(comptime!(Guard::Proved)),
+                    &rhs.nd_packed::<ER, V>(comptime!(Guard::Proved)),
+                    c,
+                    &batch,
+                    problem.clone(),
+                    config,
+                    comptime!(true),
+                    semiring,
+                );
+            },
+            |c| {
+                walk::<E, EL, L, ER, V>(
+                    lhs,
+                    &lhs_view,
+                    &rhs_view,
+                    c,
+                    &batch,
+                    problem.clone(),
+                    config,
+                    unroll,
+                    semiring,
+                );
+            },
+        );
     }
 }
 
@@ -104,50 +120,6 @@ fn operands_inside<EL: Numeric, L: Size, ER: Numeric, V: Size>(
             && box_in_bounds::<ER, V>(rhs_view, &problem.rhs_space, problem.block.vw)
     } else {
         comptime!(false).runtime()
-    }
-}
-
-/// [`walk`] split at the operands' box: unguarded where they lie `inside` it, checked otherwise.
-///
-/// The split implies the block is in budget, and a proved walk reads no operand check, so only
-/// the checked fallback stays rolled.
-#[cube]
-fn walk_split_at_box<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
-    lhs: &Tile,
-    rhs: &Tile,
-    lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
-    rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
-    acc: &mut AccumulateView<'_, E, A>,
-    batch: &Coords<u32>,
-    inside: bool,
-    #[comptime] problem: GatherProblem,
-    #[comptime] config: SoftwareMatmul,
-    #[comptime] semiring: Semiring,
-) {
-    if inside {
-        walk::<E, EL, L, ER, V, A>(
-            lhs,
-            &lhs.nd_packed::<EL, L>(comptime!(Guard::Proved)),
-            &rhs.nd_packed::<ER, V>(comptime!(Guard::Proved)),
-            acc,
-            batch,
-            problem.clone(),
-            config,
-            comptime!(true),
-            semiring,
-        );
-    } else {
-        walk::<E, EL, L, ER, V, A>(
-            lhs,
-            lhs_view,
-            rhs_view,
-            acc,
-            batch,
-            problem.clone(),
-            config,
-            comptime!(false),
-            semiring,
-        );
     }
 }
 
@@ -174,13 +146,13 @@ fn box_in_bounds<T: Numeric, W: Size>(
     view.is_in_bounds(near) && view.is_in_bounds(far)
 }
 
-/// The `K` walk over one batch matrix: seed the block, sum `kc` rank-1 updates, commit it back.
+/// The `K` walk over one batch matrix: sum `kc` rank-1 updates into `c`.
 #[cube]
-fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
+fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     lhs: &Tile,
     lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,
-    acc: &mut AccumulateView<'_, E, A>,
+    c: &mut Array<Vector<E, V>>,
     batch: &Coords<u32>,
     #[comptime] problem: GatherProblem,
     #[comptime] config: SoftwareMatmul,
@@ -188,24 +160,12 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
     #[comptime] semiring: Semiring,
 ) {
     // Comptime locals: `#[unroll(flag)]` and `0..n` bounds silently roll otherwise.
-    let mr = problem.block.mr;
     let nr = problem.block.nr;
-    let cols = problem.block.cols;
     let contracted_per_step = problem.block.contracted_per_step;
-    let spread = problem.block.spread;
-    let aw = problem.block.aw;
     let kc = problem.block.kc;
 
     let groups = comptime!(StepGroups::of(&problem, config));
     let source = comptime!(ComponentSource::new(&problem));
-
-    let block = comptime!(RegisterBlock {
-        mr,
-        nr,
-        contracted_per_step,
-        unroll,
-    });
-    let mut c = registers::seed::<E, V, A>(acc, block, spread, aw, comptime!(cols));
 
     // One rhs vector per column, reused by every row; allocated once for the whole K walk.
     let mut b = Array::<Vector<E, V>>::new(comptime!(nr));
@@ -243,7 +203,7 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
                 lhs_view,
                 rhs_view,
                 &mut row_vectors,
-                &mut c,
+                c,
                 &mut b,
                 batch,
                 &tap_coords,
@@ -261,7 +221,7 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
                 lhs_view,
                 rhs_view,
                 &mut row_vectors,
-                &mut c,
+                c,
                 &mut b,
                 batch,
                 &tap_coords,
@@ -275,8 +235,6 @@ fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
             );
         }
     }
-
-    registers::commit::<E, V, A>(acc, c, block, spread, aw, comptime!(cols));
 }
 
 /// `steps` consecutive contracted steps of the tap `tap_coords` from scalar `first` of the fastest

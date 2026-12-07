@@ -34,6 +34,7 @@ use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
     ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
     prelude::*,
+    quant::scheme::ScaleDtype,
 };
 
 use super::widths::*;
@@ -247,8 +248,8 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// It can where the fragment is deeper than its instruction, or one instruction deep where the
 /// contraction holds packed codes (`load`, [`DeepLoad::CodeRuns`]), a 16-bit one whose shape is
 /// the target's [`LaneMap`]; its window runs along `k`; and it is plain, or `e2m1` codes under
-/// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
-/// of two, a unit's run of them whole words and whole loads. Every coarser level is one value over
+/// one level of scales whose product with a code is exact in `T` ([`Packing::holds_scaled_in`]),
+/// a unit's run of them whole words and whole loads. Every coarser level is one value over
 /// the operand, which the sum opened over it takes ([`ScaleSplit`]).
 #[cube]
 pub fn lane_runs_decline<T: Numeric>(
@@ -261,6 +262,7 @@ pub fn lane_runs_decline<T: Numeric>(
     let k = shape.k;
     let depth = instruction_depth::<T>(shape);
     let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
+    let element = elem_type_of::<T>();
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
@@ -276,9 +278,14 @@ pub fn lane_runs_decline<T: Numeric>(
         MatrixIdent::Accumulator => false,
     });
     let e2m1 = comptime!(matches!(packing, Packing::Packed { field } if field.holds_e2m1()));
-    // Packed as fields or read one apiece alike: what makes the product exact is the scales'
-    // format.
-    let exact_scales = comptime!(matches!(scales, Some(Fp8Format::E4M3 | Fp8Format::UE8M0)));
+    // Packed as fields or read one apiece alike: every code times every scale must fit in `T`
+    // without overflow or rounding.
+    let scale_dtype = comptime!(scales.and_then(|format| match format {
+        Fp8Format::E4M3 => Some(ScaleDtype::UE4M3),
+        Fp8Format::UE8M0 => Some(ScaleDtype::UE8M0),
+        _ => None,
+    }));
+    let exact_scales = comptime!(packing.holds_scaled_in(scale_dtype, Some(element)));
     // A plain window loads as it lies; a packed or scaled one is refused unless it decodes
     // exactly.
     let plain = comptime!(packing.as_stored() && levels == 0);
@@ -303,9 +310,9 @@ pub fn lane_runs_decline<T: Numeric>(
         ),
         (
             !plain && (kept != 1 || !exact_scales),
-            "e2m1 codes load in lane runs under one level of e4m3 or power-of-two scales, \
-                 whose product with a code is exact in 16 bits, every level outside it one value \
-                 over the operand, which the sum takes",
+            "e2m1 codes load in lane runs under one level of scales whose product with a code \
+                 is exact in the fragment's element, every level outside it one value over the \
+                 operand, which the sum takes",
         ),
         (
             !plain && !run.is_multiple_of(E2M1_PER_WORD),

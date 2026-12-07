@@ -193,14 +193,9 @@ impl<'a> Arg<'a, Labelled> {
     /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address.
     fn realize(self) -> Result<(Bound, Geometry), Decline> {
         let packing = self.data.packing.read_on(self.data.launch.client());
-        let stored = self
-            .data
-            .binding
-            .as_ref()
-            .map(|(b, _)| b.tiling)
-            .unwrap_or_default();
-        let derived = Derivation::view(&self.data, packing, stored)
-            .derived(|| self.derive(packing, stored))?;
+        let stored = self.data.geometry.tiling();
+        let derived =
+            Derivation::view(&self.data, packing).derived(|| self.derive(packing, stored))?;
         let tensor = self.data.binding.map(|(mut binding, element)| {
             // Its tiling restated over the settled geometry's axes.
             binding.shape = derived.geometry.shape().into();

@@ -24,7 +24,8 @@ impl Stagger {
     /// The stagger by transactions of `transaction_bits` over elements of `element_bits`; `None`
     /// where an element does not divide a transaction, which no whole number of elements pads.
     pub fn new(transaction_bits: usize, element_bits: usize) -> Option<Self> {
-        if element_bits > 0 && transaction_bits.is_multiple_of(element_bits) {
+        if transaction_bits > 0 && element_bits > 0 && transaction_bits.is_multiple_of(element_bits)
+        {
             Some(Self {
                 transaction_bits,
                 element_bits,
@@ -70,6 +71,7 @@ mod tests {
     fn an_element_that_does_not_divide_a_transaction_is_refused() {
         assert_eq!(Stagger::new(1024, 3), None);
         assert_eq!(Stagger::new(1024, 0), None);
+        assert_eq!(Stagger::new(0, 4), None);
         assert_eq!(values().over(3), None);
     }
 
