@@ -1492,11 +1492,11 @@ mod tests {
     }
 
     /// An upstream service holding a client of the downstream service on its device.
-    struct UpstreamHolder {
+    struct UpstreamService {
         downstream: Option<DeviceHandle<DownstreamProbe, ChannelDeviceHandle>>,
     }
 
-    impl DeviceService for UpstreamHolder {
+    impl DeviceService for UpstreamService {
         fn init(_id: DeviceId) -> Self {
             Self { downstream: None }
         }
@@ -1649,7 +1649,7 @@ mod tests {
     #[test]
     fn test_shutdown_drops_a_downstream_service_an_upstream_one_holds() {
         let device_id = crate::device::handle::next_test_device_id();
-        DeviceHandle::<UpstreamHolder, ChannelDeviceHandle>::new(device_id)
+        DeviceHandle::<UpstreamService, ChannelDeviceHandle>::new(device_id)
             .submit_blocking(move |state| {
                 let downstream = DeviceHandle::new(device_id);
                 downstream
