@@ -1,7 +1,7 @@
 //! Handing a fill to the engine its delivery names ([`move_lines`]), and a blocking fill that
 //! waits for it ([`load_from`]).
 
-use cubecl::prelude::*;
+use cubecl::{prelude::barrier::Barrier, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
@@ -59,9 +59,20 @@ fn load_on_arrivals<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] spa
         "Tile::copy_from: an async copy into a stage should wait on a barrier the whole \
          cube arrives at, and this stage is filled by one plane"
     ));
-    let mut meeting = Meeting::new_barrier(true, true, false);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     fill_from::<T>(dest, src, space);
-    meeting.release_write();
-    meeting.acquire_read();
-    meeting.end();
+    landed.commit_copy_async();
+    landed.arrive_and_wait();
+    end_blocking_barrier(&landed);
+}
+
+/// End the barrier a blocking fill waited on: the cube meets once every unit has waited, so none
+/// still waits on it when a fill run again in its place, as a fill in a loop is, initializes it
+/// anew, and one unit invalidates it.
+#[cube]
+pub fn end_blocking_barrier(barrier: &Shared<Barrier>) {
+    sync_cube();
+    if UNIT_POS == 0 {
+        barrier.invalidate();
+    }
 }

@@ -21,9 +21,9 @@ pub enum DecodeSite {
     /// multiplied in `f32` and rounded once.
     Registers,
     /// An instruction's fragment: a float code read lifted to its value, or placed where the
-    /// split is narrow, multiplied in the fragment's element only when the split is narrow and in
-    /// `f32` otherwise.
-    Fragment,
+    /// split is narrow, multiplied in the fragment's element where the split is narrow or every
+    /// code times every scale is `exact` there, and in `f32` otherwise.
+    Fragment { exact: bool },
     /// An accumulator: values read as the tile serves them, multiplied in the accumulator's
     /// element.
     Accumulator,
@@ -34,9 +34,9 @@ impl DecodeSite {
     fn reads(self, packing: Packing, narrow: bool) -> Packing {
         match (self, packing) {
             (DecodeSite::Stage, _) => packing.placed(),
-            (DecodeSite::Fragment, _) if narrow => packing.placed(),
+            (DecodeSite::Fragment { .. }, _) if narrow => packing.placed(),
             (
-                DecodeSite::Fragment,
+                DecodeSite::Fragment { .. },
                 Packing::Packed {
                     field: Field::Placed { value, .. },
                 },
@@ -52,7 +52,10 @@ impl DecodeSite {
 
     /// Whether values landing here are multiplied in their own element rather than in `f32`.
     fn multiplies_in_element(self) -> bool {
-        matches!(self, DecodeSite::Accumulator)
+        matches!(
+            self,
+            DecodeSite::Accumulator | DecodeSite::Fragment { exact: true }
+        )
     }
 }
 
@@ -378,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_fragment_reads_a_code_lifted_unless_narrow() {
-        let fragment = DecodeSite::Fragment;
+        let fragment = DecodeSite::Fragment { exact: true };
         assert_eq!(fragment.reads(e2m1_placed(false), false), e2m1_placed(true));
         assert_eq!(fragment.reads(e2m1_placed(true), true), e2m1_placed(false));
     }
@@ -465,11 +468,20 @@ mod tests {
     }
 
     #[test]
-    fn fragment_multiplies_in_element_only_when_narrow() {
-        assert!(!ScaleSplit::default().multiplies_in_element(DecodeSite::Fragment));
-        let narrow = nvfp4_split(F16, Some(F32), native());
-        assert!(narrow.multiplies_in_element(DecodeSite::Fragment));
+    fn a_fragment_multiplies_exact_products_in_its_element() {
         let wide = nvfp4_split(F16, Some(F16), native());
-        assert!(!wide.multiplies_in_element(DecodeSite::Fragment));
+        assert!(wide.multiplies_in_element(DecodeSite::Fragment { exact: true }));
+    }
+
+    #[test]
+    fn a_fragment_multiplies_inexact_products_in_f32() {
+        let wide = nvfp4_split(F16, Some(F16), native());
+        assert!(!wide.multiplies_in_element(DecodeSite::Fragment { exact: false }));
+    }
+
+    #[test]
+    fn a_narrow_fragment_multiplies_in_its_element() {
+        let narrow = nvfp4_split(F16, Some(F32), native());
+        assert!(narrow.multiplies_in_element(DecodeSite::Fragment { exact: false }));
     }
 }

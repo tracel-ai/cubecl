@@ -54,9 +54,13 @@ pub fn load_box<T: Numeric>(dest: &mut Memory, src: &TmaData) {
         dest.address() == AddressSpace::Shared,
         "load_box: a tensor map should bulk-copy into shared memory only"
     ));
-    let mut meeting = Meeting::new_barrier(false, false, true);
-    meeting.issue_box::<T>(dest, src);
-    meeting.release_write();
-    meeting.acquire_read();
-    meeting.end();
+    let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    sync_async_proxy_shared();
+    let expected = select(UNIT_POS == 0, dest.size_bytes::<T>(), 0);
+    if UNIT_POS == 0 {
+        src.stage_into::<T>(dest, &barrier);
+    }
+    let token = barrier.arrive_and_expect_tx(1, expected);
+    barrier.wait(token);
+    end_blocking_barrier(&barrier);
 }

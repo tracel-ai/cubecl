@@ -147,32 +147,6 @@ impl Meeting {
         }
     }
 
-    /// Allocate a cube-wide barrier rendezvous with no dedicated filling planes: what a blocking
-    /// async copy uses before calling [`end`](Self::end).
-    pub fn new_barrier(
-        #[comptime] collective_full: bool,
-        #[comptime] commits: bool,
-        #[comptime] fences: bool,
-    ) -> Meeting {
-        Meeting::new(
-            comptime!(Rendezvous::Barrier),
-            collective_full,
-            commits,
-            fences,
-            0usize,
-        )
-    }
-
-    /// Issue `src`'s box into `dest` on this barrier meeting's `full` barrier.
-    pub fn issue_box<T: Numeric>(&self, dest: &mut Memory, src: &TmaData) {
-        match self {
-            Meeting::Barrier { full, elected, .. } => issue_box::<T>(dest, src, full, *elected),
-            Meeting::Cube | Meeting::Plane => comptime!(panic!(
-                "Meeting::issue_box: a tensor map's box should be issued on a barrier meeting"
-            )),
-        }
-    }
-
     /// Units that arrive on `full`: the filling planes' where the cube sets planes aside, since
     /// they alone fill, whatever share of the fill is cooperative.
     pub fn producers(#[comptime] collective_full: bool, #[comptime] fillers: usize) -> u32 {
@@ -346,14 +320,15 @@ impl Meeting {
         *reads ^= 1;
     }
 
-    /// [`end`](Meeting::end) of a barrier pair: once the cube meets, one unit invalidates both,
-    /// then the cube meets again so no subsequent allocation or loop iteration races invalidation.
+    /// [`end`](Meeting::end) of a barrier pair: once the cube meets, one unit invalidates both.
+    /// No second meeting is needed: the unit that invalidates is the one that initializes a pair
+    /// built again in their place, and [`Barrier::shared`] meets the cube before any other unit
+    /// touches it; the pair's memory is never freed to anything else.
     fn end_barrier_pair(full: &Shared<Barrier>, empty: &Shared<Barrier>) {
         sync_cube();
         if UNIT_POS == 0 {
             Meeting::invalidate_barrier_pair(full, empty);
         }
-        sync_cube();
     }
 
     /// Invalidate `full` and `empty`.

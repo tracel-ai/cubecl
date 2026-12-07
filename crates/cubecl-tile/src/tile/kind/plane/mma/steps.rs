@@ -182,7 +182,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     let size!(WP) = per_line;
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
     let factor = src.innermost_factor();
-    let decoder = super::lane_runs::fragment_decoder(src);
+    let decoder = super::lane_runs::fragment_decoder::<T>(src);
 
     // The unit's column, and its byte of every word as a shift: a runtime index into a vector of
     // registers lowers to local memory, a shift stays in registers.
