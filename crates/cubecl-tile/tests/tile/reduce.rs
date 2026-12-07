@@ -6,7 +6,7 @@
 //! machinery of conv.
 #![allow(non_snake_case)]
 
-use crate::support::{HostData, HostDataType, TestInput};
+use crate::support::{HostData, HostDataType, TestInput, skip_unless_plane_holds};
 use cubecl::{
     prelude::*,
     zspace::{Shape, shape},
@@ -1432,8 +1432,12 @@ fn resident_max_over_unit_split_contraction() {
 #[test]
 fn resident_max_over_unit_group_k() {
     let client = cubecl::test_device().client();
+    let group_units = 8usize;
+    if skip_unless_plane_holds(&client, group_units as u32) {
+        return;
+    }
     let plane_size = client.properties().hardware.plane_size_max as usize;
-    let (group_units, kr, n) = (8usize, 2usize, 2usize);
+    let (kr, n) = (2usize, 2usize);
     let (groups, k) = (plane_size / group_units, group_units * kr);
     let m = groups;
 
