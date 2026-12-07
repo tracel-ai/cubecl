@@ -143,10 +143,18 @@ impl ArtifactCompiler for HipArtifactCompiler {
 
         if std::env::var_os("R24_TRACE").is_some() {
             let regs = CodeObject::from_bytes(&binary).registers();
+            static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "r24 kernel {} regs(vgpr,sgpr,lds,spills)={regs:?} dyn_smem={shared_mem_bytes}",
+                "r24 kernel #{n} {} regs(vgpr,sgpr,lds,spills)={regs:?} dyn_smem={shared_mem_bytes}",
                 lowered.entrypoint_name
             );
+            if let Some(dir) = std::env::var_os("R24_DUMP") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(format!("k{n}.co")), &binary);
+                let _ = std::fs::write(dir.join(format!("k{n}.cpp")), &lowered.source);
+            }
         }
         Ok(HipArtifact {
             entrypoint_name: lowered.entrypoint_name,
