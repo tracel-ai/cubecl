@@ -161,7 +161,7 @@ impl AnalysisState for Executable {
     }
 
     fn add_dependency(&self, dependent: SolverWorkItem) {
-        if !self.is_live {
+        if !self.live {
             self.dependents.borrow_mut().insert(dependent);
         }
     }
