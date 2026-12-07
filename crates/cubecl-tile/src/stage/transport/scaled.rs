@@ -683,10 +683,39 @@ const INTERLEAVED_HIGH: u32 = 0x0703_0602;
 /// of codes 0 to 3 in the first word, 4 to 7 in the second.
 #[cube(harness)]
 fn e2m1_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32) {
-    (
-        e2m1_products_from::<O>(scale, 0usize),
-        e2m1_products_from::<O>(scale, FP8_PER_WORD),
-    )
+    let mut low = 0u32.runtime();
+    let mut high = 0u32.runtime();
+    // R24 spike: under a power of two whose products e4m3 holds as normals (2^-5 to 2^6), each
+    // product's byte is its code's at 2^0 with the exponent added: integers, no f32 product.
+    let fast = if comptime!(is_e4m3::<O>()) {
+        let bits = u32::reinterpret(scale);
+        let exponent = i32::cast_from((bits >> 23u32) & 0xffu32) - 127i32;
+        (bits & 0x807f_ffffu32) == 0u32 && exponent >= -5i32 && exponent <= 6i32
+    } else {
+        false.runtime()
+    };
+    if fast {
+        let bits = u32::reinterpret(scale);
+        let shift = u32::cast_from(i32::cast_from((bits >> 23u32) & 0xffu32) - 127i32) << 3u32;
+        // Codes 1 to 3 (0.5, 1, 1.5) and 4 to 7 (2, 3, 4, 6) at 2^0; code 0 stays zero.
+        low = E2M1_E4M3_LOW + shift * 0x0101_0100u32;
+        high = E2M1_E4M3_HIGH + shift * 0x0101_0101u32;
+    } else {
+        low = e2m1_products_from::<O>(scale, 0usize);
+        high = e2m1_products_from::<O>(scale, FP8_PER_WORD);
+    }
+    (low, high)
+}
+
+/// R24 spike: the e4m3 bytes of the e2m1 magnitudes 0, 0.5, 1, 1.5 and of 2, 3, 4, 6.
+const E2M1_E4M3_LOW: u32 = 0x3C38_3000;
+const E2M1_E4M3_HIGH: u32 = 0x4C48_4440;
+
+/// Whether `O` is `e4m3`.
+#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
+#[cube]
+fn is_e4m3<O: Numeric>() -> comptime_type!(bool) {
+    intrinsic!(|scope| matches!(O::elem_type(scope), ElemType::Float(FloatKind::E4M3)))
 }
 
 /// [`e2m1_products_scaled_by`] of the four codes from `first` on.
@@ -769,6 +798,25 @@ mod tests {
             ..e2m1_load(16, 8)
         };
         assert!(!plain.holds_e2m1_words());
+    }
+
+    /// R24 spike: the integer table's bytes under 2^-5 to 2^6 are each product's e4m3, as the f32
+    /// path rounds it.
+    #[test]
+    fn the_integer_table_is_each_product_in_e4m3() {
+        use cubecl_common::e4m3;
+        for e in -5i32..=6 {
+            let scale = 2f32.powi(e);
+            let shift = (e as u32) << 3;
+            let low = E2M1_E4M3_LOW.wrapping_add(shift.wrapping_mul(0x0101_0100));
+            let high = E2M1_E4M3_HIGH.wrapping_add(shift.wrapping_mul(0x0101_0101));
+            let got: Vec<u8> = [low, high].iter().flat_map(|b| b.to_le_bytes()).collect();
+            let want: Vec<u8> = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+                .iter()
+                .map(|m| e4m3::from_f32(m * scale).to_bits())
+                .collect();
+            assert_eq!(got, want, "scale {scale}");
+        }
     }
 
     /// The sixteen `e2m1` codes of two words, each looked up in bytes that name its magnitude.
