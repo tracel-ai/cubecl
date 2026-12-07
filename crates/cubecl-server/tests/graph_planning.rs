@@ -211,6 +211,30 @@ fn an_output_placed_after_a_reclaim_is_where_the_recording_finds_it() {
     graph.expect("the recording seals");
 }
 
+/// A window opened again on a stream that already records is refused, and leaves the recording
+/// under way to seal. The output fills the page apart it took, so no room is left there.
+#[test]
+fn a_window_opened_twice_leaves_the_recording_to_seal() {
+    const OUTPUT_BYTES: u64 = 16 * MIB;
+    let mut server = FakeServer::new();
+    server.prepare(OWNER);
+    let first = server.work_of(OWNER, OUTPUT_BYTES).unwrap();
+    assert!(!server.end_run(OWNER).unwrap(), "a first run");
+    drop(first);
+    server.start_run(OWNER).unwrap();
+    let second = server.work_of(OWNER, OUTPUT_BYTES).unwrap();
+    assert!(server.end_run(OWNER).unwrap(), "two runs allocated alike");
+    drop(second);
+
+    server.begin(OWNER);
+    let output = server.work_of(OWNER, OUTPUT_BYTES).unwrap();
+
+    let reopened = Window::on(&mut server.command(OWNER)).begin();
+    assert!(reopened.is_err(), "the window is already open");
+    server.seal(OWNER).expect("the recording should seal");
+    drop(output);
+}
+
 /// A planning run that allocates fewer buffers than the run before it keeps its output where that
 /// run's plan placed a temporary, on the shared room, and still settles. The recording follows its
 /// plan and places the output apart, in room no planning run grew, which the window makes before

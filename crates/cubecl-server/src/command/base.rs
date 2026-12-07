@@ -840,6 +840,11 @@ impl<D: Driver> Command<'_, D> {
     /// planning run may have kept one on the shared room, and the room apart the recording places
     /// it in was then never grown.
     ///
+    /// # Guarantees
+    ///
+    /// The room stays free for an output of each size until a page is released, which no
+    /// reservation of a recording does.
+    ///
     /// # Errors
     ///
     /// Whatever the reservation of one of them reports.

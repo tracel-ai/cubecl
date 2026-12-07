@@ -312,6 +312,13 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     /// found — capture state back to none — so the whole prepare-then-open
     /// sequence can be retried.
     pub fn begin(&mut self) -> Result<(), ServerError> {
+        // Refused before anything is reserved: a reservation the open window cannot serve
+        // would fail its live recording.
+        if self.stream().capturing().is_recording() {
+            return Err(ServerError::graph_state(
+                "begin_capture: a graph capture is already recording on this stream",
+            ));
+        }
         // A recording with no plan could put an output on room another graph's
         // replay writes.
         if !self.stream().capturing().has_plan() {
