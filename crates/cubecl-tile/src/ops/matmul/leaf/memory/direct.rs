@@ -159,7 +159,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
             cols: shape.cols,
         });
         let unit_share = acc_view.unit_share();
-        let in_bounds_block = comptime!(at.in_bounds_block());
+        let in_bounds_block = at.in_bounds_block();
         let edge_block = comptime!(at.edge_block(split_edge, unit_share.reduces()));
         registers::accumulate_split::<E, V, A>(
             &mut acc_view,

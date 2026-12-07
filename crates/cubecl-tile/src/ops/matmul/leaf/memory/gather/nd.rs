@@ -88,7 +88,7 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
                     &batch,
                     problem.clone(),
                     config,
-                    comptime!(at.in_bounds_block().unroll),
+                    at.in_bounds_block().unroll,
                     semiring,
                 );
             },

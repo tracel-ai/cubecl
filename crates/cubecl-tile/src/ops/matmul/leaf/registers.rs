@@ -519,10 +519,10 @@ pub fn accumulate_split<E: Numeric, V: Size, A: Size>(
 ) {
     let unit_share = acc.unit_share();
     let reduces = comptime!(unit_share.reduces());
-    if comptime!(split && !reduces) {
+    if split && !reduces {
         accumulate_per_branch::<E, V, A>(acc, at, inside, in_bounds, edge);
     } else {
-        let block = comptime!(at.edge_block(split, reduces));
+        let block = at.edge_block(split, reduces);
         let mut c = seed::<E, V, A>(acc, block, at.spread, at.accumulator_width, at.cols);
         if split {
             run_split(&mut c, inside, in_bounds, edge);
@@ -544,9 +544,9 @@ fn accumulate_per_branch<E: Numeric, V: Size, A: Size>(
     edge: impl FnOnce(&mut Array<Vector<E, V>>),
 ) {
     if inside {
-        accumulate::<E, V, A>(acc, at, comptime!(at.in_bounds_block()), in_bounds);
+        accumulate::<E, V, A>(acc, at, at.in_bounds_block(), in_bounds);
     } else {
-        accumulate::<E, V, A>(acc, at, comptime!(at.block), edge);
+        accumulate::<E, V, A>(acc, at, at.block, edge);
     }
 }
 

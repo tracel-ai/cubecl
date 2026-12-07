@@ -339,7 +339,7 @@ fn block_team(shares: u32, width: u32, plane: u32) -> u32 {
     #[unroll]
     for _ in 0..MAX_TEAM_DOUBLINGS {
         let next = team * 2u32;
-        if next <= spare && next <= plane && width % next == 0u32 {
+        if next <= spare && next <= plane && width.is_multiple_of(next) {
             team = next;
         }
     }
