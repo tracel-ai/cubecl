@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use core::convert::Infallible;
 
 use crate::bytes::Bytes;
-use crate::persistence::{InsertSummary, Origin, Storage, storage};
+use crate::persistence::{EntryKeeper, InsertSummary, Namespace, Origin};
 
 use super::Bundle;
 
@@ -58,7 +58,7 @@ pub struct ImportReport {
 /// target another one.
 pub fn import(bundle: &dyn Bundle) -> ImportReport {
     let opened: Result<_, Infallible> =
-        import_into(bundle, |namespace| Ok(storage::open(namespace)));
+        import_into(bundle, |namespace| Ok(Namespace::from(namespace).open_keeper()));
     let Ok(report) = opened;
     report
 }
@@ -73,7 +73,7 @@ pub fn import(bundle: &dyn Bundle) -> ImportReport {
 /// imported, which is harmless: importing again skips them.
 pub(crate) fn import_into<E>(
     bundle: &dyn Bundle,
-    open: impl Fn(&str) -> Result<Box<dyn Storage>, E>,
+    open: impl Fn(&str) -> Result<Box<dyn EntryKeeper>, E>,
 ) -> Result<ImportReport, E> {
     let mut report = ImportReport::default();
 
@@ -88,10 +88,7 @@ pub(crate) fn import_into<E>(
                 return;
             }
 
-            let summary = target.insert_many(&mut batch.drain(..), Origin::Imported);
-            total.stored += summary.stored;
-            total.conflict += summary.conflict;
-            total.failed += summary.failed;
+            *total = *total + target.keep_many(&mut batch.drain(..), Origin::Imported);
         };
 
         bundle.scan(&namespace, &mut |key, value| {
@@ -107,16 +104,19 @@ pub(crate) fn import_into<E>(
         });
         commit(&mut batch, &mut total);
 
-        let (imported, skipped) = (total.stored, total.conflict);
+        let (imported, skipped) = (total.stored_count, total.conflict_count);
         log::debug!("Imported {imported} entries into {namespace} ({skipped} already present)");
-        if total.failed > 0 {
-            log::warn!("Failed to import {} entries into {namespace}", total.failed);
+        if total.failed_count > 0 {
+            log::warn!(
+                "Failed to import {} entries into {namespace}",
+                total.failed_count
+            );
         }
 
         report.namespaces.push(namespace);
         report.imported += imported;
         report.skipped += skipped;
-        report.failed += total.failed;
+        report.failed += total.failed_count;
     }
 
     log::info!(

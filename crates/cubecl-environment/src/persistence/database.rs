@@ -1,15 +1,13 @@
 //! The database file shared by every namespace of an environment, on the
 //! engine [`sql`] names.
 //!
-//! Every statement runs to completion on the spot, so the [`Storage`] this
-//! module hands out is synchronous like every other. Opening is the
-//! exception: the browser reaches its files through promises. The database
-//! therefore opens through an `async` step ([`open_ahead`]), which a page
-//! awaits once before anything needs it; natively a storage opens the
-//! database itself on first use, blocking on the file system as a file read
-//! would.
+//! Every statement runs to completion on the spot, so the keepers this module
+//! serves are synchronous like every other. Opening is the exception: the
+//! browser reaches its files through promises. The database therefore opens
+//! through an `async` step ([`open_ahead`]), which a page awaits once before
+//! anything needs it; natively a keeper opens the database itself on first
+//! use, blocking on the file system as a file read would.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -18,8 +16,8 @@ use core::ops::Range;
 
 use hashbrown::HashMap;
 
-use super::sql::{self, Behavior, Opening, SqlError, Transaction};
-use super::{InsertSummary, Insertion, NamespaceSummary, Origin, Storage};
+use super::sql::{self, Opening, Param, SqlError, Transaction, TransactionStart};
+use super::{InsertSummary, Insertion, NamespaceSummary, Origin};
 use crate::bytes::Bytes;
 use crate::sync::{LazyLock, Mutex};
 
@@ -30,7 +28,7 @@ use crate::sync::{LazyLock, Mutex};
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// The `meta` key holding [`SCHEMA_VERSION`].
-pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
+pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Created first and never dropped, so the schema version survives a rebuild
 /// of the entries table.
@@ -83,7 +81,7 @@ const SWAP_INCOMING: [&str; 2] = [
 
 const DROP_ENTRIES: &str = "DROP TABLE IF EXISTS entries";
 
-/// The [`Storage`] insert rule in one statement: insert-only, except that a
+/// The keeper's insert rule in one statement: insert-only, except that a
 /// local value (origin 0) replaces an imported one (origin 1). The primary
 /// key arbitrates, so the check and the write are one atomic step, and the
 /// count of changed rows says whether anything was stored.
@@ -119,10 +117,16 @@ const SUMMARY: &str = "SELECT namespace, COUNT(*), SUM(length(key) + length(valu
 
 const NAMESPACES: &str = "SELECT DISTINCT namespace FROM entries ORDER BY namespace";
 
+/// What a failure names when a call spans every namespace.
+const NO_NAMESPACE: &str = "";
+
 type DatabaseResult = Result<Arc<sql::Database>, String>;
 
+/// Where one location of the registry stands.
 enum DatabaseState {
+    /// An opener is at work; each sender waits on its result, in the order it arrived.
     Opening(Vec<async_channel::Sender<DatabaseResult>>),
+    /// Open, and served to every keeper of the location.
     Ready(Arc<sql::Database>),
 }
 
@@ -157,55 +161,34 @@ pub enum Access {
 /// environment's ([`open_active`](Self::open_active)), or any other
 /// ([`open_at`](Self::open_at)).
 ///
-/// A [`DatabaseStorage`] is this bound to one namespace. The records of a build
-/// ([`crate::records`]) span namespaces — the sessions', and one per record
-/// kind — and are read and written through this instead.
+/// A keeper of a namespace is this bound to one namespace. The records of a
+/// build ([`crate::records`]) span namespaces — the sessions', and one per
+/// record kind — and are read and written through this instead.
+///
+/// # Guarantees
+///
+/// - A handle is a connection of its own natively, which serves one call at a time;
+///   other handles to the file, of this process or another, are coordinated by the
+///   file's locks.
+/// - A statement the engine refuses is logged, naming the file, the cause and what to do,
+///   and is answered as each function says, never as a panic.
 pub struct Database {
-    /// A connection serves one call at a time, so each handle holds one and
-    /// takes it in turn.
-    connection: Mutex<sql::Connection>,
-    location: String,
+    runner: Runner,
     /// Read by [`into_standalone`](Self::into_standalone), which only a file
     /// system has.
     #[cfg_attr(browser_cache, expect(dead_code, reason = "native only"))]
     access: Access,
 }
 
-impl core::fmt::Debug for Database {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("Database")
-            .field("location", &self.location)
-            .finish()
-    }
-}
-
 impl Database {
-    /// A connection to the active environment's database.
-    fn open() -> Result<Self, String> {
-        let location = location()?;
-        let database = database()?;
-        let connection = connect(&database).map_err(error)?;
-
-        Ok(Self {
-            connection: Mutex::new(connection),
-            location,
-            access: Access::ReadWrite,
-        })
-    }
-
     /// The active environment's database, or `None` when it can't be opened:
     /// a read-only mount, a missing parent directory, a browser page that
     /// hasn't awaited [`crate::environment::open`]. Callers go without
-    /// rather than fail.
+    /// rather than fail, and the failure is logged.
     pub fn open_active() -> Option<Self> {
-        match Self::open() {
-            Ok(database) => Some(database),
-            Err(error) => {
-                log::warn!("Unable to open the {} cache: {error}", sql::ENGINE);
-                None
-            }
-        }
+        Self::try_open_active()
+            .inspect_err(|error| log::warn!("Unable to open the {} cache: {error}", sql::ENGINE))
+            .ok()
     }
 
     /// The environment database file at `path`, whichever environment is
@@ -227,130 +210,66 @@ impl Database {
             .ok_or_else(|| format!("database path {path:?} is not valid UTF-8"))?
             .to_string();
         let database = crate::future::block_on(open_at_path(&location, access))?;
-        let connection = connect(&database).map_err(error)?;
-
         Ok(Self {
-            connection: Mutex::new(connection),
-            location,
+            runner: Runner::connected(&database, location)?,
             access,
         })
     }
 
-    /// Runs `operation` on the connection, for the table beside the entries
-    /// (a bundle's manifest).
-    #[cfg(native_cache)]
-    pub(crate) fn with_connection<T>(&self, operation: impl FnOnce(&sql::Connection) -> T) -> T {
-        operation(&self.connection.lock())
-    }
-
-    /// Runs `operation` on the connection, logging a failure under `name`
-    /// against `namespace` and reporting it as a message.
-    fn run<T>(
-        &self,
-        name: &str,
-        namespace: &str,
-        operation: impl FnOnce(&sql::Connection) -> Result<T, SqlError>,
-    ) -> Result<T, String> {
-        let connection = self.connection.lock();
-        operation(&connection)
-            .map_err(|fault| self.failed(name, namespace, explain(&fault, &self.location)))
-    }
-
-    /// The failure to `name` `namespace` for `reason`, which names the file, the cause and
-    /// what to do: logged, and reported.
-    fn failed(&self, name: &str, namespace: &str, reason: String) -> String {
-        let failure = format!(
-            "unable to {name} {}: {reason}",
-            describe(&self.location, namespace)
-        );
-        log::warn!("{failure}");
-        failure
-    }
-
-    /// The value stored under `key` in `namespace`.
+    /// The value stored under `key` in `namespace`; a read that fails is a miss.
     pub fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
-        self.run("read", namespace, |connection| {
-            select_on(connection, namespace, key)
-        })
-        .unwrap_or_default()
+        self.runner
+            .run("read", namespace, |connection| {
+                select_on(connection, namespace, key)
+            })
+            .unwrap_or_default()
     }
 
-    /// Stores `value` under `key`. See [`Storage`] for the rules; in short, a
-    /// local value replaces an imported one and nothing else overwrites.
+    /// Stores `value` under `key` in `namespace`, under the rules of
+    /// [`EntryKeeper::keep`](super::EntryKeeper::keep): a local value replaces an imported
+    /// one and nothing else overwrites.
     pub fn insert(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
-        self.run("write", namespace, |connection| {
-            insert_on(connection, namespace, key, value, origin)
-        })
-        .unwrap_or_else(Insertion::Failed)
+        self.runner
+            .run("write", namespace, |connection| {
+                insert_on(connection, namespace, key, value, origin)
+            })
+            .unwrap_or_else(Insertion::Failed)
     }
 
-    /// Stores `value` under `key`, overwriting whatever is there.
+    /// Stores `value` under `key` in `namespace`, overwriting whatever is there.
     pub fn replace(&self, namespace: &str, key: &[u8], value: &[u8], origin: Origin) -> Insertion {
-        self.run("replace", namespace, |connection| {
-            let params = [
-                namespace.into(),
-                key.into(),
-                value.into(),
-                origin_code(origin).into(),
-            ];
-            connection.execute(REPLACE, &params)?;
-            Ok(Insertion::Stored)
-        })
-        .unwrap_or_else(Insertion::Failed)
+        self.runner
+            .run("replace", namespace, |connection| {
+                replace_on(connection, namespace, key, value, origin)
+            })
+            .unwrap_or_else(Insertion::Failed)
     }
 
-    /// Stores every entry of `entries` under the rules of
+    /// Stores every entry of `entries` in `namespace` under the rules of
     /// [`insert`](Self::insert), in one transaction: it holds the writer once
     /// rather than once per entry, and lands as a whole.
+    ///
+    /// # Assumptions
+    ///
+    /// - `entries` makes no call on this database, which is busy until they are all
+    ///   stored.
+    ///
+    /// # Guarantees
+    ///
+    /// - A statement that fails stops the batch: what the transaction held, and what
+    ///   follows in `entries`, are counted failed, since the engine may have rolled the
+    ///   transaction back.
     pub fn insert_many(
         &self,
         namespace: &str,
         entries: &mut dyn Iterator<Item = (Bytes, Bytes)>,
         origin: Origin,
     ) -> InsertSummary {
-        let connection = self.connection.lock();
-        let transaction = match Transaction::new(&connection, write_transaction()) {
-            Ok(transaction) => transaction,
-            Err(err) => {
-                self.failed("batch write", namespace, error(err));
-                return InsertSummary {
-                    failed: entries.count(),
-                    ..InsertSummary::default()
-                };
-            }
-        };
-
-        let mut summary = InsertSummary::default();
-        while let Some((key, value)) = entries.next() {
-            match insert_on(&transaction, namespace, &key, &value, origin) {
-                Ok(insertion) => summary.record(&insertion),
-                // The engine may have rolled the whole transaction back, so
-                // nothing of it is durable, and what follows would land
-                // outside it: the batch stops here.
-                Err(err) => {
-                    self.failed("batch write", namespace, error(err));
-                    return InsertSummary {
-                        stored: 0,
-                        conflict: summary.conflict,
-                        failed: summary.failed + summary.stored + 1 + entries.count(),
-                    };
-                }
-            }
-        }
-        if let Err(err) = transaction.commit() {
-            log::warn!(
-                "Unable to commit a batch write to {}: {err}",
-                describe(&self.location, namespace)
-            );
-            summary.failed += summary.stored;
-            summary.stored = 0;
-        }
-        summary
+        self.runner.insert_many(namespace, entries, origin)
     }
 
     /// Replaces every entry with those of `source`, stored as
-    /// [`Origin::Imported`], or with nothing without one, as a whole: a
-    /// failure leaves the entries as they were.
+    /// [`Origin::Imported`], or with nothing without one.
     ///
     /// The entries of `source` are copied into a table beside the entries in
     /// batches of at most [`COPY_BATCH_BYTES`], each its own write, and that
@@ -363,8 +282,12 @@ impl Database {
     ///
     /// # Assumptions
     ///
-    /// - `source` is another handle than this one, and no other thread
-    ///   replaces `source` with this one meanwhile.
+    /// - `source` is another handle than this one, and no other thread replaces
+    ///   `source` with this one meanwhile.
+    ///
+    /// # Guarantees
+    ///
+    /// - A failure leaves the entries as they were.
     ///
     /// # Errors
     ///
@@ -375,77 +298,54 @@ impl Database {
     /// When `source` is this handle, which breaks the Assumption above.
     #[cfg(native_cache)]
     pub fn replace_with(&self, source: Option<&Database>) -> Result<(), String> {
-        assert!(
-            source.is_none_or(|source| !core::ptr::eq(self, source)),
-            "a database should be replaced with another one's entries"
-        );
-        let connection = self.connection.lock();
-        let source = source.map(|source| source.connection.lock());
-        copy_in_batches(&connection, source.as_deref())
-            .inspect_err(|err| log::warn!("Unable to replace {}: {err}", self.location))?;
-        restart_log(&connection, &self.location);
-        Ok(())
+        self.runner
+            .replace_with(source.map(|source| &source.runner))
     }
 
-    /// Visits every entry of `namespace`.
+    /// Visits every entry of `namespace`, as
+    /// [`scan_with_origin`](Self::scan_with_origin) does without the origin.
     ///
     /// # Assumptions
     ///
-    /// - `visit` makes no call on this database, which is busy until the
-    ///   scan returns.
+    /// - `visit` makes no call on this database, which is busy until the scan returns.
     pub fn scan(&self, namespace: &str, visit: &mut dyn FnMut(&[u8], &[u8])) {
         self.scan_with_origin(namespace, &mut |key, value, _| visit(key, value));
     }
 
-    /// Deletes every entry of `namespace`. Logs a failed delete rather than
-    /// reporting it; see the [`Storage`] contract.
-    pub fn purge(&self, namespace: &str) {
-        let _ = self.run("purge", namespace, |connection| {
-            connection.execute(PURGE, &[namespace.into()]).map(|_| ())
+    /// Deletes every entry of `namespace`; a delete that fails is logged, not reported,
+    /// as [`EntryKeeper::purge`](super::EntryKeeper::purge) does.
+    pub fn purge_namespace(&self, namespace: &str) {
+        let _ = self.runner.run("purge", namespace, |connection| {
+            purge_namespace_on(connection, namespace)
         });
     }
 
-    /// Deletes the entry of `namespace` under `key`, with the same failure
-    /// contract as [`purge`](Self::purge).
+    /// Deletes the entry of `namespace` under `key`, failing as
+    /// [`purge_namespace`](Self::purge_namespace) does.
     pub fn purge_key(&self, namespace: &str, key: &[u8]) {
-        let _ = self.run("purge a key from", namespace, |connection| {
-            connection
-                .execute(PURGE_KEY, &[namespace.into(), key.into()])
-                .map(|_| ())
+        let _ = self.runner.run("purge a key from", namespace, |connection| {
+            purge_key_on(connection, namespace, key)
         });
     }
 
-    /// Deletes every entry of each namespace in `namespaces`, compared as bytes, with the same
-    /// failure contract as [`purge`](Self::purge).
+    /// Deletes every entry of each namespace in `namespaces`, compared as bytes, failing
+    /// as [`purge_namespace`](Self::purge_namespace) does.
     pub fn purge_range(&self, namespaces: Range<&str>) {
-        let _ = self.run(
-            "purge the namespaces from",
-            namespaces.start,
-            |connection| {
-                connection
-                    .execute(
-                        PURGE_RANGE,
-                        &[namespaces.start.into(), namespaces.end.into()],
-                    )
-                    .map(|_| ())
-            },
-        );
+        let _ = self.runner.run("purge the namespaces from", namespaces.start, |connection| {
+            purge_range_on(connection, namespaces.clone())
+        });
     }
 
     /// Visits every entry of `namespace` with the [`Origin`] it was stored
-    /// under: whether this environment computed it or imported it.
+    /// under: whether this environment computed it or imported it. A read that fails ends
+    /// the visit, and is logged.
     ///
     /// # Assumptions
     ///
-    /// - `visit` makes no call on this database, which is busy until the
-    ///   scan returns.
+    /// - `visit` makes no call on this database, which is busy until the scan returns.
     pub fn scan_with_origin(&self, namespace: &str, visit: &mut OriginVisitor<'_>) {
-        let _ = self.run("scan", namespace, |connection| {
-            connection.query(SCAN, &[namespace.into()], &mut |row| {
-                let origin = origin_of(row.integer(2)?);
-                visit(&row.blob(0)?, &row.blob(1)?, origin);
-                Ok::<_, SqlError>(())
-            })
+        let _ = self.runner.run("scan", namespace, |connection| {
+            scan_on(connection, namespace, visit)
         });
     }
 
@@ -455,7 +355,7 @@ impl Database {
     ///
     /// The database refused the count, in its words.
     pub fn summary(&self) -> Result<Vec<NamespaceSummary>, String> {
-        self.run("summarize", "", summarize)
+        self.runner.run("summarize", NO_NAMESPACE, summarize)
     }
 
     /// Whether the file was last left [standalone](Self::into_standalone): a
@@ -463,68 +363,64 @@ impl Database {
     /// a WAL one.
     #[cfg(native_cache)]
     pub fn is_standalone(&self) -> bool {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let mut header = [0u8; 2];
-        std::fs::File::open(&self.location)
-            .and_then(|mut file| {
-                file.seek(SeekFrom::Start(JOURNAL_MODE_BYTES.start))?;
-                file.read_exact(&mut header)
-            })
-            .is_ok_and(|()| header == LEGACY_JOURNAL)
+        is_standalone_file(self.runner.location())
     }
 
     /// Folds the WAL into the file and switches it to a rollback journal, so
     /// that it stands on its own and opens from a directory nobody may write,
-    /// as an exported bundle does.
+    /// as an exported bundle does. Consumes the handle, whose connection is
+    /// closed once the journal mode changed.
     ///
-    /// Consumes the handle, whose connection is closed once the journal mode
-    /// changed. Nothing else in the process may have the file open: the
-    /// journal mode can't change while another connection holds it.
+    /// # Assumptions
+    ///
+    /// - No other connection holds the file: the journal mode can't change while one
+    ///   does. Other handles from [`open_at`](Self::open_at) on the same file are the
+    ///   caller's to drop first.
     ///
     /// # Errors
     ///
     /// When the handle was opened [`Access::ReadOnly`], when the file is an
     /// environment's this process has open (the active one's, or one it was
     /// active on earlier), and when the journal mode does not change.
-    /// Other handles from [`open_at`](Self::open_at) on the same file are
-    /// the caller's to drop first.
     #[cfg(native_cache)]
     pub fn into_standalone(self) -> Result<(), String> {
-        let Self {
-            connection,
-            location,
-            access,
-            ..
-        } = self;
-        if access == Access::ReadOnly {
-            return Err(format!("{location} was opened read-only"));
-        }
-        let shared = DATABASES.lock().keys().any(|opened| {
-            same_file(
-                std::path::Path::new(opened),
-                std::path::Path::new(&location),
-            )
-        });
-        if shared {
-            return Err(format!(
-                "{location} is open as an environment's database in this process"
-            ));
-        }
-        make_standalone(connection.into_inner(), std::path::Path::new(&location))
+        self.runner.into_standalone(self.access)
     }
 
-    /// The names of every namespace this database holds.
+    /// The names of every namespace this database holds; none when the read fails.
     pub fn namespaces(&self) -> Vec<String> {
-        self.run("list the namespaces of", "", |connection| {
-            let mut namespaces = Vec::new();
-            connection.query(NAMESPACES, &[], &mut |row| {
-                namespaces.push(row.text(0)?);
-                Ok::<_, SqlError>(())
-            })?;
-            Ok(namespaces)
+        self.runner
+            .run("list the namespaces of", NO_NAMESPACE, namespaces_on)
+            .unwrap_or_default()
+    }
+}
+
+impl Database {
+    /// A connection to the active environment's database.
+    pub(crate) fn try_open_active() -> Result<Self, String> {
+        let database = database()?;
+        Ok(Self {
+            runner: Runner::connected(&database, location()?)?,
+            access: Access::ReadWrite,
         })
-        .unwrap_or_default()
+    }
+
+    /// Runs `operation` on the connection, for the table beside the entries (a bundle's
+    /// manifest).
+    #[cfg(native_cache)]
+    pub(crate) fn with_connection<T>(&self, operation: impl FnOnce(&sql::Connection) -> T) -> T {
+        self.runner.with_connection(operation)
+    }
+
+    /// The file, as messages name it.
+    pub(crate) fn location(&self) -> &str {
+        self.runner.location()
+    }
+}
+
+impl core::fmt::Debug for Database {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.runner, formatter)
     }
 }
 
@@ -545,7 +441,154 @@ impl crate::bundle::Bundle for Database {
     }
 
     fn describe(&self) -> String {
-        self.location.clone()
+        self.location().to_string()
+    }
+}
+
+/// Runs the calls of one [`Database`] handle on its connection, one at a time, and
+/// explains a failure: it names the file, the cause and what to do, logs it, and reports
+/// it.
+struct Runner {
+    connection: Mutex<sql::Connection>,
+    location: String,
+}
+
+impl Runner {
+    /// Runs `operation` on the connection, a failure explained against `namespace` and the
+    /// call `name` names.
+    pub fn run<T>(
+        &self,
+        name: &str,
+        namespace: &str,
+        operation: impl FnOnce(&sql::Connection) -> Result<T, SqlError>,
+    ) -> Result<T, String> {
+        operation(&self.connection.lock())
+            .map_err(|error| self.failed(name, namespace, &error))
+    }
+}
+
+impl Runner {
+    /// A connection to `database`, at `location`.
+    fn connected(database: &sql::Database, location: String) -> Result<Self, String> {
+        Ok(Self {
+            connection: Mutex::new(connect(database).map_err(self::error)?),
+            location,
+        })
+    }
+
+    fn location(&self) -> &str {
+        &self.location
+    }
+
+    /// The failure of the call `name` names on `namespace` for `error`: logged, and
+    /// reported.
+    fn failed(&self, name: &str, namespace: &str, error: &SqlError) -> String {
+        let failure = format!(
+            "unable to {name} {}: {}",
+            describe(&self.location, namespace),
+            explain(error, &self.location)
+        );
+        log::warn!("{failure}");
+        failure
+    }
+
+    #[cfg(native_cache)]
+    fn with_connection<T>(&self, operation: impl FnOnce(&sql::Connection) -> T) -> T {
+        operation(&self.connection.lock())
+    }
+
+    /// [`Database::insert_many`].
+    fn insert_many(
+        &self,
+        namespace: &str,
+        entries: &mut dyn Iterator<Item = (Bytes, Bytes)>,
+        origin: Origin,
+    ) -> InsertSummary {
+        let connection = self.connection.lock();
+        let transaction = match Transaction::new(&connection, write_transaction()) {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return self.refused_batch(namespace, &error, InsertSummary::default(), entries);
+            }
+        };
+        let mut summary = InsertSummary::default();
+        while let Some((key, value)) = entries.next() {
+            match insert_on(&transaction, namespace, &key, &value, origin) {
+                Ok(insertion) => summary = summary + InsertSummary::from_insertion(&insertion),
+                // The engine may have rolled the whole transaction back, so nothing of it
+                // is durable, and what follows would land outside it: the batch stops.
+                Err(error) => {
+                    let failed = InsertSummary {
+                        failed_count: 1,
+                        ..InsertSummary::default()
+                    };
+                    return self.refused_batch(namespace, &error, summary + failed, entries);
+                }
+            }
+        }
+        match transaction.commit() {
+            Ok(()) => summary,
+            Err(error) => self.refused_batch(namespace, &error, summary, &mut core::iter::empty()),
+        }
+    }
+
+    /// `summary` of a batch the engine refused for `error`, which is logged: what it
+    /// stored is not durable, and `rest` was never written, so both count failed.
+    fn refused_batch(
+        &self,
+        namespace: &str,
+        error: &SqlError,
+        summary: InsertSummary,
+        rest: &mut dyn Iterator<Item = (Bytes, Bytes)>,
+    ) -> InsertSummary {
+        self.failed("batch write", namespace, error);
+        InsertSummary {
+            stored_count: 0,
+            conflict_count: summary.conflict_count,
+            failed_count: summary.failed_count + summary.stored_count + rest.count(),
+        }
+    }
+
+    /// [`Database::replace_with`].
+    #[cfg(native_cache)]
+    fn replace_with(&self, source: Option<&Runner>) -> Result<(), String> {
+        assert!(
+            source.is_none_or(|source| !core::ptr::eq(self, source)),
+            "a database should be replaced with another one's entries"
+        );
+        let connection = self.connection.lock();
+        let source = source.map(|source| source.connection.lock());
+        copy_in_batches(&connection, source.as_deref())
+            .inspect_err(|err| log::warn!("Unable to replace {}: {err}", self.location))?;
+        restart_log(&connection, &self.location);
+        Ok(())
+    }
+
+    /// [`Database::into_standalone`], of a handle opened with `access`.
+    #[cfg(native_cache)]
+    fn into_standalone(self, access: Access) -> Result<(), String> {
+        if access == Access::ReadOnly {
+            return Err(format!("{} was opened read-only", self.location));
+        }
+        if is_registered(&self.location) {
+            return Err(format!(
+                "{} is open as an environment's database in this process",
+                self.location
+            ));
+        }
+        make_standalone(
+            self.connection.into_inner(),
+            std::path::Path::new(&self.location),
+        )
+    }
+}
+
+impl core::fmt::Debug for Runner {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Database")
+            .field("location", &self.location)
+            .finish()
     }
 }
 
@@ -573,17 +616,21 @@ fn copy_in_batches(
     // Left by a replacement that died before its swap.
     connection.execute(DROP_INCOMING, &[])?;
     connection.execute(CREATE_INCOMING, &[])?;
-    let copied = copy_into_incoming(connection, source).and_then(|()| {
-        let transaction = Transaction::new(connection, write_transaction())?;
-        for statement in SWAP_INCOMING {
-            transaction.execute(statement, &[])?;
-        }
-        Ok(transaction.commit()?)
-    });
+    let copied = copy_into_incoming(connection, source).and_then(|()| swap_incoming(connection));
     if copied.is_err() {
         let _ = connection.execute(DROP_INCOMING, &[]);
     }
     copied
+}
+
+/// Puts the copied table in the entries' place, in one write.
+#[cfg(native_cache)]
+fn swap_incoming(connection: &sql::Connection) -> Result<(), String> {
+    let transaction = Transaction::new(connection, write_transaction())?;
+    for statement in SWAP_INCOMING {
+        transaction.execute(statement, &[])?;
+    }
+    Ok(transaction.commit()?)
 }
 
 /// Copies every entry of `source` into the table a replacement fills, one
@@ -595,26 +642,9 @@ fn copy_into_incoming(
 ) -> Result<(), String> {
     let mut batch: Option<(Transaction<'_>, usize)> = None;
     source.query(ENTRIES, &[], &mut |row| {
-        if batch.is_none() {
-            batch = Some((Transaction::new(connection, write_transaction())?, 0));
-        }
-        let Some((transaction, bytes)) = batch.as_mut() else {
-            return Ok(());
-        };
-        let namespace = row.text(0)?;
-        let key = row.blob(1)?;
-        let value = row.blob(2)?;
-        *bytes += namespace.len() + key.len() + value.len();
-        let params = [
-            (&namespace).into(),
-            (&key).into(),
-            (&value).into(),
-            origin_code(Origin::Imported).into(),
-        ];
-        transaction.execute(INSERT_INCOMING, &params)?;
-        if *bytes >= COPY_BATCH_BYTES
-            && let Some((transaction, _)) = batch.take()
-        {
+        let (transaction, bytes) = open_batch(&mut batch, connection)?;
+        *bytes += copy_row(transaction, row)?;
+        if let Some((transaction, _)) = batch.take_if(|(_, bytes)| *bytes >= COPY_BATCH_BYTES) {
             transaction.commit()?;
         }
         Ok::<_, String>(())
@@ -626,6 +656,49 @@ fn copy_into_incoming(
     }
 }
 
+/// The write a replacement copies into, and the bytes it copied: `batch`, or a new one on
+/// `connection` when none is open.
+#[cfg(native_cache)]
+fn open_batch<'b, 'c>(
+    batch: &'b mut Option<(Transaction<'c>, usize)>,
+    connection: &'c sql::Connection,
+) -> Result<&'b mut (Transaction<'c>, usize), SqlError> {
+    let open = match batch.take() {
+        Some(open) => open,
+        None => (Transaction::new(connection, write_transaction())?, 0),
+    };
+    Ok(batch.insert(open))
+}
+
+/// Copies the entry `row` holds into the table a replacement fills, on `transaction`:
+/// the bytes it copied.
+#[cfg(native_cache)]
+fn copy_row(transaction: &sql::Connection, row: &sql::Row<'_>) -> Result<usize, SqlError> {
+    let namespace = row.text_at(0)?;
+    let key = row.blob_at(1)?;
+    let value = row.blob_at(2)?;
+    transaction.execute(
+        INSERT_INCOMING,
+        &entry_params(&namespace, &key, &value, Origin::Imported),
+    )?;
+    Ok(namespace.len() + key.len() + value.len())
+}
+
+/// The parameters an entry binds: its namespace, key, value and origin.
+fn entry_params<'a>(
+    namespace: &'a str,
+    key: &'a [u8],
+    value: &'a [u8],
+    origin: Origin,
+) -> [Param<'a>; 4] {
+    [
+        namespace.into(),
+        key.into(),
+        value.into(),
+        origin_code(origin).into(),
+    ]
+}
+
 /// One insert on `connection`: the statement arbitrates, and only a declined
 /// write costs a second one, to fetch the value that won.
 fn insert_on(
@@ -635,24 +708,27 @@ fn insert_on(
     value: &[u8],
     origin: Origin,
 ) -> Result<Insertion, SqlError> {
-    let params = [
-        namespace.into(),
-        key.into(),
-        value.into(),
-        origin_code(origin).into(),
-    ];
-    if connection.execute(INSERT, &params)? == 1 {
+    if connection.execute(INSERT, &entry_params(namespace, key, value, origin))? == 1 {
         return Ok(Insertion::Stored);
     }
-
-    match select_on(connection, namespace, key)? {
-        Some(value) => Ok(Insertion::Conflict(value)),
+    Ok(match select_on(connection, namespace, key)? {
+        Some(value) => Insertion::Conflict(value),
         // Purged between the two statements: nothing to report as the
         // winner, and nothing stored.
-        None => Ok(Insertion::Failed(
-            "the entry was removed while it was being written".to_string(),
-        )),
-    }
+        None => Insertion::Failed("the entry was removed while it was being written".to_string()),
+    })
+}
+
+/// One overwrite on `connection`.
+fn replace_on(
+    connection: &sql::Connection,
+    namespace: &str,
+    key: &[u8],
+    value: &[u8],
+    origin: Origin,
+) -> Result<Insertion, SqlError> {
+    connection.execute(REPLACE, &entry_params(namespace, key, value, origin))?;
+    Ok(Insertion::Stored)
 }
 
 /// The value stored under `key` in `namespace`, read on `connection`.
@@ -661,99 +737,86 @@ fn select_on(
     namespace: &str,
     key: &[u8],
 ) -> Result<Option<Bytes>, SqlError> {
-    let mut value = None;
-    connection.query(SELECT, &[namespace.into(), key.into()], &mut |row| {
-        value = Some(Bytes::from_elems(row.blob(0)?));
+    first_row(connection, SELECT, &[namespace.into(), key.into()], |row| {
+        row.blob_at(0).map(Bytes::from_elems)
+    })
+}
+
+/// Visits every entry of `namespace` on `connection`, with its origin.
+fn scan_on(
+    connection: &sql::Connection,
+    namespace: &str,
+    visit: &mut OriginVisitor<'_>,
+) -> Result<(), SqlError> {
+    connection.query(SCAN, &[namespace.into()], &mut |row| {
+        let origin = origin_of_code(row.integer_at(2)?);
+        visit(&row.blob_at(0)?, &row.blob_at(1)?, origin);
+        Ok::<_, SqlError>(())
+    })
+}
+
+fn purge_namespace_on(connection: &sql::Connection, namespace: &str) -> Result<(), SqlError> {
+    connection.execute(PURGE, &[namespace.into()]).map(drop)
+}
+
+fn purge_key_on(connection: &sql::Connection, namespace: &str, key: &[u8]) -> Result<(), SqlError> {
+    connection
+        .execute(PURGE_KEY, &[namespace.into(), key.into()])
+        .map(drop)
+}
+
+fn purge_range_on(connection: &sql::Connection, namespaces: Range<&str>) -> Result<(), SqlError> {
+    connection
+        .execute(PURGE_RANGE, &[namespaces.start.into(), namespaces.end.into()])
+        .map(drop)
+}
+
+/// The names of every namespace of the database behind `connection`.
+fn namespaces_on(connection: &sql::Connection) -> Result<Vec<String>, SqlError> {
+    collect_rows(connection, NAMESPACES, &[], |row| row.text_at(0))
+}
+
+/// Every row `sql` returns on `connection`, each read with `read`.
+fn collect_rows<T>(
+    connection: &sql::Connection,
+    sql: &str,
+    params: &[Param<'_>],
+    mut read: impl FnMut(&sql::Row<'_>) -> Result<T, SqlError>,
+) -> Result<Vec<T>, SqlError> {
+    let mut rows = Vec::new();
+    connection.query(sql, params, &mut |row| {
+        rows.push(read(row)?);
         Ok::<_, SqlError>(())
     })?;
-    Ok(value)
+    Ok(rows)
 }
 
-fn describe(location: &str, namespace: &str) -> String {
+/// The first row `sql` returns on `connection`, read with `read`, if any.
+fn first_row<T>(
+    connection: &sql::Connection,
+    sql: &str,
+    params: &[Param<'_>],
+    read: impl FnMut(&sql::Row<'_>) -> Result<T, SqlError>,
+) -> Result<Option<T>, SqlError> {
+    Ok(collect_rows(connection, sql, params, read)?.into_iter().next())
+}
+
+/// A namespace of the database at `location`, as messages name it.
+pub fn describe(location: &str, namespace: &str) -> String {
     format!("{} {location} ({namespace})", sql::ENGINE)
-}
-
-/// One namespace of an environment's database file.
-pub struct DatabaseStorage {
-    database: Database,
-    namespace: String,
-}
-
-impl core::fmt::Debug for DatabaseStorage {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("DatabaseStorage")
-            .field("namespace", &self.namespace)
-            .field("location", &self.database.location)
-            .finish()
-    }
-}
-
-impl DatabaseStorage {
-    /// Binds a storage to `namespace` in the active environment's database.
-    pub fn open(namespace: String) -> Result<Self, String> {
-        Ok(Self {
-            database: Database::open()?,
-            namespace,
-        })
-    }
-
-    /// Binds a storage to `namespace` in `database`, whichever file it was
-    /// opened on: a [`Store`](super::Store) over a saved environment's
-    /// namespace, through [`StoreOptions::storage_with`](super::StoreOptions::storage_with).
-    pub fn new(database: Database, namespace: String) -> Self {
-        Self {
-            database,
-            namespace,
-        }
-    }
-}
-
-impl Storage for DatabaseStorage {
-    fn get(&self, key: &[u8]) -> Option<Bytes> {
-        self.database.get(&self.namespace, key)
-    }
-
-    fn insert(&self, key: &[u8], value: Bytes, origin: Origin) -> Insertion {
-        self.database.insert(&self.namespace, key, &value, origin)
-    }
-
-    fn replace(&self, key: &[u8], value: Bytes, origin: Origin) -> Insertion {
-        self.database.replace(&self.namespace, key, &value, origin)
-    }
-
-    fn insert_many(
-        &self,
-        entries: &mut dyn Iterator<Item = (Bytes, Bytes)>,
-        origin: Origin,
-    ) -> InsertSummary {
-        self.database.insert_many(&self.namespace, entries, origin)
-    }
-
-    fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8])) {
-        self.database.scan(&self.namespace, visit);
-    }
-
-    fn purge(&self) {
-        self.database.purge(&self.namespace);
-    }
-
-    fn purge_key(&self, key: &[u8]) {
-        self.database.purge_key(&self.namespace, key);
-    }
-
-    fn describe(&self) -> String {
-        describe(&self.database.location, &self.namespace)
-    }
 }
 
 /// The active environment's database.
 ///
 /// Natively a database that isn't open yet is opened here, blocking on the
 /// file system. The browser can't block on its files' promises: there the
-/// database must have been opened ahead ([`open_ahead`]), and a storage that
+/// database must have been opened ahead ([`open_ahead`]), and a keeper that
 /// finds it closed is told so, and falls back to memory.
-pub(crate) fn database() -> DatabaseResult {
+///
+/// # Errors
+///
+/// When the database can't be opened, or, in the browser, was not opened ahead.
+pub fn database() -> DatabaseResult {
     let location = location()?;
     if let Some(DatabaseState::Ready(database)) = DATABASES.lock().get(&location) {
         return Ok(database.clone());
@@ -761,7 +824,7 @@ pub(crate) fn database() -> DatabaseResult {
 
     #[cfg(native_cache)]
     {
-        crate::future::block_on(shared_database(&location))
+        crate::future::block_on(Opener::open(&location))
     }
 
     #[cfg(browser_cache)]
@@ -775,77 +838,79 @@ pub(crate) fn database() -> DatabaseResult {
 }
 
 /// Opens the active environment's database, from a place that can await.
-pub(crate) async fn open_ahead() -> Result<(), String> {
-    shared_database(&location()?).await.map(|_| ())
+///
+/// # Errors
+///
+/// When the database can't be opened.
+pub async fn open_ahead() -> Result<(), String> {
+    Opener::open(&location()?).await.map(drop)
 }
 
-async fn shared_database(location: &str) -> DatabaseResult {
-    let receiver = {
-        let mut databases = DATABASES.lock();
-        match databases.get_mut(location) {
-            Some(DatabaseState::Ready(database)) => return Ok(database.clone()),
-            Some(DatabaseState::Opening(waiters)) => {
-                let (sender, receiver) = async_channel::bounded(1);
-                waiters.push(sender);
-                Some(receiver)
-            }
-            None => {
-                databases.insert(location.to_string(), DatabaseState::Opening(Vec::new()));
-                None
-            }
-        }
-    };
-
-    if let Some(receiver) = receiver {
-        return receiver
-            .recv()
-            .await
-            .map_err(|error| format!("database initialization was cancelled: {error}"))?;
-    }
-
-    // Whatever happens to this future — including being dropped halfway, by
-    // a timeout or a panic — the registry is settled and the waiters told.
-    let mut opener = Opener {
-        location,
-        result: Err("database initialization was cancelled".to_string()),
-        cached: false,
-    };
-
-    let writable = match open_database(location).await {
-        Ok(database) => migrate(&database).map(|()| database),
-        Err(err) => Err(err),
-    };
-
-    opener.result = match writable {
-        Ok(database) => {
-            opener.cached = true;
-            Ok(Arc::new(database))
-        }
-        // A lock another process holds is not a read-only location. Report
-        // it and cache nothing, so the next open tries the writable path
-        // again rather than serving a read-only file for the rest of the
-        // process.
-        Err(err @ SqlError::Busy(_)) => Err(error(err)),
-        // Served but not cached, so a later open tries the writable path
-        // again once the file can be written.
-        #[cfg(native_cache)]
-        Err(err) => {
-            log::debug!("cubecl cache: {location} is not writable ({err}); opening read-only");
-            open_read_only(location).await.map(Arc::new)
-        }
-        #[cfg(not(native_cache))]
-        Err(err) => Err(error(err)),
-    };
-    opener.result.clone()
-}
-
-/// The registry's `Opening` entry for one location, settled when the opener
-/// is dropped: replaced by `Ready` when the result is `cached`, removed
-/// otherwise, and every waiter handed the outcome either way.
+/// The registry's `Opening` entry for one location, which opens the database there and
+/// settles the entry when it is dropped: replaced by `Ready` when the result is `cached`,
+/// removed otherwise, and every waiter handed the outcome either way. Dropped halfway, by
+/// a timeout or a panic, it still settles the registry and tells the waiters.
 struct Opener<'a> {
     location: &'a str,
     result: DatabaseResult,
     cached: bool,
+}
+
+impl<'a> Opener<'a> {
+    /// The database at `location`, shared by every caller: opened here when no other
+    /// opener is at work on it, awaited from the one at work otherwise.
+    pub async fn open(location: &'a str) -> DatabaseResult {
+        match Self::register(location) {
+            Registration::Ready(database) => Ok(database),
+            Registration::Waiting(receiver) => receiver
+                .recv()
+                .await
+                .map_err(|error| format!("database initialization was cancelled: {error}"))?,
+            Registration::Opening => Self::opening(location).await,
+        }
+    }
+}
+
+impl<'a> Opener<'a> {
+    /// Where `location` stands in the registry, registered as `Opening` when nobody is at
+    /// work on it.
+    fn register(location: &str) -> Registration {
+        let mut databases = DATABASES.lock();
+        match databases.get_mut(location) {
+            Some(DatabaseState::Ready(database)) => Registration::Ready(database.clone()),
+            Some(DatabaseState::Opening(waiters)) => Registration::Waiting(waiter_of(waiters)),
+            None => register_opening(&mut databases, location),
+        }
+    }
+
+    /// Opens the database at `location` writable, or read-only when it can't be written.
+    async fn opening(location: &'a str) -> DatabaseResult {
+        let mut opener = Self {
+            location,
+            result: Err("database initialization was cancelled".to_string()),
+            cached: false,
+        };
+        let writable = match open_database(location).await {
+            Ok(database) => migrate(&database).map(|()| database),
+            Err(err) => Err(err),
+        };
+        opener.cached = writable.is_ok();
+        opener.result = match writable {
+            Ok(database) => Ok(Arc::new(database)),
+            // A lock another process holds is not a read-only location. Report
+            // it and cache nothing, so the next open tries the writable path
+            // again rather than serving a read-only file for the rest of the
+            // process.
+            Err(err @ SqlError::Busy(_)) => Err(error(err)),
+            // Served but not cached, so a later open tries the writable path
+            // again once the file can be written.
+            #[cfg(native_cache)]
+            Err(err) => read_only_after(location, &err).await,
+            #[cfg(not(native_cache))]
+            Err(err) => Err(error(err)),
+        };
+        opener.result.clone()
+    }
 }
 
 impl Drop for Opener<'_> {
@@ -871,6 +936,38 @@ impl Drop for Opener<'_> {
             let _ = waiter.try_send(self.result.clone());
         }
     }
+}
+
+/// Where one location stands for a caller of [`Opener::open`].
+enum Registration {
+    /// Open.
+    Ready(Arc<sql::Database>),
+    /// Being opened by another caller, whose result arrives here.
+    Waiting(async_channel::Receiver<DatabaseResult>),
+    /// Registered as opening, by this caller.
+    Opening,
+}
+
+/// `location` registered in `databases` as opening, by this caller.
+fn register_opening(databases: &mut HashMap<String, DatabaseState>, location: &str) -> Registration {
+    databases.insert(location.to_string(), DatabaseState::Opening(Vec::new()));
+    Registration::Opening
+}
+
+/// A receiver of the result an opener at work hands `waiters`, registered among them.
+fn waiter_of(
+    waiters: &mut Vec<async_channel::Sender<DatabaseResult>>,
+) -> async_channel::Receiver<DatabaseResult> {
+    let (sender, receiver) = async_channel::bounded(1);
+    waiters.push(sender);
+    receiver
+}
+
+/// The database at `location` read-only, after a writable open failed with `err`.
+#[cfg(native_cache)]
+async fn read_only_after(location: &str, err: &SqlError) -> DatabaseResult {
+    log::debug!("cubecl cache: {location} is not writable ({err}); opening read-only");
+    open_read_only(location).await.map(Arc::new)
 }
 
 /// Opens `location` writable, shared with every other process using it.
@@ -914,18 +1011,21 @@ async fn open_read_only(location: &str) -> Result<sql::Database, String> {
     }
 }
 
-/// A database file opened with `access`, outside the registry: the file is not
-/// the active environment's.
+/// A database file opened with `access`, outside the registry.
 #[cfg(native_cache)]
 async fn open_at_path(location: &str, access: Access) -> Result<sql::Database, String> {
     match access {
         Access::ReadOnly => open_read_only(location).await,
-        Access::ReadWrite => {
-            let database = open_database(location).await.map_err(error)?;
-            migrate(&database).map_err(error)?;
-            Ok(database)
-        }
+        Access::ReadWrite => open_migrated(location).await,
     }
+}
+
+/// The database at `location`, writable and brought to this build's schema.
+#[cfg(native_cache)]
+async fn open_migrated(location: &str) -> Result<sql::Database, String> {
+    let database = open_database(location).await.map_err(error)?;
+    migrate(&database).map_err(error)?;
+    Ok(database)
 }
 
 /// Whether `a` and `b` name the same file, compared as written when either
@@ -936,6 +1036,17 @@ pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// Whether the registry holds the file at `location`: an environment's database this
+/// process has open.
+#[cfg(native_cache)]
+fn is_registered(location: &str) -> bool {
+    let location = std::path::Path::new(location);
+    DATABASES
+        .lock()
+        .keys()
+        .any(|opened| same_file(std::path::Path::new(opened), location))
 }
 
 #[cfg(native_cache)]
@@ -951,20 +1062,19 @@ fn location() -> Result<String, String> {
     Ok(format!("cubecl-{}.db", crate::environment::active()))
 }
 
-/// The transaction a write takes. Natively `IMMEDIATE`: the writer is
-/// taken up front, so two processes opening one file wait on each other
-/// rather than fail halfway through. The browser is one tab per environment
-/// with nothing to wait for, and could not take one anyway: an immediate
-/// transaction opens the engine's temp database, whose clock has no
+/// When a write takes the writer. Natively up front (`IMMEDIATE`), so two processes
+/// opening one file wait on each other rather than fail halfway through. The browser is
+/// one tab per environment with nothing to wait for, and could not take it up front
+/// anyway: an immediate transaction opens the engine's temp database, whose clock has no
 /// implementation on wasm.
-fn write_transaction() -> Behavior {
+pub fn write_transaction() -> TransactionStart {
     #[cfg(browser_cache)]
     {
-        Behavior::Deferred
+        TransactionStart::Deferred
     }
     #[cfg(not(browser_cache))]
     {
-        Behavior::Immediate
+        TransactionStart::Immediate
     }
 }
 
@@ -976,7 +1086,11 @@ fn write_transaction() -> Behavior {
 /// rebuilt under one write lock, so two processes opening the same file at
 /// once rebuild it once: the second waits, then reads the version the first
 /// wrote.
-pub(crate) fn migrate(database: &sql::Database) -> Result<(), SqlError> {
+///
+/// # Errors
+///
+/// The engine refused a statement, in its words.
+pub fn migrate(database: &sql::Database) -> Result<(), SqlError> {
     let connection = connect(database)?;
     connection.execute(CREATE_META, &[])?;
 
@@ -986,46 +1100,52 @@ pub(crate) fn migrate(database: &sql::Database) -> Result<(), SqlError> {
     let found = meta_get(&transaction, SCHEMA_VERSION_KEY)?;
 
     if found.as_deref() != Some(expected.as_str()) {
-        match &found {
-            Some(found) => log::warn!(
-                "cubecl cache: database schema {found} is not {expected}, discarding cached entries"
-            ),
-            // No version at all: the file predates the `meta` table, so
-            // whatever entries it holds cannot be trusted either.
-            None => log::debug!("cubecl cache: initializing database schema {expected}"),
-        }
-        transaction.execute(DROP_ENTRIES, &[])?;
-        meta_set(&transaction, SCHEMA_VERSION_KEY, &expected)?;
+        rebuild(&transaction, found.as_deref(), &expected)?;
     }
 
     transaction.execute(CREATE_ENTRIES, &[])?;
     transaction.commit()
 }
 
+/// Drops the entries table of the schema `found`, if any, and records `expected`.
+fn rebuild(
+    connection: &sql::Connection,
+    found: Option<&str>,
+    expected: &str,
+) -> Result<(), SqlError> {
+    match found {
+        Some(found) => log::warn!(
+            "cubecl cache: database schema {found} is not {expected}, discarding cached entries"
+        ),
+        // No version at all: the file predates the `meta` table, so
+        // whatever entries it holds cannot be trusted either.
+        None => log::debug!("cubecl cache: initializing database schema {expected}"),
+    }
+    connection.execute(DROP_ENTRIES, &[])?;
+    meta_set(connection, SCHEMA_VERSION_KEY, expected)
+}
+
 /// Reads a `meta` row, or `None` when the key is absent.
 ///
 /// This module owns the table, so everything that touches it goes through
 /// here: the schema version, and a bundle's manifest.
-pub(crate) fn meta_get(
-    connection: &sql::Connection,
-    key: &str,
-) -> Result<Option<String>, SqlError> {
-    let mut value = None;
-    connection.query(META_GET, &[key.into()], &mut |row| {
-        value = Some(row.text(0)?);
-        Ok::<_, SqlError>(())
-    })?;
-    Ok(value)
+///
+/// # Errors
+///
+/// The engine refused the read, in its words.
+pub fn meta_get(connection: &sql::Connection, key: &str) -> Result<Option<String>, SqlError> {
+    first_row(connection, META_GET, &[key.into()], |row| row.text_at(0))
 }
 
 /// Writes a `meta` row, replacing the key's previous value.
-pub(crate) fn meta_set(
-    connection: &sql::Connection,
-    key: &str,
-    value: &str,
-) -> Result<(), SqlError> {
-    connection.execute(META_SET, &[key.into(), value.into()])?;
-    Ok(())
+///
+/// # Errors
+///
+/// The engine refused the write, in its words.
+pub fn meta_set(connection: &sql::Connection, key: &str, value: &str) -> Result<(), SqlError> {
+    connection
+        .execute(META_SET, &[key.into(), value.into()])
+        .map(drop)
 }
 
 /// Entry count and total size per namespace of the active environment's
@@ -1034,13 +1154,13 @@ pub(crate) fn meta_set(
 /// # Errors
 ///
 /// The database opened and refused the count, in its words.
-pub(crate) fn summary() -> Result<Vec<NamespaceSummary>, String> {
+pub fn summary() -> Result<Vec<NamespaceSummary>, String> {
     Database::open_active().map_or_else(|| Ok(Vec::new()), |database| database.summary())
 }
 
 /// The names of every namespace of the active environment's database. Empty
 /// when the database isn't open.
-pub(crate) fn namespaces() -> Vec<String> {
+pub fn namespaces() -> Vec<String> {
     Database::open_active()
         .map(|database| database.namespaces())
         .unwrap_or_default()
@@ -1048,7 +1168,7 @@ pub(crate) fn namespaces() -> Vec<String> {
 
 /// Deletes each namespace in `namespaces` from the active environment's database. Nothing when
 /// the database isn't open.
-pub(crate) fn purge_range(namespaces: Range<&str>) {
+pub fn purge_range(namespaces: Range<&str>) {
     if let Some(database) = Database::open_active() {
         database.purge_range(namespaces);
     }
@@ -1056,17 +1176,18 @@ pub(crate) fn purge_range(namespaces: Range<&str>) {
 
 /// Entry count and total size per namespace of the database behind
 /// `connection`.
-pub(crate) fn summarize(connection: &sql::Connection) -> Result<Vec<NamespaceSummary>, SqlError> {
-    let mut summaries = Vec::new();
-    connection.query(SUMMARY, &[], &mut |row| {
-        summaries.push(NamespaceSummary {
-            namespace: row.text(0)?,
-            entries: row.integer(1)? as u64,
-            bytes: row.integer(2)? as u64,
-        });
-        Ok::<_, SqlError>(())
-    })?;
-    Ok(summaries)
+///
+/// # Errors
+///
+/// The engine refused the count, in its words.
+pub fn summarize(connection: &sql::Connection) -> Result<Vec<NamespaceSummary>, SqlError> {
+    collect_rows(connection, SUMMARY, &[], |row| {
+        Ok(NamespaceSummary {
+            namespace: row.text_at(0)?,
+            entry_count: row.integer_at(1)? as u64,
+            bytes: row.integer_at(2)? as u64,
+        })
+    })
 }
 
 /// Restarts the log of the database behind `connection`, at `location`,
@@ -1093,6 +1214,20 @@ const JOURNAL_MODE_BYTES: core::ops::Range<u64> = 18..20;
 #[cfg(native_cache)]
 const LEGACY_JOURNAL: [u8; 2] = [1, 1];
 
+/// Whether the file at `location` has a rollback-journal header.
+#[cfg(native_cache)]
+fn is_standalone_file(location: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut header = [0u8; 2];
+    std::fs::File::open(location)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::Start(JOURNAL_MODE_BYTES.start))?;
+            file.read_exact(&mut header)
+        })
+        .is_ok_and(|()| header == LEGACY_JOURNAL)
+}
+
 /// Switches the database behind `connection` to a rollback journal, which
 /// folds its log into the file and removes it, then closes the connection, so
 /// that the file at `path` stands on its own and opens from a directory
@@ -1104,21 +1239,19 @@ const LEGACY_JOURNAL: [u8; 2] = [1, 1];
 /// fails with "attempt to write a readonly database", which is exactly where
 /// a shipped bundle lives.
 ///
-/// The connection is taken so that it is closed here; nothing else in the
-/// process may hold the file open, or the journal mode can't change.
+/// # Assumptions
+///
+/// - Nothing else in the process holds the file open, or the journal mode can't change.
 ///
 /// # Errors
 ///
 /// When the journal mode does not change.
 #[cfg(native_cache)]
-pub(crate) fn make_standalone(
-    connection: sql::Connection,
-    path: &std::path::Path,
-) -> Result<(), String> {
+pub fn make_standalone(connection: sql::Connection, path: &std::path::Path) -> Result<(), String> {
     let mut mode = String::new();
     connection
         .pragma("journal_mode = DELETE", &mut |row| {
-            mode = row.text(0).unwrap_or_default();
+            mode = row.text_at(0).unwrap_or_default();
         })
         .map_err(error)?;
     if !mode.eq_ignore_ascii_case("delete") {
@@ -1144,7 +1277,11 @@ const BUSY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
 /// power cut, which for a cache costs a recompute. It is set on read-only
 /// connections too, where it is a no-op, so that every connection this module
 /// hands out is configured alike.
-pub(crate) fn connect(database: &sql::Database) -> Result<sql::Connection, SqlError> {
+///
+/// # Errors
+///
+/// The engine refused the connection or a setting, in its words.
+pub fn connect(database: &sql::Database) -> Result<sql::Connection, SqlError> {
     let connection = database.connect()?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma("synchronous = NORMAL", &mut |_| {})?;
@@ -1160,7 +1297,7 @@ fn origin_code(origin: Origin) -> i64 {
 
 /// The inverse of [`origin_code`]. Only a local entry is `0`; anything else
 /// was written by an import, the one other writer of the column.
-fn origin_of(code: i64) -> Origin {
+fn origin_of_code(code: i64) -> Origin {
     match code {
         0 => Origin::Local,
         _ => Origin::Imported,
@@ -1196,430 +1333,36 @@ fn explain(error: &SqlError, location: &str) -> String {
     }
 }
 
-/// The storage serving `namespace` in the active environment's database.
-pub fn open(namespace: &str) -> Result<Box<dyn Storage>, String> {
-    DatabaseStorage::open(namespace.to_string())
-        .map(|storage| Box::new(storage) as Box<dyn Storage>)
-}
-
 #[cfg(all(test, native_cache))]
+mod medium_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::future::block_on;
-    use alloc::vec;
 
-    /// The tables a database file holds, by name.
-    fn tables(location: &str) -> Vec<String> {
-        let database = block_on(open_database(location)).unwrap();
-        let connection = connect(&database).unwrap();
-        let mut names = Vec::new();
-        connection
-            .query(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
-                &[],
-                &mut |row| {
-                    names.push(row.text(0)?);
-                    Ok::<_, SqlError>(())
-                },
-            )
-            .unwrap();
-        names
-    }
+    const LOCATION: &str = "/cache/building.db";
 
-    /// The database file of the active environment, as the storage locates it.
-    fn active_location(root: &std::path::Path) -> String {
-        crate::environment::set_root(root);
-        location().unwrap()
-    }
-
-    /// A database written by another schema must be rebuilt, not misread.
-    ///
-    /// The table is dropped rather than emptied, so a schema that renamed or
-    /// retyped a column still recovers. Emptying it would leave the old
-    /// columns in place and make every later statement fail forever.
-    #[test_log::test]
-    #[serial_test::serial]
-    #[cfg_attr(miri, ignore)]
-    fn an_incompatible_schema_is_rebuilt() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = active_location(dir.path());
-
-        {
-            let database = block_on(open_database(&location)).unwrap();
-            let connection = connect(&database).unwrap();
-            connection.execute(CREATE_META, &[]).unwrap();
-            meta_set(&connection, SCHEMA_VERSION_KEY, "999").unwrap();
-            connection
-                .execute(
-                    "CREATE TABLE entries (store TEXT NOT NULL, key BLOB NOT NULL, \
-                     value BLOB NOT NULL, PRIMARY KEY (store, key))",
-                    &[],
-                )
-                .unwrap();
-            connection
-                .execute("INSERT INTO entries VALUES ('old', X'01', X'02')", &[])
-                .unwrap();
-        }
-
-        let storage = DatabaseStorage::open("old".to_string()).unwrap();
-        assert_eq!(storage.get(b"\x01"), None, "stale rows are gone");
-        // The rebuilt table must be usable, which an emptied one would not be.
-        assert_eq!(
-            storage.insert(b"key", Bytes::from_bytes_vec(vec![1]), Origin::Local),
-            Insertion::Stored,
-            "the rebuilt table accepts the current column layout"
-        );
-
-        assert_eq!(tables(&location), vec!["entries", "meta"]);
-
-        let database = block_on(open_database(&location)).unwrap();
-        let connection = connect(&database).unwrap();
-        assert_eq!(
-            meta_get(&connection, SCHEMA_VERSION_KEY).unwrap(),
-            Some(SCHEMA_VERSION.to_string())
-        );
-    }
-
-    /// A count the database refuses is an error, never an empty count: an
-    /// environment's summary must not read a broken file as an empty one.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_count_the_database_refuses_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = Database::open_at(&dir.path().join("broken.db"), Access::ReadWrite).unwrap();
-        database
-            .with_connection(|connection| connection.execute("DROP TABLE entries", &[]))
-            .unwrap();
-
-        assert!(database.summary().is_err());
-    }
-
-    /// A file opened at its path, whichever environment is active, holds what
-    /// was written to it with where each entry came from; read-only, it is
-    /// read as it is, and making it standalone leaves a file a reader opens
-    /// from where it cannot write.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_database_opens_at_its_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("elsewhere.db");
-
-        let written = Database::open_at(&path, Access::ReadWrite).unwrap();
-        assert_eq!(
-            written.insert("kernels", b"local", b"1", Origin::Local),
-            Insertion::Stored
-        );
-        assert_eq!(
-            written.insert("kernels", b"imported", b"22", Origin::Imported),
-            Insertion::Stored
-        );
-        assert!(!written.is_standalone());
-        written.into_standalone().unwrap();
-
-        let read = Database::open_at(&path, Access::ReadOnly).unwrap();
-        assert!(read.is_standalone());
-        let mut entries = Vec::new();
-        read.scan_with_origin("kernels", &mut |key, _, origin| {
-            entries.push((key.to_vec(), origin));
-        });
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            entries,
-            vec![
-                (b"imported".to_vec(), Origin::Imported),
-                (b"local".to_vec(), Origin::Local),
-            ]
-        );
-        assert_eq!(
-            read.summary().unwrap(),
-            vec![NamespaceSummary {
-                namespace: "kernels".to_string(),
-                entries: 2,
-                bytes: 16,
-            }]
-        );
-    }
-
-    /// Reading a file leaves it as it was: a standalone file read is still
-    /// standalone, and a missing one is not created.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn reading_a_file_leaves_it_as_it_was() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("standalone.db");
-        let written = Database::open_at(&path, Access::ReadWrite).unwrap();
-        written.insert("kernels", b"key", b"1", Origin::Local);
-        written.into_standalone().unwrap();
-
-        let read = Database::open_at(&path, Access::ReadOnly).unwrap();
-        assert_eq!(
-            read.get("kernels", b"key"),
-            Some(Bytes::from_bytes_vec(vec![b'1']))
-        );
-        drop(read);
-        assert!(
-            Database::open_at(&path, Access::ReadOnly)
-                .unwrap()
-                .is_standalone()
-        );
-
-        let missing = dir.path().join("missing.db");
-        assert!(Database::open_at(&missing, Access::ReadOnly).is_err());
-        assert!(!missing.exists());
-    }
-
-    /// A read-only open never rebuilds what it reads, so it refuses a file it
-    /// would misread: one of another schema, or one that is no environment.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_read_only_open_refuses_what_it_would_misread() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let other_schema = dir.path().join("other-schema.db");
-        {
-            let database = block_on(open_database(other_schema.to_str().unwrap())).unwrap();
-            let connection = connect(&database).unwrap();
-            connection.execute(CREATE_META, &[]).unwrap();
-            meta_set(&connection, SCHEMA_VERSION_KEY, "999").unwrap();
-        }
-        assert!(Database::open_at(&other_schema, Access::ReadOnly).is_err());
-
-        let foreign = dir.path().join("foreign.db");
-        {
-            let database = block_on(open_database(foreign.to_str().unwrap())).unwrap();
-            let connection = connect(&database).unwrap();
-            connection
-                .execute("CREATE TABLE notes (body TEXT)", &[])
-                .unwrap();
-        }
-        assert!(Database::open_at(&foreign, Access::ReadOnly).is_err());
-        assert_eq!(
-            tables(foreign.to_str().unwrap()),
-            vec!["notes"],
-            "nothing was created in the file it refused"
-        );
-    }
-
-    /// A read-only handle on the active environment's file leaves its stores
-    /// able to write: each handle is a connection of its own.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    #[serial_test::serial]
-    fn a_read_only_handle_leaves_the_active_environment_writable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = std::path::PathBuf::from(active_location(dir.path()));
-        drop(Database::open_at(&path, Access::ReadWrite).unwrap());
-
-        let read = Database::open_at(&path, Access::ReadOnly).unwrap();
-        let storage = DatabaseStorage::open("kernels".to_string()).unwrap();
-        assert_eq!(
-            storage.insert(
-                b"while-read",
-                Bytes::from_bytes_vec(b"1".to_vec()),
-                Origin::Local
-            ),
-            Insertion::Stored
-        );
-        drop(read);
-        assert_eq!(
-            DatabaseStorage::open("kernels".to_string())
-                .unwrap()
-                .insert(
-                    b"after",
-                    Bytes::from_bytes_vec(b"2".to_vec()),
-                    Origin::Local
-                ),
-            Insertion::Stored
-        );
-    }
-
-    /// Only a handle that owns the file may make it standalone: a read-only
-    /// one promised never to write it, and the active environment's database
-    /// stays open behind its stores, which would write the WAL header back.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    #[serial_test::serial]
-    fn only_an_unshared_writable_file_is_made_standalone() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let path = dir.path().join("elsewhere.db");
-        drop(Database::open_at(&path, Access::ReadWrite).unwrap());
-        let read = Database::open_at(&path, Access::ReadOnly).unwrap();
-        assert!(read.into_standalone().is_err());
-
-        let active = std::path::PathBuf::from(active_location(dir.path()));
-        let _store = DatabaseStorage::open("kernels".to_string()).unwrap();
-        let written = Database::open_at(&active, Access::ReadWrite).unwrap();
-        assert!(written.into_standalone().is_err());
-    }
-
-    /// A standalone file is still an environment: opened writable it takes
-    /// writes, and opening it so puts it back in WAL mode.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_standalone_file_reopens_writable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("standalone.db");
-        let written = Database::open_at(&path, Access::ReadWrite).unwrap();
-        written.insert("kernels", b"first", b"1", Origin::Local);
-        written.into_standalone().unwrap();
-
-        let reopened = Database::open_at(&path, Access::ReadWrite).unwrap();
-        assert_eq!(
-            reopened.insert("kernels", b"second", b"2", Origin::Local),
-            Insertion::Stored
-        );
-        assert!(!reopened.is_standalone());
-        assert_eq!(reopened.namespaces(), vec!["kernels".to_string()]);
-        assert_eq!(
-            reopened.get("kernels", b"first"),
-            Some(Bytes::from_bytes_vec(b"1".to_vec()))
-        );
-    }
-
-    /// An opener dropped before it finished — a timeout, a panic — must
-    /// settle the registry: the location is free to open again, and whoever
-    /// was waiting on it is told rather than left waiting forever.
-    #[test_log::test]
-    #[serial_test::serial]
-    fn a_cancelled_open_releases_the_location() {
-        let location = "cancelled.db";
-        let (sender, receiver) = async_channel::bounded(1);
-        DATABASES
-            .lock()
-            .insert(location.to_string(), DatabaseState::Opening(vec![sender]));
-
-        drop(Opener {
-            location,
-            result: Err("database initialization was cancelled".to_string()),
-            cached: false,
-        });
-
-        assert!(!DATABASES.lock().contains_key(location));
-        assert!(block_on(receiver.recv()).unwrap().is_err());
-    }
-
-    /// The version is written once and survives reopening; entries do too,
-    /// because a file already at this version is not rebuilt.
-    #[test_log::test]
-    #[serial_test::serial]
-    #[cfg_attr(miri, ignore)]
-    fn a_current_file_keeps_its_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = active_location(dir.path());
-
-        let storage = DatabaseStorage::open("kept".to_string()).unwrap();
-        assert_eq!(
-            storage.insert(b"key", Bytes::from_bytes_vec(vec![7]), Origin::Local),
-            Insertion::Stored
-        );
-
-        // The registry hands the same database back; go around it to make
-        // `migrate` run again on the file as it is on disk.
-        let database = block_on(open_database(&location)).unwrap();
-        migrate(&database).unwrap();
-
-        let reopened = DatabaseStorage::open("kept".to_string()).unwrap();
-        assert_eq!(reopened.get(b"key"), Some(Bytes::from_bytes_vec(vec![7])));
-    }
-
-    /// Two independent connections to one file, which is what two processes
-    /// sharing a cache root come down to. Exactly one insert may win, and the
-    /// loser must be told which value is actually stored.
-    #[test_log::test]
-    #[serial_test::serial]
-    #[cfg_attr(miri, ignore)]
-    fn concurrent_connections_agree_on_the_winner() {
-        let dir = tempfile::tempdir().unwrap();
-        active_location(dir.path());
-
-        let first = DatabaseStorage::open("namespace".to_string()).unwrap();
-        let second = DatabaseStorage::open("namespace".to_string()).unwrap();
-
-        let bytes = |value: &[u8]| Bytes::from_bytes_vec(value.to_vec());
-        assert_eq!(
-            first.insert(b"key", bytes(b"first"), Origin::Local),
-            Insertion::Stored
-        );
-
-        // The second connection sees the committed entry and leaves it alone.
-        assert_eq!(
-            second.insert(b"key", bytes(b"second"), Origin::Local),
-            Insertion::Conflict(bytes(b"first"))
-        );
-        assert_eq!(second.get(b"key"), Some(bytes(b"first")));
-    }
-
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_range_purge_takes_its_start_and_stops_before_its_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = Database::open_at(&dir.path().join("range.db"), Access::ReadWrite).unwrap();
-        for namespace in ["a/x", "b/", "b/y", "b0", "c/z"] {
-            database.insert(namespace, b"key", b"value", Origin::Local);
-        }
-
-        database.purge_range("b/".."b0");
-
-        assert_eq!(
-            database.namespaces(),
-            vec!["a/x".to_string(), "b0".to_string(), "c/z".to_string()]
-        );
-    }
-
-    /// `database` filled with `megabytes` of 64 KiB values in `namespace`.
-    pub(super) fn fill(database: &Database, namespace: &str, megabytes: usize) {
-        let value = Bytes::from_bytes_vec(vec![7u8; 64 * 1024]);
-        let mut entries = (0..megabytes as u32 * 16).map(|index| {
-            (
-                Bytes::from_bytes_vec(index.to_le_bytes().to_vec()),
-                value.clone(),
-            )
-        });
-        let summary = database.insert_many(namespace, &mut entries, Origin::Local);
-        assert_eq!(summary.failed, 0, "{summary:?}");
-    }
-
-    /// A replacement leaves the log it filled truncated, rather than at the
-    /// size the copy grew it to.
-    #[test_log::test]
-    #[cfg_attr(miri, ignore)]
-    fn a_replacement_leaves_its_log_restarted() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = Database::open_at(&dir.path().join("saved.db"), Access::ReadWrite).unwrap();
-        fill(&source, "kernels", 40);
-
-        let path = dir.path().join("building.db");
-        let target = Database::open_at(&path, Access::ReadWrite).unwrap();
-        target.replace_with(Some(&source)).unwrap();
-
-        let mut log = std::ffi::OsString::from(&path);
-        log.push("-wal");
-        assert_eq!(std::fs::metadata(&log).map_or(0, |log| log.len()), 0);
-        assert_eq!(target.summary().unwrap()[0].entries, 40 * 16);
-    }
-
-    /// A write another connection's lock keeps out fails naming the file, the lock and what to
-    /// do, rather than the engine's bare "database is locked".
     #[test]
-    fn a_locked_write_names_the_file_the_cause_and_the_fix() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("building.db");
-        let writer = Database::open_at(&path, Access::ReadWrite).unwrap();
-        let holder = Database::open_at(&path, Access::ReadWrite).unwrap();
-        holder.with_connection(|connection| {
-            connection.execute("BEGIN IMMEDIATE", &[]).unwrap();
-        });
+    fn a_damaged_file_is_explained_as_one_to_move_aside() {
+        let explained = explain(&SqlError::Corrupt("malformed".to_string()), LOCATION);
+        assert!(explained.contains("not a readable database"), "{explained}");
+    }
 
-        match writer.insert("kernels", b"key", b"1", Origin::Local) {
-            Insertion::Failed(reason) => {
-                assert!(reason.contains("building.db"), "{reason}");
-                assert!(reason.contains("(kernels)"), "{reason}");
-                assert!(reason.contains("busy timeout"), "{reason}");
-                assert!(reason.contains("moving"), "{reason}");
-            }
-            other => panic!("the write landed while another connection held the lock: {other:?}"),
-        }
-        holder.with_connection(|connection| connection.execute("ROLLBACK", &[]).unwrap());
+    #[test]
+    fn a_full_disk_is_explained_as_one_to_free() {
+        let explained = explain(&SqlError::Full("full".to_string()), LOCATION);
+        assert!(explained.contains("Free space"), "{explained}");
+    }
+
+    #[test]
+    fn a_read_only_file_is_explained_as_one() {
+        let explained = explain(&SqlError::ReadOnly("readonly".to_string()), LOCATION);
+        assert!(explained.contains("open read-only"), "{explained}");
+    }
+
+    #[test]
+    fn any_other_refusal_is_explained_in_its_own_words() {
+        let explained = explain(&SqlError::Other("no such table".to_string()), LOCATION);
+        assert_eq!(explained, "no such table (/cache/building.db)");
     }
 }

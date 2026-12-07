@@ -1,0 +1,186 @@
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use hashbrown::HashMap;
+
+use super::{EntryKeeper, Insertion, Namespace, NamespaceSummary, Origin};
+use crate::bytes::Bytes;
+use crate::sync::{Arc, LazyLock, Mutex};
+
+/// The entries of every namespace kept in memory in this process, by key: a namespace's
+/// own for a keeper of every environment, the active environment's scope and the
+/// namespace for one of an environment.
+///
+/// Shared globally so that a namespace opened twice, or imported and then read, sees the
+/// same entries. Without a file system that is the only way an import can outlive the call
+/// that performed it.
+static MEMORY: LazyLock<Mutex<HashMap<String, Arc<Mutex<Entries>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One namespace's entries, by key, with where each came from.
+pub type Entries = HashMap<Vec<u8>, (Bytes, Origin)>;
+
+/// The [`EntryKeeper`] contract applied to an in-memory namespace.
+mod entries {
+    use super::{Bytes, Entries, Insertion, Origin};
+
+    pub fn get(entries: &Entries, key: &[u8]) -> Option<Bytes> {
+        entries.get(key).map(|(value, _)| value.clone())
+    }
+
+    pub fn keep(entries: &mut Entries, key: &[u8], value: Bytes, origin: Origin) -> Insertion {
+        if let Some((existing, existing_origin)) = entries.get(key)
+            && !replaces(origin, *existing_origin)
+        {
+            return Insertion::Conflict(existing.clone());
+        }
+
+        entries.insert(key.to_vec(), (value, origin));
+
+        Insertion::Stored
+    }
+
+    pub fn replace(entries: &mut Entries, key: &[u8], value: Bytes, origin: Origin) -> Insertion {
+        entries.insert(key.to_vec(), (value, origin));
+
+        Insertion::Stored
+    }
+
+    pub fn scan(entries: &Entries, visit: &mut dyn FnMut(&[u8], &[u8])) {
+        for (key, (value, _)) in entries.iter() {
+            visit(key, value);
+        }
+    }
+
+    /// Whether a write of `incoming` may overwrite an entry of `existing`: only a locally
+    /// computed value replacing an imported one, which keeps a stale bundle entry from
+    /// wedging the application.
+    fn replaces(incoming: Origin, existing: Origin) -> bool {
+        matches!((incoming, existing), (Origin::Local, Origin::Imported))
+    }
+}
+
+/// The entries of one namespace kept in memory for the life of the process.
+///
+/// Where nothing durable is available (no-std, or a cache root that can't be opened), and
+/// for a store asked to keep its entries in memory. Entries do not survive a restart, so an
+/// imported bundle has to be imported again on the next run, which costs nothing but time.
+#[derive(Debug, Clone)]
+pub struct MemoryEntryKeeper {
+    namespace: String,
+    /// The namespace's entries, shared with every keeper of it.
+    entries: Arc<Mutex<Entries>>,
+}
+
+impl MemoryEntryKeeper {
+    /// The entries of `namespace` in memory, shared by every keeper of it in the process,
+    /// whichever environment is active.
+    pub fn new(namespace: &Namespace) -> Self {
+        Self::with_key(namespace.as_str().to_string(), namespace)
+    }
+
+    /// The entries of `namespace` in memory, shared by every keeper of it in the process
+    /// while the same environment is active.
+    ///
+    /// The database keys its entries by the environment's file path, so a switch reopens
+    /// a different file; memory has no file, so it folds the environment
+    /// [`scope`](crate::environment::scope) into its global key to get the same
+    /// isolation. Without this, a bound store that resets after a switch would reopen the
+    /// memory and re-ingest the previous environment's entries.
+    pub fn in_environment(namespace: &Namespace) -> Self {
+        Self::with_key(scoped_namespace_key(namespace.as_str()), namespace)
+    }
+
+    /// Every namespace the active environment holds in memory: only the active
+    /// environment's, though the process holds other environments' and unscoped ones too.
+    pub fn namespaces() -> Vec<NamespaceSummary> {
+        let prefix = scoped_namespace_key("");
+        let memory = MEMORY.lock();
+
+        memory
+            .iter()
+            .filter_map(|(key, entries)| {
+                let namespace = key.strip_prefix(&prefix)?;
+                let entries = entries.lock();
+                Some(NamespaceSummary {
+                    namespace: namespace.to_string(),
+                    entry_count: entries.len() as u64,
+                    bytes: entries
+                        .iter()
+                        .map(|(key, (value, _))| (key.len() + value.len()) as u64)
+                        .sum(),
+                })
+            })
+            .collect()
+    }
+
+    /// Deletes every namespace in `namespaces`, compared as bytes, that the active
+    /// environment holds in memory.
+    pub fn purge_range(namespaces: Range<&str>) {
+        let prefix = scoped_namespace_key("");
+        let memory = MEMORY.lock();
+
+        memory
+            .iter()
+            .filter(|(key, _)| {
+                key.strip_prefix(&prefix)
+                    .is_some_and(|namespace| namespaces.contains(&namespace))
+            })
+            .for_each(|(_, entries)| entries.lock().clear());
+    }
+}
+
+impl MemoryEntryKeeper {
+    /// The keeper of the entries `MEMORY` holds under `key`, made empty when it holds none.
+    fn with_key(key: String, namespace: &Namespace) -> Self {
+        let entries = MEMORY
+            .lock()
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
+            .clone();
+
+        Self {
+            namespace: namespace.as_str().to_string(),
+            entries,
+        }
+    }
+}
+
+impl EntryKeeper for MemoryEntryKeeper {
+    fn get(&self, key: &[u8]) -> Option<Bytes> {
+        entries::get(&self.entries.lock(), key)
+    }
+
+    fn keep(&self, key: &[u8], value: Bytes, origin: Origin) -> Insertion {
+        entries::keep(&mut self.entries.lock(), key, value, origin)
+    }
+
+    fn replace(&self, key: &[u8], value: Bytes, origin: Origin) -> Insertion {
+        entries::replace(&mut self.entries.lock(), key, value, origin)
+    }
+
+    fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8])) {
+        entries::scan(&self.entries.lock(), visit)
+    }
+
+    fn purge(&self) {
+        self.entries.lock().clear();
+    }
+
+    fn purge_key(&self, key: &[u8]) {
+        self.entries.lock().remove(key);
+    }
+
+    fn describe(&self) -> String {
+        alloc::format!("memory ({})", self.namespace)
+    }
+}
+
+/// The key `MEMORY` holds `namespace` under for the active environment.
+///
+/// `\u{1f}` (unit separator) can appear in neither a `/`-separated namespace nor a
+/// file-system path, so the split back out is unambiguous.
+fn scoped_namespace_key(namespace: &str) -> String {
+    alloc::format!("{}\u{1f}{namespace}", crate::environment::scope())
+}

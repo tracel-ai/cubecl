@@ -303,7 +303,7 @@ impl EmbeddedBundle {
             .filter_map(|index| {
                 Some(NamespaceSummary {
                     namespace: alloc::string::ToString::to_string(self.namespace(index)?),
-                    entries: 0,
+                    entry_count: 0,
                     bytes: 0,
                 })
             })
@@ -314,7 +314,7 @@ impl EmbeddedBundle {
                 break;
             };
             if let Some(namespace) = summary.get_mut(entry.namespace as usize) {
-                namespace.entries += 1;
+                namespace.entry_count += 1;
                 namespace.bytes += u64::from(entry.key_len) + u64::from(entry.value_len);
             }
         }

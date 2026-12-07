@@ -115,7 +115,7 @@ impl Bundle for SqliteBundle {
                 &mut |row| {
                     // A database row is materialized by the engine, so there
                     // is nothing to serve a zero-copy window into.
-                    value = Some(Bytes::from_bytes_vec(row.blob(0)?));
+                    value = Some(Bytes::from_bytes_vec(row.blob_at(0)?));
                     Ok::<_, SqlError>(())
                 },
             )?;
@@ -130,7 +130,7 @@ impl Bundle for SqliteBundle {
                 "SELECT key, value FROM entries WHERE namespace = ?1",
                 &[namespace.into()],
                 &mut |row| {
-                    visit(&row.blob(0)?, &row.blob(1)?);
+                    visit(&row.blob_at(0)?, &row.blob_at(1)?);
                     Ok::<_, SqlError>(())
                 },
             )
@@ -144,7 +144,7 @@ impl Bundle for SqliteBundle {
                 "SELECT DISTINCT namespace FROM entries ORDER BY namespace",
                 &[],
                 &mut |row| {
-                    namespaces.push(row.text(0)?);
+                    namespaces.push(row.text_at(0)?);
                     Ok::<_, SqlError>(())
                 },
             )?;

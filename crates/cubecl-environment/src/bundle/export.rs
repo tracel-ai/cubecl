@@ -7,7 +7,7 @@ use crate::bytes::Bytes;
 use crate::environment::BuildStamp;
 use crate::future::block_on;
 use crate::persistence::database::{self, connect};
-use crate::persistence::sql::{self, Behavior, Opening, Transaction};
+use crate::persistence::sql::{self, Opening, Transaction, TransactionStart};
 
 use super::flat;
 use super::{
@@ -184,7 +184,7 @@ fn export_sqlite(
 
     // One transaction for the whole copy: a row per statement would be a
     // WAL frame per row, and a partial bundle is not a bundle.
-    let transaction = Transaction::new(&connection, Behavior::Immediate)?;
+    let transaction = Transaction::new(&connection, TransactionStart::Immediate)?;
     let mut exported = 0;
     for source in sources {
         exported += read_entries(source, namespaces, &mut Sink::Sqlite(&transaction))?;
@@ -309,7 +309,7 @@ fn collect(
 ) -> Result<usize, BundleError> {
     let mut accepted = 0;
     connection.query(query, params, &mut |row| {
-        accepted += sink.push(row.text(0)?, row.blob(1)?, row.blob(2)?)?;
+        accepted += sink.push(row.text_at(0)?, row.blob_at(1)?, row.blob_at(2)?)?;
         Ok::<_, BundleError>(())
     })?;
     Ok(accepted)

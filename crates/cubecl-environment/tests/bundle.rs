@@ -259,8 +259,8 @@ fn a_cache_root_lists_its_namespaces() {
             format!("throughput/{version}/device0/copy"),
         ]
     );
-    assert_eq!(summary[0].entries, 1);
-    assert_eq!(summary[1].entries, 2);
+    assert_eq!(summary[0].entry_count, 1);
+    assert_eq!(summary[1].entry_count, 2);
 }
 
 /// A bundle file reports what it holds the same way a cache root does, and

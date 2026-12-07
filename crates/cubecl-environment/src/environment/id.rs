@@ -116,7 +116,7 @@ mod storage {
         active_namespaces, file_name, load, path, root, sanitize,
     };
     use crate::persistence::database::same_file;
-    use crate::persistence::{Access, Database, DatabaseStorage, Storage};
+    use crate::persistence::{Access, Database, DatabaseEntryKeeper, EntryKeeper};
     use crate::sync::LazyLock;
     use alloc::boxed::Box;
     use alloc::string::ToString;
@@ -227,10 +227,10 @@ mod storage {
             // One handle per namespace, as `import` opens one storage per
             // namespace; an environment holds few namespaces, so the opens
             // are few.
-            let open = |namespace: &str| -> Result<Box<dyn Storage>, EnvironmentError> {
+            let open = |namespace: &str| -> Result<Box<dyn EntryKeeper>, EnvironmentError> {
                 let database = Database::open_at(&path, Access::ReadWrite)
                     .map_err(EnvironmentError::storage)?;
-                Ok(Box::new(DatabaseStorage::new(
+                Ok(Box::new(DatabaseEntryKeeper::new(
                     database,
                     namespace.to_string(),
                 )))

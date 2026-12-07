@@ -1,0 +1,89 @@
+//! An entry's origin, and what writing entries did.
+
+use alloc::string::String;
+
+use crate::bytes::Bytes;
+
+/// Where an entry came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Computed on this machine.
+    Local,
+    /// Copied in from a bundle by [`crate::bundle::import`].
+    Imported,
+}
+
+/// What an [`EntryKeeper::keep`](super::EntryKeeper::keep) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Insertion {
+    /// The keeper now holds the value that was passed in.
+    Stored,
+    /// The keeper declined the write and kept a different value, which is
+    /// returned. Someone else — another process, or an earlier run — got
+    /// there first.
+    Conflict(Bytes),
+    /// The backend refused the write: a full disk, a lock held past the busy
+    /// timeout, a revoked permission. Nothing was stored, and the message
+    /// says why.
+    Failed(String),
+}
+
+/// What a [`keep_many`](super::EntryKeeper::keep_many) did, counted per outcome.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InsertSummary {
+    /// Entries written.
+    pub stored_count: usize,
+    /// Entries the keeper already held under a different value.
+    pub conflict_count: usize,
+    /// Entries the backend refused.
+    pub failed_count: usize,
+}
+
+impl InsertSummary {
+    /// One insertion, counted.
+    pub fn from_insertion(insertion: &Insertion) -> Self {
+        match insertion {
+            Insertion::Stored => Self {
+                stored_count: 1,
+                ..Self::default()
+            },
+            Insertion::Conflict(_) => Self {
+                conflict_count: 1,
+                ..Self::default()
+            },
+            Insertion::Failed(_) => Self {
+                failed_count: 1,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+impl core::ops::Add for InsertSummary {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            stored_count: self.stored_count + other.stored_count,
+            conflict_count: self.conflict_count + other.conflict_count,
+            failed_count: self.failed_count + other.failed_count,
+        }
+    }
+}
+
+impl core::iter::Sum for InsertSummary {
+    fn sum<I: Iterator<Item = Self>>(summaries: I) -> Self {
+        summaries.fold(Self::default(), core::ops::Add::add)
+    }
+}
+
+/// One namespace's contribution to a keeper or a bundle, for reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceSummary {
+    /// The namespace.
+    pub namespace: String,
+    /// Number of entries.
+    pub entry_count: u64,
+    /// Total size of the keys and values, in bytes.
+    pub bytes: u64,
+}

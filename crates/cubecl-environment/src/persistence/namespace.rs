@@ -1,4 +1,9 @@
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use super::EntryKeeper;
 
 /// Where a [`Store`](super::Store)'s entries live inside an environment: a
 /// `/`-separated location such as
@@ -8,7 +13,10 @@ use alloc::string::{String, ToString};
 /// unconditionally: it is what makes entries written by one cubecl invisible
 /// to another, so a bundle built elsewhere can't be read as if it matched.
 /// The [`From`] impls are the escape hatch that skips versioning, for callers
-/// addressing an explicit [`Storage`](super::Storage) directly.
+/// addressing a namespace another build wrote, or one of their own naming.
+///
+/// It also reaches the active environment's entries by namespace, beneath any
+/// [`Store`](super::Store): listing them, deleting a range of them, writing them raw.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Namespace {
     full: String,
@@ -38,6 +46,25 @@ impl Namespace {
     /// The full `/`-separated namespace.
     pub fn as_str(&self) -> &str {
         &self.full
+    }
+
+    /// The keeper of this namespace's entries in the active environment: its database's,
+    /// or, when that can't be opened, memory scoped to the environment, which is logged.
+    pub fn open_keeper(&self) -> Box<dyn EntryKeeper> {
+        super::active::open(self)
+    }
+
+    /// Every namespace the active environment holds durably: none without a durable
+    /// backend, since memory does not outlive the process that wrote it.
+    pub fn durable_names() -> Vec<String> {
+        super::active::durable_names()
+    }
+
+    /// Deletes every namespace in `namespaces`, compared as bytes, that the active
+    /// environment holds, durably and in the memory a database that failed to open falls
+    /// back to.
+    pub fn purge_range(namespaces: Range<&str>) {
+        super::active::purge_range(namespaces);
     }
 }
 

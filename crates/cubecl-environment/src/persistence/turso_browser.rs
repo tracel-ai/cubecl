@@ -54,7 +54,7 @@ extern "C" {
 ///
 /// A browser without the API grants nothing and refuses nothing, which
 /// leaves it exactly as unprotected as it was.
-async fn hold_lock(name: &str) -> Result<(), String> {
+async fn hold_lock_named(name: &str) -> Result<(), String> {
     let (granted, was_granted) = async_channel::bounded::<bool>(1);
 
     // The lock is held for as long as the promise the callback returns stays
@@ -75,12 +75,9 @@ async fn hold_lock(name: &str) -> Result<(), String> {
     let _ = js_sys::Reflect::set(&options, &"ifAvailable".into(), &JsValue::TRUE);
 
     let name = format!("cubecl-environment:{name}");
-    match request_lock(&name, &options, callback.unchecked_ref()) {
-        Ok(_pending) => {}
-        Err(error) => {
-            log::debug!("Web Locks unavailable ({error:?}); opening {name} unlocked");
-            return Ok(());
-        }
+    if let Err(error) = request_lock(&name, &options, callback.unchecked_ref()) {
+        log::debug!("Web Locks unavailable ({error:?}); opening {name} unlocked");
+        return Ok(());
     }
 
     match was_granted.recv().await {
@@ -135,26 +132,33 @@ impl BrowserFile {
         })
     }
 
-    fn at(position: u64) -> FileSystemReadWriteOptions {
+    fn at_position(position: u64) -> FileSystemReadWriteOptions {
         let options = FileSystemReadWriteOptions::new();
         options.set_at(position as f64);
         options
     }
 
-    /// Reports `result` on `completion`: the count it carries, or a failure
-    /// the engine reads as `-1`, logged here since the completion carries no
-    /// message.
-    fn report(&self, operation: &str, completion: Completion, result: Result<f64, JsValue>) {
-        match result {
-            Ok(count) => completion.complete(count as i32),
-            Err(error) => {
-                log::warn!(
-                    "Browser database {operation} on {} failed: {error:?}",
-                    self.path
-                );
-                completion.complete(-1);
-            }
-        }
+    /// `completion`, answered with `result`: the count it carries, or a
+    /// failure the engine reads as `-1`, logged here since the completion
+    /// carries no message.
+    fn reported(
+        &self,
+        operation: &str,
+        completion: Completion,
+        result: Result<f64, JsValue>,
+    ) -> turso::core::Result<Completion> {
+        let count = result.map_or_else(|error| self.failed(operation, &error), |count| count as i32);
+        completion.complete(count);
+        Ok(completion)
+    }
+
+    /// The count a failed `operation` answers, logged with its `error`.
+    fn failed(&self, operation: &str, error: &JsValue) -> i32 {
+        log::warn!(
+            "Browser database {operation} on {} failed: {error:?}",
+            self.path
+        );
+        -1
     }
 }
 
@@ -177,9 +181,8 @@ impl File for BrowserFile {
         let buffer = completion.as_read().buf_arc();
         let result = self
             .handle
-            .read_with_u8_array_and_options(buffer.as_mut_slice(), &Self::at(position));
-        self.report("read", completion.clone(), result);
-        Ok(completion)
+            .read_with_u8_array_and_options(buffer.as_mut_slice(), &Self::at_position(position));
+        self.reported("read", completion, result)
     }
 
     fn pwrite(
@@ -190,9 +193,8 @@ impl File for BrowserFile {
     ) -> turso::core::Result<Completion> {
         let result = self
             .handle
-            .write_with_u8_array_and_options(buffer.as_slice(), &Self::at(position));
-        self.report("write", completion.clone(), result);
-        Ok(completion)
+            .write_with_u8_array_and_options(buffer.as_slice(), &Self::at_position(position));
+        self.reported("write", completion, result)
     }
 
     fn sync(
@@ -201,39 +203,43 @@ impl File for BrowserFile {
         _sync_type: FileSyncType,
     ) -> turso::core::Result<Completion> {
         let result = self.handle.flush().map(|()| 0.0);
-        self.report("flush", completion.clone(), result);
-        Ok(completion)
+        self.reported("flush", completion, result)
     }
 
     fn size(&self) -> turso::core::Result<u64> {
-        self.handle
-            .get_size()
-            .map(|size| size as u64)
-            .map_err(|error| {
-                turso::core::LimboError::InternalError(format!(
-                    "unable to read the size of browser database file {}: {error:?}",
-                    self.path
-                ))
-            })
+        self.handle.get_size().map(|size| size as u64).map_err(|error| {
+            internal(format!(
+                "unable to read the size of browser database file {}: {error:?}",
+                self.path
+            ))
+        })
     }
 
     fn truncate(&self, size: u64, completion: Completion) -> turso::core::Result<Completion> {
         let result = self.handle.truncate_with_f64(size as f64).map(|()| 0.0);
-        self.report("truncate", completion.clone(), result);
-        Ok(completion)
+        self.reported("truncate", completion, result)
     }
 }
 
+/// The engine's I/O over the files of one environment, each opened and held through its
+/// synchronous access handle.
 #[derive(Debug)]
 pub struct BrowserIo {
+    /// The files, by path: the engine opens and removes each by its path.
     files: Mutex<HashMap<String, Arc<BrowserFile>>>,
 }
 
 impl BrowserIo {
-    pub async fn new(paths: &[&str]) -> Result<Self, String> {
+    /// The files at `paths` opened and held, the first naming the database and the rest
+    /// its sidecars, after taking the page's lock on the database.
+    ///
+    /// # Errors
+    ///
+    /// Another tab holds the database, or the browser refused a file.
+    pub async fn of_paths(paths: &[&str]) -> Result<Self, String> {
         // The first path names the database; the rest are its sidecars.
         if let Some(database) = paths.first() {
-            hold_lock(database).await?;
+            hold_lock_named(database).await?;
         }
 
         let root = JsFuture::from(get_directory())
@@ -251,13 +257,15 @@ impl BrowserIo {
             files: Mutex::new(files),
         })
     }
+}
 
-    fn file(&self, path: &str) -> turso::core::Result<Arc<BrowserFile>> {
-        self.files.lock().get(path).cloned().ok_or_else(|| {
-            turso::core::LimboError::InternalError(format!(
-                "browser database file was not registered: {path}"
-            ))
-        })
+impl BrowserIo {
+    fn file_at_path(&self, path: &str) -> turso::core::Result<Arc<BrowserFile>> {
+        self.files
+            .lock()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| internal(format!("browser database file was not registered: {path}")))
     }
 }
 
@@ -297,13 +305,13 @@ impl IO for BrowserIo {
         _flags: OpenFlags,
         _direct: bool,
     ) -> turso::core::Result<Arc<dyn File>> {
-        Ok(self.file(path)? as Arc<dyn File>)
+        Ok(self.file_at_path(path)? as Arc<dyn File>)
     }
 
     fn remove_file(&self, path: &str) -> turso::core::Result<()> {
-        let file = self.file(path)?;
+        let file = self.file_at_path(path)?;
         file.handle.truncate_with_f64(0.0).map_err(|error| {
-            turso::core::LimboError::InternalError(format!(
+            internal(format!(
                 "unable to reset browser database file {path}: {error:?}"
             ))
         })
@@ -312,4 +320,9 @@ impl IO for BrowserIo {
     fn file_id(&self, path: &str) -> turso::core::Result<turso::core::io::FileId> {
         Ok(turso::core::io::FileId::from_path_hash(path))
     }
+}
+
+/// The engine's error for a failure it has no kind for, with `message`.
+fn internal(message: String) -> turso::core::LimboError {
+    turso::core::LimboError::InternalError(message)
 }

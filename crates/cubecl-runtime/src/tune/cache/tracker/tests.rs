@@ -2,12 +2,11 @@
 //! with every test that switches the environment, which would reset the tables under them.
 
 use super::*;
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
-use cubecl_environment::persistence::{MemoryStorage, Namespace};
+use cubecl_environment::persistence::Namespace;
 
 const KEY: &str = "matmul-64x64";
 /// Sorts before [`CURRENT`], so a table read in key order meets it first.
@@ -125,7 +124,7 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         "throughput/0.11.0/probe-v2/cuda_l4".to_string(),
     ];
     for namespace in core::iter::once(&stale).chain(&kept) {
-        persistence::open(namespace).insert(
+        Namespace::from(namespace.as_str()).open_keeper().keep(
             b"key",
             Bytes::from_bytes_vec(alloc::vec![1]),
             persistence::Origin::Local,
@@ -138,7 +137,7 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         refuses_register_spills: false,
     });
 
-    let mut left = persistence::namespaces();
+    let mut left = Namespace::durable_names();
     left.retain(|namespace| *namespace == stale || kept.contains(namespace));
     left.sort();
     kept.sort();
@@ -235,7 +234,7 @@ fn tracker_over(table: &str) -> TuneTracker<String> {
 fn tunes(table: &str) -> Store<TuneEntry<String>, StoredTune> {
     Store::new(
         StoreOptions::new()
-            .storage_with(Box::new(MemoryStorage::new(table)), Namespace::new(table))
+            .shared_memory(Namespace::new(table))
             .cache(CacheOption::Lazy),
     )
 }
@@ -245,10 +244,7 @@ fn uses(table: &str) -> Store<TuneEntry<String>, ()> {
     let namespace = alloc::format!("used-by-tests/{table}");
     Store::new(
         StoreOptions::new()
-            .storage_with(
-                Box::new(MemoryStorage::new(&namespace)),
-                Namespace::new(&namespace),
-            )
+            .shared_memory(Namespace::new(&namespace))
             .cache(CacheOption::Lazy),
     )
 }

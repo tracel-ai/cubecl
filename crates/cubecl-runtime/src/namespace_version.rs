@@ -42,7 +42,7 @@ impl NamespaceVersion {
 
         let scope = Namespace::scoped(self.scope, "");
         for range in self.earlier(scope.as_str()) {
-            cubecl_environment::persistence::purge_range(range.start.as_str()..range.end.as_str());
+            Namespace::purge_range(range.start.as_str()..range.end.as_str());
         }
     }
 
@@ -126,7 +126,8 @@ mod tests {
     #[serial_test::serial]
     fn dropping_earlier_layouts_leaves_every_other_namespace_in_the_store() {
         use crate::config::RuntimeConfig;
-        use cubecl_environment::{bytes::Bytes, persistence};
+        use cubecl_environment::bytes::Bytes;
+        use cubecl_environment::persistence;
 
         let root = tempfile::tempdir().unwrap();
         let _ = crate::config::CubeClRuntimeConfig::get();
@@ -141,7 +142,7 @@ mod tests {
             "kernels/0.11.0/ptx_sm89".to_string(),
         ];
         for namespace in stale.iter().chain(&kept) {
-            persistence::open(namespace).insert(
+            Namespace::from(namespace.as_str()).open_keeper().keep(
                 b"key",
                 Bytes::from_bytes_vec(vec![1]),
                 persistence::Origin::Local,
@@ -150,7 +151,7 @@ mod tests {
 
         NamespaceVersion::new("purge-test", "layout-v", 2).drop_earlier();
 
-        let mut left = persistence::namespaces();
+        let mut left = Namespace::durable_names();
         left.retain(|namespace| stale.contains(namespace) || kept.contains(namespace));
         left.sort();
         kept.sort();
