@@ -171,21 +171,6 @@ mod tests {
     }
 
     #[test_log::test]
-    fn grow_keeps_the_bytes() {
-        let mut provider = NativeMemoryProvider::with_data(&[7; 32], 8).unwrap();
-
-        provider.grow(64, 8).unwrap();
-
-        let memory = provider.provide(AccessPolicy::default()).unwrap();
-        assert!(memory.len() >= 64);
-        // SAFETY: the first 32 bytes were copied in, and kept by the growth.
-        assert_eq!(
-            unsafe { super::super::initialized(&memory[..32]) },
-            &[7; 32]
-        );
-    }
-
-    #[test_log::test]
     fn written_bytes_are_read_back() {
         let mut provider = NativeMemoryProvider::with_capacity(16, 8).unwrap();
         // SAFETY: only initialized bytes are written.

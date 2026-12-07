@@ -119,6 +119,43 @@ fn a_failed_statement_counts_the_batch_failed() {
     );
 }
 
+/// A commit the engine refuses fails the batch: nothing the transaction stored is durable,
+/// so it counts failed, while a conflict stays a conflict.
+#[test_log::test]
+#[cfg_attr(miri, ignore)]
+fn a_refused_commit_counts_what_it_stored_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-elsewhere.db");
+    let database = Database::open_at(&path, Access::ReadWrite).unwrap();
+    // Under a rollback journal a commit waits for every reader to finish, where under a log
+    // it waits for none; with no timeout, it fails as soon as one is reading.
+    database.with_connection(|connection| {
+        connection
+            .pragma("journal_mode = DELETE", &mut |_| {})
+            .unwrap();
+        connection.busy_timeout(core::time::Duration::ZERO).unwrap();
+    });
+    database.insert("kernels", &[1], &[1], Origin::Local);
+    let reader = ::rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    reader
+        .query_row("SELECT count(*) FROM entries", [], |_| Ok(()))
+        .unwrap();
+    let entry = |key: u8| (Bytes::from_elems(vec![key]), Bytes::from_elems(vec![2u8]));
+    let mut entries = [entry(1), entry(2)].into_iter();
+
+    let summary = database.insert_many("kernels", &mut entries, Origin::Local);
+
+    assert_eq!(
+        summary,
+        InsertSummary {
+            stored_count: 0,
+            conflict_count: 1,
+            failed_count: 1,
+        }
+    );
+}
+
 /// A file opened at its path, whichever environment is active, holds what
 /// was written to it with where each entry came from.
 #[test_log::test]
