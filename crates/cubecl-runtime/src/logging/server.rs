@@ -89,7 +89,7 @@ impl ServerLogger {
     /// is for the launch whose output nobody ever asks about.
     ///
     /// A launch an autotune race issued that failed and left the device usable
-    /// is logged as a skipped candidate: the race leaves it out.
+    /// is logged as a skipped candidate.
     pub fn log_failure(&self, error: &ServerError) {
         if LaunchPurpose::running().is_race() && !error.is_device_poisoned() {
             log::warn!(
