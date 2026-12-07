@@ -286,11 +286,13 @@ mod storage {
         /// a runtime that edits what it stored there, as a prune removes what
         /// no workload loads.
         ///
-        /// The active environment's is the database its stores write, created
-        /// and brought to this build's schema whichever `access` says: there
-        /// `access` decides only whether
-        /// [`Database::into_standalone`](crate::persistence::Database::into_standalone)
-        /// refuses, and a read-only handle can still write.
+        /// # Guarantees
+        ///
+        /// - The active environment's is the database its stores write, created
+        ///   and brought to this build's schema whichever `access` says: there
+        ///   `access` decides only whether
+        ///   [`Database::into_standalone`](crate::persistence::Database::into_standalone)
+        ///   refuses, and a read-only handle can still write.
         ///
         /// # Errors
         ///

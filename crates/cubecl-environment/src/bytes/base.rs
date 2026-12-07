@@ -259,14 +259,14 @@ impl Bytes {
     ///
     /// - `len` is at most the provider's [`MemoryFacts::capacity_bytes`], which shrinks only
     ///   through [`try_detach`](MemoryProvider::try_detach).
-    /// - The first `len` bytes of every slice [`provide`](MemoryProvider::provide) and
-    ///   [`provide_mut`](MemoryProvider::provide_mut) serve are initialized, and stay so
-    ///   through a materialization, a copy on write and [`grow`](MemoryProvider::grow).
-    /// - [`try_detach`](MemoryProvider::try_detach) hands over only memory the global
-    ///   allocator gave out with the layout [`facts`](MemoryProvider::facts) answered just
-    ///   before, [`MemoryFacts::capacity_bytes`] at [`MemoryFacts::detach_align_bytes`],
-    ///   holding the bytes `provide` served, and the provider neither serves nor frees it
-    ///   after: [`try_into_vec`](Self::try_into_vec) has a `Vec` take it over and free it.
+    /// - [`provide`](MemoryProvider::provide) and
+    ///   [`provide_mut`](MemoryProvider::provide_mut) serve one memory: its first `len`
+    ///   bytes are initialized, what is written through `provide_mut` is served back as
+    ///   written, and a materialization, a copy on write and
+    ///   [`grow`](MemoryProvider::grow) keep every byte of it.
+    /// - [`try_detach`](MemoryProvider::try_detach) meets its Guarantee, and the memory it
+    ///   hands over is that memory, which the provider neither serves nor frees after:
+    ///   [`try_into_vec`](Self::try_into_vec) has a `Vec` take it over and free it.
     /// - Every provider [`split_at`](MemoryProvider::split_at),
     ///   [`view`](MemoryProvider::view) and [`duplicate`](MemoryProvider::duplicate) return
     ///   meets this section for the length the bytes it serves take: `offset` and the rest
@@ -660,6 +660,7 @@ impl Accessor {
             .downcast_ref::<super::file::FileMemoryProvider>()?
             .whole_file()
     }
+
     /// A copy of `data`, its first byte aligned to `align`.
     fn copy_of(data: &[u8], align: usize) -> Result<Self, LayoutError> {
         let provider: Box<dyn MemoryProvider> = match align > MAX_ALIGN_BYTES {

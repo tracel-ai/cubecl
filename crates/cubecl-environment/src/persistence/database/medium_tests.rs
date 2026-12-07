@@ -129,12 +129,16 @@ fn a_refused_commit_counts_what_it_stored_failed() {
     let database = Database::open_at(&path, Access::ReadWrite).unwrap();
     // Under a rollback journal a commit waits for every reader to finish, where under a log
     // it waits for none; with no timeout, it fails as soon as one is reading.
+    let mut journal = String::new();
     database.with_connection(|connection| {
         connection
-            .pragma("journal_mode = DELETE", &mut |_| {})
+            .pragma("journal_mode = DELETE", &mut |row| {
+                journal = row.text_at(0).unwrap().to_string();
+            })
             .unwrap();
         connection.busy_timeout(core::time::Duration::ZERO).unwrap();
     });
+    assert_eq!(journal, "delete", "the file should keep a rollback journal");
     database.insert("kernels", &[1], &[1], Origin::Local);
     let reader = ::rusqlite::Connection::open(&path).unwrap();
     reader.execute_batch("BEGIN").unwrap();
