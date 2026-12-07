@@ -65,6 +65,33 @@ pub struct HipServer {
     graphs: Captures,
 }
 
+impl Drop for HipServer {
+    /// Waits for the device, frees what every stream's pools hold and destroys every graph:
+    /// nothing resets the device after, so nothing else would.
+    fn drop(&mut self) {
+        let own = AmdDevice::from_id(self.device_id).index as i32;
+        // SAFETY: selecting the device and waiting on it touch no memory of the server's.
+        let idle = unsafe {
+            checked("hipSetDevice", cubecl_hip_sys::hipSetDevice(own)).and_then(|()| {
+                checked(
+                    "hipDeviceSynchronize",
+                    cubecl_hip_sys::hipDeviceSynchronize(),
+                )
+            })
+        };
+        // A device that cannot be waited on cannot be cleaned either.
+        if idle.is_err() {
+            return;
+        }
+        for stream_id in self.stream_ids() {
+            if let Ok(mut command) = self.command_no_inputs(stream_id) {
+                let _ = command.memory_cleanup();
+            }
+        }
+        self.graphs.clear();
+    }
+}
+
 // SAFETY: `HipServer` is only accessed from one thread at a time via the `DeviceHandle`
 // (which serializes access through either a mutex or a dedicated runner thread depending
 // on the selected channel feature). The HIP context, streams, and RCCL communicators it
