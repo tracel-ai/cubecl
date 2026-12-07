@@ -147,6 +147,24 @@ impl FirstPassPlanner {
         self.patience.track(slot, time);
     }
 
+    /// Whether a member under the time limit at `slot` ends only its groups
+    /// ([`BoundReach::Group`](crate::tune::BoundReach::Group)), rather than the batch.
+    pub fn ends_alone(&self, slot: usize) -> bool {
+        self.patience.ends_alone(slot)
+    }
+
+    /// End every group that brought in `slot`, its member confirmed under the time limit: the
+    /// pass goes on past the members they alone brought in.
+    pub fn end_groups_of(&mut self, slot: usize) {
+        self.patience.end_groups_of(slot);
+    }
+
+    /// Whether the pass skips the candidate at `slot`, every group that brought it in having
+    /// ended.
+    pub fn skips_slot(&self, slot: usize) -> bool {
+        self.patience.skips_slot(slot)
+    }
+
     /// Whether the batch measured enough candidates for the bounds' time limit to end it.
     pub fn may_short_circuit(&self) -> bool {
         self.measured_count >= self.min_measured_count
@@ -199,6 +217,7 @@ mod tests {
                 .map(|patience| (group, patience))
                 .into_iter()
                 .collect(),
+            ending_alone: Default::default(),
         }
     }
 
@@ -343,6 +362,7 @@ mod tests {
                 })
                 .collect(),
             patience: Default::default(),
+            ending_alone: Default::default(),
         }
     }
 
@@ -427,6 +447,7 @@ mod tests {
                 })
                 .collect(),
             patience: Default::default(),
+            ending_alone: Default::default(),
         }
     }
 
