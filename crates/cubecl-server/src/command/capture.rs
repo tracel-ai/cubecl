@@ -312,6 +312,13 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     /// found — capture state back to none — so the whole prepare-then-open
     /// sequence can be retried.
     pub fn begin(&mut self) -> Result<(), ServerError> {
+        // Refused before anything is reserved: a reservation the open window cannot serve
+        // would fail its live recording.
+        if self.stream().capturing().is_recording() {
+            return Err(ServerError::graph_state(
+                "begin_capture: a graph capture is already recording on this stream",
+            ));
+        }
         // A recording with no plan could put an output on room another graph's
         // replay writes.
         if !self.stream().capturing().has_plan() {
@@ -325,6 +332,9 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // may sit there. Nothing recorded its address yet: move it apart.
         let kept: Vec<_> = self.stream().capturing().drain_planned_kept().collect();
         self.command.move_apart(&kept)?;
+        // The outputs the plan places apart need room there too.
+        let outputs: Vec<u64> = self.stream().capturing().planned_output_sizes().collect();
+        self.command.reserve_room_apart(&outputs)?;
         // The recording allocates nothing, so the info memory holds room for as many misses of
         // each size as the last planning run made: a scalar that changes every run misses in
         // the recording too.

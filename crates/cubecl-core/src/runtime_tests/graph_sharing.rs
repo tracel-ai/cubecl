@@ -840,3 +840,34 @@ pub fn a_recording_missing_past_its_headroom_seals_on_a_retry<R: Runtime>() {
         );
     });
 }
+
+/// A work whose first run allocates more temporaries of its output's size than the runs after
+/// it, as a first run building a fused optimization does, seals: the second run keeps its output
+/// where the first run's plan placed a temporary, on the shared room, and the recording places it
+/// apart, in room the window made before it opened. Its output holds what the work computes.
+pub fn a_first_run_with_more_temporaries_than_the_next_seals<R: Runtime>() {
+    let client = R::client(&Default::default());
+    StreamId { value: 3_100_026 }.executes(|| {
+        let input = tiny(&client, 1.0);
+        let bytes = TINY_INPUT_ELEMENTS * core::mem::size_of::<f32>();
+        let mut runs = 0usize;
+        let (graph, output) = client
+            .capture(|| {
+                runs += 1;
+                let temporary_count = if runs == 1 { 3 } else { 1 };
+                let held: Vec<Handle> = (0..temporary_count).map(|_| client.empty(bytes)).collect();
+                let mut from = &input;
+                for temporary in &held {
+                    launch_add_scalar(&client, from, temporary, 1.0);
+                    from = temporary;
+                }
+                let output = client.empty(bytes);
+                launch_add_scalar(&client, from, &output, 1.0);
+                output
+            })
+            .expect("the recording should seal");
+
+        unsafe { graph.replay() }.expect("the replay should enqueue");
+        assert_eq!(read_tiny(&client, &output), vec![3.0; TINY_INPUT_ELEMENTS]);
+    });
+}

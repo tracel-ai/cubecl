@@ -835,6 +835,29 @@ impl<D: Driver> DeviceRelocator for Command<'_, D> {
 }
 
 impl<D: Driver> Command<'_, D> {
+    /// Grow the room apart on the current stream until it holds outputs of `sizes` at once, and
+    /// leave it free for them. A run places an output apart only where its plan does, so the last
+    /// planning run may have kept one on the shared room, and the room apart the recording places
+    /// it in was then never grown.
+    ///
+    /// # Guarantees
+    ///
+    /// The room stays free for an output of each size until a page is released, which no
+    /// reservation of a recording does.
+    ///
+    /// # Errors
+    ///
+    /// When the device is out of memory, or the room apart has no page size left
+    /// ([`IoError::PageSizesExhausted`]).
+    pub fn reserve_room_apart(&mut self, sizes: &[u64]) -> Result<(), IoError> {
+        let reserved = sizes
+            .iter()
+            .map(|&size| self.reserve_as(size, AllocationKind::GraphOutput))
+            .collect::<Result<Vec<_>, _>>()?;
+        core::mem::drop(reserved);
+        Ok(())
+    }
+
     /// Move every allocation of `kept` that sits on a page a graph guards, in the current
     /// stream's memory, onto room no graph's replay writes, with the copies queued on that
     /// stream (see [`MemoryManagement::move_apart`](crate::memory_management::MemoryManagement::move_apart)).
