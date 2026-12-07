@@ -464,6 +464,13 @@ fn hip_graph_recording_skipping_a_temporary_its_plan_made_seals() {
     graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals::<HipRuntime>();
 }
 
+/// See [`graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals`].
+#[test]
+fn hip_graph_first_run_with_more_temporaries_than_the_next_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals::<HipRuntime>();
+}
+
 /// See [`graph_streams::a_graph_holds_another_streams_input_until_it_drops`].
 #[test]
 fn hip_graph_holds_another_streams_input_until_it_drops() {

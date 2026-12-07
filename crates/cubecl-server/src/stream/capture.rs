@@ -286,6 +286,11 @@ impl StreamCapture {
         self.planner.drain_kept()
     }
 
+    /// See `AllocationPlanner::planned_output_sizes`.
+    pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.planner.planned_output_sizes()
+    }
+
     /// Whether the window may open: a recording with no plan could put an output on room
     /// another graph's replay writes.
     pub fn has_plan(&self) -> bool {
