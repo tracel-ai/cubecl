@@ -73,11 +73,12 @@ pub(crate) trait BitsetLatticeExt {
 
 impl BitsetLatticeExt for SparseBitSet {
     fn unite_changed(&mut self, other: &Self) -> ChangeResult {
-        if other != self {
+        // if other \ self == {}, then union cannot change
+        if other.difference(&*self).is_empty() {
+            ChangeResult::Unchanged
+        } else {
             self.unite(other);
             ChangeResult::Changed
-        } else {
-            ChangeResult::Unchanged
         }
     }
 }
