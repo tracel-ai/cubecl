@@ -87,3 +87,55 @@ pub struct NamespaceSummary {
     /// Total size of the keys and values, in bytes.
     pub bytes: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn a_stored_insertion_counts_stored() {
+        assert_eq!(
+            InsertSummary::from_insertion(&Insertion::Stored),
+            InsertSummary {
+                stored_count: 1,
+                ..InsertSummary::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_conflicting_insertion_counts_a_conflict() {
+        let conflict = Insertion::Conflict(Bytes::from_elems(vec![1u8]));
+        assert_eq!(
+            InsertSummary::from_insertion(&conflict),
+            InsertSummary {
+                conflict_count: 1,
+                ..InsertSummary::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_insertion_counts_failed() {
+        let failed = Insertion::Failed("refused".to_string());
+        assert_eq!(
+            InsertSummary::from_insertion(&failed),
+            InsertSummary {
+                failed_count: 1,
+                ..InsertSummary::default()
+            }
+        );
+    }
+
+    #[test]
+    fn summaries_add_up_per_outcome() {
+        let summary: InsertSummary = [Insertion::Stored, Insertion::Stored]
+            .iter()
+            .map(InsertSummary::from_insertion)
+            .sum();
+        assert_eq!(summary.stored_count, 2);
+    }
+}

@@ -69,7 +69,8 @@ mod entries {
 #[derive(Debug, Clone)]
 pub struct MemoryEntryKeeper {
     namespace: String,
-    /// The namespace's entries, shared with every keeper of it.
+    /// The namespace's entries, shared with every keeper of it: a Keyed Usage by entry key,
+    /// and visits of every entry in no order (`scan`).
     entries: Arc<Mutex<Entries>>,
 }
 
@@ -179,10 +180,76 @@ impl EntryKeeper for MemoryEntryKeeper {
     }
 }
 
+#[cfg(all(test, std_io))]
+mod medium_tests;
+
 /// The key `MEMORY` holds `namespace` under for the active environment.
 ///
 /// `\u{1f}` (unit separator) can appear in neither a `/`-separated namespace nor a
 /// file-system path, so the split back out is unambiguous.
 fn scoped_namespace_key(namespace: &str) -> String {
     alloc::format!("{}\u{1f}{namespace}", crate::environment::scope())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn value(byte: u8) -> Bytes {
+        Bytes::from_elems(vec![byte])
+    }
+
+    /// Entries holding `value(1)` under `b"key"`, kept with `origin`.
+    fn holding(origin: Origin) -> Entries {
+        let mut entries = Entries::new();
+        entries::keep(&mut entries, b"key", value(1), origin);
+        entries
+    }
+
+    #[test]
+    fn a_local_value_replaces_an_imported_one() {
+        let mut entries = holding(Origin::Imported);
+        assert_eq!(
+            entries::keep(&mut entries, b"key", value(2), Origin::Local),
+            Insertion::Stored
+        );
+        assert_eq!(entries::get(&entries, b"key"), Some(value(2)));
+    }
+
+    #[test]
+    fn an_imported_value_conflicts_with_a_local_one() {
+        let mut entries = holding(Origin::Local);
+        assert_eq!(
+            entries::keep(&mut entries, b"key", value(2), Origin::Imported),
+            Insertion::Conflict(value(1))
+        );
+    }
+
+    #[test]
+    fn a_local_value_conflicts_with_a_local_one() {
+        let mut entries = holding(Origin::Local);
+        assert_eq!(
+            entries::keep(&mut entries, b"key", value(2), Origin::Local),
+            Insertion::Conflict(value(1))
+        );
+    }
+
+    #[test]
+    fn a_replacement_never_conflicts() {
+        let mut entries = holding(Origin::Local);
+        assert_eq!(
+            entries::replace(&mut entries, b"key", value(2), Origin::Imported),
+            Insertion::Stored
+        );
+    }
+
+    /// Two keepers of one namespace, made apart, share its entries.
+    #[test]
+    fn keepers_of_one_namespace_share_its_entries() {
+        let namespace = Namespace::from("memory-entry-keeper-tests/shared");
+        MemoryEntryKeeper::new(&namespace).keep(b"key", value(1), Origin::Local);
+        assert_eq!(MemoryEntryKeeper::new(&namespace).get(b"key"), Some(value(1)));
+    }
 }

@@ -1,5 +1,5 @@
 use super::super::{
-    AccessError, Bytes, Reader, SplitPolicy, native::MAX_ALIGN_BYTES,
+    AccessError, Bytes, Reader, SplitPolicy, ViewError, native::MAX_ALIGN_BYTES,
 };
 use std::{io::Write, path::PathBuf, vec::Vec};
 use tempfile::TempDir;
@@ -98,6 +98,25 @@ fn a_view_reads_its_window() {
     let (_dir, path, content) = file_of(100);
     let bytes = Bytes::from_file(&path, 100, 0);
     assert_eq!(&bytes.view(10, 20).unwrap()[..], &content[10..20]);
+}
+
+/// Read, the bytes in memory may be written, so no window of the file is offered for them.
+#[test_log::test]
+fn a_view_after_a_read_is_refused() {
+    let (_dir, path, _) = file_of(100);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    bytes.read(Reader::new()).unwrap();
+    assert!(matches!(bytes.view(10, 20), Err(ViewError::Unsupported)));
+}
+
+/// Read, the bytes are copied rather than read from the file again.
+#[test_log::test]
+fn a_clone_after_a_read_reads_no_file() {
+    let (dir, path, content) = file_of(100);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    bytes.read(Reader::new()).unwrap();
+    drop(dir);
+    assert_eq!(&bytes.clone()[..], &content[..]);
 }
 
 #[test_log::test]
