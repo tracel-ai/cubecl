@@ -704,7 +704,7 @@ fn copy_row(transaction: &sql::Connection, row: &sql::Row<'_>) -> Result<usize, 
     let value = row.blob_at(2)?;
     transaction.execute(
         INSERT_INCOMING,
-        &entry_params(&namespace, &key, &value, Origin::Imported),
+        &entry_params(namespace, key, value, Origin::Imported),
     )?;
     Ok(namespace.len() + key.len() + value.len())
 }
@@ -776,6 +776,9 @@ fn scan_on(
 ) -> Result<(), SqlError> {
     connection.query(SCAN, &[namespace.into()], &mut |row| {
         let origin = origin_of_code(row.integer_at(2)?);
+        // SQLite lends the bytes, which the borrow reborrows; Turso hands over copies, which
+        // it lends.
+        #[cfg_attr(sqlite_engine, expect(clippy::needless_borrow))]
         visit(&row.blob_at(0)?, &row.blob_at(1)?, origin);
         Ok::<_, SqlError>(())
     })

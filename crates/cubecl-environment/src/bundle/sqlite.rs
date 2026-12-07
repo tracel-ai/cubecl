@@ -130,7 +130,7 @@ impl Bundle for SqliteBundle {
                 "SELECT key, value FROM entries WHERE namespace = ?1",
                 &[namespace.into()],
                 &mut |row| {
-                    visit(&row.blob_at(0)?, &row.blob_at(1)?);
+                    visit(row.blob_at(0)?, row.blob_at(1)?);
                     Ok::<_, SqlError>(())
                 },
             )
