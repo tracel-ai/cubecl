@@ -159,6 +159,13 @@ fn finalize(
         // Every launch is a whole number of cubes.
         ("uniform-work-group-size", "true"),
     ];
+    // R17 spike: `R17_WAVES_PER_EU=n` asks LLVM to fit `n` waves a SIMD, capping the VGPRs.
+    let waves_per_eu = std::env::var("R17_WAVES_PER_EU")
+        .ok()
+        .map(|waves| format!("{waves},{waves}"));
+    if let Some(waves) = &waves_per_eu {
+        attributes.push(("amdgpu-waves-per-eu", waves));
+    }
     let features = features_for(arch);
     if !features.is_empty() {
         attributes.push(("target-features", features));
