@@ -1,4 +1,4 @@
-//! Allocation controller that lazily reads a device resource into host memory.
+//! Memory provider that lazily reads a device resource into host memory.
 
 use super::{Client, locality::flat_bytes};
 use crate::server::{CopyDescriptor, Handle};
@@ -6,12 +6,12 @@ use alloc::boxed::Box;
 use alloc::format;
 use core::mem::MaybeUninit;
 use cubecl_common::bytes::{
-    AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes,
+    AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider,
 };
 use cubecl_environment::sync::{Mutex, Once};
 use cubecl_zspace::striding::has_contiguous_row_major_strides;
 
-/// Allocation controller that lazily copies a device resource into host memory on first access.
+/// Memory provider that lazily copies a device resource into host memory on first access.
 ///
 /// Constructing the [`Bytes`] is cheap: it only captures the [`Client`] and the source's
 /// [`CopyDescriptor`]. The device-to-host copy goes through the regular read path, including
@@ -25,7 +25,7 @@ use cubecl_zspace::striding::has_contiguous_row_major_strides;
 /// or copied for mutation.
 ///
 /// [`read_lazy`]: Client::read_lazy
-pub struct LazyDeviceAllocationController {
+pub struct LazyDeviceMemoryProvider {
     client: Client,
     /// The source until the host bytes no longer alias it.
     source: Mutex<Option<CopyDescriptor<Handle>>>,
@@ -35,7 +35,7 @@ pub struct LazyDeviceAllocationController {
     materialized: Once<Bytes>,
 }
 
-impl LazyDeviceAllocationController {
+impl LazyDeviceMemoryProvider {
     pub fn new(client: Client, source: CopyDescriptor<Handle>) -> Self {
         Self {
             client,
@@ -45,15 +45,15 @@ impl LazyDeviceAllocationController {
         }
     }
 
-    /// The [`Bytes`] this controller reads into on first access.
+    /// The [`Bytes`] this provider reads into on first access.
     pub fn into_bytes(self) -> Bytes {
         let len = self.len;
-        // SAFETY: the controller materializes exactly `len` bytes on first access.
-        unsafe { Bytes::from_controller(Box::new(self), len) }
+        // SAFETY: the provider materializes exactly `len` bytes on first access.
+        unsafe { Bytes::from_provider(Box::new(self), len) }
     }
 }
 
-impl LazyDeviceAllocationController {
+impl LazyDeviceMemoryProvider {
     /// Materialize the device resource into host memory on first call, returning the cached
     /// [`Bytes`] afterwards. Thread-safe: concurrent first accesses read exactly once.
     ///
@@ -88,51 +88,44 @@ impl LazyDeviceAllocationController {
     }
 }
 
-impl AllocationController for LazyDeviceAllocationController {
-    fn alloc_align(&self) -> usize {
-        // Avoid materializing just to answer. `try_detach` is never implemented, so this is not
-        // used for `Vec` reconstruction; a conservative value is fine before materialization.
+impl MemoryProvider for LazyDeviceMemoryProvider {
+    fn facts(&self) -> MemoryFacts {
         match self.materialized.get() {
-            Some(bytes) => bytes.align(),
-            None => core::mem::align_of::<u128>(),
+            Some(bytes) => MemoryFacts {
+                align_bytes: bytes.align(),
+                capacity_bytes: self.len,
+                property: bytes.property(),
+                may_alias_mutable_storage: bytes.may_alias_mutable_storage(),
+                detach_align_bytes: None,
+            },
+            // Answered without materializing: `try_detach` is never implemented, so a
+            // conservative alignment is fine before materialization.
+            None => MemoryFacts {
+                align_bytes: core::mem::align_of::<u128>(),
+                capacity_bytes: self.len,
+                property: AllocationProperty::Device,
+                may_alias_mutable_storage: true,
+                detach_align_bytes: None,
+            },
         }
-    }
-
-    fn property(&self) -> AllocationProperty {
-        match self.materialized.get() {
-            Some(bytes) => bytes.property(),
-            None => AllocationProperty::Device,
-        }
-    }
-
-    fn may_alias_mutable_storage(&self) -> bool {
-        match self.materialized.get() {
-            Some(bytes) => bytes.may_alias_mutable_storage(),
-            None => true,
-        }
-    }
-
-    // The host byte length, known without materializing.
-    fn capacity(&self) -> usize {
-        self.len
     }
 
     /// A zero-copy (until materialized) device sub-view over the byte range `[start, end)`:
-    /// a new lazy controller that, when read, copies only those bytes off the device.
-    fn view(&self, start: usize, end: usize) -> Option<Box<dyn AllocationController>> {
+    /// a new lazy provider that, when read, copies only those bytes off the device.
+    fn view(&self, start: usize, end: usize) -> Option<Box<dyn MemoryProvider>> {
         // Aliasing host bytes can still hold the source; views must not bypass cached data.
         if self.materialized.get().is_some() {
             return None;
         }
         let source = self.source.lock().clone()?;
         let window = byte_window(source, self.len, start, end)?;
-        Some(Box::new(LazyDeviceAllocationController::new(
+        Some(Box::new(LazyDeviceMemoryProvider::new(
             self.client.clone(),
             window,
         )))
     }
 
-    fn memory(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+    fn provide(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
         let bytes = self.ensure_init(policy)?;
         let slice: &[u8] = bytes;
         // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` share a layout, and every byte read from the
@@ -140,7 +133,7 @@ impl AllocationController for LazyDeviceAllocationController {
         Ok(unsafe { core::slice::from_raw_parts(slice.as_ptr().cast(), slice.len()) })
     }
 
-    unsafe fn memory_mut(
+    unsafe fn provide_mut(
         &mut self,
         policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {

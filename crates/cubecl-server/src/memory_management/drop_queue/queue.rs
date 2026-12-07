@@ -369,31 +369,29 @@ mod tests {
     }
 
     /// Bytes that count how many times they were freed.
-    struct CountingAllocationController {
+    struct CountingMemoryProvider {
         frees: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
     }
 
-    impl Drop for CountingAllocationController {
+    impl Drop for CountingMemoryProvider {
         fn drop(&mut self) {
             self.frees
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    impl cubecl_environment::bytes::AllocationController for CountingAllocationController {
-        fn alloc_align(&self) -> usize {
-            1
+    impl cubecl_environment::bytes::MemoryProvider for CountingMemoryProvider {
+        fn facts(&self) -> cubecl_environment::bytes::MemoryFacts {
+            cubecl_environment::bytes::MemoryFacts {
+                align_bytes: 1,
+                capacity_bytes: 0,
+                property: cubecl_environment::bytes::AllocationProperty::Other,
+                may_alias_mutable_storage: false,
+                detach_align_bytes: None,
+            }
         }
 
-        fn property(&self) -> cubecl_environment::bytes::AllocationProperty {
-            cubecl_environment::bytes::AllocationProperty::Other
-        }
-
-        fn may_alias_mutable_storage(&self) -> bool {
-            false
-        }
-
-        unsafe fn memory_mut(
+        unsafe fn provide_mut(
             &mut self,
             _policy: cubecl_environment::bytes::AccessPolicy,
         ) -> Result<&mut [core::mem::MaybeUninit<u8>], cubecl_environment::bytes::AccessError>
@@ -401,7 +399,7 @@ mod tests {
             Ok(&mut [])
         }
 
-        fn memory(
+        fn provide(
             &self,
             _policy: cubecl_environment::bytes::AccessPolicy,
         ) -> Result<&[core::mem::MaybeUninit<u8>], cubecl_environment::bytes::AccessError> {
@@ -412,8 +410,8 @@ mod tests {
     fn counted_bytes(frees: &alloc::sync::Arc<core::sync::atomic::AtomicU32>) -> Bytes {
         // SAFETY: the controller holds zero bytes, all of them initialized.
         unsafe {
-            Bytes::from_controller(
-                alloc::boxed::Box::new(CountingAllocationController {
+            Bytes::from_provider(
+                alloc::boxed::Box::new(CountingMemoryProvider {
                     frees: frees.clone(),
                 }),
                 0,

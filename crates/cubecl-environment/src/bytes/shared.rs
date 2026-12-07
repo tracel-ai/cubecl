@@ -1,535 +1,311 @@
-//! Shared bytes allocation controller for zero-copy tensor loading.
+//! A provider of bytes shared with other [`Bytes`] through an [`Arc`].
 //!
-//! This module provides [`SharedBytesAllocationController`] which implements the
-//! [`AllocationController`] trait, enabling zero-copy tensor data access from
-//! [`bytes::Bytes`] buffers.
-//!
-//! # Use Cases
-//!
-//! - **Static embedded data**: Use [`bytes::Bytes::from_static`] to reference data
-//!   embedded in the binary via `include_bytes!` without heap allocation.
-//! - **Memory-mapped files**: Wrap memory-mapped regions in `bytes::Bytes` to keep
-//!   the mapping alive through reference counting.
-//!
-//! # Example
-//!
-//! ```
-//! use cubecl_environment::bytes::{Bytes, AllocationProperty};
-//!
-//! // Zero-copy from static data
-//! static DATA: &[u8] = &[1, 2, 3, 4];
-//! let shared = bytes::Bytes::from_static(DATA);
-//! let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-//! ```
+//! It owns no allocation: it views a window of bytes held behind an [`Arc`], which makes
+//! cloning and splitting it cheap, and never detaches into a `Vec`, so
+//! [`Bytes::try_into_vec`](super::Bytes::try_into_vec) always fails on shared bytes.
 
 use super::{
-    AccessError, AccessPolicy, AllocationController, AllocationError, AllocationProperty,
-    SplitError,
-    default_controller::{MAX_ALIGN, NativeAllocationController},
+    AccessError, AccessPolicy, Bytes, MemoryFacts, MemoryProvider, Reader, SplitError, as_uninit,
+    copier::Copier,
 };
+use crate::sync::Arc;
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
-use spin::Once;
 
-/// Allocation controller backed by [`bytes::Bytes`] for zero-copy access.
-///
-/// This enables zero-copy tensor loading by referencing data directly from
-/// the source buffer without copying into heap-allocated memory.
-///
-/// # Notes
-///
-/// - Read access via [`memory()`](AllocationController::memory) is zero-copy as long as no
-///   mutable access has been requested.
-/// - Mutable access via [`memory_mut()`](AllocationController::memory_mut) triggers a copy
-///   of the data into heap memory (copy-on-write semantics), behind a [`Once`] so the copy
-///   happens exactly once even under concurrent access.
-/// - The underlying [`bytes::Bytes`] remains valid for the lifetime of this controller.
-///   This is ensured by [`bytes::Bytes`] using reference counting internally.
-pub struct SharedBytesAllocationController {
-    /// The backing bytes buffer.
-    bytes: bytes::Bytes,
-    /// Lazily initialized mutable controller (copy-on-write).
-    controller: Once<Box<dyn AllocationController>>,
-    /// The allocation property (used to optimize GPU transfers).
-    property: AllocationProperty,
+/// A window of bytes shared behind an [`Arc`].
+#[derive(Clone)]
+pub struct SharedWindow {
+    /// The bytes shared.
+    pub inner: Arc<Bytes>,
+    /// Where the window starts in them.
+    pub offset_bytes: usize,
+    /// How long the window is.
+    pub len_bytes: usize,
 }
 
-impl SharedBytesAllocationController {
-    /// Create a new controller from a [`bytes::Bytes`] buffer with a specific
-    /// allocation property.
-    ///
-    /// The allocation property is used by GPU backends to optimize data transfers:
-    /// - [`AllocationProperty::File`]: Uses pinned memory staging buffers for faster
-    ///   DMA transfers (useful for memory-mapped files)
-    /// - [`AllocationProperty::Native`]: Data is in heap memory
-    /// - [`AllocationProperty::Other`]: Unknown backing storage
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use cubecl_environment::bytes::{SharedBytesAllocationController, AllocationProperty};
-    ///
-    /// // From static data (zero-copy, no heap allocation)
-    /// let static_bytes = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-    /// let controller = SharedBytesAllocationController::new(static_bytes, AllocationProperty::Other);
-    ///
-    /// // Memory-mapped file data - use File property for optimized GPU transfers
-    /// let mmap_bytes = bytes::Bytes::from_static(&[1, 2, 3, 4]); // pretend this is mmap
-    /// let controller = SharedBytesAllocationController::new(mmap_bytes, AllocationProperty::File);
-    /// ```
-    pub fn new(bytes: bytes::Bytes, property: AllocationProperty) -> Self {
+impl SharedWindow {
+    /// The whole of `bytes`, shared.
+    pub fn of_all(bytes: Bytes) -> Self {
         Self {
-            bytes,
-            controller: Once::new(),
-            property,
+            len_bytes: bytes.len(),
+            inner: Arc::new(bytes),
+            offset_bytes: 0,
         }
     }
 
-    /// Copy the shared bytes into a mutable native allocation controller on first call.
-    /// This is called lazily on first mutable access (copy-on-write).
+    /// The bytes `[start, end)` of the window.
+    pub fn window(&self, start: usize, end: usize) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            offset_bytes: self.offset_bytes + start,
+            len_bytes: end - start,
+        }
+    }
+
+    /// The window's bytes, read from the shared ones as `policy` allows.
     ///
-    /// The allocation uses `MAX_ALIGN` alignment to ensure `try_into_vec` works
-    /// for all tensor element types (f16, f32, f64, etc.).
-    fn init_mutable(&self) -> &dyn AllocationController {
-        &**self.controller.call_once(|| {
-            let data: &[u8] = &self.bytes;
+    /// # Errors
+    ///
+    /// As [`Bytes::read`] answers for the shared bytes.
+    pub fn read(&self, policy: AccessPolicy) -> Result<&[u8], AccessError> {
+        let shared = self.inner.read(Reader::from_policy(policy))?;
+        Ok(&shared[self.offset_bytes..self.offset_bytes + self.len_bytes])
+    }
 
-            // Allocate with `MAX_ALIGN` to support all tensor element types in try_into_vec.
-            // This ensures alignment is sufficient for f64, u128, SIMD types, etc.
-            let controller = NativeAllocationController::alloc_with_data(data, MAX_ALIGN)
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "failed to allocate MAX_ALIGN buffer for copy-on-write (len: {}, error: {:?})",
-                        data.len(),
-                        e
-                    )
-                });
-
-            Box::new(controller) as Box<dyn AllocationController>
-        })
+    /// What the window's memory is, read off the shared bytes' without materializing them.
+    pub fn facts(&self) -> MemoryFacts {
+        let shared = self.inner.facts();
+        MemoryFacts {
+            align_bytes: offset_align(shared.align_bytes, self.offset_bytes),
+            capacity_bytes: self.len_bytes,
+            property: shared.property,
+            may_alias_mutable_storage: shared.may_alias_mutable_storage,
+            detach_align_bytes: None,
+        }
     }
 }
 
-impl AllocationController for SharedBytesAllocationController {
-    fn alloc_align(&self) -> usize {
-        // Always report MAX_ALIGN because that's what try_detach will provide.
-        // This allows try_into_vec to succeed for all tensor element types.
-        //
-        // Before mutation: the actual bytes::Bytes data may have lower alignment,
-        // but try_detach will trigger init_mutable which allocates with MAX_ALIGN.
-        //
-        // After mutation: the NativeAllocationController has MAX_ALIGN.
-        MAX_ALIGN
-    }
+/// The bytes of a [`SharedWindow`], copied into a private buffer by the first write.
+pub struct SharedMemoryProvider {
+    window: SharedWindow,
+    copier: Copier,
+}
 
-    fn property(&self) -> AllocationProperty {
-        self.property
+impl SharedMemoryProvider {
+    /// The bytes of `window`, not copied yet.
+    pub fn new(window: SharedWindow) -> Self {
+        Self {
+            window,
+            copier: Copier::new(),
+        }
     }
+}
 
-    fn may_alias_mutable_storage(&self) -> bool {
-        false
-    }
-
-    // The underlying bytes length, known without copy-on-write (never materializes).
-    fn capacity(&self) -> usize {
-        self.bytes.len()
-    }
-
-    fn memory(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
-        match self.controller.get() {
-            // Data has been copied to the mutable controller, use that.
-            Some(controller) => controller.memory(policy),
-            None => {
-                // Zero-copy access to original bytes (no policy check needed).
-                let slice: &[u8] = &self.bytes;
-                // SAFETY: &[u8] and &[MaybeUninit<u8>] have the same memory layout,
-                // and all bytes in the slice are initialized (coming from bytes::Bytes).
-                Ok(unsafe { core::slice::from_raw_parts(slice.as_ptr().cast(), slice.len()) })
-            }
+impl MemoryProvider for SharedMemoryProvider {
+    fn facts(&self) -> MemoryFacts {
+        match self.copier.copied() {
+            // The private copy is what the bytes are now, though never handed over.
+            Some(copy) => MemoryFacts {
+                property: self.window.facts().property,
+                detach_align_bytes: None,
+                ..copy.facts()
+            },
+            None => self.window.facts(),
         }
     }
 
-    unsafe fn memory_mut(
+    fn provide(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+        match self.copier.copied() {
+            Some(copy) => copy.provide(policy),
+            None => self.window.read(policy).map(as_uninit),
+        }
+    }
+
+    unsafe fn provide_mut(
         &mut self,
         policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
-        // Mutating still-shared data requires copying it into a private buffer first.
-        if !self.controller.is_completed() && !policy.copy_allowed() {
-            return Err(AccessError::WouldCopy);
-        }
-        // Trigger copy-on-write if not already done
-        self.init_mutable();
-
-        // SAFETY: init_mutable() guarantees the controller is set, and `&mut self` is exclusive.
-        let controller = self
-            .controller
-            .get_mut()
-            .expect("controller must be set after init_mutable()");
-        unsafe { controller.memory_mut(policy) }
+        let copy = self
+            .copier
+            .copy_for_write(policy, || self.window.read(policy))?;
+        // SAFETY: the caller writes only initialized bytes.
+        unsafe { copy.provide_mut(policy) }
     }
 
-    fn split(
+    fn split_at(
         &mut self,
         offset: usize,
-    ) -> Result<(Box<dyn AllocationController>, Box<dyn AllocationController>), SplitError> {
-        if self.controller.is_completed() {
-            // Already copied to heap, can't split the original bytes anymore
+    ) -> Result<(Box<dyn MemoryProvider>, Box<dyn MemoryProvider>), SplitError> {
+        // Once copied, the bytes are no longer the shared ones.
+        if self.copier.copied().is_some() {
             return Err(SplitError::Unsupported);
         }
-
-        // Use `>` (not `>=`) to allow boundary splits where one side is empty.
-        // This is symmetric: both offset==0 (empty left) and offset==len (empty right) are valid.
-        if offset > self.bytes.len() {
-            return Err(SplitError::InvalidOffset);
-        }
-
-        // bytes::Bytes supports efficient slicing (reference counted, no copy)
-        let left = self.bytes.slice(..offset);
-        let right = self.bytes.slice(offset..);
-
-        Ok((
-            Box::new(SharedBytesAllocationController::new(left, self.property)),
-            Box::new(SharedBytesAllocationController::new(right, self.property)),
-        ))
+        let left = self.window.window(0, offset);
+        let right = self.window.window(offset, self.window.len_bytes);
+        Ok((Box::new(Self::new(left)), Box::new(Self::new(right))))
     }
 
-    fn view(&self, start: usize, end: usize) -> Option<Box<dyn AllocationController>> {
-        if self.controller.is_completed() {
-            // Already copied to heap, can't view the original bytes anymore.
+    fn view(&self, start: usize, end: usize) -> Option<Box<dyn MemoryProvider>> {
+        // Once copied, the bytes are no longer the shared ones.
+        if self.copier.copied().is_some() {
             return None;
         }
-        if start > end || end > self.bytes.len() {
-            return None;
-        }
-
-        // bytes::Bytes supports efficient slicing (reference counted, no copy).
-        Some(Box::new(SharedBytesAllocationController::new(
-            self.bytes.slice(start..end),
-            self.property,
-        )))
+        Some(Box::new(Self::new(self.window.window(start, end))))
     }
 
-    fn duplicate(&self) -> Option<Box<dyn AllocationController>> {
-        if self.controller.is_completed() {
-            // After mutation, can't duplicate (forces full copy in Clone)
+    fn duplicate(&self) -> Option<Box<dyn MemoryProvider>> {
+        // Once copied, the bytes can't be shared without a copy.
+        if self.copier.copied().is_some() {
             return None;
         }
-
-        // bytes::Bytes is Clone (reference counted), so duplication is cheap
-        Some(Box::new(SharedBytesAllocationController::new(
-            self.bytes.clone(),
-            self.property,
-        )))
+        Some(Box::new(Self::new(self.window.clone())))
     }
 
     unsafe fn copy_into(&self, buf: &mut [u8]) {
-        match self.controller.get() {
-            // SAFETY: the caller's `buf` is no longer than the bytes, all of them initialized.
-            Some(controller) => unsafe { controller.copy_into(buf) },
-            None => buf.copy_from_slice(&self.bytes[..buf.len()]),
-        }
+        let Some(copy) = self.copier.copied() else {
+            let shared = self
+                .window
+                .read(AccessPolicy::default())
+                .expect("the shared bytes should be readable on the host");
+            return buf.copy_from_slice(&shared[..buf.len()]);
+        };
+        // SAFETY: the caller's `buf` is no longer than the bytes, all of them initialized.
+        unsafe { copy.copy_into(buf) }
     }
+}
 
-    fn grow(&mut self, _size: usize, _align: usize) -> Result<(), AllocationError> {
-        // Even after copy-on-write, we don't support growing
-        // (would need to track original capacity vs NativeAllocationController's capacity)
-        Err(AllocationError::UnsupportedOperation)
-    }
-
-    fn try_detach(&mut self) -> Option<NonNull<u8>> {
-        // Trigger copy-on-write if not already done.
-        // This copies the data into a NativeAllocationController with MAX_ALIGN alignment,
-        // which can then be detached and converted to a Vec.
-        self.init_mutable();
-
-        // Now we have a NativeAllocationController that CAN be detached.
-        // SAFETY: init_mutable guarantees the controller is set, and `&mut self` is exclusive.
-        self.controller
-            .get_mut()
-            .expect("controller must be set after init_mutable()")
-            .try_detach()
+/// The alignment of the byte `offset` bytes past one aligned to `align`.
+fn offset_align(align: usize, offset: usize) -> usize {
+    match offset {
+        0 => align,
+        _ => align.min(1 << offset.trailing_zeros()),
     }
 }
 
 // The type is no-std; its tests need std (test_log, std collections).
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use super::super::{Bytes, SplitPolicy};
-    use super::*;
+    use super::super::{
+        AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider,
+        Reader, SplitPolicy, Writer,
+    };
+    use alloc::{boxed::Box, string::ToString, vec};
+    use core::mem::MaybeUninit;
 
-    #[test_log::test]
-    fn test_from_static() {
-        static DATA: &[u8] = &[1, 2, 3, 4, 5];
-        let shared = bytes::Bytes::from_static(DATA);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
+    /// Lazy memory that never materializes.
+    struct Unreadable;
 
-        assert_eq!(&bytes[..], &[1, 2, 3, 4, 5]);
-        assert_eq!(bytes.len(), 5);
-    }
+    impl MemoryProvider for Unreadable {
+        fn facts(&self) -> MemoryFacts {
+            MemoryFacts {
+                align_bytes: 1,
+                capacity_bytes: 4,
+                property: AllocationProperty::Device,
+                may_alias_mutable_storage: false,
+                detach_align_bytes: None,
+            }
+        }
 
-    #[test_log::test]
-    fn test_from_vec() {
-        let shared = bytes::Bytes::from(alloc::vec![10, 20, 30]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Native);
+        fn provide(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+            match policy.copy_allowed() {
+                true => Err(AccessError::Read("unreadable".to_string())),
+                false => Err(AccessError::WouldCopy),
+            }
+        }
 
-        assert_eq!(&bytes[..], &[10, 20, 30]);
-        assert_eq!(bytes.len(), 3);
-    }
-
-    #[test_log::test]
-    fn test_split() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-
-        let (left, right) = bytes.split(3, SplitPolicy::Shared).unwrap();
-
-        assert_eq!(&left[..], &[1, 2, 3]);
-        assert_eq!(&right[..], &[4, 5, 6]);
-    }
-
-    #[test_log::test]
-    fn test_split_at_zero() {
-        // Boundary case: split at 0 creates empty left, full right
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-
-        let (left, right) = bytes.split(0, SplitPolicy::Shared).unwrap();
-
-        assert_eq!(left.len(), 0);
-        assert_eq!(&right[..], &[1, 2, 3, 4]);
-    }
-
-    #[test_log::test]
-    fn test_split_at_len() {
-        // Boundary case: split at len creates full left, empty right
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-        let len = bytes.len();
-
-        let (left, right) = bytes.split(len, SplitPolicy::Shared).unwrap();
-
-        assert_eq!(&left[..], &[1, 2, 3, 4]);
-        assert_eq!(right.len(), 0);
-    }
-
-    #[test_log::test]
-    fn test_duplicate() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let controller = SharedBytesAllocationController::new(shared, AllocationProperty::Other);
-
-        let dup = controller.duplicate().expect("duplicate should succeed");
-        assert_eq!(dup.capacity(), 3);
-    }
-
-    #[test_log::test]
-    fn test_copy_into() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4, 5]);
-        let controller = SharedBytesAllocationController::new(shared, AllocationProperty::Other);
-
-        let mut buf = [0u8; 3];
-        unsafe { controller.copy_into(&mut buf) };
-        assert_eq!(buf, [1, 2, 3]);
-    }
-
-    #[test_log::test]
-    fn test_property_file() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let controller = SharedBytesAllocationController::new(shared, AllocationProperty::File);
-
-        assert!(matches!(controller.property(), AllocationProperty::File));
-    }
-
-    #[test_log::test]
-    fn test_bytes_from_shared_with_file_property() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::File);
-
-        assert!(matches!(bytes.property(), AllocationProperty::File));
-        assert_eq!(&bytes[..], &[1, 2, 3, 4]);
-    }
-
-    #[test_log::test]
-    fn test_split_preserves_property() {
-        // Verify that split preserves the allocation property
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::File);
-
-        let (left, right) = bytes.split(3, SplitPolicy::Shared).unwrap();
-
-        assert!(matches!(left.property(), AllocationProperty::File));
-        assert!(matches!(right.property(), AllocationProperty::File));
-    }
-
-    #[test_log::test]
-    fn test_duplicate_preserves_property() {
-        // Verify that duplicate preserves the allocation property
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::File);
-
-        let cloned = bytes.clone();
-
-        assert!(matches!(cloned.property(), AllocationProperty::File));
-    }
-
-    #[test_log::test]
-    fn test_alignment_reports_max_align() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let controller = SharedBytesAllocationController::new(shared, AllocationProperty::Other);
-
-        // Always reports MAX_ALIGN because that's what try_detach will provide
-        assert_eq!(controller.alloc_align(), MAX_ALIGN);
-    }
-
-    #[test_log::test]
-    fn test_grow_fails() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let mut controller =
-            SharedBytesAllocationController::new(shared, AllocationProperty::Other);
-
-        let result = controller.grow(100, 1);
-        assert!(matches!(result, Err(AllocationError::UnsupportedOperation)));
-    }
-
-    #[test_log::test]
-    fn test_try_detach_always_succeeds() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-        let mut controller =
-            SharedBytesAllocationController::new(shared, AllocationProperty::Other);
-
-        // try_detach triggers init_mutable internally and always succeeds.
-        // This enables try_into_vec to work for SharedBytesAllocationController.
-        let ptr = controller.try_detach();
-        assert!(ptr.is_some(), "try_detach should always succeed");
-
-        // Clean up: the detached memory needs to be deallocated
-        if let Some(ptr) = ptr {
-            unsafe {
-                // Capacity is rounded up to MAX_ALIGN boundary
-                let capacity = 4usize.next_multiple_of(MAX_ALIGN);
-                let layout = core::alloc::Layout::from_size_align(capacity, MAX_ALIGN)
-                    .expect("valid layout");
-                alloc::alloc::dealloc(ptr.as_ptr(), layout);
+        unsafe fn provide_mut(
+            &mut self,
+            policy: AccessPolicy,
+        ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
+            match policy.copy_allowed() {
+                true => Err(AccessError::Read("unreadable".to_string())),
+                false => Err(AccessError::WouldCopy),
             }
         }
     }
 
-    #[test_log::test]
-    fn test_try_into_vec_succeeds_for_u8() {
-        // from_elems uses the element's alignment, so try_into_vec works.
-        let bytes = Bytes::from_elems(alloc::vec![1u8, 2, 3, 4]);
-        let vec = bytes.try_into_vec::<u8>().expect("alignment matches");
-        assert_eq!(vec, alloc::vec![1, 2, 3, 4]);
+    fn unreadable() -> Bytes {
+        // SAFETY: no byte is ever read.
+        unsafe { Bytes::from_provider(Box::new(Unreadable), 4) }.into_shared()
     }
 
     #[test_log::test]
-    fn test_try_into_vec_succeeds_for_f32() {
-        let bytes = Bytes::from_elems(alloc::vec![1.0f32, 2.0, 3.0, 4.0]);
-        let vec = bytes.try_into_vec::<f32>().expect("alignment matches");
-        assert_eq!(vec, alloc::vec![1.0f32, 2.0, 3.0, 4.0]);
+    fn shared_bytes_read_as_they_were() {
+        let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
+        assert_eq!(&shared[..], &[1, 2, 3, 4]);
     }
 
     #[test_log::test]
-    fn test_try_into_vec_succeeds_for_f64() {
-        let bytes = Bytes::from_elems(alloc::vec![1.0f64, 2.0]);
-        let vec = bytes.try_into_vec::<f64>().expect("alignment matches");
-        assert_eq!(vec, alloc::vec![1.0f64, 2.0]);
+    fn a_no_copy_read_of_resident_shared_bytes_is_served() {
+        let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
+        assert_eq!(shared.read(Reader::new().no_copy()).unwrap(), &[1, 2, 3, 4]);
     }
 
     #[test_log::test]
-    fn test_try_into_vec_fails_for_shared_bytes() {
-        // from_shared allocates with MAX_ALIGN, which doesn't match u8/f32/f64,
-        // so try_into_vec correctly returns Err (alignment mismatch).
-        // Data is still accessible through Deref.
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-        assert!(bytes.try_into_vec::<u8>().is_err());
+    fn a_no_copy_read_of_shared_lazy_bytes_is_refused() {
+        assert_eq!(
+            unreadable().read(Reader::new().no_copy()),
+            Err(AccessError::WouldCopy)
+        );
     }
 
     #[test_log::test]
-    fn test_copy_on_write() {
-        // Test that mutable access triggers copy-on-write
-        let shared = bytes::Bytes::from_static(&[1, 2, 3, 4, 5]);
-        let mut bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-
-        // Mutate the first byte
-        bytes[0] = 99;
-
-        // Verify the mutation worked
-        assert_eq!(bytes[0], 99);
-        assert_eq!(&bytes[1..], &[2, 3, 4, 5]);
+    fn a_failed_read_of_shared_lazy_bytes_is_an_error() {
+        assert!(matches!(
+            unreadable().read(Reader::new()),
+            Err(AccessError::Read(_))
+        ));
     }
 
     #[test_log::test]
-    fn test_clone_before_mutation_is_cheap() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-
-        // Clone should use duplicate() which is cheap (reference counted)
-        let cloned = bytes.clone();
-
-        assert_eq!(&bytes[..], &cloned[..]);
+    fn a_failed_write_of_shared_lazy_bytes_is_an_error() {
+        assert!(matches!(
+            unreadable().write(Writer::new()),
+            Err(AccessError::Read(_))
+        ));
     }
 
     #[test_log::test]
-    fn test_clone_after_mutation_copies() {
-        let shared = bytes::Bytes::from_static(&[1, 2, 3]);
-        let mut bytes = Bytes::from_shared(shared, AllocationProperty::Other);
-
-        // Trigger copy-on-write
-        bytes[0] = 99;
-
-        // Clone after mutation should do a full copy
-        let cloned = bytes.clone();
-
-        assert_eq!(&bytes[..], &cloned[..]);
-        assert_eq!(cloned[0], 99);
+    fn a_no_copy_write_of_shared_bytes_is_refused() {
+        let mut shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
+        assert_eq!(
+            shared.write(Writer::new().no_copy()).err(),
+            Some(AccessError::WouldCopy)
+        );
     }
 
     #[test_log::test]
-    fn test_slices_from_static_region() {
-        // Simulate a static embedded data region (e.g., from include_bytes!)
-        static EMBEDDED_DATA: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-
-        // Create a shared bytes from the static region
-        let shared = bytes::Bytes::from_static(EMBEDDED_DATA);
-
-        // Slice into two parts: first 4 bytes and remaining 6 bytes
-        let first_4 = shared.slice(0..4);
-        let last_6 = shared.slice(4..10);
-
-        // Create cubecl Bytes from each slice (zero-copy)
-        let bytes_first = Bytes::from_shared(first_4, AllocationProperty::Other);
-        let bytes_last = Bytes::from_shared(last_6, AllocationProperty::Other);
-
-        // Verify contents
-        assert_eq!(&bytes_first[..], &[1, 2, 3, 4]);
-        assert_eq!(&bytes_last[..], &[5, 6, 7, 8, 9, 10]);
-
-        // Verify lengths
-        assert_eq!(bytes_first.len(), 4);
-        assert_eq!(bytes_last.len(), 6);
-
-        // Both should report MAX_ALIGN (what try_detach will provide)
-        assert_eq!(bytes_first.align(), MAX_ALIGN);
-        assert_eq!(bytes_last.align(), MAX_ALIGN);
+    fn a_no_copy_write_after_a_copy_is_served() {
+        let mut shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
+        shared.write(Writer::new()).unwrap()[0] = 9;
+        assert_eq!(shared.write(Writer::new().no_copy()).unwrap(), &[9, 2, 3, 4]);
     }
 
     #[test_log::test]
-    fn test_multiple_slices_share_underlying_data() {
-        // Demonstrate that multiple slices can be created from the same static region
-        // without copying, and they all remain valid
-        static DATA: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    fn writing_a_clone_leaves_the_shared_bytes_unchanged() {
+        let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
+        let mut clone = shared.clone();
+        clone[0] = 99;
+        assert_eq!((&clone[..], &shared[..]), (&[99, 2, 3, 4][..], &[1, 2, 3, 4][..]));
+    }
 
-        let shared = bytes::Bytes::from_static(DATA);
+    #[test_log::test]
+    fn shared_bytes_never_turn_into_a_vec() {
+        let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
+        assert!(shared.try_into_vec::<u8>().is_err());
+    }
 
-        // Create multiple overlapping and non-overlapping slices
-        let slice_a = Bytes::from_shared(shared.slice(0..4), AllocationProperty::Other); // DEADBEEF
-        let slice_b = Bytes::from_shared(shared.slice(4..8), AllocationProperty::Other); // CAFEBABE
-        let slice_c = Bytes::from_shared(shared.slice(2..6), AllocationProperty::Other); // BEEF CAFE (overlapping)
+    #[test_log::test]
+    fn shared_bytes_split_into_their_halves() {
+        let shared = Bytes::from_elems(vec![0u8, 1, 2, 3, 4, 5, 6, 7]).into_shared();
+        let (left, right) = shared.split(3, SplitPolicy::Shared).unwrap();
+        assert_eq!((&left[..], &right[..]), (&[0, 1, 2][..], &[3, 4, 5, 6, 7][..]));
+    }
 
-        assert_eq!(&slice_a[..], &[0xDE, 0xAD, 0xBE, 0xEF]);
-        assert_eq!(&slice_b[..], &[0xCA, 0xFE, 0xBA, 0xBE]);
-        assert_eq!(&slice_c[..], &[0xBE, 0xEF, 0xCA, 0xFE]);
+    #[test_log::test]
+    fn a_view_of_shared_bytes_reads_its_window() {
+        let shared = Bytes::from_elems(vec![0u8, 1, 2, 3, 4, 5]).into_shared();
+        assert_eq!(&shared.view(1, 4).unwrap()[..], &[1, 2, 3]);
+    }
+
+    #[test_log::test]
+    fn a_view_at_an_offset_reports_the_alignment_of_its_first_byte() {
+        let shared = Bytes::zeroed_aligned(4096, 4096).unwrap().into_shared();
+        assert_eq!(shared.view(3, 100).unwrap().align(), 1);
+    }
+
+    #[test_log::test]
+    fn extending_shared_bytes_copies_them_into_room_to_grow() {
+        let mut shared = Bytes::from_elems(vec![1u8, 2, 3]).into_shared();
+        shared.extend_from_byte_slice(&[4, 5, 6]);
+        assert_eq!(&shared[..], &[1, 2, 3, 4, 5, 6]);
+    }
+
+    /// The doubled capacity, 40, is no multiple of the alignment, 16, until it is rounded.
+    #[test_log::test]
+    fn extending_shared_bytes_past_twice_their_length_rounds_the_capacity() {
+        let mut shared = Bytes::from_bytes_vec(vec![0; 20]).into_shared();
+        shared.extend_from_byte_slice(&[1]);
+        assert_eq!(shared.len(), 21);
     }
 }

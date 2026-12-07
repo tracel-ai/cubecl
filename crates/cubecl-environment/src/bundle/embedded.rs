@@ -125,7 +125,7 @@ impl EmbeddedBundle {
     /// The blob is shared on the way in so that lookups can return zero-copy
     /// windows into it.
     pub fn open(bytes: Bytes) -> Result<Self, EmbeddedBundleError> {
-        Self::parse(bytes.shared())
+        Self::parse(bytes.into_shared())
     }
 
     /// Reads a flat bundle embedded in the binary with `include_bytes!`.

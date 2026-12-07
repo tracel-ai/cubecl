@@ -1,5 +1,5 @@
 use crate::compute::{
-    alloc_controller::CpuAllocController,
+    alloc_controller::CpuMemoryProvider,
     relocation_copier::CpuRelocationCopier,
     schedule::ScheduleTask,
     threadpool::{Threadpool, completion_counter::LaunchProgress},
@@ -219,10 +219,10 @@ impl CpuStream {
             descriptor: CopyDescriptor,
         ) -> Result<Bytes, IoError> {
             let len = descriptor.handle.size_in_used() as usize;
-            let controller = Box::new(CpuAllocController::init(descriptor.handle, mem)?);
+            let provider = Box::new(CpuMemoryProvider::init(descriptor.handle, mem)?);
             // SAFETY:
             // - The binding has initialized memory for at least `len` bytes.
-            Ok(unsafe { Bytes::from_controller(controller, len) })
+            Ok(unsafe { Bytes::from_provider(provider, len) })
         }
 
         let res = inner(&mut self.memory_management, descriptor);

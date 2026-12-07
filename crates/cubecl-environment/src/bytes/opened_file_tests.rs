@@ -1,4 +1,4 @@
-use super::{Bytes, FileReadCounter, OpenedFile, Reader};
+use super::{Bytes, FileReads, OpenedFile, Reader};
 use std::{fs::File, io::Write, path::PathBuf, sync::Barrier, vec::Vec};
 use tempfile::TempDir;
 
@@ -29,12 +29,12 @@ fn window_of_an_opened_file_reads_its_bytes() {
 #[test]
 fn reads_of_an_opened_file_are_counted_under_its_path() {
     let (_dir, path, opened) = opened_with(&content(200));
-    let counter = FileReadCounter::new(&path);
+    let reads = FileReads::new(&path);
     let window = Bytes::from_opened_file(&opened, 80, 40);
 
     window.read(Reader::new()).unwrap();
 
-    assert_eq!(counter.read(), 80);
+    assert_eq!(reads.read_bytes(), 80);
 }
 
 #[cfg(unix)]

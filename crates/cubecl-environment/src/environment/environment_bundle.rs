@@ -157,9 +157,7 @@ impl EnvironmentBundle {
 
     /// The file the bytes are, whole, while they are still read from it.
     fn whole_file(&self) -> Option<&Path> {
-        self.bytes
-            .file()?
-            .whole_file_of_len(self.bytes.len() as u64)
+        self.bytes.whole_file()
     }
 
     /// [`read_description`](Self::read_description), from the bytes
@@ -221,7 +219,7 @@ mod tests {
 
         assert_eq!(description.name, "fixture");
         assert_eq!(description.summary.tunes, 1);
-        assert!(bundle.bytes.file().is_some(), "the bytes are still unread");
+        assert!(bundle.bytes.whole_file().is_some(), "the bytes are still unread");
     }
 
     /// A file shortened after the bundle was opened fails to read, as an

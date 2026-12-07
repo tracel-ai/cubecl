@@ -3,8 +3,8 @@ use std::fs::File;
 /// A file held open and read at positions: reads of it on several threads
 /// at once each fill their own buffer from their own offset.
 ///
-/// Public only to appear in [`FileSource`](super::file::FileSource); the
-/// module is private, so nothing outside the crate names it.
+/// Public only to appear in [`FileSource`](super::file::FileSource)'s field;
+/// the module is private, so nothing outside the crate names it.
 #[derive(Debug)]
 pub struct HeldFile {
     /// Read with positioned reads, which move no position shared by the
@@ -19,7 +19,7 @@ pub struct HeldFile {
 
 impl HeldFile {
     /// Hold `file` to read it at positions.
-    pub(crate) fn new(file: File) -> Self {
+    pub fn new(file: File) -> Self {
         Self {
             #[cfg(any(unix, windows))]
             file,
@@ -33,7 +33,7 @@ impl HeldFile {
     /// # Errors
     ///
     /// The file does not read, or ends before `buf` is full.
-    pub(crate) fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         #[cfg(any(unix, windows))]
         return read_exact_at(&self.file, offset, buf);
         #[cfg(not(any(unix, windows)))]
@@ -50,7 +50,7 @@ impl HeldFile {
     /// The held file's metadata.
     // Read only by the bundle readers, which the native cache builds.
     #[cfg_attr(not(native_cache), allow(dead_code))]
-    pub(crate) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
         #[cfg(any(unix, windows))]
         return self.file.metadata();
         #[cfg(not(any(unix, windows)))]

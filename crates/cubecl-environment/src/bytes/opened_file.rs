@@ -13,8 +13,8 @@ use std::{fs::File, path::PathBuf, sync::Arc};
 ///
 /// - Every read is of the file held, never of whatever is at its path then.
 /// - Bytes read on several threads at once each read their own window.
-/// - The reads are counted under the path the file was opened at by a
-///   [`FileReadCounter`](super::FileReadCounter) of it.
+/// - The reads are counted under the path the file was opened at by the
+///   [`FileReads`](super::FileReads) of it.
 ///
 /// # Examples
 ///
