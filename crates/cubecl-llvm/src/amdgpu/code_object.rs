@@ -38,6 +38,19 @@ impl<'a> CodeObject<'a> {
     pub fn spill_report(&self) -> Option<SpillReport> {
         metadata(self.bytes).and_then(report_in_metadata)
     }
+
+    /// R24 spike: `(vgprs, sgprs, lds bytes, vgpr spills)` of the code object's kernels, the
+    /// largest of each.
+    pub fn registers(&self) -> Option<(u64, u64, u64, u64)> {
+        let m = metadata(self.bytes)?;
+        let most = |key: &'static [u8]| values(m, key).max().unwrap_or(0);
+        Some((
+            most(b".vgpr_count"),
+            most(b".sgpr_count"),
+            most(b".group_segment_fixed_size"),
+            most(b".vgpr_spill_count"),
+        ))
+    }
 }
 
 /// What the HSA `metadata` reports of its kernels' spills: `.vgpr_spill_count` counts the spill

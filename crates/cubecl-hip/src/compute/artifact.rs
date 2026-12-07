@@ -141,6 +141,13 @@ impl ArtifactCompiler for HipArtifactCompiler {
             }
         };
 
+        if std::env::var_os("R24_TRACE").is_some() {
+            let regs = CodeObject::from_bytes(&binary).registers();
+            eprintln!(
+                "r24 kernel {} regs(vgpr,sgpr,lds,spills)={regs:?} dyn_smem={shared_mem_bytes}",
+                lowered.entrypoint_name
+            );
+        }
         Ok(HipArtifact {
             entrypoint_name: lowered.entrypoint_name,
             shared_mem_bytes,
