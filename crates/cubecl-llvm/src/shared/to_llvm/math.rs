@@ -224,12 +224,20 @@ macro_rules! lower_int_bin_with_overflow_arith {
             ) -> Result<()> {
                 let lhs = self.lhs(ctx);
                 let rhs = self.rhs(ctx);
-                let op = <$llvm_op>::new_with_overflow_flag(
-                    ctx,
-                    lhs,
-                    rhs,
-                    IntegerOverflowFlagsAttr::default(),
-                );
+                // R17 spike: `R17_NUW` marks every add, multiply and left shift as one that does
+                // not wrap, so an index's uniform terms can leave its per-lane offset. Unsound
+                // where code wraps on purpose: for timing only.
+                let flags = if std::env::var("R17_NUW").is_ok()
+                    && stringify!($llvm_op) != "llvm::SubOp"
+                {
+                    IntegerOverflowFlagsAttr {
+                        nsw: false,
+                        nuw: true,
+                    }
+                } else {
+                    IntegerOverflowFlagsAttr::default()
+                };
+                let op = <$llvm_op>::new_with_overflow_flag(ctx, lhs, rhs, flags);
                 rewriter.insert_op(ctx, &op);
                 rewriter.replace_operation_with_values(
                     ctx,
