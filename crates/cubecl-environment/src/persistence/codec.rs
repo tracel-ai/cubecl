@@ -6,7 +6,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::bytes::Bytes;
 
-/// Serializes a key or a value to its stored representation.
+/// Serializes a key or a value to its stored representation, holding no spare capacity:
+/// a keeper in memory holds the bytes as long as the entry.
 ///
 /// Unlike [`decode`], this panics on failure rather than degrading. The two
 /// are not symmetric: `decode` reads bytes from outside this process (a shared
@@ -26,6 +27,7 @@ use crate::bytes::Bytes;
 pub fn encode<T: Serialize>(value: &T) -> Bytes {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(value, &mut bytes).expect("a store key or value should serialize");
+    bytes.shrink_to_fit();
     Bytes::from_elems(bytes)
 }
 

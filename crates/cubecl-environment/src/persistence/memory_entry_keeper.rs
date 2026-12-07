@@ -92,8 +92,9 @@ impl MemoryEntryKeeper {
         Self::with_key(scoped_namespace_key(namespace.as_str()), namespace)
     }
 
-    /// Every namespace the active environment holds in memory: only the active
-    /// environment's, though the process holds other environments' and unscoped ones too.
+    /// Every namespace the active environment holds entries of in memory: only the active
+    /// environment's, though the process holds other environments' and unscoped ones too,
+    /// and none emptied, by a purge or otherwise.
     pub fn namespaces() -> Vec<NamespaceSummary> {
         let prefix = scoped_namespace_key("");
         let memory = MEMORY.lock();
@@ -112,6 +113,7 @@ impl MemoryEntryKeeper {
                         .sum(),
                 })
             })
+            .filter(|summary| summary.entry_count > 0)
             .collect()
     }
 

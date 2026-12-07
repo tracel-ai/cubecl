@@ -111,8 +111,10 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         unsafe { copy.copy_into(buf) }
     }
 
-    // The copy is the global allocator's, at `MAX_ALIGN_BYTES`, as `facts` reports.
+    // The copy is the global allocator's, at `MAX_ALIGN_BYTES`, as `facts` reports, and
+    // nothing is handed over when `facts` reports no layout to hand it over with.
     fn try_detach(&mut self) -> Option<NonNull<u8>> {
+        self.facts().detach_align_bytes?;
         self.copier
             .copy_for_write(AccessPolicy::allow_copy(), || Ok(&self.bytes))
             .ok()?

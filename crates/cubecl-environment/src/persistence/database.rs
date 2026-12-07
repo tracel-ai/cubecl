@@ -193,7 +193,7 @@ impl Database {
     /// hasn't awaited [`crate::environment::open`]. Callers go without
     /// rather than fail, and the failure is logged.
     pub fn open_active() -> Option<Self> {
-        Self::try_open_active()
+        Self::try_open_active(Access::ReadWrite)
             .inspect_err(|error| log::warn!("Unable to open the {} cache: {error}", sql::ENGINE))
             .ok()
     }
@@ -403,12 +403,14 @@ impl Database {
 }
 
 impl Database {
-    /// A connection to the active environment's database.
-    pub(crate) fn try_open_active() -> Result<Self, String> {
+    /// A connection to the active environment's database, used with `access`: the file is
+    /// created and brought to this build's schema first, whichever `access` says, since
+    /// the environment's stores write it.
+    pub(crate) fn try_open_active(access: Access) -> Result<Self, String> {
         let database = database()?;
         Ok(Self {
             runner: Runner::connected(&database, location()?)?,
-            access: Access::ReadWrite,
+            access,
         })
     }
 

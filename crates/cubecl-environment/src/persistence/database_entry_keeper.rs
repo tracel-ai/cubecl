@@ -1,7 +1,7 @@
 use alloc::string::{String, ToString};
 
 use super::database::describe;
-use super::{Database, EntryKeeper, InsertSummary, Insertion, Namespace, Origin};
+use super::{Access, Database, EntryKeeper, InsertSummary, Insertion, Namespace, Origin};
 use crate::bytes::Bytes;
 
 /// One namespace of an environment's database file.
@@ -18,7 +18,7 @@ impl DatabaseEntryKeeper {
     /// When the active environment's database can't be opened.
     pub fn open(namespace: &Namespace) -> Result<Self, String> {
         Ok(Self::new(
-            Database::try_open_active()?,
+            Database::try_open_active(Access::ReadWrite)?,
             namespace.as_str().to_string(),
         ))
     }

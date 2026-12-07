@@ -18,7 +18,7 @@ use cubecl_zspace::striding::has_contiguous_row_major_strides;
 /// pinned staging, and only happens the first time the bytes are read (e.g. during
 /// serialization); the result is cached for subsequent accesses.
 ///
-/// Until the first access the controller holds the source's [`Handle`], so
+/// Until the first access the provider holds the source's [`Handle`], so
 /// [`Handle::can_mut`] is false for it and a caller that honours it does not write the buffer in
 /// place: the data read is the data as it was at [`read_lazy`]. The source is let go once the
 /// host bytes are independent of it. A zero-copy host read retains the handle until dropped
@@ -48,7 +48,8 @@ impl LazyDeviceMemoryProvider {
     /// The [`Bytes`] this provider reads into on first access.
     pub fn into_bytes(self) -> Bytes {
         let len = self.len;
-        // SAFETY: the provider materializes exactly `len` bytes on first access.
+        // SAFETY: the provider materializes exactly `len` bytes on first access, its
+        // capacity, and never hands them over.
         unsafe { Bytes::from_provider(Box::new(self), len) }
     }
 }
@@ -98,10 +99,10 @@ impl MemoryProvider for LazyDeviceMemoryProvider {
                 may_alias_mutable_storage: bytes.may_alias_mutable_storage(),
                 detach_align_bytes: None,
             },
-            // Answered without materializing: `try_detach` is never implemented, so a
-            // conservative alignment is fine before materialization.
+            // Answered without materializing: the bytes the device answers may lie at any
+            // alignment, so only the one every byte has is promised.
             None => MemoryFacts {
-                align_bytes: core::mem::align_of::<u128>(),
+                align_bytes: core::mem::align_of::<u8>(),
                 capacity_bytes: self.len,
                 property: AllocationProperty::Device,
                 may_alias_mutable_storage: true,
