@@ -147,59 +147,85 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
             comptime!(eligible && config.split_edge && (lhs_check || rhs_check || acc_check));
         let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);
         let inside = block_in_bounds(&acc_view, &lhs_mat, &rhs_mat, &shape, columns, split_edge);
-        let block = comptime!(RegisterBlock {
-            mr: shape.mr,
-            nr: shape.nr,
-            contracted_per_step: shape.contracted_per_step,
-            unroll: split_edge || unroll,
+        let at = comptime!(registers::AccumulatedBlock {
+            block: RegisterBlock {
+                mr: shape.mr,
+                nr: shape.nr,
+                contracted_per_step: shape.contracted_per_step,
+                unroll,
+            },
+            spread: 1,
+            accumulator_width: shape.aw,
+            cols: shape.cols,
         });
-        let fast_block = comptime!(RegisterBlock {
-            unroll: true,
-            ..block
-        });
-        let slow_block = comptime!(RegisterBlock { unroll, ..block });
+        let unit_share = acc_view.unit_share();
+        let in_bounds_block = comptime!(at.in_bounds_block());
+        let edge_block = comptime!(at.edge_block(split_edge, unit_share.reduces()));
         registers::accumulate_split::<E, V, A>(
             &mut acc_view,
-            block,
-            1usize,
-            shape.aw,
-            shape.cols,
+            at,
             split_edge,
             inside,
             |c| {
-                registers::contract::<E, EL, L, ER, V, RL>(
+                contract_block::<E, EL, L, ER, V, RL>(
                     &lhs_mat,
                     &lhs_scales,
                     &rhs_mat,
                     &rhs_scales,
                     c,
-                    shape.lw,
-                    shape.contracted_per_step > 1,
+                    &shape,
                     columns,
-                    shape.kc,
                     component_fanout,
-                    fast_block,
+                    in_bounds_block,
                     semiring,
-                );
+                )
             },
             |c| {
-                registers::contract::<E, EL, L, ER, V, RL>(
+                contract_block::<E, EL, L, ER, V, RL>(
                     &lhs_mat,
                     &lhs_scales,
                     &rhs_mat,
                     &rhs_scales,
                     c,
-                    shape.lw,
-                    shape.contracted_per_step > 1,
+                    &shape,
                     columns,
-                    shape.kc,
                     component_fanout,
-                    slow_block,
+                    edge_block,
                     semiring,
-                );
+                )
             },
         );
     }
+}
+
+/// [`registers::contract`] of this matrix's `lhs` and `rhs` into `c`, a block of `block`'s shape.
+#[cube]
+fn contract_block<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    registers::contract::<E, EL, L, ER, V, RL>(
+        lhs,
+        lhs_scales,
+        rhs,
+        rhs_scales,
+        c,
+        shape.lw,
+        shape.contracted_per_step > 1,
+        columns,
+        shape.kc,
+        component_fanout,
+        block,
+        semiring,
+    );
 }
 
 /// Whether this matrix's `lhs`, `rhs` and `acc` blocks all lie in bounds, where the nest is

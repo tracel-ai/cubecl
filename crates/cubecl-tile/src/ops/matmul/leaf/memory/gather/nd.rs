@@ -58,22 +58,25 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
 
         let acc_check = acc.check();
         let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);
-        let block = comptime!(RegisterBlock {
-            mr: problem.block.mr,
-            nr: problem.block.nr,
-            contracted_per_step: problem.block.contracted_per_step,
-            unroll: split_operands || unroll,
+        let at = comptime!(registers::AccumulatedBlock {
+            block: RegisterBlock {
+                mr: problem.block.mr,
+                nr: problem.block.nr,
+                contracted_per_step: problem.block.contracted_per_step,
+                unroll,
+            },
+            spread: problem.block.spread,
+            accumulator_width: problem.block.aw,
+            cols: problem.block.cols,
         });
+        let unit_share = acc.unit_share();
+        let edge_unroll = comptime!(at.edge_block(split_operands, unit_share.reduces()).unroll);
 
-        // Interior instances prove the operand box once and read unguarded. Seed and commit stay
-        // outside the runtime branch so unit-split plane reductions remain converged, and the
-        // accumulator stays guarded on both sides.
+        // Interior instances prove the operand box once and read unguarded. The accumulator stays
+        // guarded on both sides: it must never write outside the output.
         registers::accumulate_split::<E, V, A>(
             &mut acc,
-            block,
-            problem.block.spread,
-            problem.block.aw,
-            comptime!(problem.block.cols),
+            at,
             split_operands,
             operands_inside,
             |c| {
@@ -85,7 +88,7 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
                     &batch,
                     problem.clone(),
                     config,
-                    comptime!(true),
+                    comptime!(at.in_bounds_block().unroll),
                     semiring,
                 );
             },
@@ -98,7 +101,7 @@ pub fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size>(
                     &batch,
                     problem.clone(),
                     config,
-                    unroll,
+                    edge_unroll,
                     semiring,
                 );
             },
