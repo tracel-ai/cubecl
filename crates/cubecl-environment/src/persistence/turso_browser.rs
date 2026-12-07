@@ -64,10 +64,9 @@ async fn hold_lock_named(name: &str) -> Result<(), String> {
     let callback = Closure::once_into_js(move |lock: JsValue| -> js_sys::Promise {
         let held = !lock.is_null() && !lock.is_undefined();
         let _ = granted.try_send(held);
-        if held {
-            js_sys::Promise::new(&mut |_, _| {})
-        } else {
-            js_sys::Promise::resolve(&JsValue::UNDEFINED)
+        match held {
+            true => never_settling(),
+            false => js_sys::Promise::resolve(&JsValue::UNDEFINED),
         }
     });
 
@@ -85,6 +84,11 @@ async fn hold_lock_named(name: &str) -> Result<(), String> {
         Ok(false) => Err(format!("another tab holds the environment {name}")),
         Err(_) => Err(format!("the lock request for {name} was dropped")),
     }
+}
+
+/// A promise that never settles, which holds a lock for as long as the page lives.
+fn never_settling() -> js_sys::Promise {
+    js_sys::Promise::new(&mut |_, _| {})
 }
 
 /// One file of the environment, held open through its synchronous access

@@ -73,15 +73,13 @@ fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()
 /// its own offset. A positioned read on Windows still moves the file's
 /// position, which no read here relies on.
 #[cfg(windows)]
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.seek_read(&mut buf[filled..], offset + filled as u64) {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            Ok(read) => {
-                buf = &mut buf[read..];
-                offset += read as u64;
-            }
+            Ok(read) => filled += read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }

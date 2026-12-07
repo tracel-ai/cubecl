@@ -5,7 +5,7 @@ use alloc::vec;
 
 /// The tables a database file holds, by name.
 fn tables(location: &str) -> Vec<String> {
-    let database = block_on(open_database(location)).unwrap();
+    let database = block_on(open_database_at(location)).unwrap();
     let connection = connect(&database).unwrap();
     collect_rows(
         &connection,
@@ -49,7 +49,7 @@ fn an_incompatible_schema_is_rebuilt() {
     let location = active_location(dir.path());
 
     {
-        let database = block_on(open_database(&location)).unwrap();
+        let database = block_on(open_database_at(&location)).unwrap();
         let connection = connect(&database).unwrap();
         connection.execute(CREATE_META, &[]).unwrap();
         meta_set(&connection, SCHEMA_VERSION_KEY, "999").unwrap();
@@ -74,7 +74,7 @@ fn an_incompatible_schema_is_rebuilt() {
         "the rebuilt table accepts the current column layout"
     );
     assert_eq!(tables(&location), vec!["entries", "meta"]);
-    let database = block_on(open_database(&location)).unwrap();
+    let database = block_on(open_database_at(&location)).unwrap();
     let connection = connect(&database).unwrap();
     assert_eq!(
         meta_get(&connection, SCHEMA_VERSION_KEY).unwrap(),
@@ -207,7 +207,7 @@ fn a_read_only_open_refuses_another_schema() {
     let dir = tempfile::tempdir().unwrap();
     let other_schema = dir.path().join("other-schema.db");
     {
-        let database = block_on(open_database(other_schema.to_str().unwrap())).unwrap();
+        let database = block_on(open_database_at(other_schema.to_str().unwrap())).unwrap();
         let connection = connect(&database).unwrap();
         connection.execute(CREATE_META, &[]).unwrap();
         meta_set(&connection, SCHEMA_VERSION_KEY, "999").unwrap();
@@ -222,7 +222,7 @@ fn a_read_only_open_refuses_a_foreign_file() {
     let dir = tempfile::tempdir().unwrap();
     let foreign = dir.path().join("foreign.db");
     {
-        let database = block_on(open_database(foreign.to_str().unwrap())).unwrap();
+        let database = block_on(open_database_at(foreign.to_str().unwrap())).unwrap();
         let connection = connect(&database).unwrap();
         connection
             .execute("CREATE TABLE notes (body TEXT)", &[])
@@ -328,7 +328,7 @@ fn a_current_file_keeps_its_entries() {
 
     // The registry hands the same database back; go around it to make
     // `migrate` run again on the file as it is on disk.
-    let database = block_on(open_database(&location)).unwrap();
+    let database = block_on(open_database_at(&location)).unwrap();
     migrate(&database).unwrap();
 
     assert_eq!(

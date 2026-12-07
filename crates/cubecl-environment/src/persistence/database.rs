@@ -117,6 +117,13 @@ const SUMMARY: &str = "SELECT namespace, COUNT(*), SUM(length(key) + length(valu
 
 const NAMESPACES: &str = "SELECT DISTINCT namespace FROM entries ORDER BY namespace";
 
+/// One entry the engine refused.
+const ONE_FAILED: InsertSummary = InsertSummary {
+    stored_count: 0,
+    conflict_count: 0,
+    failed_count: 1,
+};
+
 /// What a failure names when a call spans every namespace.
 const NO_NAMESPACE: &str = "";
 
@@ -518,11 +525,7 @@ impl Runner {
                 // The engine may have rolled the whole transaction back, so nothing of it
                 // is durable, and what follows would land outside it: the batch stops.
                 Err(error) => {
-                    let failed = InsertSummary {
-                        failed_count: 1,
-                        ..InsertSummary::default()
-                    };
-                    return self.refused_batch(namespace, &error, summary + failed, entries);
+                    return self.refused_batch(namespace, &error, summary + ONE_FAILED, entries);
                 }
             }
         }
@@ -570,7 +573,7 @@ impl Runner {
         if access == Access::ReadOnly {
             return Err(format!("{} was opened read-only", self.location));
         }
-        if is_registered(&self.location) {
+        if is_registered_file(&self.location) {
             return Err(format!(
                 "{} is open as an environment's database in this process",
                 self.location
@@ -824,7 +827,7 @@ pub fn database() -> DatabaseResult {
 
     #[cfg(native_cache)]
     {
-        crate::future::block_on(Opener::open(&location))
+        crate::future::block_on(Opener::open_at(&location))
     }
 
     #[cfg(browser_cache)]
@@ -843,7 +846,7 @@ pub fn database() -> DatabaseResult {
 ///
 /// When the database can't be opened.
 pub async fn open_ahead() -> Result<(), String> {
-    Opener::open(&location()?).await.map(drop)
+    Opener::open_at(&location()?).await.map(drop)
 }
 
 /// The registry's `Opening` entry for one location, which opens the database there and
@@ -859,14 +862,14 @@ struct Opener<'a> {
 impl<'a> Opener<'a> {
     /// The database at `location`, shared by every caller: opened here when no other
     /// opener is at work on it, awaited from the one at work otherwise.
-    pub async fn open(location: &'a str) -> DatabaseResult {
-        match Self::register(location) {
+    pub async fn open_at(location: &'a str) -> DatabaseResult {
+        match Self::register_location(location) {
             Registration::Ready(database) => Ok(database),
             Registration::Waiting(receiver) => receiver
                 .recv()
                 .await
                 .map_err(|error| format!("database initialization was cancelled: {error}"))?,
-            Registration::Opening => Self::opening(location).await,
+            Registration::Opening => Self::opening_at(location).await,
         }
     }
 }
@@ -874,7 +877,7 @@ impl<'a> Opener<'a> {
 impl<'a> Opener<'a> {
     /// Where `location` stands in the registry, registered as `Opening` when nobody is at
     /// work on it.
-    fn register(location: &str) -> Registration {
+    fn register_location(location: &str) -> Registration {
         let mut databases = DATABASES.lock();
         match databases.get_mut(location) {
             Some(DatabaseState::Ready(database)) => Registration::Ready(database.clone()),
@@ -884,13 +887,13 @@ impl<'a> Opener<'a> {
     }
 
     /// Opens the database at `location` writable, or read-only when it can't be written.
-    async fn opening(location: &'a str) -> DatabaseResult {
+    async fn opening_at(location: &'a str) -> DatabaseResult {
         let mut opener = Self {
             location,
             result: Err("database initialization was cancelled".to_string()),
             cached: false,
         };
-        let writable = match open_database(location).await {
+        let writable = match open_database_at(location).await {
             Ok(database) => migrate(&database).map(|()| database),
             Err(err) => Err(err),
         };
@@ -967,25 +970,23 @@ fn waiter_of(
 #[cfg(native_cache)]
 async fn read_only_after(location: &str, err: &SqlError) -> DatabaseResult {
     log::debug!("cubecl cache: {location} is not writable ({err}); opening read-only");
-    open_read_only(location).await.map(Arc::new)
+    open_read_only_at(location).await.map(Arc::new)
 }
 
 /// Opens `location` writable, shared with every other process using it.
 #[cfg(native_cache)]
-async fn open_database(location: &str) -> Result<sql::Database, SqlError> {
+async fn open_database_at(location: &str) -> Result<sql::Database, SqlError> {
     if let Some(parent) = std::path::Path::new(location).parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            SqlError::Io(format!(
-                "creating the cache directory {}: {error}",
-                parent.display()
-            ))
-        })?;
+        std::fs::create_dir_all(parent).map_err(|error| SqlError::Io(format!(
+            "creating the cache directory {}: {error}",
+            parent.display()
+        )))?;
     }
     sql::Database::open(location, Opening::Shared).await
 }
 
 #[cfg(browser_cache)]
-async fn open_database(location: &str) -> Result<sql::Database, SqlError> {
+async fn open_database_at(location: &str) -> Result<sql::Database, SqlError> {
     sql::Database::open(location, Opening::Shared).await
 }
 
@@ -996,7 +997,7 @@ async fn open_database(location: &str) -> Result<sql::Database, SqlError> {
 /// need the rebuild [`migrate`] performs, which needs a writable file; the
 /// caller falls back to memory instead.
 #[cfg(native_cache)]
-async fn open_read_only(location: &str) -> Result<sql::Database, String> {
+async fn open_read_only_at(location: &str) -> Result<sql::Database, String> {
     let database = sql::Database::open(location, Opening::ReadOnly)
         .await
         .map_err(error)?;
@@ -1015,15 +1016,15 @@ async fn open_read_only(location: &str) -> Result<sql::Database, String> {
 #[cfg(native_cache)]
 async fn open_at_path(location: &str, access: Access) -> Result<sql::Database, String> {
     match access {
-        Access::ReadOnly => open_read_only(location).await,
-        Access::ReadWrite => open_migrated(location).await,
+        Access::ReadOnly => open_read_only_at(location).await,
+        Access::ReadWrite => open_migrated_at(location).await,
     }
 }
 
 /// The database at `location`, writable and brought to this build's schema.
 #[cfg(native_cache)]
-async fn open_migrated(location: &str) -> Result<sql::Database, String> {
-    let database = open_database(location).await.map_err(error)?;
+async fn open_migrated_at(location: &str) -> Result<sql::Database, String> {
+    let database = open_database_at(location).await.map_err(error)?;
     migrate(&database).map_err(error)?;
     Ok(database)
 }
@@ -1038,15 +1039,15 @@ pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// Whether the registry holds the file at `location`: an environment's database this
+/// Whether the registry holds the file at `path`: an environment's database this
 /// process has open.
 #[cfg(native_cache)]
-fn is_registered(location: &str) -> bool {
-    let location = std::path::Path::new(location);
+fn is_registered_file(path: &str) -> bool {
+    let path = std::path::Path::new(path);
     DATABASES
         .lock()
         .keys()
-        .any(|opened| same_file(std::path::Path::new(opened), location))
+        .any(|opened| same_file(std::path::Path::new(opened), path))
 }
 
 #[cfg(native_cache)]
@@ -1214,13 +1215,13 @@ const JOURNAL_MODE_BYTES: core::ops::Range<u64> = 18..20;
 #[cfg(native_cache)]
 const LEGACY_JOURNAL: [u8; 2] = [1, 1];
 
-/// Whether the file at `location` has a rollback-journal header.
+/// Whether the file at `path` has a rollback-journal header.
 #[cfg(native_cache)]
-fn is_standalone_file(location: &str) -> bool {
+fn is_standalone_file(path: &str) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut header = [0u8; 2];
-    std::fs::File::open(location)
+    std::fs::File::open(path)
         .and_then(|mut file| {
             file.seek(SeekFrom::Start(JOURNAL_MODE_BYTES.start))?;
             file.read_exact(&mut header)

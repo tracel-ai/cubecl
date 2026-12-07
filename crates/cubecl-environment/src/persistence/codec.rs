@@ -32,13 +32,9 @@ pub fn encode<T: Serialize>(value: &T) -> Bytes {
 /// Deserializes a key or a value, reporting corrupted content instead of
 /// failing: a cache entry we can't read is one we recompute.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
-    match ciborium::de::from_reader(bytes) {
-        Ok(value) => Some(value),
-        Err(err) => {
-            log::warn!("Corrupted cache entry, ignoring it: {err}");
-            None
-        }
-    }
+    ciborium::de::from_reader(bytes)
+        .inspect_err(|err| log::warn!("Corrupted cache entry, ignoring it: {err}"))
+        .ok()
 }
 
 /// A key and a value, deserialized, or `None` when either is corrupted.

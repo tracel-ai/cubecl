@@ -556,13 +556,13 @@ impl Accessor {
             return Err((self.into_bytes(), SplitError::InvalidOffset));
         }
         match policy {
-            SplitPolicy::Shared => self.split_shared(offset),
-            SplitPolicy::Owned => self.split_owned(offset),
+            SplitPolicy::Shared => self.split_shared_at(offset),
+            SplitPolicy::Owned => self.split_owned_at(offset),
         }
     }
 
     /// Splits in place, or hands the memory over to a `Vec` to split, or shares it.
-    fn split_shared(mut self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
+    fn split_shared_at(mut self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
         let right_len = self.len - offset;
         match self.provider.split_at(offset) {
             Ok((left, right)) => Ok((
@@ -571,21 +571,21 @@ impl Accessor {
             )),
             Err(_) => Ok(self
                 .try_into_vec::<u8>()
-                .map_or_else(|bytes| bytes.accessor.shared_halves(offset), |vec| halves_of(vec, offset))),
+                .map_or_else(|bytes| bytes.accessor.shared_halves_at(offset), |vec| halves_of(vec, offset))),
         }
     }
 
     /// Hands the memory over to a `Vec` to split, or copies each half.
-    fn split_owned(self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
+    fn split_owned_at(self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
         self.try_into_vec::<u8>().map_or_else(
-            |bytes| bytes.accessor.copy_halves(offset),
+            |bytes| bytes.accessor.copy_halves_at(offset),
             |vec| Ok(halves_of(vec, offset)),
         )
     }
 
     /// The bytes shared behind an [`Arc`](alloc::sync::Arc), as two windows split at
     /// `offset`.
-    fn shared_halves(self, offset: usize) -> (Bytes, Bytes) {
+    fn shared_halves_at(self, offset: usize) -> (Bytes, Bytes) {
         let window = SharedWindow::of_all(self.into_bytes());
         let left = window.window(0, offset);
         let right = window.window(offset, window.len_bytes);
@@ -593,7 +593,7 @@ impl Accessor {
     }
 
     /// Each half copied into memory of its own, at the bytes' alignment.
-    fn copy_halves(self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
+    fn copy_halves_at(self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
         let align = self.facts().align_bytes;
         let data = self.read();
         match (
