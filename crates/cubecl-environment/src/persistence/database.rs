@@ -149,8 +149,9 @@ type OriginVisitor<'a> = dyn FnMut(&[u8], &[u8], Origin) + 'a;
 /// How a database opened at a path ([`Database::open_at`]) may be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Read and never written: not migrated, not checkpointed, and refused
-    /// unless the file is an environment at this build's schema version.
+    /// Opened by [`Database::open_at`], read and never written: not migrated,
+    /// not checkpointed, and refused unless the file is an environment at this
+    /// build's schema version.
     /// Safe to point at a file another process is writing, and at one in a
     /// directory nobody may write.
     ///
@@ -977,7 +978,7 @@ impl Drop for Opener<'_> {
     }
 }
 
-/// Where one location stands for a caller of [`Opener::open`].
+/// Where one location stands for a caller of [`shared_database`].
 enum Registration {
     /// Open.
     Ready(Arc<sql::Database>),

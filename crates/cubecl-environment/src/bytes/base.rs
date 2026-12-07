@@ -258,12 +258,19 @@ impl Bytes {
     /// # Safety
     ///
     /// - `len` is at most the provider's [`MemoryFacts::capacity_bytes`], which shrinks only
-    ///   through [`try_detach`](MemoryProvider::try_detach), and the provider's first `len`
-    ///   bytes are initialized.
+    ///   through [`try_detach`](MemoryProvider::try_detach).
+    /// - The first `len` bytes of every slice [`provide`](MemoryProvider::provide) and
+    ///   [`provide_mut`](MemoryProvider::provide_mut) serve are initialized, and stay so
+    ///   through a materialization, a copy on write and [`grow`](MemoryProvider::grow).
     /// - [`try_detach`](MemoryProvider::try_detach) hands over only memory the global
     ///   allocator gave out with the layout [`facts`](MemoryProvider::facts) answered just
     ///   before, [`MemoryFacts::capacity_bytes`] at [`MemoryFacts::detach_align_bytes`],
-    ///   which [`try_into_vec`](Self::try_into_vec) has a `Vec` take over and free.
+    ///   holding the bytes `provide` served, and the provider neither serves nor frees it
+    ///   after: [`try_into_vec`](Self::try_into_vec) has a `Vec` take it over and free it.
+    /// - Every provider [`split_at`](MemoryProvider::split_at),
+    ///   [`view`](MemoryProvider::view) and [`duplicate`](MemoryProvider::duplicate) return
+    ///   meets this section for the length the bytes it serves take: `offset` and the rest
+    ///   for a split, `end - start` for a view, `len` for a duplicate.
     pub unsafe fn from_provider(provider: Box<dyn MemoryProvider>, len: usize) -> Self {
         Self {
             accessor: Accessor { provider, len },
@@ -500,14 +507,6 @@ impl Accessor {
         Self::copy_of(self.read(), align)
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn facts(&self) -> MemoryFacts {
-        self.provider.facts()
-    }
-
     /// The initialized bytes, reached as `policy` allows.
     pub fn access(&self, policy: AccessPolicy) -> Result<&[u8], AccessError> {
         let memory = self.provider.provide(policy)?;
@@ -521,12 +520,6 @@ impl Accessor {
         let memory = unsafe { self.provider.provide_mut(policy) }?;
         // SAFETY: the first `len` bytes are initialized.
         Ok(unsafe { initialized_mut(&mut memory[..self.len]) })
-    }
-
-    /// The initialized bytes, materialized if they are lazy.
-    pub fn read(&self) -> &[u8] {
-        self.access(AccessPolicy::allow_copy())
-            .expect("the bytes should be readable on the host")
     }
 
     /// The initialized bytes, for writing, materialized or copied if they have to be.
@@ -642,18 +635,31 @@ impl Accessor {
         // - `length` elements of `E` were read from the initialized bytes.
         Ok(unsafe { Vec::from_raw_parts(ptr.as_ptr().cast(), length, capacity) })
     }
+}
+
+impl Accessor {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn facts(&self) -> MemoryFacts {
+        self.provider.facts()
+    }
+
+    /// The initialized bytes, materialized if they are lazy.
+    fn read(&self) -> &[u8] {
+        self.access(AccessPolicy::allow_copy())
+            .expect("the bytes should be readable on the host")
+    }
 
     /// [`Bytes::whole_file`].
     #[cfg(native_cache)]
-    pub fn whole_file(&self) -> Option<&std::path::Path> {
+    fn whole_file(&self) -> Option<&std::path::Path> {
         let provider: &dyn core::any::Any = self.provider.as_ref();
         provider
             .downcast_ref::<super::file::FileMemoryProvider>()?
             .whole_file()
     }
-}
-
-impl Accessor {
     /// A copy of `data`, its first byte aligned to `align`.
     fn copy_of(data: &[u8], align: usize) -> Result<Self, LayoutError> {
         let provider: Box<dyn MemoryProvider> = match align > MAX_ALIGN_BYTES {
