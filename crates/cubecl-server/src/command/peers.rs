@@ -2,14 +2,15 @@
 //! means for it, a refusal of memory the launch may not write included.
 //!
 //! A launch's own write scope settles the buffers of its device. Memory of
-//! another device is settled here instead: its owner keeps the failures, so a
-//! failure reaches it as a task on its own thread, and the [`PeerMemory`] both
-//! devices hold is what a peer kernel checks before reading.
+//! another device is settled here instead, on the allocation's
+//! [`WriteFailureRecord`], which its owner reads before its own reads and
+//! launches, and a peer kernel before it reads. Nothing is sent to the owner,
+//! which may be waiting on this device.
 
 use crate::kernel::BufferIOAttr;
-use crate::server::{BufferBinding, IoError, KernelArguments, PeerMemory, ServerError};
+use crate::memory_management::{RecordReader, WriteFailureRecord};
+use crate::server::{BufferBinding, IoError, KernelArguments, ServerError};
 use crate::stream::{WriteScoped, failed_writing};
-use alloc::vec;
 use alloc::vec::Vec;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::stream::StreamId;
@@ -19,7 +20,7 @@ use cubecl_environment::stream::StreamId;
 /// Empty, and allocation-free, for a launch that binds none.
 #[derive(Debug, Default)]
 pub struct PeerLaunch {
-    read: Vec<PeerMemory>,
+    read: Vec<BufferBinding>,
     written: Vec<BufferBinding>,
 }
 
@@ -30,7 +31,7 @@ impl PeerLaunch {
         Self {
             read: bindings
                 .peers_read(io)
-                .map(|peer| peer.memory().clone())
+                .map(|peer| peer.binding().clone())
                 .collect(),
             written: bindings
                 .peers_written(io)
@@ -43,24 +44,17 @@ impl PeerLaunch {
     /// written it failed. The launch must not run, as it would not with a
     /// failed input of its own device.
     pub fn input_failure(&self) -> Option<ServerError> {
-        self.read.iter().find_map(PeerMemory::failure)
+        self.read
+            .iter()
+            .find_map(|binding| record(binding).failure(binding.range(), RecordReader::Peer))
     }
 
-    /// The launch did not run, or failed, with `error`: the peer memory it was
-    /// going to write carries the failure, here for other peers and on its
-    /// owner for a read there.
+    /// The launch did not run, or failed, with `error`: the ranges of peer
+    /// memory it was going to write carry the failure, for its owner and the
+    /// other peers.
     pub fn failed(&self, error: &ServerError) {
         for binding in &self.written {
-            let peer = shared(binding);
-            peer.fail(error.clone());
-            let written = vec![binding.clone()];
-            let error = error.clone();
-            // Not joined: the owner settles it in its own order, ahead of any
-            // read submitted after the caller synced this device.
-            drop(
-                peer.owner()
-                    .spawn(move |server| server.peer_wrote(written, Some(error))),
-            );
+            record(binding).fail(binding.range(), error.clone());
         }
     }
 
@@ -93,25 +87,19 @@ impl PeerLaunch {
         None
     }
 
-    /// The launch was enqueued: the peer memory it writes no longer carries a
-    /// failure an earlier writer left, here or on its owner.
+    /// The launch was enqueued: the ranges of peer memory it writes no longer
+    /// carry a failure an earlier writer left, here or on its owner.
     pub fn enqueued(&self) {
         for binding in &self.written {
-            let peer = shared(binding);
-            if peer.repair() {
-                let written = vec![binding.clone()];
-                drop(
-                    peer.owner()
-                        .spawn(move |server| server.peer_wrote(written, None)),
-                );
-            }
+            record(binding).written(binding.range());
         }
     }
 }
 
-fn shared(binding: &BufferBinding) -> &PeerMemory {
+fn record(binding: &BufferBinding) -> &WriteFailureRecord {
     binding
-        .peer
-        .as_ref()
-        .expect("a peer binding is built from shared memory")
+        .memory
+        .descriptor()
+        .write_failures()
+        .expect("a peer binding should be built from shared memory")
 }

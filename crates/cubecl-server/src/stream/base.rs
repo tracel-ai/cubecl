@@ -252,6 +252,10 @@ pub fn stream_index(stream_id: &StreamId, max_stream_count: usize) -> usize {
 /// wherever it lives. A binding whose slot no stream ever initialized is
 /// skipped; it is not this pool's to answer for.
 ///
+/// Memory shared with peers takes the failure's error in its
+/// [`WriteFailureRecord`](crate::memory_management::WriteFailureRecord)
+/// instead, the one record of its failures this device and its peers read.
+///
 /// Free rather than a method because the pool and the graph are held apart by
 /// every caller: a driver owns both, a resolved borrow holds both mutably.
 pub fn taint_with<'a, F>(
@@ -263,8 +267,9 @@ pub fn taint_with<'a, F>(
     F: StreamFactory<Stream: StreamMemory>,
 {
     for handle in written {
-        if let Some(stream) = pool.try_get_mut(&handle.stream) {
-            stream.taint(handle, failure, graph);
+        match handle.memory.descriptor().write_failures() {
+            Some(record) => record.fail(handle.range(), graph.error(failure).clone()),
+            None => taint_slice(pool, handle, failure, graph),
         }
     }
 }
@@ -286,7 +291,7 @@ pub fn taint<'a, F>(
 
 /// Release the failure on every allocation in `written`: work that writes
 /// them has been enqueued, so a read of one is no longer reading bytes
-/// nothing wrote.
+/// nothing wrote. Memory shared with peers releases it from its record.
 pub fn written<'a, F>(
     pool: &mut StreamPool<F>,
     written: impl Iterator<Item = &'a BufferBinding>,
@@ -295,8 +300,35 @@ pub fn written<'a, F>(
     F: StreamFactory<Stream: StreamMemory>,
 {
     for handle in written {
-        if let Some(stream) = pool.try_get_mut(&handle.stream) {
-            stream.written(handle, graph);
+        match handle.memory.descriptor().write_failures() {
+            Some(record) => record.written(handle.range()),
+            None => release_slice(pool, handle, graph),
         }
+    }
+}
+
+/// Points the slice `handle` names at `failure`, when a stream of the pool
+/// allocated it.
+fn taint_slice<F>(
+    pool: &mut StreamPool<F>,
+    handle: &BufferBinding,
+    failure: FailureId,
+    graph: &mut ErrorGraph,
+) where
+    F: StreamFactory<Stream: StreamMemory>,
+{
+    if let Some(stream) = pool.try_get_mut(&handle.stream) {
+        stream.taint(handle, failure, graph);
+    }
+}
+
+/// Releases the claims on the slice `handle` names, when a stream of the pool
+/// allocated it.
+fn release_slice<F>(pool: &mut StreamPool<F>, handle: &BufferBinding, graph: &mut ErrorGraph)
+where
+    F: StreamFactory<Stream: StreamMemory>,
+{
+    if let Some(stream) = pool.try_get_mut(&handle.stream) {
+        stream.written(handle, graph);
     }
 }

@@ -58,7 +58,7 @@ impl<'a> PeerBinder<'a> {
                 .device()
                 .submit_blocking(move |server| server.peer_address(whole)),
         )?;
-        handle.peer = Some(PeerMemory::new(pin, address, self.client.device().clone()));
+        handle.peer = Some(PeerMemory::new(pin, address));
         Ok(handle)
     }
 }

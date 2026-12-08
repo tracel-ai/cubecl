@@ -1,13 +1,13 @@
 use alloc::sync::Arc;
-use cubecl_common::{device::ServiceId, device_handle::DeviceHandle};
-use cubecl_environment::{stream::StreamId, sync::Mutex};
+use cubecl_common::device::ServiceId;
+use cubecl_environment::stream::StreamId;
 use cubecl_zspace::{Shape, Strides};
 
 use crate::{
     memory_management::{
         ManagedMemoryBinding, ManagedMemoryHandle, ManagedMemoryId, WeakMemoryBinding,
     },
-    server::{CopyDescriptor, IoError, PeerAccess, Server, ServerError, TensorMapBinding},
+    server::{CopyDescriptor, IoError, PeerAccess, TensorMapBinding},
 };
 use cubecl_environment::backtrace::BackTrace;
 
@@ -57,10 +57,11 @@ pub struct Handle {
 /// order them by synchronizing the devices, or by handing off inside the
 /// kernels through system-scope atomics.
 ///
-/// Failures cross over through it. The owner marks it when work that should
-/// have written the memory failed, so a peer kernel reading it does not run on
-/// stale bytes, and a peer kernel that failed to write it marks it and taints
-/// the buffer on its owner, so a read there fails on the cause.
+/// Failures cross over through the allocation's
+/// [`WriteFailureRecord`](crate::memory_management::WriteFailureRecord), set up
+/// when the owner shared it: a peer kernel reading a range a failed write left
+/// does not run on stale bytes, and a read on the owner of a range a failed
+/// peer kernel was writing fails on the cause.
 #[derive(Clone)]
 pub struct PeerMemory {
     inner: Arc<PeerMemoryInner>,
@@ -71,55 +72,22 @@ struct PeerMemoryInner {
     pin: ManagedMemoryBinding,
     /// The device address of the allocation's first byte.
     address: u64,
-    /// The device that owns the memory, which a peer's failure is reported to.
-    owner: DeviceHandle<dyn Server>,
-    /// The failure the memory carries, as far as peers are concerned.
-    failure: Mutex<Option<ServerError>>,
 }
 
 impl PeerMemory {
-    /// Memory at `address` on `owner`, held in place by `pin`.
+    /// Memory at `address`, held in place by `pin`.
     ///
     /// Only the owning client builds one, from the address its device
     /// resolved: a kernel dereferences the address as it is.
-    pub(crate) fn new(
-        pin: ManagedMemoryBinding,
-        address: u64,
-        owner: DeviceHandle<dyn Server>,
-    ) -> Self {
+    pub(crate) fn new(pin: ManagedMemoryBinding, address: u64) -> Self {
         Self {
-            inner: Arc::new(PeerMemoryInner {
-                pin,
-                address,
-                owner,
-                failure: Mutex::new(None),
-            }),
+            inner: Arc::new(PeerMemoryInner { pin, address }),
         }
     }
 
     /// The device address of the allocation's first byte.
     pub fn address(&self) -> u64 {
         self.inner.address
-    }
-
-    /// The device that owns the memory.
-    pub fn owner(&self) -> &DeviceHandle<dyn Server> {
-        &self.inner.owner
-    }
-
-    /// The failure of the work that should have written the memory last, if it failed.
-    pub fn failure(&self) -> Option<ServerError> {
-        self.inner.failure.lock().clone()
-    }
-
-    /// The work that should have written the memory failed with `error`.
-    pub fn fail(&self, error: ServerError) {
-        *self.inner.failure.lock() = Some(error);
-    }
-
-    /// Work writing the memory was enqueued. Whether it carried a failure until now.
-    pub fn repair(&self) -> bool {
-        self.inner.failure.lock().take().is_some()
     }
 
     /// Whether this is the memory `binding` names.

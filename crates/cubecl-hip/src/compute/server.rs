@@ -586,7 +586,12 @@ impl ServerCommunication for HipServer {
         // The same claim check a read makes: a peer reads these bytes with
         // nothing ordering it behind a failed write here.
         let stream = binding.stream;
-        Ok(self.get_resource(binding, stream)?.resource().ptr as u64)
+        let memory = binding.memory.clone();
+        let address = self.get_resource(binding, stream)?.resource().ptr as u64;
+        // Shared only once the check passed, on this thread: a failure recorded
+        // here before then is one the check above already refused.
+        memory.descriptor().share();
+        Ok(address)
     }
 
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {

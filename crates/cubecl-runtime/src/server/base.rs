@@ -1494,7 +1494,10 @@ pub trait ServerCommunication {
     /// names, for kernels on other devices to bind.
     ///
     /// The caller keeps the allocation bound for as long as it hands the
-    /// address out, which keeps it in place.
+    /// address out, which keeps it in place. The allocation is
+    /// [shared](crate::memory_management::ManagedMemoryDescriptor::share) once
+    /// it answers: its write failures live in its record from then on, for
+    /// this device and its peers alike.
     ///
     /// # Errors
     ///

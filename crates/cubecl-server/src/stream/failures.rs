@@ -10,7 +10,10 @@
 
 use crate::id::KernelId;
 use crate::logging::ServerLogger;
-use crate::memory_management::{Claim, ErrorGraph, FailureId, ManagedMemoryBinding, SkippedLaunch};
+use crate::memory_management::{
+    Claim, ErrorGraph, FailureId, ManagedMemoryBinding, RecordReader, SkippedLaunch,
+    WriteFailureRecord,
+};
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{ReadFailure, StreamFactory, StreamMemory, StreamPool, base};
 use alloc::sync::Arc;
@@ -84,7 +87,9 @@ pub trait FailureStore {
     /// failed never wrote it, so copying its bytes out hands back whatever was
     /// in memory before. Whether that happened is a field on the allocation,
     /// so the question is answered by the slice each binding resolves to — a
-    /// lookup the read was going to do anyway — and by nobody's queue.
+    /// lookup the read was going to do anyway, and by nobody's queue. Memory
+    /// shared with peers answers from its write failure record instead, the
+    /// one place this device and its peers record those failures.
     ///
     /// # Errors
     ///
@@ -103,8 +108,10 @@ pub trait FailureStore {
             if !handle.memory.descriptor().is_allocated() {
                 return Some(Claim::Unallocated(memory));
             }
-            let failure = pool.try_get(&handle.stream)?.failure(handle)?;
-            Some(Claim::Failed(failure, memory))
+            match claim_on(pool, handle)? {
+                BytesClaim::Own(failure) => Some(Claim::Failed(failure, memory)),
+                BytesClaim::Shared(error) => Some(Claim::Shared(error, memory)),
+            }
         }))
     }
 
@@ -116,23 +123,31 @@ pub trait FailureStore {
     /// so running would risk dispatching an absurd grid or scattering into
     /// memory that carried no failure at all. Skipping costs the same lookup,
     /// because the inputs have to be read either way to decide anything.
+    ///
+    /// A failure of shared memory is held on the graph from here, so the
+    /// launch's outputs carry it as they would any other failure.
     fn read_failure<'a>(
-        &self,
+        &mut self,
         mut reads: impl Iterator<Item = &'a BufferBinding>,
     ) -> Option<ReadFailure> {
-        let (pool, failures) = self.parts();
-        reads.find_map(|handle| {
+        let (pool, failures) = self.split();
+        let (claim, needed) = reads.find_map(|handle| {
             // A buffer that was never allocated has no slice to carry a failure: the reason
             // it was not allocated is recorded on the graph instead.
-            let failure = match handle.memory.descriptor().is_allocated() {
-                true => pool.try_get(&handle.stream)?.failure(handle)?,
-                false => failures.graph.unallocated_failure(handle.memory.id())?,
+            let claim = match handle.memory.descriptor().is_allocated() {
+                true => claim_on(&*pool, handle)?,
+                false => BytesClaim::Own(failures.graph.unallocated_failure(handle.memory.id())?),
             };
-            Some(ReadFailure {
-                failure,
-                needed: handle.memory.id(),
-                error: failures.graph.error(failure).clone(),
-            })
+            Some((claim, handle.memory.id()))
+        })?;
+        let failure = match claim {
+            BytesClaim::Own(failure) => failure,
+            BytesClaim::Shared(error) => failures.graph.insert(error),
+        };
+        Some(ReadFailure {
+            failure,
+            needed,
+            error: failures.graph.error(failure).clone(),
         })
     }
 
@@ -148,7 +163,6 @@ pub trait FailureStore {
         error: ServerError,
         written: impl Iterator<Item = &'a BufferBinding> + Clone,
     ) {
-        tell_peers(written.clone(), Some(&error));
         let (pool, failures) = self.split();
         base::taint(pool, error, written, &mut failures.graph);
     }
@@ -157,7 +171,6 @@ pub trait FailureStore {
     /// them has been enqueued, so a read of one is no longer reading bytes
     /// nothing wrote.
     fn written<'a>(&mut self, written: impl Iterator<Item = &'a BufferBinding> + Clone) {
-        tell_peers(written.clone(), None);
         let (pool, failures) = self.split();
         base::written(pool, written, &mut failures.graph);
     }
@@ -196,7 +209,8 @@ pub trait FailureStore {
             },
         );
         base::taint_with(pool, found.failure, written.iter(), &mut failures.graph);
-        tell_peers(written.iter(), Some(&found.error));
+        // A failure of shared memory was minted for this launch alone.
+        failures.graph.prune(found.failure);
         written.clear();
         failures.scratch = written;
     }
@@ -230,7 +244,7 @@ pub trait FailureStore {
         // every launch that succeeds, so it may not cost a formatted string
         // or a stack walk. See [`ServerError::TornDown`].
         let provisional = failures.graph.insert(ServerError::TornDown);
-        base::taint_with(pool, provisional, written.iter(), &mut failures.graph);
+        taint_provisionally(pool, provisional, written.iter(), &mut failures.graph);
         Some(provisional)
     }
 
@@ -249,7 +263,7 @@ pub trait FailureStore {
         match error {
             None => self.written(written.iter()),
             Some(error) => {
-                tell_peers(written.iter(), Some(error));
+                record_failure(written.iter(), error);
                 let (_, failures) = self.split();
                 failures.logger.log_failure(error);
                 if let Some(provisional) = provisional {
@@ -268,17 +282,68 @@ pub trait FailureStore {
     }
 }
 
-/// Tell the kernels on other devices that bind any of `written` how the work
-/// writing it here ended: a buffer shared with peers carries the failure that
-/// stopped that work, so a peer kernel reading it does not run on stale bytes,
-/// and drops it again once work writing it was enqueued.
-fn tell_peers<'a>(written: impl Iterator<Item = &'a BufferBinding>, error: Option<&ServerError>) {
-    for peer in written.filter_map(|binding| binding.peer.as_ref()) {
-        match error {
-            Some(error) => peer.fail(error.clone()),
-            None => {
-                peer.repair();
-            }
+/// What claims the bytes of an allocated buffer.
+enum BytesClaim {
+    /// A failure of this device's own bookkeeping.
+    Own(FailureId),
+    /// A failure recorded on shared memory, by this device or a peer.
+    Shared(ServerError),
+}
+
+/// [`base::taint_with`] for the provisional failure of a write scope: memory
+/// shared with peers records the write as in flight instead, which only its
+/// owner reads as unwritten, so a peer kernel the caller ordered after it is
+/// not refused while the scope is open.
+fn taint_provisionally<'a, F>(
+    pool: &mut StreamPool<F>,
+    provisional: FailureId,
+    written: impl Iterator<Item = &'a BufferBinding>,
+    graph: &mut ErrorGraph,
+) where
+    F: StreamFactory<Stream: StreamMemory>,
+{
+    for handle in written {
+        match (
+            handle.memory.descriptor().write_failures(),
+            pool.try_get_mut(&handle.stream),
+        ) {
+            (Some(record), _) => record.writing(handle.range()),
+            (None, Some(stream)) => stream.taint(handle, provisional, graph),
+            (None, None) => {}
+        }
+    }
+}
+
+/// What claims the bytes `handle` names. Shared memory answers from its record
+/// alone: a peer's write clears a failure there that this device's own
+/// bookkeeping would still hold.
+fn claim_on<F: StreamFactory<Stream: StreamMemory>>(
+    pool: &StreamPool<F>,
+    handle: &BufferBinding,
+) -> Option<BytesClaim> {
+    match shared_record(handle) {
+        Some(record) => record
+            .failure(handle.range(), RecordReader::Owner)
+            .map(BytesClaim::Shared),
+        None => pool
+            .try_get(&handle.stream)
+            .and_then(|stream| stream.failure(handle))
+            .map(BytesClaim::Own),
+    }
+}
+
+/// The record of the write failures of `binding`'s allocation, once it is
+/// shared with peers.
+fn shared_record(binding: &BufferBinding) -> Option<&WriteFailureRecord> {
+    binding.memory.descriptor().write_failures()
+}
+
+/// Work writing `written` failed with `error`: the shared ones carry it for
+/// this device and its peers.
+fn record_failure<'a>(written: impl Iterator<Item = &'a BufferBinding>, error: &ServerError) {
+    for binding in written {
+        if let Some(record) = shared_record(binding) {
+            record.fail(binding.range(), error.clone());
         }
     }
 }
