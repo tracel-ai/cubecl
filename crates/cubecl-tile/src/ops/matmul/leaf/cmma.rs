@@ -103,7 +103,7 @@ impl FragmentRead {
         let m = acc_dimensions.rows(out);
         let n = acc_dimensions.cols(out);
         // A split contraction is one `k` edge.
-        let k = own.contracted_extent(out);
+        let k = own.shape().contracted_extent(out.shape());
         // Whether the window's innermost dimension is one of the output's, its rows for the lhs and
         // its columns for the rhs, or the contracted one: a window is read as it is laid out.
         let (trailing_kept, _) = innermost_run(own, out, order);
@@ -270,7 +270,7 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
         out.clone(),
         acc_dimensions,
     );
-    let lines = load.count(&space);
+    let lines = comptime!(load.as_stated().load_count(&space) as u32).runtime();
     let rank = space.rank();
     let strides = comptime!(dense_strides(&space));
     let run_stride = comptime!(strides[space.position(finest)]);
@@ -290,7 +290,9 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
             for p in 0..rank {
                 at.push(
                     start.at(p)
-                        + comptime!(load.offset_along(offset, space.dimension_at(p)) as u32),
+                        + comptime!(
+                            load.as_stated().offset_along(offset, space.dimension_at(p)) as u32
+                        ),
                 );
             }
             let mut values = Vector::<S, RUN>::empty();

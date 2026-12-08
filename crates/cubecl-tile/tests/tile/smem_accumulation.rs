@@ -14,6 +14,7 @@ use cubecl::{
     prelude::*,
     zspace::shape,
 };
+use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::kind::Write;
@@ -27,7 +28,7 @@ const M: Dimension = Dimension(0);
 const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// One box per cube, its `K` distributed to the cube's planes, each plane's slice added into shared
 /// memory and the sum stored once.
@@ -467,10 +468,10 @@ fn fragment_matmul_into_a_short_window<E: Numeric>(
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             }),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             slot.consume(|a_stage, b_stage| {
                 let mut acc_stage = acc.at(stage);
                 acc_stage.mma(a_stage, b_stage);
@@ -518,6 +519,13 @@ fn a_fragment_drains_into_a_window_the_edge_cuts_short() {
 #[test]
 fn a_fragment_drains_into_a_wide_window_the_edge_cuts_short() {
     short_window_matmul(false, 4);
+}
+
+/// The same product drained eight values a line, as wide as a unit's run of a row once units
+/// that split a row between them have regrouped it.
+#[test]
+fn a_fragment_drains_into_a_window_eight_wide_the_edge_cuts_short() {
+    short_window_matmul(false, 8);
 }
 
 /// The same product stored with `copy_from`, which bounces a fragment into a short window just as
@@ -625,10 +633,10 @@ fn fragment_matmul_into_a_window_listing_another_dimension<E: Numeric>(
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             }),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             slot.consume(|a_stage, b_stage| {
                 let mut acc_stage = acc.at(stage);
                 acc_stage.mma(a_stage, b_stage);

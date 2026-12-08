@@ -54,7 +54,7 @@ pub fn smem_box(this: &Tile) -> Tile {
         vector_size: 1,
         storage: StageStorage::STRIDED,
         units: (units > 0).then_some(units),
-        alignment: Some(Delivery::TMA_STAGE_ALIGNMENT),
+        alignment: Some(CopyEngine::TMA_STAGE_ALIGNMENT),
         owner: StageOwner::CUBE,
     });
     Memory::smem_owned::<Served>(&stage).nested_like(this)

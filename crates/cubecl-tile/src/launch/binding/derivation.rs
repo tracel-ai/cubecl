@@ -9,8 +9,7 @@ use hashbrown::{Equivalent, HashMap};
 
 use super::base::{ArgData, Derived};
 use crate::{
-    BoundaryPolicy, Decline, Delivery, Dimension, Geometry, Packing, Partitioning, Projection,
-    Space,
+    BoundaryPolicy, Decline, Dimension, Geometry, Packing, Partitioning, Projection, Space,
 };
 
 /// Every input [`Arg::realize`](super::Arg) derives an operand's spec and settled geometry from:
@@ -31,7 +30,6 @@ pub struct Derivation {
     width: usize,
     boundary: Option<BoundaryPolicy>,
     packing: Packing,
-    delivery: Delivery,
     in_stride_order: bool,
     stored: Tiling,
     partitioning: Partitioning,
@@ -50,7 +48,6 @@ pub struct DerivationView<'a> {
     width: usize,
     boundary: Option<BoundaryPolicy>,
     packing: Packing,
-    delivery: Delivery,
     in_stride_order: bool,
     stored: Tiling,
     partitioning: &'a Partitioning,
@@ -76,10 +73,9 @@ impl Derivation {
             dimensions: data.dimensions,
             batches: data.batches,
             projection: &data.projection,
-            width: data.width,
+            width: data.vector_value_count,
             boundary: data.boundary,
             packing,
-            delivery: data.delivery,
             in_stride_order: data.in_stride_order,
             stored,
             partitioning: data.launch.partitioning(),
@@ -124,7 +120,6 @@ impl DerivationView<'_> {
             width: self.width,
             boundary: self.boundary,
             packing: self.packing,
-            delivery: self.delivery,
             in_stride_order: self.in_stride_order,
             stored: self.stored,
             partitioning: self.partitioning.clone(),
@@ -143,7 +138,6 @@ impl Equivalent<Derivation> for DerivationView<'_> {
             && self.width == kept.width
             && self.boundary == kept.boundary
             && self.packing == kept.packing
-            && self.delivery == kept.delivery
             && self.in_stride_order == kept.in_stride_order
             && self.stored == kept.stored
             && *self.partitioning == kept.partitioning

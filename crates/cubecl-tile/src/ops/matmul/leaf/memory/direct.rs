@@ -28,7 +28,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 
     let lw = lhs.vector_size();
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.run_length());
+    let rw = comptime!(rhs_load.as_stated().run_length());
     let aw = comptime!(acc.store().vector_size());
     comptime!(assert!(
         rw == aw || contracted_per_step > 1,
@@ -142,7 +142,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
         let lhs_check = comptime!(lhs_mat.check());
         let rhs_check = comptime!(rhs_mat.check());
         let acc_check = acc_view.check();
-        let eligible = shape.scalars() <= config.budget;
+        let eligible = shape.scalars() <= config.budget_register_count;
         let split_edge =
             comptime!(eligible && config.split_edge && (lhs_check || rhs_check || acc_check));
         let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);

@@ -69,7 +69,14 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
         #[comptime] monoid: Monoid,
         #[comptime] init_from: InitFrom,
     ) -> Self {
-        write.admits(split_share, monoid, "AccumulateView");
+        comptime!(
+            AccumulationDrain {
+                write,
+                split: split_share,
+                monoid
+            }
+            .assert_admitted("AccumulateView")
+        );
         AccumulateView::<'a, E, V, C> {
             values,
             units,

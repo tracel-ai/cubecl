@@ -29,6 +29,7 @@ use cubecl_tile::kind::Boundary;
 use cubecl_tile::launch::AccumulateArg;
 use cubecl_tile::launch::AccumulateArgLaunch;
 use cubecl_tile::launch::BoundaryPolicy;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -253,7 +254,7 @@ const KK: Dimension = Dimension(4);
 const BB: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// One step of the contraction into `acc`'s cell at `region`.
 #[cube]
@@ -339,9 +340,14 @@ fn stream_matmul_staged_rhs<E: Numeric>(
             Semiring::SumProd,
         );
         let cells = region.over(&inner).range(from, steps);
-        let mut stages =
-            Stages::smem_single(&cells, &b_region, StageStorage::STRIDED, 1usize, None);
-        stages.pipelined(cells, |slot, cell| {
+        let mut stages = Stages::smem_single(
+            &cells,
+            &b_region,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(cells, |slot, cell| {
             let mut acc_cell = acc.at(cell);
             let a_cell = a_region.at(cell);
             slot.consume(|b_s| {

@@ -11,7 +11,7 @@ pub const PROFILE_DEBUG_INFO: DebugInfo = if cfg!(cubecl_debug_info) {
 };
 
 /// How kernels compile: their bounds checks, debug data and dumps, and the threads they compile on.
-#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CompilationConfig {
     /// Where the compilation log goes, and how much it says.
     #[serde(default)]
@@ -57,20 +57,64 @@ pub struct CompilationConfig {
     #[serde(default)]
     pub parallelism: Option<usize>,
     /// Whether a kernel whose compiled code spills registers to scratch memory fails to compile
-    /// with [`CompilationError::RegisterSpill`](crate::compiler::CompilationError::RegisterSpill).
-    /// An autotune then drops the candidate as it drops any that fails to compile, and a launch
-    /// of the kernel fails. Off by default: a kernel with no candidate that fits in registers
-    /// would fail where it now runs slowly. Set by `CUBECL_REFUSE_REGISTER_SPILLS`.
+    /// with [`CompilationError::RegisterSpill`](crate::compiler::CompilationError::RegisterSpill)
+    /// for every launch. An autotune then drops the candidate as it drops any that fails to
+    /// compile, and a launch of the kernel fails. Off by default: a kernel with no candidate that
+    /// fits in registers would fail where it now runs slowly, which
+    /// [`refuse_register_spills_in_races`](Self::refuse_register_spills_in_races) avoids. Set by
+    /// `CUBECL_REFUSE_REGISTER_SPILLS`.
     ///
     /// HIP reports spills for both of its backends, from the code object's metadata, and CUDA
     /// for both of its backends, from the assembler's log. wgpu, Metal and the CPU runtime
     /// report none, so they never refuse a kernel. A CUDA kernel whose stored machine code the
     /// driver refuses is assembled again when it loads, and judged by the stored report.
     ///
-    /// Autotune answers measured with spills refused are kept apart from those measured with
-    /// spills accepted, so turning the option on never serves a winner that spills.
+    /// Autotune tunes measured with this option on are kept apart from those measured with it
+    /// off, so turning it on never serves a winner that spills.
     #[serde(default)]
     pub refuse_register_spills: bool,
+    /// Whether a kernel that spills registers fails to compile, as
+    /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, for an autotune
+    /// race's warmup of a candidate alone: the run that loads its kernels before the race
+    /// measures it. The kernel loads and is stored all the same, and every other launch of it runs
+    /// it with its spills. The race places the refused candidate again behind the ones its
+    /// estimate, slowed by the spill, now ranks ahead of it, then measures it without a warmup: a
+    /// candidate that fits is measured first, a spilling one only where the race still reaches it,
+    /// and a race whose every candidate spills measures them all. On by default. Set by
+    /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
+    ///
+    /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its
+    /// tunes apart: a winner that spills is measured like any other.
+    #[serde(default = "refuse_register_spills_in_races_by_default")]
+    pub refuse_register_spills_in_races: bool,
+}
+
+/// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
+/// candidates that fit before it.
+fn refuse_register_spills_in_races_by_default() -> bool {
+    true
+}
+
+impl Default for CompilationConfig {
+    fn default() -> Self {
+        Self {
+            logger: Default::default(),
+            #[cfg(persistence)]
+            cache: Default::default(),
+            check_mode: Default::default(),
+            f16_evaluation: Default::default(),
+            #[cfg(feature = "std")]
+            dump_dir: Default::default(),
+            time_passes: Default::default(),
+            debug_info: Default::default(),
+            spirv_debug_format: Default::default(),
+            #[cfg(feature = "std")]
+            source_cache: Default::default(),
+            parallelism: Default::default(),
+            refuse_register_spills: Default::default(),
+            refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
+        }
+    }
 }
 
 impl CompilationConfig {
@@ -233,6 +277,28 @@ mod tests {
         let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
 
         assert!(!config.compilation.refuse_register_spills);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn races_refuse_register_spills_by_default() {
+        let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
+
+        assert!(config.compilation.refuse_register_spills_in_races);
+    }
+
+    #[test]
+    fn races_refuse_register_spills_in_a_default_config() {
+        assert!(CompilationConfig::default().refuse_register_spills_in_races);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn races_can_accept_register_spills() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nrefuse_register_spills_in_races = false").unwrap();
+
+        assert!(!config.compilation.refuse_register_spills_in_races);
     }
 
     #[cfg(feature = "std")]

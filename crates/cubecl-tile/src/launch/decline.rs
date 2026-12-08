@@ -5,7 +5,7 @@ use core::fmt::{self, Display, Formatter};
 use cubecl::zspace::{MetadataError, Tiling};
 
 use crate::ops::matmul::leaf::memory::gather::LhsVectorMisfit;
-use crate::{Delivery, Dimension, LineMisfit};
+use crate::{CopyEngine, Dimension, LineMisfit};
 
 /// Why a launch cannot run as described, or an operand cannot be bound to it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -83,28 +83,22 @@ pub enum Decline {
     /// `fillers` planes are set aside to fill a walk's stages, and the device has no barrier type
     /// for the two roles to meet on.
     FillersWithoutBarriers { fillers: u32 },
-    /// A delivery whose engine, or the barrier what it moves lands on, the device does not have
-    /// ([`Delivery::runs_on`](crate::launch::Delivery::runs_on)).
-    DeliveryNotOnDevice(Delivery),
-    /// A ring holding its next stage in the units' registers, filled by a delivery the units do
-    /// not load and store themselves ([`Delivery::holds`](crate::launch::Delivery::holds)).
-    PrefetchPastDelivery(Delivery),
+    /// A copy engine, or the barrier what it moves lands on, that the device does not have
+    /// ([`CopyEngine::runs_on`](crate::launch::CopyEngine::runs_on)).
+    DeliveryNotOnDevice(CopyEngine),
     /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::Boundary)),
-    /// moved by a delivery whose engine moves memory to memory and fills past the edge with zero.
-    IdentityEdgePastDelivery(Delivery),
+    /// moved by a copy engine that moves memory to memory and fills past the edge with zero.
+    IdentityEdgePastDelivery(CopyEngine),
     /// An operand with masking modes of two different monoids
     /// ([`Boundary::Zero`](crate::Boundary) counting as the sum's identity): a masked read fills
     /// every position past an edge with one value.
     MixedEdgeFills,
-    /// A tensor stated moved by a delivery that moves a tensor map's box, not a tensor's lines
-    /// ([`Delivery::Tma`](crate::launch::Delivery::Tma)).
-    TensorMovedAsTensorMap(Delivery),
     /// An operand of packed values whose edge reads a monoid's identity
     /// ([`Boundary::Identity`](crate::Boundary)): a stored word is not one value, so no value's
     /// identity fills it.
     IdentityEdgeOfPackedValues,
     /// Lines `bits` long, which the copy engine does not move whole
-    /// ([`Delivery::moves_lines`](crate::launch::Delivery::moves_lines)).
+    /// ([`CopyEngine::moves_lines`](crate::launch::CopyEngine::moves_lines)).
     LineNotCopied { bits: usize },
     /// A TMA box edge past the descriptor's per-dimension limit `most`.
     BoxPastDescriptor {
@@ -355,30 +349,20 @@ impl Display for Decline {
                 "Launcher: {fillers} plane(s) are set aside to fill a walk's stages, and this \
                  device carries no barrier type for the two roles to meet on"
             ),
-            Decline::DeliveryNotOnDevice(delivery) => write!(
+            Decline::DeliveryNotOnDevice(engine) => write!(
                 f,
-                "Delivery: this device has no engine for {delivery:?}, or no barrier for what it \
+                "CopyEngine: this device has no engine for {engine:?}, or no barrier for what it \
                  moves to land on"
             ),
-            Decline::PrefetchPastDelivery(delivery) => write!(
+            Decline::IdentityEdgePastDelivery(engine) => write!(
                 f,
-                "Delivery: a stage held in the units' registers is one they load and store \
-                 themselves, and {delivery:?} moves it without them"
-            ),
-            Decline::IdentityEdgePastDelivery(delivery) => write!(
-                f,
-                "Delivery: this operand reads a monoid's identity past its edge, and {delivery:?} \
+                "CopyEngine: this operand reads a monoid's identity past its edge, and {engine:?} \
                  moves memory to memory, filling past the edge with zero"
             ),
             Decline::MixedEdgeFills => write!(
                 f,
                 "Boundary: this operand's masked edges read different values, and a masked read \
                  fills every position past an edge with one"
-            ),
-            Decline::TensorMovedAsTensorMap(delivery) => write!(
-                f,
-                "Delivery: a tensor's lines are moved by its units, and {delivery:?} moves a \
-                 tensor map's box"
             ),
             Decline::IdentityEdgeOfPackedValues => write!(
                 f,
@@ -387,7 +371,7 @@ impl Display for Decline {
             ),
             Decline::LineNotCopied { bits } => write!(
                 f,
-                "Delivery: the copy engine moves lines of 4, 8 or 16 bytes, and these are {bits} \
+                "CopyEngine: the copy engine moves lines of 4, 8 or 16 bytes, and these are {bits} \
                  bits"
             ),
             Decline::BoxPastDescriptor {

@@ -16,6 +16,7 @@ use cubecl_tile::procedural::Factors;
 use cubecl_tile::procedural::Procedural;
 use cubecl_tile::procedural::Sum;
 use cubecl_tile::procedural::TapSupport;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 use cubecl_tile::{kind::Boundary, launch::BoundaryPolicy};
 
@@ -25,7 +26,7 @@ const TAP: [Dimension; 3] = [Dimension(2), Dimension(3), Dimension(4)];
 
 /// The software instruction every leaf here runs under: a 16-cell budget, no edge split, no unit
 /// fan-out.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 const ROWS: usize = 2;
 const COLS: usize = 3;
@@ -129,9 +130,15 @@ fn separable_kernel_staged<E: Float>(
 
     let output = output.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages =
-        Stages::smem_single_at(&walk, &input, StageStorage::STRIDED, width, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_single_at(
+        &walk,
+        &input,
+        StageStorage::STRIDED,
+        width,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut out = output
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -614,8 +621,14 @@ fn resample_kernel_masked_staged<E: Float>(
 
     let output = output.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages = Stages::smem_single(&walk, &input, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_single(
+        &walk,
+        &input,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut out = output
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -1119,8 +1132,14 @@ fn separable_scaled_kernel<E: Float>(
     let output = output.tile_mut(&space);
     let walk = space.over(&level);
     let decoded = input.mul(&scale);
-    let mut stages = Stages::smem_single(&walk, &decoded, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_single(
+        &walk,
+        &decoded,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut out = output
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);

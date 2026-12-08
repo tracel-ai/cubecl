@@ -40,33 +40,41 @@ pub fn cell_sink<'a, Out: Numeric, W: Size>(
 }
 
 /// How a plane's units write the cells of a sum they hold as lines of `width` cells along the
-/// rows of their destination: each unit `width` of its cells a line, as it holds them
-/// (`holders == 1`), or, where each of `width` neighbouring units holds one cell of every line
-/// of a block, after a regroup across them in registers that hands each unit whole lines of the
-/// block (`holders == width`).
-///
-/// # Guarantees
-///
-/// - Where `holders == 1`, every unit holds its cells `width * b..width * (b + 1)` in order along
-///   one row, the first at a column `width` divides.
-/// - Where `holders == width`, the unit `p` of each group of `width` neighbouring units starting
-///   at a unit `width` divides holds, at cell `e` of each block `width * b..width * (b + 1)`, the
-///   cell `p` columns past the one the group's first unit holds there, on the same row; that
-///   first column is one `width` divides.
+/// rows of their destination: each unit `width` of its cells a line, as it holds them, or after a
+/// regroup across units in registers that hands each unit whole lines ([`LineHolders`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CellLines {
     /// Cells a line holds, a power of two.
     pub width: usize,
-    /// The units that hold a line between them as the sum lies: `1` where a unit holds it whole,
-    /// `width` where each holds one of its cells.
-    pub holders: usize,
+    /// The units that hold a line between them as the sum lies.
+    pub holders: LineHolders,
+}
+
+/// The units that hold a line of a sum between them as it lies, and so how they regroup it before
+/// each writes whole lines ([`CellLines`]), `width` being the line's cells and `elems` a unit's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LineHolders {
+    /// Every unit holds its cells `width * b..width * (b + 1)` in order along one row, the first
+    /// at a column `width` divides: it writes them as they lie.
+    One,
+    /// The unit `p` of each group of `width` neighbouring units starting at a unit `width`
+    /// divides holds, at cell `e` of each block `width * b..width * (b + 1)`, the cell `p` columns
+    /// past the one the group's first unit holds there, on the same row; that first column is one
+    /// `width` divides. A transpose of each block across the group hands each unit whole lines.
+    Neighbours,
+    /// Each unit `u` of the plane's first half and the unit half a plane past it hold one row's
+    /// `2 * elems` columns from one `2 * elems` divides, every other column each: the first
+    /// unit's cell `i` is the row's column `2i` past it, its partner's column `2i + 1`. An
+    /// exchange of half their cells hands the first unit the row's first `elems` columns and its
+    /// partner the rest, each in order.
+    Halves,
 }
 
 impl CellLines {
     /// How `lanes` units each holding `elems` cells where `positions` places them write them as
     /// lines `width` cells wide along the rows of a destination that lays the sum out as
-    /// `layout`. `None` where neither a unit nor `width` neighbouring units together hold such a
-    /// line, and for an [`Undefined`](MatrixLayout::Undefined) layout, which names no row.
+    /// `layout`. `None` where no [`LineHolders`] holds such a line, and for an
+    /// [`Undefined`](MatrixLayout::Undefined) layout, which names no row.
     pub fn of(
         positions: &ElementPositions,
         lanes: usize,
@@ -106,35 +114,26 @@ impl CellLines {
 }
 
 /// The units that hold a line `width` cells wide between them, as [`CellLines::of`] reads
-/// `positions`: one where each unit holds its lines whole, `width` where neighbouring units each
-/// hold one of its cells, `None` where neither holds.
+/// `positions`, from the first [`LineHolders`] that holds: `None` where none does.
 fn line_holders(
     positions: &ElementPositions,
     lanes: usize,
     elems: usize,
     layout: MatrixLayout,
     width: usize,
-) -> Option<usize> {
-    if holds_whole_lines(positions, lanes, elems, layout, width) {
-        Some(1)
-    } else {
-        shared_line_holders(positions, lanes, elems, layout, width)
-    }
-}
-
-/// `width` where `width` neighbouring units each hold one cell of every line, `None` otherwise.
-fn shared_line_holders(
-    positions: &ElementPositions,
-    lanes: usize,
-    elems: usize,
-    layout: MatrixLayout,
-    width: usize,
-) -> Option<usize> {
-    if holds_shared_lines(positions, lanes, elems, layout, width) {
-        Some(width)
-    } else {
-        None
-    }
+) -> Option<LineHolders> {
+    let holds = |holders: &LineHolders| match holders {
+        LineHolders::One => holds_whole_lines(positions, lanes, elems, layout, width),
+        LineHolders::Neighbours => holds_shared_lines(positions, lanes, elems, layout, width),
+        LineHolders::Halves => holds_rows_across_halves(positions, lanes, elems, layout),
+    };
+    [
+        LineHolders::One,
+        LineHolders::Neighbours,
+        LineHolders::Halves,
+    ]
+    .into_iter()
+    .find(holds)
 }
 
 /// Whether each unit holds every line `width` cells wide of its cells whole, as it lies.
@@ -173,6 +172,27 @@ fn holds_shared_lines(
                 })
         })
     })
+}
+
+/// Whether each unit of the plane's first half and the unit half a plane past it hold one row's
+/// columns every other column each, as [`LineHolders::Halves`] says.
+fn holds_rows_across_halves(
+    positions: &ElementPositions,
+    lanes: usize,
+    elems: usize,
+    layout: MatrixLayout,
+) -> bool {
+    let laid = |lane: usize, nth: usize| laid_position(positions.of_nth(lane, nth), layout);
+    let half = lanes / 2;
+    lanes.is_multiple_of(2)
+        && (0..half).all(|lane| {
+            let (row, first) = laid(lane, 0);
+            first.is_multiple_of(2 * elems)
+                && (0..elems).all(|i| {
+                    laid(lane, i) == (row, first + 2 * i)
+                        && laid(lane + half, i) == (row, first + 2 * i + 1)
+                })
+        })
 }
 
 /// `(row, col)` of a sum as a destination laid out as `layout` holds it.
@@ -248,17 +268,16 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
             cells[i * run + e] = fragment[i].extract(e);
         }
     }
-    let holders = comptime!(lines.holders as u32);
-    let first_holder = UNIT_POS_PLANE / holders * holders;
-    let place = UNIT_POS_PLANE % holders;
+    let (first_holder, place) = line_group(lines, lanes);
     let size!(W) = width;
+    let may_start_below = comptime!(mem.projection().may_underflow());
     let mut sink = cell_sink::<Out, W>(mem, space);
     // A window whose first cell lies past the problem's edge has no cell inside it, as an edge
     // bounds every cell after it: the plane skips it whole, together, since the window is the
-    // plane's own.
+    // plane's own. One that may start below its destination has cells inside it past the first.
     let first = (0u32.runtime(), 0u32.runtime());
     let one = (1u32.runtime(), 1u32.runtime());
-    if sink.block_in_bounds(first, one) {
+    if may_start_below || sink.block_in_bounds(first, one) {
         write_lines::<T, Out, A, B, CD, W>(
             &mut sink,
             &mut cells,
@@ -272,9 +291,26 @@ pub fn store_cells<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric
     }
 }
 
-/// [`store_cells`] of a window the problem's edge does not cut: `cells`, regrouped among the
-/// units that hold each line, written a line of `lines.width` at a time, this unit `place` in its
-/// group led by unit `first_holder`.
+/// This unit's group of units that hold a line between them ([`LineHolders`]), in a plane of
+/// `lanes` units: the group's first unit, and this unit's place in the group.
+#[cube]
+fn line_group(#[comptime] lines: CellLines, #[comptime] lanes: u32) -> (u32, u32) {
+    match lines.holders {
+        LineHolders::One => (UNIT_POS_PLANE, 0u32.runtime()),
+        LineHolders::Neighbours => {
+            let width = comptime!(lines.width as u32);
+            (UNIT_POS_PLANE / width * width, UNIT_POS_PLANE % width)
+        }
+        LineHolders::Halves => {
+            let half = lanes / 2;
+            (UNIT_POS_PLANE % half, UNIT_POS_PLANE / half)
+        }
+    }
+}
+
+/// The lines of [`store_cells`]'s window: `cells`, regrouped among the units that hold each line,
+/// written a line of `lines.width` at a time, this unit `place` in its group led by unit
+/// `first_holder`.
 #[cube]
 fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W: Size>(
     sink: &mut MatrixViewMut<'_, Vector<Out, W>>,
@@ -287,22 +323,97 @@ fn write_lines<T: Numeric, Out: Numeric, A: Numeric, B: Numeric, CD: Numeric, W:
     #[comptime] layout: MatrixLayout,
 ) {
     let width = lines.width;
-    regroup_cells::<T>(cells, elems, lines.holders);
+    regroup_lines::<T>(cells, elems, lines, place);
     #[unroll]
     for line in 0..elems / width {
-        // The line starts where the group's first unit holds the block's cell this unit took.
-        let (row, col) = def.position_of_nth(
-            first_holder,
-            (line * width) as u32 + place,
-            MatrixIdent::Accumulator,
-        );
-        let (row, col) = laid_out(row, col, layout);
+        let (row, col) = line_start(def, first_holder, place, elems, lines, line, layout);
         let mut value = Vector::<Out, W>::empty();
         #[unroll]
         for e in 0..width {
             value.insert(e, Out::cast_from(cells[line * width + e]));
         }
         sink.write((row, col / comptime!(width as u32)), value);
+    }
+}
+
+/// The row and column of the destination where this unit's `line` starts once regrouped
+/// ([`regroup_lines`]), this unit `place` in its group led by unit `first_holder`.
+#[cube]
+fn line_start<A: Numeric, B: Numeric, CD: Numeric>(
+    def: &MmaDefinition<A, B, CD>,
+    first_holder: u32,
+    place: u32,
+    #[comptime] elems: usize,
+    #[comptime] lines: CellLines,
+    #[comptime] line: usize,
+    #[comptime] layout: MatrixLayout,
+) -> (u32, u32) {
+    let width = lines.width;
+    match lines.holders {
+        // The line starts where the group's first unit holds the block's cell this unit took.
+        LineHolders::One | LineHolders::Neighbours => {
+            let (row, col) = def.position_of_nth(
+                first_holder,
+                comptime!((line * width) as u32) + place,
+                MatrixIdent::Accumulator,
+            );
+            laid_out(row, col, layout)
+        }
+        // The group's row starts at the first unit's first cell; this unit holds its `place`th
+        // run of `elems` columns.
+        LineHolders::Halves => {
+            let (row, col) = def.position_of_nth(first_holder, 0u32, MatrixIdent::Accumulator);
+            let (row, first) = laid_out(row, col, layout);
+            (
+                row,
+                first + place * comptime!(elems as u32) + comptime!((line * width) as u32),
+            )
+        }
+    }
+}
+
+/// `cells` regrouped among the units that hold each line of `lines` ([`LineHolders`]), so this
+/// unit, `place` in its group, holds whole lines.
+#[cube]
+fn regroup_lines<T: Numeric>(
+    cells: &mut Array<T>,
+    #[comptime] elems: usize,
+    #[comptime] lines: CellLines,
+    place: u32,
+) {
+    match lines.holders {
+        LineHolders::One => {}
+        LineHolders::Neighbours => regroup_cells::<T>(cells, elems, lines.width),
+        LineHolders::Halves => regroup_across_halves::<T>(cells, elems, place),
+    }
+}
+
+/// Exchanges half of `cells` with the unit half a plane away, in registers, as
+/// [`LineHolders::Halves`] says: afterwards the first half's unit holds its row's first `elems`
+/// columns and its partner the rest, each in order. Each unit sends the cells of the other's
+/// columns through a plane shuffle and keeps the ones it gets between its own.
+#[cube]
+fn regroup_across_halves<T: Numeric>(cells: &mut Array<T>, #[comptime] elems: usize, place: u32) {
+    let lanes = comptime::target_properties()
+        .comptime()
+        .mma
+        .const_plane_lane_count;
+    let half = lanes / 2;
+    let second = place == 1;
+    let pairs = elems / 2;
+    let mut regrouped = Array::<T>::new(elems);
+    #[unroll]
+    for m in 0..pairs {
+        // The first unit's cell `pairs + m` is column `2 · pairs + 2m`, its partner's cell `m`
+        // column `2m + 1`: each is the other's.
+        let sent = select(second, cells[m], cells[pairs + m]);
+        let got = plane_shuffle_xor(sent, half);
+        regrouped[2 * m] = select(second, got, cells[m]);
+        regrouped[2 * m + 1] = select(second, cells[pairs + m], got);
+    }
+    #[unroll]
+    for e in 0..elems {
+        cells[e] = regrouped[e];
     }
 }
 
@@ -365,14 +476,14 @@ mod tests {
         held_by(AmdMatrixCore::Mfma(AmdMfma::Cdna3))
     }
 
-    /// Lanes each holding cells two columns apart, which no lane or group of lanes holds as a
-    /// line wider than one cell.
+    /// Lanes each holding a row's even columns, no lane holding its odd ones, which no lane or
+    /// group of lanes holds as a line wider than one cell.
     fn scattered() -> Held {
         let lane = CoordinatePart::of(ElementIndex::Lane);
         let nth = CoordinatePart::of(ElementIndex::Nth);
         let positions = ElementPositions {
-            row: vec![lane.counted_over(16)],
-            col: vec![nth.spaced_by(2), lane.in_runs_of(16)],
+            row: vec![lane],
+            col: vec![nth.spaced_by(2)],
         };
         (positions, 32, 8)
     }
@@ -395,24 +506,44 @@ mod tests {
         for width in [1, 2, 4, 8] {
             assert_eq!(
                 of(&rdna4(), MatrixLayout::RowMajor, width),
-                Some(CellLines { width, holders: 1 })
+                Some(CellLines {
+                    width,
+                    holders: LineHolders::One
+                })
             );
         }
         assert_eq!(widest(&rdna4(), MatrixLayout::RowMajor), 8);
     }
 
-    /// An RDNA3 or CDNA lane holds one column of its rows, so a line is regrouped among the
-    /// `width` lanes that hold its columns.
+    /// A CDNA lane holds one column of its rows, and an RDNA3 lane, which runs its instruction
+    /// transposed, one row of its columns' parity: a line across them is regrouped among the
+    /// `width` lanes that hold its cells.
     #[test]
-    fn lanes_holding_a_column_regroup_a_line_among_them() {
+    fn lanes_sharing_a_line_regroup_it_among_them() {
         let four = Some(CellLines {
             width: 4,
-            holders: 4,
+            holders: LineHolders::Neighbours,
         });
-        assert_eq!(of(&rdna3(), MatrixLayout::RowMajor, 4), four);
-        assert_eq!(widest(&rdna3(), MatrixLayout::RowMajor), 8);
+        assert_eq!(of(&rdna3(), MatrixLayout::ColMajor, 4), four);
+        assert_eq!(widest(&rdna3(), MatrixLayout::ColMajor), 8);
         assert_eq!(of(&cdna3(), MatrixLayout::RowMajor, 4), four);
         assert_eq!(widest(&cdna3(), MatrixLayout::RowMajor), 4);
+    }
+
+    /// An RDNA3 row is split between two lanes half a plane apart, every other column each: they
+    /// exchange half their cells and each writes lines of its half of the row.
+    #[test]
+    fn a_row_split_by_parity_is_regrouped_across_the_halves() {
+        for width in [2, 4, 8] {
+            assert_eq!(
+                of(&rdna3(), MatrixLayout::RowMajor, width),
+                Some(CellLines {
+                    width,
+                    holders: LineHolders::Halves
+                })
+            );
+        }
+        assert_eq!(widest(&rdna3(), MatrixLayout::RowMajor), 8);
     }
 
     /// A line wider than a lane's cells, or than the lanes that share its rows, is refused.

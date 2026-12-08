@@ -5,6 +5,8 @@ use std::sync::Arc;
 use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
 use cubecl::prelude::*;
 
+use crate::launch::device_limits::DeviceLimits;
+use crate::launch::lined_operands::LinedOperands;
 use crate::{
     Arg, Decline, Dimension, Geometry, Partitioning, PartitioningLaunch, Space, SpaceLaunch,
     Unlabelled,
@@ -18,45 +20,6 @@ pub enum Grid {
         cube_dim: CubeDim,
     },
     FromLevels,
-}
-
-/// Whether the device spawns `cube_count` cubes of `cube_dim` ([`Launcher::spawnable`]).
-pub fn spawnable(
-    hardware: &HardwareProperties,
-    cube_dim: CubeDim,
-    cube_count: &CubeCount,
-) -> Result<(), Decline> {
-    let units = cube_dim.num_elems();
-    if units > hardware.max_units_per_cube {
-        return Err(Decline::CubePastDevice {
-            units,
-            most: hardware.max_units_per_cube,
-        });
-    }
-    if units == 0 {
-        return Err(Decline::NoUnits);
-    }
-    let (most_x, most_y, most_z) = hardware.max_cube_dim;
-    if cube_dim.x > most_x || cube_dim.y > most_y || cube_dim.z > most_z {
-        return Err(Decline::CubeShapePastDevice {
-            shape: (cube_dim.x, cube_dim.y, cube_dim.z),
-            most: hardware.max_cube_dim,
-        });
-    }
-    let CubeCount::Static(x, y, z) = *cube_count else {
-        return Ok(());
-    };
-    if x == 0 || y == 0 || z == 0 {
-        return Err(Decline::NoCubes);
-    }
-    let (most_x, most_y, most_z) = hardware.max_cube_count;
-    if x > most_x || y > most_y || z > most_z {
-        return Err(Decline::GridPastDevice {
-            count: (x, y, z),
-            most: hardware.max_cube_count,
-        });
-    }
-    Ok(())
 }
 
 /// The grid `over_concrete`'s levels read off, where its planes are one unit or the device's
@@ -130,7 +93,7 @@ impl Launcher {
         cube_dim: CubeDim,
         cube_count: &CubeCount,
     ) -> Result<(), Decline> {
-        spawnable(hardware, cube_dim, cube_count)
+        DeviceLimits { hardware }.spawns(cube_dim, cube_count)
     }
 
     /// `partitioning` over `concrete`'s real extents, on `grid`, or the [`Decline`] saying why the
@@ -157,7 +120,10 @@ impl Launcher {
             } => (cube_count, cube_dim),
             Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
         };
-        spawnable(&client.properties().hardware, cube_dim, &cube_count)?;
+        DeviceLimits {
+            hardware: &client.properties().hardware,
+        }
+        .spawns(cube_dim, &cube_count)?;
         fillers_served(client, partitioning.fillers())?;
         Ok(Launcher {
             client: client.clone(),
@@ -165,7 +131,7 @@ impl Launcher {
             concrete: Arc::new(concrete.clone()),
             cube_count,
             cube_dim,
-            overhanging: over_concrete.overhanging().into(),
+            overhanging: over_concrete.as_stated().overhanging().into(),
             leaf: Arc::new(over_concrete.leaf()),
         })
     }
@@ -177,8 +143,11 @@ impl Launcher {
     /// # Errors
     ///
     /// [`Decline::SharedMemoryPastDevice`] past what the device gives.
-    pub fn holding(self, bytes: usize) -> Result<Self, Decline> {
-        shared_memory_held(&self.client.properties().hardware, bytes)?;
+    pub fn holding_shared_bytes(self, bytes: usize) -> Result<Self, Decline> {
+        DeviceLimits {
+            hardware: &self.client.properties().hardware,
+        }
+        .holds_shared_bytes(bytes)?;
         Ok(self)
     }
 
@@ -224,21 +193,35 @@ impl Launcher {
         Arg::unbound(self, geometry)
     }
 
-    /// The widest line every operand can be served in along `dimension`, which must label each
-    /// operand's innermost axis.
+    /// The widest line every operand can be served in along `dimension`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `dimension` labels each operand's innermost axis.
+    /// - Each operand has no more labels than its buffer has axes.
+    ///
+    /// # Guarantees
+    ///
+    /// One wherever an operand spans a dimension some tile of the launch reaches past the end of:
+    /// a masked access counts in lines and would clip a wider one wrongly.
+    ///
+    /// # Panics
+    ///
+    /// Where an operand breaks either Assumption, the second for a width past one.
     pub fn vector_size(
         &self,
         dimension: Dimension,
         operands: &[(&Geometry, &[Dimension])],
         type_size: usize,
     ) -> usize {
-        widest_vector_size(
-            &self.client,
-            self.overhangs(),
-            || self.leaf_edge(dimension),
+        LinedOperands {
             dimension,
             operands,
-            type_size,
+        }
+        .widest_vector_size(
+            self.client.io_optimized_vector_sizes(type_size),
+            self.overhangs(),
+            || self.leaf_edge(dimension),
         )
     }
 }
@@ -247,7 +230,7 @@ impl Launcher {
     /// The kernel-form space as a kernel argument.
     fn space_arg(&self) -> SpaceLaunch {
         let kernel = self.partitioning.space();
-        let sizes = if kernel.is_static() {
+        let sizes = if kernel.shape().is_static() {
             SequenceArg::new()
         } else {
             self.dynamic_sizes()
@@ -269,38 +252,20 @@ impl Launcher {
         &self.overhanging
     }
 
-    /// The dimensions some tile reaches past the end of at some extent: this launch's
-    /// [`overhangs`](Self::overhangs), and every dimension the kernel-form space leaves dynamic
-    /// that a level cuts in tiles wider than one or launches in an order that can overrun it. A
-    /// tile of one divides every extent.
+    /// [`StatedPartitioning::may_overhang`](crate::StatedPartitioning::may_overhang) of the
+    /// kernel-form partitioning, over this launch's
+    /// [`overhangs`](Self::overhangs).
     pub(crate) fn may_overhang(&self) -> Vec<Dimension> {
-        let kernel = self.partitioning.space();
-        let levels = self.partitioning.levels();
-        let mut dimensions = self.overhanging.to_vec();
-        for dimension in kernel
-            .dimensions()
-            .filter(|&dimension| kernel.is_dynamic(dimension))
-        {
-            let cut_short = levels.iter().any(|level| {
-                level
-                    .tile(dimension)
-                    .is_some_and(|tile| tile > 1 || level.launch_order().is_some())
-            });
-            if cut_short && !dimensions.contains(&dimension) {
-                dimensions.push(dimension);
-            }
-        }
-        dimensions
+        self.partitioning
+            .as_stated()
+            .may_overhang(&self.overhanging)
+            .collect()
     }
 
-    /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was.
+    /// The leaf edge along `dimension`: the stated tile, or the whole extent where none was. The
+    /// leaf holds every dimension of the concrete space.
     fn leaf_edge(&self, dimension: Dimension) -> usize {
-        self.leaf
-            .extents()
-            .iter()
-            .find(|&&(a, _)| a == dimension)
-            .map(|&(_, edge)| edge)
-            .unwrap_or_else(|| self.concrete.extent(dimension))
+        self.leaf.extent(dimension)
     }
 }
 
@@ -318,101 +283,4 @@ fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
         return Err(Decline::FillersWithoutBarriers { fillers });
     }
     Ok(())
-}
-
-/// Whether a cube of a device of `hardware` holds `bytes` of shared memory: what the device gives
-/// a cube, less what it reserves for cube-scoped matrices.
-fn shared_memory_held(hardware: &HardwareProperties, bytes: usize) -> Result<(), Decline> {
-    let most = hardware
-        .max_shared_memory_size
-        .saturating_sub(hardware.cube_mma_reserved_shared_memory);
-    if bytes > most {
-        return Err(Decline::SharedMemoryPastDevice { bytes, most });
-    }
-    Ok(())
-}
-
-/// The widest line `client`'s device moves `type_size`-byte values in that every operand serves
-/// along `dimension` and that divides the leaf edge along it; one where an operand spans a
-/// dimension of `overhangs`, since a masked access counts in lines and would clip wrongly.
-/// `leaf_edge` is called only once every operand is checked and none is masked.
-fn widest_vector_size(
-    client: &Client,
-    overhangs: &[Dimension],
-    leaf_edge: impl FnOnce() -> usize,
-    dimension: Dimension,
-    operands: &[(&Geometry, &[Dimension])],
-    type_size: usize,
-) -> usize {
-    for (_, dimensions) in operands {
-        assert_eq!(
-            dimensions.last(),
-            Some(&dimension),
-            "Launcher::vector_size: dimension {dimension:?} must label each operand's innermost axis"
-        );
-    }
-    let masked = operands
-        .iter()
-        .any(|(_, dimensions)| dimensions.iter().any(|a| overhangs.contains(a)));
-    if masked {
-        return 1;
-    }
-    let leaf = leaf_edge();
-    client
-        .io_optimized_vector_sizes(type_size)
-        .filter(|&v| {
-            leaf.is_multiple_of(v)
-                && operands
-                    .iter()
-                    .all(|(g, dimensions)| g.serves(&[(dimension, v)], dimensions).is_ok())
-        })
-        .max()
-        .unwrap_or(1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A grid with a zero dimension is refused, not launched: cubecl's CUDA server returns without
-    /// dispatching one, so the launch would answer with an uncomputed buffer. Every dimension,
-    /// since the count is read off whichever dimension a level put there.
-    #[test]
-    fn a_grid_with_a_zero_dimension_is_refused() {
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 30,
-            max_shared_memory_size: 32 * 1024,
-            max_cube_count: (u32::MAX, u32::MAX, u32::MAX),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            num_streaming_multiprocessors: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            max_vector_size: 4,
-            cube_mma_reserved_shared_memory: 0,
-        };
-        let cube_dim = CubeDim::new_2d(32, 1);
-        for count in [
-            CubeCount::Static(0, 8, 1),
-            CubeCount::Static(64, 0, 1),
-            CubeCount::Static(64, 8, 0),
-        ] {
-            assert_eq!(
-                spawnable(&hardware, cube_dim, &count),
-                Err(Decline::NoCubes),
-                "{count:?}"
-            );
-        }
-        assert_eq!(
-            spawnable(&hardware, cube_dim, &CubeCount::Static(64, 8, 1)),
-            Ok(())
-        );
-    }
 }

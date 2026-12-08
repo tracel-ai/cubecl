@@ -17,18 +17,17 @@ pub(crate) mod vector_region;
 pub(crate) mod walk;
 
 pub(crate) use base::*;
-pub(crate) use dimension::*;
+pub(crate) use dimension::DimensionMap;
 pub(crate) use extent::*;
 pub(crate) use matrix::*;
 pub(crate) use partition::*;
 pub(crate) use path::Path;
-pub(crate) use region::*;
 pub(crate) use share::*;
 pub(crate) use step::*;
 pub(crate) use walk::*;
 
 pub use coords::{Coords, CoordsExpand};
-pub use extent::Shape;
+
 pub use partition::compute_scope::ComputeScope;
 pub(crate) use partition::count::Count;
 pub use partition::coverage::Coverage;

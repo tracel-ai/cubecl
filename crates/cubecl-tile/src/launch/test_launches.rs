@@ -5,7 +5,7 @@ use cubecl::zspace::Tiling;
 
 use crate::launch::Grid;
 use crate::layout::{Offset, PhysicalAxisMap, StorageLevels};
-use crate::{Dimension, Launcher, Level, Partitioning, Projection, Space};
+use crate::{Dimension, Launcher, Level, Levels, Partitioning, Projection, Space};
 
 pub const M: Dimension = Dimension(0);
 pub const N: Dimension = Dimension(1);
@@ -117,4 +117,20 @@ pub fn window(stride: usize, dilation: usize, offset: impl Into<Offset>) -> Proj
             PhysicalAxisMap::of(N),
         ],
     )
+}
+
+/// A launch over `m × k` whose leaves of 8 by 8 overhang `m` where 8 does not divide it.
+pub fn overhanging_launch(client: &Client, m: usize, k: usize) -> Launcher {
+    let space = Space::new(&[(M, m), (K, k)]);
+    let levels = Levels::leaf(&[(M, 8), (K, 8)]).cubes(&[M, K]).build();
+    Launcher::new(
+        client,
+        Partitioning::new(space.clone(), levels),
+        &space,
+        Grid::Stated {
+            cube_count: CubeCount::new_single(),
+            cube_dim: CubeDim::new_single(),
+        },
+    )
+    .expect("one unit in one cube should launch")
 }

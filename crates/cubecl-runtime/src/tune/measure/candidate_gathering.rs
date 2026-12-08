@@ -1,10 +1,16 @@
 /// One key's candidates running on this thread with their launches discarded, under a
 /// `CompileOnly` override or to compile a batch together, so a key their launches reach knows it
-/// was reached inside them.
+/// was reached inside them, and so their kernels queue to compile as one batch.
 ///
 /// # Assumptions
 ///
 /// - A gathering drops on the thread that opened it.
+/// - Without `std`, there are no threads to be local to: the depth is one for the whole process.
+///
+/// # Guarantees
+///
+/// - While a gathering is open on a thread, a discarded launch issued on it queues its kernels
+///   ([`LaunchMode::Queue`](crate::execution::LaunchMode::Queue)) whatever the process mode.
 pub struct CandidateGathering {
     _private: (),
 }

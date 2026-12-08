@@ -2,6 +2,7 @@ mod base;
 mod launch;
 mod link;
 mod operands;
+mod peak_set;
 mod pooling;
 mod repeat;
 mod runners;
@@ -15,6 +16,7 @@ pub use link::*;
 pub use runners::*;
 
 use operands::{Arithmetic, CooperativeMatrix};
+use peak_set::DevicePeakSet;
 use pooling::PooledProbes;
 use repeat::fastest_of;
 pub(crate) use sampler::KernelSampler;

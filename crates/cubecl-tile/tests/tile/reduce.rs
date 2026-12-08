@@ -6,7 +6,7 @@
 //! machinery of conv.
 #![allow(non_snake_case)]
 
-use crate::support::{HostData, HostDataType, TestInput};
+use crate::support::{HostData, HostDataType, TestInput, skip_unless_plane_holds};
 use cubecl::{
     prelude::*,
     zspace::{Shape, shape},
@@ -28,7 +28,7 @@ const K2: Dimension = Dimension(4);
 const B: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c.zero(); c.mma(a, b)` region by region over whatever one-level space it is handed: the
 /// same body serves the one-dimension and the two-dimension contraction, which is the point.
@@ -82,8 +82,14 @@ fn reduce_body<E: Numeric>(
             }
         }
         Read::Smem { depth } => {
-            let mut stages = Stages::smem_single(&walk, input, StageStorage::STRIDED, depth, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem_single(
+                &walk,
+                input,
+                StageStorage::STRIDED,
+                comptime!(crate::support::in_flight(depth)),
+                None,
+            );
+            stages.walk(walk, |slot, region| {
                 let mut out_region = output.at(region);
                 slot.consume(|input_s| {
                     out_region.reduce_dimension_accumulate(input_s, monoid);
@@ -1424,13 +1430,14 @@ fn resident_max_over_unit_split_contraction() {
 /// All the data is negative, so an identity leaking in from an unwritten cell wins the maximum
 /// and the assert catches it.
 #[test]
-#[ignore = "known-failing reproducer: the segmented share is still wrong on this path, and \
-            whether that is a cubek defect or an unsupported combination is not yet established \
-            , it is not what the walk fix addresses"]
 fn resident_max_over_unit_group_k() {
     let client = cubecl::test_device().client();
+    let group_units = 8usize;
+    if skip_unless_plane_holds(&client, group_units as u32) {
+        return;
+    }
     let plane_size = client.properties().hardware.plane_size_max as usize;
-    let (group_units, kr, n) = (8usize, 2usize, 2usize);
+    let (kr, n) = (2usize, 2usize);
     let (groups, k) = (plane_size / group_units, group_units * kr);
     let m = groups;
 

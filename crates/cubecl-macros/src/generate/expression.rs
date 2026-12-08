@@ -8,6 +8,7 @@ use syn::{
 use crate::{
     expression::{Block, Expression, MatchArm},
     operator::Operator,
+    parse::kernel::is_closure_ty,
     paths::{frontend_path, frontend_type, prelude_path, prelude_type},
     scope::{ClosureScope, Context},
 };
@@ -240,6 +241,22 @@ impl Expression {
                 quote! {
                     #expr.__expand_index_mut_method(scope, #index)
                 }
+            }
+            // A closure parameter takes the scope first ([`expand_closure_ty`]).
+            Expression::FunctionCall {
+                func,
+                args,
+                associated_type: None,
+                span,
+                ..
+            } if closure_variable(func).is_some() => {
+                let name = closure_variable(func)
+                    .expect("the match guard should have found a closure parameter");
+                let mut operands = Operands::new(context);
+                let arg_tokens = operands.track_args(context, args);
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                quote_spanned! {*span=>#name(#args)}
             }
             Expression::FunctionCall {
                 func,
@@ -572,6 +589,9 @@ impl Expression {
             Expression::Reference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&#as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    // A closure parameter has no expand form: it is borrowed as it is.
+                    quote![&#name]
                 } else if let Expression::FieldAccess { .. } = **inner {
                     // A field of a cube type is either an expand value, whose reference is the
                     // value itself, or a `#[cube(comptime)]` host value, which has no expand form:
@@ -587,6 +607,8 @@ impl Expression {
             Expression::MutReference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&mut #as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    quote![&mut #name]
                 } else {
                     let inner = inner.to_tokens(context);
                     quote![#inner.__expand_ref_mut_method(scope)]
@@ -1129,7 +1151,15 @@ fn is_closure(expr: &Expression) -> bool {
     match expr {
         Expression::Reference { inner } | Expression::MutReference { inner } => is_closure(inner),
         Expression::Closure { .. } => true,
-        _ => false,
+        _ => closure_variable(expr).is_some(),
+    }
+}
+
+/// The name of the closure parameter `expr` reads, if it reads one.
+fn closure_variable(expr: &Expression) -> Option<&Ident> {
+    match expr {
+        Expression::Variable(var) if var.ty.as_ref().is_some_and(is_closure_ty) => Some(&var.name),
+        _ => None,
     }
 }
 

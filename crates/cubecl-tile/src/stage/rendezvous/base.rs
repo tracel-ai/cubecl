@@ -26,7 +26,7 @@ impl Rendezvous {
     /// Panics on a plane's own stages filled by a bulk copy or by planes set aside to fill: both
     /// meet on barriers the whole cube arms.
     pub fn for_deliveries(
-        deliveries: &[Delivery],
+        deliveries: &[CopyEngine],
         fillers: usize,
         owner: StageOwner,
     ) -> Rendezvous {
@@ -41,14 +41,14 @@ impl Rendezvous {
     }
 
     /// Whether a barrier slot needs every unit to publish its writes.
-    pub fn collective_full(deliveries: &[Delivery]) -> bool {
+    pub fn collective_full(deliveries: &[CopyEngine]) -> bool {
         deliveries
             .iter()
             .any(|delivery| delivery.issuer() == Issuer::Unit)
     }
 
     /// Whether a barrier slot's units copy asynchronously, which `full` must track before it flips.
-    pub fn commits(deliveries: &[Delivery]) -> bool {
+    pub fn commits(deliveries: &[CopyEngine]) -> bool {
         deliveries
             .iter()
             .any(|delivery| delivery.landing() == Landing::Arrivals)
@@ -57,7 +57,7 @@ impl Rendezvous {
     /// Whether a barrier slot's barriers must be fenced into the async proxy once initialized:
     /// only a delivery counted in bytes completes on them from there. The fence is sm90+, so a
     /// slot without one must not emit it.
-    pub fn fences(deliveries: &[Delivery]) -> bool {
+    pub fn fences(deliveries: &[CopyEngine]) -> bool {
         deliveries
             .iter()
             .any(|delivery| delivery.landing() == Landing::Bytes)
@@ -67,7 +67,7 @@ impl Rendezvous {
 impl Rendezvous {
     /// [`for_deliveries`](Self::for_deliveries) of a plane's own stages: they meet on
     /// `sync_plane`.
-    fn for_plane_stages(deliveries: &[Delivery], fillers: usize) -> Rendezvous {
+    fn for_plane_stages(deliveries: &[CopyEngine], fillers: usize) -> Rendezvous {
         assert!(
             fillers == 0
                 && deliveries
@@ -80,7 +80,7 @@ impl Rendezvous {
     }
 
     /// [`for_deliveries`](Self::for_deliveries) of the cube's stage: `Barrier` wins.
-    fn for_cube_stage(deliveries: &[Delivery], fillers: usize) -> Rendezvous {
+    fn for_cube_stage(deliveries: &[CopyEngine], fillers: usize) -> Rendezvous {
         let floor = if fillers > 0 {
             Rendezvous::Barrier
         } else {
@@ -116,7 +116,7 @@ pub enum Meeting {
         /// Whether `full` counts every producer's arrival or only the elected issuer's.
         all_publish: bool,
         /// Whether each producer hands `full` its async copies before it arrives, so the phase
-        /// waits for their bytes too ([`Delivery::AsyncPerUnit`]).
+        /// waits for their bytes too ([`CopyEngine::AsyncCopy`]).
         commits: bool,
         /// The unit that issues this slot's bulk copies and declares their bytes.
         elected: u32,
@@ -206,6 +206,13 @@ impl Meeting {
             Meeting::Barrier { full, reads, .. } => full.wait_parity(*reads),
             Meeting::Cube | Meeting::Plane => {}
         }
+    }
+
+    /// Read behind this meeting: wait for the slot's fill, run `read`, then free the slot.
+    pub fn read_with(&mut self, read: impl FnOnce()) {
+        self.acquire_read();
+        read();
+        self.release_read();
     }
 
     /// Consumer release: free the slot.
@@ -369,7 +376,7 @@ mod tests {
     #[test]
     fn the_units_own_writes_share_a_cube_pipeline() {
         assert_eq!(
-            Rendezvous::for_deliveries(&[Delivery::SyncPerUnit], 0, StageOwner::CUBE),
+            Rendezvous::for_deliveries(&[CopyEngine::Units], 0, StageOwner::CUBE),
             Rendezvous::Cube
         );
     }
@@ -377,16 +384,12 @@ mod tests {
     #[test]
     fn the_units_writes_and_tma_share_a_barrier_pipeline() {
         assert_eq!(
-            Rendezvous::for_deliveries(
-                &[Delivery::SyncPerUnit, Delivery::Tma],
-                0,
-                StageOwner::CUBE
-            ),
+            Rendezvous::for_deliveries(&[CopyEngine::Units, CopyEngine::Tma], 0, StageOwner::CUBE),
             Rendezvous::Barrier
         );
         assert!(Rendezvous::collective_full(&[
-            Delivery::SyncPerUnit,
-            Delivery::Tma
+            CopyEngine::Units,
+            CopyEngine::Tma
         ]));
     }
 
@@ -394,17 +397,14 @@ mod tests {
     /// unit issued a share it has to hand over.
     #[test]
     fn an_async_copy_rendezvouses_on_a_barrier_every_unit_commits_to() {
-        let deliveries = [Delivery::AsyncPerUnit];
+        let deliveries = [CopyEngine::AsyncCopy];
         assert_eq!(
             Rendezvous::for_deliveries(&deliveries, 0, StageOwner::CUBE),
             Rendezvous::Barrier
         );
         assert!(Rendezvous::collective_full(&deliveries));
         assert!(Rendezvous::commits(&deliveries));
-        assert!(!Rendezvous::commits(&[
-            Delivery::Tma,
-            Delivery::SyncPerUnit
-        ]));
+        assert!(!Rendezvous::commits(&[CopyEngine::Tma, CopyEngine::Units]));
     }
 
     /// Only a delivery counted in bytes completes on the barrier from the async proxy. `cp.async`
@@ -412,21 +412,21 @@ mod tests {
     /// sm90.
     #[test]
     fn only_a_box_fences_the_barrier_into_the_async_proxy() {
-        assert!(Rendezvous::fences(&[Delivery::Tma]));
-        assert!(Rendezvous::fences(&[Delivery::SyncPerUnit, Delivery::Tma]));
-        assert!(!Rendezvous::fences(&[Delivery::AsyncPerUnit]));
-        assert!(!Rendezvous::fences(&[Delivery::SyncPerUnit]));
+        assert!(Rendezvous::fences(&[CopyEngine::Tma]));
+        assert!(Rendezvous::fences(&[CopyEngine::Units, CopyEngine::Tma]));
+        assert!(!Rendezvous::fences(&[CopyEngine::AsyncCopy]));
+        assert!(!Rendezvous::fences(&[CopyEngine::Units]));
     }
 
     #[test]
     fn pure_tma_keeps_its_single_producer_arrival() {
-        assert!(!Rendezvous::collective_full(&[Delivery::Tma]));
+        assert!(!Rendezvous::collective_full(&[CopyEngine::Tma]));
     }
 
     #[test]
     fn a_filled_slot_rendezvouses_on_a_barrier_whatever_delivered_it() {
         assert_eq!(
-            Rendezvous::for_deliveries(&[Delivery::SyncPerUnit], 1, StageOwner::CUBE),
+            Rendezvous::for_deliveries(&[CopyEngine::Units], 1, StageOwner::CUBE),
             Rendezvous::Barrier
         );
     }
@@ -436,7 +436,7 @@ mod tests {
     fn a_planes_own_stage_rendezvouses_on_the_plane() {
         let owner = StageOwner::Plane { planes: 4 };
         assert_eq!(
-            Rendezvous::for_deliveries(&[Delivery::SyncPerUnit], 0, owner),
+            Rendezvous::for_deliveries(&[CopyEngine::Units], 0, owner),
             Rendezvous::Plane
         );
     }
@@ -446,13 +446,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "filled by that plane's units alone")]
     fn a_planes_own_stage_takes_no_bulk_copy() {
-        Rendezvous::for_deliveries(&[Delivery::Tma], 0, StageOwner::Plane { planes: 4 });
+        Rendezvous::for_deliveries(&[CopyEngine::Tma], 0, StageOwner::Plane { planes: 4 });
     }
 
     /// Planes set aside to fill are planes the owning plane's units are not.
     #[test]
     #[should_panic(expected = "filled by that plane's units alone")]
     fn a_planes_own_stage_takes_no_filling_planes() {
-        Rendezvous::for_deliveries(&[Delivery::SyncPerUnit], 1, StageOwner::Plane { planes: 4 });
+        Rendezvous::for_deliveries(&[CopyEngine::Units], 1, StageOwner::Plane { planes: 4 });
     }
 }

@@ -12,10 +12,10 @@ use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
 use cubecl_server::id::KernelId;
+use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
-use cubecl_server::metadata_cache::MetadataInfoCache;
-use cubecl_server::server::{Handle, IoError, LaunchError, ServerError};
+use cubecl_server::server::{IoError, LaunchError, ServerError};
 use cubecl_server::storage::{PinnedMemoryAllocController, StorageAllocator};
 use cubecl_server::stream::StreamCapture;
 use cudarc::driver::sys::{CUDA_MEMCPY2D_st, CUmemorytype, CUstream_st, cuMemcpy2DAsync_v2};
@@ -43,8 +43,8 @@ impl DeviceStream for Stream {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&mut self) -> &mut InfoMemory<GpuStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> Self::Signal {

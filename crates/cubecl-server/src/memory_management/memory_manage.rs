@@ -52,9 +52,9 @@ pub enum AllocationKind {
     /// graph replays in stream order with every graph that pinned a page, so
     /// it shares the room their temporaries used.
     GraphIntermediate,
-    /// What outlives a graph capture: the work's outputs, the metadata its
-    /// graph keeps. Held for as long as its graph lives, apart from every page
-    /// the stream's graphs share, so no replay writes over it.
+    /// What outlives a graph capture: the work's outputs. Held for as long as
+    /// its graph lives, apart from every page the stream's graphs share, so no
+    /// replay writes over it.
     GraphOutput,
 }
 

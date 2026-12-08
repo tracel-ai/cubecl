@@ -684,9 +684,14 @@ impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
 
         let is_deterministic = op.impls::<dyn Deterministic>(ctx);
         let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
-        let before_set = match is_deterministic {
+        // An expression over a result of `op` is anticipated before `op` only with `op` itself, so
+        // insertion can compute that result first. A non-deterministic `op` is never anticipated,
+        // so nothing that uses its results is either.
+        let before_set: SparseBitSet = match is_deterministic {
             true => after.union(&computes).into(),
-            false => after.clone(),
+            false => after
+                .difference(&values_transitive_kill_set(solver, op.deref(ctx).results()))
+                .into(),
         };
 
         let before_set = if let Some(def) = memory_ssa.op_memory_def(op)

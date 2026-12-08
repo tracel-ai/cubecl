@@ -24,7 +24,7 @@ use cubecl_server::server::{
 };
 use cubecl_server::{
     local_tuner,
-    tune::{LocalTuner, TunableSet},
+    tune::{BoundReach, LocalTuner, TunableSet},
 };
 use dummy::*;
 use std::sync::Arc;
@@ -149,6 +149,7 @@ fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
 /// A call with no error to return stops instead of reading another device's
 /// memory.
 #[test_log::test]
+#[serial_test::parallel]
 #[should_panic(expected = "was used on")]
 #[serial_test::parallel]
 fn writing_through_a_foreign_handle_panics() {
@@ -161,6 +162,7 @@ fn writing_through_a_foreign_handle_panics() {
 /// The transfer reads the source on this client's server, so a handle from
 /// elsewhere is refused before the read, on either transfer path.
 #[test_log::test]
+#[serial_test::parallel]
 #[should_panic(expected = "was used on")]
 #[serial_test::parallel]
 fn transferring_a_foreign_handle_to_another_client_panics() {
@@ -202,6 +204,7 @@ fn a_refused_send_fails_the_read_of_what_its_peer_received() {
 }
 
 #[test_log::test]
+#[serial_test::parallel]
 #[should_panic(expected = "no transport between its devices")]
 #[serial_test::parallel]
 fn a_transfer_without_a_device_transport_panics_on_the_caller() {
@@ -362,13 +365,13 @@ fn a_client_group_refuses_overlapping_buffers_on_the_caller() {
             .collect()
     };
 
-    assert_refused("overlap (Partial)", || {
+    assert_refused("not Partial", || {
         group.all_gather(overlapping(|dst| dst.clone().offset_end(8)))
     });
-    assert_refused("overlap (Same)", || {
+    assert_refused("not Same", || {
         group.all_to_all(overlapping(|dst| dst.clone()))
     });
-    assert_refused("overlap (Partial)", || {
+    assert_refused("not Partial", || {
         let whole = group.clients()[0].empty(12);
         let dst = group
             .clients()
@@ -2474,6 +2477,60 @@ fn autotune_bounds_unreachable_limit_benchmarks_all() {
     assert_eq!(obtained, vec![4, 5, 6]);
 }
 
+/// A generous bound in a group whose bound ends it alone stops that group only: the other
+/// group's faster, correct `add` is still measured, and wins.
+#[test_log::test]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[serial_test::serial]
+fn autotune_bound_ending_its_group_lets_the_other_group_measure() {
+    static TUNER: LocalTuner<String, String> = local_tuner!("autotune_bound_ending_its_group");
+
+    let client = test_client(&DummyDevice);
+
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.empty(3);
+    let handles = vec![lhs, rhs, out.clone()];
+
+    let test_set = TUNER.init(&"test".to_string(), || {
+        let client = test_client(&DummyDevice);
+        let shapes = vec![vec![1, 3], vec![1, 3], vec![1, 3]];
+        dummy::bounded_addition_set_in_two_groups(client, shapes, BoundReach::Group)
+    });
+    TUNER.execute(&"test".to_string(), &client, test_set, handles);
+
+    let obtained = client.read_one(out).unwrap().to_vec();
+
+    assert_eq!(obtained, vec![4, 5, 6]);
+}
+
+/// The default bound ends the whole batch: the first group's slow candidate under the limit
+/// wins, and the other group's is never measured.
+#[test_log::test]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[serial_test::serial]
+fn autotune_bound_ending_the_batch_stops_every_group() {
+    static TUNER: LocalTuner<String, String> = local_tuner!("autotune_bound_ending_the_batch");
+
+    let client = test_client(&DummyDevice);
+
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.empty(3);
+    let handles = vec![lhs, rhs, out.clone()];
+
+    let test_set = TUNER.init(&"test".to_string(), || {
+        let client = test_client(&DummyDevice);
+        let shapes = vec![vec![1, 3], vec![1, 3], vec![1, 3]];
+        dummy::bounded_addition_set_in_two_groups(client, shapes, BoundReach::Batch)
+    });
+    TUNER.execute(&"test".to_string(), &client, test_set, handles);
+
+    let obtained = client.read_one(out).unwrap().to_vec();
+
+    assert_eq!(obtained, vec![0, 1, 2]);
+}
+
 /// `with_short_circuit(false)` disables early exit even when the bound is generous.
 /// The slow+wrong kernel is first, but since short-circuit is off, the tuner benchmarks
 /// all candidates and the faster correct `add` wins.
@@ -2782,6 +2839,7 @@ fn profile_returns_ok_on_success() {
 /// candidate) rather than re-raising. The original message is still preserved in the
 /// error string thanks to the `CallError` payload.
 #[test_log::test]
+#[serial_test::parallel]
 #[cfg(feature = "std")]
 #[serial_test::parallel]
 fn exclusive_stays_recoverable_on_task_panic() {

@@ -20,6 +20,7 @@ use cubecl_tile::launch::{
     Buffered, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand,
 };
 use cubecl_tile::layout::StorageLevels;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 /// Row: a token, or a token's slot.
@@ -39,7 +40,7 @@ const EXPERTS: usize = 3;
 /// cannot land on the right answer.
 const ROUTES: [u32; ROWS] = [2, 0, 2, 1];
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The steps of `K` a walking kernel takes: two of them over the features.
 const K_STEP: usize = 2;
@@ -161,8 +162,9 @@ fn indexed_staged_matmul_kernel(
     let out = out.tile_mut(&space);
 
     let tiles = space.over(&rows);
-    let mut stages = Stages::smem_single(&tiles, &w, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(tiles, |slot, tile| {
+    let mut stages =
+        Stages::smem_single(&tiles, &w, StageStorage::STRIDED, Pipelining::SINGLE, None);
+    stages.walk(tiles, |slot, tile| {
         let mut o = out
             .at(tile)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -681,8 +683,14 @@ fn indexed_staged_ragged_sum_kernel<E: Numeric>(
         let mut total = out.at(&g);
         total.init::<E>(Monoid::identity::<E>(comptime!(Monoid::Sum)));
         let blocks = g.walk_within(&rows);
-        let mut stages = Stages::smem_single(&blocks, &rows, StageStorage::STRIDED, depth, None);
-        stages.pipelined(blocks, |slot, blk| {
+        let mut stages = Stages::smem_single(
+            &blocks,
+            &rows,
+            StageStorage::STRIDED,
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
+        stages.walk(blocks, |slot, blk| {
             let mut cell = total.at(blk);
             slot.consume(|rows_s| {
                 cell.reduce_dimension_accumulate(rows_s, comptime!(Monoid::Sum));

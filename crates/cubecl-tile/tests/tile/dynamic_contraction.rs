@@ -43,7 +43,7 @@ fn contract<E: Numeric>(
     let acc = c.register_accumulator::<E>(
         &a,
         &b,
-        comptime!(SoftwareMatmul::new(budget)),
+        comptime!(SoftwareMatmul::with_register_budget(budget)),
         Semiring::SumProd,
     );
     for cube in space {

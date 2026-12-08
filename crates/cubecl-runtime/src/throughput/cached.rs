@@ -1,8 +1,9 @@
+use crate::config::CubeClRuntimeConfig;
 use crate::throughput::{
     ThroughputCache, ThroughputCacheKey, ThroughputError, ThroughputKey, ThroughputValue,
 };
 use alloc::sync::Arc;
-use cubecl_environment::sync::Mutex;
+use cubecl_environment::{config::RuntimeConfig, sync::Mutex};
 
 /// The throughput measured for a device or a link, read from its [`ThroughputCache`], and probed
 /// where the cache holds nothing for its key.
@@ -29,13 +30,18 @@ impl<K: ThroughputCacheKey + Copy> CachedThroughput<K> {
     ///
     /// # Errors
     ///
-    /// Whatever `probe` reports. Only a measurement is cached.
+    /// Whatever `probe` reports, or [`Disabled`](ThroughputError::Disabled) where the configuration
+    /// turns probes off and the cache holds nothing for `key`. Only a measurement is cached.
     pub fn measure(
         &mut self,
         key: K,
         probe: impl FnOnce() -> Result<ThroughputValue, ThroughputError>,
     ) -> Result<ThroughputValue, ThroughputError> {
-        measure_into(&self.cache, key, probe)
+        let probes_off = CubeClRuntimeConfig::get().throughput.disable_probes;
+        measure_into(&self.cache, key, || match probes_off {
+            true => Err(ThroughputError::Disabled),
+            false => probe(),
+        })
     }
 }
 
@@ -63,40 +69,37 @@ mod tests {
         mode: ThroughputMode::Launch,
     };
 
-    fn throughputs() -> CachedThroughput {
-        CachedThroughput::new(Arc::new(Mutex::new(ThroughputCache::in_memory())))
+    fn cache() -> Mutex<ThroughputCache> {
+        Mutex::new(ThroughputCache::in_memory())
     }
 
     #[test]
     fn a_measured_value_is_not_probed_again_for_its_key() {
-        let mut throughputs = throughputs();
+        let cache = cache();
         let probes = Cell::new(0);
         let measuring = || {
             probes.set(probes.get() + 1);
             Ok(ThroughputValue::ZERO)
         };
 
-        throughputs
-            .measure(LAUNCH, measuring)
+        measure_into(&cache, LAUNCH, measuring)
             .expect("a probe that measures should answer its value");
-        throughputs
-            .measure(LAUNCH, measuring)
-            .expect("a cached value should answer");
+        measure_into(&cache, LAUNCH, measuring).expect("a cached value should answer");
 
         assert_eq!(probes.get(), 1);
     }
 
     #[test]
     fn a_failed_probe_runs_again() {
-        let mut throughputs = throughputs();
+        let cache = cache();
         let probes = Cell::new(0);
         let failing = || {
             probes.set(probes.get() + 1);
             Err(ThroughputError::Allocation)
         };
 
-        let _ = throughputs.measure(LAUNCH, failing);
-        let _ = throughputs.measure(LAUNCH, failing);
+        let _ = measure_into(&cache, LAUNCH, failing);
+        let _ = measure_into(&cache, LAUNCH, failing);
 
         assert_eq!(probes.get(), 2);
     }

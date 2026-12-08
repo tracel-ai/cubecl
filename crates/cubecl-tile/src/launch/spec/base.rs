@@ -3,19 +3,19 @@
 use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
+use super::edges::Edges;
 use crate::{
     Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
 };
-use crate::{Delivery, Issuer, Monoid};
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
-/// how its values sit in words, how its buffer is stored and who moves it into a stage.
+/// how its values sit in words and how its buffer is stored. Which engine moves it into a stage is
+/// the Lowering's to choose ([`CopyEngine::for_move`](crate::launch::CopyEngine::for_move)).
 ///
 /// # Assumptions
 ///
-/// Every builder assumes the spec it returns is one a launch can serve: every edge it checks
-/// reads through its delivery, its masked edges read one value, packed values read no monoid's
-/// identity past their edge, and its delivery moves a tensor's lines, not a tensor map's box.
+/// Every builder assumes the spec it returns is one a launch can serve: its masked edges read one
+/// value, and packed values read no monoid's identity past their edge.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TileSpec {
     /// How this operand's dimensions address its buffer's physical ones.
@@ -34,8 +34,6 @@ pub struct TileSpec {
     /// ([`VectorTile::new`](crate::VectorTile::new)). Read in order from the finest tile, and
     /// stated whole.
     stored_tiles: Vec<(Dimension, usize)>,
-    /// Who moves this operand into a stage ([`delivery`](Self::delivery)).
-    delivery: Delivery,
     /// The dimensions a page table resolves where the buffer is a pool of pages read as sequences
     /// ([`TileTensorLaunch::indexed`](crate::TileTensorLaunch::indexed)); `None` for a buffer read
     /// where it lies.
@@ -52,7 +50,6 @@ impl TileSpec {
             packing: Packing::Plain,
             storage: Storage::Strided,
             stored_tiles: Vec::new(),
-            delivery: Delivery::SyncPerUnit,
             paging: None,
         }
     }
@@ -75,9 +72,8 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where `boundaries` holds another count, its delivery fills an identity edge with zero, its
-    /// masked edges read different values, or its values are packed and an edge reads an
-    /// identity.
+    /// Where `boundaries` holds another count, its masked edges read different values, or its
+    /// values are packed and an edge reads an identity.
     pub fn boundaries(self, boundaries: &[Option<Boundary>]) -> Self {
         self.with_modes(boundaries).checked("TileSpec::boundaries")
     }
@@ -87,8 +83,7 @@ impl TileSpec {
     ///
     /// # Panics
     ///
-    /// Where `policy` checks an identity edge its delivery fills with zero, or its values are
-    /// packed and `policy` checks an identity edge.
+    /// Where its values are packed and `policy` checks an identity edge.
     pub fn boundary(self, policy: BoundaryPolicy) -> Self {
         let modes = policy_modes(&self, policy);
         self.boundaries(&modes)
@@ -117,18 +112,6 @@ impl TileSpec {
             field: field.into(),
         };
         self.checked("TileSpec::words")
-    }
-
-    /// This spec with its stages moved by `delivery`: each unit its own lines, landed when the fill
-    /// returns or after it. The kernel does not change; the fill does.
-    ///
-    /// # Panics
-    ///
-    /// For [`Tma`](Delivery::Tma), which moves a tensor map rather than a tensor, or a delivery
-    /// that fills an identity edge of the spec with zero.
-    pub fn delivery(mut self, delivery: Delivery) -> Self {
-        self.delivery = delivery;
-        self.checked("TileSpec::delivery")
     }
 
     /// This spec over a buffer stored as `tiles`, finest first, as its
@@ -178,28 +161,31 @@ impl TileSpec {
         &self.stored_tiles
     }
 
-    /// Who moves this operand into a stage.
-    pub(crate) fn delivered_by(&self) -> Delivery {
-        self.delivery
-    }
-
     /// The dimensions a page table resolves where the buffer is a pool of pages.
     pub(crate) fn paging(&self) -> Option<&Paging> {
         self.paging.as_ref()
     }
 
-    /// Whether a launch can serve this spec: its edges read by its delivery, its packing and its
-    /// storage tiles.
+    /// Whether a launch can serve this spec: its edges, read through its packing and its storage
+    /// tiles.
     ///
     /// # Errors
     ///
-    /// [`Decline::IdentityEdgePastDelivery`] where its delivery fills an identity edge with zero,
     /// [`Decline::IdentityEdgeOfPackedValues`] where packed values read an identity edge,
-    /// [`Decline::MixedEdgeFills`] where its masking modes are of two different monoids,
+    /// [`Decline::MixedEdgeFills`] where its masking modes are of two different monoids, and
     /// [`Decline::CheckedInsideStorageTile`] where a checked operand is read inside its storage
-    /// tile, and [`Decline::TensorMovedAsTensorMap`] where its delivery moves a tensor map.
+    /// tile.
     pub(crate) fn servable(&self) -> Result<(), Decline> {
-        servability(self)
+        self.edges().servability()
+    }
+
+    /// The facts that decide how a launch reads this spec's edges.
+    pub(crate) fn edges(&self) -> Edges<'_> {
+        Edges {
+            modes: &self.boundaries,
+            packing: self.packing,
+            storage: self.storage,
+        }
     }
 
     /// The spec a launch derives for an operand, its servability unchecked.
@@ -210,7 +196,6 @@ impl TileSpec {
         packing: Packing,
         storage: Storage,
         stored_tiles: Vec<(Dimension, usize)>,
-        delivery: Delivery,
     ) -> Self {
         TileSpec {
             projection,
@@ -219,7 +204,6 @@ impl TileSpec {
             packing,
             storage,
             stored_tiles,
-            delivery,
             paging: None,
         }
     }
@@ -288,44 +272,6 @@ fn policy_modes(spec: &TileSpec, policy: BoundaryPolicy) -> Vec<Option<Boundary>
     vec![mode; spec.projection.coordinate_rank()]
 }
 
-/// [`TileSpec::servable`].
-fn servability(spec: &TileSpec) -> Result<(), Decline> {
-    for &boundary in spec.boundaries.iter().flatten() {
-        spec.delivery.reads_edge(boundary)?;
-    }
-    if !matches!(spec.packing, Packing::Plain)
-        && Boundary::edge_identity(&spec.boundaries).is_some()
-    {
-        return Err(Decline::IdentityEdgeOfPackedValues);
-    }
-    // A masked read fills every position past an edge with one value: zero is the sum's identity.
-    let mut fills = spec
-        .boundaries
-        .iter()
-        .flatten()
-        .filter_map(|boundary| match boundary {
-            Boundary::Zero => Some(Monoid::Sum),
-            Boundary::Identity(monoid) => Some(*monoid),
-            Boundary::Clamp => None,
-        });
-    if let Some(first) = fills.next()
-        && fills.any(|other| other != first)
-    {
-        return Err(Decline::MixedEdgeFills);
-    }
-    // A checked operand masks every window from the root down, and inside its storage tile a
-    // window is read as one unmasked run, so such a launch cannot expand.
-    if let Storage::Tiled(Some(level)) = spec.storage
-        && !spec.boundaries.is_empty()
-    {
-        return Err(Decline::CheckedInsideStorageTile { level });
-    }
-    match spec.delivery.issuer() {
-        Issuer::Unit => Ok(()),
-        Issuer::Cube => Err(Decline::TensorMovedAsTensorMap(spec.delivery)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,84 +282,12 @@ mod tests {
 
     const MAX_EDGE: [Option<Boundary>; 2] = [None, Some(Boundary::Identity(Monoid::Max))];
 
-    /// An engine that moves memory to memory fills past the edge with zero, never a max's
-    /// identity.
-    #[test]
-    fn an_identity_edge_moved_memory_to_memory_is_not_servable() {
-        let spec = TileSpec::direct(&[M, K])
-            .delivery(Delivery::AsyncPerUnit)
-            .with_modes(&MAX_EDGE);
-        assert_eq!(
-            spec.servable(),
-            Err(Decline::IdentityEdgePastDelivery(Delivery::AsyncPerUnit))
-        );
-    }
-
-    /// A packed word is not one value, so no value's identity fills it.
-    #[test]
-    fn an_identity_edge_of_packed_values_is_not_servable() {
-        let spec = TileSpec::direct(&[M, K])
-            .packed(Field::Index { bits: 4 })
-            .with_modes(&MAX_EDGE);
-        assert_eq!(spec.servable(), Err(Decline::IdentityEdgeOfPackedValues));
-    }
-
-    /// The builders refuse what a launch could not serve, whatever order they are called in.
-    #[test]
-    #[should_panic(expected = "TileSpec::boundaries")]
-    fn the_builders_refuse_an_unservable_spec() {
-        let _ = TileSpec::direct(&[M, K])
-            .delivery(Delivery::AsyncPerUnit)
-            .boundaries(&MAX_EDGE);
-    }
-
     /// The list is shaped over coordinate dimensions, and the builder is where a hand-built spec
     /// learns that, rather than the kernel as it expands.
     #[test]
     #[should_panic(expected = "2 coordinate dimensions")]
     fn boundaries_name_every_coordinate_dimension() {
         let _ = TileSpec::direct(&[M, K]).boundaries(&[None]);
-    }
-
-    /// A tensor map's delivery moves no tensor.
-    #[test]
-    #[should_panic(expected = "TileSpec::delivery")]
-    fn a_tensor_spec_is_not_moved_as_a_tensor_map() {
-        let _ = TileSpec::direct(&[M, K]).delivery(Delivery::Tma);
-    }
-
-    /// A masked read fills every position past an edge with one value, so two masking modes that
-    /// fill differently are refused.
-    #[test]
-    fn masked_edges_reading_different_values_are_not_servable() {
-        let mixed = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), MAX_EDGE[1]]);
-        assert_eq!(mixed.servable(), Err(Decline::MixedEdgeFills));
-    }
-
-    /// A clamp fills nothing, so it sits beside any mask.
-    #[test]
-    fn a_clamp_beside_a_mask_is_servable() {
-        let clamped = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Clamp), MAX_EDGE[1]]);
-        assert_eq!(clamped.servable(), Ok(()));
-    }
-
-    /// Zero is the sum's identity, so the two fill alike.
-    #[test]
-    fn zero_beside_the_sums_identity_is_servable() {
-        let sum = Some(Boundary::Identity(Monoid::Sum));
-        let spec = TileSpec::direct(&[M, K]).with_modes(&[Some(Boundary::Zero), sum]);
-        assert_eq!(spec.servable(), Ok(()));
-    }
-
-    /// A checked operand read inside its storage tile cannot be masked window by window.
-    #[test]
-    fn a_checked_operand_inside_its_storage_tile_is_not_servable() {
-        let mut spec = TileSpec::direct(&[M, K]).with_modes(&MAX_EDGE);
-        spec.storage = Storage::Tiled(Some(1));
-        assert_eq!(
-            spec.servable(),
-            Err(Decline::CheckedInsideStorageTile { level: 1 })
-        );
     }
 
     /// The edges that are servable are kept, and an all-unchecked statement stores none.

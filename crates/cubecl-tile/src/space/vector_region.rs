@@ -31,7 +31,7 @@ impl VectorRegion {
 
     /// Whether the region divides `space`, along every dimension it reaches.
     pub fn divides(&self, space: &Space) -> bool {
-        self.region.divides(space)
+        self.region.shape().divides(space.shape())
     }
 
     /// The region as a box of its dimensions.
