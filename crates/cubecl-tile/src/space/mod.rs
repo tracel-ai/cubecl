@@ -15,25 +15,18 @@ pub(crate) mod share;
 pub(crate) mod step;
 pub(crate) mod vector_region;
 pub(crate) mod walk;
+pub(crate) mod walk_bounds;
 
 pub(crate) use base::*;
-pub(crate) use dimension::DimensionMap;
-pub(crate) use extent::*;
-pub(crate) use matrix::*;
 pub(crate) use partition::*;
-pub(crate) use path::Path;
-pub(crate) use share::*;
-pub(crate) use step::*;
-pub(crate) use walk::*;
 
+pub use crate::algebra::unit_share::UnitShare;
 pub use coords::{Coords, CoordsExpand};
 
 pub use partition::compute_scope::ComputeScope;
-pub(crate) use partition::count::Count;
 pub use partition::coverage::Coverage;
 pub use partition::cube_order::CubeOrder;
 pub use partition::plane_order::{PlaneOrder, UnitCube};
-pub(crate) use partition::spread::Spread;
 pub use partition::table::LevelTable;
-pub use share::UnitShare;
 pub use walk::portion::Portion;
+pub use walk_bounds::{WalkBounded, WalkBoundedExpand};

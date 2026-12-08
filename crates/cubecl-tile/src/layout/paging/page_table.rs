@@ -1,9 +1,16 @@
 //! [`PageTable`]: a page table as a kernel reads it, pinned at each window cut.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use super::window::{PagedAxis, PagedWindow, Pin, Spans};
-use crate::*;
+use crate::algebra::division::gcd;
+use crate::layout::paging::base::Paging;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::paging::window::WindowCut;
+use crate::layout::projection::base::Projection;
+use crate::layout::storage::runtime_geometry::RuntimeGeometry;
+use crate::space::coords::Coords;
 
 /// A page table as a kernel reads it, pinned for the window it was last cut for: the [`PageList`]
 /// every window shares and the pin of this one.

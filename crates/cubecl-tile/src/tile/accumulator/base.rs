@@ -1,12 +1,43 @@
 //! The plane-resident accumulator an output opens ([`Tile::accumulator`]).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::span::plane_span;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::cmma::casts_in_place;
 use cubecl::cmma::{MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
 use crate::dialect::DrainOp;
+use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
 use crate::ops::matmul::leaf::{Side, memory};
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::level::Level;
+use crate::space::partition::levels::Levels;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::tile::accumulator::drain::{DrainPass, DrainPlan};
+use crate::tile::base::Tile;
+use crate::tile::destination::{
+    OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
+};
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{
+    AccumulatorSpec, PlanePartition, PlaneTile, RegisterCellShape,
+};
+use crate::tile::kind::plane::matrix_grid::partition_shape;
+use crate::tile::kind::plane::registers::Accumulation;
+use crate::tile::kind::raw::{Raw, SharedSlice};
+use crate::tile::placement::Placement;
 
 /// The shape a plane-resident accumulator is opened at: `tiles` per plane, each the `m × n` of
 /// `shape`, contracting its `k`.
@@ -1289,6 +1320,7 @@ fn bounce_where_lands<A: Numeric, O: Numeric>(acc: &Tile, dest: &Tile, lands: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::partition::base::Partitioning;
     extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
     use cubecl_runtime::TestRuntime;

@@ -3,7 +3,8 @@
 use cubecl::zspace::SmallVec;
 
 use super::partitioning::PieceList;
-use crate::{Dimension, StoragePartitioning};
+use crate::Dimension;
+use crate::layout::storage::partitioning::StoragePartitioning;
 
 /// A [`StoragePartitioning`] being stated leaf-up, until [`grid`](Self::grid).
 #[derive(Clone, Debug)]

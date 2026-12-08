@@ -2,9 +2,12 @@
 
 use cubecl::prelude::*;
 
-use crate::{
-    Coords, CubeAxis, DimensionDistribution, Integer, IntegerExpand, Level, Space, cube_positions,
-};
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::space::coords::Coords;
+use crate::space::partition::cube_axis::CubeAxis;
+use crate::space::partition::cube_order::cube_positions;
+use crate::space::walk::distribution::DimensionDistribution;
+use crate::{Level, Space};
 
 /// The swizzled cube level's two in-plane positions; zeros where no order is stated.
 #[cube]

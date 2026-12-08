@@ -2,12 +2,21 @@
 //! consecutive source lines along the run, transposes each block in its registers, and stores
 //! every value of a source line's width as one line of the run.
 
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::straight::fill_extent;
-use crate::*;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::storage::Write;
+use crate::space::base::Space;
+use crate::space::partition::level::Level;
+use crate::space::walk::base::Walk;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// The blocks a fill that transposes into a stage laid along a run deals its units: `run`
 /// consecutive source lines along the run each, one `width`-wide source line apart from the next
@@ -423,6 +432,7 @@ pub fn store_fetched_blocks<T: Numeric, W: Size>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::dimension::Dimension;
 
     const K: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

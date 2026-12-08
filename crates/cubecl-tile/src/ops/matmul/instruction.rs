@@ -9,10 +9,13 @@ use cubecl::ir::{
 
 use cubecl::quant::scheme::QuantValue;
 
+use crate::SoftwareMatmul;
+use crate::operand::packing::Field;
 use crate::ops::matmul::mma_io::LaneVectors;
+use crate::ops::matmul::mma_io::{KeyOrder, MmaIo};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::kind::plane::cells::CellLines;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
-use crate::tile::packing::base::Field;
-use crate::{CellLines, ComputeScope, KeyOrder, MmaIo, SoftwareMatmul};
 
 /// What one plane contracts through: a software matmul or a hardware fragment form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

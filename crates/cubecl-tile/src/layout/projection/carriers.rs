@@ -3,7 +3,9 @@
 
 use cubecl::prelude::*;
 
-use crate::{Coords, Dimension, Integer, IntegerExpand, IntegerSeq, IntegerSeqExpand, Projection};
+use crate::algebra::constant::{Integer, IntegerExpand, IntegerSeq, IntegerSeqExpand};
+use crate::space::coords::Coords;
+use crate::{Dimension, Projection};
 
 /// The logical extent per dimension: the product of `projection`'s physical extents carrying it.
 #[cube]

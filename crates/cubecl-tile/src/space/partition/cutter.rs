@@ -37,7 +37,9 @@ impl<'a> Iterator for LevelCutter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::level::Level;
 
     const M: Dimension = Dimension(0);
 

@@ -4,7 +4,9 @@
 use super::{
     ComputeScope, Count, Coverage, CubeAxis, CubeOrder, GridCount, PlaneOrder, Spread, UnitCube,
 };
-use crate::{Dimension, DimensionMap, Extent, Space};
+use crate::space::dimension::DimensionMap;
+use crate::space::extent::Extent;
+use crate::{Dimension, Space};
 
 /// The one dimension of a copy's lines, which its level deals
 /// ([`copied_by`](Level::copied_by)).

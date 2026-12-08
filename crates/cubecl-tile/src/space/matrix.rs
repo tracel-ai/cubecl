@@ -2,7 +2,8 @@
 
 use core::fmt::{self, Display, Formatter};
 
-use crate::{Extent, Space};
+use crate::Space;
+use crate::space::extent::Extent;
 
 /// Which of a tile's dimensions form a 2-D matrix: a batch prefix, then the row group, then the
 /// column group.

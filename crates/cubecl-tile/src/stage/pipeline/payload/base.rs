@@ -2,7 +2,19 @@
 
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::stage::base::StageStorage;
+use crate::stage::pipeline::plan::Refill;
+use crate::stage::pipeline::room::RingFill;
+use crate::stage::rendezvous::base::Meeting;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::stage::StageOwner;
+use crate::tile::placement::Placement;
 
 /// One operand as a slot plans it.
 #[derive(Clone, PartialEq, Debug)]

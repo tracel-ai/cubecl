@@ -1,11 +1,20 @@
 //! Handing a fill to the engine its delivery names ([`move_lines`]), and a blocking fill that
 //! waits for it ([`load_from`]).
 
+use crate::stage::transport::base::fill_from;
 use cubecl::{prelude::barrier::Barrier, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::operand::copy_engine::{CopyEngine, Landing};
+use crate::space::base::Space;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::stage::engine::async_per_unit::async_lines;
+use crate::stage::engine::sync_per_unit::sync_lines;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// Move the stage's `total` whole lines out of `s` into `d`, dealt to the units `fill` names
 /// ([`Walk::copy`]), by the engine `delivery` names.

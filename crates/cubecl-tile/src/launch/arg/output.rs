@@ -1,8 +1,11 @@
 //! What a kernel leaves by: [`Output`].
 
+use crate::launch::arg::accumulate::AccumulateArgLaunch;
 use cubecl::prelude::*;
 
-use crate::{AccumulateArg, AccumulateArgLaunch, Bound, Partitioning, Tile, TileTensor};
+use crate::launch::arg::accumulate::AccumulateArg;
+use crate::launch::binding::Bound;
+use crate::{Partitioning, Tile, TileTensor};
 
 /// The operand a kernel leaves by: a tensor read and replaced ([`TileTensor`]), or an atomic tensor
 /// added into and never read ([`AccumulateArg`]).

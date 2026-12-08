@@ -30,6 +30,7 @@
 //! holding whatever those units read: the rows a store drops, and that a fused consumer of the
 //! accumulator masks as it masks any cell past the product's edge.
 
+use crate::tile::kind::memory::base::Guard;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
     ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
@@ -37,10 +38,16 @@ use cubecl::{
 };
 
 use super::widths::*;
-use crate::*;
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::MmaShape;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::matrix::TileMatrix;
+use crate::tile::kind::plane::mma::base::DeepLoad;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 /// `e2m1` values one stored word holds.
-pub const E2M1_PER_WORD: usize = 8;
+use crate::operand::packing::E2M1_PER_WORD;
 
 /// How a target's 16-bit manual-mma instruction lays `k` out across a plane's units: unit `u`
 /// holds one of `units_per_row` parts of the instruction's `k` along one of `rows_spanned` rows

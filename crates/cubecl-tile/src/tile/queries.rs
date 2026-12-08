@@ -6,7 +6,29 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use cubecl::zspace::SmallVec;
 
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::projection::witness::Witness;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::ops::matmul::mma_io::KeyOrder;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::dimension::Dimension;
+use crate::space::partition::level::Level;
+use crate::stage::staged::StageElement;
+use crate::tile::accumulator::accumulate_view::InitFrom;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::{TileKind, TileKindExpand};
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::plane::cmma::FragmentDrain;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::procedural::normalization::Normalization;
+use crate::tile::placement::Placement;
 
 #[cube]
 pub fn with_levels(this: &Tile, #[comptime] depth: usize, #[comptime] levels: Vec<Level>) -> Tile {
@@ -539,7 +561,7 @@ pub fn separable_factor<T: Numeric>(this: &Tile, pos: CoordsDyn, #[comptime] fac
 
 #[cube]
 pub fn witnesses(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(bool) {
-    let bounded = super::navigation::bounded(this);
+    let bounded = crate::tile::navigation::bounded(this);
     let projection = this.projection();
     comptime!(
         bounded

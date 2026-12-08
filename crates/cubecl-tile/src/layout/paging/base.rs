@@ -1,7 +1,9 @@
 //! [`Paging`]: which dimensions of an operand a page table resolves, and what an operand read
 //! through one owes.
 
-use crate::*;
+use crate::layout::projection::base::Projection;
+use crate::operand::decline::Decline;
+use crate::space::dimension::Dimension;
 
 /// Which dimensions of an operand a page table resolves: `sequence` names the page a table row
 /// lists, `position` a run of `page_position_count` positions within one.

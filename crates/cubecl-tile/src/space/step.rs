@@ -1,7 +1,9 @@
 //! One level's cut of one space ([`Step`]).
 
 use super::{Level, Space};
-use crate::{Coords, Dimension, Integer, IntegerExpand};
+use crate::Dimension;
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::space::coords::Coords;
 use cubecl::prelude::*;
 
 /// One level's cut of one space: the tile coordinates a loop handed out, and the space.

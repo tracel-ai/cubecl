@@ -1,12 +1,34 @@
 //! `c.mm(a, b)` and `c.mma(a, b)` at a final tile, each descending to its leaf through
 //! [`Descent::contract`].
 
+use crate::ops::matmul::leaf::mma::deep_load;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::mma::block_scaled::assert_block_scaled;
+use crate::tile::kind::plane::mma::lane_runs::{lane_run_steps, loads_one_deep_run};
 use cubecl::cmma::{MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 
+use crate::algebra::semiring::Semiring;
 use crate::dialect::MmaOp;
+use crate::ops::matmul::descent::Descent;
+use crate::ops::matmul::instruction::{BlockScaledOperands, Instruction, MmaShape};
+use crate::ops::matmul::leaf::scale::Side;
 use crate::ops::matmul::leaf::{FragmentRead, window_layouts};
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::extent::Shape;
+use crate::space::matrix::{MatrixDimensions, NoMatrix};
+use crate::stage::pipeline::pipelining::FragmentLoads;
+use crate::tile::accumulator::accumulate_view::InitFrom;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory, WindowContraction};
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::cmma::CmmaData;
+use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData};
+use crate::tile::kind::plane::registers::RegisterData;
+use crate::tile::kind::plane::wgmma::WgmmaData;
 
 #[cube]
 pub fn mm(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {

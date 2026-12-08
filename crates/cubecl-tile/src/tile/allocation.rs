@@ -2,8 +2,14 @@
 
 use cubecl::prelude::*;
 
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::partition::level::Level;
+use crate::space::walk::base::Walk;
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::payload::base::{StageRequest, StageSpec, stage_one};
-use crate::*;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
 
 #[cube]
 pub fn stage(this: &Tile, #[comptime] level: Level, #[comptime] storage: StageStorage) -> Tile {
@@ -28,7 +34,8 @@ pub fn stage_for(
     #[comptime] storage: StageStorage,
     #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
-    let owner = walk.stage_owner();
+    let walk_scope = walk.walk_scope();
+    let owner = comptime!(StageOwner::of_walk(walk_scope));
     stage_one(
         this,
         comptime!(StageSpec {

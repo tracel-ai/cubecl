@@ -2,7 +2,8 @@
 //! the [`VectorRequirement`]s a kernel states, settled by [`Vectorization`].
 
 use crate::layout::ElemAlignment;
-use crate::{Dimension, Space};
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
 
 /// Why an operand's width must be narrower than the device reads it at.
 ///

@@ -6,5 +6,4 @@ pub(crate) mod nd;
 pub(crate) mod row_vectors;
 pub(crate) mod separable;
 
-pub use base::LhsVectorMisfit;
 pub(crate) use base::*;

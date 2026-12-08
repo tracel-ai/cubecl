@@ -1,5 +1,6 @@
 //! The decoding copy through a table or scales ([`Tile::lookup`], [`Tile::mul`]).
 
+use crate::tile::kind::memory::base::Guard;
 use cubecl::e2m1;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
@@ -9,7 +10,18 @@ use crate::kind::Field;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::copy_engine::Route;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::partition::level::COPIED_LINE_DIMENSION;
+use crate::space::walk::base::Walk;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 /// Where the lines of a decoded load land: the `load` it reads over `space`, its values stored
 /// as `stored_as`, and the window over `dst` they are written into, in `lands`.

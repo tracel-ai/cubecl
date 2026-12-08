@@ -7,11 +7,99 @@
 //! engines under `stage/engine/`, `ldmatrix` beside its load. [`CopyEngine::engine`] is the one
 //! place an engine is matched on for what it states.
 
+use cubecl::ir::features::Tma;
 use cubecl::ir::{DeviceProperties, ElemType, OpaqueType};
 
-use crate::stage::{ASYNC_PER_UNIT, SYNC_PER_UNIT, TMA};
-use crate::tile::kind::plane::LOAD_MATRIX;
-use crate::{Boundary, Decline, Dimension, Rendezvous, Space};
+use super::boundary::Boundary;
+use super::decline::Decline;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+
+/// The widths of one copy the async copy engine takes, in bytes: `cp.async` moves 4, 8 or 16.
+pub(crate) const ASYNC_COPY_BYTES: [usize; 3] = [4, 8, 16];
+
+/// Every route the units' own loads and stores serve: out of global or shared memory into a stage,
+/// a unit's lines or a fragment.
+const UNIT_ROUTES: [(MemoryKind, MemoryKind); 8] = [
+    (MemoryKind::Global, MemoryKind::Shared),
+    (MemoryKind::Global, MemoryKind::Registers),
+    (MemoryKind::Global, MemoryKind::OperandFragment),
+    (MemoryKind::Global, MemoryKind::AccumulatorFragment),
+    (MemoryKind::Shared, MemoryKind::Shared),
+    (MemoryKind::Shared, MemoryKind::Registers),
+    (MemoryKind::Shared, MemoryKind::OperandFragment),
+    (MemoryKind::Shared, MemoryKind::AccumulatorFragment),
+];
+
+/// What the units' own loads and stores state.
+const SYNC_PER_UNIT: Engine = Engine {
+    routes: &UNIT_ROUTES,
+    issuer: Issuer::Unit,
+    route: Route::Registers,
+    present: |_| true,
+    moves_element: |_, _| true,
+    line_bytes: None,
+    reads_in_order: false,
+    keeps_line_width: false,
+    reads_tensor_map: false,
+    box_edge: None,
+    stage_alignment: 0,
+};
+
+/// What the copy engine states: it reads global memory and writes shared memory, each source line
+/// whole into one line of the stage.
+const ASYNC_PER_UNIT: Engine = Engine {
+    routes: &[(MemoryKind::Global, MemoryKind::Shared)],
+    issuer: Issuer::Unit,
+    route: Route::MemoryToMemory,
+    present: |device: &DeviceProperties| device.features.copy_async,
+    moves_element: |_, _| true,
+    line_bytes: Some(&ASYNC_COPY_BYTES),
+    reads_in_order: true,
+    keeps_line_width: true,
+    reads_tensor_map: false,
+    box_edge: None,
+    stage_alignment: 0,
+};
+
+/// What the TMA engine states. A box edge is at most CUDA's cap on a descriptor's box dimension,
+/// and a stage starts on the span a 128-byte swizzle repeats over, which the engine keys off the
+/// address, so a stage's first row takes the first key as the fragment reading it does.
+const TMA: Engine = Engine {
+    routes: &[(MemoryKind::Global, MemoryKind::Shared)],
+    issuer: Issuer::Cube,
+    route: Route::MemoryToMemory,
+    present: |device: &DeviceProperties| device.features.tma.contains(Tma::Base),
+    moves_element: |_, _| true,
+    line_bytes: None,
+    reads_in_order: false,
+    keeps_line_width: false,
+    reads_tensor_map: true,
+    box_edge: Some(256),
+    stage_alignment: 1024,
+};
+
+/// The lengths of a line `ldmatrix` reads whole, in bytes: one that divides the 16-byte row a
+/// unit addresses, of 16-bit cells.
+const LDMATRIX_LINE_BYTES: [usize; 4] = [2, 4, 8, 16];
+
+/// What `ldmatrix` states: it reads shared memory into an operand fragment, 16-bit cells of lines
+/// that lie in order, every row it is handed, on a device that offers it for the element.
+const LOAD_MATRIX: Engine = Engine {
+    routes: &[(MemoryKind::Shared, MemoryKind::OperandFragment)],
+    issuer: Issuer::Plane,
+    route: Route::AcrossPlane,
+    present: |device: &DeviceProperties| !device.features.matmul.ldmatrix.is_empty(),
+    moves_element: |device: &DeviceProperties, element: ElemType| {
+        element.size() == 2 && device.features.matmul.ldmatrix.contains(&element)
+    },
+    line_bytes: Some(&LDMATRIX_LINE_BYTES),
+    reads_in_order: true,
+    keeps_line_width: false,
+    reads_tensor_map: false,
+    box_edge: None,
+    stage_alignment: 0,
+};
 
 /// The engine that moves an operand's bytes from its source to its destination: a choice of the
 /// Lowering's ([`for_move`](CopyEngine::for_move)), never of its caller's.
@@ -321,15 +409,6 @@ impl CopyEngine {
         self.engine().landing()
     }
 
-    /// The synchronization required to materialize this source in a staging slot: the cube's for
-    /// a stage the units wrote themselves, an mbarrier for any other.
-    pub(crate) fn rendezvous(&self) -> Rendezvous {
-        match self.landing() {
-            Landing::OnReturn => Rendezvous::Cube,
-            Landing::Arrivals | Landing::Bytes => Rendezvous::Barrier,
-        }
-    }
-
     /// Whether this engine moves `source` into `destination` on `device`, as
     /// [`for_move`](Self::for_move) states.
     fn serves(
@@ -390,7 +469,7 @@ impl CopyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Monoid;
+    use crate::algebra::monoid::Monoid;
     use cubecl::ir::FloatKind;
     use cubecl::ir::features::Tma;
 
@@ -432,8 +511,6 @@ mod tests {
         assert_eq!(CopyEngine::LoadMatrix.landing(), Landing::OnReturn);
         assert_eq!(CopyEngine::AsyncCopy.landing(), Landing::Arrivals);
         assert_eq!(CopyEngine::Tma.landing(), Landing::Bytes);
-        assert_eq!(CopyEngine::Units.rendezvous(), Rendezvous::Cube);
-        assert_eq!(CopyEngine::AsyncCopy.rendezvous(), Rendezvous::Barrier);
     }
 
     /// A routine refused here never launches a kernel the device cannot run: an engine counts only

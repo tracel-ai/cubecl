@@ -1,8 +1,18 @@
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::ir::Scope;
 use cubecl::prelude::{barrier::Barrier, *};
 use cubecl_std::tensor::{ViewOperations, ViewOperationsExpand, layout::CoordsDyn};
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::partition::base::Partitioning;
+use crate::space::step::Step;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::procedural::base::Recipe;
+use crate::tile::kind::procedural::normalization::{DivGuard, Normalization, TapSupport};
+use crate::tile::placement::Placement;
 
 use super::constant::Constant;
 use super::{ErasedRecipe, FactorReads, Identity, RecipeCoords, Separable, SeparableExpand};
@@ -445,10 +455,13 @@ fn position_in(space: &Space, dimension: Dimension) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::tile::kind::procedural::normalization::{DivGuard, TapSupport};
     use cubecl::ir::ExpandValue;
 
     use crate::tile::kind::procedural::constant::{Constant, ConstantExpand};
-    use crate::*;
 
     use crate::test_scope::test_scope;
 

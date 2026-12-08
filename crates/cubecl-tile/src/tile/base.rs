@@ -1,22 +1,54 @@
 //! The [`Tile`]: one operand's backing store plus the comptime [`Space`] it projects.
 
+use crate::tile::kind::memory::base::Guard;
 use cubecl::{prelude::*, unexpanded};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use cubecl::zspace::SmallVec;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::projection::walk_units::WalkUnits;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
 use crate::ops::matmul::base as matmul;
 use crate::ops::matmul::instruction::FragmentSource;
+use crate::ops::matmul::instruction::Instruction;
 use crate::ops::matmul::leaf::cmma;
+use crate::ops::matmul::leaf::cmma::FragmentRead;
 use crate::ops::matmul::leaf::mma;
+use crate::ops::matmul::leaf::scale::Side;
+use crate::ops::matmul::mma_io::KeyOrder;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::ops::product;
 use crate::ops::reduce::base as reduce;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::level::Level;
+use crate::space::region::{Region, RegionExpand};
+use crate::space::step::Step;
+use crate::space::walk::base::Walk;
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::base as pipeline;
+use crate::stage::pipeline::base::FetchedFill;
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
+use crate::stage::pipeline::pipelining::FragmentLoads;
+use crate::stage::rendezvous::base::Meeting;
+use crate::stage::staged::StageElement;
 use crate::stage::transport::quantize;
 use crate::stage::transport::scaled;
+use crate::tile::accumulator::accumulate_view::InitFrom;
 use crate::tile::accumulator::base as accumulator;
+use crate::tile::accumulator::base::Scratch;
 use crate::tile::accumulator::planes_output;
 use crate::tile::accumulator::planes_output::PlanesOutput;
 use crate::tile::accumulator::smem_accumulation;
@@ -28,22 +60,37 @@ use crate::tile::accumulator::smem_slots::SmemSlotsAccumulation;
 use crate::tile::allocation;
 use crate::tile::cells;
 use crate::tile::copy;
+use crate::tile::destination::served::ServedDestination;
 use crate::tile::factor;
+use crate::tile::factor::{Factor, FactorExpand, FactorReader};
 use crate::tile::index;
+use crate::tile::index::IndexTable;
 use crate::tile::init;
+use crate::tile::kind::base::{TileKind, TileKindExpand};
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
 use crate::tile::kind::memory::view::decoded;
 use crate::tile::kind::memory::view::decoded::Decoded;
 use crate::tile::kind::memory::view::flat;
+use crate::tile::kind::memory::view::flat::{FlatView, FlatViewMut};
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 use crate::tile::kind::memory::view::matrix;
+use crate::tile::kind::memory::view::matrix::MatrixView;
 use crate::tile::kind::memory::view::projected;
+use crate::tile::kind::memory::view::projected::Gathered;
+use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData, MmaFragmentSpec};
+use crate::tile::kind::procedural::kind::Procedural;
 use crate::tile::kind::procedural::memory_values;
 use crate::tile::kind::procedural::memory_values::MemoryValues;
+use crate::tile::kind::procedural::normalization::Normalization;
 use crate::tile::navigation;
+use crate::tile::placement::Placement;
 use crate::tile::queries;
 use crate::tile::scales;
 use crate::tile::slices;
-use crate::*;
+use crate::tile::slices::DimensionSlices;
 use cubecl::cmma::{Matrix, MatrixIdent};
 use cubecl::quant::scheme::QuantValue;
 use cubecl_std::tensor::{View, ViewMut};
@@ -552,7 +599,7 @@ impl Tile {
     /// query beside the keys it walks.
     ///
     /// A stage whose fill decodes its operand holds the values at `decoded`, or at `f32` where
-    /// `None`, as [`Stages::smem`] does. An operand staged as it lies keeps its own element.
+    /// `None`, as [`Stages::smem`](crate::Stages::smem) does. An operand staged as it lies keeps its own element.
     pub fn stage_for(
         &self,
         walk: &Walk,
@@ -564,7 +611,7 @@ impl Tile {
 
     /// A fresh shared-memory tile over `dimensions` of one region of `walk`, laid out as `storage`
     /// and served one value a line: placed where the walk's regions sit, and owned as the walk's
-    /// stages are, one for the cube or a copy for each plane ([`Stages`]).
+    /// stages are, one for the cube or a copy for each plane ([`Stages`](crate::Stages)).
     ///
     /// What a kernel holds between two steps of its walk that no operand is: an attention's
     /// scores between its two contractions. Placed in the partitioning, it opens an accumulator
@@ -585,7 +632,8 @@ impl Tile {
         #[comptime] storage: StageStorage,
         #[comptime] vector_size: usize,
     ) -> Tile {
-        let owner = walk.stage_owner();
+        let walk_scope = walk.walk_scope();
+        let owner = comptime!(StageOwner::of_walk(walk_scope));
         let place = comptime!(Placement::new(
             walk.level().child(&walk.space()).subspace(&dimensions),
             walk.depth(),
@@ -1767,11 +1815,6 @@ impl TileExpand {
         scales::is_one(self)
     }
 
-    /// The dimension an index placed a run of this tile along, where it holds one.
-    pub(crate) fn run_dimension(&self) -> Option<Dimension> {
-        index::run_dimension(self)
-    }
-
     /// The keys of a table this tile has yet to read; none where it has none, or has read it.
     pub(crate) fn pending_keys(&self) -> Vec<Dimension> {
         index::pending_keys(self)
@@ -1830,9 +1873,14 @@ impl Iterable for &TileExpand {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::operand::packing::Packing;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::stage::base::StageStorage;
     use cubecl::ir::Scope;
 
-    use crate::*;
+    use crate::operand::packing::Field;
 
     const ROW: Dimension = Dimension(0);
     const COL: Dimension = Dimension(1);

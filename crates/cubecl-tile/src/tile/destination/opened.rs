@@ -2,7 +2,8 @@
 
 use cubecl::prelude::*;
 
-use crate::{Region, Tile, TileExpand};
+use crate::space::region::Region;
+use crate::tile::base::{Tile, TileExpand};
 
 /// A [`ServedDestination`](super::ServedDestination) opened for one owner region, from its first
 /// output tile to its last.

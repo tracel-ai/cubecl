@@ -9,8 +9,3 @@ pub(crate) mod projected;
 pub(crate) mod windowed;
 
 pub(crate) use flat::*;
-pub(crate) use masked::*;
-pub(crate) use masked_mut::*;
-pub(crate) use matrix::*;
-pub(crate) use projected::*;
-pub(crate) use windowed::*;
