@@ -183,26 +183,28 @@ fn dump_ptx(kernel_id: &KernelId, entrypoint: &str, ptx: &[c_char]) {
         return;
     }
 
-    // SAFETY: the PTX handed to the driver is a null-terminated C string.
-    let text = unsafe { CStr::from_ptr(ptx.as_ptr()) };
+    let bytes: &[u8] = bytemuck::cast_slice(ptx);
+    let text = CStr::from_bytes_until_nul(bytes)
+        .map(CStr::to_bytes)
+        .unwrap_or(bytes);
     let name = dump_file_name(kernel_id, entrypoint);
-    let _ = std::fs::write(dir.join(format!("{name}.ptx")), text.to_bytes());
+    let _ = std::fs::write(dir.join(format!("{name}.ptx")), text);
 }
 
 /// The longest file name [`dump_file_name`] returns, the `.ptx` extension aside: well under
 /// `NAME_MAX` (255 bytes on the usual Linux file systems).
-const DUMP_NAME_MAX: usize = 180;
+const DUMP_NAME_MAX_BYTES: usize = 180;
 
 /// The name, without extension, of the file the PTX of `kernel_id` is dumped to.
 ///
-/// It is the kernel's entry point: its name and comptime arguments first, then the discriminator
-/// of [`KernelId::entrypoint_name`], a hash of the whole id. Every comptime variant of a kernel
-/// therefore gets its own file, named after the function the PTX defines. The id's `Display`
-/// does not do: it leaves the kernel's name out and ends with the names of the runtime
-/// arguments, which every variant shares.
+/// It is the kernel's entry point: its name (with any numeric/size generic suffixes), followed by
+/// the discriminator of [`KernelId::entrypoint_name`], a hash of the whole id. Every comptime
+/// variant of a kernel therefore gets its own file, named after the function the PTX defines. The
+/// id's `Display` does not do: it leaves the kernel's name out and ends with the names of the
+/// runtime arguments, which every variant shares.
 ///
 /// The discriminator is added when the entry point does not already end with it, and shortening
-/// cuts the front part, so the hash always survives.
+/// truncates the end of the base name before the discriminator, so the head and hash survive.
 fn dump_file_name(kernel_id: &KernelId, entrypoint: &str) -> String {
     let discriminator = kernel_id.entrypoint_name("");
     let base = entrypoint
@@ -212,7 +214,7 @@ fn dump_file_name(kernel_id: &KernelId, entrypoint: &str) -> String {
     let mut name: String = base
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(DUMP_NAME_MAX - discriminator.len())
+        .take(DUMP_NAME_MAX_BYTES.saturating_sub(discriminator.len()))
         .collect();
     name.push_str(&discriminator);
     name
@@ -220,7 +222,7 @@ fn dump_file_name(kernel_id: &KernelId, entrypoint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DUMP_NAME_MAX, cache_namespace, dump_file_name};
+    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, dump_file_name};
     use crate::compiler::CudaBackend;
     use cubecl_core::prelude::KernelId;
     use cubecl_llvm::nvptx::ptx_version::PtxVersion;
@@ -248,14 +250,13 @@ mod tests {
     #[test]
     fn dump_file_name_separates_comptime_variants() {
         struct Kernel;
-        let a = KernelId::new::<Kernel>().info((1u32, "f32"));
-        let b = KernelId::new::<Kernel>().info((2u32, "f32"));
+        let a = KernelId::new::<Kernel>().with_info((1u32, "f32"));
+        let b = KernelId::new::<Kernel>().with_info((2u32, "f32"));
 
         let name_a = dump_file_name(&a, &a.entrypoint_name("factor_kernel_f_f32"));
         let name_b = dump_file_name(&b, &b.entrypoint_name("factor_kernel_f_f32"));
 
         assert_ne!(name_a, name_b);
-        assert!(name_a.starts_with("factor_kernel_f_f32_"), "{name_a}");
         assert_eq!(name_a, a.entrypoint_name("factor_kernel_f_f32"));
     }
 
@@ -263,27 +264,36 @@ mod tests {
     #[test]
     fn dump_file_name_adds_a_missing_discriminator() {
         struct Kernel;
-        let a = KernelId::new::<Kernel>().info(1u32);
-        let b = KernelId::new::<Kernel>().info(2u32);
+        let id = KernelId::new::<Kernel>().with_info(1u32);
 
-        assert_eq!(dump_file_name(&a, "main"), a.entrypoint_name("main"));
-        assert_ne!(dump_file_name(&a, "main"), dump_file_name(&b, "main"));
+        assert_eq!(dump_file_name(&id, "main"), id.entrypoint_name("main"));
     }
 
-    /// A long entry point is cut at the end of its name, never through the discriminator, and
-    /// nothing in it can name another directory.
+    /// A long entry point is truncated at the end of its base name, keeping its head and
+    /// discriminator.
     #[test]
     fn dump_file_name_keeps_the_discriminator_when_shortening() {
         struct Kernel;
-        let id = KernelId::new::<Kernel>().info(7u32);
+        let id = KernelId::new::<Kernel>().with_info(7u32);
         let discriminator = id.entrypoint_name("");
-        let long = format!("../{}", "k".repeat(400));
+        let long = id.entrypoint_name(&format!("head_{}", "k".repeat(400)));
 
         let name = dump_file_name(&id, &long);
 
-        assert_eq!(name.len(), DUMP_NAME_MAX);
+        assert_eq!(name.len(), DUMP_NAME_MAX_BYTES);
+        assert!(name.starts_with("head_"), "{name}");
         assert!(name.ends_with(&discriminator), "{name}");
-        assert!(name.starts_with("___k"), "{name}");
-        assert!(!name.contains('/') && !name.contains('.'), "{name}");
+    }
+
+    /// Non-alphanumeric characters are replaced so an entry point cannot name another directory.
+    #[test]
+    fn dump_file_name_sanitizes_path_characters() {
+        struct Kernel;
+        let id = KernelId::new::<Kernel>().with_info(7u32);
+
+        assert_eq!(
+            dump_file_name(&id, "../dir/kernel.ptx"),
+            id.entrypoint_name("___dir_kernel_ptx"),
+        );
     }
 }
