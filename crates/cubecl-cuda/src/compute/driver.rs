@@ -73,7 +73,11 @@ impl Driver for Cuda {
         resource: <PinnedMemoryStorage as StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let provider = Box::new(PinnedMemoryProvider::init(binding, resource));
+        let provider = Box::new(PinnedMemoryProvider::init_owned(
+            binding,
+            resource.memory,
+            resource.context,
+        ));
         // SAFETY: the caller guarantees `binding` names initialized memory of
         // at least `size` bytes, within the resource, and the provider never
         // hands it over.

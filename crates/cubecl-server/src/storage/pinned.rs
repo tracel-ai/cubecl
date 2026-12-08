@@ -7,6 +7,8 @@
 //! whichever driver page-locked it.
 
 use crate::memory_management::ManagedMemoryBinding;
+use alloc::sync::Arc;
+use core::any::Any;
 use cubecl_common::bytes::{
     AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider,
 };
@@ -40,6 +42,9 @@ pub struct PinnedMemoryProvider {
     resource: PinnedMemoryResource,
     /// The memory binding, kept alive until deallocation.
     _binding: ManagedMemoryBinding,
+    /// What the memory is allocated in, kept alive for the same reason, when the pool behind
+    /// the binding may go first.
+    _owner: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl PinnedMemoryProvider {
@@ -49,6 +54,21 @@ impl PinnedMemoryProvider {
         Self {
             _binding: binding,
             resource,
+            _owner: None,
+        }
+    }
+
+    /// As [`init`](Self::init), keeping `owner` alive as long as the bytes: the memory stays
+    /// readable once the server that allocated it is gone.
+    pub fn init_owned(
+        binding: ManagedMemoryBinding,
+        resource: PinnedMemoryResource,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        Self {
+            _binding: binding,
+            resource,
+            _owner: Some(owner),
         }
     }
 }
