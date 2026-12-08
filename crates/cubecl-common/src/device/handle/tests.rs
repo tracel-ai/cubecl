@@ -66,6 +66,22 @@ fn test_recursive_execution_different_state() {
     });
 }
 
+#[test]
+fn test_a_service_failing_to_start_leaves_the_other_services_of_its_device_serving() {
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+    let device_id = context.device_id();
+
+    let started = std::panic::catch_unwind(move || {
+        DeviceHandle::<FailingToStart>::new(device_id).submit_blocking(|_state| {})
+    });
+
+    assert!(started.is_err());
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+}
+
 #[derive(Debug, Clone, Default, new)]
 /// Type is only to create different type ids. Device ids come from the test fixture,
 /// so this only exists to keep the [`Device`] implementation below compiling.
@@ -96,6 +112,18 @@ impl<const TYPE: u8> Device for TestDevice<TYPE> {
 impl<const T: usize> DeviceService for TestDeviceState<T> {
     fn init(_device_id: DeviceId) -> Self {
         TestDeviceState { counter: 0 }
+    }
+
+    fn utilities(&self) -> ServerUtilitiesHandle {
+        Arc::new(())
+    }
+}
+
+pub struct FailingToStart;
+
+impl DeviceService for FailingToStart {
+    fn init(_device_id: DeviceId) -> Self {
+        panic!("the device this service starts on is unavailable");
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
