@@ -788,6 +788,7 @@ mod tests {
         let patience = Patience {
             min_measured_count: 10,
             max_miss_count: 5,
+            wait_for_priority_drop: false,
         };
         let ordered = TuneGroup::<FakeAutotuneKey>::ordered(
             "ordered",
