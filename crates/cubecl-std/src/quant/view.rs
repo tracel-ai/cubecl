@@ -178,7 +178,11 @@ impl<'a, Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size, C: Coordinates + 
             self.known_scale,
             &self.table,
             self.scheme,
-            &mut |scope| read_scale.take().expect("the scale is read once")(scope),
+            &mut |scope| {
+                read_scale
+                    .take()
+                    .expect("the scale should be read at most once")(scope)
+            },
         )
     }
 
@@ -187,6 +191,8 @@ impl<'a, Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size, C: Coordinates + 
     }
 }
 
+/// The body of `dequant`, free so that it does not expand again for every coordinate type and
+/// every `read_scale` closure. Calls `read_scale` at most once.
 fn dequant_value<Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size>(
     scope: &Scope,
     value: NativeExpand<Vector<Q, NQ>>,
@@ -218,7 +224,7 @@ fn dequant_value<Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size>(
         KnownScaleExpand::Global(global_scale) => {
             assert!(
                 scheme.levels().count() > 1,
-                "an global scale rides in a register, but {:?} has no per-tensor level over its blocks it could hold",
+                "a global scale rides in a register, but {:?} has no per-tensor level over its blocks it could hold",
                 scheme,
             );
             check_global_levels(&scheme);
