@@ -279,6 +279,51 @@ enum ServiceSlot {
     Closed,
 }
 
+/// Why a service did not start on its runner, answered to the call that asked for it.
+enum StartFailure {
+    /// Refused before the service was built, for the reason given.
+    Refused(&'static str),
+    /// Building the service panicked. The payload travels to the caller, whose thread drops it,
+    /// as it does the panic of any call it waits on.
+    Panicked(CallError),
+}
+
+impl StartFailure {
+    fn into_creation_error<S>(self) -> ServiceCreationError {
+        match self {
+            Self::Refused(reason) => ServiceCreationError::new(reason.into()),
+            Self::Panicked(error) => ServiceCreationError::new(std::format!(
+                "the initialization of the device service {} panicked: {}",
+                core::any::type_name::<S>(),
+                error.message().unwrap_or("a payload that is not a string")
+            )),
+        }
+    }
+}
+
+/// Starts `S` on this runner, from `service` or else from `S::init`, and keeps it in `services`.
+///
+/// A panic while building it is caught here and answered to the call that asked for it. Left to
+/// unwind into the runner, it would be held as the panic of a task nobody waits on, and answered
+/// to the next call of whichever other service this runner serves.
+fn start_service<S: DeviceService>(
+    services: &mut HashMap<TypeId, ServiceSlot>,
+    device_id: DeviceId,
+    service: Option<S>,
+) -> Result<ServerUtilitiesHandle, StartFailure> {
+    let (service, utilities) = catch_unwind(AssertUnwindSafe(|| {
+        let service = service.unwrap_or_else(|| S::init(device_id));
+        let utilities = service.utilities();
+        (service, utilities)
+    }))
+    .map_err(|payload| StartFailure::Panicked(CallError::from_panic(payload)))?;
+    services.insert(
+        TypeId::of::<S>(),
+        ServiceSlot::Open(RefCell::new(Box::new(service))),
+    );
+    Ok(utilities)
+}
+
 /// Internal runner logic to manage background thread spawning.
 struct DeviceRunner {}
 
@@ -436,9 +481,11 @@ impl ChannelDeviceState {
                 };
 
                 let started = match map.get(&type_id) {
-                    Some(ServiceSlot::Closed) => Err("the service was closed"),
+                    Some(ServiceSlot::Closed) => {
+                        Err(StartFailure::Refused("the service was closed"))
+                    }
                     Some(ServiceSlot::Open(_)) if service.is_some() => {
-                        Err("Service already initialized.")
+                        Err(StartFailure::Refused("Service already initialized."))
                     }
                     Some(ServiceSlot::Open(state)) => Ok(state
                         .borrow()
@@ -446,13 +493,10 @@ impl ChannelDeviceState {
                         .expect("State type mismatch in the device registry")
                         .utilities()),
                     // Refused before `S::init`, which would reach a runtime being torn down.
-                    None if exit::is_exiting() => Err("the process is exiting"),
-                    None => {
-                        let service = service.unwrap_or_else(|| S::init(device_id));
-                        let utilities = service.utilities();
-                        map.insert(type_id, ServiceSlot::Open(RefCell::new(Box::new(service))));
-                        Ok(utilities)
+                    None if exit::is_exiting() => {
+                        Err(StartFailure::Refused("the process is exiting"))
                     }
+                    None => start_service(&mut map, device_id, service),
                 };
                 callback
                     .send(started.map(|utilities| ChannelService { type_id, utilities }))
@@ -481,10 +525,7 @@ impl ChannelDeviceState {
             ))
         })?;
 
-        let service = match service {
-            Ok(service) => service,
-            Err(reason) => return Err(ServiceCreationError::new(reason.into())),
-        };
+        let service = service.map_err(|failure| failure.into_creation_error::<S>())?;
 
         let channel = Self {
             client: device_client,
