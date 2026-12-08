@@ -87,6 +87,24 @@ pub enum LaneOrder {
     RowsFirst,
 }
 
+impl LaneOrder {
+    /// The row of `A` (first held row) or column of `B` that unit `u` holds.
+    fn row_of(self, u: usize, units_per_row: usize, rows_spanned: usize) -> usize {
+        match self {
+            LaneOrder::PartsFirst => (u / units_per_row) % rows_spanned,
+            LaneOrder::RowsFirst => u % rows_spanned,
+        }
+    }
+
+    /// Which part of `k` unit `u` holds along its row.
+    fn part_of(self, u: usize, units_per_row: usize, rows_spanned: usize) -> usize {
+        match self {
+            LaneOrder::PartsFirst => u % units_per_row,
+            LaneOrder::RowsFirst => (u / rows_spanned) % units_per_row,
+        }
+    }
+}
+
 impl LaneMap {
     /// Units of the plane a lane map lays out: the plane a kernel reading lane runs is launched
     /// at, which a host sizing one reads rather than stating its own.
@@ -178,20 +196,14 @@ fn lane_map_for_shape(
         .into_iter()
         .find(|&candidate| {
             (0..lanes).all(|u| {
-                let expected_col = match candidate {
-                    LaneOrder::PartsFirst => (u / units_per_row) % rows_spanned,
-                    LaneOrder::RowsFirst => u % rows_spanned,
-                };
+                let expected_col = candidate.row_of(u, units_per_row, rows_spanned);
                 (0..b_cells).all(|nth| pos_b.of_nth(u, nth).1 == expected_col)
             })
         })?;
     let mut b_covered = vec![0usize; k * n];
     let mut part_k: Vec<Option<Vec<usize>>> = vec![None; units_per_row];
     for u in 0..lanes {
-        let part = match order {
-            LaneOrder::PartsFirst => u % units_per_row,
-            LaneOrder::RowsFirst => (u / rows_spanned) % units_per_row,
-        };
+        let part = order.part_of(u, units_per_row, rows_spanned);
         let mut ks = Vec::with_capacity(b_cells);
         for nth in 0..b_cells {
             let (k_idx, col) = pos_b.of_nth(u, nth);
@@ -212,15 +224,15 @@ fn lane_map_for_shape(
     }
     let part_k: Vec<Vec<usize>> = part_k.into_iter().collect::<Option<_>>()?;
     let a_vec = mma.vector_size(MatrixIdent::A, shape, elem);
-    if a_vec == 0 || !a_cells.is_multiple_of(a_vec) {
+    let b_vec = mma.vector_size(MatrixIdent::B, shape, elem);
+    if a_vec == 0 || b_vec == 0 || !b_cells.is_multiple_of(a_vec) || !b_cells.is_multiple_of(b_vec)
+    {
         return None;
     }
     let mut a_covered = vec![0usize; m * k];
     for u in 0..lanes {
-        let (row0, part) = match order {
-            LaneOrder::PartsFirst => ((u / units_per_row) % rows_spanned, u % units_per_row),
-            LaneOrder::RowsFirst => (u % rows_spanned, (u / rows_spanned) % units_per_row),
-        };
+        let row0 = order.row_of(u, units_per_row, rows_spanned);
+        let part = order.part_of(u, units_per_row, rows_spanned);
         for nth in 0..a_cells {
             let vec_idx = nth / a_vec;
             let in_vec = nth % a_vec;
@@ -928,8 +940,7 @@ mod tests {
         assert_eq!(run(rdna4, MatrixIdent::A, 16).covered_rows(), 16);
     }
 
-    /// Targets derive their lane maps purely from stated element positions; targets with unstated
-    /// or non-matching layouts are refused.
+    /// Supported 32-lane targets derive their lane maps purely from stated element positions.
     #[test]
     fn targets_derive_their_lane_maps_from_stated_positions() {
         assert_eq!(
@@ -968,8 +979,15 @@ mod tests {
                 own_order_is_run: true,
             }
         );
-        // Unstated, Simdgroup, and 64-lane CDNA layouts are refused rather than misclassified.
+    }
+
+    #[test]
+    fn unstated_positions_derive_no_lane_map() {
         assert!(LaneMap::try_from(&TargetProperties::default()).is_err());
+    }
+
+    #[test]
+    fn simdgroup_layout_derives_no_lane_map() {
         assert!(
             LaneMap::try_from(&TargetProperties {
                 mma: MmaProperties {
@@ -979,12 +997,44 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn non_32_lane_target_derives_no_lane_map() {
         assert!(
             LaneMap::try_from(&TargetProperties {
                 mma: AmdMatrixCore::Mfma(AmdMfma::Cdna3).mma_properties(),
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn mismatched_register_properties_derive_no_lane_map() {
+        let base = MmaProperties {
+            lanes: MmaLanes::MmaSync,
+            ..Default::default()
+        };
+        for invalid in [
+            MmaProperties {
+                register_size_bits: 64,
+                ..base.clone()
+            },
+            MmaProperties {
+                register_layout_a: MatrixLayout::ColMajor,
+                ..base.clone()
+            },
+            MmaProperties {
+                register_layout_b: MatrixLayout::RowMajor,
+                ..base.clone()
+            },
+            MmaProperties {
+                register_copy_count_b: 2,
+                ..base
+            },
+        ] {
+            assert!(LaneMap::try_from(&TargetProperties { mma: invalid }).is_err());
+        }
     }
 
     /// A unit of `m16n8k16` holds quad `u % 4` of `k` along row `u / 4`.

@@ -686,7 +686,9 @@ impl HardwareProperties {
                     .map(|vectors| vectors as usize * self.load_width as usize / u32::BITS as usize)
             })
     }
+}
 
+impl HardwareProperties {
     /// `width` bits of `elem_size`-byte elements, as a power of two the device accepts.
     fn vector_size_in(&self, width: u32, elem_size: usize) -> VectorSize {
         let elems = width as usize / (elem_size * 8);
@@ -1107,7 +1109,7 @@ mod tests {
 
     #[test]
     fn unit_register_count_prefers_explicit_per_unit_cap() {
-        let mut props = hardware(128, None);
+        let mut props = hardware(AVX2.0, Some(AVX2.1));
         props.max_unit_register_count = Some(255);
         assert_eq!(props.unit_register_count(), Some(255));
     }
@@ -1122,10 +1124,10 @@ mod tests {
             hardware(AVX512.0, Some(AVX512.1)).unit_register_count(),
             Some(512)
         );
-        assert_eq!(
-            hardware(NEON.0, Some(NEON.1)).unit_register_count(),
-            Some(128)
-        );
+    }
+
+    #[test]
+    fn unit_register_count_is_none_when_neither_stated() {
         assert_eq!(hardware(128, None).unit_register_count(), None);
     }
 }

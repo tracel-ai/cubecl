@@ -1600,6 +1600,12 @@ impl Tile {
         scales::placed(self)
     }
 
+    /// Whether float codes in this tile are served placed (un-lifted), their lift carried by the
+    /// reader's factor ([`placed`](Self::placed)).
+    pub(crate) fn is_placed(&self) -> comptime_type!(bool) {
+        scales::is_placed(self)
+    }
+
     /// This tile's values read as `packing` says, the same memory: what a stage of
     /// [words](Packing::Words) holds, which its shared memory, filled with the words as they
     /// lie, would otherwise call plain.

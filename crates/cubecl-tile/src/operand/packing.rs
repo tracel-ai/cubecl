@@ -384,7 +384,7 @@ impl Packing {
     }
 
     /// The field of packed values; `None` for unpacked ones.
-    pub(crate) fn field(self) -> Option<Field> {
+    pub fn field(self) -> Option<Field> {
         match self {
             Packing::Packed { field } => Some(field),
             Packing::Plain | Packing::Words { .. } => None,

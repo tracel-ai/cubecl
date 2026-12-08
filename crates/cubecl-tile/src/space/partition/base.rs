@@ -169,6 +169,14 @@ impl Partitioning {
 
     /// The cube grid these levels distribute to on a device whose hardware caps the grid at
     /// `hardware.max_cube_count`.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every extent counted by a cube or launch-spanning level is static.
+    ///
+    /// # Panics
+    ///
+    /// Where a counted extent breaks that Assumption.
     pub fn cube_count_for(&self, hardware: &cubecl::ir::HardwareProperties) -> CubeCount {
         self.as_stated().cube_count_for(hardware.max_cube_count)
     }

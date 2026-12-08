@@ -54,6 +54,26 @@ impl FieldDecode {
     }
 }
 
+/// How an operand's storage packing reads back on a device ([`DecodeFacts::decode_packing`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PackingDecode {
+    /// Served as stored: plain values or whole words.
+    AsStored,
+    /// Packed into words of `field` decoded via `decode`.
+    Packed { field: Field, decode: FieldDecode },
+}
+
+impl PackingDecode {
+    /// What a value read this way is short of: [`FieldDecode::lift`] for packed values, `1.0` for
+    /// values served as stored.
+    pub fn lift(self) -> f64 {
+        match self {
+            PackingDecode::AsStored => 1.0,
+            PackingDecode::Packed { decode, .. } => decode.lift(),
+        }
+    }
+}
+
 /// How the device supports converting a small float format.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum ConversionSupport {
@@ -71,12 +91,12 @@ impl ConversionSupport {
     fn of_features(features: &Features, kind: FloatKind) -> Self {
         let elem = ElemType::Float(kind);
         if features.conversion_is_emulated(elem) {
-            Self::Emulated
-        } else if features.type_usage(elem).contains(TypeUsage::Conversion) {
-            Self::Native
-        } else {
-            Self::None
+            return Self::Emulated;
         }
+        if features.type_usage(elem).contains(TypeUsage::Conversion) {
+            return Self::Native;
+        }
+        Self::None
     }
 }
 
@@ -104,12 +124,12 @@ pub enum DecodeSite {
 }
 
 impl DecodeSite {
-    /// Whether values landing here under a `narrow` split read float codes placed (un-lifted) so
-    /// their factor carries the lift.
-    fn is_placed(self, narrow: bool) -> bool {
+    /// Whether values landing here under `split` read float codes placed (un-lifted) so their
+    /// factor carries the lift.
+    fn is_placed_under(self, split: ScaleSplit) -> bool {
         match self {
             DecodeSite::Stage => true,
-            DecodeSite::Fragment => narrow,
+            DecodeSite::Fragment => split.is_narrow(),
             DecodeSite::Registers => false,
             DecodeSite::Accumulator { placed } => placed,
         }
@@ -237,27 +257,46 @@ impl DecodeFacts {
         }
     }
 
+    /// How `packing` reads back on this device, un-lifted (`placed = true`) when a reader's factor
+    /// carries the decode's lift.
+    pub fn decode_packing(self, packing: Packing, placed: bool) -> PackingDecode {
+        match packing {
+            Packing::Plain | Packing::Words { .. } => PackingDecode::AsStored,
+            Packing::Packed { field } => PackingDecode::Packed {
+                field,
+                decode: self.decode(field, placed),
+            },
+        }
+    }
+
     /// What values stored as `packing` and read with `placed` are short of on this device.
     pub fn packing_lift(self, packing: Packing, placed: bool) -> f64 {
-        packing
-            .field()
-            .map_or(1.0, |field| self.decode(field, placed).lift())
+        self.decode_packing(packing, placed).lift()
     }
 }
 
 /// [`DecodeFacts::of_scope`] read off the device the kernel expands for.
 #[cube]
-pub(crate) fn decode_facts() -> comptime_type!(DecodeFacts) {
+pub fn decode_facts() -> comptime_type!(DecodeFacts) {
     intrinsic!(|scope| DecodeFacts::of_scope(scope))
 }
 
 /// [`DecodeFacts::decode`] read off the device the kernel expands for.
 #[cube]
-pub(crate) fn field_decode(
+pub fn field_decode(
     #[comptime] field: Field,
     #[comptime] placed: bool,
 ) -> comptime_type!(FieldDecode) {
     intrinsic!(|scope| DecodeFacts::of_scope(scope).decode(field, placed))
+}
+
+/// [`DecodeFacts::decode_packing`] read off the device the kernel expands for.
+#[cube]
+pub fn packing_decode(
+    #[comptime] packing: Packing,
+    #[comptime] placed: bool,
+) -> comptime_type!(PackingDecode) {
+    intrinsic!(|scope| DecodeFacts::of_scope(scope).decode_packing(packing, placed))
 }
 
 /// What a sum takes of one operand's scales, or of several together: levels outside the
@@ -344,8 +383,8 @@ impl ScaleSplit {
 
     /// What a value read under `decode` is multiplied by besides its scale: the lift it is short
     /// of, but for the part of it the sum takes.
-    pub fn decode_lift(self, decode: Option<FieldDecode>) -> f32 {
-        (decode.map_or(1.0, FieldDecode::lift) * 2f64.powi(-self.sum.lift_log2)) as f32
+    pub fn decode_lift(self, decode: PackingDecode) -> f32 {
+        (decode.lift() * 2f64.powi(-self.sum.lift_log2)) as f32
     }
 }
 
@@ -353,12 +392,9 @@ impl ScaleSplit {
 /// multiplies them by their scales, as the place they land and their [`ScaleSplit`] decide.
 #[derive(CubeType, Clone, Copy)]
 pub struct Decoder {
-    /// How the values are stored.
+    /// How the stored values read back on the device where they land.
     #[cube(comptime)]
-    packing: Packing,
-    /// How a packed field reads back on the device where it lands; `None` for unpacked values.
-    #[cube(comptime)]
-    decode: Option<FieldDecode>,
+    decode: PackingDecode,
     #[cube(comptime)]
     site: DecodeSite,
     #[cube(comptime)]
@@ -388,12 +424,7 @@ impl Decoder {
         if run.is_some() {
             consecutive_at::<F, I, WP, NF>(line, offset, comptime!(run == Some(true)))
         } else {
-            values_at_decoded::<F, I, WP, NF>(
-                line,
-                offset,
-                comptime!(self.packing),
-                comptime!(self.decode),
-            )
+            values_at_decoded::<F, I, WP, NF>(line, offset, comptime!(self.decode))
         }
     }
 
@@ -434,10 +465,13 @@ impl Decoder {
 
 /// Whether `values` values from `offset` on are whole words of placed `e2m1` codes, which byte
 /// permutes place in order: `Some(lifted)` where they are, `None` otherwise.
-fn e2m1_words_lifted(decode: Option<FieldDecode>, offset: usize, values: usize) -> Option<bool> {
+fn e2m1_words_lifted(decode: PackingDecode, offset: usize, values: usize) -> Option<bool> {
     let whole = offset.is_multiple_of(E2M1_PER_WORD) && values.is_multiple_of(E2M1_PER_WORD);
-    match decode? {
-        FieldDecode::Placed { lifted } => whole.then_some(lifted),
+    match decode {
+        PackingDecode::Packed {
+            decode: FieldDecode::Placed { lifted },
+            ..
+        } => whole.then_some(lifted),
         _ => None,
     }
 }
@@ -452,10 +486,9 @@ impl Decoder {
         split: ScaleSplit,
     ) -> DecoderExpand {
         let facts = DecodeFacts::of_scope(scope);
-        let placed = site.is_placed(split.is_narrow());
+        let placed = site.is_placed_under(split);
         DecoderExpand {
-            packing,
-            decode: packing.field().map(|field| facts.decode(field, placed)),
+            decode: facts.decode_packing(packing, placed),
             site,
             split,
             consecutive: facts.native_byte_permute,
@@ -553,7 +586,7 @@ mod tests {
         assert_eq!(
             native().decode(
                 Field::Quant(QuantValue::E2M1),
-                DecodeSite::Stage.is_placed(false)
+                DecodeSite::Stage.is_placed_under(ScaleSplit::default())
             ),
             FieldDecode::Placed { lifted: false }
         );
@@ -575,12 +608,13 @@ mod tests {
     fn a_fragment_reads_a_code_lifted_unless_narrow() {
         let fragment = DecodeSite::Fragment;
         let field = Field::Quant(QuantValue::E2M1);
+        let narrow = nvfp4_split(F16, Some(F32), native());
         assert_eq!(
-            native().decode(field, fragment.is_placed(false)),
+            native().decode(field, fragment.is_placed_under(ScaleSplit::default())),
             FieldDecode::Placed { lifted: true }
         );
         assert_eq!(
-            native().decode(field, fragment.is_placed(true)),
+            native().decode(field, fragment.is_placed_under(narrow)),
             FieldDecode::Placed { lifted: false }
         );
     }
@@ -590,75 +624,145 @@ mod tests {
         assert_eq!(
             native().decode(
                 Field::Quant(QuantValue::E2M1),
-                DecodeSite::Registers.is_placed(false)
+                DecodeSite::Registers.is_placed_under(ScaleSplit::default())
             ),
             FieldDecode::Placed { lifted: true }
         );
     }
 
     #[test]
-    fn device_conversion_support_decides_how_each_field_decodes() {
-        let emulated = DecodeFacts {
-            e2m1_conversion: ConversionSupport::Emulated,
-            e4m3_conversion: ConversionSupport::Emulated,
-            e5m2_conversion: ConversionSupport::Emulated,
-            ..DecodeFacts::default()
-        };
+    fn an_accumulator_reads_placed_only_when_marked_and_multiplies_in_element() {
+        let placed = DecodeSite::Accumulator { placed: true };
+        let lifted = DecodeSite::Accumulator { placed: false };
+        assert!(placed.is_placed_under(ScaleSplit::default()));
+        assert!(!lifted.is_placed_under(ScaleSplit::default()));
+        assert!(placed.multiplies_in_element());
+        assert!(lifted.multiplies_in_element());
+    }
+
+    #[test]
+    fn conversion_support_distinguishes_emulated_native_and_absent() {
+        let mut features = Features::default();
+        assert_eq!(
+            ConversionSupport::of_features(&features, FloatKind::E2M1x2),
+            ConversionSupport::None
+        );
+        features.types.elem.insert(
+            ElemType::Float(FloatKind::E2M1x2),
+            TypeUsage::Conversion.into(),
+        );
+        assert_eq!(
+            ConversionSupport::of_features(&features, FloatKind::E2M1x2),
+            ConversionSupport::Native
+        );
+        features
+            .types
+            .emulated_conversion
+            .insert(ElemType::Float(FloatKind::E2M1x2));
+        assert_eq!(
+            ConversionSupport::of_features(&features, FloatKind::E2M1x2),
+            ConversionSupport::Emulated
+        );
+    }
+
+    #[test]
+    fn e2m1_decodes_according_to_conversion_support() {
         let hardware = DecodeFacts {
             e2m1_conversion: ConversionSupport::Native,
-            e4m3_conversion: ConversionSupport::Native,
-            e5m2_conversion: ConversionSupport::Native,
             ..DecodeFacts::default()
         };
-        let none = DecodeFacts::default();
-
-        assert_eq!(
-            emulated.decode(Field::Quant(QuantValue::E2M1), false),
-            FieldDecode::Placed { lifted: true }
-        );
-        assert_eq!(
-            emulated.decode(Field::Quant(QuantValue::E2M1), true),
-            FieldDecode::Placed { lifted: false }
-        );
         assert_eq!(
             hardware.decode(Field::Quant(QuantValue::E2M1), true),
             FieldDecode::Converted
         );
         assert_eq!(
-            none.decode(Field::Quant(QuantValue::E2M1), true),
+            DecodeFacts::default().decode(Field::Quant(QuantValue::E2M1), true),
             FieldDecode::Reinterpreted
         );
+    }
+
+    #[test]
+    fn quant_fp8_decodes_placed_when_emulated_and_byte_otherwise() {
+        let emulated = DecodeFacts {
+            e4m3_conversion: ConversionSupport::Emulated,
+            ..DecodeFacts::default()
+        };
         assert_eq!(
             emulated.decode(Field::Quant(QuantValue::E4M3), true),
             FieldDecode::PlacedByte {
                 format: Fp8Format::E4M3,
-                lifted: false
+                lifted: false,
             }
         );
+        assert_eq!(
+            DecodeFacts::default().decode(Field::Quant(QuantValue::E4M3), true),
+            FieldDecode::Byte(Fp8Format::E4M3)
+        );
+    }
+
+    #[test]
+    fn fp8_scale_fields_convert_only_when_native() {
+        let hardware = DecodeFacts {
+            e4m3_conversion: ConversionSupport::Native,
+            ..DecodeFacts::default()
+        };
         assert_eq!(
             hardware.decode(Field::Fp8(Fp8Format::E4M3), false),
             FieldDecode::ConvertedByte(Fp8Format::E4M3)
         );
         assert_eq!(
-            none.decode(Field::Fp8(Fp8Format::E4M3), false),
+            DecodeFacts::default().decode(Field::Fp8(Fp8Format::E4M3), false),
             FieldDecode::Byte(Fp8Format::E4M3)
         );
         assert_eq!(
-            emulated.decode(Field::Quant(QuantValue::E2M1), true).lift(),
-            16384.0
+            hardware.decode(Field::Fp8(Fp8Format::UE8M0), false),
+            FieldDecode::Byte(Fp8Format::UE8M0)
+        );
+    }
+
+    #[test]
+    fn non_minifloat_fields_decode_independently_of_device_facts() {
+        let facts = DecodeFacts::default();
+        assert_eq!(
+            facts.decode(Field::Quant(QuantValue::Q4S), false),
+            FieldDecode::SignExtended
         );
         assert_eq!(
-            emulated.decode(Field::Quant(QuantValue::E4M3), true).lift(),
+            facts.decode(Field::Index { bits: 4 }, false),
+            FieldDecode::Unsigned
+        );
+        assert_eq!(
+            facts.decode(Field::Float(FloatKind::F32), false),
+            FieldDecode::Bits(FloatKind::F32)
+        );
+        assert_eq!(
+            facts.decode(Field::Quant(QuantValue::Index4), false),
+            FieldDecode::Unsigned
+        );
+    }
+
+    #[test]
+    fn placed_decodes_report_their_un_lifted_factor() {
+        assert_eq!(FieldDecode::Placed { lifted: false }.lift(), 16384.0);
+        assert_eq!(
+            FieldDecode::PlacedByte {
+                format: Fp8Format::E4M3,
+                lifted: false,
+            }
+            .lift(),
             256.0
         );
         assert_eq!(
-            emulated.decode(Field::Quant(QuantValue::E5M2), true).lift(),
+            FieldDecode::PlacedByte {
+                format: Fp8Format::E5M2,
+                lifted: false,
+            }
+            .lift(),
             1.0
         );
-        assert_eq!(
-            hardware.decode(Field::Quant(QuantValue::E2M1), true).lift(),
-            1.0
-        );
+        assert_eq!(FieldDecode::Converted.lift(), 1.0);
+        assert_eq!(native().packing_lift(Packing::Plain, true), 1.0);
+        assert_eq!(native().packing_lift(e2m1_packing(), true), 16384.0);
     }
 
     #[test]

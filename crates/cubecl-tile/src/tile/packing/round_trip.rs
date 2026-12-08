@@ -4,12 +4,10 @@
 extern crate cubecl as test_cubecl;
 
 use cubecl::prelude::*;
-use test_cubecl::e2m1x2;
 use test_cubecl::ir::features::TypeUsage;
-use test_cubecl::ir::{FloatKind, types::Fp8Format};
-use test_cubecl::post_processing::fp4::E2M1_F16_LIFT;
-use test_cubecl::post_processing::minifloat::fp8_f16_lift;
+use test_cubecl::ir::{ElemType, FloatKind, types::Fp8Format};
 use test_cubecl::quant::scheme::QuantValue;
+use test_cubecl::{e2m1x2, e4m3, e5m2};
 
 use super::decoder::FieldDecode;
 use super::view::{pack_line, unpack_line_as};
@@ -59,7 +57,7 @@ fn on_grid(field: Field) -> Vec<f32> {
         Field::Quant(QuantValue::Q2S) => vec![-2.0, -1.0, 0.0, 1.0],
         Field::Quant(QuantValue::E2M1) => e2m1,
         Field::Quant(QuantValue::E4M3) | Field::Fp8(Fp8Format::E4M3) => e4m3,
-        Field::Quant(QuantValue::E5M2) => {
+        Field::Quant(QuantValue::E5M2) | Field::Fp8(Fp8Format::E5M2) => {
             vec![
                 0.0,
                 57344.0,
@@ -97,23 +95,16 @@ fn on_grid(field: Field) -> Vec<f32> {
     }
 }
 
-/// What a value of `decode` reads back as: itself, or a lift short of it where it is read placed.
-fn lift(decode: FieldDecode) -> f32 {
-    match decode {
-        FieldDecode::Placed { lifted: false } => E2M1_F16_LIFT as f32,
-        FieldDecode::PlacedByte {
-            format,
-            lifted: false,
-        } => fp8_f16_lift(format) as f32,
-        _ => 1.0,
-    }
-}
-
 /// `unpack_line_as(pack_line(x)) == x` for every field and decode, two words of it.
 #[test]
 fn every_field_reads_back_what_it_packs() {
     let client = test_cubecl::test_device().client();
+    let features = client.features();
     let converts = e2m1x2::supported_uses(&client).contains(TypeUsage::Conversion);
+    let native_e4m3 = e4m3::supported_uses(&client).contains(TypeUsage::Conversion)
+        && !features.conversion_is_emulated(ElemType::Float(FloatKind::E4M3));
+    let native_e5m2 = e5m2::supported_uses(&client).contains(TypeUsage::Conversion)
+        && !features.conversion_is_emulated(ElemType::Float(FloatKind::E5M2));
     let mut cases = vec![
         (Field::Quant(QuantValue::Q8S), FieldDecode::SignExtended),
         (Field::Quant(QuantValue::Q4S), FieldDecode::SignExtended),
@@ -161,9 +152,28 @@ fn every_field_reads_back_what_it_packs() {
                 lifted,
             },
         ));
+        cases.push((
+            Field::Quant(QuantValue::E5M2),
+            FieldDecode::PlacedByte {
+                format: Fp8Format::E5M2,
+                lifted,
+            },
+        ));
     }
     if converts {
         cases.push((Field::Quant(QuantValue::E2M1), FieldDecode::Converted));
+    }
+    if native_e4m3 {
+        cases.push((
+            Field::Fp8(Fp8Format::E4M3),
+            FieldDecode::ConvertedByte(Fp8Format::E4M3),
+        ));
+    }
+    if native_e5m2 {
+        cases.push((
+            Field::Fp8(Fp8Format::E5M2),
+            FieldDecode::ConvertedByte(Fp8Format::E5M2),
+        ));
     }
     for (field, decode) in cases {
         let count = 2 * field.per_word();
@@ -185,7 +195,7 @@ fn every_field_reads_back_what_it_packs() {
         let got = f32::from_bytes(&got);
         for (i, (&want, &have)) in values.iter().zip(got).enumerate() {
             assert_eq!(
-                have * lift(decode),
+                have * decode.lift() as f32,
                 want,
                 "{field:?} ({decode:?}): value {i} reads back {have}, packed from {want}"
             );

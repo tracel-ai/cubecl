@@ -153,12 +153,18 @@ impl<'a> StatedPartitioning<'a> {
 
     /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
     /// order, on a device whose grid axes cap at `max_cube_count`.
-    ///
-    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
-    /// asked dimension by dimension would cut the space down through every level once per
-    /// dimension. A launch asks this once, as it is built, and keeps the answer for every operand
-    /// it binds.
+    #[cfg(test)]
     pub fn overhanging_for(&self, max_cube_count: (u32, u32, u32)) -> Vec<Dimension> {
+        self.overhanging_for_grid(max_cube_count, None)
+    }
+
+    /// [`overhanging_for`](Self::overhanging_for), using an explicitly stated 2D launch `grid`
+    /// for any launch-ordered level when `stated_grid` is `Some((x, y))`.
+    pub fn overhanging_for_grid(
+        &self,
+        max_cube_count: (u32, u32, u32),
+        stated_grid: Option<(usize, usize)>,
+    ) -> Vec<Dimension> {
         let dimensions: Vec<Dimension> = self.space.dimensions().collect();
         for &dimension in &dimensions {
             assert!(
@@ -169,7 +175,10 @@ impl<'a> StatedPartitioning<'a> {
         let mut overhanging = vec![false; dimensions.len()];
         for (level, space) in self.cuts() {
             for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
-                *hangs |= level.overhangs_within(&space, &space, dimension, max_cube_count);
+                *hangs |= match stated_grid {
+                    Some(grid) => level.overhangs_grid(&space, &space, dimension, grid),
+                    None => level.overhangs_within(&space, &space, dimension, max_cube_count),
+                };
             }
         }
         dimensions
@@ -188,7 +197,11 @@ impl<'a> StatedPartitioning<'a> {
         max_cube_count: (u32, u32, u32),
     ) -> CubeCount {
         let (x, y) = order.grid(&self.levels[0], self.space, max_cube_count);
-        CubeCount::Static(x as u32, y as u32, 1)
+        CubeCount::Static(
+            u32::try_from(x).unwrap_or(u32::MAX),
+            u32::try_from(y).unwrap_or(u32::MAX),
+            1,
+        )
     }
 
     /// Planes one cube holds where no plane or unit level spans the launch: the levels' plane

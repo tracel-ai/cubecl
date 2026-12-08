@@ -197,7 +197,7 @@ impl DeviceService for CudaServer {
             HardwareProperties {
                 load_width: 128,
                 vector_register_count: None,
-                max_unit_register_count: Some(if arch_version >= 35 { 255 } else { 63 }),
+                max_unit_register_count: Some(max_unit_register_count(arch_version)),
                 plane_size_min: warp_size,
                 plane_size_max: warp_size,
                 max_bindings: crate::device::CUDA_MAX_BINDINGS,
@@ -289,10 +289,7 @@ impl DeviceService for CudaServer {
             comp_opts.supports_features.grid_constants = true;
         }
 
-        if arch_version < 75 {
-            device_props.features.matmul.cmma_accumulator_cast =
-                CmmaAccumulatorCast::DistinctLayouts;
-        }
+        device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
         if arch_version >= 75 {
             device_props
                 .features
@@ -512,6 +509,18 @@ impl DeviceService for CudaServer {
 
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities() as ServerUtilitiesHandle
+    }
+}
+
+fn max_unit_register_count(arch_version: u32) -> u32 {
+    if arch_version >= 35 { 255 } else { 63 }
+}
+
+fn cmma_accumulator_cast(arch_version: u32) -> CmmaAccumulatorCast {
+    if arch_version < 75 {
+        CmmaAccumulatorCast::DistinctLayouts
+    } else {
+        CmmaAccumulatorCast::InPlace
     }
 }
 

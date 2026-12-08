@@ -114,12 +114,21 @@ impl Launcher {
     ) -> Result<Self, Decline> {
         // The kernel-form space may state no extents.
         let over_concrete = Partitioning::new(concrete.clone(), partitioning.levels().to_vec());
-        let (cube_count, cube_dim) = match grid {
+        let (cube_count, cube_dim, stated_grid) = match grid {
             Grid::Stated {
                 cube_count,
                 cube_dim,
-            } => (cube_count, cube_dim),
-            Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
+            } => {
+                let stated = match cube_count {
+                    CubeCount::Static(x, y, _) => Some((x as usize, y as usize)),
+                    CubeCount::Dynamic(_) => None,
+                };
+                (cube_count, cube_dim, stated)
+            }
+            Grid::FromLevels => {
+                let (cube_count, cube_dim) = grid_of_levels(client, &over_concrete)?;
+                (cube_count, cube_dim, None)
+            }
         };
         DeviceLimits {
             hardware: &client.properties().hardware,
@@ -134,7 +143,7 @@ impl Launcher {
             cube_dim,
             overhanging: over_concrete
                 .as_stated()
-                .overhanging_for(client.properties().hardware.max_cube_count)
+                .overhanging_for_grid(client.properties().hardware.max_cube_count, stated_grid)
                 .into(),
             leaf: Arc::new(over_concrete.leaf()),
         })

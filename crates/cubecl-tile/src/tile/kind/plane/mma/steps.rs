@@ -318,30 +318,41 @@ mod tests {
         assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(7), 24);
     }
 
-    /// Only a 16-bit `B` layout holding two adjacent pairs eight values apart matches the stepped
-    /// `e2m1` weight loader.
     #[test]
-    fn word_strided_pairs_distinguishes_b_layouts_by_positions() {
-        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+    fn mma_sync_b_holds_word_strided_pairs() {
         use cubecl::ir::{FloatKind, MmaLanes, MmaProperties};
         let f16 = ElemType::Float(FloatKind::F16);
         let m16n8k16 = MmaShape { m: 16, n: 8, k: 16 };
-        let m16n16k16 = MmaShape {
-            m: 16,
-            n: 16,
-            k: 16,
-        };
         let mma_sync = TargetProperties {
             mma: MmaProperties {
                 lanes: MmaLanes::MmaSync,
                 ..Default::default()
             },
         };
+        assert!(b_holds_word_strided_pairs(&mma_sync, m16n8k16, f16));
+    }
+
+    #[test]
+    fn rdna4_b_does_not_hold_word_strided_pairs() {
+        use cubecl::ir::FloatKind;
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+        let f16 = ElemType::Float(FloatKind::F16);
+        let m16n16k16 = MmaShape {
+            m: 16,
+            n: 16,
+            k: 16,
+        };
         let rdna4 = TargetProperties {
             mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
         };
-        assert!(b_holds_word_strided_pairs(&mma_sync, m16n8k16, f16));
         assert!(!b_holds_word_strided_pairs(&rdna4, m16n16k16, f16));
+    }
+
+    #[test]
+    fn unstated_positions_do_not_hold_word_strided_pairs() {
+        use cubecl::ir::FloatKind;
+        let f16 = ElemType::Float(FloatKind::F16);
+        let m16n8k16 = MmaShape { m: 16, n: 8, k: 16 };
         assert!(!b_holds_word_strided_pairs(
             &TargetProperties::default(),
             m16n8k16,

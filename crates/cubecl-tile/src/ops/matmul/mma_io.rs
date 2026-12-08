@@ -1,6 +1,7 @@
 //! Which transports a manual-mma tile loads through ([`MmaIo`]).
 
 use cubecl::cmma::MatrixIdent;
+use cubecl::prelude::*;
 
 /// Which transports a manual-mma tile may load through; every unit stores its own cells, since
 /// `stmatrix` does not reach a tile's memory window. `LoadMatrix` lets an operand
@@ -50,14 +51,15 @@ impl KeyOrder {
             _ => None,
         }
     }
+}
 
-    /// The accumulator column an `A` built from a run of 8-bit accumulators holds at `k = row`
-    /// under [`KeyOrder::AccumulatorRun`]: each 16-wide half holds two accumulators' vectors side
-    /// by side, so `within = group · 4 + parity · 2 + cell` maps to `parity · 8 + group · 2 + cell`.
-    pub(crate) fn accumulator_run_row(row: usize) -> usize {
-        let within = row % 16;
-        (row - within) + ((within >> 1) & 1) * 8 + (within >> 2) * 2 + (within & 1)
-    }
+/// The accumulator column an `A` built from a run of 8-bit accumulators holds at `k = row`
+/// under [`KeyOrder::AccumulatorRun`]: each 16-wide half holds two accumulators' vectors side
+/// by side, so `within = group · 4 + parity · 2 + cell` maps to `parity · 8 + group · 2 + cell`.
+#[cube]
+pub fn accumulator_run_row(row: u32) -> u32 {
+    let within = row % 16u32;
+    (row - within) + ((within >> 1u32) & 1u32) * 8u32 + (within >> 2u32) * 2u32 + (within & 1u32)
 }
 
 /// How a fragment's units move it between memory and their registers.

@@ -760,12 +760,16 @@ mod tests {
             e2m1_conversion: crate::tile::packing::decoder::ConversionSupport::Emulated,
             ..Default::default()
         };
+        assert!(e2m1_load(16, 8).holds_e2m1_words(Default::default()));
+        assert!(e2m1_load(16, 8).holds_e2m1_words(emulated));
+    }
+
+    #[test]
+    fn native_e2m1_conversion_holds_no_e2m1_words() {
         let native = crate::tile::packing::decoder::DecodeFacts {
             e2m1_conversion: crate::tile::packing::decoder::ConversionSupport::Native,
             ..Default::default()
         };
-        assert!(e2m1_load(16, 8).holds_e2m1_words(Default::default()));
-        assert!(e2m1_load(16, 8).holds_e2m1_words(emulated));
         assert!(!e2m1_load(16, 8).holds_e2m1_words(native));
     }
 

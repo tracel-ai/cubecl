@@ -706,83 +706,135 @@ fn rereads(target: &TargetProperties, [m, n]: [usize; 2], call: &MmaConfig) -> b
     let Some(mode) = mma.accumulator_as_a() else {
         return false;
     };
+    let lanes = mma.const_plane_lane_count as usize;
+    if lanes == 0 {
+        return false;
+    }
     let element = call.a_type;
     let acc_shape = MatrixShape::from((m, n, n));
     let call_shape = MatrixShape::from((call.m as usize, call.n as usize, call.k as usize));
-    let vectors = |ident, shape: MatrixShape, copies: usize| {
+    let vectors = |ident, shape: MatrixShape, copies: usize| -> Option<LaneVectors> {
         let width = mma.vector_size(ident, shape, element);
-        let cells = shape.num_elems(ident) * copies / mma.const_plane_lane_count as usize;
-        LaneVectors {
+        let total = shape.num_elems(ident) * copies;
+        if width == 0 || !total.is_multiple_of(lanes) {
+            return None;
+        }
+        let cells = total / lanes;
+        cells.is_multiple_of(width).then_some(LaneVectors {
             width,
             count: cells / width,
-        }
+        })
     };
-    let acc = vectors(
-        MatrixIdent::Accumulator,
-        acc_shape,
-        mma.register_copy_count_acc,
-    );
-    let a = vectors(MatrixIdent::A, call_shape, mma.register_copy_count_a);
+    let (Some(acc), Some(a)) = (
+        vectors(
+            MatrixIdent::Accumulator,
+            acc_shape,
+            mma.register_copy_count_acc,
+        ),
+        vectors(MatrixIdent::A, call_shape, mma.register_copy_count_a),
+    ) else {
+        return false;
+    };
     let Some(order) = KeyOrder::rereading(element.size(), acc, a) else {
         return false;
     };
-    let count = call.k as usize / n;
     let (Some(acc_pos), Some(a_pos)) = (
         mma.element_positions_of(MatrixIdent::Accumulator, acc_shape, element),
         mma.element_positions_of(MatrixIdent::A, call_shape, element),
     ) else {
-        // Without stated per-lane positions, only a single held cell can be trusted from the
-        // layout and vector match alone; multi-cell runs require verifying every lane's columns.
-        return count == 1;
+        return false;
     };
-    let lanes = mma.const_plane_lane_count as usize;
-    let acc_cells = acc.width * acc.count;
-    let a_cells = a.width * a.count;
+    let count = call.k as usize / n;
     match (mode, order) {
         (cubecl::ir::AccumulatorAsA::AsHeld, KeyOrder::AsLaid) => {
-            count * acc_cells == a_cells
-                && (0..lanes).all(|lane| {
-                    (0..count).all(|j| {
-                        (0..acc_cells).all(|nth| {
-                            let (acc_row, acc_col) = acc_pos.of_nth(lane, nth);
-                            a_pos.of_nth(lane, j * acc_cells + nth) == (acc_row, j * n + acc_col)
-                        })
-                    })
-                })
+            rereads_as_laid(lanes, n, count, acc, a, &acc_pos, &a_pos)
         }
         (cubecl::ir::AccumulatorAsA::AsHeld, KeyOrder::AccumulatorRun) => {
-            let side_by_side = a.width / acc.width;
-            count * acc_cells == a_cells
-                && (0..lanes).all(|lane| {
-                    (0..count).all(|j| {
-                        (0..acc.count).all(|i| {
-                            (0..acc.width).all(|e| {
-                                let (acc_row, acc_col) = acc_pos.of_nth(lane, i * acc.width + e);
-                                let register = i + acc.count * (j / side_by_side);
-                                let slot = acc.width * (j % side_by_side) + e;
-                                let (a_row, a_col) = a_pos.of_nth(lane, register * a.width + slot);
-                                a_row == acc_row
-                                    && KeyOrder::accumulator_run_row(a_col) == j * n + acc_col
-                            })
-                        })
-                    })
-                })
+            rereads_accumulator_run(lanes, n, count, acc, a, &acc_pos, &a_pos)
         }
-        (cubecl::ir::AccumulatorAsA::HalvesByParity, _) => {
-            let half = lanes / 2;
-            2 * acc_cells == n
-                && count * n == a_cells
-                && (0..lanes).all(|lane| {
-                    (0..count).all(|j| {
-                        (0..n).all(|c| {
-                            let holder = lane % half + half * (c % 2);
-                            let (acc_row, acc_col) = acc_pos.of_nth(holder, c / 2);
-                            a_pos.of_nth(lane, j * n + c) == (acc_row, j * n + acc_col)
-                        })
-                    })
-                })
+        (cubecl::ir::AccumulatorAsA::HalvesByParity, KeyOrder::AsLaid) => {
+            rereads_halves_by_parity(lanes, n, count, acc, a, &acc_pos, &a_pos)
         }
+        (cubecl::ir::AccumulatorAsA::HalvesByParity, KeyOrder::AccumulatorRun) => false,
     }
+}
+
+fn rereads_as_laid(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    count * acc_cells == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..acc_cells).all(|nth| {
+                    let (acc_row, acc_col) = acc_pos.of_nth(lane, nth);
+                    a_pos.of_nth(lane, j * acc_cells + nth) == (acc_row, j * n + acc_col)
+                })
+            })
+        })
+}
+
+fn rereads_accumulator_run(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    let side_by_side = a.width / acc.width;
+    count * acc_cells == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..acc.count).all(|i| {
+                    (0..acc.width).all(|e| {
+                        let (acc_row, acc_col) = acc_pos.of_nth(lane, i * acc.width + e);
+                        let register = i + acc.count * (j / side_by_side);
+                        let slot = acc.width * (j % side_by_side) + e;
+                        let (a_row, a_col) = a_pos.of_nth(lane, register * a.width + slot);
+                        a_row == acc_row
+                            && crate::ops::matmul::mma_io::accumulator_run_row(a_col as u32)
+                                as usize
+                                == j * n + acc_col
+                    })
+                })
+            })
+        })
+}
+
+fn rereads_halves_by_parity(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    let half = lanes / 2;
+    2 * acc_cells == n
+        && count * n == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..n).all(|c| {
+                    let holder = lane % half + half * (c % 2);
+                    let (acc_row, acc_col) = acc_pos.of_nth(holder, c / 2);
+                    a_pos.of_nth(lane, j * n + c) == (acc_row, j * n + acc_col)
+                })
+            })
+        })
 }
 
 /// Whether a sum `target` holds in manual-mma registers is the `A` of the next product without
@@ -1379,7 +1431,17 @@ pub(crate) mod tests {
             instruction: mma(),
             cell: [8, 8],
         };
-        assert_eq!(picked(&metal(), held, [8, 8, 8]), Some(mma()));
+        let pick = Instruction::for_accumulator(
+            &metal(),
+            &sum_is_next_a_on(MmaLanes::Simdgroup),
+            ComputeScope::Plane,
+            held,
+            HALF,
+            F32,
+            [8, 8, 8],
+        )
+        .map(|call| call.instruction);
+        assert_eq!(pick, Some(mma()));
     }
 
     /// A product on held cells reads a run of them as each call's `A`: at the held cells' rows,
@@ -1443,8 +1505,33 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(pick(&cuda, MmaLanes::MmaSync, [16, 8], [16, 8, 24]), None);
-        // Without stated lane positions, a multi-cell run is refused rather than assumed.
+        // Without stated lane positions, rereading held cells is refused rather than assumed.
         assert_eq!(pick(&cuda, MmaLanes::Unstated, [16, 8], [16, 32, 16]), None);
+        assert_eq!(pick(&metal, MmaLanes::Unstated, [8, 8], [8, 8, 8]), None);
+    }
+
+    /// On RDNA3 (`HalvesByParity`), held `16 × 16` accumulators are reread across the plane's
+    /// halves as the next `16 × 16 × 16` `A`.
+    #[test]
+    fn held_cells_on_rdna3_are_reread_across_halves() {
+        let held = FragmentSource::Fragments {
+            instruction: mma(),
+            cell: [16, 16],
+        };
+        let rdna3 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
+        };
+        let pick = Instruction::for_accumulator(
+            &rdna(),
+            &rdna3,
+            ComputeScope::Plane,
+            held,
+            HALF,
+            F32,
+            [16, 32, 16],
+        )
+        .map(|p| (p.instruction, p.cell(), p.depth()));
+        assert_eq!(pick, Some((mma(), [16, 16], 16)));
     }
 
     /// Held `f16` cells contract with `e4m3` values on the device's FP8 instruction, four

@@ -222,6 +222,15 @@ pub fn placed(this: &Tile) -> Tile {
     })
 }
 
+/// [`Tile::is_placed`].
+#[cube]
+pub fn is_placed(this: &Tile) -> comptime_type!(bool) {
+    intrinsic!(|_| matches!(
+        this.kind(),
+        TileKindExpand::Memory(memory) if memory.store().is_placed()
+    ))
+}
+
 /// Whether these values index a table ([`Tile::lookup`]).
 pub fn looks_up(this: &TileExpand) -> bool {
     match &this.kind() {

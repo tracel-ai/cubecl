@@ -34,6 +34,7 @@ pub struct Derivation {
     partitioning: Partitioning,
     space: Space,
     cube_dim: CubeDim,
+    overhanging: Vec<Dimension>,
 }
 
 /// A [`Derivation`] borrowed from the operand being bound: what a lookup hashes and compares, so
@@ -51,6 +52,7 @@ pub struct DerivationView<'a> {
     partitioning: &'a Partitioning,
     space: &'a Space,
     cube_dim: CubeDim,
+    overhanging: &'a [Dimension],
 }
 
 /// Derivations kept at most; past it the map starts over. A process binds a bounded set of
@@ -58,7 +60,7 @@ pub struct DerivationView<'a> {
 const KEPT: usize = 4096;
 
 /// The derivations made so far, across every client: a derivation depends only on the operand's
-/// storage description and the launch's partitioning, space, and cube dimensions.
+/// storage description and the launch's partitioning, space, cube dimensions, and overhangs.
 static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decline>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -77,6 +79,7 @@ impl Derivation {
             partitioning: data.launch.partitioning(),
             space: data.launch.space(),
             cube_dim: data.launch.cube_dim(),
+            overhanging: data.launch.overhangs(),
         }
     }
 }
@@ -120,6 +123,7 @@ impl DerivationView<'_> {
             partitioning: self.partitioning.clone(),
             space: self.space.clone(),
             cube_dim: self.cube_dim,
+            overhanging: self.overhanging.to_vec(),
         }
     }
 }
@@ -137,5 +141,6 @@ impl Equivalent<Derivation> for DerivationView<'_> {
             && *self.partitioning == kept.partitioning
             && *self.space == kept.space
             && self.cube_dim == kept.cube_dim
+            && self.overhanging == kept.overhanging
     }
 }

@@ -581,6 +581,24 @@ impl Level {
         }
     }
 
+    /// [`overhangs`](Self::overhangs) for a launch running on an explicitly stated 2D cube `grid`.
+    pub(crate) fn overhangs_grid(
+        &self,
+        parent: &Space,
+        operand: &Space,
+        dimension: Dimension,
+        grid: (usize, usize),
+    ) -> bool {
+        let Some(tile) = self.tile(dimension) else {
+            return false;
+        };
+        let misaligned = !operand.extent(dimension).is_multiple_of(tile);
+        match self.launch_order() {
+            None => misaligned,
+            Some(order) => misaligned || order.overruns_grid(self, parent, dimension, grid),
+        }
+    }
+
     /// Tiles along `dimension` of `space` at this level, a partial tile counted; static extents
     /// only.
     pub(crate) fn tiles(&self, space: &Space, dimension: Dimension) -> usize {

@@ -11,13 +11,17 @@ use crate::{Dimension, Space};
 /// Fallback grid-dimension limits used only when a caller asks for a grid or overhang without
 /// supplying a device's `HardwareProperties::max_cube_count` (the lowest common denominator across
 /// GPU APIs such as WebGPU and Vulkan).
-pub(crate) const FALLBACK_MAX_CUBE_COUNT: (u32, u32, u32) =
+pub const FALLBACK_MAX_CUBE_COUNT: (u32, u32, u32) =
     (u16::MAX as u32, u16::MAX as u32, u16::MAX as u32);
+
+/// Largest divisor-search bound before falling back to a rectangular spill, keeping `grid`
+/// strictly bounded even on runtimes with `u32::MAX` grid dimensions.
+const MAX_DIVISOR_SEARCH: usize = u16::MAX as usize;
 
 /// The device's `max_cube_count` read from the expansion `Scope`, or [`FALLBACK_MAX_CUBE_COUNT`]
 /// when the scope names no device.
 #[cube]
-pub(crate) fn device_max_cube_count() -> comptime_type!((u32, u32, u32)) {
+pub fn device_max_cube_count() -> comptime_type!((u32, u32, u32)) {
     intrinsic!(|scope| {
         scope
             .state()
@@ -182,6 +186,9 @@ impl PlaneOrder {
             return (max_x, min_rows);
         }
         let root = cubes.isqrt();
+        if max_y.min(root) > MAX_DIVISOR_SEARCH {
+            return (max_x, min_rows);
+        }
         let x = (min_rows..=max_y.min(root))
             .find(|&rows| cubes.is_multiple_of(rows))
             .map(|rows| cubes / rows)
@@ -209,6 +216,29 @@ impl PlaneOrder {
         dimension: Dimension,
         max_cube_count: (u32, u32, u32),
     ) -> bool {
+        self.overruns_with(level, space, dimension, || {
+            self.grid(level, space, max_cube_count)
+        })
+    }
+
+    /// [`overruns`](Self::overruns) for a launch running on an explicitly stated 2D cube `grid`.
+    pub(crate) fn overruns_grid(
+        &self,
+        level: &Level,
+        space: &Space,
+        dimension: Dimension,
+        grid: (usize, usize),
+    ) -> bool {
+        self.overruns_with(level, space, dimension, || grid)
+    }
+
+    fn overruns_with(
+        &self,
+        level: &Level,
+        space: &Space,
+        dimension: Dimension,
+        grid: impl FnOnce() -> (usize, usize),
+    ) -> bool {
         let ragged = !level
             .tiles(space, dimension)
             .is_multiple_of(self.block_along(dimension));
@@ -229,8 +259,9 @@ impl PlaneOrder {
         {
             return true;
         }
-        let (x, y) = self.grid(level, space, max_cube_count);
-        x * y * self.planes_per_cube > self.blocks(level, space) * self.block_planes()
+        let (x, y) = grid();
+        x.saturating_mul(y).saturating_mul(self.planes_per_cube)
+            > self.blocks(level, space) * self.block_planes()
     }
 
     /// Blocks `level` holds over `space`, the edge's counted.
@@ -392,6 +423,31 @@ mod tests {
         };
         assert_eq!((x, y, z), (65_537, 1, 1));
         assert!(prime.as_stated().overhanging_for(wide).is_empty());
+    }
+
+    /// When the minimum row count already exceeds `max_y`, `grid` returns the unclipped spill so
+    /// launch validation declines it as past the device grid limit.
+    #[test]
+    fn a_grid_exceeding_max_y_returns_the_spilled_row_count() {
+        let launch = one_plane_a_cube_over_columns(2 * 250);
+        let tiny = (10, 10, 1);
+        let CubeCount::Static(x, y, z) = launch.as_stated().cube_count_for(tiny) else {
+            unreachable!("a static space lays a static grid");
+        };
+        assert_eq!((x, y, z), (10, 25, 1));
+    }
+
+    /// When `min_rows > isqrt(cubes)`, the fallback divisor scan finds the largest exact `x <= max_x`
+    /// with `y <= max_y`.
+    #[test]
+    fn a_spill_finds_exact_divisors_below_the_square_root() {
+        let launch = one_plane_a_cube_over_columns(2 * 210);
+        let narrow_x = (14, 20, 1);
+        let CubeCount::Static(x, y, z) = launch.as_stated().cube_count_for(narrow_x) else {
+            unreachable!("a static space lays a static grid");
+        };
+        assert_eq!((x, y, z), (14, 15, 1));
+        assert!(launch.as_stated().overhanging_for(narrow_x).is_empty());
     }
 
     /// A grid one dimension holds stays one row.

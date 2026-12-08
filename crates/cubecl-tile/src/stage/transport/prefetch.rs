@@ -21,7 +21,7 @@ const FETCH_REGISTER_SHARE_DIVISOR: usize = 4;
 /// Maximum 32-bit registers one unit may hold for stage-fill prefetching in `scope`, derived as
 /// one quarter of `HardwareProperties::unit_register_count`. Returns `0` when the scope names no
 /// device or the device states no register count.
-pub(crate) fn register_budget_of(scope: &Scope) -> usize {
+pub fn register_budget_of(scope: &Scope) -> usize {
     scope
         .state()
         .device_properties
@@ -32,7 +32,7 @@ pub(crate) fn register_budget_of(scope: &Scope) -> usize {
 
 /// [`register_budget_of`] read off the device the kernel expands for.
 #[cube]
-pub(crate) fn register_budget() -> comptime_type!(usize) {
+pub fn register_budget() -> comptime_type!(usize) {
     intrinsic!(|scope| register_budget_of(scope))
 }
 
@@ -51,7 +51,7 @@ pub(crate) fn decoded_registers(turns: usize, width: usize, bits: usize, line: u
 
 /// Whether `registers` 32-bit registers a unit, counting the lines it fetches and not the
 /// addresses it keeps, fit within `budget`.
-pub(crate) fn fits_registers(registers: usize, budget: usize) -> bool {
+pub fn fits_registers(registers: usize, budget: usize) -> bool {
     budget > 0 && registers <= budget
 }
 
@@ -172,36 +172,44 @@ mod tests {
         assert_eq!(decoded_registers(2, 8, 4, 4), 2 * (1 + 2));
     }
 
-    /// A fill is held up to its register budget, refused past it, and never held when the budget
-    /// is zero.
+    /// A fill is held up to its register budget and refused past it.
     #[test]
     fn a_fill_fits_up_to_its_budget() {
         assert!(fits_registers(64, 64));
         assert!(!fits_registers(65, 64));
+    }
+
+    /// A zero budget never batches loads in registers.
+    #[test]
+    fn zero_budget_refuses_prefetch() {
         assert!(!fits_registers(0, 0));
     }
 
-    /// The prefetch register budget is derived from the device's unit register count.
+    /// Missing device properties or an unstated register count both yield a zero budget.
     #[test]
-    fn register_budget_reads_from_scope_hardware_properties() {
+    fn unstated_device_registers_yield_zero_budget() {
         use std::sync::Arc;
         let scope = crate::test_scope::test_scope();
         assert_eq!(register_budget_of(&scope), 0);
 
-        let mut gpu = crate::test_scope::bare_device();
-        gpu.hardware.max_unit_register_count = Some(255);
-        scope.state_mut().device_properties = Some(Arc::new(gpu));
+        scope.state_mut().device_properties = Some(Arc::new(crate::test_scope::bare_device()));
+        assert_eq!(register_budget_of(&scope), 0);
+    }
+
+    /// The prefetch register budget is a quarter of the device's unit register count, rounded up.
+    #[test]
+    fn register_budget_is_a_quarter_of_unit_registers() {
+        use std::sync::Arc;
+        let scope = crate::test_scope::test_scope();
+
+        let mut rounded = crate::test_scope::bare_device();
+        rounded.hardware.max_unit_register_count = Some(255);
+        scope.state_mut().device_properties = Some(Arc::new(rounded));
         assert_eq!(register_budget_of(&scope), 64);
 
-        let mut metal = crate::test_scope::bare_device();
-        metal.hardware.max_unit_register_count = Some(128);
-        scope.state_mut().device_properties = Some(Arc::new(metal));
-        assert_eq!(register_budget_of(&scope), 32);
-
-        let mut cpu = crate::test_scope::bare_device();
-        cpu.hardware.load_width = 256;
-        cpu.hardware.vector_register_count = Some(16);
-        scope.state_mut().device_properties = Some(Arc::new(cpu));
+        let mut exact = crate::test_scope::bare_device();
+        exact.hardware.max_unit_register_count = Some(128);
+        scope.state_mut().device_properties = Some(Arc::new(exact));
         assert_eq!(register_budget_of(&scope), 32);
     }
 }

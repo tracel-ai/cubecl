@@ -17,7 +17,9 @@ use cubecl::{e2m1x2, e4m3, e5m2};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
 use crate::operand::packing::{Field, Packing};
-use crate::tile::packing::decoder::{DecodeFacts, FieldDecode, field_decode};
+use crate::tile::packing::decoder::{
+    DecodeFacts, FieldDecode, PackingDecode, field_decode, packing_decode,
+};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,
@@ -63,28 +65,23 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
     unpack_line_as::<F, NQ, NF>(words, field, decode)
 }
 
-/// The `NF` values starting at `offset` of one stored line, read as `packing` lays them under
-/// lowering decode `decode`.
+/// The `NF` values starting at `offset` of one stored line, read under lowering decode `decode`.
 #[cube]
 pub fn values_at_decoded<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
-    #[comptime] packing: Packing,
-    #[comptime] decode: Option<FieldDecode>,
+    #[comptime] decode: PackingDecode,
 ) -> Vector<F, NF> {
     let nf = NF::value();
     let wp = WP::value();
-    match packing {
-        Packing::Plain | Packing::Words { .. } if comptime!(offset == 0 && wp == nf) => {
+    match decode {
+        PackingDecode::AsStored if comptime!(offset == 0 && wp == nf) => {
             Vector::<F, NF>::cast_from(line)
         }
-        Packing::Plain | Packing::Words { .. } => stored_values_at::<F, I, WP, NF>(line, offset),
-        Packing::Packed { field } => packed_values_at::<F, I, WP, NF>(
-            line,
-            offset,
-            field,
-            comptime!(decode.expect("values_at_decoded: a packed field should state its decode")),
-        ),
+        PackingDecode::AsStored => stored_values_at::<F, I, WP, NF>(line, offset),
+        PackingDecode::Packed { field, decode } => {
+            packed_values_at::<F, I, WP, NF>(line, offset, field, decode)
+        }
     }
 }
 
@@ -96,14 +93,8 @@ pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     #[comptime] offset: usize,
     #[comptime] packing: Packing,
 ) -> Vector<F, NF> {
-    let decode = comptime!(packing.field());
-    match decode {
-        Some(field) => {
-            let resolved = field_decode(field, false);
-            values_at_decoded::<F, I, WP, NF>(line, offset, packing, comptime!(Some(resolved)))
-        }
-        None => values_at_decoded::<F, I, WP, NF>(line, offset, packing, comptime!(None)),
-    }
+    let decode = packing_decode(packing, false);
+    values_at_decoded::<F, I, WP, NF>(line, offset, decode)
 }
 
 /// [`values_at`] of a line storing its values as they are, cast one by one.
