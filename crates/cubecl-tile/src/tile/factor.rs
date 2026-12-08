@@ -425,6 +425,11 @@ impl FactorExpand {
     pub fn free_stage(&self, scope: &Scope) {
         self.beside().__expand_free_stage_method(scope);
     }
+
+    /// Bytes of shared memory this factor's stage holds.
+    pub fn staged_bytes(&self, scope: &Scope) -> usize {
+        crate::stage::pipeline::payload::base::stage_bytes_of::expand(scope, &self.beside())
+    }
 }
 
 impl FactorExpand {

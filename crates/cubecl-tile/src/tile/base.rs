@@ -1664,6 +1664,12 @@ impl Tile {
         scales::free_scales(self)
     }
 
+    /// Bytes of shared memory of the scales this stage keeps beside its values; zero where it
+    /// keeps none.
+    pub(crate) fn staged_scales_bytes(&self) -> comptime_type!(usize) {
+        scales::staged_scales_bytes(self)
+    }
+
     /// The scales a stage of these values keeps beside them, as a slot plans them; none where
     /// it keeps none.
     pub(crate) fn scale_operands(&self) -> comptime_type!(Vec<StageOperand>) {

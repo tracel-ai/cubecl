@@ -34,7 +34,9 @@ use cubecl::prelude::*;
 use cubecl::profile::TimingMethod;
 use cubecl::zspace::shape;
 use cubecl_tile::launch::Grid;
-use cubecl_tile::stage::{StagedOperands, StepContractor, StepContractorExpand};
+use cubecl_tile::stage::{
+    RingRoom, RingShape, StagedOperands, StepContractor, StepContractorExpand,
+};
 use cubecl_tile::*;
 
 use crate::support::TestInput;
@@ -273,6 +275,104 @@ fn a_walk_of_steps_staging_both_operands_contracts_each_stage_whole() {
             cubes,
             steps,
             depth,
+        );
+        kernel.define();
+    }
+}
+
+/// `Stages::smem_factors` lays out its ring in `room` when stated and in the built stage against
+/// the device's shared memory otherwise, asserting that the resulting ring matches `expected`.
+#[cube(launch, create_dummy_kernel)]
+fn ir_ring_factors_room(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] cubes: Level,
+    #[comptime] steps: Level,
+    #[comptime] depth: usize,
+    #[comptime] room: Option<RingRoom>,
+    #[comptime] expected: RingShape,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = c.tile_mut(&space);
+    for cube in space.over(&cubes) {
+        let a = a.at(&cube);
+        let b = b.at(&cube);
+        let c = c.at(&cube);
+        let walk = cube.over(&steps);
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = Stages::smem_factors(
+            &walk,
+            &a,
+            &b,
+            comptime!(StagedOperands::Both),
+            K,
+            StageStorage::STRIDED,
+            pipelining,
+            room,
+            None,
+        );
+        let ring = stages.ring();
+        comptime!(assert_eq!(ring, expected));
+        stages.walk(walk, |slot, region| {
+            let mut c_r = c
+                .at(region)
+                .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+            slot.consume(|a_s, b_s| {
+                c_r.mma(a_s, b_s);
+            });
+        });
+    }
+}
+
+/// `Stages::smem_factors` honors a stated `RingRoom` even when the stage it builds would fit two
+/// slots in the device's whole shared memory.
+#[test]
+fn smem_factors_lays_out_its_ring_in_a_stated_room() {
+    let client = cubecl::test_device().client();
+    let boxed = Box {
+        units: 16,
+        ..Box::SMALL
+    };
+    let one_slot = RingRoom {
+        stage_bytes: 36864,
+        budget_bytes: 64 * 1024 - 4,
+    };
+    for (room, expected) in [
+        (
+            None,
+            RingShape {
+                in_flight: 2,
+                slot_count: 2,
+                held: true,
+            },
+        ),
+        (
+            Some(one_slot),
+            RingShape {
+                in_flight: 2,
+                slot_count: 1,
+                held: true,
+            },
+        ),
+    ] {
+        let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, boxed);
+        let kernel = ir_ring_factors_room::create_dummy_kernel(
+            Stub::Rdna4.properties(),
+            Arc::new(TargetProperties::default()),
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            a,
+            b,
+            c,
+            launcher.partitioning_arg(),
+            cubes,
+            steps,
+            2,
+            room,
+            expected,
         );
         kernel.define();
     }

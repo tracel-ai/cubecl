@@ -130,6 +130,47 @@ impl Stages<OperandPair> {
         Stages::smem_staging(walk, lhs, rhs, staged, storage, pipelining, decoded)
     }
 
+    /// [`smem`](Stages::smem), its ring laid out in `room` ([`RingRoom`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `room` counts each slot at no fewer bytes than its stages declare, and gives the ring no
+    ///   more shared memory than the cube holds.
+    ///
+    /// # Guarantees
+    ///
+    /// - The ring is [`RingRoom::layout`] of `room` at `pipelining` for the fill the Lowering
+    ///   finds.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `room` breaks its Assumption.
+    pub fn smem_in(
+        walk: &Walk,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] storage: StageStorage,
+        #[comptime] pipelining: Pipelining,
+        #[comptime] room: RingRoom,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Stages<OperandPair> {
+        let request = comptime!(StageRequest {
+            storage,
+            width: None,
+            contracted: None,
+            decoded,
+        });
+        Stages::pair(
+            walk,
+            lhs,
+            rhs,
+            comptime!(StagedOperands::Both),
+            request,
+            pipelining,
+            comptime!(Some(room)),
+        )
+    }
+
     /// [`smem`](Stages::smem) staging the operands `staged` names, the other read where it lies.
     pub fn smem_staging(
         walk: &Walk,
@@ -168,7 +209,11 @@ impl Stages<OperandPair> {
     /// - Each operand `staged` names is staged as [`smem_staging`](Stages::smem_staging) stages
     ///   it, but for the order its stage is laid out in.
     /// - Where `room` is stated, the ring is [`RingRoom::layout`] of `room` at `pipelining` for
-    ///   the fill the Lowering finds, so its slots declare at most `room.stage_bytes` each.
+    ///   the fill the Lowering finds.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where a stated `room` breaks its Assumption.
     #[allow(clippy::too_many_arguments)]
     pub fn smem_factors(
         walk: &Walk,
@@ -416,6 +461,63 @@ fn shared_memory_bytes() -> comptime_type!(Option<usize>) {
         .map(|device| device.hardware.max_shared_memory_size))
 }
 
+/// How the ring of `pipelining`'s stages whose first slot holds `first`, filled from `sources` as
+/// `plan` says, is laid out in `room` where the caller counted one, else in the room of `first`'s
+/// stages and the shared memory of a cube of the device the kernel expands for.
+#[cube]
+fn ring_of<P: Payload<P>>(
+    first: &P,
+    sources: &P,
+    #[comptime] plan: StagePlan,
+    #[comptime] pipelining: Pipelining,
+    #[comptime] room: Option<RingRoom>,
+) -> comptime_type!(RingShape) {
+    let bytes = first.stage_bytes();
+    let shared = shared_memory_bytes();
+    let by_units = comptime!(
+        pipelining.stage_count() > 1
+            && plan.sync() != Rendezvous::Barrier
+            && plan.fillers() == 0
+            && !plan.refills(FIRST_SLOT).contains(&Refill::Once)
+    );
+    let fill = if by_units {
+        first.ring_fill(sources)
+    } else {
+        comptime!(RingFill::Unheld)
+    };
+    comptime!(layout_ring(bytes, shared, pipelining, fill, room))
+}
+
+/// Lay out the ring of `pipelining`'s stages filled as `fill` says in `room` where stated, else in
+/// `stage_bytes` against `shared_bytes`.
+fn layout_ring(
+    stage_bytes: usize,
+    shared_bytes: Option<usize>,
+    pipelining: Pipelining,
+    fill: RingFill,
+    room: Option<RingRoom>,
+) -> RingShape {
+    if let Some(stated) = room {
+        assert!(
+            stage_bytes <= stated.stage_bytes,
+            "Stages: a stated RingRoom should count each slot at least at the {stage_bytes} bytes its stages declare, got {}",
+            stated.stage_bytes,
+        );
+        assert!(
+            shared_bytes.is_none_or(|most| stated.budget_bytes <= most),
+            "Stages: a stated RingRoom's budget ({}) should not exceed the cube's {} bytes of shared memory",
+            stated.budget_bytes,
+            shared_bytes.unwrap_or(0),
+        );
+        return stated.layout(pipelining, fill);
+    }
+    RingRoom {
+        stage_bytes,
+        budget_bytes: shared_bytes.unwrap_or(usize::MAX),
+    }
+    .layout(pipelining, fill)
+}
+
 #[cube]
 impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// Build the slots staging `sources` into shared memory as `request` asks, `pipelining` of
@@ -457,7 +559,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         // Later slots share buffers the first slot owns, so it is built first, and the ring is
         // sized by what it holds.
         let first = sources.staged(&sources, spec.clone(), comptime!(plan.refills(FIRST_SLOT)));
-        let ring = Stages::<P>::ring_of(&first, &sources, plan.clone(), pipelining, room);
+        let ring = ring_of::<P>(&first, &sources, plan.clone(), pipelining, room);
         let slots = Stages::<P>::slots_over(
             &sources,
             &first,
@@ -467,53 +569,6 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
             ring.slot_count,
         );
         Stages::wrap(slots, sources.clone(), ring, plan.fillers())
-    }
-
-    /// How the ring of `pipelining`'s stages whose first slot holds `first`, filled from
-    /// `sources` as `plan` says, is laid out: where the units fill every stage of more than one in
-    /// flight, as [`ring_filled_by_units`](Stages::ring_filled_by_units) lays it out in `room`;
-    /// elsewhere in slots.
-    fn ring_of(
-        first: &P,
-        sources: &P,
-        #[comptime] plan: StagePlan,
-        #[comptime] pipelining: Pipelining,
-        #[comptime] room: Option<RingRoom>,
-    ) -> comptime_type!(RingShape) {
-        let in_flight = pipelining.stage_count();
-        let by_units = comptime!(
-            in_flight > 1
-                && plan.sync() != Rendezvous::Barrier
-                && plan.fillers() == 0
-                && !plan.refills(FIRST_SLOT).contains(&Refill::Once)
-        );
-        if by_units {
-            Stages::<P>::ring_filled_by_units(first, sources, pipelining, room)
-        } else {
-            comptime!(RingShape::in_slots(in_flight))
-        }
-    }
-
-    /// The ring of `pipelining`'s stages the units fill, whose first slot holds `first`, filled
-    /// from `sources`, laid out by what the units hold of each fill ([`Payload::ring_fill`]) in
-    /// `room` where the caller counted one, else in the room of `first`'s stages and the shared
-    /// memory of a cube of the device the kernel expands for.
-    fn ring_filled_by_units(
-        first: &P,
-        sources: &P,
-        #[comptime] pipelining: Pipelining,
-        #[comptime] room: Option<RingRoom>,
-    ) -> comptime_type!(RingShape) {
-        let fill = first.ring_fill(sources);
-        let bytes = first.stage_bytes();
-        let shared = shared_memory_bytes();
-        comptime!({
-            let built = RingRoom {
-                stage_bytes: bytes,
-                budget_bytes: shared.unwrap_or(usize::MAX),
-            };
-            room.unwrap_or(built).layout(pipelining, fill)
-        })
     }
 
     /// The rendezvous of `count` slots as `plan` says.
@@ -1153,5 +1208,79 @@ impl<T: CubeType> StagesExpand<T> {
 
     pub(crate) fn sources(&self) -> &<T as CubeType>::ExpandType {
         &self.sources
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stated room overrides the built stage size and device shared memory when laying out a
+    /// ring.
+    #[test]
+    fn layout_ring_uses_stated_room_over_built_stage() {
+        let stated = RingRoom {
+            stage_bytes: 36864,
+            budget_bytes: 64 * 1024 - 4,
+        };
+        let ring = layout_ring(
+            32768,
+            Some(64 * 1024),
+            Pipelining::DOUBLE,
+            RingFill::Decoded,
+            Some(stated),
+        );
+        assert_eq!((ring.slot_count, ring.held), (1, true));
+    }
+
+    /// Without a stated room, the ring is laid out in the built stage size and the cube's shared
+    /// memory (unbounded when the device states none).
+    #[test]
+    fn layout_ring_falls_back_to_built_stage_and_device_shared_memory() {
+        let bounded = layout_ring(
+            32768,
+            Some(64 * 1024),
+            Pipelining::DOUBLE,
+            RingFill::Decoded,
+            None,
+        );
+        assert_eq!(bounded, RingShape::in_slots(2));
+        let unbounded = layout_ring(32768, None, Pipelining::DOUBLE, RingFill::Decoded, None);
+        assert_eq!(unbounded, RingShape::in_slots(2));
+    }
+
+    /// A stated room whose `stage_bytes` undercounts the built stage panics at expansion time.
+    #[test]
+    #[should_panic(expected = "should count each slot at least at the 36864 bytes")]
+    fn layout_ring_panics_when_stated_stage_bytes_undercounts_built_stage() {
+        let undercounted = RingRoom {
+            stage_bytes: 32768,
+            budget_bytes: 64 * 1024,
+        };
+        layout_ring(
+            36864,
+            Some(64 * 1024),
+            Pipelining::DOUBLE,
+            RingFill::Decoded,
+            Some(undercounted),
+        );
+    }
+
+    /// A stated room whose `budget_bytes` exceeds the device's shared memory panics at expansion
+    /// time.
+    #[test]
+    #[should_panic(expected = "should not exceed the cube's 65536 bytes")]
+    fn layout_ring_panics_when_stated_budget_exceeds_device_shared_memory() {
+        let over_budget = RingRoom {
+            stage_bytes: 16 * 1024,
+            budget_bytes: 64 * 1024 + 4,
+        };
+        layout_ring(
+            16 * 1024,
+            Some(64 * 1024),
+            Pipelining::DOUBLE,
+            RingFill::Decoded,
+            Some(over_budget),
+        );
     }
 }

@@ -70,6 +70,16 @@ pub trait Payload<Me: CubeType>: CubeType {
     /// What every unit holds of its share of this slot's fill from `src` between the fill's loads
     /// and its stores, over every operand it stages ([`RingFill::beside`]): what the ring's
     /// waiting stages can wait in.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self` is a slot staged from `src`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns [`RingFill::Copied`] or [`RingFill::Decoded`] only where the payload supports the
+    ///   register-held schedule and every staged operand can be fetched into registers; otherwise
+    ///   returns [`RingFill::Unheld`].
     fn ring_fill(&self, src: &Me) -> comptime_type!(RingFill);
 
     /// The bytes of shared memory this slot's stages take.
@@ -145,10 +155,12 @@ pub fn moved_by_lowering(
     ))
 }
 
-/// The bytes of shared memory `stage` takes, as its buffer is declared: its cells at the width
-/// each is stored, with the padding its storage lays between rows and blocks, which the ring's
-/// slots take whole.
+/// The bytes of shared memory `stage` takes, as its buffers are declared: its cells at the width
+/// each is stored, with the padding its storage lays between rows and blocks, plus any scales
+/// staged beside them, which the ring's slots take whole.
 #[cube]
 pub fn stage_bytes_of(stage: &Tile) -> comptime_type!(usize) {
-    stage.mem("stage_bytes_of").store().declared_bytes()
+    let values = stage.mem("stage_bytes_of").store().declared_bytes();
+    let scales = stage.staged_scales_bytes();
+    comptime!(values + scales)
 }

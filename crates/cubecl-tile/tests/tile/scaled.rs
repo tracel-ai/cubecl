@@ -24,8 +24,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::stage::Pipelining;
-use cubecl_tile::stage::{RowChunks, UnitRead};
+use cubecl_tile::stage::{Pipelining, RingRoom, RowChunks, UnitRead};
 use cubecl_tile::*;
 use half::f16;
 
@@ -3087,6 +3086,7 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
     #[comptime] storage: StageStorage,
     #[comptime] decoded: ElemType,
     #[comptime] depth: usize,
+    #[comptime] room: Option<RingRoom>,
     #[comptime] in_registers: Option<bool>,
     #[define(A)] _dtype: ElemType,
 ) {
@@ -3103,14 +3103,26 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
             Unpacked::ByEachPlane => b_cube.clone(),
             Unpacked::ByTheFill => b_cube.mul(&scale_cube),
         };
-        let mut stages = Stages::smem(
-            &run,
-            &a_cube,
-            &staged,
-            storage.clone(),
-            comptime!(crate::support::in_flight(depth)),
-            comptime!(Some(decoded)),
-        );
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = match comptime!(room) {
+            Some(room) => Stages::smem_in(
+                &run,
+                &a_cube,
+                &staged,
+                storage.clone(),
+                pipelining,
+                room,
+                comptime!(Some(decoded)),
+            ),
+            None => Stages::smem(
+                &run,
+                &a_cube,
+                &staged,
+                storage.clone(),
+                pipelining,
+                comptime!(Some(decoded)),
+            ),
+        };
         if in_registers.is_some() {
             // The slots give the same product, so a fallback would pass on the numbers alone.
             let ring = stages.ring();
@@ -3189,6 +3201,13 @@ impl StagesHeld {
 /// says: planes on the same columns land the same window of the weight, each in a landing of its
 /// own, and planes on the same rows read the same window of the activation, `in_flight` stages in
 /// flight.
+/// A room that fits one test stage but not two, forcing a multi-stage decoding fill into
+/// registers when its scales can be held as words.
+const ONE_SLOT_ROOM: RingRoom = RingRoom {
+    stage_bytes: 16 * 1024,
+    budget_bytes: 16 * 1024,
+};
+
 fn check_staged_stepped(
     scales: TileScales,
     elem: ElemType,
@@ -3197,6 +3216,10 @@ fn check_staged_stepped(
     stages: StagesHeld,
     in_flight: usize,
 ) {
+    let room = match (unpacked, in_flight) {
+        (Unpacked::ByTheFill, 2..) => Some(ONE_SLOT_ROOM),
+        _ => None,
+    };
     check_staged_stepped_over(
         TileCounts::POWERS_OF_TWO,
         scales,
@@ -3205,6 +3228,7 @@ fn check_staged_stepped(
         unpacked,
         stages,
         in_flight,
+        room,
     );
 }
 
@@ -3221,9 +3245,11 @@ impl TileCounts {
     const THREES: Self = Self { n: 3, k: 3 };
 }
 
-/// [`check_staged_stepped`] over a weight of `tiles`. A fill the scales decode, more than one stage
-/// in flight, holds the waiting stage in registers wherever the scales are words, which the kernel
-/// asserts.
+/// [`check_staged_stepped`] over a weight of `tiles`, its ring laid out in `room` where stated.
+/// A fill the scales decode with more than one stage in flight holds the waiting stage in
+/// registers when `room` fits only one slot and the scales are words, and waits in slots when
+/// `room` is `None` (all slots fit); the kernel asserts which path it takes.
+#[allow(clippy::too_many_arguments)]
 fn check_staged_stepped_over(
     tiles: TileCounts,
     scales: TileScales,
@@ -3232,6 +3258,7 @@ fn check_staged_stepped_over(
     unpacked: Unpacked,
     stages: StagesHeld,
     in_flight: usize,
+    room: Option<RingRoom>,
 ) {
     let (plane_rows, n_tiles, k_tiles, fragment) = (16, tiles.n, tiles.k, 8);
     let rows = plane_rows * planes.rows;
@@ -3240,8 +3267,9 @@ fn check_staged_stepped_over(
         TileScales::Ue8m0 | TileScales::Ue8m0Plain => w.under_powers_of_two(),
         TileScales::F32 | TileScales::Ue4m3 => w,
     };
-    let in_registers = match (unpacked, in_flight) {
-        (Unpacked::ByTheFill, 2..) => Some(scales.held_as_stored()),
+    let in_registers = match (unpacked, in_flight, room) {
+        (Unpacked::ByTheFill, 2.., Some(_)) => Some(scales.held_as_stored()),
+        (Unpacked::ByTheFill, 2.., None) => Some(false),
         _ => None,
     };
     let client = cubecl::test_device().client();
@@ -3283,6 +3311,7 @@ fn check_staged_stepped_over(
         stages.storage(fragment),
         elem,
         in_flight,
+        room,
         in_registers,
         dtype,
     );
@@ -3335,6 +3364,7 @@ pub(crate) fn staged_stepped_ir_hash(stub: super::schedule_ir::Stub, in_flight: 
         elem,
         in_flight,
         None,
+        None,
         dtype,
     );
     super::schedule_ir::ir_hash(&kernel, "staged_stepped_scaled_matmul")
@@ -3382,6 +3412,22 @@ fn a_stage_decoded_out_of_registers_over_three_tiles_each_way_contracts_as_its_v
         Unpacked::ByTheFill,
         StagesHeld::Strided,
         2,
+        Some(ONE_SLOT_ROOM),
+    );
+}
+
+/// With room for every stage in flight, a decoding fill waits in slots rather than registers.
+#[test]
+fn a_stage_the_fill_decodes_waits_in_slots_when_every_stage_in_flight_fits() {
+    check_staged_stepped_over(
+        TileCounts::POWERS_OF_TWO,
+        TileScales::Ue4m3,
+        f16::elem_type_native(),
+        PlaneGrid::ONE,
+        Unpacked::ByTheFill,
+        StagesHeld::Strided,
+        2,
+        None,
     );
 }
 
