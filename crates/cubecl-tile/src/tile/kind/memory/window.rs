@@ -1,10 +1,14 @@
 //! Addressing the bytes: [`Window`] and [`SourceWindow`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::operand::boundary::Boundary;
+use crate::space::base::MAX_RANK;
+use crate::space::coords::Coords;
 
 /// The layout [`Tile::at`] applies: shift every axis to `origin` and crop it to `extent`.
 #[derive(CubeType, Clone)]

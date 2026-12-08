@@ -1,11 +1,15 @@
 //! The decoding read: a tile's window served into registers a line at a time, each line decoded
 //! as [`dequantize_from`](Tile::dequantize_from) writes it ([`Tile::decoded`]).
 
+use crate::tile::kind::memory::base::Guard;
 use std::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::operand::packing::Packing;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 /// The lines of a tile's window at `O`, `W` values a line, each read decoded ([`Tile::decoded`]).
 ///

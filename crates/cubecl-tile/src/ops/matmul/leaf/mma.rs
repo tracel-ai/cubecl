@@ -1,11 +1,30 @@
 //! The manual-mma leaf: `acc += lhs · rhs` via
 //! [`MmaDefinition::execute`](cubecl::cmma::MmaDefinition).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::mma::base::{
+    MmaFragmentExpand, accumulators_as_a, load_fragment, mma_execute, register_lhs_size,
+    register_rhs_size,
+};
+use crate::tile::kind::plane::mma::block_scaled::mma_execute_block_scaled;
+use crate::tile::kind::plane::mma::lane_runs::instruction_depth;
+use crate::tile::kind::plane::mma::steps::steps_decline;
 use cubecl::cmma::{MatrixIdent, MatrixLayout, MmaDefinition};
 use cubecl::prelude::*;
 
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::MmaShape;
+use crate::ops::matmul::mma_io::MmaIo;
+use crate::space::base::Space;
+use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::mma::base::{
+    DeepLoad, FragmentWindow, MmaData, MmaFragment, MmaFragmentSpec,
+};
 use crate::tile::kind::plane::mma::widths::{NA, NL, NR};
-use crate::*;
 
 /// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction, its
 /// fragments loaded out of shared memory as `fragments` says.
@@ -495,6 +514,7 @@ mod ring_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::dimension::Dimension;
 
     const B: Dimension = Dimension(0);
     const M: Dimension = Dimension(1);

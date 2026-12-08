@@ -1,12 +1,18 @@
 //! The straight transport split around a contraction: lines fetched into registers before it,
 //! stored into the stage after.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 
 use super::base::store_line;
 use super::padded::read_stage_line;
 use super::straight::fill_extent;
-use crate::*;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::storage::Write;
+use crate::space::base::Space;
+use crate::space::walk::base::Walk;
+use crate::tile::kind::memory::base::Memory;
 
 /// Most 32-bit registers of both operands' stages one unit may hold beside an accumulator: a
 /// quarter of the 256 a unit addresses on the GPUs this was measured on, the 128 halves a stage

@@ -4,13 +4,145 @@ use core::fmt::{self, Display, Formatter};
 
 use cubecl::zspace::{MetadataError, Tiling};
 
-use crate::ops::matmul::leaf::memory::gather::LhsVectorMisfit;
-use crate::{CopyEngine, Dimension, LineMisfit};
+use super::copy_engine::CopyEngine;
+use crate::space::dimension::Dimension;
+
+/// Why the gather leaf cannot serve an lhs vectorized along a dimension.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LhsVectorMisfit {
+    /// The dimension is neither the fastest contracted one, the accumulator's innermost row
+    /// dimension nor its columns.
+    DimensionNotServed,
+    /// An lhs vectorized along the rows also spans the columns.
+    SpansColumns,
+    /// The vector width does not divide the accumulator's row extent.
+    RowsNotWholeVectors,
+}
+
+impl Display for LhsVectorMisfit {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DimensionNotServed => {
+                "the lhs must be vectorized along the fastest contracted dimension, the accumulator's \
+                 innermost row dimension, or its columns"
+            }
+            Self::SpansColumns => "an lhs vectorized along the rows must not span the columns",
+            Self::RowsNotWholeVectors => {
+                "the lhs's vector width must divide the accumulator's row extent"
+            }
+        })
+    }
+}
+
+/// Where a tile stops being held by a [`StoragePartitioning`](crate::layout::StoragePartitioning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileMisfit {
+    /// A piece of another dimension sits inside a wanted piece: the wanted tile is not one run.
+    Interleaved { wanted: Dimension, found: Dimension },
+    /// A piece reaches past the wanted count.
+    Overshoots {
+        dimension: Dimension,
+        wanted: usize,
+        piece: usize,
+    },
+    /// The partitioning ends before the wanted piece closes.
+    RunsOut { wanted: Dimension },
+    /// A finer piece of the dimension lies coarser than the next one of it: no tile holds them.
+    Unnested { dimension: Dimension },
+    /// The stated tiles do not close the dimension's extent.
+    Unwhole {
+        dimension: Dimension,
+        extent: usize,
+        tile: usize,
+    },
+}
+
+impl Display for TileMisfit {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interleaved { wanted, found } => write!(
+                f,
+                "a piece along {found:?} sits inside the one wanted along {wanted:?}"
+            ),
+            Self::Overshoots {
+                dimension,
+                wanted,
+                piece,
+            } => write!(
+                f,
+                "a piece of {piece} along {dimension:?} reaches past the {wanted} wanted, and is not \
+                 the rest of the dimension, which it would divide"
+            ),
+            Self::RunsOut { wanted } => {
+                write!(f, "nothing is left along {wanted:?} for the piece wanted")
+            }
+            Self::Unnested { dimension } => write!(
+                f,
+                "a finer piece of {dimension:?} lies coarser than the next one of it, so no tile \
+                 holds them"
+            ),
+            Self::Unwhole {
+                dimension,
+                extent,
+                tile,
+            } => write!(
+                f,
+                "dimension {dimension:?} runs {extent}, which is not a whole number of {tile}-wide tiles"
+            ),
+        }
+    }
+}
+
+/// Why a [`Geometry`](crate::Geometry) cannot be read a tile at a time
+/// ([`Geometry::serves`](crate::Geometry::serves)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMisfit {
+    /// The finest axis's own stride, when it is not 1: consecutive values are not one run.
+    InnermostStrided(usize),
+    /// An axis inside the tile that does not step by what is finer than it: a gap in the run.
+    Gap(usize),
+    /// The storage partitioning does not hold the tile: see [`TileMisfit`].
+    Tile(TileMisfit),
+    /// A stride outside the tile that is not a whole number of tiles.
+    StrideInsideLine(usize),
+    /// The buffer's order is no partitioning: a stated piece coarser than the rest of a dimension.
+    NotPartitioned,
+    /// No axes at all, so only a single value fits.
+    NoAxes,
+}
+
+impl Display for LineMisfit {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InnermostStrided(stride) => write!(
+                f,
+                "its finest axis steps by {stride} rather than 1, so consecutive values are not \
+                 one run"
+            ),
+            Self::Gap(stride) => write!(
+                f,
+                "an axis inside the tile steps by {stride}, leaving a gap in its run"
+            ),
+            Self::Tile(why) => write!(f, "its storage does not hold the tile: {why}"),
+            Self::StrideInsideLine(stride) => write!(
+                f,
+                "its stride {stride} is not a whole number of tiles, so a coarser step lands \
+                 inside one"
+            ),
+            Self::NotPartitioned => write!(
+                f,
+                "a stated piece sits coarser than the rest of a dimension, so its order is no \
+                 partitioning"
+            ),
+            Self::NoAxes => write!(f, "it has no axes, so only a single value fits"),
+        }
+    }
+}
 
 /// Why a launch cannot run as described, or an operand cannot be bound to it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Decline {
-    /// [`in_stride_order`](super::Arg::in_stride_order) on a gathered or storage-tiled operand.
+    /// [`in_stride_order`](crate::launch::Arg::in_stride_order) on a gathered or storage-tiled operand.
     StrideOrderOfAStatedLayout,
     /// A gathered mapping over a storage-tiled binding.
     GatherOfATiledBinding(Tiling),
@@ -86,15 +218,15 @@ pub enum Decline {
     /// A copy engine, or the barrier what it moves lands on, that the device does not have
     /// ([`CopyEngine::runs_on`](crate::launch::CopyEngine::runs_on)).
     DeliveryNotOnDevice(CopyEngine),
-    /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::Boundary)),
+    /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::kind::Boundary::Identity)),
     /// moved by a copy engine that moves memory to memory and fills past the edge with zero.
     IdentityEdgePastDelivery(CopyEngine),
     /// An operand with masking modes of two different monoids
-    /// ([`Boundary::Zero`](crate::Boundary) counting as the sum's identity): a masked read fills
+    /// ([`Boundary::Zero`](crate::kind::Boundary::Zero) counting as the sum's identity): a masked read fills
     /// every position past an edge with one value.
     MixedEdgeFills,
     /// An operand of packed values whose edge reads a monoid's identity
-    /// ([`Boundary::Identity`](crate::Boundary)): a stored word is not one value, so no value's
+    /// ([`Boundary::Identity`](crate::kind::Boundary::Identity)): a stored word is not one value, so no value's
     /// identity fills it.
     IdentityEdgeOfPackedValues,
     /// Lines `bits` long, which the copy engine does not move whole
@@ -169,7 +301,7 @@ pub enum Decline {
     /// the table's to state, and a run is placed whole before any level cuts it.
     IndexedDimensionCut(Dimension),
     /// [`codebook`](crate::TileTensorLaunch::codebook) on values not stored as indices
-    /// ([`Field::Index`](crate::Field::Index)).
+    /// ([`Field::Index`](crate::kind::Field::Index)).
     CodebookOfValuesNotIndices,
     /// [`codebook`](crate::TileTensorLaunch::codebook) with a table that is not a plain one-axis
     /// buffer read one value a line.

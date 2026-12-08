@@ -1,9 +1,19 @@
 //! A tile cut into slices along one dimension, where its holder keeps them ([`DimensionSlices`]).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::prelude::*;
 
 use crate::ops::softmax::Rescale;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::mma::base::MmaData;
+use crate::tile::kind::plane::registers::RegisterData;
 
 /// Who keeps a tile's slices, and so how a slice is read whole.
 #[allow(clippy::large_enum_variant)]

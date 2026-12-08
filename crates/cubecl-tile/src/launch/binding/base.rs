@@ -1,6 +1,6 @@
 //! The [`Arg`] builder, which turns a launched tensor into an operand.
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use core::marker::PhantomData;
 use std::borrow::Cow;
 
@@ -10,11 +10,14 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 
 use super::{Bound, boundaries::Boundaries, derivation::Derivation, labels::Labels};
-use crate::BoundaryPolicy;
-use crate::{
-    Decline, Dimension, Extent, Field, Geometry, Launcher, LineMisfit, Packing, Projection,
-    Storage, StoragePartitioning, TileSpec, VectorTile,
-};
+use crate::layout::storage::partitioning::StoragePartitioning;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::BoundaryPolicy;
+use crate::operand::decline::{Decline, LineMisfit};
+use crate::operand::packing::{Field, Packing};
+use crate::operand::storage::Storage;
+use crate::space::extent::Extent;
+use crate::{Dimension, Geometry, Launcher, Projection, TileSpec};
 
 /// Typestate marker: the operand's dimensions are not yet stated.
 pub struct Unlabelled;

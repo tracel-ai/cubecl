@@ -1,8 +1,9 @@
 //! Where a [`RowChunks::Swizzled`] stage keeps each line of a block row ([`ChunkSwizzle`]).
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::layout::row_arrangement::base::{LineBytes, RowChunks};
 
 /// The XOR chunk swizzle a [`RowChunks::Swizzled`] stage resolves to: a line's chunk is
 /// `XORed` with a key read off its row, so rows read together start on distinct banks.

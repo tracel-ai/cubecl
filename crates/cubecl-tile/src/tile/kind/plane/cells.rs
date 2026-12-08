@@ -7,7 +7,10 @@ use cubecl::ir::ElementPositions;
 use cubecl::prelude::*;
 
 use super::mma::widths::NA;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixViewMut;
 
 /// This unit's first cell, and the cells between two of its turns, when a plane's units take a
 /// sum's cells in turns, a cell each per turn: walked as `range_stepped(first, cells, stride)`.

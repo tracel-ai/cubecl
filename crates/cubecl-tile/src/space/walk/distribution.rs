@@ -3,10 +3,14 @@
 
 use cubecl::prelude::*;
 
-use crate::{
-    ComputeScope, Coords, Count, CubeAxis, Dimension, Extent, Integer, IntegerExpand, Level, Space,
-    Spread,
-};
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::space::coords::Coords;
+use crate::space::extent::Extent;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::cube_axis::CubeAxis;
+use crate::space::partition::spread::Spread;
+use crate::{Dimension, Level, Space};
 
 /// One dimension of a level: walked whole by every instance, or distributed over the level's scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -290,7 +294,9 @@ mod tests {
 
     #[test]
     fn inner_follows_level_dimension_order_and_matches_unit_share() {
-        use crate::{Levels, UnitShare};
+        use crate::algebra::UnitShare;
+        use crate::space::partition::levels::Levels;
+        use crate::space::share::unit_share;
 
         const M: Dimension = Dimension(0);
         const N: Dimension = Dimension(1);
@@ -325,7 +331,7 @@ mod tests {
         assert!(out_n.inner.is_empty());
         assert_eq!(out_n.unspanned, 1);
         assert_eq!(
-            UnitShare::new(&level, &out),
+            unit_share(&level, &out),
             UnitShare::Group { unit_bits: 0b11000 }
         );
     }

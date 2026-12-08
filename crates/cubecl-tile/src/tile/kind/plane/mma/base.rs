@@ -1,5 +1,14 @@
 //! The manual-mma encoding of a plane tile ([`MmaData`]) and its fragment↔memory transports.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::cells::laid_out;
+use crate::tile::kind::plane::cells::store_cells;
+use crate::tile::kind::plane::mma::lane_runs::{
+    instruction_depth, lane_run_steps, load_lane_runs, loads_one_deep_run, mma_execute_lane_runs,
+};
+use crate::tile::kind::plane::mma::steps::load_in_steps;
 use cubecl::{
     cmma::{LdMatrixForm, MatrixIdent, MatrixLayout, MmaDefinition},
     ir::{AccumulatorAsA, ElementPositions},
@@ -8,13 +17,29 @@ use cubecl::{
 
 use super::block_scaled::*;
 use super::widths::*;
+use crate::algebra::monoid::Monoid;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::{Instruction, MmaOperands, MmaShape};
 use crate::ops::matmul::leaf::mma as mma_leaf;
 use crate::ops::matmul::mma_io::LaneVectors;
+use crate::ops::matmul::mma_io::{KeyOrder, LoadMethod, MmaIo};
+use crate::space::base::Space;
+use crate::stage::pipeline::pipelining::FragmentLoads;
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixView;
+use crate::tile::kind::plane::base::PlaneTile;
 use crate::tile::kind::plane::load_matrix::{
     LDMATRIX_ROW_BYTES, PairAxis, along_k, col_major, load_ldmatrix, load_ldmatrix_b8_pair,
     load_ldmatrix_pair, window_cell, window_view,
 };
-use crate::*;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, Registers};
+use crate::tile::slices::{Broadcast, DimensionSlices};
 
 /// One manual-mma fragment: a role's registers plus the shape and transport it dispatches on.
 /// `Clone` duplicates the handle, not the registers.

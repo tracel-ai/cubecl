@@ -13,5 +13,3 @@ pub(crate) mod sum;
 
 pub(crate) use base::*;
 pub(crate) use erased::*;
-pub(crate) use kind::*;
-pub(crate) use normalization::*;

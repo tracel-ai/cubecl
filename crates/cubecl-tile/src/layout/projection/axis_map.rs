@@ -1,6 +1,6 @@
 //! One physical axis of a buffer as an affine combination of dimensions, and its coefficients.
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::space::extent::Extent;

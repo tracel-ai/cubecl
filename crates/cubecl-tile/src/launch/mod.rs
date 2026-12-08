@@ -5,15 +5,17 @@
 pub(crate) mod arg;
 pub(crate) mod base;
 pub(crate) mod binding;
-pub(crate) mod decline;
 pub(crate) mod device_limits;
 pub(crate) mod lined_operands;
-pub(crate) mod spec;
 #[cfg(test)]
 mod test_launches;
-pub(crate) mod vectorization;
 
-pub use crate::ops::matmul::leaf::memory::gather::LhsVectorMisfit;
+pub use crate::operand::boundary::BoundaryPolicy;
+pub use crate::operand::copy_engine::{
+    CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource, TensorMapFacts,
+};
+pub use crate::operand::decline::{Decline, LhsVectorMisfit};
+pub use crate::spec::vectorization::{MaskedExtent, VectorRequirement, Vectorization};
 pub use arg::accumulate::{AccumulateArg, AccumulateArgLaunch};
 pub use arg::destination::{
     Buffered, Destination, DestinationLaunch, OpenedDestination, OpenedDestinationExpand,
@@ -27,9 +29,3 @@ pub use arg::tile_operand::TileOperand;
 pub use arg::tma::{TmaBox, TmaCoordinates, TmaLanding, TmaTerm};
 pub use base::Grid;
 pub use binding::{Arg, Bound, Labelled, Unbound, Unlabelled};
-pub use decline::Decline;
-pub use spec::{
-    BoundaryPolicy, CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource, TensorMapFacts,
-};
-pub(crate) use spec::{Engine, Issuer, Landing, Route};
-pub use vectorization::{MaskedExtent, VectorRequirement, Vectorization};

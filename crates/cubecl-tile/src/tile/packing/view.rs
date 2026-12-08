@@ -16,7 +16,7 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::{e2m1x2, e4m3, e5m2};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
-use crate::{Field, FieldDecode, Packing};
+use crate::operand::packing::{Field, FieldDecode, Packing};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,

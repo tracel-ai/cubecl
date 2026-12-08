@@ -7,8 +7,15 @@ use cubecl::ir::Scope;
 use cubecl::prelude::*;
 
 use super::payload::base::StageRequest;
-use crate::launch::{MemoryKind, MoveDestination, MoveFill, MoveSource};
-use crate::*;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
+use crate::space::partition::level::Level;
+use crate::stage::base::StageStorage;
+use crate::stage::staged::StageElement;
+use crate::tile::base::TileExpand;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::{AddressSpace, MemoryExpand};
+use crate::tile::kind::memory::stage::StageOwner;
 
 /// `operand` moved into its stage of `level`, asked as `request` and owned by `owner`, by the
 /// engine [`CopyEngine::for_move`] chooses for it on the device the kernel expands for. A stage
@@ -107,7 +114,13 @@ mod tests {
     use cubecl::quant::scheme::QuantValue;
 
     use super::*;
+    use crate::operand::packing::{Field, Packing};
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::levels::Levels;
     use crate::test_scope::test_scope;
+    use crate::tile::kind::memory::base::Memory;
+    use crate::tile::kind::memory::stage::SmemStage;
 
     /// [`bare_device`](crate::test_scope::bare_device) with `cp.async` and the barrier its copies
     /// land on.

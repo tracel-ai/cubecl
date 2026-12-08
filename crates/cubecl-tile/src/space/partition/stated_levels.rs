@@ -2,7 +2,11 @@
 //! size and every closed dimension is read.
 
 use super::{CubeOrder, LaunchSpan};
-use crate::{ComputeScope, Count, Coverage, Dimension, Level, Spread};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::spread::Spread;
+use crate::{Dimension, Level};
 
 /// The levels stated so far over the leaf they count up from.
 #[derive(Clone, Debug)]
@@ -366,7 +370,7 @@ impl StatedLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PlaneOrder, UnitCube};
+    use crate::space::partition::plane_order::{PlaneOrder, UnitCube};
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

@@ -1,12 +1,16 @@
 //! The comptime half of an operand.
 
-use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use super::edges::Edges;
-use crate::{
-    Boundary, BoundaryPolicy, Decline, Dimension, Field, Packing, Paging, Projection, Storage,
-};
+use crate::layout::paging::Paging;
+use crate::layout::projection::Projection;
+use crate::operand::boundary::{Boundary, BoundaryPolicy};
+use crate::operand::decline::Decline;
+use crate::operand::packing::{Field, Packing};
+use crate::operand::storage::Storage;
+use crate::space::base::MAX_RANK;
+use crate::space::dimension::Dimension;
 
 /// The comptime half of an operand: how its dimensions address its buffer, how its edges read,
 /// how its values sit in words and how its buffer is stored. Which engine moves it into a stage is
@@ -29,9 +33,9 @@ pub struct TileSpec {
     /// What this operand's storage tiles are to the windows it is read through.
     storage: Storage,
     /// How the buffer is stored: its stated storage tiles, finest first, as its
-    /// [`StoragePartitioning`](crate::StoragePartitioning) reads back. Empty for a plain buffer.
+    /// [`StoragePartitioning`](crate::layout::StoragePartitioning) reads back. Empty for a plain buffer.
     /// What a load of it covers is the kernel's to pick
-    /// ([`VectorTile::new`](crate::VectorTile::new)). Read in order from the finest tile, and
+    /// ([`VectorTile::new`](crate::layout::VectorTile::new)). Read in order from the finest tile, and
     /// stated whole.
     stored_tiles: Vec<(Dimension, usize)>,
     /// The dimensions a page table resolves where the buffer is a pool of pages read as sequences
@@ -115,7 +119,7 @@ impl TileSpec {
     }
 
     /// This spec over a buffer stored as `tiles`, finest first, as its
-    /// [`StoragePartitioning`](crate::StoragePartitioning) reads back.
+    /// [`StoragePartitioning`](crate::layout::StoragePartitioning) reads back.
     pub fn stored(mut self, tiles: &[(Dimension, usize)]) -> Self {
         self.stored_tiles = tiles.to_vec();
         self

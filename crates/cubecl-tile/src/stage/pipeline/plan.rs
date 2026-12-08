@@ -1,7 +1,11 @@
 //! Comptime plan shared by every slot of one stages ([`StagePlan`]).
 
 use super::payload::base::StageOperand;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::partition::level::Level;
+use crate::stage::pipeline::slot::FIRST_SLOT;
+use crate::stage::rendezvous::base::Rendezvous;
+use crate::tile::kind::memory::stage::StageOwner;
 
 /// When a slot's buffer is brought to its region across the walk.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -131,6 +135,9 @@ fn walk_invariant(level: &Level, space: &Space, operand: &StageOperand) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::copy_engine::CopyEngine;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::levels::Levels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

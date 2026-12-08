@@ -1,13 +1,28 @@
 //! The tensor-core leaf: `acc += lhs · rhs` via `cmma::execute`, with non-fragment operands
 //! loaded into transient `A`/`B` fragments.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout},
     prelude::*,
 };
 
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::ops::matmul::instruction::Instruction;
 use crate::ops::matmul::leaf::Side;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::plane::base::PlaneTile;
+use crate::tile::kind::plane::cmma::CmmaData;
 
 /// [`CmmaData::mma`]: `this += lhs · rhs` through the tensor cores.
 #[cube]

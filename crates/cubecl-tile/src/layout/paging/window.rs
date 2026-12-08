@@ -1,6 +1,6 @@
 //! What a window cut over a pool of pages proves of the pages its lines lie in.
 
-use crate::*;
+use crate::algebra::division::gcd;
 
 /// The most pages a window pins: each is a register its lines pick from and a table read at its
 /// cut. A window reaching more resolves its lines one by one.

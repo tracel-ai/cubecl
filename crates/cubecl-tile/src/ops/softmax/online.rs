@@ -8,8 +8,11 @@ use cubecl::prelude::*;
 use crate::dialect::LogsumexpOp;
 use crate::ops::softmax::Rescale;
 use crate::ops::softmax::accumulator::SoftmaxAccumulator;
+use crate::space::dimension::Dimension;
 use crate::space::path::Path;
-use crate::*;
+use crate::space::region::Region;
+use crate::tile::base::Tile;
+use crate::tile::slices::DimensionSlices;
 
 /// The running max `m` and sum `l` of every slice along `dimension` of a score, in the registers of
 /// its holder.
@@ -115,7 +118,7 @@ impl<E: Float> OnlineSoftmax<E> {
     ///
     /// `bias` is a procedural tile windowed to the same region as `score`. A masked cell's bias is
     /// `E::min_value()`; a slice whose every cell so far is masked holds zeros and a zero sum. A
-    /// bias zero everywhere ([`Procedural::zero`]) is no bias: the max is then taken over the raw
+    /// bias zero everywhere ([`Procedural::zero`](crate::procedural::Procedural::zero)) is no bias: the max is then taken over the raw
     /// scores and scaled once a slice, and each cell's `exp(score · scale − max)` is one
     /// multiply-add and one exponential, `score · scale` never stored. On a plane's window the
     /// caller also meets the plane before it.

@@ -4,6 +4,11 @@
 //! runs them: the
 //! cube's, or, for a stage one plane owns, that plane's.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::layout::projection::carriers::dimension_offset;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::{Access, Guard, Overhang, WindowStorage};
+use crate::tile::kind::memory::view::projected::dimension_projection;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
@@ -12,7 +17,46 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, Coords2d, CoordsDyn},
 };
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::algebra::unit_share::UnitShare;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::paging::window::WindowCut;
+use crate::layout::projection::axis_map::{Composition, DimensionTerm, Divisor, Scale};
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::in_kernel::ProjectionInKernel;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::RowArrangement;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::{Boundary, BoundaryModes};
+use crate::operand::decline::Decline;
+use crate::operand::packing::{Field, Packing};
+use crate::operand::storage::Storage;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::space::step::Step;
+use crate::spec::indexing::placed_axis;
+use crate::stage::staged::StageElement;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::memory::view::flat::{FlatLayout, FlatView, FlatViewMut};
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::matrix::{MatrixViewMut, ProjectedMatrix, TileMatrix};
+use crate::tile::kind::memory::view::projected::TileLayout;
+use crate::tile::kind::memory::view::windowed::{PastEdge, WindowedView, WindowedViewMut};
+use crate::tile::kind::memory::window::Window;
+use crate::tile::packing::view::PackedView;
 
 #[cube]
 pub fn view<T: Numeric, W: Size>(this: &Tile) -> View<'_, Vector<T, W>, CoordsDyn> {
@@ -835,7 +879,7 @@ fn descended_to(
             storage: this.access().storage.below(step.depth, &step.level, space),
             delivery: this.access().delivery,
         }),
-        comptime!(UnitShare::new(&step.level, space).under(this.unit_share())),
+        comptime!(crate::space::share::unit_share(&step.level, space).under(this.unit_share())),
         // Per level: the level's space still has the dimension the projection dropped.
         comptime!(SplitShare::new(&step.level, &step.space, space).under(this.split_share())),
     )
@@ -1619,6 +1663,9 @@ fn zeroed_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::base::StageStorage;
+    use crate::tile::kind::base::TileKindExpand;
+    use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 

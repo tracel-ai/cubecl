@@ -8,8 +8,9 @@ use cubecl::prelude::*;
 use cubecl::quant::scheme::ScaleDtype;
 use half::f16;
 
-use crate::tile::kind::plane::mma::lane_runs::E2M1_PER_WORD;
-use crate::{Field, Packing, values_at};
+use crate::operand::packing::E2M1_PER_WORD;
+use crate::operand::packing::{Field, Packing};
+use crate::tile::packing::view::values_at;
 
 /// Where decoded values land, which decides how a [`Decoder`] reads and scales them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

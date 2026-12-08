@@ -11,8 +11,8 @@ use test_cubecl::post_processing::fp4::E2M1_F16_LIFT;
 use test_cubecl::post_processing::minifloat::fp8_f16_lift;
 use test_cubecl::quant::scheme::QuantValue;
 
-use super::Field;
 use super::view::{pack_line, unpack_line};
+use crate::operand::packing::Field;
 
 /// Two words of `field`'s codes packed from `values` and unpacked into `out`.
 #[allow(clippy::needless_range_loop)]

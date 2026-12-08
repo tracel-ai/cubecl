@@ -3,10 +3,15 @@
 use cubecl::prelude::*;
 
 use super::distribution::quotient_rounded_up;
-use crate::{
-    ComputeScope, Coords, CubeAxis, CubeOrder, DimensionDistribution, Integer, IntegerExpand,
-    Level, LevelTiles, PlaneOrder, Space, cube_positions,
-};
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::space::coords::Coords;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::cube_axis::CubeAxis;
+use crate::space::partition::cube_order::{CubeOrder, cube_positions};
+use crate::space::partition::plane_order::PlaneOrder;
+use crate::space::walk::distribution::DimensionDistribution;
+use crate::space::walk::level_tiles::LevelTiles;
+use crate::{Level, Space};
 
 /// This plane's or unit's tiles of `level`, a level spanning the launch, along each dimension of
 /// `space`: along each of the level's dimensions the first tile's

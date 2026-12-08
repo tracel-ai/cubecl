@@ -2,9 +2,16 @@
 //! [`DimensionSlices`] runs on it, the plane's units taking each slice's cells in turns and meeting
 //! on the slice's partials.
 
+use crate::tile::accumulator::base::line_cell;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::flat::FlatViewMut;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::slices::{Broadcast, DimensionSlices};
 
 /// Load `load` of slice `slice` of a window of `loads` loads a slice, slices laid one after another.
 #[cube(harness)]

@@ -11,7 +11,8 @@ use cubecl::prelude::Scalar;
 use cubecl::quant::scheme::QuantValue;
 use cubecl::quant::scheme::ScaleDtype;
 
-use crate::tile::kind::plane::mma::lane_runs::E2M1_PER_WORD;
+/// `e2m1` codes packed into one `u32` word (4 bits each).
+pub const E2M1_PER_WORD: usize = 8;
 
 /// How an operand's values sit in memory.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

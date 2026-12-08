@@ -1,11 +1,18 @@
 //! In-kernel evaluation of a [`Projection`] ([`ProjectionInKernel`]) and the walks over it
 //! ([`Anchor`]).
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::layout::projection::axis_map::{Divisor, Quotient, Radix, Scale, TermStep};
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::projection::walk_units::WalkUnits;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
 
 /// A [`Layout`] mapping a tile's logical coordinate to its window's physical one:
 /// `phys[pa] = (Σ logical[dimension] * scale + residue) / divisor`, constant offsets excluded; a
@@ -619,6 +626,7 @@ impl Layout for ProjectionInKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 

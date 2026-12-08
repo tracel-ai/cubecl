@@ -2,10 +2,11 @@
 
 use cubecl::prelude::*;
 
-use crate::launch::arg::destination::OpenedDestination;
-use crate::{Region, Tile, TileExpand};
+use super::opened::OpenedDestination;
+use crate::space::region::Region;
+use crate::tile::base::{Tile, TileExpand};
 
-/// A [`Destination`](super::Destination) as served to a kernel, from the start of the kernel to
+/// A [`Destination`](crate::launch::Destination) as served to a kernel, from the start of the kernel to
 /// its end.
 ///
 /// # Assumptions

@@ -2,7 +2,8 @@
 
 use cubecl::zspace::SmallVec;
 
-use crate::{Dimension, MAX_RANK, Space};
+use crate::space::base::MAX_RANK;
+use crate::{Dimension, Space};
 
 /// One dimension a walk moves along, and how far one count of it moves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

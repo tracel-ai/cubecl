@@ -1,10 +1,13 @@
 //! [`RegisterSlotFiller`]: a slot filled through registers.
 
+use crate::comptime_only;
 use cubecl::prelude::*;
 
 use super::slot_filler::{Reach, SlotFiller, SlotFillerExpand};
+use crate::space::region::Region;
+use crate::stage::pipeline::base::Stages;
 use crate::stage::pipeline::payload::base::{Payload, PayloadExpand};
-use crate::*;
+use crate::stage::pipeline::payload::pair::OperandPair;
 
 /// Fills a slot through registers: all of a unit's loads of the slot issue before its first
 /// store ([`Stages::fill_through_registers`]).

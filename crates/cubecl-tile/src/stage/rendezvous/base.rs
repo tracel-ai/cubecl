@@ -1,9 +1,16 @@
 //! [`Meeting`], the fill-vs-read rendezvous of one staging slot, and its [`Rendezvous`] strategy.
 
+use crate::stage::transport::base::fill_from;
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::barrier::Barrier;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::operand::copy_engine::{CopyEngine, Issuer, Landing};
+use crate::space::base::Space;
+use crate::stage::engine::tma::issue_box;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::stage::StageOwner;
 
 /// How a slot rendezvouses its fill against its read, fixed at construction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +72,15 @@ impl Rendezvous {
 }
 
 impl Rendezvous {
+    /// The synchronization required to materialize a source delivered by `engine` in a staging
+    /// slot: the cube's for a stage the units wrote themselves, an mbarrier for any other.
+    pub fn for_engine(engine: CopyEngine) -> Rendezvous {
+        match engine.landing() {
+            Landing::OnReturn => Rendezvous::Cube,
+            Landing::Arrivals | Landing::Bytes => Rendezvous::Barrier,
+        }
+    }
+
     /// [`for_deliveries`](Self::for_deliveries) of a plane's own stages: they meet on
     /// `sync_plane`.
     fn for_plane_stages(deliveries: &[CopyEngine], fillers: usize) -> Rendezvous {
@@ -72,7 +88,7 @@ impl Rendezvous {
             fillers == 0
                 && deliveries
                     .iter()
-                    .all(|delivery| delivery.rendezvous() == Rendezvous::Cube),
+                    .all(|&delivery| Self::for_engine(delivery) == Rendezvous::Cube),
             "Slot: a stage one plane owns is filled by that plane's units alone, so neither an \
              async copy nor planes set aside to fill can deliver it"
         );
@@ -86,8 +102,8 @@ impl Rendezvous {
         } else {
             Rendezvous::Cube
         };
-        deliveries.iter().fold(floor, |sync, delivery| {
-            match (sync, delivery.rendezvous()) {
+        deliveries.iter().fold(floor, |sync, &delivery| {
+            match (sync, Self::for_engine(delivery)) {
                 (Rendezvous::Barrier, _) | (_, Rendezvous::Barrier) => Rendezvous::Barrier,
                 (Rendezvous::Cube, Rendezvous::Cube) => Rendezvous::Cube,
                 (Rendezvous::Plane, _) | (_, Rendezvous::Plane) => {
@@ -457,5 +473,19 @@ mod tests {
     #[should_panic(expected = "filled by that plane's units alone")]
     fn a_planes_own_stage_takes_no_filling_planes() {
         Rendezvous::for_deliveries(&[CopyEngine::Units], 1, StageOwner::Plane { planes: 4 });
+    }
+
+    #[test]
+    fn for_engine_maps_landing_to_cube_or_barrier() {
+        assert_eq!(Rendezvous::for_engine(CopyEngine::Units), Rendezvous::Cube);
+        assert_eq!(
+            Rendezvous::for_engine(CopyEngine::LoadMatrix),
+            Rendezvous::Cube
+        );
+        assert_eq!(
+            Rendezvous::for_engine(CopyEngine::AsyncCopy),
+            Rendezvous::Barrier
+        );
+        assert_eq!(Rendezvous::for_engine(CopyEngine::Tma), Rendezvous::Barrier);
     }
 }

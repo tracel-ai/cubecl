@@ -3,8 +3,8 @@
 use cubecl::ir::dialect::cmp::{FMaxNanOp, FMinNanOp};
 use cubecl::prelude::*;
 
-use crate::Monoid;
-use crate::space::UnitShare;
+use super::monoid::Monoid;
+use super::unit_share::UnitShare;
 
 /// A value a [`Monoid`] combines, and how each monoid combines it. A monoid is a carrier, an
 /// operation and an identity, so the carrier says what each monoid it has does on it.

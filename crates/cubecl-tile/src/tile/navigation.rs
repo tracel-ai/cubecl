@@ -1,8 +1,23 @@
 //! The tiles a [`Tile`] holds: the window at a coordinate, a walk over its regions, a page entry.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::projection::witness::Witness;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::space::step::Step;
+use crate::space::walk::base::Walk;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::PlaneTile;
+use crate::tile::kind::plane::matrix_grid::MatrixGrid;
 
 #[cube]
 pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {

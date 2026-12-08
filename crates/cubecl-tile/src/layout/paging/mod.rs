@@ -24,5 +24,3 @@ pub(crate) mod window;
 
 pub use base::Paging;
 pub use page_entry::PageEntry;
-pub(crate) use page_table::PageTable;
-pub(crate) use window::WindowCut;

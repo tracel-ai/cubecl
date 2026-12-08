@@ -15,7 +15,9 @@
 //! [`planes_across`](Levels::planes_across) it.
 
 use super::{CubeOrder, LaunchSpan, PlaneOrder, StatedLevel, StatedLevels, UnitCube};
-use crate::{ComputeScope, Coverage, Dimension, Level};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::coverage::Coverage;
+use crate::{Dimension, Level};
 
 /// A partitioning stated from the leaf up.
 ///
@@ -335,7 +337,9 @@ impl Levels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Count, Partitioning, Space, Spread};
+    use crate::space::partition::count::Count;
+    use crate::space::partition::spread::Spread;
+    use crate::{Partitioning, Space};
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -432,9 +436,18 @@ mod tests {
             .cubes(&[B])
             .build();
         assert_eq!(levels.len(), 3);
-        assert_eq!(levels[0].cube_axis(B), Some(crate::CubeAxis::Z));
-        assert_eq!(levels[1].cube_axis(M), Some(crate::CubeAxis::X));
-        assert_eq!(levels[1].cube_axis(N), Some(crate::CubeAxis::Y));
+        assert_eq!(
+            levels[0].cube_axis(B),
+            Some(crate::space::partition::cube_axis::CubeAxis::Z)
+        );
+        assert_eq!(
+            levels[1].cube_axis(M),
+            Some(crate::space::partition::cube_axis::CubeAxis::X)
+        );
+        assert_eq!(
+            levels[1].cube_axis(N),
+            Some(crate::space::partition::cube_axis::CubeAxis::Y)
+        );
         assert_eq!(crate::Indexing::Run(M).read_at(&[B], &levels), Ok(Some(0)));
         let space = Space::new(&[(B, 3), (M, 64), (N, 32), (K, 8)]);
         let partitioning = Partitioning::new(space, levels);
@@ -513,7 +526,10 @@ mod tests {
             .build();
         assert_eq!(levels[0].count(K), Some(Count::AllAcross(4)));
         assert_eq!(levels[0].tile(K), Some(16));
-        assert_eq!(levels[0].cube_axis(K), Some(crate::CubeAxis::Z));
+        assert_eq!(
+            levels[0].cube_axis(K),
+            Some(crate::space::partition::cube_axis::CubeAxis::Z)
+        );
         assert_eq!(levels[1].count(K), Some(Count::All));
     }
 

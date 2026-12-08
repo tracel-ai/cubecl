@@ -1,11 +1,23 @@
 //! A tile the plane holds in its units: loaded once, coalesced, and shared by shuffle.
 //! Unit `t` holds line `t`, so the box must not hold more lines than the plane has units.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::span::plane_span;
 use cubecl::{ir::ElemType, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::projection::base::Projection;
+use crate::operand::packing::{Field, Packing};
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::partition::level::Level;
+use crate::space::step::Step;
+use crate::stage::base::UnitRead;
+use crate::tile::base::Tile;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 // Words one line holds, bound where the tile is opened.
 define_size!(pub LW);

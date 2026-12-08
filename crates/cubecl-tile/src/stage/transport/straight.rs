@@ -1,11 +1,28 @@
 //! The straight transport: the destination filled whole lines at a time, in its own physical order,
 //! or in the source's where an engine moves them.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::stage::stage_compaction;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::padded::widened_shape;
-use crate::*;
+use crate::layout::compaction::base::Compaction;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::extent::Extent;
+use crate::space::partition::level::Level;
+use crate::stage::engine::base::move_lines;
+use crate::stage::engine::sync_per_unit::sync_lines;
+use crate::stage::transport::padded::Padding;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
 
 #[cube]
 pub fn fill_straight<I2: Numeric, WP2: Size>(

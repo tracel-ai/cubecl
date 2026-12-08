@@ -6,12 +6,15 @@
 //! hold the load's values, so an NVFP4 buffer whose word runs along `K` and whose next pieces are
 //! two words along `K` and two columns loads 32 values as 16 along `K` by 2 along `N`.
 
+use crate::operand::decline::TileMisfit;
+use crate::space::coords::Coords;
+use crate::space::extent::Extent;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::{
-    Coords, Dimension, Extent, Projection, Space, TileMisfit,
+    Dimension, Projection, Space,
     algebra::{Integer, IntegerExpand},
     comptime_only,
 };

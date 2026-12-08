@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::Coords;
+use crate::space::coords::Coords;
 
 /// [`Geometry`](crate::Geometry)'s kernel-side twin.
 #[derive(CubeType, Clone)]

@@ -8,6 +8,8 @@
 //! [`SmemCyclicAccumulation`] synchronizes, which a box of fewer fragments than writers lands one
 //! writer at a time.
 
+use crate::tile::accumulator::base::line_cell;
+use crate::tile::kind::memory::base::Overhang;
 use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
@@ -17,7 +19,16 @@ use cubecl_std::tensor::{
     WritesLines,
 };
 
-use crate::*;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::LineBytes;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::partition::level::Level;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::{Backing, Memory};
+use crate::tile::kind::memory::stage::StageForm;
+use crate::tile::kind::raw::RawCall;
 
 /// A cube's shared-memory accumulator over one box, summing in `A` and read back as `T`, with a
 /// slot of its own for each of `writers` writers.

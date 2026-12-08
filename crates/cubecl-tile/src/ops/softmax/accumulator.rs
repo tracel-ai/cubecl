@@ -5,7 +5,7 @@ use core::f64::consts::LN_2;
 use cubecl::prelude::*;
 
 use super::online::OnlineSoftmaxState;
-use crate::{Integer, IntegerExpand};
+use crate::algebra::constant::{Integer, IntegerExpand};
 
 /// Accumulates the running max and sum of each of `slices` slices of a score, block after block,
 /// in its holder's registers.

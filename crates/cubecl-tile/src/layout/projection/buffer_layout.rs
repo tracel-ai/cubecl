@@ -1,10 +1,25 @@
 //! The runtime half of a [`Projection`] over one buffer: its shape and strides, dotted in-kernel.
 
+use crate::algebra::constant::{Integer, IntegerExpand, IntegerSeq, IntegerSeqExpand};
+use crate::layout::projection::carriers::logical_extent;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords1d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::paging::page_table::PageTable;
+use crate::layout::paging::window::WindowCut;
+use crate::layout::projection::axis_map::Radix;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::in_kernel::ProjectionInKernel;
+use crate::layout::projection::piece_split::PieceSplit;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::RowArrangement;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::row_arrangement::swizzle::{ChunkSwizzle, swizzled_line};
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
 
 /// In-kernel twin of cubecl's `TiledViewLayout` over a buffer's physical coordinates, one per
 /// buffer axis: their offset once paged, placed and dotted with the strides, with no division.
@@ -440,6 +455,7 @@ fn spanned_coord(moved: u32, #[comptime] swizzle: ChunkSwizzle, #[comptime] s: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::row_arrangement::base::LineBytes;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
