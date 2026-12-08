@@ -1556,11 +1556,47 @@ fn picked_vector<T: Numeric, W: Size, N: Size>(
     let mut vector = vector;
     let line = view.read((line_row, cell / comptime!(width as u32)));
     let start = cell % comptime!(width as u32);
-    #[unroll]
-    for e in 0..vector_size {
-        vector.insert(e, line.extract_dynamic((start + e as u32).cast::<usize>()));
+    // R24 spike: cells narrower than a word, the line and the vector whole words, are picked a
+    // word at a time: one select a word, where a cell at a time takes each byte apart and puts it
+    // back. The element is read at expansion, as `load_fragment` reads it.
+    let values = elem_type_of::<T>();
+    let value_bits = comptime!(values.size_bits());
+    let by_words = comptime!(
+        value_bits < 32
+            && (width * value_bits).is_multiple_of(32)
+            && (vector_size * value_bits).is_multiple_of(32)
+    );
+    if by_words {
+        vector = picked_words::<T, W, N>(line, start, vector_size, width, value_bits);
+    } else {
+        #[unroll]
+        for e in 0..vector_size {
+            vector.insert(e, line.extract_dynamic((start + e as u32).cast::<usize>()));
+        }
     }
     vector
+}
+
+/// R24 spike: [`picked_vector`]'s `vector_size` cells from `start` of `line`, picked as the words
+/// that hold them.
+#[cube]
+fn picked_words<T: Numeric, W: Size, N: Size>(
+    line: Vector<T, W>,
+    start: u32,
+    #[comptime] vector_size: usize,
+    #[comptime] width: usize,
+    #[comptime] value_bits: usize,
+) -> Vector<T, N> {
+    let size!(LW) = comptime!(width * value_bits / 32);
+    let size!(VW) = comptime!(vector_size * value_bits / 32);
+    let words = Vector::<u32, LW>::reinterpret(line);
+    let first = start / comptime!((32 / value_bits) as u32);
+    let mut picked = Vector::<u32, VW>::empty();
+    #[unroll]
+    for w in 0..comptime!(vector_size * value_bits / 32) {
+        picked.insert(w, words.extract_dynamic((first + w as u32).cast::<usize>()));
+    }
+    Vector::<T, N>::reinterpret(picked)
 }
 
 /// [`covered_vector`] read whole at the register's width: a register vector starts at a multiple
