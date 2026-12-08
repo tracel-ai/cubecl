@@ -1494,7 +1494,10 @@ pub trait ServerCommunication {
     /// names, for kernels on other devices to bind.
     ///
     /// The caller keeps the allocation bound for as long as it hands the
-    /// address out, which keeps it in place.
+    /// address out, which keeps it in place. The allocation is
+    /// [shared](crate::memory_management::ManagedMemoryDescriptor::share) once
+    /// it answers: its write failures live in its record from then on, for
+    /// this device and its peers alike.
     ///
     /// # Errors
     ///
@@ -1506,15 +1509,16 @@ pub trait ServerCommunication {
         Err(ServerError::no_device_transport(Collective::PeerAccess))
     }
 
-    /// A kernel on another device finished enqueuing the writes it makes to
-    /// `written`, buffers of this device: the failure that stopped it, or
-    /// `None` when it was enqueued.
+    /// Work outside this device that was to write `written`, buffers of this
+    /// device, finished: the failure that stopped it, or `None` when it was
+    /// enqueued. Peers record their writes on shared memory instead, so the
+    /// caller is a copy between devices.
     ///
     /// A failure taints them as a failed launch here would, so a read fails
     /// on the cause, and an enqueued write releases a failure they carried.
-    /// The default does nothing: a runtime without peer access never shares
-    /// a buffer. A runtime that [imports](crate::client::Client::import_host_memory)
-    /// host memory taints them, which a host copy of a failed import relies on.
+    /// The default does nothing. A runtime that
+    /// [imports](crate::client::Client::import_host_memory) host memory taints
+    /// them, which a host copy of a failed import relies on.
     #[allow(unused_variables)]
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {}
 }
