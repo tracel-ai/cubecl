@@ -66,6 +66,37 @@ fn test_recursive_execution_different_state() {
     });
 }
 
+#[test]
+fn test_a_service_failing_to_start_leaves_the_other_services_of_its_device_serving() {
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+    let device_id = context.device_id();
+    // Touch the sibling first so lazy transports have it initialized before the failure.
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+
+    let started = std::panic::catch_unwind(move || {
+        DeviceHandle::<UnavailableService>::new(device_id).submit_blocking(|_state| {})
+    });
+
+    let payload = started.expect_err("starting an unavailable service should panic");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| {
+            payload
+                .downcast_ref::<std::string::String>()
+                .map(|message| message.as_str())
+        })
+        .expect("the start panic should carry a string message");
+    assert!(
+        message.contains("the device this service starts on is unavailable"),
+        "unexpected panic message: {message}"
+    );
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+}
+
 #[derive(Debug, Clone, Default, new)]
 /// Type is only to create different type ids. Device ids come from the test fixture,
 /// so this only exists to keep the [`Device`] implementation below compiling.
@@ -96,6 +127,18 @@ impl<const TYPE: u8> Device for TestDevice<TYPE> {
 impl<const T: usize> DeviceService for TestDeviceState<T> {
     fn init(_device_id: DeviceId) -> Self {
         TestDeviceState { counter: 0 }
+    }
+
+    fn utilities(&self) -> ServerUtilitiesHandle {
+        Arc::new(())
+    }
+}
+
+struct UnavailableService;
+
+impl DeviceService for UnavailableService {
+    fn init(_device_id: DeviceId) -> Self {
+        panic!("the device this service starts on is unavailable");
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
