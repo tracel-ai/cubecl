@@ -6,6 +6,7 @@ use cubecl_zspace::{Shape, Strides};
 use crate::{
     memory_management::{
         ManagedMemoryBinding, ManagedMemoryHandle, ManagedMemoryId, WeakMemoryBinding,
+        WriteFailureRecord,
     },
     server::{CopyDescriptor, IoError, PeerAccess, TensorMapBinding},
 };
@@ -452,6 +453,12 @@ impl BufferBinding {
     /// writing through it lands.
     pub fn range(&self) -> core::ops::Range<u64> {
         self.offset_start.unwrap_or(0)..self.size - self.offset_end.unwrap_or(0)
+    }
+
+    /// The taint of the allocation this binding names, once it is shared
+    /// with peers: its failures are held there instead of on its slice.
+    pub fn write_failures(&self) -> Option<&WriteFailureRecord> {
+        self.memory.descriptor().write_failures()
     }
 
     /// The identity a claim on this binding is stored under: the allocation

@@ -52,6 +52,13 @@ fn copy_from_peer(input: &Peer<[u32]>, out: &mut [u32]) {
 }
 
 #[cube(launch)]
+fn double_peer(values: &mut Peer<[f32]>) {
+    if ABSOLUTE_POS < values.len() {
+        values[ABSOLUTE_POS] *= 2.0;
+    }
+}
+
+#[cube(launch)]
 fn increment_peer_counter(counter: &mut Peer<[Atomic<u32>]>) {
     counter[0].fetch_add(1u32);
 }
@@ -785,6 +792,65 @@ pub fn test_peer_writes_of_halves_clear_a_failed_owner_write<R: Runtime>() {
     assert_eq!(f32::from_bytes(&actual), [2.0, 2.0]);
 }
 
+/// A peer kernel that reads and writes memory a failed peer kernel left does
+/// not run, so the memory stays failed: reading it is what it needs, and only
+/// a write that reads nothing of it, a write-only peer kernel or a write on
+/// its owner, clears the failure.
+pub fn test_a_peer_kernel_reading_and_writing_a_failed_range_keeps_it_failed<R: Runtime>() {
+    let Some((local, remote)) = peers::<R>(PeerAccess::Memory) else {
+        return;
+    };
+    let output = remote.share_with_peers(&zeros(&remote, 1)).unwrap();
+    block_on(remote.sync()).unwrap();
+
+    launch_rejected_into_peer(&local, &output, "peer writer");
+    double_peer::launch(
+        &local,
+        CubeCount::new_single(),
+        CubeDim::new_1d(1),
+        peer_arg(&output, 1),
+    );
+    block_on(local.sync()).unwrap();
+    let err = remote
+        .read_one(output.clone())
+        .expect_err("a kernel reading the failed range should not run")
+        .to_string();
+    assert!(
+        err.contains("peer writer"),
+        "the read must name the peer's failure, got: {err}"
+    );
+
+    let input = local.create_from_slice(f32::as_bytes(&values(1)));
+    scale_to(&local, input, &output, 1);
+    block_on(local.sync()).unwrap();
+    let actual = remote.read_one(output).unwrap();
+    assert_eq!(f32::from_bytes(&actual), [2.0]);
+}
+
+/// A launch on the owner reading shared memory a failed peer kernel left does
+/// not run, and its outputs carry the peer's failure.
+pub fn test_an_owner_launch_on_a_failed_shared_input_is_skipped<R: Runtime>() {
+    let Some((local, remote)) = peers::<R>(PeerAccess::Memory) else {
+        return;
+    };
+    let shared = remote.share_with_peers(&zeros(&remote, 1)).unwrap();
+    block_on(remote.sync()).unwrap();
+
+    launch_rejected_into_peer(&local, &shared, "peer writer");
+    block_on(local.sync()).unwrap();
+
+    let out = zeros(&remote, 1);
+    scale(&remote, shared, out.clone(), 1);
+    let err = remote
+        .read_one(out)
+        .expect_err("the owner launch should not run on a failed input")
+        .to_string();
+    assert!(
+        err.contains("peer writer"),
+        "the read must name the peer's failure, got: {err}"
+    );
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_peer {
@@ -902,6 +968,20 @@ macro_rules! testgen_peer {
             #[$crate::runtime_tests::test_log::test]
             fn test_peer_writes_of_halves_clear_a_failed_owner_write() {
                 cubecl_core::runtime_tests::peer::test_peer_writes_of_halves_clear_a_failed_owner_write::<
+                    TestRuntime,
+                >();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_a_peer_kernel_reading_and_writing_a_failed_range_keeps_it_failed() {
+                cubecl_core::runtime_tests::peer::test_a_peer_kernel_reading_and_writing_a_failed_range_keeps_it_failed::<
+                    TestRuntime,
+                >();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_an_owner_launch_on_a_failed_shared_input_is_skipped() {
+                cubecl_core::runtime_tests::peer::test_an_owner_launch_on_a_failed_shared_input_is_skipped::<
                     TestRuntime,
                 >();
             }

@@ -10,10 +10,7 @@
 
 use crate::id::KernelId;
 use crate::logging::ServerLogger;
-use crate::memory_management::{
-    Claim, ErrorGraph, FailureId, ManagedMemoryBinding, RecordReader, SkippedLaunch,
-    WriteFailureRecord,
-};
+use crate::memory_management::{Claim, ErrorGraph, FailureId, ManagedMemoryBinding, SkippedLaunch};
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{ReadFailure, StreamFactory, StreamMemory, StreamPool, base};
 use alloc::sync::Arc;
@@ -244,7 +241,7 @@ pub trait FailureStore {
         // every launch that succeeds, so it may not cost a formatted string
         // or a stack walk. See [`ServerError::TornDown`].
         let provisional = failures.graph.insert(ServerError::TornDown);
-        taint_provisionally(pool, provisional, written.iter(), &mut failures.graph);
+        taint_slices(pool, provisional, written.iter(), &mut failures.graph);
         Some(provisional)
     }
 
@@ -263,8 +260,8 @@ pub trait FailureStore {
         match error {
             None => self.written(written.iter()),
             Some(error) => {
-                record_failure(written.iter(), error);
-                let (_, failures) = self.split();
+                let (pool, failures) = self.split();
+                fail_shared(pool, written.iter(), error, &mut failures.graph);
                 failures.logger.log_failure(error);
                 if let Some(provisional) = provisional {
                     failures.graph.replace(provisional, error.clone());
@@ -290,60 +287,49 @@ enum BytesClaim {
     Shared(ServerError),
 }
 
-/// [`base::taint_with`] for the provisional failure of a write scope: memory
-/// shared with peers records the write as in flight instead, which only its
-/// owner reads as unwritten, so a peer kernel the caller ordered after it is
-/// not refused while the scope is open.
-fn taint_provisionally<'a, F>(
-    pool: &mut StreamPool<F>,
-    provisional: FailureId,
-    written: impl Iterator<Item = &'a BufferBinding>,
-    graph: &mut ErrorGraph,
-) where
-    F: StreamFactory<Stream: StreamMemory>,
-{
-    for handle in written {
-        match (
-            handle.memory.descriptor().write_failures(),
-            pool.try_get_mut(&handle.stream),
-        ) {
-            (Some(record), _) => record.writing(handle.range()),
-            (None, Some(stream)) => stream.taint(handle, provisional, graph),
-            (None, None) => {}
-        }
-    }
-}
-
-/// What claims the bytes `handle` names. Shared memory answers from its record
-/// alone: a peer's write clears a failure there that this device's own
-/// bookkeeping would still hold.
+/// What claims the bytes `handle` names: its slice, then for memory shared
+/// with peers its record. On shared memory the slice holds only the
+/// provisional failure of a write scope this device left open.
 fn claim_on<F: StreamFactory<Stream: StreamMemory>>(
     pool: &StreamPool<F>,
     handle: &BufferBinding,
 ) -> Option<BytesClaim> {
-    match shared_record(handle) {
-        Some(record) => record
-            .failure(handle.range(), RecordReader::Owner)
-            .map(BytesClaim::Shared),
-        None => pool
-            .try_get(&handle.stream)
-            .and_then(|stream| stream.failure(handle))
-            .map(BytesClaim::Own),
-    }
+    let own = pool
+        .try_get(&handle.stream)
+        .and_then(|stream| stream.failure(handle))
+        .map(BytesClaim::Own);
+    own.or_else(|| {
+        handle
+            .write_failures()?
+            .failure(handle.range())
+            .map(BytesClaim::Shared)
+    })
 }
 
-/// The record of the write failures of `binding`'s allocation, once it is
-/// shared with peers.
-fn shared_record(binding: &BufferBinding) -> Option<&WriteFailureRecord> {
-    binding.memory.descriptor().write_failures()
-}
-
-/// Work writing `written` failed with `error`: the shared ones carry it for
-/// this device and its peers.
-fn record_failure<'a>(written: impl Iterator<Item = &'a BufferBinding>, error: &ServerError) {
+/// Points the slices of `written` at `failure`, memory shared with peers
+/// included: the provisional failure of a write scope, which only this device
+/// reads, so a peer never takes a lock or sees a failure while it is open.
+fn taint_slices<'a, F: StreamFactory<Stream: StreamMemory>>(
+    pool: &mut StreamPool<F>,
+    failure: FailureId,
+    written: impl Iterator<Item = &'a BufferBinding>,
+    graph: &mut ErrorGraph,
+) {
     for binding in written {
-        if let Some(record) = shared_record(binding) {
-            record.fail(binding.range(), error.clone());
-        }
+        pool.taint_slice(binding, failure, graph);
     }
+}
+
+/// A write scope over `written` failed with `error`: memory shared with peers
+/// drops the scope's provisional failure from its slice and takes `error` in
+/// its record, the one place its peers and its later writers see it.
+fn fail_shared<'a, F: StreamFactory<Stream: StreamMemory>>(
+    pool: &mut StreamPool<F>,
+    written: impl Iterator<Item = &'a BufferBinding> + Clone,
+    error: &ServerError,
+    graph: &mut ErrorGraph,
+) {
+    let shared = written.filter(|binding| binding.write_failures().is_some());
+    base::written(pool, shared.clone(), graph);
+    base::taint(pool, error.clone(), shared, graph);
 }

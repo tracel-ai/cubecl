@@ -8,7 +8,7 @@
 //! which may be waiting on this device.
 
 use crate::kernel::BufferIOAttr;
-use crate::memory_management::{RecordReader, WriteFailureRecord};
+use crate::memory_management::WriteFailureRecord;
 use crate::server::{BufferBinding, IoError, KernelArguments, ServerError};
 use crate::stream::{WriteScoped, failed_writing};
 use alloc::vec::Vec;
@@ -46,7 +46,7 @@ impl PeerLaunch {
     pub fn input_failure(&self) -> Option<ServerError> {
         self.read
             .iter()
-            .find_map(|binding| record(binding).failure(binding.range(), RecordReader::Peer))
+            .find_map(|binding| record(binding).failure(binding.range()))
     }
 
     /// The launch did not run, or failed, with `error`: the ranges of peer
@@ -98,8 +98,6 @@ impl PeerLaunch {
 
 fn record(binding: &BufferBinding) -> &WriteFailureRecord {
     binding
-        .memory
-        .descriptor()
         .write_failures()
         .expect("a peer binding should be built from shared memory")
 }
