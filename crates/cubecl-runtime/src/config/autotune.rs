@@ -27,6 +27,7 @@ pub struct AutotuneConfig {
     /// short-circuit a tuning round, independent of [`level`](Self::level)'s key anchoring.
     ///
     /// When `None`, the fraction comes from [`Thresholds::for_level`](crate::tune::Thresholds::for_level).
+    /// Ignored at [`AutotuneLevel::Full`], which stays unbounded so every candidate is measured.
     #[serde(default)]
     pub threshold_fraction: Option<f32>,
 

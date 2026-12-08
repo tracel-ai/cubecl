@@ -78,10 +78,14 @@ impl Thresholds {
         }
     }
 
-    /// The fraction of peak an [`AutotuneConfig`] settles for: its explicit
-    /// [`threshold_fraction`](AutotuneConfig::threshold_fraction) when set, else
-    /// [`for_level`](Self::for_level) for its [`level`](AutotuneConfig::level).
+    /// The fraction of peak an [`AutotuneConfig`] settles for: [`UNBOUNDED`](Self::UNBOUNDED) at
+    /// [`AutotuneLevel::Full`], else its explicit
+    /// [`threshold_fraction`](AutotuneConfig::threshold_fraction) when set, falling back to
+    /// [`for_level`](Self::for_level).
     pub const fn for_config(config: &AutotuneConfig) -> Self {
+        if matches!(config.level, AutotuneLevel::Full) {
+            return Self::UNBOUNDED;
+        }
         match config.threshold_fraction {
             Some(fraction) => Self::uniform_fraction(fraction),
             None => Self::for_level(&config.level),
@@ -253,6 +257,16 @@ mod tests {
             Thresholds::for_config(&config),
             Thresholds::for_level(&AutotuneLevel::Balanced)
         );
+    }
+
+    #[test]
+    fn for_config_keeps_full_unbounded_even_with_override() {
+        let config = AutotuneConfig {
+            level: AutotuneLevel::Full,
+            threshold_fraction: Some(0.95),
+            ..Default::default()
+        };
+        assert_eq!(Thresholds::for_config(&config), Thresholds::UNBOUNDED);
     }
 
     #[test]
