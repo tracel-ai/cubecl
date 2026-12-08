@@ -38,7 +38,7 @@ fn grid_of_levels(
         });
     }
     Ok((
-        over_concrete.cube_count(),
+        over_concrete.cube_count_for(&client.properties().hardware),
         over_concrete.cube_dim(plane_size),
     ))
 }
@@ -132,7 +132,10 @@ impl Launcher {
             concrete: Arc::new(concrete.clone()),
             cube_count,
             cube_dim,
-            overhanging: over_concrete.as_stated().overhanging().into(),
+            overhanging: over_concrete
+                .as_stated()
+                .overhanging_for(client.properties().hardware.max_cube_count)
+                .into(),
             leaf: Arc::new(over_concrete.leaf()),
         })
     }

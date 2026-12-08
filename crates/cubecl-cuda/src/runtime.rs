@@ -21,7 +21,7 @@ use cubecl_core::{
         ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
         MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
         TargetProperties, Type, VectorSize,
-        features::{AtomicUsage, ComplexUsage, Plane, Tma, TypeUsage},
+        features::{AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Plane, Tma, TypeUsage},
         nvidia::SmArch,
     },
     server::ServerUtilities,
@@ -197,6 +197,7 @@ impl DeviceService for CudaServer {
             HardwareProperties {
                 load_width: 128,
                 vector_register_count: None,
+                max_unit_register_count: Some(if arch_version >= 35 { 255 } else { 63 }),
                 plane_size_min: warp_size,
                 plane_size_max: warp_size,
                 max_bindings: crate::device::CUDA_MAX_BINDINGS,
@@ -288,6 +289,10 @@ impl DeviceService for CudaServer {
             comp_opts.supports_features.grid_constants = true;
         }
 
+        if arch_version < 75 {
+            device_props.features.matmul.cmma_accumulator_cast =
+                CmmaAccumulatorCast::DistinctLayouts;
+        }
         if arch_version >= 75 {
             device_props
                 .features

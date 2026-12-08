@@ -14,13 +14,13 @@
 use crate::tile::kind::memory::base::Guard;
 use crate::tile::kind::plane::mma::base::load_fragment;
 use cubecl::{
-    cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
+    cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
     e4m3,
-    ir::types::Fp8Format,
+    ir::{ElemType, TargetProperties, types::Fp8Format},
     prelude::*,
 };
 
-use super::lane_runs::{LaneMap, first_refusal, instruction_depth};
+use super::lane_runs::{first_refusal, instruction_depth};
 use crate::operand::packing::E2M1_PER_WORD;
 use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::instruction::MmaShape;
@@ -38,13 +38,56 @@ const SCALES_PER_WORD: usize = 4;
 /// ([`steps_decline()`]): a word read whole does not say its block.
 const E2M1_SCALE_BLOCK: usize = 16;
 
+/// Whether `target`'s `B` fragment for `shape` and `element` holds two adjacent pairs of one
+/// column spaced one `e2m1` word (`8` values) apart: `(first, first + 1, first + 8, first + 9)`
+/// with `first` even and `< 8`, so each 16-deep step decodes one byte per register from
+/// consecutive `e2m1` words.
+fn b_holds_word_strided_pairs(
+    target: &TargetProperties,
+    shape: MmaShape,
+    element: ElemType,
+) -> bool {
+    let mma = &target.mma;
+    if shape.k != E2M1_SCALE_BLOCK || element.size() != 2 {
+        return false;
+    }
+    let mat = MatrixShape::from((shape.m, shape.n, shape.k));
+    if mma.elems_per_lane(MatrixIdent::B, shape.k * shape.n) != 4
+        || mma.vector_size(MatrixIdent::B, mat, element) != 2
+    {
+        return false;
+    }
+    let Some(pos_b) = mma.element_positions_of(MatrixIdent::B, mat, element) else {
+        return false;
+    };
+    (0..mma.const_plane_lane_count as usize).all(|lane| {
+        let (first, col) = pos_b.of_nth(lane, 0);
+        first < E2M1_PER_WORD
+            && first.is_multiple_of(2)
+            && pos_b.of_nth(lane, 1) == (first + 1, col)
+            && pos_b.of_nth(lane, 2) == (first + E2M1_PER_WORD, col)
+            && pos_b.of_nth(lane, 3) == (first + E2M1_PER_WORD + 1, col)
+    })
+}
+
+/// [`b_holds_word_strided_pairs`] read off the target the kernel expands for.
+#[allow(clippy::extra_unused_type_parameters)]
+#[cube]
+fn target_b_holds_word_strided_pairs<T: Numeric>(
+    #[comptime] shape: MmaShape,
+) -> comptime_type!(bool) {
+    intrinsic!(|scope| {
+        b_holds_word_strided_pairs(&scope.state().target_properties, shape, T::elem_type(scope))
+    })
+}
+
 /// Why `src`, a shared-memory window of an `m × n × k` fragment of `T` in role `ident`, cannot load
 /// a step at a time; `None` where it can: a fragment deeper than its instruction over a plain
 /// window, each step read as a fragment of its own at its offset along `k`, whatever layout the
-/// target's registers take; or deeper than a 16-bit `m16n8k16` instruction, on a target that lays
-/// its registers out as [`NVIDIA_M16N8K16`](super::lane_runs::NVIDIA_M16N8K16) reads them, over a `B` of `e2m1` codes along
-/// `k` under one level of words of block scales, a whole number of words deep so every window
-/// starts on a word.
+/// target's registers take; or deeper than a 16-bit instruction whose `B` registers lay pairs one
+/// `e2m1` word apart ([`b_holds_word_strided_pairs`]), over a `B` of `e2m1` codes along `k` under
+/// one level of words of block scales, a whole number of words deep so every window starts on a
+/// word.
 #[cube]
 pub fn steps_decline<T: Numeric>(
     src: &Tile,
@@ -54,8 +97,8 @@ pub fn steps_decline<T: Numeric>(
 ) -> comptime_type!(Option<&'static str>) {
     let k = shape.k;
     let depth = instruction_depth::<T>(shape);
-    let map = LaneMap::new(comptime!(MmaShape { k: depth, ..shape }));
-    let bytes = T::size().comptime();
+    let word_strided_pairs =
+        target_b_holds_word_strided_pairs::<T>(comptime!(MmaShape { k: depth, ..shape }));
     let packing = src.packing();
     let levels = src.factor_levels();
     let kept = crate::tile::kind::plane::mma::lane_runs::kept_levels(src);
@@ -74,10 +117,9 @@ pub fn steps_decline<T: Numeric>(
             "the fragment is one instruction deep, which loads as one",
         ),
         (
-            !plain
-                && (bytes != 2
-                    || map != Some(crate::tile::kind::plane::mma::lane_runs::NVIDIA_M16N8K16)),
-            "a step's registers are read off the 16-bit m16n8k16 layout, which this is not",
+            !plain && !word_strided_pairs,
+            "a stepped packed weight requires a 16-bit B layout whose register pairs lie one e2m1 \
+             word apart",
         ),
         (
             !plain
@@ -274,5 +316,36 @@ mod tests {
     fn each_later_pair_sits_one_byte_up() {
         assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(2), 8);
         assert_eq!(e2m1_pair_shift::harness::<TestRuntime>(7), 24);
+    }
+
+    /// Only a 16-bit `B` layout holding two adjacent pairs eight values apart matches the stepped
+    /// `e2m1` weight loader.
+    #[test]
+    fn word_strided_pairs_distinguishes_b_layouts_by_positions() {
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+        use cubecl::ir::{FloatKind, MmaLanes, MmaProperties};
+        let f16 = ElemType::Float(FloatKind::F16);
+        let m16n8k16 = MmaShape { m: 16, n: 8, k: 16 };
+        let m16n16k16 = MmaShape {
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let mma_sync = TargetProperties {
+            mma: MmaProperties {
+                lanes: MmaLanes::MmaSync,
+                ..Default::default()
+            },
+        };
+        let rdna4 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        };
+        assert!(b_holds_word_strided_pairs(&mma_sync, m16n8k16, f16));
+        assert!(!b_holds_word_strided_pairs(&rdna4, m16n16k16, f16));
+        assert!(!b_holds_word_strided_pairs(
+            &TargetProperties::default(),
+            m16n8k16,
+            f16
+        ));
     }
 }

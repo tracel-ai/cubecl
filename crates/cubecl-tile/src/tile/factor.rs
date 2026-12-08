@@ -44,9 +44,6 @@ pub struct FactorExpand {
     /// Whether a stage keeps these scales beside the values though they are not words of block
     /// scales ([`Tile::scales_kept_beside`](crate::Tile::scales_kept_beside)).
     kept_beside: bool,
-    /// The element a stage holds the values in once its fill decodes them under these scales,
-    /// where the reader stated it ([`Tile::decoded_into`](crate::Tile::decoded_into)).
-    decoded_into: Option<ElemType>,
     /// The split a decode of these values follows ([`ScaleSplit`]): a contraction's read of
     /// codes, or the fragments it loaded ahead, as the sum they feed decided it; every scale kept
     /// by default.
@@ -250,12 +247,6 @@ impl FactorExpand {
     /// decodes them as it loads.
     pub fn is_kept_beside(&self) -> bool {
         self.kept_beside
-    }
-
-    /// The element a stage holds the values in once its fill decodes them, where the reader
-    /// stated it ([`Tile::decoded_into`](crate::Tile::decoded_into)).
-    pub fn decoded_element(&self) -> Option<ElemType> {
-        self.decoded_into
     }
 
     /// This factor, its values decoded as `split` says.

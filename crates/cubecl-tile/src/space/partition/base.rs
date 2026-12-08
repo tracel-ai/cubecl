@@ -167,6 +167,12 @@ impl Partitioning {
         self.as_stated().cube_count()
     }
 
+    /// The cube grid these levels distribute to on a device whose hardware caps the grid at
+    /// `hardware.max_cube_count`.
+    pub fn cube_count_for(&self, hardware: &cubecl::ir::HardwareProperties) -> CubeCount {
+        self.as_stated().cube_count_for(hardware.max_cube_count)
+    }
+
     /// Planes one cube holds: the levels' plane cuts, each plane group's planes, plus any that
     /// only fill; where the planes or units span the launch, the cubes their order groups them in.
     pub fn planes_per_cube(&self) -> u32 {

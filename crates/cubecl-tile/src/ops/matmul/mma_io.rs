@@ -50,6 +50,14 @@ impl KeyOrder {
             _ => None,
         }
     }
+
+    /// The accumulator column an `A` built from a run of 8-bit accumulators holds at `k = row`
+    /// under [`KeyOrder::AccumulatorRun`]: each 16-wide half holds two accumulators' vectors side
+    /// by side, so `within = group · 4 + parity · 2 + cell` maps to `parity · 8 + group · 2 + cell`.
+    pub(crate) fn accumulator_run_row(row: usize) -> usize {
+        let within = row % 16;
+        (row - within) + ((within >> 1) & 1) * 8 + (within >> 2) * 2 + (within & 1)
+    }
 }
 
 /// How a fragment's units move it between memory and their registers.

@@ -8,7 +8,7 @@ use crate::tile::kind::plane::cells::{cell_sink, plane_turns};
 use crate::tile::kind::plane::mma::base::register_acc_size;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout, MmaDefinition},
-    ir::{ElemType, FloatKind, FragmentPositions, Scope},
+    ir::{ElemType, FragmentPositions, Scope, features::CmmaAccumulatorCast},
     prelude::*,
     unexpanded,
 };
@@ -487,22 +487,22 @@ pub fn casts_in_place<T: Numeric, Out: Numeric>(
                 .device_properties
                 .as_ref()
                 .is_none_or(|properties| {
-                    cmma_cast_layout_is_compatible(&properties.identity.fingerprint, from, to)
-                        && properties.features.matmul.cmma.iter().any(|offered| {
-                            offered.cd_type == to
-                                && offered.m as usize == m
-                                && offered.n as usize == n
-                        })
+                    cmma_cast_layout_is_compatible(
+                        properties.features.matmul.cmma_accumulator_cast,
+                        from,
+                        to,
+                    ) && properties.features.matmul.cmma.iter().any(|offered| {
+                        offered.cd_type == to && offered.m as usize == m && offered.n as usize == n
+                    })
                 })
     })
 }
 
-/// Volta uses different register layouts for f32 and f16 accumulator fragments, so cross-type
-/// casts must bounce through shared memory.
-fn cmma_cast_layout_is_compatible(fingerprint: &str, from: ElemType, to: ElemType) -> bool {
-    let f32 = ElemType::Float(FloatKind::F32);
-    let f16 = ElemType::Float(FloatKind::F16);
-    !(fingerprint == "ptx_sm70" && ((from == f32 && to == f16) || (from == f16 && to == f32)))
+/// Whether `cmma::cast` can convert an accumulator fragment from `from` to `to` in place: always
+/// for the same element, otherwise only where the device's CMMA accumulators share one register
+/// layout across element types.
+fn cmma_cast_layout_is_compatible(cast: CmmaAccumulatorCast, from: ElemType, to: ElemType) -> bool {
+    from == to || cast == CmmaAccumulatorCast::InPlace
 }
 
 /// Where one line of a fragment's spilled cells lies in the fragment.
@@ -555,31 +555,52 @@ mod scratch_line_tests {
 #[cfg(test)]
 mod accumulator_cast_layout_tests {
     use super::*;
+    use cubecl::ir::FloatKind;
 
     #[test]
-    fn volta_bounces_f32_f16_accumulator_casts() {
+    fn distinct_accumulator_layouts_bounce_cross_type_casts() {
         let (f32, f16) = (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F16),
         );
-        assert!(!cmma_cast_layout_is_compatible("ptx_sm70", f32, f16));
-        assert!(!cmma_cast_layout_is_compatible("ptx_sm70", f16, f32));
+        assert!(!cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::DistinctLayouts,
+            f32,
+            f16
+        ));
+        assert!(!cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::DistinctLayouts,
+            f16,
+            f32
+        ));
     }
 
     #[test]
-    fn later_architectures_keep_the_in_place_cast_path() {
+    fn shared_accumulator_layout_keeps_the_in_place_cast_path() {
         let (f32, f16) = (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F16),
         );
-        assert!(cmma_cast_layout_is_compatible("ptx_sm75", f32, f16));
-        assert!(cmma_cast_layout_is_compatible("ptx_sm80", f32, f16));
+        assert!(cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::InPlace,
+            f32,
+            f16
+        ));
+        assert!(cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::InPlace,
+            f16,
+            f32
+        ));
     }
 
     #[test]
-    fn same_type_cast_does_not_depend_on_architecture() {
+    fn same_type_cast_does_not_depend_on_layout_mode() {
         let f16 = ElemType::Float(FloatKind::F16);
-        assert!(cmma_cast_layout_is_compatible("ptx_sm70", f16, f16));
+        assert!(cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::DistinctLayouts,
+            f16,
+            f16
+        ));
     }
 }
 

@@ -76,7 +76,10 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
         "reduce: RegisterData shape mismatch with accumulator space"
     ));
     let in_view = input.nd_packed::<In, V>(comptime!(Guard::Checked));
-    let decoder = Decoder::new(input.packing(), comptime!(DecodeSite::Accumulator));
+    let decoder = Decoder::new(
+        input.packing(),
+        comptime!(DecodeSite::Accumulator { placed }),
+    );
     let vector_size = comptime!(acc.vector_size());
     let data = acc.lines_mut::<Acc>();
 
@@ -159,7 +162,10 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
     let total_lines = total_acc / ws;
     let mut acc_view = acc.flat_accumulate::<Acc, W>(monoid);
     let in_view = input.nd_packed::<In, V>(comptime!(Guard::Checked));
-    let decoder = Decoder::new(input.packing(), comptime!(DecodeSite::Accumulator));
+    let decoder = Decoder::new(
+        input.packing(),
+        comptime!(DecodeSite::Accumulator { placed }),
+    );
 
     for line_idx in 0..total_lines {
         let seed_vec = acc_view.seed(line_idx);

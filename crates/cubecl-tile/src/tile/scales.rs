@@ -138,7 +138,12 @@ pub fn reader(
         }
         // A tile read placed carries its values' lift in its factor: one multiply of the coarse
         // levels, met once, and every value read under the factor even where it has no scale.
-        let lift = this.__expand_packing_method(scope).lift();
+        let placed = matches!(
+            this.kind(),
+            TileKindExpand::Memory(memory) if memory.store().is_placed()
+        );
+        let lift =
+            DecodeFacts::of_scope(scope).packing_lift(this.__expand_packing_method(scope), placed);
         let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
         FactorReaderExpand {
             coarse,
@@ -280,12 +285,8 @@ fn values_fragment_source(this: &TileExpand, scope: &Scope, landed: bool) -> Fra
             Some(code) if this.carried_scales().is_kept_beside() => {
                 FragmentSource::StoredCodes(code)
             }
-            // Decoded by the fill: the element its stage holds where the reader stated it,
-            // which then names the fragments whatever the other operand is.
-            _ => match this.carried_scales().decoded_element() {
-                Some(element) => FragmentSource::Values(element),
-                None => FragmentSource::Decoded,
-            },
+            // Decoded by the fill: no single element is stated ahead of the partner operand.
+            _ => FragmentSource::Decoded,
         },
     }
 }
@@ -826,10 +827,7 @@ mod tests {
         let codes = shared(scope, &[(M, 4), (K, 16)]).__expand_served_as_method(
             scope,
             Packing::Packed {
-                field: Field::Placed {
-                    value: cubecl::quant::scheme::QuantValue::E2M1,
-                    lifted: true,
-                },
+                field: Field::Quant(cubecl::quant::scheme::QuantValue::E2M1),
             },
         );
         let blocks = shared(scope, &[(M, 4), (K, 16)]);

@@ -734,6 +734,7 @@ fn try_create_server<C: WgpuCompiler>(
     let hardware_props = HardwareProperties {
         load_width: 128,
         vector_register_count: None,
+        max_unit_register_count: None,
         // On Apple Silicon, the plane size is 32,
         // though the minimum and maximum differ.
         // https://github.com/gpuweb/gpuweb/issues/3950
