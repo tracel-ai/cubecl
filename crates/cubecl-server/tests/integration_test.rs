@@ -2956,6 +2956,7 @@ fn autotune_patience_stops_measuring_the_group() {
         false => vec![4, 5, 6],
     };
 
+    #[allow(unused)]
     let (written, calls) = tune_ranked(
         &TUNER,
         patience(1),
@@ -3004,6 +3005,7 @@ fn autotune_patience_counts_misses_in_a_row_and_not_failures() {
         (Add, Ranked),
     ];
 
+    #[allow(unused)]
     let (written, calls) = tune_ranked(&TUNER, patience, candidates);
 
     assert_eq!(written, vec![4, 5, 6]);
@@ -4118,6 +4120,7 @@ fn a_key_reached_while_candidates_compile_together_is_not_tuned_there() {
     OUTER.execute(&"nested-outer".to_string(), &client, set, handles);
 
     let runs = RUNS.lock().unwrap().clone();
+    #[cfg(not(feature = "autotune-checks"))]
     let first_pass: Vec<_> = runs
         .iter()
         .skip(1)

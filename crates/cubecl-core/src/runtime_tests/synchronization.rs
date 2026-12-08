@@ -764,7 +764,7 @@ fn kernel_test_sync_storage_hands_a_write_to_the_cube(
     if UNIT_POS == 0 {
         slots[CUBE_POS] = CUBE_POS as u32 + 1;
     }
-    if comptime!(system) {
+    if system {
         sync_system();
     } else {
         sync_storage();

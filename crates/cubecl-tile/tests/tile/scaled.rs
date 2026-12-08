@@ -3104,7 +3104,7 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
             Unpacked::ByTheFill => b_cube.mul(&scale_cube),
         };
         let pipelining = comptime!(crate::support::in_flight(depth));
-        let mut stages = match comptime!(room) {
+        let mut stages = match room {
             Some(room) => Stages::smem_in(
                 &run,
                 &a_cube,
