@@ -33,6 +33,14 @@ pub struct AutotuneConfig {
     #[serde(default)]
     pub disable_short_circuit: bool,
 
+    /// Whether to skip racing candidates and elect the first candidate in plan order that warms up
+    /// without error.
+    ///
+    /// Existing entries in the persistent store still serve their keys; an unmeasured winner is
+    /// kept in memory only and never written to the persistent store.
+    #[serde(default)]
+    pub disable_races: bool,
+
     /// Sampling budget and elimination thresholds used while benchmarking candidates.
     #[serde(default)]
     pub bench: BenchConfig,
@@ -250,5 +258,13 @@ mod tests {
         };
 
         assert_eq!(config.clamped_speed_factor(), 1.0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn disable_races_is_read_from_toml() {
+        let config: AutotuneConfig = toml::from_str("disable_races = true").unwrap();
+
+        assert!(config.disable_races);
     }
 }
