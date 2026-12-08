@@ -126,6 +126,9 @@ pub struct Scheduler<'i> {
     /// The slots of a batch confirmed under the time limit, in the order they were (Arrival and
     /// Scratch Usages).
     confirmed: Vec<usize>,
+    /// The slots eligible for short-circuit confirmation, fastest first (Ordered and Scratch
+    /// Usages).
+    confirmable: BinaryHeap<(Reverse<Duration>, Reverse<usize>)>,
 }
 
 impl<'i> Scheduler<'i> {
@@ -143,6 +146,7 @@ impl<'i> Scheduler<'i> {
             ranked: Vec::new(),
             held: Vec::new(),
             confirmed: Vec::new(),
+            confirmable: BinaryHeap::new(),
         }
     }
 
@@ -496,11 +500,10 @@ impl<'i> Scheduler<'i> {
         }
     }
 
-    /// The slot of the first of `candidates` that `planner` planned, in the order it did,
-    /// confirmed under the time limit, each one that has a sample under it first taking the
-    /// confirmation samples it lacks. A slot whose groups ended is passed over: each was confirmed
-    /// already or lost to the one that ended them. `None` without a limit or with the short
-    /// circuit off.
+    /// The slot of the fastest of `candidates` that `planner` planned that confirms under the time
+    /// limit, each one that has a sample under it first taking the confirmation samples it lacks,
+    /// fastest first. A slot whose groups ended is passed over: each was confirmed already or lost
+    /// to the one that ended them. `None` without a limit or with the short circuit off.
     async fn confirm_under_limit<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
@@ -513,13 +516,24 @@ impl<'i> Scheduler<'i> {
         <F as TuneInputs>::At<'a>: Clone,
     {
         let (limit, required) = self.confirmation_bar()?;
-        for &slot in planner.planned() {
+        self.confirmable.clear();
+        self.confirmable
+            .extend(planner.planned().iter().copied().filter_map(|slot| {
+                let candidate = candidates
+                    .get(slot)
+                    .expect("a planned slot should be one of the batch's candidates");
+                let eligible = !planner.skips_slot(slot)
+                    && candidate.state().live
+                    && candidate.any_under(limit);
+                eligible
+                    .then(|| candidate.state().live_best())
+                    .flatten()
+                    .map(|best| (Reverse(best), Reverse(slot)))
+            }));
+        while let Some((_, Reverse(slot))) = self.confirmable.pop() {
             let candidate = candidates
                 .get_mut(slot)
                 .expect("a planned slot should be one of the batch's candidates");
-            if planner.skips_slot(slot) || !candidate.state().live || !candidate.any_under(limit) {
-                continue;
-            }
             let operation = operation_at(autotunables, candidate.state().index);
             let launched = self.options.track_steps.then(Instant::now);
             while candidate.state().summary.count < required
@@ -679,7 +693,7 @@ impl<'i> Scheduler<'i> {
         ))
     }
 
-    /// The slot of the first candidate confirmed under the limit, which stops everything.
+    /// The slot of the fastest candidate confirmed under the limit, which stops everything.
     ///
     /// The decision is persisted and reused on later runs, so it needs more than one sample:
     /// a single lucky measurement would pin a suboptimal kernel permanently.
@@ -687,7 +701,10 @@ impl<'i> Scheduler<'i> {
         let (limit, required) = self.confirmation_bar()?;
         candidates
             .iter()
-            .position(|candidate| candidate.confirmed_under(limit, required))
+            .enumerate()
+            .filter(|(_, candidate)| candidate.confirmed_under(limit, required))
+            .min_by_key(|(_, candidate)| candidate.state().live_best())
+            .map(|(slot, _)| slot)
     }
 
     /// Drop candidates whose best time is past the speed factor, the slowest first, keeping
@@ -1102,6 +1119,17 @@ mod tests {
     fn short_circuit_stays_off_without_a_limit() {
         let candidates = vec![candidate(0, [1, 1, 1])];
         assert_eq!(schedule(1.5).short_circuit_hit(&candidates), None);
+    }
+
+    #[test]
+    fn short_circuit_picks_the_fastest_confirmed_candidate() {
+        let candidates = vec![
+            candidate(0, [180, 180]),
+            candidate(1, [120, 120]),
+            candidate(2, [150, 150]),
+        ];
+
+        assert_eq!(short_circuiting().short_circuit_hit(&candidates), Some(1));
     }
 
     #[test]

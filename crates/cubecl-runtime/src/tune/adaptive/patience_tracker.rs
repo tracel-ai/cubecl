@@ -60,24 +60,24 @@ impl PatienceTracker {
         self.ended.extend(groups.iter().copied());
     }
 
-    /// Count the best time of the candidate at `slot` against each of the groups that brought it
-    /// in.
-    pub fn track(&mut self, slot: usize, time: Duration) {
+    /// Count the best time of the candidate at `slot`, at `priority`, against each of the groups
+    /// that brought it in.
+    pub fn track(&mut self, slot: usize, time: Duration, priority: Option<i32>) {
         for group in self
             .groups
             .get(slot)
             .expect("a slot should be one of the batch's candidates")
         {
             if let Some(tracker) = self.trackers.get_mut(group) {
-                tracker.track(time);
+                tracker.track(time, priority);
             }
         }
     }
 
-    /// Whether the candidate at `slot` is skipped: every group that brought it in ran out of
-    /// patience or was ended by a member under the time limit. One that a group still measuring
-    /// brought in, or that no group did, never is.
-    pub fn skips_slot(&self, slot: usize) -> bool {
+    /// Whether the candidate at `slot` and `priority` is skipped: every group that brought it in
+    /// ran out of patience for `priority` or was ended by a member under the time limit. One that
+    /// a group still measuring brought in, or that no group did, never is.
+    pub fn skips_slot(&self, slot: usize, priority: Option<i32>) -> bool {
         let groups = self.slot_groups(slot);
         !groups.is_empty()
             && groups.iter().all(|group| {
@@ -85,7 +85,7 @@ impl PatienceTracker {
                     || self
                         .trackers
                         .get(group)
-                        .is_some_and(GroupTracker::exhausted)
+                        .is_some_and(|tracker| tracker.skips(priority))
             })
     }
 }
@@ -108,6 +108,7 @@ mod tests {
         Patience {
             min_measured_count,
             max_miss_count,
+            wait_for_priority_drop: false,
         }
     }
 
@@ -148,36 +149,36 @@ mod tests {
             ],
             &[(SPENT, patience(1, 1)), (PATIENT, patience(1, 1))],
         ));
-        tracker.track(0, Duration::from_micros(100));
-        tracker.track(1, Duration::from_micros(100));
-        tracker.track(2, Duration::from_micros(120));
-        tracker.track(3, Duration::from_micros(80));
+        tracker.track(0, Duration::from_micros(100), Some(0));
+        tracker.track(1, Duration::from_micros(100), Some(0));
+        tracker.track(2, Duration::from_micros(120), Some(0));
+        tracker.track(3, Duration::from_micros(80), Some(0));
         tracker
     }
 
     #[test]
     fn a_group_out_of_patience_skips_what_it_alone_brought_in() {
-        assert!(interleaved().skips_slot(4));
+        assert!(interleaved().skips_slot(4, Some(0)));
     }
 
     #[test]
     fn a_patient_group_skips_nothing() {
-        assert!(!interleaved().skips_slot(5));
+        assert!(!interleaved().skips_slot(5, Some(0)));
     }
 
     #[test]
     fn a_member_a_patient_group_brought_in_too_is_not_skipped() {
-        assert!(!interleaved().skips_slot(6));
+        assert!(!interleaved().skips_slot(6, Some(0)));
     }
 
     #[test]
     fn a_member_a_group_without_patience_brought_in_too_is_not_skipped() {
-        assert!(!interleaved().skips_slot(7));
+        assert!(!interleaved().skips_slot(7, Some(0)));
     }
 
     #[test]
     fn a_member_no_group_brought_in_is_never_skipped() {
-        assert!(!interleaved().skips_slot(8));
+        assert!(!interleaved().skips_slot(8, Some(0)));
     }
 
     /// A batch of two groups whose bound ends them alone, `SPENT` and `PATIENT`, neither with a
@@ -197,7 +198,7 @@ mod tests {
 
         tracker.end_groups_of(0);
 
-        assert!(tracker.skips_slot(3));
+        assert!(tracker.skips_slot(3, Some(0)));
     }
 
     #[test]
@@ -206,7 +207,7 @@ mod tests {
 
         tracker.end_groups_of(0);
 
-        assert!(!tracker.skips_slot(2));
+        assert!(!tracker.skips_slot(2, Some(0)));
     }
 
     #[test]
@@ -229,8 +230,8 @@ mod tests {
     #[test]
     fn a_slot_only_a_group_without_patience_brought_in_is_never_skipped() {
         let mut tracker = PatienceTracker::new(&batch(&[&[GroupId(0)]], &[]));
-        tracker.track(0, Duration::from_micros(100));
+        tracker.track(0, Duration::from_micros(100), Some(0));
 
-        assert!(!tracker.skips_slot(0));
+        assert!(!tracker.skips_slot(0, Some(0)));
     }
 }
