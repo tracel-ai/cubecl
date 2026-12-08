@@ -73,7 +73,7 @@ log = { workspace = true }
 
 cubecl-common = { workspace = true }
 cubecl-core = { workspace = true }
-cubecl-environment = { workspace = true }
+cubecl-environment = { workspace = true, features = ["std-time"] }
 cubecl-ir = { workspace = true }
 cubecl-opt = { workspace = true }
 cubecl-monitoring = { workspace = true }
