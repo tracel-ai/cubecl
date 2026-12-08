@@ -111,7 +111,7 @@ mod tests {
         cubecl_environment::future::block_on(client.sync()).unwrap();
         assert_eq!(&*bytes, &[5, 6, 7, 8], "eager reads remain live aliases");
 
-        let mut shared = bytes.shared();
+        let mut shared = bytes.into_shared();
         assert!(
             shared.may_alias_mutable_storage(),
             "sharing must preserve alias information"

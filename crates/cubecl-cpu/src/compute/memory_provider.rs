@@ -1,5 +1,6 @@
 use cubecl_common::bytes::{
-    AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes, Reader, Writer,
+    AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider, Reader,
+    Writer,
 };
 use cubecl_core::server::IoError;
 use cubecl_server::{
@@ -7,7 +8,7 @@ use cubecl_server::{
     storage::{BytesResource, BytesStorage},
 };
 
-pub struct CpuAllocController {
+pub struct CpuMemoryProvider {
     resource: BytesResource,
     // Needed to keep the binding alive.
     _binding: ManagedMemoryBinding,
@@ -15,20 +16,30 @@ pub struct CpuAllocController {
     private: Option<Bytes>,
 }
 
-impl AllocationController for CpuAllocController {
-    fn alloc_align(&self) -> usize {
+// SAFETY: `&self` lends the pool's bytes, which the binding keeps alive whichever thread
+// reads them, or the private copy. Before the copy those bytes alias pool memory a later
+// kernel may write, which `may_alias_mutable_storage` reports: a reader synchronizes with
+// the stream before reading them, as it would on one thread.
+unsafe impl Sync for CpuMemoryProvider {}
+
+impl MemoryProvider for CpuMemoryProvider {
+    fn facts(&self) -> MemoryFacts {
         match &self.private {
-            Some(bytes) => bytes.align(),
-            None => align_of::<u8>(),
+            Some(bytes) => MemoryFacts {
+                align_bytes: bytes.align(),
+                capacity_bytes: bytes.len(),
+                property: AllocationProperty::Other,
+                may_alias_mutable_storage: false,
+                detach_align_bytes: None,
+            },
+            None => MemoryFacts {
+                align_bytes: align_of::<u8>(),
+                capacity_bytes: self.resource.read().len(),
+                property: AllocationProperty::Other,
+                may_alias_mutable_storage: true,
+                detach_align_bytes: None,
+            },
         }
-    }
-
-    fn property(&self) -> AllocationProperty {
-        AllocationProperty::Other
-    }
-
-    fn may_alias_mutable_storage(&self) -> bool {
-        self.private.is_none()
     }
 
     /// SAFETY:
@@ -36,7 +47,7 @@ impl AllocationController for CpuAllocController {
     // Reads are zero-copy: the returned memory aliases the live pool allocation, which the
     // server keeps owning (and which live tensors may still reference). Writing through that
     // alias would corrupt the allocation, so mutation copies into a private buffer first.
-    unsafe fn memory_mut(
+    unsafe fn provide_mut(
         &mut self,
         policy: AccessPolicy,
     ) -> Result<&mut [std::mem::MaybeUninit<u8>], AccessError> {
@@ -64,7 +75,7 @@ impl AllocationController for CpuAllocController {
         })
     }
 
-    fn memory(&self, _policy: AccessPolicy) -> Result<&[std::mem::MaybeUninit<u8>], AccessError> {
+    fn provide(&self, _policy: AccessPolicy) -> Result<&[std::mem::MaybeUninit<u8>], AccessError> {
         let slice = match &self.private {
             // Once copy-on-write happened, the private buffer is the source of truth.
             Some(bytes) => bytes.read(Reader::new())?,
@@ -82,7 +93,7 @@ impl AllocationController for CpuAllocController {
     }
 }
 
-impl CpuAllocController {
+impl CpuMemoryProvider {
     pub fn init(
         binding: cubecl_core::server::BufferBinding,
         memory_management: &mut MemoryManagement<BytesStorage>,

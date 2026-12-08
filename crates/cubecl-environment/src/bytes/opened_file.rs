@@ -13,8 +13,8 @@ use std::{fs::File, path::PathBuf, sync::Arc};
 ///
 /// - Every read is of the file held, never of whatever is at its path then.
 /// - Bytes read on several threads at once each read their own window.
-/// - The reads are counted under the path the file was opened at by a
-///   [`FileReadCounter`](super::FileReadCounter) of it.
+/// - The reads are counted under the path the file was opened at by the
+///   [`FileReads`](super::FileReads) of it.
 ///
 /// # Examples
 ///
@@ -46,7 +46,7 @@ impl OpenedFile {
     pub fn new(file: File, path: impl Into<PathBuf>) -> Self {
         let source = FileSource::Opened {
             path: path.into(),
-            file: HeldFile::new(file),
+            file: HeldFile::from_file(file),
         };
         Self {
             source: Arc::new(source),
@@ -60,3 +60,6 @@ impl OpenedFile {
         &self.source
     }
 }
+
+#[cfg(all(test, not(miri)))]
+mod medium_tests;

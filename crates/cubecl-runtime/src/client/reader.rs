@@ -4,7 +4,7 @@ use super::{
     locality::{flat_bytes, local, local_bindings},
 };
 #[cfg(not(target_family = "wasm"))]
-use super::{lazy::LazyDeviceAllocationController, locality::expect_local};
+use super::{lazy::LazyDeviceMemoryProvider, locality::expect_local};
 use crate::{
     server::{CopyDescriptor, Handle, ServerError, ServerStorage},
     storage::{ManagedResource, StorageAllocator},
@@ -82,7 +82,7 @@ impl<'a> Reader<'a> {
     #[track_caller]
     pub fn read_lazy(&self, source: CopyDescriptor<Handle>) -> Bytes {
         expect_local(self.client.service_id(), &source.handle.to_binding());
-        LazyDeviceAllocationController::new(self.client.clone(), source).into_bytes()
+        LazyDeviceMemoryProvider::new(self.client.clone(), source).into_bytes()
     }
 
     /// [`read_lazy`](Self::read_lazy), once the failures `source` carries were checked.
@@ -92,9 +92,10 @@ impl<'a> Reader<'a> {
         source: CopyDescriptor<Handle>,
     ) -> core::future::Ready<Result<Bytes, ServerError>> {
         let checked = self.check_source(&source);
-        core::future::ready(checked.map(|()| {
-            LazyDeviceAllocationController::new(self.client.clone(), source).into_bytes()
-        }))
+        core::future::ready(
+            checked
+                .map(|()| LazyDeviceMemoryProvider::new(self.client.clone(), source).into_bytes()),
+        )
     }
 
     /// `source` read at once: on `wasm` the deferred copy cannot run inside the synchronous

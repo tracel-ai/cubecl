@@ -1,10 +1,10 @@
-use super::{Bytes, FileReadCounter, OpenedFile, Reader};
+use super::super::{Bytes, FileReads, OpenedFile, Reader};
 use std::{fs::File, io::Write, path::PathBuf, sync::Barrier, vec::Vec};
 use tempfile::TempDir;
 
 /// The bytes the test file holds: each one differs from its neighbors, so a
 /// window read from the wrong offset shows.
-fn content(len: usize) -> Vec<u8> {
+fn content_of_length(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
@@ -19,7 +19,7 @@ fn opened_with(bytes: &[u8]) -> (TempDir, PathBuf, OpenedFile) {
 
 #[test]
 fn window_of_an_opened_file_reads_its_bytes() {
-    let expected = content(300);
+    let expected = content_of_length(300);
     let (_dir, _path, opened) = opened_with(&expected);
     let window = Bytes::from_opened_file(&opened, 50, 100);
 
@@ -28,19 +28,19 @@ fn window_of_an_opened_file_reads_its_bytes() {
 
 #[test]
 fn reads_of_an_opened_file_are_counted_under_its_path() {
-    let (_dir, path, opened) = opened_with(&content(200));
-    let counter = FileReadCounter::new(&path);
+    let (_dir, path, opened) = opened_with(&content_of_length(200));
+    let reads = FileReads::new(&path);
     let window = Bytes::from_opened_file(&opened, 80, 40);
 
     window.read(Reader::new()).unwrap();
 
-    assert_eq!(counter.read(), 80);
+    assert_eq!(reads.read_bytes(), 80);
 }
 
 #[cfg(unix)]
 #[test]
 fn window_reads_the_opened_file_after_its_path_is_removed() {
-    let expected = content(200);
+    let expected = content_of_length(200);
     let (_dir, path, opened) = opened_with(&expected);
     let window = Bytes::from_opened_file(&opened, 80, 40);
     std::fs::remove_file(&path).unwrap();
@@ -50,7 +50,7 @@ fn window_reads_the_opened_file_after_its_path_is_removed() {
 
 #[test]
 fn window_reads_the_opened_file_after_another_is_renamed_over_its_path() {
-    let expected = content(200);
+    let expected = content_of_length(200);
     let (dir, path, opened) = opened_with(&expected);
     let window = Bytes::from_opened_file(&opened, 80, 40);
     let other = dir.path().join("other");
@@ -64,7 +64,7 @@ fn window_reads_the_opened_file_after_another_is_renamed_over_its_path() {
 fn windows_read_concurrently_get_their_own_bytes() {
     const WINDOW_COUNT: usize = 16;
     const WINDOW_BYTES: usize = 64 * 1024;
-    let expected = content(WINDOW_COUNT * WINDOW_BYTES);
+    let expected = content_of_length(WINDOW_COUNT * WINDOW_BYTES);
     let (_dir, _path, opened) = opened_with(&expected);
     let windows: Vec<Bytes> = (0..WINDOW_COUNT)
         .map(|index| {

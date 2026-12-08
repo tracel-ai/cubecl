@@ -2,20 +2,20 @@ use crate::compute::device_poison::PoisonWatch;
 use alloc::sync::Arc;
 use core::mem::MaybeUninit;
 use cubecl_common::bytes::{
-    AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes,
+    AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider,
 };
 use cubecl_environment::sync::Mutex;
 use cubecl_server::memory_management::ManagedMemoryBinding;
 use wgpu::BufferView;
 
-/// Controller for managing wgpu staging buffers managed by a memory pool.
-pub struct WgpuAllocController {
+/// Provides the memory of wgpu staging buffers managed by a memory pool.
+pub struct WgpuMemoryProvider {
     view: Option<BufferView>,
     buffer: wgpu::Buffer,
     _binding: ManagedMemoryBinding,
 }
 
-impl Drop for WgpuAllocController {
+impl Drop for WgpuMemoryProvider {
     fn drop(&mut self) {
         // Drop the view first, then unmap the buffer.
         // This ensures proper cleanup order since the view borrows from the buffer.
@@ -25,21 +25,19 @@ impl Drop for WgpuAllocController {
     }
 }
 
-impl AllocationController for WgpuAllocController {
-    fn alloc_align(&self) -> usize {
-        wgpu::COPY_BUFFER_ALIGNMENT as usize
-    }
-
-    fn property(&self) -> AllocationProperty {
-        AllocationProperty::Pinned
-    }
-
-    fn may_alias_mutable_storage(&self) -> bool {
-        false
+impl MemoryProvider for WgpuMemoryProvider {
+    fn facts(&self) -> MemoryFacts {
+        MemoryFacts {
+            align_bytes: wgpu::COPY_BUFFER_ALIGNMENT as usize,
+            capacity_bytes: self.view.as_ref().map_or(0, |view| view.len()),
+            property: AllocationProperty::Pinned,
+            may_alias_mutable_storage: false,
+            detach_align_bytes: None,
+        }
     }
 
     // A mapped wgpu staging buffer is always host-resident: the policy never forces a copy here.
-    unsafe fn memory_mut(
+    unsafe fn provide_mut(
         &mut self,
         _policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
@@ -52,7 +50,7 @@ impl AllocationController for WgpuAllocController {
         })
     }
 
-    fn memory(&self, _policy: AccessPolicy) -> Result<&[std::mem::MaybeUninit<u8>], AccessError> {
+    fn provide(&self, _policy: AccessPolicy) -> Result<&[std::mem::MaybeUninit<u8>], AccessError> {
         let bytes: &[u8] = self.view.as_ref().unwrap();
         // SAFETY:
         // - MaybeUninit<u8> has the same layout as u8
@@ -62,17 +60,9 @@ impl AllocationController for WgpuAllocController {
     }
 }
 
-impl WgpuAllocController {
-    /// Creates a new allocation controller for a managed wgpu staging buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `binding` - The memory binding for the managed buffer.
-    /// * `buffer` - The wgpu buffer.
-    ///
-    /// # Returns
-    ///
-    /// The controller.
+impl WgpuMemoryProvider {
+    /// The memory of the mapped staging `buffer`, whose pool slot `binding` holds until the
+    /// provider drops and unmaps it.
     pub fn init(binding: ManagedMemoryBinding, buffer: wgpu::Buffer) -> Self {
         // Needs immutable as of wgpu v29, mutable doesn't allow dereferencing as slice.
         // This only affects wgpu's internal overlap checks so it should be fine as long as we
@@ -141,9 +131,10 @@ impl MappingStaging {
             .buffer_and_binding
             .take()
             .expect("taken once");
-        let controller = Box::new(WgpuAllocController::init(binding, buffer));
-        // SAFETY: The binding has initialized memory for at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, self.size) }
+        let provider = Box::new(WgpuMemoryProvider::init(binding, buffer));
+        // SAFETY: the binding has initialized memory for at least `size` bytes, its capacity,
+        // and the provider never hands it over.
+        unsafe { Bytes::from_provider(provider, self.size) }
     }
 }
 
