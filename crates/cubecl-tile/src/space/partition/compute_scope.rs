@@ -8,7 +8,7 @@ pub enum ComputeScope {
     Unit,
     Plane,
     /// `planes` consecutive planes, the first a multiple of `planes`, issuing one instruction
-    /// together: a warpgroup MMA's four.
+    /// together: a plane group MMA's four.
     PlaneGroup {
         planes: usize,
     },
@@ -16,9 +16,9 @@ pub enum ComputeScope {
 }
 
 impl ComputeScope {
-    /// The four planes of a warpgroup, which issue each warpgroup MMA together
+    /// The plane group that issues each plane group MMA: four planes together
     /// ([`Instruction::Wgmma`](crate::Instruction::Wgmma)).
-    pub const WARPGROUP: Self = Self::PlaneGroup { planes: 4 };
+    pub const MMA_PLANE_GROUP: Self = Self::PlaneGroup { planes: 4 };
 
     /// The planes one instance of this scope spans, where it spans whole planes.
     pub fn planes(self) -> Option<usize> {
@@ -39,11 +39,9 @@ impl ComputeScope {
             ComputeScope::Plane => UNIT_POS_Y as usize,
             ComputeScope::PlaneGroup { planes } => UNIT_POS_Y as usize / planes,
             ComputeScope::Unit => UNIT_POS_X as usize,
-            ComputeScope::Cube => {
-                panic!(
-                    "ComputeScope::position: a cube has one position per grid dimension; say which"
-                )
-            }
+            ComputeScope::Cube => comptime!(panic!(
+                "ComputeScope::position: a cube has one position per grid axis; say which"
+            )),
         }
     }
 
@@ -62,5 +60,17 @@ impl ComputeScope {
                 "ComputeScope::unit: a unit is the only unit of its own scope"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scope::test_scope;
+
+    #[test]
+    #[should_panic(expected = "ComputeScope::position")]
+    fn cube_position_panics_at_expansion() {
+        ComputeScope::__expand_position(&test_scope(), ComputeScope::Cube);
     }
 }

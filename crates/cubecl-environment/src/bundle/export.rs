@@ -4,9 +4,10 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use crate::bytes::Bytes;
+use crate::environment::BuildStamp;
 use crate::future::block_on;
 use crate::persistence::database::{self, connect};
-use crate::persistence::sql::{self, Behavior, Opening, Transaction};
+use crate::persistence::sql::{self, Opening, Transaction, TransactionStart};
 
 use super::flat;
 use super::{
@@ -98,6 +99,7 @@ pub fn export<R: AsRef<Path>, O: AsRef<Path>>(
             .ok()
             .map(|elapsed| elapsed.as_secs()),
         environments: resolve_environments(&options.environments),
+        saved_by: Some(BuildStamp::current()),
     };
 
     let sources: Vec<PathBuf> = cache_roots
@@ -171,8 +173,7 @@ fn export_sqlite(
     manifest: &BundleManifest,
 ) -> Result<usize, BundleError> {
     let location = location(out)?;
-    // Compaction is behind a flag in the engine; the staged file is the one
-    // place a database of ours is ever compacted.
+    // The staged file is the one place a database of ours is ever compacted.
     let target = block_on(sql::Database::open(location, Opening::Staging))?;
     // The bundle carries the environment's own schema and version, so
     // `environment::load` can mount it as it would any environment file.
@@ -183,7 +184,7 @@ fn export_sqlite(
 
     // One transaction for the whole copy: a row per statement would be a
     // WAL frame per row, and a partial bundle is not a bundle.
-    let transaction = Transaction::new(&connection, Behavior::Immediate)?;
+    let transaction = Transaction::new(&connection, TransactionStart::Immediate)?;
     let mut exported = 0;
     for source in sources {
         exported += read_entries(source, namespaces, &mut Sink::Sqlite(&transaction))?;
@@ -205,10 +206,9 @@ fn export_sqlite(
     exported -= removed;
 
     // A shipped bundle is read from wherever it was installed, which is often
-    // a read-only directory, and the engine never checkpoints on close: a
-    // file copied without its `-wal` is a file missing every row. The
-    // connection is the last holder of the database once `target` is gone,
-    // so closing it closes the file before its header is rewritten.
+    // a read-only directory where a WAL file can't be recovered: it leaves
+    // WAL mode, folding its log in. The connection is the last holder of the
+    // database once `target` is gone.
     drop(target);
     database::make_standalone(connection, out).map_err(BundleError::Storage)?;
 
@@ -309,7 +309,11 @@ fn collect(
 ) -> Result<usize, BundleError> {
     let mut accepted = 0;
     connection.query(query, params, &mut |row| {
-        accepted += sink.push(row.text(0)?, row.blob(1)?, row.blob(2)?)?;
+        accepted += sink.push(
+            String::from(row.text_at(0)?),
+            Vec::from(row.blob_at(1)?),
+            Vec::from(row.blob_at(2)?),
+        )?;
         Ok::<_, BundleError>(())
     })?;
     Ok(accepted)

@@ -203,8 +203,7 @@ impl BindingsResource {
                 match params_transfer {
                     ParamsTransfer::Immediate => (vec![], self.resources, Some(addresses)),
                     ParamsTransfer::Uniform => {
-                        let address_buffer =
-                            stream.create_uniform(bytemuck::cast_slice(&addresses));
+                        let address_buffer = stream.info_uniform(addresses.to_vec());
                         (vec![address_buffer], self.resources, None)
                     }
                 }

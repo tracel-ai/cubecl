@@ -15,8 +15,13 @@
 use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput, TileInput};
 use cubecl::{
+    ir::{ExpandValue, VectorSize},
     prelude::*,
-    std::tensor::{ErasedTensor, WriteOnly},
+    std::tensor::{
+        ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, ReadsLines, TensorHandle,
+        WriteOnly,
+    },
+    unexpanded,
     zspace::shape,
 };
 use cubecl_tile::kind::GlobalOperand;
@@ -28,8 +33,8 @@ use cubecl_tile::procedural::RecipeCoords;
 use cubecl_tile::procedural::RecipeExpand;
 use cubecl_tile::*;
 
-const ROW: Axis = Axis(0);
-const COL: Axis = Axis(1);
+const ROW: Dimension = Dimension(0);
+const COL: Dimension = Dimension(1);
 const ROWS: usize = 4;
 const COLS: usize = 6;
 
@@ -48,11 +53,11 @@ impl<T: Float> Recipe<T> for Position {
 /// The store as it has always been: the operand's own buffer.
 #[cube(launch)]
 fn buffer_kernel<E: Float>(
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
-    let mut dst = out.tile(&space);
+    let mut dst = out.tile_mut(&space);
     let src =
         Procedural::new::<E, Position>(comptime!(space.space().clone()), Position {}).tile::<E>();
     dst.copy_from(&src);
@@ -64,7 +69,11 @@ fn buffer_kernel<E: Float>(
 /// what makes the two comparable: nothing about the destination differs except
 /// that this one is addressed through [`Tile::of_sink`] and lands in a call.
 #[cube(launch)]
-fn sink_kernel<E: Float>(out: &TileTensor<'_>, space: Partitioning, #[define(E)] _dtype: ElemType) {
+fn sink_kernel<E: Float>(
+    out: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[define(E)] _dtype: ElemType,
+) {
     // The geometry a sink cannot be asked for, taken off the tensor behind it.
     let geometry =
         RuntimeGeometry::of_tensor::<Vector<E, Const<1>>>(out.lines::<E, Const<1>>(), 2usize);
@@ -74,7 +83,7 @@ fn sink_kernel<E: Float>(out: &TileTensor<'_>, space: Partitioning, #[define(E)]
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(out.spec.clone()),
+        comptime!(out.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -219,7 +228,7 @@ fn a_launcher_derived_spec_addresses_the_sink() {
     // What the destination would have been, had it been a tensor to bind.
     let derived = launcher
         .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
-        .axes(&[ROW, COL])
+        .dimensions(&[ROW, COL])
         .vectorize(1)
         .build_spec()
         .unwrap();
@@ -256,11 +265,11 @@ fn a_launcher_derived_spec_addresses_the_sink() {
 // A contraction into a sink
 // ===========================================================================
 
-const M: Axis = Axis(2);
-const N: Axis = Axis(3);
-const K: Axis = Axis(4);
+const M: Dimension = Dimension(2);
+const N: Dimension = Dimension(3);
+const K: Dimension = Dimension(4);
 /// The register block the promoted accumulator contracts through.
-const BLOCK: RegisterBlock = RegisterBlock::new(16);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The promoted matmul, storing to a buffer: `launch_promoted_matmul`'s twin, kept here so the
 /// comparison is between two kernels in one file rather than across suites.
@@ -268,20 +277,15 @@ const BLOCK: RegisterBlock = RegisterBlock::new(16);
 fn buffer_matmul<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(EA)] _acc_dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<EA>(
-        &a,
-        &b,
-        comptime!(Instruction::Registers { config: BLOCK }),
-        Semiring::SUM_PROD,
-    );
+    let c = c.tile_mut(&space);
+    let acc = c.register_accumulator::<EA>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     // The K steps select the one fragment by comptime coordinate, so the walk unrolls.
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
@@ -299,7 +303,7 @@ fn buffer_matmul<EA: Numeric>(
 fn sink_matmul<E: Numeric, EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
@@ -316,16 +320,11 @@ fn sink_matmul<E: Numeric, EA: Numeric>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(c.spec.clone()),
+        comptime!(c.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
-    let acc = c.accumulator::<EA>(
-        &a,
-        &b,
-        comptime!(Instruction::Registers { config: BLOCK }),
-        Semiring::SUM_PROD,
-    );
+    let acc = c.register_accumulator::<EA>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     // The K steps select the one fragment by comptime coordinate, so the walk unrolls.
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
@@ -343,7 +342,7 @@ fn sink_matmul<E: Numeric, EA: Numeric>(
 fn source_matmul<E: Numeric, EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
@@ -358,17 +357,12 @@ fn source_matmul<E: Numeric, EA: Numeric>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(a.spec.clone()),
+        comptime!(a.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<EA>(
-        &a,
-        &b,
-        comptime!(Instruction::Registers { config: BLOCK }),
-        Semiring::SUM_PROD,
-    );
+    let c = c.tile_mut(&space);
+    let acc = c.register_accumulator::<EA>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     // The K steps select the one fragment by comptime coordinate, so the walk unrolls.
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
@@ -421,12 +415,12 @@ fn run_matmul(backed: Backed) -> HostData {
         .untiled()
         .uniform(4242, 10., 100.);
 
-    let (count, dim) = (launcher.cube_count(), launcher.cube_dim());
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
     match backed {
         Backed::Sink => sink_matmul::launch(
             &client,
             count,
-            dim,
+            axis,
             a.arg(&launcher, 1),
             b.arg(&launcher, 1),
             c.arg(&launcher, 1),
@@ -438,7 +432,7 @@ fn run_matmul(backed: Backed) -> HostData {
         Backed::Source => source_matmul::launch(
             &client,
             count,
-            dim,
+            axis,
             a.arg(&launcher, 1),
             b.arg(&launcher, 1),
             c.arg(&launcher, 1),
@@ -450,7 +444,7 @@ fn run_matmul(backed: Backed) -> HostData {
         Backed::Buffer => buffer_matmul::launch(
             &client,
             count,
-            dim,
+            axis,
             a.arg(&launcher, 1),
             b.arg(&launcher, 1),
             c.arg(&launcher, 1),
@@ -527,7 +521,7 @@ const MASKED_ROWS: usize = 5;
 /// the walk and the write, and a served width of two makes the tile count its innermost extent in
 /// lines and re-express every coarser stride as `stride / 2`, on numbers nobody read off a tensor.
 ///
-/// The columns stay exact and in bounds, since a vectorized innermost axis that can leave the
+/// The columns stay exact and in bounds, since a vectorized innermost dimension that can leave the
 /// buffer is refused outright.
 fn masked_space(form: Form) -> Launcher {
     implied(
@@ -548,9 +542,9 @@ fn masked_space(form: Form) -> Launcher {
 /// per *line*, so at a width of two both components of a line would carry one value and the test
 /// could not tell a masked store from a store one unit wide.
 #[cube(launch)]
-fn wide_buffer_kernel(input: &TileTensor<'_>, out: &TileTensor<'_>, space: Partitioning) {
+fn wide_buffer_kernel(input: &TileTensor<'_>, out: &mut TileTensor<'_>, space: Partitioning) {
     let src = input.tile(&space);
-    let mut dst = out.tile(&space);
+    let mut dst = out.tile_mut(&space);
     dst.copy_from(&src);
 }
 
@@ -558,7 +552,7 @@ fn wide_buffer_kernel(input: &TileTensor<'_>, out: &TileTensor<'_>, space: Parti
 #[cube(launch)]
 fn wide_sink_kernel<E: Float>(
     input: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
@@ -571,7 +565,7 @@ fn wide_sink_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(out.spec.clone()),
+        comptime!(out.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -583,7 +577,7 @@ fn wide_sink_kernel<E: Float>(
 #[cube(launch)]
 fn wide_source_kernel<E: Float>(
     input: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
@@ -595,10 +589,10 @@ fn wide_source_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(input.spec.clone()),
+        comptime!(input.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
-    let mut dst = out.tile(&space);
+    let mut dst = out.tile_mut(&space);
     dst.copy_from(&src);
 }
 
@@ -629,22 +623,22 @@ fn run_masked(erased: Erased) -> HostData {
     // walks the tile the buffer kernel walks rather than one this test talked it into.
     let src = launcher
         .arg(input.binding(), dtype)
-        .axes(&[ROW, COL])
+        .dimensions(&[ROW, COL])
         .vectorize(2)
         .build()
         .unwrap();
     let out = launcher
         .arg(output.clone().binding(), dtype)
-        .axes(&[ROW, COL])
+        .dimensions(&[ROW, COL])
         .vectorize(2)
         .build()
         .unwrap();
-    let (count, dim) = (launcher.cube_count(), launcher.cube_dim());
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
     match erased {
         Erased::Sink => wide_sink_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             src.arg(),
             out.arg(),
             launcher.partitioning_arg(),
@@ -653,7 +647,7 @@ fn run_masked(erased: Erased) -> HostData {
         Erased::Source => wide_source_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             src.arg(),
             out.arg(),
             launcher.partitioning_arg(),
@@ -662,7 +656,7 @@ fn run_masked(erased: Erased) -> HostData {
         Erased::Neither => wide_buffer_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             src.arg(),
             out.arg(),
             launcher.partitioning_arg(),
@@ -699,9 +693,9 @@ fn a_masked_vectorized_sink_stores_where_a_buffer_stores() {
 
 /// A masked, vectorized read through a source reads the cells a buffer read reads.
 ///
-/// The read half of the same question, and not the same code: a buffer's masked read is the
-/// slice's, while [`ErasedTensor`]'s clamps an out-of-bounds index to zero, reads *that* cell, and
-/// selects the mask value after.
+/// The read half of the same question, and not the same code: a buffer's masked read loads the
+/// cell the position clamps onto and selects the mask value after, while a source is read only
+/// where it has a value.
 ///
 /// So a guard dropped between the walk and the call does not fault here either; it returns the
 /// wrong cell's value, which the `row * COLS + col` fill makes visible as another cell rather than
@@ -723,6 +717,143 @@ fn a_masked_vectorized_source_reads_where_a_buffer_reads() {
                 expected,
                 "the masked source read the wrong value at [{row}, {col}]"
             );
+        }
+    }
+}
+
+/// The lines of a tensor, each read counted in the cell of its line.
+struct CountedLines<E: Numeric, N: Size> {
+    lines: TensorExpand<Vector<E, N>>,
+    reads: TensorExpand<Atomic<u32>>,
+}
+
+impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for CountedLines<E, N> {
+    fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
+        <N as Size>::__expand_value(scope)
+    }
+
+    fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
+        ErasedTensorOperationsExpand::<E>::__expand_lines_method(&self.lines, scope)
+    }
+
+    fn __expand_read_line_method(&self, scope: &Scope, index: NativeExpand<usize>) -> ExpandValue {
+        counted_line::expand::<E, N>(scope, &self.lines, &self.reads, index).expand
+    }
+}
+
+impl<E: Numeric, N: Size> ReadsLines<E> for CountedLines<E, N> {}
+
+/// Line `index` of `lines`, its read counted.
+#[cube]
+fn counted_line<E: Numeric, N: Size>(
+    lines: &Tensor<Vector<E, N>>,
+    reads: &Tensor<Atomic<u32>>,
+    index: usize,
+) -> Vector<E, N> {
+    reads[index].fetch_add(1);
+    lines[index]
+}
+
+/// The erased tensor over [`CountedLines`].
+trait CountedSource<E: Numeric> {
+    fn of_counted<N: Size>(
+        _lines: &Tensor<Vector<E, N>>,
+        _reads: &Tensor<Atomic<u32>>,
+    ) -> ErasedTensor<E, ReadOnly> {
+        unexpanded!()
+    }
+
+    fn __expand_of_counted<N: Size>(
+        _scope: &Scope,
+        lines: &TensorExpand<Vector<E, N>>,
+        reads: &TensorExpand<Atomic<u32>>,
+    ) -> ErasedTensorExpand<E, ReadOnly> {
+        ErasedTensorExpand::new(CountedLines::<E, N> {
+            lines: ExpandTypeClone::clone_unchecked(lines),
+            reads: ExpandTypeClone::clone_unchecked(reads),
+        })
+    }
+}
+
+impl<E: Numeric> CountedSource<E> for ErasedTensor<E, ReadOnly> {}
+
+/// Copies `input`, reached through a source that counts its reads, into `out` a region at a time,
+/// every line of the region's box read, those past the last row too.
+#[cube(launch)]
+fn counted_source_kernel<E: Float>(
+    input: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    reads: &Tensor<Atomic<u32>>,
+    space: Partitioning,
+    #[define(E)] _dtype: ElemType,
+) {
+    let geometry =
+        RuntimeGeometry::of_tensor::<Vector<E, Const<2>>>(input.lines::<E, Const<2>>(), 2usize);
+    let source =
+        ErasedTensor::<E, ReadOnly>::of_counted::<Const<2>>(input.lines::<E, Const<2>>(), reads);
+    let src = GlobalOperand::source::<E>(
+        source,
+        geometry,
+        2usize,
+        comptime!(space.space().clone()),
+        comptime!(input.spec().clone()),
+    )
+    .tile::<E>(comptime!(space.levels().to_vec()));
+    let dst = out.tile_mut(&space);
+    for region in space.walk() {
+        let (src, mut dst) = (src.at(&region), dst.at(&region));
+        let lines = src.flat::<E, Const<2>>();
+        let mut stored = dst.flat_mut::<E, Const<2>>();
+        for i in 0..lines.shape() {
+            stored.write(i, lines.read(i));
+        }
+    }
+}
+
+/// A source is read once per line, and not at all past its edge.
+///
+/// A source's read runs its producer, which may write: a fused producer writes its intermediates
+/// as it goes, over its own inputs where it can. Run again for the row below the last, on the line
+/// that row clamps onto, it takes that line's input from what it has just written.
+#[test]
+fn a_masked_source_reads_every_line_once() {
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+    let launcher = masked_space(Form::Dynamic);
+    let tensor = || TestInput::builder(client.clone(), shape![MASKED_ROWS, COLS]).dtype(dtype);
+    let input = tensor().arange().generate_without_host_data();
+    let output = tensor().zeros().generate_without_host_data();
+    let lines = MASKED_ROWS * COLS / 2;
+    let reads = TestInput::builder(client.clone(), shape![lines])
+        .dtype(u32::elem_type_native())
+        .zeros()
+        .generate_without_host_data();
+    let arg = |tensor: &TensorHandle| {
+        launcher
+            .arg(tensor.clone().binding(), dtype)
+            .dimensions(&[ROW, COL])
+            .vectorize(2)
+            .build()
+            .unwrap()
+            .arg()
+    };
+    counted_source_kernel::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        // The walk gives every unit the whole space: one unit reads each line once.
+        CubeDim::new_single(),
+        arg(&input),
+        arg(&output),
+        reads.clone().binding().into_tensor_arg(),
+        launcher.partitioning_arg(),
+        dtype,
+    );
+    let reads = client.read_one_unchecked(reads.handle);
+    assert_eq!(u32::from_bytes(&reads)[..lines], vec![1; lines]);
+    let copied = HostData::from_tensor_handle(&client, output, HostDataType::F32);
+    for row in 0..MASKED_ROWS {
+        for col in 0..COLS {
+            assert_eq!(copied.get_f32(&[row, col]), (row * COLS + col) as f32);
         }
     }
 }

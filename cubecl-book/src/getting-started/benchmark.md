@@ -52,15 +52,17 @@ pub trait Benchmark {
     /// defined in the crate Cargo.toml
     fn name(&self) -> String;
 
-    /// Wait for computation to complete.
-    fn sync(&self);
+    /// Wait for computation to complete, returning the error the device reported, if any.
+    fn sync(&self) -> Result<(), String>;
 }
 
 ```
 
 In the `prepare` method, we will create the input data and return a `GpuTensor` that will be used in
 the `execute` method. The `execute` method will launch the kernel and the `sync` method will wait
-for the GPU to finish executing the kernel before measuring the time it takes to execute it. Don't
+for the GPU to finish executing the kernel before measuring the time it takes to execute it.
+A kernel that fails on the device is often only reported at that sync, so `sync` returns the error
+and `Benchmark::run` passes it on instead of aborting the program. Don't
 forget to add the function that we want to benchmark.
 
 ```rust,ignore

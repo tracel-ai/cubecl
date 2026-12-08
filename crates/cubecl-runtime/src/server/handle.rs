@@ -7,13 +7,15 @@ use crate::{
     memory_management::{
         ManagedMemoryBinding, ManagedMemoryHandle, ManagedMemoryId, WeakMemoryBinding,
     },
-    server::{CopyDescriptor, Server, ServerError, TensorMapBinding},
+    server::{CopyDescriptor, IoError, PeerAccess, Server, ServerError, TensorMapBinding},
 };
+use cubecl_environment::backtrace::BackTrace;
 
-/// How two handles' bytes relate.
+/// How two handles' bytes relate within one allocation. Handles over different allocations are
+/// [`Disjoint`](Overlap::Disjoint), even two imports of the same host memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlap {
-    /// No byte in common.
+    /// No byte of one allocation in common.
     Disjoint,
     /// The same bytes.
     Same,
@@ -37,7 +39,7 @@ pub struct Handle {
     /// The stream where the data was created.
     pub stream: StreamId,
     /// Length of the underlying buffer ignoring offsets
-    pub(crate) size: u64,
+    pub size: u64,
     /// The address kernels on other devices bind this memory at, once the
     /// owning client [shared](crate::client::Client::share_with_peers) it.
     pub peer: Option<PeerMemory>,
@@ -199,14 +201,21 @@ impl Handle {
 
     /// Returns the [`BufferBinding`] corresponding to the current handle.
     pub fn binding(self) -> BufferBinding {
+        self.to_binding()
+    }
+
+    /// The [`BufferBinding`] for this handle, which stays where it is (see
+    /// [`ManagedMemoryHandle::to_binding`]).
+    #[doc(hidden)]
+    pub fn to_binding(&self) -> BufferBinding {
         BufferBinding {
-            memory: self.memory.binding(),
+            memory: self.memory.to_binding(),
             service: self.service,
             offset_start: self.offset_start,
             offset_end: self.offset_end,
             stream: self.stream,
             size: self.size,
-            peer: self.peer,
+            peer: self.peer.clone(),
         }
     }
 
@@ -245,14 +254,14 @@ impl Handle {
             handle: self.binding(),
         }
     }
-    /// How this handle's bytes relate to `other`'s.
+    /// How this handle's bytes relate to `other`'s, within one allocation.
     pub fn overlap(&self, other: &Self) -> Overlap {
         let bytes = |handle: &Self| {
             handle.offset_start.unwrap_or(0)..handle.size - handle.offset_end.unwrap_or(0)
         };
         let mine = bytes(self);
         let theirs = bytes(other);
-        if self.memory.descriptor().id != other.memory.descriptor().id
+        if self.memory.descriptor().id() != other.memory.descriptor().id()
             || mine.end <= theirs.start
             || theirs.end <= mine.start
         {
@@ -308,18 +317,28 @@ pub struct PeerBinding {
     binding: BufferBinding,
     /// The device address of the bound bytes, offsets applied.
     address: u64,
+    required_access: PeerAccess,
 }
 
 impl PeerBinding {
     /// `binding` at the address its owner shared, or `None` when it was
     /// never shared, or the shared memory is not the memory it names.
-    pub fn new(binding: BufferBinding) -> Option<Self> {
+    pub fn new(binding: BufferBinding, required_access: PeerAccess) -> Option<Self> {
         let peer = binding.peer.as_ref()?;
         if !peer.names(&binding) {
             return None;
         }
         let address = peer.address() + binding.offset_start.unwrap_or(0);
-        Some(Self { binding, address })
+        Some(Self {
+            binding,
+            address,
+            required_access,
+        })
+    }
+
+    /// Access required by the kernel parameter's declared element type.
+    pub fn required_access(&self) -> PeerAccess {
+        self.required_access
     }
 
     /// The buffer on its own device.
@@ -407,6 +426,41 @@ impl WeakBufferBinding {
 }
 
 impl BufferBinding {
+    /// Whether the device may write this memory.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for [imported](crate::client::Client::import_host_memory)
+    /// host memory, which the device only reads.
+    pub fn ensure_device_writable(&self) -> Result<(), IoError> {
+        match self.memory.descriptor().is_device_writable() {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason: "imported host memory is read-only on the device".into(),
+                backtrace: BackTrace::capture(),
+            }),
+        }
+    }
+
+    /// Whether a peer, a collective or a transfer between devices may hold this memory.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for [imported](crate::client::Client::import_host_memory)
+    /// host memory: the work of another stream may still read it after the bindings keeping it
+    /// imported are released.
+    pub fn ensure_shareable(&self) -> Result<(), IoError> {
+        match self.memory.descriptor().is_shareable() {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason:
+                    "imported host memory stays on its device: import it on each device instead"
+                        .into(),
+                backtrace: BackTrace::capture(),
+            }),
+        }
+    }
+
     /// This binding, without keeping its memory reserved.
     pub fn downgrade(&self) -> WeakBufferBinding {
         WeakBufferBinding {

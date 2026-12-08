@@ -80,11 +80,16 @@ impl SqliteBundle {
         &self.manifest
     }
 
-    /// Entry count and total size per namespace, for reporting: what the
-    /// file holds, without reading any of it.
-    pub fn summary(&self) -> Vec<NamespaceSummary> {
-        self.read("summarize", database::summarize)
-            .unwrap_or_default()
+    /// Entry count and total size per namespace: what the file holds,
+    /// without reading any of it.
+    ///
+    /// # Errors
+    ///
+    /// The database refused the count: it is corrupt, locked, or holds no
+    /// entries table.
+    pub fn summary(&self) -> Result<Vec<NamespaceSummary>, BundleError> {
+        let connection = connect(&self.database)?;
+        Ok(database::summarize(&connection)?)
     }
 
     /// Runs `read` on a fresh connection, logging a failure under `name`.
@@ -110,7 +115,7 @@ impl Bundle for SqliteBundle {
                 &mut |row| {
                     // A database row is materialized by the engine, so there
                     // is nothing to serve a zero-copy window into.
-                    value = Some(Bytes::from_bytes_vec(row.blob(0)?));
+                    value = Some(Bytes::from_bytes_vec(Vec::from(row.blob_at(0)?)));
                     Ok::<_, SqlError>(())
                 },
             )?;
@@ -125,7 +130,7 @@ impl Bundle for SqliteBundle {
                 "SELECT key, value FROM entries WHERE namespace = ?1",
                 &[namespace.into()],
                 &mut |row| {
-                    visit(&row.blob(0)?, &row.blob(1)?);
+                    visit(row.blob_at(0)?, row.blob_at(1)?);
                     Ok::<_, SqlError>(())
                 },
             )
@@ -139,7 +144,7 @@ impl Bundle for SqliteBundle {
                 "SELECT DISTINCT namespace FROM entries ORDER BY namespace",
                 &[],
                 &mut |row| {
-                    namespaces.push(row.text(0)?);
+                    namespaces.push(String::from(row.text_at(0)?));
                     Ok::<_, SqlError>(())
                 },
             )?;

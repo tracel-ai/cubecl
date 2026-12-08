@@ -4,30 +4,37 @@ use core::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::algebra::indexed::{nan_lanes, ordered_only, wins};
+use crate::algebra::indexed::{nan_lanes, ordered_only, step_cursor, wins};
 use crate::space::UnitShare;
 use crate::{Carrier, Indexed, Monoid};
 
-/// The most steps a `K`-by-`K` walk of a [`TopK`] is unrolled to: past it, as for the `k = 300`
-/// of an object-detection head, the walks stay loops, since unrolled the kernel grows with `K²`
-/// and the backend compilers stop returning from it.
-pub const TOP_K_UNROLL_BUDGET: usize = 1024;
+/// The most steps a `K`-by-`K` walk of a [`TopK`] is unrolled to, up to `k = 64`: within it the
+/// list stays in registers. Past it, as for the `k = 300` of an object-detection head, the walks
+/// stay loops, since unrolled the kernel grows with `K²` and the backend compilers stop
+/// returning from it. A loop around a walk, over the values a list takes in from memory, stays a
+/// loop whatever `K`: unrolled, its code outgrows the instruction cache.
+pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 
 /// The `K` best values seen, each with the index it was read at, best first, pointwise on
 /// vectors: `Monoid::Max` over it is the top-k, `Monoid::Min` the bottom-k.
 ///
 /// Best is [`Indexed`]'s order: the larger value under `Max` (smaller under `Min`), then the lower
 /// index, a NaN ahead of every number. Combining two lists keeps the `K` best of both, which is
-/// associative and commutative, and the identity is `K` of [`Indexed`]'s identity. A list holds
-/// each index once, as a reduction reads each index once; the plane step finds the unit that
-/// held a winner by its index.
+/// associative and commutative, and the identity is `K` of [`Indexed`]'s identity. The plane step
+/// finds the unit that held a winner by its index.
 ///
-/// `Sum` and `Prod` are refused when the kernel expands, as on [`Indexed`].
+/// # Assumptions
+///
+/// - The monoid is `Max` or `Min`.
+/// - The caller of [`new`](Self::new) and [`set_slot`](Self::set_slot) keeps the list best first,
+///   each index in it once but the identity's, before an `insert`, a combine or a read as a list.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopK<E: Numeric, N: Size, K: Size> {
-    pub values: Array<Vector<E, N>>,
-    pub indices: Array<Vector<u32, N>>,
+    /// The kept values, best first, read by their slot.
+    values: Array<Vector<E, N>>,
+    /// The index each kept value was read at, read by the value's slot.
+    indices: Array<Vector<u32, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,
 }
@@ -44,6 +51,22 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
         }
     }
 
+    /// The value in slot `slot`, the best first.
+    pub fn value(&self, slot: usize) -> Vector<E, N> {
+        self.values[slot]
+    }
+
+    /// The index the value in slot `slot` was read at.
+    pub fn index(&self, slot: usize) -> Vector<u32, N> {
+        self.indices[slot]
+    }
+
+    /// Slot `slot` set to `value`, read at `index`.
+    pub fn set_slot(&mut self, slot: usize, value: Vector<E, N>, index: Vector<u32, N>) {
+        self.values[slot] = value;
+        self.indices[slot] = index;
+    }
+
     /// `value`, read at `index`, kept in this list if it is among the `K` best: the one-item
     /// combine, `K` steps where combining with a list of one is `K * K`. In place, since a
     /// reduction inserts once a value read: a list returned anew is copied back slot by slot.
@@ -55,46 +78,150 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     /// unrolls within [`TOP_K_UNROLL_BUDGET`]. A value with a NaN, rare, walks in the full order,
     /// and that walk stays a loop: unrolled beside the first, it would double the walks' code.
     /// For a list in registers, the loop turns the list instead of picking a slot at run time
-    /// ([`walk_turning`](Self::walk_turning)).
+    /// (`walk_turning`).
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the monoid is neither `Max` nor `Min`.
     pub fn insert(
         &mut self,
         value: Vector<E, N>,
         index: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     ) {
-        ordered_only(monoid);
-        let k = K::value();
-        let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
-        let elem = elem_type_of::<E>();
-        let mut nan = false;
-        if comptime!(elem.is_float()) {
-            nan = any_lane::<N>(nan_lanes::<E, N>(value));
-        }
-        if nan {
-            if unrolled {
-                self.walk_turning(value, index, monoid);
-            } else {
-                self.walk_in_full_order(value, index, monoid, false);
-            }
-        } else {
-            let enters = takes_the_slot::<E, N>(
-                self.values[k - 1],
-                self.indices[k - 1],
-                value,
-                index,
-                monoid,
-            );
-            let lanes = N::value();
-            if any_lane::<N>(enters) {
-                if comptime!(unrolled || lanes > 1) {
-                    self.walk(value, index, monoid, unrolled);
-                } else {
-                    self.shift_in(value, index, monoid);
-                }
-            }
-        }
+        insert_value::<E, N, K>(self, value, index, monoid)
     }
 
+    /// `value`, read at `index`, kept in this list if it is among the `K` best, every step
+    /// comparing in the full order (value, then the lower index, NaN first): for values that
+    /// may be NaN, such as another list's. One walk, where [`insert`](Self::insert) has two,
+    /// so an unrolled combine stays half the size. A value the last kept slot beats on every
+    /// lane skips the walk.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the monoid is neither `Max` nor `Min`.
+    pub fn insert_in_full_order(
+        &mut self,
+        value: Vector<E, N>,
+        index: Vector<u32, N>,
+        #[comptime] monoid: Monoid,
+    ) {
+        insert_in_order::<E, N, K>(self, value, index, monoid)
+    }
+}
+
+/// [`TopK::insert_in_full_order`].
+#[cube]
+fn insert_in_order<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    ordered_only(monoid);
+    let k = K::value();
+    let last = Indexed::<E, N> {
+        value: this.values[k - 1],
+        index: this.indices[k - 1],
+    };
+    let read = Indexed::<E, N> { value, index };
+    if any_lane::<N>(wins::<E, N>(read, last, monoid)) {
+        this.walk_in_full_order(
+            value,
+            index,
+            monoid,
+            comptime!(k * k <= TOP_K_UNROLL_BUDGET),
+        );
+    }
+}
+
+/// [`TopK::insert`].
+#[cube]
+fn insert_value<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    ordered_only(monoid);
+    let nan = holds_nan::<E, N>(value);
+    if nan {
+        insert_nan::<E, N, K>(this, value, index, monoid);
+    } else {
+        insert_number::<E, N, K>(this, value, index, monoid);
+    }
+}
+
+/// Whether a lane of `value` holds NaN: never on integers.
+#[cube]
+fn holds_nan<E: Numeric, N: Size>(value: Vector<E, N>) -> bool {
+    let elem = elem_type_of::<E>();
+    let mut nan = false;
+    if comptime!(elem.is_float()) {
+        nan = any_lane::<N>(nan_lanes::<E, N>(value));
+    }
+    nan
+}
+
+/// [`insert_value`] of a read holding NaN.
+#[cube]
+fn insert_nan<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    if unrolled {
+        this.walk_turning(value, index, monoid);
+    } else {
+        this.walk_in_full_order(value, index, monoid, false);
+    }
+}
+
+/// [`insert_value`] of a read holding no NaN.
+#[cube]
+fn insert_number<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let enters = takes_the_slot::<E, N>(
+        this.values[k - 1],
+        this.indices[k - 1],
+        value,
+        index,
+        monoid,
+    );
+    if any_lane::<N>(enters) {
+        enter::<E, N, K>(this, value, index, monoid);
+    }
+}
+
+/// `value`, read at `index` and no NaN, entering the list it beats the last slot of.
+#[cube]
+fn enter<E: Numeric, N: Size, K: Size>(
+    this: &mut TopK<E, N, K>,
+    value: Vector<E, N>,
+    index: Vector<u32, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    let lanes = N::value();
+    if comptime!(unrolled || lanes > 1) {
+        this.walk(value, index, monoid, unrolled);
+    } else {
+        this.shift_in(value, index, monoid);
+    }
+}
+
+#[cube]
+impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
     /// `value`, read at `index` and no NaN, walked down this list: each slot keeps the better
     /// of what it holds and what comes down, and passes the other on.
     ///
@@ -178,15 +305,32 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
                 monoid,
             );
             if any_lane::<N>(takes) {
-                self.values[slot] = self.values[above];
-                self.indices[slot] = self.indices[above];
-                slot = above;
+                slot = self.moved_down(slot, above);
             } else {
                 break;
             }
         }
         self.values[slot] = value;
         self.indices[slot] = index;
+    }
+
+    /// The slot `above` moved down into `slot`: `above`, the slot it frees.
+    fn moved_down(&mut self, slot: usize, above: usize) -> usize {
+        self.values[slot] = self.values[above];
+        self.indices[slot] = self.indices[above];
+        above
+    }
+
+    /// The `K` best of the units' lists, by shifts where the lists unroll or hold several lanes,
+    /// by cursor otherwise.
+    fn across_units(value: Self, #[comptime] share: UnitShare, #[comptime] monoid: Monoid) -> Self {
+        let k = K::value();
+        let lanes = N::value();
+        if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
+            TopK::<E, N, K>::across_by_shifts(value, share, monoid)
+        } else {
+            TopK::<E, N, K>::across_by_cursor(value, share, monoid)
+        }
     }
 
     /// The `K` best of the units' lists, in `K` rounds: the holders' heads meet as an
@@ -257,14 +401,7 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
             values[round] = best.value;
             indices[round] = best.index;
             if any_lane::<N>(head.index.equal(&best.index)) {
-                cursor += 1;
-                head = none;
-                if cursor < k {
-                    head = Indexed::<E, N> {
-                        value: value.values[cursor],
-                        index: value.indices[cursor],
-                    };
-                }
+                value.advance_cursor(&mut cursor, &mut head, none);
             }
         }
         TopK::<E, N, K> {
@@ -274,31 +411,21 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
         }
     }
 
-    /// `value`, read at `index`, kept in this list if it is among the `K` best, every step
-    /// comparing in the full order (value, then the lower index, NaN first): for values that
-    /// may be NaN, such as another list's. One walk, where [`insert`](Self::insert) has two,
-    /// so an unrolled combine stays half the size. A value the last kept slot beats on every
-    /// lane skips the walk.
-    pub fn insert_in_full_order(
-        &mut self,
-        value: Vector<E, N>,
-        index: Vector<u32, N>,
-        #[comptime] monoid: Monoid,
-    ) {
-        ordered_only(monoid);
-        let k = K::value();
-        let last = Indexed::<E, N> {
-            value: self.values[k - 1],
-            index: self.indices[k - 1],
-        };
-        let read = Indexed::<E, N> { value, index };
-        if any_lane::<N>(wins::<E, N>(read, last, monoid)) {
-            self.walk_in_full_order(
-                value,
-                index,
-                monoid,
-                comptime!(k * k <= TOP_K_UNROLL_BUDGET),
-            );
+    /// [`across_by_cursor`](Self::across_by_cursor)'s step past a taken `head`: `cursor` moves on
+    /// along this list, and `head` becomes its entry there, `none` past its end.
+    fn advance_cursor(&self, cursor: &mut usize, head: &mut Indexed<E, N>, none: Indexed<E, N>) {
+        let more = step_cursor(cursor, K::value());
+        *head = none;
+        if more {
+            *head = self.entry_at(*cursor);
+        }
+    }
+
+    /// The entry of this list at `position`.
+    fn entry_at(&self, position: usize) -> Indexed<E, N> {
+        Indexed::<E, N> {
+            value: self.values[position],
+            index: self.indices[position],
         }
     }
 
@@ -335,7 +462,7 @@ impl<E: Numeric, N: Size, K: Size> TopK<E, N, K> {
 /// Where `value`, read at `index` and no NaN, takes the slot holding `kept` read at
 /// `kept_index`: it is better, or as good at a lower index. A NaN `kept` compares false both
 /// ways, so it keeps its slot.
-#[cube]
+#[cube(harness)]
 fn takes_the_slot<E: Numeric, N: Size>(
     kept: Vector<E, N>,
     kept_index: Vector<u32, N>,
@@ -412,14 +539,58 @@ impl<E: Numeric, N: Size, K: Size> Carrier for TopK<E, N, K> {
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
             UnitShare::Plane | UnitShare::Group { .. } => {
-                let k = K::value();
-                let lanes = N::value();
-                if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
-                    TopK::<E, N, K>::across_by_shifts(value, share, monoid)
-                } else {
-                    TopK::<E, N, K>::across_by_cursor(value, share, monoid)
-                }
+                TopK::<E, N, K>::across_units(value, share, monoid)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// Against what each slot keeps: a larger value, a smaller one, an equal one read at a lower
+    /// index, and any value against a kept NaN. Under `Max` the larger and the earlier tie take
+    /// the slot.
+    #[test]
+    fn under_max_a_larger_value_or_an_earlier_tie_takes_the_slot() {
+        let takes = takes_the_slot::harness::<TestRuntime, f32, Const<4>>(
+            &[1.0, 2.0, 2.0, f32::NAN],
+            &[0, 0, 5, 0],
+            &[2.0, 1.0, 2.0, 3.0],
+            &[1, 1, 3, 1],
+            Monoid::Max,
+        );
+        assert_eq!(takes, [true, false, true, false]);
+    }
+
+    /// Against what each slot keeps: a smaller value, a larger one, an equal one read at a lower
+    /// index, and any value against a kept NaN. Under `Min` the smaller and the earlier tie take
+    /// the slot.
+    #[test]
+    fn under_min_a_smaller_value_or_an_earlier_tie_takes_the_slot() {
+        let takes = takes_the_slot::harness::<TestRuntime, f32, Const<4>>(
+            &[2.0, 1.0, 2.0, f32::NAN],
+            &[0, 0, 5, 0],
+            &[1.0, 2.0, 2.0, 0.0],
+            &[1, 1, 3, 1],
+            Monoid::Min,
+        );
+        assert_eq!(takes, [true, false, true, false]);
+    }
+
+    /// An equal value read at a higher index leaves the slot as it is.
+    #[test]
+    fn a_later_tie_keeps_the_slot() {
+        let takes = takes_the_slot::harness::<TestRuntime, f32, Const<1>>(
+            &[2.0],
+            &[3],
+            &[2.0],
+            &[5],
+            Monoid::Max,
+        );
+        assert_eq!(takes, [false]);
     }
 }

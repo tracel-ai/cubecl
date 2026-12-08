@@ -5,10 +5,10 @@ use crate::*;
 
 /// How a plane-resident accumulator's tiles reach memory, per its [`Scratch`] and its destination.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum DrainPlan {
+pub enum DrainPlan {
     /// No scratch: each tile stores through its own intrinsic.
     Straight,
-    /// Own slot per tile: all spills, then all adds, two barriers in all.
+    /// Own slot per tile: all spills, then all adds, three barriers in all.
     BounceTogether,
     /// One shared slot: spill and add per tile, three barriers each.
     BounceEach,
@@ -19,18 +19,29 @@ impl DrainPlan {
     /// reach where `bounces`. A destination they store to whole takes them straight whatever the
     /// grid holds: the scratch is for the destinations that need it, and a grid draining into
     /// several pays its barriers only where one does.
-    pub(crate) fn new(scratch: Scratch, bounces: bool) -> Self {
-        match (scratch, bounces) {
-            (Scratch::None, _) | (_, false) => DrainPlan::Straight,
-            (Scratch::OneTile, true) => DrainPlan::BounceEach,
-            (Scratch::WholeGrid, true) => DrainPlan::BounceTogether,
+    pub fn new(scratch: Scratch, bounces: bool) -> Self {
+        if bounces {
+            Self::bouncing(scratch)
+        } else {
+            DrainPlan::Straight
+        }
+    }
+}
+
+impl DrainPlan {
+    /// The plan for a grid holding `scratch`, into a destination its fragments must bounce to.
+    fn bouncing(scratch: Scratch) -> Self {
+        match scratch {
+            Scratch::None => DrainPlan::Straight,
+            Scratch::OneTile => DrainPlan::BounceEach,
+            Scratch::WholeGrid => DrainPlan::BounceTogether,
         }
     }
 }
 
 /// What a drain does to one tile at the leaf of its descent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum DrainPass {
+pub enum DrainPass {
     /// Store through the tile's own intrinsic.
     Copy,
     /// Spill, add, and the three barriers around them.
@@ -41,9 +52,21 @@ pub(crate) enum DrainPass {
     Add,
 }
 
+impl DrainPass {
+    /// The pass one tile drains by: a bounce where its fragments must bounce to reach their
+    /// destination, a store otherwise.
+    pub fn for_one_tile_where_bounces(bounces: bool) -> Self {
+        if bounces {
+            DrainPass::Bounce
+        } else {
+            DrainPass::Copy
+        }
+    }
+}
+
 /// Which of the plane's units carry a drain's writes, and what they combine first.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Drain {
+pub enum Drain {
     /// Each unit holds whole cells of its own and writes them.
     EachUnit,
     /// Every unit holds the same whole cells and the write combines, so one unit writes.
@@ -55,7 +78,7 @@ pub(crate) enum Drain {
 }
 
 impl Drain {
-    pub(crate) const fn of(units: UnitShare, write: Write) -> Self {
+    pub const fn of(units: UnitShare, write: Write) -> Self {
         match (units, write) {
             (UnitShare::Plane, _) => Drain::PlaneReduce,
             (UnitShare::Group { unit_bits }, _) => Drain::GroupReduce { unit_bits },

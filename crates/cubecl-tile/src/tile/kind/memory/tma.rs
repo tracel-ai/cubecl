@@ -1,6 +1,6 @@
 //! The TMA backing store ([`TmaData`]): a tensor-map source bulk-copied into shared memory.
 
-use cubecl::{ir::Scope, prelude::barrier::Barrier, prelude::*, unexpanded};
+use cubecl::{prelude::barrier::Barrier, prelude::*};
 
 use cubecl_std::tensor::{
     ViewMut, ViewMutExpand, VirtualViewMutExpand,
@@ -17,35 +17,46 @@ use crate::*;
 /// since the engine lands bytes as they lie and decodes nothing.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct TmaData {
+pub struct TmaData {
     /// The tensor map, at the element it holds.
     map: Raw<TiledMap>,
     /// Where a position in the operand's space lands in the map.
     layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
+    /// Where the box starts in the map, one coordinate per dimension, read by position.
     pos: CoordsDyn,
-    pub(crate) bound: CoordsDyn,
-    /// The launch's cube size, `0` when unknown ([`FillUnits::count`](crate::FillUnits)).
+    /// The operand's logical extent, one per dimension, read by position.
+    bound: CoordsDyn,
+    /// The launch's cube size, `0` when unknown ([`TileSpec::units`](crate::TileSpec)).
     #[cube(comptime)]
-    pub(crate) units: usize,
+    units: usize,
     /// How the values sit in the cells the descriptor moves.
     #[cube(comptime)]
-    pub(crate) packing: Packing,
+    packing: Packing,
     /// The cells a line of a stage it fills holds ([`TileTensorLaunch::served_wide`]).
     #[cube(comptime)]
-    pub(crate) width: usize,
+    width: usize,
+    /// How the operand's dimensions lie in what the descriptor moves: direct, or a gather's,
+    /// whose stage is the compacted window it reads
+    /// ([`TileTensorLaunch::tensor_map_with_coordinates_through`]).
+    #[cube(comptime)]
+    projection: Projection,
+    /// Whether a box may be stored into the map: one served from a `TileTensor` taken by `&` is
+    /// read-only ([`READ_ONLY`]).
+    #[cube(comptime)]
+    writable: bool,
 }
 
 #[cube]
 impl TmaData {
-    /// Wrap a TMA tensor `map`, `layout` landing a position in it, as a `TmaGmem` tile payload,
-    /// positioned at the origin.
-    pub(crate) fn from_tensor_map<T: Numeric>(
+    /// Wrap a TMA tensor `map`, `layout` landing a position in it, as a `TmaGmem` tile payload of
+    /// the operand `spec` states, positioned at the origin.
+    pub fn from_tensor_map<T: Numeric>(
         map: TensorMap<T, Tiled>,
         layout: VirtualLayout<CoordsDyn, Sequence<i32>>,
         #[comptime] rank: usize,
-        #[comptime] units: usize,
-        #[comptime] packing: Packing,
+        #[comptime] spec: &TileSpec,
         #[comptime] width: usize,
+        #[comptime] writable: bool,
     ) -> TmaData {
         let bound = layout.shape();
         let mut pos = CoordsDyn::new();
@@ -58,53 +69,60 @@ impl TmaData {
             layout,
             pos,
             bound,
-            units,
-            packing,
+            units: spec.units(),
+            packing: spec.packing(),
             width,
+            projection: spec.projection().clone(),
+            writable,
         }
     }
 
-    /// Issue the `tensor_map_load` into `dst` on `barrier` without arriving or waiting.
-    /// Only the electing unit may call it, since it alone declares the transaction count.
-    pub(crate) fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
+    /// The logical bound of the operand, one extent a dimension.
+    pub fn bound(&self) -> &CoordsDyn {
+        &self.bound
+    }
+
+    /// The launch's cube size, `0` when unknown.
+    pub fn units(&self) -> comptime_type!(usize) {
+        comptime!(self.units)
+    }
+
+    /// How the values sit in the cells the descriptor moves.
+    pub fn packing(&self) -> comptime_type!(Packing) {
+        comptime!(self.packing)
+    }
+
+    /// The cells a line of a stage it fills holds.
+    pub fn width(&self) -> comptime_type!(usize) {
+        comptime!(self.width)
+    }
+
+    /// How the operand's dimensions lie in what the descriptor moves.
+    pub fn projection(&self) -> comptime_type!(Projection) {
+        comptime!(self.projection.clone())
+    }
+
+    /// Issue the `tensor_map_load` into `dst` on `barrier` without arriving or waiting; who issues
+    /// it, and when, is the TMA engine's ([`issue_box`](crate::stage::issue_box)).
+    pub fn stage_into<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
         // A box lands its rows dense, swizzled by the descriptor where the stage keeps them
         // swizzled; the launch built the descriptor off the same answer
         // (`StageStorage::tma_swizzle`).
         comptime!(
-            dst.layout
+            dst.layout()
                 .rows
                 .tma_swizzle()
                 .unwrap_or_else(|why| panic!("TmaData::stage_into: a TMA box cannot land {why}"))
         );
         // A packed stage holds the words the box moves, which the descriptor names at `T`.
-        match comptime!(dst.store.packing) {
+        match comptime!(dst.store().packing()) {
             Packing::Plain | Packing::Words { .. } => self.view::<T>().tensor_map_load(
                 barrier,
-                dst.store.buffer_mut::<T>(),
+                dst.store_mut().buffer_mut::<T>(),
                 self.pos.clone(),
             ),
-            Packing::Packed { .. } => self.view::<T>().tensor_map_load(
-                barrier,
-                unsafe { dst.store.buffer_mut::<u32>().downcast_mut_unchecked::<T>() },
-                self.pos.clone(),
-            ),
+            Packing::Packed { .. } => self.load_words::<T>(dst, barrier),
         }
-    }
-
-    /// Bulk-copy into shared-memory `dst` and wait, on a local mbarrier.
-    pub(crate) fn load_into<T: Numeric>(&self, dst: &mut Memory) {
-        comptime!(assert!(
-            dst.address == AddressSpace::Shared,
-            "TmaData::load_into: a tensor map bulk-copies into shared memory only"
-        ));
-        let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
-        sync_async_proxy_shared();
-        let expected = select(UNIT_POS == 0, dst.size_bytes::<T>(), 0);
-        if UNIT_POS == 0 {
-            self.stage_into::<T>(dst, &barrier);
-        }
-        let token = barrier.arrive_and_expect_tx(1, expected);
-        barrier.wait(token);
     }
 
     /// Bulk-copy shared-memory `src` out to this box, once every unit of the cube has written its
@@ -112,51 +130,36 @@ impl TmaData {
     /// and meets the others on a cube barrier, then one unit issues the store and waits until the
     /// engine has read `src`, and the cube meets again, so no unit writes `src` before the engine
     /// is done with it. What lies past the tensor is not written: the descriptor clips the box.
-    pub(crate) fn store_from<T: Numeric>(&self, src: &Memory) {
+    pub fn store_from<T: Numeric>(&self, src: &Memory) {
+        comptime!(assert!(self.writable, "TmaData::store_from: {READ_ONLY}"));
         comptime!(assert!(
-            src.address == AddressSpace::Shared,
+            src.address() == AddressSpace::Shared,
             "TmaData::store_from: a tensor map bulk-copies out of shared memory only"
         ));
         comptime!(
-            src.layout
+            src.layout()
                 .rows
                 .assert_in_order("TmaData::store_from", "a descriptor stores a box dense")
         );
         sync_async_proxy_shared();
         sync_cube();
         if UNIT_POS == 0 {
-            // As `stage_into`: a packed stage holds words the descriptor names at `T`.
-            match comptime!(src.store.packing) {
-                Packing::Plain | Packing::Words { .. } => self
-                    .view::<T>()
-                    .tensor_map_store(src.store.buffer::<T>(), self.pos.clone())
-                    .wait(),
-                Packing::Packed { .. } => self
-                    .view::<T>()
-                    .tensor_map_store(
-                        unsafe { src.store.buffer::<u32>().downcast_unchecked::<T>() },
-                        self.pos.clone(),
-                    )
-                    .wait(),
-            }
+            self.store_box::<T>(src);
         }
         sync_cube();
     }
 
-    /// Window down to `step`: advance the global box origin by each axis's tile offset.
+    /// Window down to `step`: advance the global box origin by each dimension's tile offset.
     // The layout is `Copy`, but its expand is an `Arc` that the expansion moves: clone it.
     #[allow(clippy::clone_on_copy)]
-    pub(crate) fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
+    pub fn at(&self, step: &Step, #[comptime] space: &Space) -> TmaData {
         let mut pos = CoordsDyn::new();
 
         #[unroll]
         for p in 0..space.rank() {
-            let axis = space.axis_at(p);
-            match comptime!(step.level.tile(axis)) {
-                Some(tile) => {
-                    let index = step.coord(axis);
-                    pos.push(self.pos[p] + (index * tile) as u32);
-                }
+            let dimension = space.dimension_at(p);
+            match comptime!(step.level.tile(dimension)) {
+                Some(tile) => pos.push(self.pos[p] + (step.coord(dimension) * tile) as u32),
                 None => pos.push(self.pos[p]),
             }
         }
@@ -169,27 +172,82 @@ impl TmaData {
             units: self.units,
             packing: self.packing,
             width: self.width,
+            projection: comptime!(self.projection.clone()),
+            writable: self.writable,
         }
     }
 }
 
+#[cube]
+impl TmaData {
+    /// Issue the store of `src` into this box and wait until the engine has read it.
+    fn store_box<T: Numeric>(&self, src: &Memory) {
+        // As `stage_into`: a packed stage holds words the descriptor names at `T`.
+        match comptime!(src.store().packing()) {
+            Packing::Plain | Packing::Words { .. } => self
+                .view::<T>()
+                .tensor_map_store(src.store().buffer::<T>(), self.pos.clone())
+                .wait(),
+            Packing::Packed { .. } => self.store_words::<T>(src),
+        }
+    }
+
+    /// Issue the load of the words a packed `dst` holds, named at `T` by the descriptor.
+    fn load_words<T: Numeric>(&self, dst: &mut Memory, barrier: &Shared<Barrier>) {
+        let words = unsafe {
+            dst.store_mut()
+                .buffer_mut::<u32>()
+                .downcast_mut_unchecked::<T>()
+        };
+        self.view::<T>()
+            .tensor_map_load(barrier, words, self.pos.clone())
+    }
+
+    /// Issue the store of the words a packed `src` holds, named at `T` by the descriptor, and
+    /// wait until the engine has read them.
+    fn store_words<T: Numeric>(&self, src: &Memory) {
+        let words = unsafe { src.store().buffer::<u32>().downcast_unchecked::<T>() };
+        self.view::<T>()
+            .tensor_map_store(words, self.pos.clone())
+            .wait()
+    }
+}
+
+#[cube]
 impl TmaData {
     /// The view a box is moved through, the map named at `T`, the element it holds.
     fn view<T: Numeric>(&self) -> ViewMut<'static, T, CoordsDyn> {
-        unexpanded!()
+        intrinsic!(|scope| {
+            let map = *self.map.__expand_at_method::<T>(scope);
+            let view =
+                VirtualViewMutExpand::<T, CoordsDyn, Sequence<i32>, TensorMap<T, Tiled>>::new(
+                    map,
+                    self.layout.clone(),
+                );
+            ViewMutExpand::new(scope, view)
+        })
     }
 }
 
 impl TmaDataExpand {
-    fn __expand_view_method<T: Numeric>(
-        &self,
-        scope: &Scope,
-    ) -> ViewMutExpand<'static, T, CoordsDyn> {
-        let map = *self.map.__expand_at_method::<T>(scope);
-        let view = VirtualViewMutExpand::<T, CoordsDyn, Sequence<i32>, TensorMap<T, Tiled>>::new(
-            map,
-            self.layout.clone(),
-        );
-        ViewMutExpand::new(scope, view)
+    /// The launch's cube size, readable as the kernel expands.
+    pub fn units(&self) -> usize {
+        self.units
+    }
+
+    /// How the values sit in the cells the descriptor moves, readable as the kernel expands.
+    pub fn packing(&self) -> Packing {
+        self.packing
+    }
+
+    /// The cells a line of a stage it fills holds, readable as the kernel expands.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// How the operand's dimensions lie in what the descriptor moves, readable as the kernel
+    /// expands.
+    pub fn projection(&self) -> &Projection {
+        &self.projection
     }
 }

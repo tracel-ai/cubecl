@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::algebra::indexed::{nan_lanes, ordered_only, same_value};
+use crate::algebra::indexed::{nan_lanes, ordered_only, same_value, step_cursor};
 use crate::algebra::top_k::TOP_K_UNROLL_BUDGET;
 use crate::space::UnitShare;
 use crate::{Carrier, Monoid};
@@ -19,11 +19,16 @@ use crate::{Carrier, Monoid};
 /// interchangeable, so which of them is kept does not show. The identity is `K` of the monoid's
 /// identity.
 ///
-/// `Sum` and `Prod` are refused when the kernel expands.
+/// # Assumptions
+///
+/// - The monoid is `Max` or `Min`.
+/// - The caller of [`new`](Self::new) and [`set_slot`](Self::set_slot) keeps the list best first
+///   before an `insert`, a combine or a read as a list.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopValues<E: Numeric, N: Size, K: Size> {
-    pub values: Array<Vector<E, N>>,
+    /// The kept values, best first, read by their slot.
+    values: Array<Vector<E, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,
 }
@@ -38,25 +43,63 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
         }
     }
 
+    /// The value in slot `slot`, the best first.
+    pub fn value(&self, slot: usize) -> Vector<E, N> {
+        self.values[slot]
+    }
+
+    /// Slot `slot` set to `value`.
+    pub fn set_slot(&mut self, slot: usize, value: Vector<E, N>) {
+        self.values[slot] = value;
+    }
+
     /// `value` kept in this list if it is among the `K` best, in place. A value the last kept
     /// slot stays ahead of on every lane changes nothing and skips the walk: over a long row,
     /// almost every value. The walk unrolls within [`TOP_K_UNROLL_BUDGET`]; past it, a one-lane
     /// list shifts the value in from the end instead, as [`TopK::insert`](crate::TopK::insert)
     /// does.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the monoid is neither `Max` nor `Min`.
     pub fn insert(&mut self, value: Vector<E, N>, #[comptime] monoid: Monoid) {
-        ordered_only(monoid);
-        let k = K::value();
-        let lanes = N::value();
-        let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
-        if !every_lane::<N>(stays_ahead::<E, N>(self.values[k - 1], value, monoid)) {
-            if comptime!(unrolled || lanes > 1) {
-                self.walk(value, monoid, unrolled);
-            } else {
-                self.shift_in(value, monoid);
-            }
-        }
+        insert_value::<E, N, K>(self, value, monoid)
     }
+}
 
+/// [`TopValues::insert`].
+#[cube]
+fn insert_value<E: Numeric, N: Size, K: Size>(
+    this: &mut TopValues<E, N, K>,
+    value: Vector<E, N>,
+    #[comptime] monoid: Monoid,
+) {
+    ordered_only(monoid);
+    let k = K::value();
+    if !every_lane::<N>(stays_ahead::<E, N>(this.values[k - 1], value, monoid)) {
+        enter::<E, N, K>(this, value, monoid);
+    }
+}
+
+/// `value` entering the list it beats the last slot of.
+#[cube]
+fn enter<E: Numeric, N: Size, K: Size>(
+    this: &mut TopValues<E, N, K>,
+    value: Vector<E, N>,
+    #[comptime] monoid: Monoid,
+) {
+    let k = K::value();
+    let lanes = N::value();
+    let unrolled = comptime!(k * k <= TOP_K_UNROLL_BUDGET);
+    if comptime!(unrolled || lanes > 1) {
+        this.walk(value, monoid, unrolled);
+    } else {
+        this.shift_in(value, monoid);
+    }
+}
+
+#[cube]
+impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
     /// `value` walked down this list: each slot keeps the better of what it holds and what comes
     /// down, and passes the other on, picked before the slot is written as in `TopK`'s walk.
     fn walk(
@@ -155,16 +198,22 @@ impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
                 Vector::new(u32::MAX),
             ));
             if every_lane::<N>(unit.equal(&holder)) {
-                cursor += 1;
-                head = none;
-                if cursor < k {
-                    head = value.values[cursor];
-                }
+                value.advance_cursor(&mut cursor, &mut head, none);
             }
         }
         TopValues::<E, N, K> {
             values,
             k: comptime!(PhantomData),
+        }
+    }
+
+    /// [`across_plane_by_cursor`](Self::across_plane_by_cursor)'s step past a taken `head`:
+    /// `cursor` moves on along this list, and `head` becomes its value there, `none` past its end.
+    fn advance_cursor(&self, cursor: &mut usize, head: &mut Vector<E, N>, none: Vector<E, N>) {
+        let more = step_cursor(cursor, K::value());
+        *head = none;
+        if more {
+            *head = self.values[*cursor];
         }
     }
 }
@@ -248,36 +297,50 @@ impl<E: Numeric, N: Size, K: Size> Carrier for TopValues<E, N, K> {
         );
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
-            UnitShare::Plane => {
-                let k = K::value();
-                let lanes = N::value();
-                if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
-                    TopValues::<E, N, K>::across_plane_by_shifts(value, monoid)
-                } else {
-                    TopValues::<E, N, K>::across_plane_by_cursor(value, monoid)
-                }
-            }
+            UnitShare::Plane => TopValues::<E, N, K>::across_plane(value, monoid),
             UnitShare::Group { unit_bits } => {
-                let k = K::value();
-                let mut total = value;
-                #[unroll]
-                for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-                    if comptime!(unit_bits & (1 << bit) != 0) {
-                        let mask = 1u32 << bit;
-                        let mut other = Array::new(k);
-                        #[unroll]
-                        for j in 0..k {
-                            other[j] = plane_shuffle_xor(total.values[j], mask);
-                        }
-                        total = TopValues::<E, N, K>::combine(
-                            total,
-                            TopValues::<E, N, K>::new(other),
-                            monoid,
-                        );
-                    }
-                }
-                total
+                TopValues::<E, N, K>::across_group(value, unit_bits, monoid)
             }
         }
+    }
+}
+
+#[cube]
+impl<E: Numeric, N: Size, K: Size> TopValues<E, N, K> {
+    /// The `K` best of the plane's lists, by shifts where the lists unroll or hold several lanes,
+    /// by cursor otherwise.
+    fn across_plane(value: Self, #[comptime] monoid: Monoid) -> Self {
+        let k = K::value();
+        let lanes = N::value();
+        if comptime!(k * k <= TOP_K_UNROLL_BUDGET || lanes > 1) {
+            TopValues::<E, N, K>::across_plane_by_shifts(value, monoid)
+        } else {
+            TopValues::<E, N, K>::across_plane_by_cursor(value, monoid)
+        }
+    }
+
+    /// The lists of the units whose index differs only in `unit_bits`, swapped and combined one
+    /// bit at a time.
+    fn across_group(value: Self, #[comptime] unit_bits: usize, #[comptime] monoid: Monoid) -> Self {
+        let mut total = value;
+        #[unroll]
+        for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
+            if unit_bits & (1 << bit) != 0 {
+                total = TopValues::<E, N, K>::combined_across_bit(total, bit, monoid);
+            }
+        }
+        total
+    }
+
+    /// `total` combined with the list of the unit whose index differs in bit `bit`.
+    fn combined_across_bit(total: Self, #[comptime] bit: u32, #[comptime] monoid: Monoid) -> Self {
+        let k = K::value();
+        let mask = 1u32 << bit;
+        let mut other = Array::new(k);
+        #[unroll]
+        for j in 0..k {
+            other[j] = plane_shuffle_xor(total.values[j], mask);
+        }
+        TopValues::<E, N, K>::combine(total, TopValues::<E, N, K>::new(other), monoid)
     }
 }

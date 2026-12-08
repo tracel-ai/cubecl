@@ -1,6 +1,6 @@
 use cubecl_ir::{
     NoSideEffects,
-    dialect::memory::AddressSpaceAttr,
+    dialect::memory::MemoryScopeAttr,
     interfaces::{
         Deterministic,
         side_effects::{MemoryEffect, MemoryEffectsOp},
@@ -13,8 +13,8 @@ use cubecl_opt::{
         AnalysisState, DataflowSolver, ProgramPoint, ReadRef,
         dense::{self, DenseLattice},
         pre::{
-            Anticipated, AnticipatedMode, Available, Computes, InsertMode, compute_lcm_analyses,
-            compute_pruned_insertion_points,
+            Anticipated, AnticipatedMode, Available, InsertMode, compute_lcm_analyses,
+            compute_pruned_insertion_points, values_computed_by,
         },
     },
 };
@@ -34,10 +34,10 @@ use pliron::{
 
 #[pliron_op(
     name = "pre.memory_def",
-    format = "attr($def_address_space, $AddressSpaceAttr) `:` type($0)",
+    format = "attr($def_address_space, $MemoryScopeAttr) `:` type($0)",
     interfaces = [NOpdsInterface<0>, OneResultInterface, NRegionsInterface<0>],
     verifier = "succ",
-    attributes = (def_address_space: AddressSpaceAttr)
+    attributes = (def_address_space: MemoryScopeAttr)
 )]
 #[op_traits(NoSideEffects)] // Has side effects, but should trigger memory check instead
 pub struct MemoryDefInSpaceOp;
@@ -46,16 +46,16 @@ pub struct MemoryDefInSpaceOp;
 impl MemoryEffectsOp for MemoryDefInSpaceOp {
     fn memory_effects(&self, ctx: &Context) -> Vec<MemoryEffect> {
         let space = self.get_attr_def_address_space(ctx).unwrap().0;
-        vec![MemoryEffect::WriteAllInSpace(space)]
+        vec![MemoryEffect::Write(space.into())]
     }
 }
 
 #[pliron_op(
     name = "pre.memory_use",
-    format = "attr($use_address_space, $AddressSpaceAttr) `:` type($0)",
+    format = "attr($use_address_space, $MemoryScopeAttr) `:` type($0)",
     interfaces = [NOpdsInterface<0>, OneResultInterface, NRegionsInterface<0>],
     verifier = "succ",
-    attributes = (use_address_space: AddressSpaceAttr)
+    attributes = (use_address_space: MemoryScopeAttr)
 )]
 #[op_interfaces(Deterministic)]
 #[op_traits(NoSideEffects)]
@@ -65,7 +65,7 @@ pub struct MemoryUseInSpaceOp;
 impl MemoryEffectsOp for MemoryUseInSpaceOp {
     fn memory_effects(&self, ctx: &Context) -> Vec<MemoryEffect> {
         let space = self.get_attr_use_address_space(ctx).unwrap().0;
-        vec![MemoryEffect::ReadAllInSpace(space)]
+        vec![MemoryEffect::Read(space.into())]
     }
 }
 
@@ -235,8 +235,19 @@ fn insertions_topological<'a>(
 }
 
 fn display_sorted_computes(ctx: &Context, solver: &DataflowSolver, op: Ptr<Operation>) -> String {
-    let states = states_topological_fwd::<Computes>(ctx, solver, op, true);
-    states.iter().map(|it| display_dense_fwd(ctx, it)).join("")
+    let mut out = String::new();
+    for region in op.deref(ctx).regions() {
+        for block in region.deref(ctx).iter(ctx) {
+            for op in block.deref(ctx).iter(ctx) {
+                out += &display_sorted_computes(ctx, solver, op);
+                if let Some(computes) = values_computed_by(solver, ctx, op) {
+                    let computes = computes.iter().map(|it| format!("e{it}")).join(", ");
+                    out += &format!("{}: Computes({{{computes}}})\n", OpDbg { op, ctx });
+                }
+            }
+        }
+    }
+    out
 }
 
 fn display_sorted_available(ctx: &Context, solver: &DataflowSolver, op: Ptr<Operation>) -> String {
@@ -296,7 +307,6 @@ fn pre_basic() -> Result<()> {
 
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         ab_v2 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e2})
         ab2_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e2})
         branch.return ab2_v3: Computes({})
@@ -343,7 +353,6 @@ fn pre_basic_dependencies() -> Result<()> {
     // already computed in the forward direction must still be represented correctly.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         ab_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         abc_v4 = math.i_add (ab_v3, c_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e4})
         ab2_v5 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
@@ -394,7 +403,6 @@ fn pre_non_commutative_expressions() -> Result<()> {
     // immediately before it; the two operand orderings must remain distinct.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         ab_v2 = math.u_div (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e2})
         ba_v3 = math.u_div (b_v1, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         ab2_v4 = math.u_div (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e2})
@@ -451,7 +459,6 @@ fn pre_branch_convergence() -> Result<()> {
     // and remain anticipated through the merge computation.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Computes({})
         left_sum_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         cf.branch ^merge_block3v3(): Computes({})
@@ -522,7 +529,6 @@ fn pre_partial_redundancy() -> Result<()> {
     // merge computation is reached from either predecessor without an intervening kill.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Computes({})
         left_sum_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         cf.branch ^merge_block3v3(): Computes({})
@@ -594,7 +600,6 @@ fn pre_distinct_branch_expressions() -> Result<()> {
     // and remain so in the entry.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Computes({})
         left_ab_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e4})
         left_ac_v5 = math.i_add (a_v1, c_v3) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e5})
@@ -668,7 +673,6 @@ fn pre_memory_no_alias() -> Result<()> {
     // Local definitions because neither definition kills that expression.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         b_v1 = pre.memory_use Shared:builtin.integer ui32: Computes({e1})
         c_v2 = pre.memory_def Local:builtin.integer ui32: Computes({e2})
         b2_v3 = pre.memory_use Shared:builtin.integer ui32: Computes({e1})
@@ -724,7 +728,6 @@ fn pre_memory_clobber() -> Result<()> {
     // anticipated set must not incorrectly propagate backward across that Shared def.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         b_v1 = pre.memory_use Shared:builtin.integer ui32: Computes({e1})
         c_v2 = pre.memory_def Shared:builtin.integer ui32: Computes({e2})
         b2_v3 = pre.memory_use Shared:builtin.integer ui32: Computes({e3})
@@ -783,7 +786,6 @@ fn pre_memory_clobber_with_dependents() -> Result<()> {
     // of those values remain anticipated immediately before `c`.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         c_v1 = pre.memory_def Shared:builtin.integer ui32: Computes({e1})
         b_v2 = pre.memory_use Shared:builtin.integer ui32: Computes({e2})
         direct_v3 = math.i_add (b_v2, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
@@ -844,7 +846,6 @@ fn pre_region_result_convergence() -> Result<()> {
     // and therefore survive the backward meet across the region control-flow join.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         ab_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         then_sum_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         branch.yield (then_sum_v4): Computes({})
@@ -907,7 +908,6 @@ fn pre_loop_propagates_from_immediate_dominator() -> Result<()> {
     // the loop.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         value_before_v5 = math.i_add (a_v3, b_v4) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Computes({e6})
         branch.yield (): Computes({})
         scf.for start_v0 to end_v1 step step_v2 {..}: Computes({})
@@ -969,7 +969,6 @@ fn pre_region_result_distinct_values() -> Result<()> {
     // backward meet at the region boundary.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         ab_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e3})
         branch.yield (ab_v3): Computes({})
         aa_v4 = math.i_add (a_v1, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Computes({e4})
@@ -1045,7 +1044,6 @@ fn pre_region_memory_clobber() -> Result<()> {
     // branches, `dependent` should be killed when reaching `def` inside the `scf.if`.
     expect![[r#"
         computes:
-        block_start(^entry_block1v1): Computes({})
         before_v2 = pre.memory_use Shared:builtin.integer ui32: Computes({e2})
         def_v3 = pre.memory_def Shared:builtin.integer ui32: Computes({e3})
         inside_v4 = pre.memory_use Shared:builtin.integer ui32: Computes({e4})

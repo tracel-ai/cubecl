@@ -27,6 +27,7 @@ pub use solver::*;
 pub mod control_flow_uniformity;
 pub mod dead_code;
 pub mod dense;
+pub mod pointer_liveness;
 pub mod pre;
 pub mod sccp;
 pub mod sparse;
@@ -70,7 +71,14 @@ mod solver {
 
     use super::*;
 
-    pub type SolverWorkItem = (ProgramPoint, TypeId);
+    /// An analysis loaded into one solver, numbered in the order it was loaded.
+    ///
+    /// It stands for the analysis's `TypeId` in every work item and dependency a state records,
+    /// which keeps a dependency at 24 bytes instead of 40.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct AnalysisId(u8);
+
+    pub type SolverWorkItem = (ProgramPoint, AnalysisId);
 
     /// Read-only ref, can read but not update state.
     pub struct ReadRef<'a, T: PrintableState> {
@@ -207,7 +215,9 @@ mod solver {
             let is_equivalent = self.is_equivalent::<T>(&anchor, dependent);
             let state = self.get_or_create::<T>(anchor);
             if !is_equivalent {
-                state.deref().add_dependency::<A>(dependent);
+                state
+                    .deref()
+                    .add_dependency((dependent, self.analysis_id::<A>()));
             }
             state
         }
@@ -238,6 +248,16 @@ mod solver {
             let mut states = self.analysis_states.borrow_mut();
             states.retain(|(_, t), _| t != &TypeId::of::<T>());
         }
+
+        pub fn get_analysis<T: DataflowAnalysis>(&self) -> Option<&T> {
+            self.child_analyses.get(&TypeId::of::<T>())?.downcast_ref()
+        }
+
+        pub fn get_analysis_mut<T: DataflowAnalysis>(&mut self) -> Option<&mut T> {
+            self.child_analyses
+                .get_mut(&TypeId::of::<T>())?
+                .downcast_mut()
+        }
     }
 
     impl DataflowSolver {
@@ -249,6 +269,10 @@ mod solver {
             // However, we also need to track which analyses have been registered to allow resolving
             // cyclic dependencies. So there's a separate list of analyses that have been passed to
             // load but not yet loaded and treat them as present in `ensure_loaded`.
+            assert!(
+                self.preloaded_analyses.len() <= usize::from(u8::MAX),
+                "a solver should load at most 256 analyses"
+            );
             self.preloaded_analyses.push(key);
             analysis.on_load(self);
             self.child_analyses.insert(key, Box::new(analysis));
@@ -278,8 +302,26 @@ mod solver {
             &self.preloaded_analyses
         }
 
+        /// The id of analysis `A`, as its states record it.
+        ///
+        /// # Panics
+        ///
+        /// When `A` was never given to [`load`](Self::load).
+        pub fn analysis_id<A: 'static>(&self) -> AnalysisId {
+            let index = self
+                .preloaded_analyses
+                .iter()
+                .position(|loaded| *loaded == TypeId::of::<A>())
+                .unwrap_or_else(|| {
+                    panic!("{} should be loaded before it is named", type_name::<A>())
+                });
+            AnalysisId(index as u8)
+        }
+
+        /// Drops analysis `A`, keeping its states. Nothing visits it again.
         pub fn unload<A: DataflowAnalysis>(&mut self) {
             let key = TypeId::of::<A>();
+            self.child_analyses.shift_remove(&key);
             self.unloaded_analyses.push(key);
         }
 
@@ -334,6 +376,7 @@ mod solver {
                 let mut worklist = self.worklist.borrow_mut();
                 worklist.pop_front()
             } {
+                let analysis = self.preloaded_analyses[usize::from(analysis.0)];
                 if self.unloaded_analyses.contains(&analysis) {
                     continue;
                 }
@@ -350,12 +393,51 @@ mod solver {
             Ok(())
         }
 
+        fn adjust_interprocedural(&mut self, ctx: &Context, root: Ptr<Operation>) -> bool {
+            let is_interprocedural = self.config.is_interprocedural;
+            if is_interprocedural && !root.impls::<dyn SymbolTableInterface>(ctx) {
+                self.config.is_interprocedural = false;
+            }
+            is_interprocedural
+        }
+
+        fn run_worklist(&mut self, ctx: &Context) -> Result<()> {
+            while let Some((point, analysis)) = {
+                let mut worklist = self.worklist.borrow_mut();
+                worklist.pop_front()
+            } {
+                let analysis = self.preloaded_analyses[usize::from(analysis.0)];
+                if self.unloaded_analyses.contains(&analysis) {
+                    continue;
+                }
+                let analysis = self.child_analyses.get(&analysis).expect("Should exist");
+                analysis.visit(self, ctx, point)?;
+            }
+            Ok(())
+        }
+
         pub fn analyses(&self) -> RefMut<'_, AnalysisManager> {
             self.analysis_cache.borrow_mut()
         }
 
         pub fn enqueue(&self, work_item: SolverWorkItem) {
             self.worklist.borrow_mut().push_back(work_item);
+        }
+
+        /// Recompute starting from a set of program points, can be used for incremental updates
+        pub fn recompute_from_program_points(
+            &mut self,
+            ctx: &Context,
+            root: Ptr<Operation>,
+            work_item: impl IntoIterator<Item = SolverWorkItem>,
+        ) -> Result<()> {
+            let is_interprocedural = self.adjust_interprocedural(ctx, root);
+            self.root = Some(root);
+            self.worklist.borrow_mut().extend(work_item);
+            let res = self.run_worklist(ctx);
+            self.root = None;
+            self.config.is_interprocedural = is_interprocedural;
+            res
         }
 
         pub fn config(&self) -> &SolverConfig {
@@ -543,7 +625,7 @@ pub trait AnalysisState: PrintableState + Sized + 'static {
     type Anchor: Printable + Clone + Hash + 'static;
 
     fn create(anchor: Self::Anchor) -> Self;
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint);
+    fn add_dependency(&self, dependent: SolverWorkItem);
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver);
 }
 

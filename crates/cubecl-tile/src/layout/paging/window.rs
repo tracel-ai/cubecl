@@ -4,11 +4,11 @@ use crate::*;
 
 /// The most pages a window pins: each is a register its lines pick from and a table read at its
 /// cut. A window reaching more resolves its lines one by one.
-pub(crate) const MAX_PINNED_PAGES: usize = 4;
+pub const MAX_PINNED_PAGES: usize = 4;
 
 /// What a window's extent proves of the pages its lines lie in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Spans {
+pub enum Spans {
     /// Nothing: a line leaving the pinned page reads its own off the table.
     Any,
     /// One sequence over the pinned page and at most `pages - 1` after it; `unaligned` pages from
@@ -19,7 +19,7 @@ pub(crate) enum Spans {
 impl Spans {
     /// What this proves of the same extent moved by a runtime amount, which loses the origin's
     /// alignment.
-    pub(crate) fn shifted(self) -> Spans {
+    pub fn shifted(self) -> Spans {
         match self {
             Spans::Pages { unaligned, .. } if unaligned <= MAX_PINNED_PAGES => Spans::Pages {
                 pages: unaligned,
@@ -30,7 +30,7 @@ impl Spans {
     }
 
     /// The pages a window pins: none where its lines resolve their own.
-    pub(crate) fn pages(self) -> usize {
+    pub fn pages(self) -> usize {
         match self {
             Spans::Any => 0,
             Spans::Pages { pages, .. } => pages,
@@ -38,30 +38,36 @@ impl Spans {
     }
 }
 
-/// A window's extent along the paged axes, `None` where no level fixes it, and what its origin is
-/// aligned to along the positions.
+/// A window's extent along the paged dimensions, `None` where no level fixes it, and what its
+/// origin is aligned to along the positions.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct PagedWindow {
-    pub(crate) sequences: Option<usize>,
-    pub(crate) positions: Option<usize>,
-    pub(crate) origin_alignment: usize,
+pub struct PagedWindow {
+    pub sequences: Option<usize>,
+    pub positions: Option<usize>,
+    pub origin_alignment: usize,
 }
 
 impl PagedWindow {
     /// What this window proves over pages of `page_size` positions: the pages its positions may
     /// reach from an origin aligned as the origin and the pages share.
-    pub(crate) fn spans(&self, page_size: usize) -> Spans {
+    pub fn spans(&self, page_size: usize) -> Spans {
         match (self.sequences, self.positions) {
-            (Some(1), Some(positions)) => {
-                let alignment = gcd(self.origin_alignment, page_size);
-                match Self::pages_reached(positions, alignment, page_size) {
-                    pages if pages <= MAX_PINNED_PAGES => Spans::Pages {
-                        pages,
-                        unaligned: Self::pages_reached(positions, 1, page_size),
-                    },
-                    _ => Spans::Any,
-                }
-            }
+            (Some(1), Some(positions)) => self.spans_of_one_sequence(positions, page_size),
+            _ => Spans::Any,
+        }
+    }
+}
+
+impl PagedWindow {
+    /// What a window of one sequence's `positions` consecutive positions proves over pages of
+    /// `page_size` positions.
+    fn spans_of_one_sequence(&self, positions: usize, page_size: usize) -> Spans {
+        let alignment = gcd(self.origin_alignment, page_size);
+        match Self::pages_reached(positions, alignment, page_size) {
+            pages if pages <= MAX_PINNED_PAGES => Spans::Pages {
+                pages,
+                unaligned: Self::pages_reached(positions, 1, page_size),
+            },
             _ => Spans::Any,
         }
     }
@@ -73,9 +79,32 @@ impl PagedWindow {
     }
 }
 
+/// Which of a pool's paged dimensions a buffer axis carries.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PagedAxis {
+    /// The axis the pages lie along.
+    Sequence,
+    /// The axis a page's positions lie along.
+    Position,
+    /// Any other axis, read where it lies.
+    Unpaged,
+}
+
+impl PagedAxis {
+    /// What axis `pa` carries, the pages lying along `sequence_axis` and their positions along
+    /// `position_axis`.
+    pub fn of(pa: usize, sequence_axis: usize, position_axis: usize) -> PagedAxis {
+        match pa {
+            _ if pa == sequence_axis => PagedAxis::Sequence,
+            _ if pa == position_axis => PagedAxis::Position,
+            _ => PagedAxis::Unpaged,
+        }
+    }
+}
+
 /// What a window cut from the one a table is pinned for does with that pin.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Pin {
+pub enum Pin {
     /// The same pin: the window lies in the page this table pinned.
     Kept,
     /// Its own pin, for a window spanning pages as the variant says.
@@ -84,10 +113,10 @@ pub(crate) enum Pin {
 
 /// How a window was cut from the one before, which decides what it keeps of that one's pages.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum WindowCut {
+pub enum WindowCut {
     /// The same origin and extent: handed to other units, or bounded short of its end.
     Unmoved,
-    /// A level's tile, its extent along each dim in loads where the level fixes it; `nested` where
+    /// A level's tile, its extent along each axis in loads where the level fixes it; `nested` where
     /// the window is paged and every tile lies inside the window it was cut from.
     Level {
         edges: Vec<Option<usize>>,

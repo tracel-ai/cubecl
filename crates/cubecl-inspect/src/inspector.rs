@@ -111,7 +111,7 @@ impl Inspector {
     fn stored_artifacts(&self) -> StoredArtifacts {
         let mut stored = StoredArtifacts::new();
         for namespace in self.file.database().namespaces() {
-            if !NamespaceRoot::new(&namespace).holds_artifacts() {
+            if !NamespaceRoot::of_namespace(&namespace).holds_artifacts() {
                 continue;
             }
             self.file.database().scan(&namespace, &mut |key, value| {
@@ -148,7 +148,7 @@ impl Inspector {
         report
     }
 
-    /// This file's autotune answers against `other`'s, this one before.
+    /// This file's tunes against `other`'s, this one before.
     pub fn diff(&self, other: &Inspector) -> EnvironmentDiff {
         EnvironmentDiff::new(Comparison {
             before: DiffSide {
@@ -186,10 +186,12 @@ impl Inspector {
             path: self.file.path().to_path_buf(),
             file_bytes: std::fs::metadata(self.file.path()).map_or(0, |meta| meta.len()),
             manifest: BundleManifest::new(self.file.database()).ok(),
+            // A count the database refuses lists nothing; the database logs why.
             namespaces: self
                 .file
                 .database()
                 .summary()
+                .unwrap_or_default()
                 .into_iter()
                 .map(Into::into)
                 .collect(),

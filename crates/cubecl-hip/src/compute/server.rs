@@ -19,9 +19,9 @@ use cubecl_core::{
     ir::MemoryDeviceProperties,
     prelude::*,
     server::{
-        BufferBinding, ComputeWait, CopyDescriptor, Handle, KernelArguments, KernelResource,
-        PeerBinding, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
-        ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, Handle, KernelArguments,
+        KernelResource, PeerAccess, PeerBinding, ProfileError, ProfilingToken, Reduction,
+        SendOutcome, SendReport, ServerCommunication, ServerError, ServerUtilities,
     },
 };
 use cubecl_environment::future;
@@ -31,7 +31,6 @@ use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
 use cubecl_server::device::AmdDevice;
-use cubecl_server::metadata_cache::Lookup;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -40,7 +39,7 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{ComputeStorage, ManagedResource},
+    storage::{HostRange, ManagedResource},
     stream::{
         ExecuteScope, FailureStore, MultiStream, ScopedOutcome, StreamCapture, WriteScoped,
         failed_writing,
@@ -61,9 +60,36 @@ pub struct HipServer {
     peers: HashSet<DeviceId>,
     streams: MultiStream<HipStreamBackend>,
     utilities: Arc<ServerUtilities>,
-    collectives: Collectives<Hip>,
+    collectives: Collectives<Hip, crate::compute::events::Hip>,
     /// The graphs this server has captured — see [`Captures`].
     graphs: Captures,
+}
+
+impl Drop for HipServer {
+    /// Waits for the device, frees what every stream's pools hold and destroys every graph:
+    /// nothing resets the device after, so nothing else would.
+    fn drop(&mut self) {
+        let own = AmdDevice::from_id(self.device_id).index as i32;
+        // SAFETY: selecting the device and waiting on it touch no memory of the server's.
+        let idle = unsafe {
+            checked("hipSetDevice", cubecl_hip_sys::hipSetDevice(own)).and_then(|()| {
+                checked(
+                    "hipDeviceSynchronize",
+                    cubecl_hip_sys::hipDeviceSynchronize(),
+                )
+            })
+        };
+        // A device that cannot be waited on cannot be cleaned either.
+        if idle.is_err() {
+            return;
+        }
+        for stream_id in self.stream_ids() {
+            if let Ok(mut command) = self.command_no_inputs(stream_id) {
+                let _ = command.memory_cleanup();
+            }
+        }
+        self.graphs.clear();
+    }
 }
 
 // SAFETY: `HipServer` is only accessed from one thread at a time via the `DeviceHandle`
@@ -90,22 +116,35 @@ impl Server for HipServer {
             .collect())
     }
 
+    fn import_host_memory(
+        &mut self,
+        host: HostRange,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        Ok(self
+            .command_no_inputs(stream_id)?
+            .import_host_memory(&host)?)
+    }
+
     fn initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        // Taken before the handle moves into the pool, for a failure to land on: a binding,
+        // which no `can_mut` counts, rather than a clone of the handle.
+        let binding = memory.to_binding();
         let result = match self.command_no_inputs(stream_id) {
             Ok(mut command) => command
-                .initialize_memory(memory.clone(), size)
+                .initialize_memory(memory, size)
                 .map_err(ServerError::from),
             Err(error) => Err(error),
         };
         // No stream to allocate on, or no memory to allocate: the buffer carries the
         // error instead.
         if let Err(error) = &result {
-            self.streams.fail_unallocated(&memory, error.clone());
+            self.streams.fail_unallocated(&binding, error.clone());
         }
         result
     }
@@ -177,6 +216,22 @@ impl Server for HipServer {
         // that touches a buffer: resolving resources, uploading metadata or
         // reading a dynamic cube count would materialize memory the run
         // exists to leave unmapped.
+        // A planning run's launch builds what the launch path allocates — its
+        // metadata buffer, the staging that uploads it — and stops before the
+        // dispatch, so the recorded run allocates none of it.
+        if launch_mode == LaunchMode::Resolve {
+            // A failure here is the recorded run's to report: it repeats this
+            // launch and needs what failed to build.
+            let _ = self.launch_checked(
+                id.kernel,
+                &loaded,
+                (1, 1, 1),
+                bindings,
+                stream_id,
+                launch_mode,
+            );
+            return;
+        }
         if launch_mode.discards_launch() {
             return;
         }
@@ -218,6 +273,10 @@ impl Server for HipServer {
         // the launch instead, and the scope settles that too.
         let mut written = self.write_set();
         written.extend(bindings.buffers_written(io).cloned());
+        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
+        else {
+            return;
+        };
         // A peer input that carries a failure stops the launch as a failed
         // input of this device would: nothing runs on its stale bytes.
         if let Some(error) = peers.input_failure() {
@@ -232,7 +291,9 @@ impl Server for HipServer {
             bindings.buffers_read(io),
             written,
         )
-        .execute(|server| server.launch_checked(kernel_id, &loaded, count, bindings, stream_id));
+        .execute(|server| {
+            server.launch_checked(kernel_id, &loaded, count, bindings, stream_id, launch_mode)
+        });
         match outcome {
             ScopedOutcome::Executed(()) => peers.enqueued(),
             ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
@@ -256,7 +317,7 @@ impl Server for HipServer {
         // left unwritten, and a read of one of them is what surfaces it.
         let mut command = self.command_no_inputs(stream_id)?;
         command.flush_drops();
-        command.stream().memory_management_gpu.storage().flush();
+        command.flush_storage();
 
         Ok(())
     }
@@ -264,6 +325,21 @@ impl Server for HipServer {
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).prepare(stream_id)
+    }
+
+    fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).prepare_retry(stream_id)
+    }
+
+    fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).end_run(stream_id)
+    }
+
+    fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -365,6 +441,16 @@ impl Server for HipServer {
         // device stamps it there. See [`EventProfiler`].
         let sys = self.profiled_stream(stream_id, "start_profile")?;
         self.ctx.profiler.start(sys)
+    }
+
+    fn start_profile_at_launch(
+        &mut self,
+        stream_id: StreamId,
+    ) -> Result<ProfilingToken, ServerError> {
+        // Stamped by the launch itself, right before `hipModuleLaunchKernel`
+        // (`HipContext::execute_task`).
+        let sys = self.profiled_stream(stream_id, "start_profile_at_launch")?;
+        self.ctx.profiler.start_at_launch(sys)
     }
 
     fn end_profile(
@@ -479,7 +565,10 @@ impl ServerCommunication for HipServer {
         CollectiveServer::sync_collective(self, stream_id)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(desc)))]
+    fn time_next_communication(&mut self, timing: CommunicationTiming) {
+        CollectiveServer::time_next_communication(self, timing)
+    }
+
     fn send(
         &mut self,
         desc: CopyDescriptor,
@@ -490,7 +579,6 @@ impl ServerCommunication for HipServer {
         CollectiveServer::send(self, desc, stream_id, device_id_dst, report)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace"))]
     fn recv(
         &mut self,
         handle: Handle,
@@ -501,11 +589,9 @@ impl ServerCommunication for HipServer {
         CollectiveServer::recv(self, handle, stream_id, device_id_src, outcome)
     }
 
-    fn can_access_peer(&mut self, peer: DeviceId) -> bool {
+    fn peer_access(&mut self, peer: DeviceId) -> PeerAccess {
         let own = AmdDevice::from_id(self.device_id).index as i32;
         let other = AmdDevice::from_id(peer).index as i32;
-        // Kernels on two devices hand data off through system-scope atomics
-        // on one's memory, so plain loads and stores are not enough.
         let attribute = |attribute| {
             let mut value = 0;
             // SAFETY: `value` is a valid stack variable HIP writes through.
@@ -514,8 +600,13 @@ impl ServerCommunication for HipServer {
             };
             checked("hipDeviceGetP2PAttribute", status).is_ok() && value != 0
         };
-        attribute(cubecl_hip_sys::hipDeviceP2PAttr_hipDevP2PAttrAccessSupported)
-            && attribute(cubecl_hip_sys::hipDeviceP2PAttr_hipDevP2PAttrNativeAtomicSupported)
+        if !attribute(cubecl_hip_sys::hipDeviceP2PAttr_hipDevP2PAttrAccessSupported) {
+            PeerAccess::None
+        } else if attribute(cubecl_hip_sys::hipDeviceP2PAttr_hipDevP2PAttrNativeAtomicSupported) {
+            PeerAccess::MemoryAndAtomics
+        } else {
+            PeerAccess::Memory
+        }
     }
 
     fn peer_address(&mut self, binding: BufferBinding) -> Result<u64, ServerError> {
@@ -564,13 +655,18 @@ impl HipServer {
 
 impl CollectiveServer for HipServer {
     type Driver = Hip;
+    type Events = crate::compute::events::Hip;
 
     fn device_id(&self) -> DeviceId {
         self.device_id
     }
 
-    fn collectives(&mut self) -> &mut Collectives<Hip> {
+    fn collectives(&mut self) -> &mut Collectives<Hip, crate::compute::events::Hip> {
         &mut self.collectives
+    }
+
+    fn profiler(&mut self) -> &mut crate::compute::events::EventProfiler {
+        &mut self.ctx.profiler
     }
 
     fn streams(&mut self) -> &mut MultiStream<HipStreamBackend> {
@@ -622,13 +718,12 @@ impl HipServer {
         ctx: HipContext,
         mem_props: MemoryDeviceProperties,
         mem_config: MemoryConfiguration,
-        mem_alignment: usize,
         is_integrated: bool,
         utilities: ServerUtilities,
         captures: DeviceCaptures,
     ) -> Self {
         let config = CubeClRuntimeConfig::get();
-        let max_streams = config.streaming.max_streams;
+        let max_stream_count = config.streaming.max_stream_count;
 
         let device_id = utilities.service.device;
 
@@ -641,12 +736,11 @@ impl HipServer {
                 HipStreamBackend::new(
                     mem_props,
                     mem_config,
-                    mem_alignment,
                     is_integrated,
                     utilities.logger.clone(),
                     captures,
                 ),
-                max_streams,
+                max_stream_count,
             ),
             utilities: Arc::new(utilities),
             collectives: Collectives::new(device_id),
@@ -800,7 +894,11 @@ impl HipServer {
         count: (u32, u32, u32),
         bindings: KernelArguments,
         stream_id: StreamId,
+        launch_mode: LaunchMode,
     ) -> Result<(), ServerError> {
+        // Arguments refused while they were registered never run: the scope
+        // leaves the outputs carrying why.
+        bindings.check_arguments()?;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }
@@ -817,7 +915,7 @@ impl HipServer {
             resources, info, ..
         } = bindings;
 
-        let info_handle = info_buffer(&mut command, info.data)?;
+        let info_resource = command.info_resource(info.data)?;
 
         // Resolving is also where a discarded launch's deferred allocations get their
         // device backing, so this can fail on a device the measured plan does
@@ -840,41 +938,15 @@ impl HipServer {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        resources.push(command.resource(info_handle.binding())?);
+        resources.push(info_resource);
+        if launch_mode == LaunchMode::Resolve {
+            return Ok(());
+        }
 
         command.kernel(&kernel_id, kernel, count, &mut resources)?;
         command.hold_peers(peers);
 
         Ok(())
-    }
-}
-
-/// Build — or reuse from the cache — the device buffer holding a launch's info
-/// words.
-///
-/// The info is read-only metadata with no tensor pointers in it, so sharing a
-/// buffer across launches — of different kernels, even — is sound, and it is
-/// what lets a stable-shape decode allocate and copy nothing inside a capture
-/// window. The cache's [`lookup`] makes every decision; the capture lifecycle
-/// drives its mode, so during a capture every buffer is kept and none evicted.
-///
-/// `words` is taken by value so a miss hands them to the cache as the key
-/// without cloning, and the buffer's bytes always equal the key's, so a hit is
-/// byte-identical to what the miss would have built.
-///
-/// [`lookup`]: cubecl_server::metadata_cache::MetadataInfoCache::lookup
-fn info_buffer(command: &mut Command<'_>, words: Vec<u64>) -> Result<Handle, ServerError> {
-    let stream = command.stream();
-    let mode = stream.capturing.cache_mode();
-    match stream.info_cache.lookup(mode, &words) {
-        Lookup::Hit(handle) => Ok(handle),
-        Lookup::Build { store } => {
-            let handle = command.create_with_data(bytemuck::cast_slice(&words))?;
-            if store {
-                command.stream().info_cache.store(words, handle.clone());
-            }
-            Ok(handle)
-        }
     }
 }
 

@@ -4,9 +4,12 @@ use darling::usage::{CollectLifetimes as _, CollectTypeParams as _, GenericsExt 
 use inflections::case::to_snake_case;
 use proc_macro2::{Literal, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
-use syn::{Ident, TypeParamBound, parse_quote};
+use syn::{
+    FnArg, Ident, Receiver, ReceiverKind, Token, TypeParamBound, parse_quote, spanned::Spanned,
+};
 
 use crate::{
+    expression::Expression,
     generate::statement::name_debug_var,
     parse::{
         kernel::{
@@ -16,6 +19,7 @@ use crate::{
         signature::KernelReturns,
     },
     paths::{core_type, frontend_type, prelude_type},
+    statement::Statement,
 };
 
 impl ToTokens for ExecutionMode {
@@ -40,7 +44,33 @@ impl KernelFn {
         })
     }
 
+    /// Owned `self` needs to be read from a place if the receiver is a place expression
+    fn patch_self_place(&mut self) {
+        if let Some(FnArg::Receiver(
+            rec @ Receiver {
+                kind: ReceiverKind::Value,
+                ..
+            },
+        )) = &mut self.sig.receiver_arg
+            && let KernelBody::Block(block) = &mut self.body
+        {
+            let read_receiver = prelude_type("__expand_read_receiver");
+            rec.mutability = Some(Token![mut](rec.span()));
+            let tokens = quote![self = #read_receiver(scope, self)];
+            block.inner.insert(
+                0,
+                Statement::Expression {
+                    expression: Box::new(Expression::VerbatimTerminated { tokens }),
+                    terminated: true,
+                    span: Some(rec.span()),
+                },
+            );
+        }
+    }
+
     pub fn to_tokens_mut(&mut self) -> TokenStream {
+        self.patch_self_place();
+
         let attrs = &self.attrs;
         let vis = &self.vis;
         let sig = &self.sig;
@@ -131,9 +161,11 @@ impl KernelFn {
 fn trait_imports() -> TokenStream {
     let into_runtime = prelude_type("IntoRuntime");
     let assign = prelude_type("Assign");
+    let place_access = prelude_type("PlainPlaceAccess");
     quote! {
         use #into_runtime as _;
         use #assign as _;
+        use #place_access as _;
     }
 }
 
@@ -198,7 +230,11 @@ impl Launch {
             // it alone; anything else may be, so it takes the failure. The
             // compiled kernel's visibility analysis overrides this once the
             // kernel compiles — this declaration is the answer that survives
-            // compilation failing.
+            // compilation failing. What is written through `&` declares
+            // itself written as it registers: an atomic buffer and a tensor
+            // map (`KernelLauncher`). An argument type offering a write
+            // through `&` would break this; cubecl-tile's `TileTensor` writes
+            // only through `tile_mut(&mut self)` for that reason.
             let declared = match &input.ty {
                 syn::Type::Reference(r) if r.mutability.is_none() => {
                     quote![#io_attr::ReadOnly]
@@ -210,8 +246,11 @@ impl Launch {
             let ident = &input.name;
             let var = Ident::new(format!("comp_arg_{i}").as_str(), ident.span());
 
+            let name = ident.to_string();
+
             args.extend(quote! {#var,});
             defined.extend(quote! {
+                launcher.name_argument(#name);
                 launcher.declare_io(#declared);
                 let #var = <#ty as #launch_arg>::register(#ident, &mut launcher);
             });
@@ -321,6 +360,29 @@ impl Launch {
     ///
     /// If a kernel has several matching bounds they are appended as suffixes in
     /// order.
+    /// The kernel's settings: the `settings` the launch was given, with the kernel's name and
+    /// what its attributes ask for.
+    fn kernel_settings(&self) -> TokenStream {
+        let kernel_source_name = self.kernel_entrypoint_name();
+        let debug_symbols = self
+            .args
+            .forces_full_debug_info()
+            .then(|| quote![.debug_symbols()]);
+        let cluster_dim = self
+            .args
+            .cluster_dim
+            .as_ref()
+            .map(|cluster_dim| quote![.cluster_dim(#cluster_dim.into())]);
+        let no_contraction = self
+            .args
+            .no_contraction
+            .is_present()
+            .then(|| quote![.no_contraction()]);
+        quote![
+            settings.kernel_name(#kernel_source_name) #debug_symbols #cluster_dim #no_contraction
+        ]
+    }
+
     fn kernel_entrypoint_name(&self) -> TokenStream {
         // This base name is always used; a suffix might be added
         // based on generics.
@@ -433,14 +495,7 @@ impl Launch {
             let info_ty = self.info_ty(&info_ty_name);
             let info_generics = generic_names.as_turbofish();
 
-            let kernel_source_name = self.kernel_entrypoint_name();
-            let mut settings = quote![settings.kernel_name(#kernel_source_name)];
-            if self.args.forces_full_debug_info() {
-                settings.extend(quote![.debug_symbols()]);
-            }
-            if let Some(cluster_dim) = &self.args.cluster_dim {
-                settings.extend(quote![.cluster_dim(#cluster_dim.into())]);
-            }
+            let settings = self.kernel_settings();
 
             quote! {
                 #[doc = #kernel_doc]
@@ -481,11 +536,13 @@ impl Launch {
                         let address_type = self.settings.address_type;
 
                         #kernel_id::new::<Self>()
-                            .address_type(address_type)
-                            .cube_dim(self.settings.cube_dim.clone())
-                            .mode(self.settings.execution_mode)
-                            .debug_info(self.settings.debug_info)
-                            .info(#info_ty_name #info_generics {
+                            .with_address_type(address_type)
+                            .with_cube_dim(self.settings.cube_dim.clone())
+                            .with_mode(self.settings.execution_mode)
+                            .with_debug_info(self.settings.debug_info)
+                            .with_float_contraction(self.settings.float_contraction)
+                            .with_narrow_bindings(self.settings.narrow_bindings)
+                            .with_info(#info_ty_name #info_generics {
                                 #(#info_names: self.#info_names.clone(),)*
                                 #phantom_data_init
                             })
@@ -523,15 +580,6 @@ impl Launch {
             .into_iter()
             .chain(args.clone())
             .collect::<Vec<_>>();
-
-        let kernel_source_name = self.kernel_entrypoint_name();
-        let mut settings = quote![settings.kernel_name(#kernel_source_name)];
-        if self.args.forces_full_debug_info() {
-            settings.extend(quote![.debug_symbols()]);
-        }
-        if let Some(cluster_dim) = &self.args.cluster_dim {
-            settings.extend(quote![.cluster_dim(#cluster_dim.into())]);
-        }
 
         let generics = &self.kernel_generics;
         let (type_generics_names, impl_generics, where_generics) =
