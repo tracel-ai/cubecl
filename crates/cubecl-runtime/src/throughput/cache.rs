@@ -1,5 +1,7 @@
 #[cfg(persistence)]
-use cubecl_environment::persistence::{Store, StoreError, StoreOptions};
+use cubecl_environment::bundle::Bundle;
+#[cfg(persistence)]
+use cubecl_environment::persistence::{Namespace, Store, StoreError, StoreOptions};
 
 #[cfg(persistence)]
 use crate::config::CubeClRuntimeConfig;
@@ -95,6 +97,37 @@ impl ThroughputCache {
     pub fn get_for_device(runtime: &str, properties: &DeviceProperties) -> Arc<Mutex<Self>> {
         cached(&GLOBAL_CACHE, device_name(runtime, properties))
     }
+
+    /// The namespace a device of `runtime` reporting `properties` keeps its measured peaks under.
+    #[cfg(persistence)]
+    pub fn device_namespace(runtime: &str, properties: &DeviceProperties) -> Namespace {
+        PROBES.namespace(&device_name(runtime, properties))
+    }
+
+    /// Whether `bundle` holds a measured peak for every key in `keys` on a device of `runtime`
+    /// reporting `properties`, read without activating an environment or running a probe.
+    #[cfg(persistence)]
+    pub fn bundle_holds_keys(
+        runtime: &str,
+        properties: &DeviceProperties,
+        bundle: &dyn Bundle,
+        keys: &[ThroughputKey],
+    ) -> bool {
+        bundle_holds_device_keys(&Self::device_namespace(runtime, properties), bundle, keys)
+    }
+}
+
+/// Whether `bundle` holds an entry for every key in `keys` under `namespace`.
+#[cfg(persistence)]
+fn bundle_holds_device_keys(
+    namespace: &Namespace,
+    bundle: &dyn Bundle,
+    keys: &[ThroughputKey],
+) -> bool {
+    keys.iter().all(|key| {
+        let encoded = Store::<ThroughputKey, ThroughputValue>::encode_key(key);
+        bundle.get(namespace.as_str(), &encoded).is_some()
+    })
 }
 
 /// The name of the cache of a device of `runtime` reporting `properties`.
@@ -168,9 +201,12 @@ impl<K: ThroughputCacheKey> ThroughputCache<K> {
     }
 
     /// The value measured for `key`, if the cache holds one.
-    pub(crate) fn get(&self, key: &K) -> Option<ThroughputValue> {
+    ///
+    /// Reads through `get_mut` when persisted so a store whose environment switched
+    /// rebinds to the active environment instead of missing on its first lookup.
+    pub(crate) fn get(&mut self, key: &K) -> Option<ThroughputValue> {
         #[cfg(persistence)]
-        if let Some(value) = self.stored.as_ref().and_then(|stored| stored.get(key)) {
+        if let Some(value) = self.stored.as_mut().and_then(|stored| stored.get_mut(key)) {
             return Some(*value);
         }
 
@@ -184,6 +220,15 @@ impl<K: ThroughputCacheKey> ThroughputCache<K> {
             values: HashMap::new(),
             #[cfg(persistence)]
             stored: None,
+        }
+    }
+
+    /// A cache backed by `stored`, for tests exercising environment switches.
+    #[cfg(all(test, persistence))]
+    pub(super) fn with_store(stored: Store<K, ThroughputValue>) -> Self {
+        Self {
+            values: HashMap::new(),
+            stored: Some(stored),
         }
     }
 }
@@ -242,5 +287,105 @@ mod tests {
             link_name("host", &[a.clone(), b.clone()]),
             link_name("host", &[b, a])
         );
+    }
+
+    #[cfg(persistence)]
+    #[test]
+    fn a_bundle_holds_keys_only_when_every_key_is_under_the_device_namespace() {
+        use cubecl_common::profile::TimingMethod;
+        use cubecl_environment::bytes::Bytes;
+        use cubecl_ir::{
+            DeviceIdentity, HardwareProperties, MemoryDeviceProperties, VectorSize,
+            features::Features,
+        };
+
+        #[derive(Debug, Default)]
+        struct MemoryBundle {
+            entries: HashMap<(String, Vec<u8>), Bytes>,
+        }
+
+        impl Bundle for MemoryBundle {
+            fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
+                self.entries.get(&(namespace.into(), key.to_vec())).cloned()
+            }
+
+            fn scan(&self, _namespace: &str, _visit: &mut dyn FnMut(&[u8], &[u8])) {}
+
+            fn namespaces(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn describe(&self) -> String {
+                "memory".into()
+            }
+        }
+
+        let hardware = HardwareProperties {
+            load_width: 128,
+            vector_register_count: None,
+            plane_size_min: 32,
+            plane_size_max: 32,
+            max_bindings: 32,
+            max_shared_memory_size: 49152,
+            max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
+            max_units_per_cube: 1024,
+            max_cube_dim: (1024, 1024, 64),
+            num_streaming_multiprocessors: Some(16),
+            num_tensor_cores: None,
+            min_tensor_cores_dim: None,
+            num_cpu_cores: None,
+            num_cpu_physical_cores: None,
+            last_level_cache_size: None,
+            max_vector_size: VectorSize::MAX,
+            cube_mma_reserved_shared_memory: 0,
+        };
+        let properties = DeviceProperties::new(
+            Features::default(),
+            MemoryDeviceProperties::new(1 << 30, 256),
+            hardware,
+            TimingMethod::Device,
+            DeviceIdentity {
+                name: "Test GPU".into(),
+                fingerprint: "test".into(),
+                physical: None,
+            },
+        );
+        let shared = ThroughputKey {
+            mode: ThroughputMode::SharedRead,
+        };
+        let keys = [LAUNCH, shared];
+        let namespace = ThroughputCache::device_namespace("test", &properties);
+        let encode =
+            |key: &ThroughputKey| Store::<ThroughputKey, ThroughputValue>::encode_key(key).to_vec();
+
+        let mut bundle = MemoryBundle::default();
+        assert!(!ThroughputCache::bundle_holds_keys(
+            "test",
+            &properties,
+            &bundle,
+            &keys
+        ));
+
+        bundle.entries.insert(
+            (namespace.as_str().into(), encode(&LAUNCH)),
+            Bytes::from_bytes_vec(alloc::vec![1]),
+        );
+        assert!(!ThroughputCache::bundle_holds_keys(
+            "test",
+            &properties,
+            &bundle,
+            &keys
+        ));
+
+        bundle.entries.insert(
+            (namespace.as_str().into(), encode(&shared)),
+            Bytes::from_bytes_vec(alloc::vec![1]),
+        );
+        assert!(ThroughputCache::bundle_holds_keys(
+            "test",
+            &properties,
+            &bundle,
+            &keys
+        ));
     }
 }

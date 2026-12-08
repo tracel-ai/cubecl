@@ -156,6 +156,21 @@ impl<K: StoreKey, V: StoreValue> Store<K, V> {
         self.persister.namespace()
     }
 
+    /// `key` encoded as the keeper stores it, for reading the same key back
+    /// from a [`Bundle`](crate::bundle::Bundle).
+    ///
+    /// # Assumptions
+    ///
+    /// - Keys serialize: see [`StoreKey`].
+    ///
+    /// # Panics
+    ///
+    /// When the key fails to serialize, which breaks the Assumption above.
+    #[cfg(any(native_cache, browser_cache))]
+    pub fn encode_key(key: &K) -> crate::bytes::Bytes {
+        super::encode(key)
+    }
+
     /// Fetch an item from memory.
     ///
     /// Never touches the keeper: on an eager store the map is complete, so a miss is a
