@@ -68,10 +68,6 @@ impl DimensionDistribution {
             return DimensionDistribution::Walked;
         }
         let cube_axis = level.cube_axis(dimension);
-        let same_dim = |q: usize| {
-            let other = space.dimension_at(q);
-            level.distributes(other) && level.cube_axis(other) == cube_axis
-        };
         DimensionDistribution::Distributed(Distribution {
             scope: level
                 .coverage()
@@ -89,7 +85,15 @@ impl DimensionDistribution {
                 Count::Stated(_) | Count::All => Workers::Grid,
             },
             divides: DimensionDistribution::divides(level, space, dimension),
-            inner: ((p + 1)..space.rank()).filter(|&q| same_dim(q)).collect(),
+            inner: level
+                .dimensions()
+                .skip_while(|&a| a != dimension)
+                .skip(1)
+                .filter(|&a| {
+                    space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis
+                })
+                .map(|a| space.position(a))
+                .collect(),
             unspanned: DimensionDistribution::unspanned_weight(level, space, dimension),
             swizzled: match swizzled {
                 Some((x, _)) if x == p => Some(0),
@@ -282,5 +286,47 @@ mod tests {
     #[test]
     fn a_divisor_of_one_keeps_the_dividend() {
         assert_eq!(quotient_rounded_up::harness::<TestRuntime>(5, 1), 5);
+    }
+
+    #[test]
+    fn inner_follows_level_dimension_order_and_matches_unit_share() {
+        use crate::{Levels, UnitShare};
+
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        const K: Dimension = Dimension(2);
+
+        let space = Space::new(&[(M, 4), (N, 8), (K, 32)]);
+        let level = Levels::leaf(&[(K, 8), (N, 1)])
+            .units(&[(K, 4), (N, 8)])
+            .level();
+        let out = space.subspace(&[M, N]);
+
+        let DimensionDistribution::Distributed(k_dist) =
+            DimensionDistribution::new(&level, &space, 2, None)
+        else {
+            panic!("K should be distributed");
+        };
+        let DimensionDistribution::Distributed(n_dist) =
+            DimensionDistribution::new(&level, &space, 1, None)
+        else {
+            panic!("N should be distributed");
+        };
+        assert_eq!(k_dist.inner, vec![1]);
+        assert_eq!(k_dist.unspanned, 1);
+        assert!(n_dist.inner.is_empty());
+        assert_eq!(n_dist.unspanned, 1);
+
+        let DimensionDistribution::Distributed(out_n) =
+            DimensionDistribution::new(&level, &out, 1, None)
+        else {
+            panic!("N should be distributed in out");
+        };
+        assert!(out_n.inner.is_empty());
+        assert_eq!(out_n.unspanned, 1);
+        assert_eq!(
+            UnitShare::new(&level, &out),
+            UnitShare::Group { unit_bits: 0b11000 }
+        );
     }
 }

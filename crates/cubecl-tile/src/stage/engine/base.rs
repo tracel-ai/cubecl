@@ -63,4 +63,16 @@ fn load_on_arrivals<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] spa
     fill_from::<T>(dest, src, space);
     landed.commit_copy_async();
     landed.arrive_and_wait();
+    end_blocking_barrier(&landed);
+}
+
+/// End the barrier a blocking fill waited on: the cube meets once every unit has waited, so none
+/// still waits on it when a fill run again in its place, as a fill in a loop is, initializes it
+/// anew, and one unit invalidates it.
+#[cube]
+pub fn end_blocking_barrier(barrier: &Shared<Barrier>) {
+    sync_cube();
+    if UNIT_POS == 0 {
+        barrier.invalidate();
+    }
 }

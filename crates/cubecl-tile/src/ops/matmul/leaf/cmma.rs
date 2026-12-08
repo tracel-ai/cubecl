@@ -231,6 +231,17 @@ fn load_in_place<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read
     }
 }
 
+/// Whether `this` lands through the plane's shared-memory landing buffer for `instruction`.
+#[cube]
+pub(crate) fn needs_landing(
+    this: &Tile,
+    #[comptime] instruction: Instruction,
+) -> comptime_type!(bool) {
+    let scaled = this.quantized();
+    let packing = this.packing();
+    comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored()))
+}
+
 #[cube]
 pub fn landed_for<S: Numeric>(
     this: &Tile,
@@ -238,9 +249,8 @@ pub fn landed_for<S: Numeric>(
     #[comptime] out: &Space,
     #[comptime] instruction: Instruction,
 ) -> Tile {
-    let scaled = this.quantized();
-    let packing = this.packing();
-    if comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored())) {
+    let lands = needs_landing(this, instruction);
+    if comptime!(lands) {
         this.landed::<S>(side, out)
     } else {
         this.clone()

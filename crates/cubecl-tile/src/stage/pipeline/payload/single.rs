@@ -38,8 +38,9 @@ impl Payload<Tile> for Tile {
         &self,
         #[comptime] level: Level,
         #[comptime] request: StageRequest,
+        #[comptime] owner: StageOwner,
     ) -> Tile {
-        moved_by_lowering(self, &level, &request)
+        moved_by_lowering(self, &level, &request, owner)
     }
 
     /// A sole operand's waiting stages take slots of their own: its register-held schedule is a

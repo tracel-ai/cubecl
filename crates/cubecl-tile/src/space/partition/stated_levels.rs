@@ -145,17 +145,28 @@ impl StatedLevels {
     /// The cube level of `dimensions`: the first, or one riding the grid's `Z` above it.
     pub fn cubes(&self, dimensions: &[Dimension]) -> StatedLevel {
         let cube = Coverage::Distribute(ComputeScope::Cube);
-        let Some(inner) = self.levels.iter().find(|level| level.coverage == cube) else {
+        let cube_levels: Vec<&StatedLevel> = self
+            .levels
+            .iter()
+            .filter(|level| level.coverage == cube)
+            .collect();
+        let Some(&inner) = cube_levels.first() else {
             return self.every(cube, dimensions);
         };
         assert!(
-            inner.tiles.len() <= 2 && inner.batches.is_empty(),
+            cube_levels.len() == 1 && inner.tiles.len() <= 2 && inner.batches.is_empty(),
             "Levels::cubes: a cube level above another rides the grid's Z, which the one below \
              holds"
         );
+        let reopened: Vec<Dimension> = dimensions
+            .iter()
+            .copied()
+            .filter(|&dimension| self.is_closed(dimension))
+            .collect();
         StatedLevel {
             batches: self.sized(dimensions),
             closes: dimensions.to_vec(),
+            reopened,
             ..StatedLevel::new(cube, Vec::new(), Takes::Every)
         }
     }
@@ -434,6 +445,26 @@ mod tests {
     #[should_panic(expected = "a cube level above another rides the grid's Z")]
     fn a_cube_level_above_another_sits_over_two_dimensions() {
         stated(&[(M, 16)], &[&|s| s.cubes(&[M, N, K])]).cubes(&[B]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a cube level above another rides the grid's Z")]
+    fn a_third_cube_level_is_refused() {
+        stated(&[(M, 16)], &[&|s| s.cubes(&[M]), &|s| s.cubes(&[B])]).cubes(&[N]);
+    }
+
+    #[test]
+    #[should_panic(expected = "names it again only to distribute it across cubes")]
+    fn a_second_cube_level_checks_closed_dimensions() {
+        stated(
+            &[(M, 16), (B, 2)],
+            &[
+                &|s| s.every(Coverage::Walk, &[B]),
+                &|s| s.cubes(&[M]),
+                &|s| s.cubes(&[B]),
+            ],
+        )
+        .built();
     }
 
     #[test]

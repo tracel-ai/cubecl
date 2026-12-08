@@ -178,9 +178,10 @@ impl<O: Copy + Eq> Vectorization<O> {
             .extend(shared.requirements.restated(operand));
     }
 
-    /// The width `operand` binds at: the narrowest, over `operand` and every operand lined together
-    /// with it through [`Together`](VectorRequirement::Together) pairs, of the widest power of two
-    /// at most `widest(member)` every requirement on that member admits.
+    /// The width `operand` binds at: the widest power of two, at most `widest(member)` for
+    /// `operand` and every operand lined together with it through
+    /// [`Together`](VectorRequirement::Together) pairs, that every requirement on each of them
+    /// admits.
     pub fn width(&self, operand: O, widest: impl Fn(O) -> usize) -> usize {
         self.requirements.width(operand, widest)
     }
@@ -207,11 +208,13 @@ impl<O: Copy + Eq> Requirements<O> {
     }
 
     fn width(&self, operand: O, widest: impl Fn(O) -> usize) -> usize {
-        self.lined(operand)
-            .into_iter()
-            .map(|member| self.widest_admitted(member, widest(member)))
+        let members = self.lined(operand);
+        let ceiling = members
+            .iter()
+            .map(|&member| widest(member))
             .min()
-            .expect("the operands lined together should include the one asked")
+            .expect("the operands lined together should include the one asked");
+        self.widest_admitted(&members, ceiling)
     }
 
     /// `operand` and every operand lined together with it through a chain of
@@ -234,12 +237,12 @@ impl<O: Copy + Eq> Requirements<O> {
         lined
     }
 
-    /// The widest power of two, at most `widest`, every requirement on `operand` admits.
-    fn widest_admitted(&self, operand: O, widest: usize) -> usize {
+    /// The widest power of two, at most `widest`, every requirement on any of `members` admits.
+    fn widest_admitted(&self, members: &[O], widest: usize) -> usize {
         let admitted = |width: usize| {
             self.0
                 .iter()
-                .filter(|requirement| requirement.operand() == operand)
+                .filter(|requirement| members.contains(&requirement.operand()))
                 .all(|requirement| requirement.admits(width))
         };
         let mut width = widest.next_power_of_two();
@@ -401,5 +404,24 @@ mod tests {
         assert_eq!(vectorization.width('a', |_| 2), 2);
         assert_eq!(vectorization.width('a', |_| 3), 2);
         assert_eq!(vectorization.width('a', |_| 1), 1);
+    }
+
+    #[test]
+    fn together_linked_stored_piece_steps_down_until_every_member_admits() {
+        let mut vectorization = Vectorization::new();
+        vectorization.require(VectorRequirement::Aligned {
+            operand: 'a',
+            alignment: ElemAlignment::stored_piece(4),
+        });
+        vectorization.require(VectorRequirement::Access {
+            operand: 'b',
+            elements: 2,
+        });
+        vectorization.require(VectorRequirement::Together {
+            operand: 'a',
+            with: 'b',
+        });
+        assert_eq!(vectorization.width('a', |_| 8), 1);
+        assert_eq!(vectorization.width('b', |_| 8), 1);
     }
 }

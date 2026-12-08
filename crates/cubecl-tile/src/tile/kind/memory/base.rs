@@ -1105,6 +1105,15 @@ impl MemoryExpand {
     }
 }
 
+#[cfg(test)]
+impl MemoryExpand {
+    /// Moves this window into `address`: a test's stand-in for a buffer of global memory, which
+    /// only a launch argument binds.
+    pub(crate) fn set_address(&mut self, address: AddressSpace) {
+        self.address = address;
+    }
+}
+
 #[cube]
 impl Store {
     /// A store of `backing`'s values, `vector_size` a line, sitting in it by `packing`, its

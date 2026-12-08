@@ -147,7 +147,8 @@ impl Levels {
     /// # Panics
     ///
     /// Where `dimensions` names more than three, or, stated above another cube level, that
-    /// level names more than two or batches.
+    /// level names more than two or batches, or two cube levels are stated already: the grid's
+    /// `Z` holds one level above the first.
     pub fn cubes(self, dimensions: &[Dimension]) -> Self {
         assert!(
             dimensions.len() <= 3,
@@ -245,14 +246,25 @@ impl Levels {
         self.modifying("filled_by", |stated| stated.fillers = n)
     }
 
-    /// Batch dimensions this cube level hands out one of.
+    /// Batch dimensions this cube level hands out one of. Like a cube level's own dimensions,
+    /// they are named again here, so [`build`](Self::build) refuses one that a level below took
+    /// whole.
     ///
     /// # Panics
     ///
     /// Where no level is stated yet.
     pub fn batches(self, dimensions: &[Dimension]) -> Self {
         let sized = self.stated.sized(dimensions);
-        self.modifying("batches", |stated| stated.batches.extend(sized))
+        let reopened: Vec<Dimension> = dimensions
+            .iter()
+            .copied()
+            .filter(|&dimension| self.stated.is_closed(dimension))
+            .collect();
+        self.modifying("batches", |stated| {
+            stated.batches.extend(sized);
+            stated.closes.extend_from_slice(dimensions);
+            stated.reopened.extend(reopened);
+        })
     }
 
     /// The workers of the level just stated take `dimension`'s tiles in turns rather than in runs.

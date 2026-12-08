@@ -75,12 +75,12 @@ impl Walk {
     /// - Where `dimension` is not one of this walk's space, as the kernel expands.
     pub fn routed(self, #[comptime] dimension: Dimension, coord: usize) -> Walk {
         let rank = comptime!(self.space.rank());
-        let at = comptime!(self.space.position(dimension));
         comptime!(assert!(
             self.space.contains(dimension),
             "Walk::routed: {dimension:?} is not a dimension of this walk's space, so it has no \
              coordinate to state"
         ));
+        let at = comptime!(self.space.position(dimension));
 
         let mut counts = Coords::<usize>::new();
         let mut route = Coords::<u32>::new();
@@ -88,7 +88,7 @@ impl Walk {
         for p in 0..rank {
             // Clamped: a data-derived coordinate may be out of range, and a panic here goes unseen.
             if p == at {
-                self.push_routed(dimension, coord, &mut counts, &mut route);
+                self.push_routed(at, coord, &mut counts, &mut route);
             } else {
                 self.push_kept(p, &mut counts, &mut route);
             }
@@ -195,18 +195,20 @@ impl Walk {
 
 #[cube]
 impl Walk {
-    /// Pushes the one step a [`routed`](Walk::routed) walk takes along `dimension`, at `coord`
-    /// clamped to the dimension's last tile.
+    /// Pushes the one step a [`routed`](Walk::routed) walk takes along dimension `at`, at `coord`
+    /// clamped to the dimension's last tile (or zero steps where the dimension has no tiles).
     fn push_routed(
         &self,
-        #[comptime] dimension: Dimension,
+        #[comptime] at: usize,
         coord: usize,
         counts: &mut Coords<usize>,
         route: &mut Coords<u32>,
     ) {
-        // The dimension's own tiles, not `counts`, which is this instance's share.
-        let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
-        counts.push(1usize);
+        // The dimension's own tiles (static or dynamic), not `counts`, which is this instance's
+        // share.
+        let total = self.tiles.at(at);
+        let last = total.max_with(1usize).minus(1usize);
+        counts.push(total.min_with(1usize));
         route.push(coord.min_with(last).cast::<u32>());
     }
 

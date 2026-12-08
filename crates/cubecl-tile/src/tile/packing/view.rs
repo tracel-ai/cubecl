@@ -90,8 +90,10 @@ fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     #[comptime] field: Field,
 ) -> Vector<F, NF> {
     let nf = NF::value();
+    let wp = WP::value();
     let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
     let nq = comptime!((nf / per_word).max(1));
+    comptime!(assert_packed_aligned(offset, nf, per_word, wp, "values_at"));
     let size!(NQ) = nq;
     let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
     let mut words = Vector::<u32, NQ>::empty();
@@ -100,6 +102,27 @@ fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
         words.insert(w, u32::cast_from(line.extract(first + w)) >> shift);
     }
     unpack_line::<F, NQ, NF>(words, field)
+}
+
+/// Asserts that `nf` packed fields starting at `offset` in a `words`-word line of `per_word`
+/// fields per word neither straddle a word boundary nor reach past the line.
+fn assert_packed_aligned(offset: usize, nf: usize, per_word: usize, words: usize, site: &str) {
+    let in_word = offset % per_word;
+    let aligned = if nf >= per_word {
+        in_word == 0 && nf.is_multiple_of(per_word)
+    } else {
+        in_word + nf <= per_word
+    };
+    assert!(
+        aligned,
+        "{site}: {nf} packed fields at offset {offset} straddle a {per_word}-field word boundary"
+    );
+    let first = offset / per_word;
+    let nq = (nf / per_word).max(1);
+    assert!(
+        first + nq <= words,
+        "{site}: {nf} packed fields at offset {offset} reach past a {words}-word line"
+    );
 }
 
 /// Pack `NF` values into one line of `NQ` words, the mirror of `unpack_line`: each value as
@@ -174,9 +197,11 @@ fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
     #[comptime] field: Field,
 ) -> Vector<I, WP> {
     let nf = NF::value();
+    let wp = WP::value();
     let mut line = line;
     let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
     let nq = comptime!((nf / per_word).max(1));
+    comptime!(assert_packed_aligned(offset, nf, per_word, wp, "place_at"));
     let size!(NQ) = nq;
     let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
     let words = pack_line::<NQ, NF>(values, field);
@@ -482,8 +507,8 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
     f32::reinterpret(select(exponent == 31u32, special, finite))
 }
 
-/// One finite `f32` on `f16`'s grid, given as its bits, as the `f16` bit pattern in integer
-/// arithmetic, the mirror of [`f16_bits_to_f32`]: a device without `f16` arithmetic has no
+/// One `f32` on `f16`'s grid (or `±Inf` / `NaN`), given as its bits, as the `f16` bit pattern in
+/// integer arithmetic, the mirror of [`f16_bits_to_f32`]: a device without `f16` arithmetic has no
 /// `f16` to reinterpret, and casting to one there keeps the `f32`.
 #[cube(harness)]
 fn f32_bits_to_f16(bits: u32) -> u32 {
@@ -495,7 +520,13 @@ fn f32_bits_to_f16(bits: u32) -> u32 {
     let normal = sign | ((exponent - 112u32) << 10u32) | (mantissa >> 13u32);
     let magnitude = f32::reinterpret(bits & 0x7fff_ffffu32);
     let subnormal = sign | u32::cast_from(magnitude * 16_777_216.0f32);
-    select(exponent < 113u32, subnormal, normal)
+    let finite = select(exponent < 113u32, subnormal, normal);
+    let special = select(
+        exponent == 0xffu32 && mantissa != 0u32,
+        sign | 0x7e00u32 | (mantissa >> 13u32),
+        sign | 0x7c00u32,
+    );
+    select(exponent > 142u32, special, finite)
 }
 
 /// The whole floats, each read out of its own slot.
@@ -869,5 +900,50 @@ mod tests {
             Packing::Packed { field: Q8S },
         );
         assert_eq!(line, [0x0403_0201]);
+    }
+
+    #[test]
+    fn f32_bits_to_f16_preserves_nan_and_inf() {
+        let qnan = f32_bits_to_f16::harness::<TestRuntime>(f32::NAN.to_bits());
+        assert_eq!(qnan & 0x7c00, 0x7c00);
+        assert_ne!(qnan & 0x03ff, 0);
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(f32::INFINITY.to_bits()),
+            0x7c00
+        );
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(f32::NEG_INFINITY.to_bits()),
+            0xfc00
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "straddle")]
+    fn packed_values_at_refuses_word_straddling_offset() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let line = Vector::<u32, Const<2>>::__expand_empty(&scope);
+        values_at::expand::<f32, u32, Const<2>, Const<2>>(
+            &scope,
+            line,
+            3,
+            Packing::Packed { field: Q8S },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "straddle")]
+    fn packed_placed_at_refuses_word_straddling_offset() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let line = Vector::<u32, Const<2>>::__expand_empty(&scope);
+        let values = Vector::<f32, Const<2>>::__expand_empty(&scope);
+        place_at::expand::<u32, Const<2>, Const<2>>(
+            &scope,
+            line,
+            values,
+            3,
+            Packing::Packed { field: Q8S },
+        );
     }
 }

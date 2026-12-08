@@ -250,6 +250,12 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// one level of scales whose product with a code is exact in 16 bits, NVFP4's `e4m3` or a power
 /// of two, a unit's run of them whole words and whole loads. Every coarser level is one value over
 /// the operand, which the sum opened over it takes ([`ScaleSplit`]).
+///
+/// # Assumptions
+///
+/// - A power-of-two (UE8M0) scale, and its product with every code, lies within `T`'s range
+///   (about `2^-24..2^15` for `f16`), as [`DecodeSite::Fragment`] multiplies them in `T`;
+///   outside it the product overflows or underflows.
 #[cube]
 pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
@@ -693,6 +699,8 @@ fn load_e2m1_run<T: Numeric, N: Size>(
                 let word = comptime!(l * values + w * E2M1_PER_WORD);
                 let codes = decoder
                     .decode::<T, u32, Const<1>, Const<8>>(Vector::new(line.extract(w)), 0usize);
+                // No check that the scale lies within `T`'s range, as `lane_runs_decline`
+                // assumes: this is a hot path, a per-word decode.
                 let decoded = decoder.scaled::<T, T, Const<8>>(codes, scales[word / scale_read]);
                 #[unroll]
                 for p in 0..comptime!(E2M1_PER_WORD / run.cells_per_register) {

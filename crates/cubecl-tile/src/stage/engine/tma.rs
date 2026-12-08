@@ -62,4 +62,5 @@ pub fn load_box<T: Numeric>(dest: &mut Memory, src: &TmaData) {
     }
     let token = barrier.arrive_and_expect_tx(1, expected);
     barrier.wait(token);
+    end_blocking_barrier(&barrier);
 }

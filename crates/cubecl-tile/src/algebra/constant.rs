@@ -92,7 +92,10 @@ pub fn simplified_add<C: Int>(
     rhs: NativeExpand<C>,
 ) -> NativeExpand<C> {
     match (constant(&lhs), constant(&rhs)) {
-        (Some(a), Some(b)) => constant_like(scope, a + b, &lhs),
+        // Guard against overflow and keep positive sums within `i32::MAX`, as `C` may be `i32`.
+        (Some(a), Some(b)) if a.checked_add(b).is_some_and(|s| s <= i32::MAX as u64) => {
+            constant_like(scope, a + b, &lhs)
+        }
         (Some(0), None) => rhs,
         (None, Some(0)) => lhs,
         _ => AddExpand::__expand_add_method(lhs, scope, rhs),
@@ -237,5 +240,37 @@ impl<C: Int> IntegerSeqExpand<C> for SequenceExpand<C> {
             acc = simplified_add(scope, acc, e);
         }
         acc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scope::test_scope;
+
+    fn u32_constant(scope: &Scope, value: u64) -> NativeExpand<u32> {
+        ExpandValue::constant(value.into(), u32::elem_type(scope)).into()
+    }
+
+    /// Two constants whose sum passes `i32::MAX` stay an addition: folded, the sum would not fit
+    /// an `i32` operand.
+    #[test]
+    fn a_sum_past_i32_max_is_not_folded() {
+        let scope = test_scope();
+        let half = 1u64 << 30;
+        let sum = simplified_add(
+            &scope,
+            u32_constant(&scope, half),
+            u32_constant(&scope, half),
+        );
+        assert_eq!(constant(&sum), None);
+    }
+
+    /// Two constants whose sum fits an `i32` fold into one.
+    #[test]
+    fn a_sum_within_i32_max_is_folded() {
+        let scope = test_scope();
+        let sum = simplified_add(&scope, u32_constant(&scope, 2), u32_constant(&scope, 3));
+        assert_eq!(constant(&sum), Some(5));
     }
 }

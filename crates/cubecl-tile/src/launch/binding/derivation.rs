@@ -4,7 +4,6 @@
 use std::sync::{LazyLock, Mutex};
 
 use cubecl::prelude::CubeDim;
-use cubecl::zspace::Tiling;
 use hashbrown::{Equivalent, HashMap};
 
 use super::base::{ArgData, Derived};
@@ -31,7 +30,6 @@ pub struct Derivation {
     boundary: Option<BoundaryPolicy>,
     packing: Packing,
     in_stride_order: bool,
-    stored: Tiling,
     partitioning: Partitioning,
     space: Space,
     cube_dim: CubeDim,
@@ -49,7 +47,6 @@ pub struct DerivationView<'a> {
     boundary: Option<BoundaryPolicy>,
     packing: Packing,
     in_stride_order: bool,
-    stored: Tiling,
     partitioning: &'a Partitioning,
     space: &'a Space,
     cube_dim: CubeDim,
@@ -65,9 +62,8 @@ static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decl
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl Derivation {
-    /// The derivation `data` asks for, its packing read as `packing` and its buffer stored as
-    /// `stored`.
-    pub fn view<'a>(data: &'a ArgData<'a>, packing: Packing, stored: Tiling) -> DerivationView<'a> {
+    /// The derivation `data` asks for, its packing read as `packing`.
+    pub fn view<'a>(data: &'a ArgData<'a>, packing: Packing) -> DerivationView<'a> {
         DerivationView {
             geometry: &data.geometry,
             dimensions: data.dimensions,
@@ -77,7 +73,6 @@ impl Derivation {
             boundary: data.boundary,
             packing,
             in_stride_order: data.in_stride_order,
-            stored,
             partitioning: data.launch.partitioning(),
             space: data.launch.space(),
             cube_dim: data.launch.cube_dim(),
@@ -121,7 +116,6 @@ impl DerivationView<'_> {
             boundary: self.boundary,
             packing: self.packing,
             in_stride_order: self.in_stride_order,
-            stored: self.stored,
             partitioning: self.partitioning.clone(),
             space: self.space.clone(),
             cube_dim: self.cube_dim,
@@ -139,7 +133,6 @@ impl Equivalent<Derivation> for DerivationView<'_> {
             && self.boundary == kept.boundary
             && self.packing == kept.packing
             && self.in_stride_order == kept.in_stride_order
-            && self.stored == kept.stored
             && *self.partitioning == kept.partitioning
             && *self.space == kept.space
             && self.cube_dim == kept.cube_dim

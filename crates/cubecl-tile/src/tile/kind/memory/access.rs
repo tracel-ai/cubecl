@@ -1151,8 +1151,8 @@ pub fn within(
     let rank = proj.physical_rank();
     let at = proj.position(dimension);
     comptime!(assert!(
-        !moved || at + 1 < rank || this.store().vector_size() == 1,
-        "Memory::within: a window moves along {dimension:?} by elements, and this operand is read \
+        at + 1 < rank || this.store().vector_size() == 1,
+        "Memory::within: a window bounds {dimension:?} by elements, and this operand is read \
          {} a line along it",
         this.store().vector_size()
     ));
@@ -1657,5 +1657,30 @@ mod tests {
             span: 5,
         };
         assert_eq!(descent, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "Memory::within: a window bounds")]
+    fn within_at_zero_refuses_vectorized_innermost_axis() {
+        use crate::test_scope::test_scope;
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        let scope = test_scope();
+        let space = Space::new(&[(M, 4), (N, 16)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 4,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<f32>(&scope, &stage);
+        let TileKindExpand::Memory(memory) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        let from: NativeExpand<usize> = 0usize.into_expand(&scope);
+        let until: NativeExpand<usize> = 8usize.into_expand(&scope);
+        within::expand(&scope, memory, N, from, until);
     }
 }

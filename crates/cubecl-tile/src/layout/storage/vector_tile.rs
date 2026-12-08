@@ -121,26 +121,43 @@ impl VectorTile {
     }
 }
 
-/// A transaction loads are gathered into: `bytes` long, each load `load_bytes`.
+/// A transaction loads are gathered into: `bits` wide, each load `load_bits` wide.
 #[derive(Clone, Copy, Debug)]
 pub struct Transaction {
-    pub load_bytes: usize,
-    pub bytes: usize,
+    pub load_bits: usize,
+    pub bits: usize,
 }
 
 impl Transaction {
     /// Whether `taken` loads along each dimension fill this transaction.
     pub fn is_filled_by(self, taken: &[usize]) -> bool {
-        self.load_bytes * taken.iter().product::<usize>() >= self.bytes
+        self.load_bits
+            .saturating_mul(taken.iter().copied().fold(1usize, usize::saturating_mul))
+            >= self.bits
     }
 
     /// The loads `taken` along each dimension, doubled along the innermost until they fill this
     /// transaction or no longer divide that dimension's `counts`.
+    ///
+    /// # Assumptions
+    ///
+    /// `counts` and `taken` name one or more dimensions, the same ones, and the innermost count
+    /// and loads taken are positive, as a window's are.
     pub fn filled_innermost(self, counts: &[usize], taken: &[usize]) -> Vec<usize> {
         let mut filled = taken.to_vec();
-        let innermost = filled.len() - 1;
-        while !self.is_filled_by(&filled) && counts[innermost].is_multiple_of(filled[innermost] * 2)
-        {
+        let innermost = filled
+            .len()
+            .checked_sub(1)
+            .expect("a transaction should be filled along a window of one or more dimensions");
+        let count = counts[innermost];
+        assert!(
+            count > 0 && filled[innermost] > 0,
+            "Transaction::filled_innermost: a window should hold and take loads along its innermost \
+             dimension, not {count} and {}",
+            filled[innermost]
+        );
+        // `count` is positive, so a `next` that divides it is at most `count` and cannot overflow.
+        while !self.is_filled_by(&filled) && count.is_multiple_of(filled[innermost] * 2) {
             filled[innermost] *= 2;
         }
         filled
@@ -284,8 +301,8 @@ impl<'a> StatedVectorTile<'a> {
         let counts = self.counts(space);
         let mut taken = vec![1; space.rank()];
         let transaction = Transaction {
-            load_bytes: self.values() * bits / 8,
-            bytes: transaction_bytes,
+            load_bits: self.values() * bits,
+            bits: transaction_bytes * u8::BITS as usize,
         };
         if run != Run::Load {
             taken = self.take_stored_tiles(run, space, &counts, transaction, taken);
@@ -509,11 +526,13 @@ impl<'a> StatedVectorTile<'a> {
             let p = space.position(dimension);
             // A transaction takes a piece only as far as it fills: the fewest of its parts
             // that do, a factor of its count. A stored tile takes it whole.
-            let held = transaction.load_bytes * taken.iter().product::<usize>();
+            let held = transaction
+                .load_bits
+                .saturating_mul(taken.iter().copied().fold(1usize, usize::saturating_mul));
             let part = match run {
                 Run::Transaction => (1..=count)
                     .filter(|&part| count.is_multiple_of(part))
-                    .find(|&part| held * part >= transaction.bytes)
+                    .find(|&part| held.saturating_mul(part) >= transaction.bits)
                     .unwrap_or(count),
                 Run::Load | Run::StoredTile => count,
             };
@@ -1037,6 +1056,26 @@ mod tests {
         assert_eq!(
             StatedVectorTile::stated_extents(&stored, &Projection::tiled(&[B, M, K], &pieces)),
             expected
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a window should hold and take loads along its innermost dimension")]
+    fn transaction_filled_innermost_refuses_an_empty_innermost_dimension() {
+        let transaction = Transaction {
+            load_bits: 32,
+            bits: 1024,
+        };
+        transaction.filled_innermost(&[0], &[1]);
+    }
+
+    #[test]
+    fn run_loads_counts_sub_byte_scalar_loads_in_bits() {
+        let load = VectorTile::run(N, 1);
+        let space = Space::new(&[(N, 512)]);
+        assert_eq!(
+            load.run_loads(Run::Transaction, &space, 4, 128),
+            Some(vec![(N, 256)])
         );
     }
 }

@@ -128,6 +128,8 @@ impl Lines {
 
     /// Load from `src`, the box's memory window: unit `t` reads line `t`.
     pub fn load<S: Numeric>(&mut self, src: &Tile) {
+        let words = comptime!(self.words);
+        register_line_words(words);
         let line = self.line();
         let lines = self.lines();
         let served = src.vector_size();
@@ -137,7 +139,6 @@ impl Lines {
              serves {served} a read"
         ));
         let reads = comptime!(line / served);
-        let words = comptime!(self.words);
         let per_read = words / reads;
         let size!(WR) = per_read;
         let unit = UNIT_POS_PLANE;
@@ -305,6 +306,7 @@ impl Lines {
     /// runtime, so every word is shuffled and one kept.
     fn shuffled_word(&self, line: u32, word: u32) -> u32 {
         let words = comptime!(self.words);
+        register_line_words(words);
         let mine = self.line[0usize];
         let mut got = Vector::<u32, LW>::empty();
         #[unroll]

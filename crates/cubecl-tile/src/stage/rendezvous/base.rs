@@ -321,6 +321,9 @@ impl Meeting {
     }
 
     /// [`end`](Meeting::end) of a barrier pair: once the cube meets, one unit invalidates both.
+    /// No second meeting is needed: the unit that invalidates is the one that initializes a pair
+    /// built again in their place, and [`Barrier::shared`] meets the cube before any other unit
+    /// touches it; the pair's memory is never freed to anything else.
     fn end_barrier_pair(full: &Shared<Barrier>, empty: &Shared<Barrier>) {
         sync_cube();
         if UNIT_POS == 0 {
