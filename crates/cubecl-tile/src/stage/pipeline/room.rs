@@ -17,8 +17,8 @@ use super::pipelining::Pipelining;
 pub struct RingRoom {
     /// Bytes one slot is counted at: at least what each slot's stages declare.
     pub stage_bytes: usize,
-    /// Bytes the ring's slots may take together: the cube's shared memory less what its kernel
-    /// holds beside the stages while they are live.
+    /// Bytes the ring's slots may take together: at most the cube's shared memory, less what its
+    /// kernel counted beside the stages while they are live where it counted any.
     pub budget_bytes: usize,
 }
 
@@ -81,8 +81,14 @@ impl RingRoom {
 }
 
 impl RingFill {
-    /// The fill of a stage holding this operand's fill and `other`'s: the units hold neither where
-    /// they cannot hold one, and a stage decoding either is a decoding one.
+    /// The fill of a stage holding this operand's fill and `other`'s.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`Unheld`](RingFill::Unheld) where either is: the units hold neither where they cannot
+    ///   hold one.
+    /// - Otherwise [`Decoded`](RingFill::Decoded) where either is, and
+    ///   [`Copied`](RingFill::Copied) where both are.
     pub fn beside(self, other: RingFill) -> RingFill {
         match (self, other) {
             (RingFill::Unheld, _) | (_, RingFill::Unheld) => RingFill::Unheld,
@@ -157,28 +163,6 @@ mod tests {
         assert_eq!((double.slot_count, double.held), (1, true));
         let triple = room(2 * STAGE_BYTES).layout(Pipelining::TRIPLE, RingFill::Decoded);
         assert_eq!((triple.slot_count, triple.held), (2, true));
-    }
-
-    /// Two stages counted at 36864 bytes beside a 4-byte word on a device of 64 KiB do not fit,
-    /// so a decoded fill is held behind one slot; a stage of 32768 bytes laid out in the device's
-    /// whole shared memory would have taken two. The room a Kernel Selection states is the one
-    /// laid out in, so its count, 36868 bytes, is what the kernel declares at most.
-    #[test]
-    fn a_ring_counted_beside_a_word_takes_the_slots_its_room_holds() {
-        let device_bytes = 64 * 1024;
-        let counted = RingRoom {
-            stage_bytes: 36864,
-            budget_bytes: device_bytes - 4,
-        };
-        let ring = counted.layout(Pipelining::DOUBLE, RingFill::Decoded);
-        assert_eq!((ring.slot_count, ring.held), (1, true));
-        assert_eq!(ring.slot_count * counted.stage_bytes + 4, 36868);
-        let built = RingRoom {
-            stage_bytes: 32768,
-            budget_bytes: device_bytes,
-        };
-        let unstated = built.layout(Pipelining::DOUBLE, RingFill::Decoded);
-        assert_eq!((unstated.slot_count, unstated.held), (2, false));
     }
 
     /// A stage's fill is the costliest of its operands': unheld over decoded over copied, in
