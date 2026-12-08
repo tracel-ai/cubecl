@@ -48,8 +48,14 @@ impl<I: FastDivmodInt> FastDivmod<I> {
                 shift_right,
                 ..
             } => {
+                // `t + dividend` can overflow once `dividend` reaches about half the range of
+                // `I`, so halve the sum before adding. `t <= dividend`, so `dividend - t` cannot
+                // underflow. Splitting the shift as `min(shift, 1)` then `shift - 1` keeps the
+                // divisor-of-one case (`shift == 0`) exact.
                 let t = I::mul_hi(dividend, *multiplier);
-                (t + dividend) >> I::cast_from(*shift_right)
+                let pre_shift = u32::min(*shift_right, 1);
+                let post_shift = *shift_right - pre_shift;
+                (t + ((dividend - t) >> I::cast_from(pre_shift))) >> I::cast_from(post_shift)
             }
             FastDivmod::Fallback { divisor } => dividend / *divisor,
         }
@@ -84,7 +90,8 @@ fn find_params_u32(divisor: u32) -> (u32, u32) {
         return (0, 0);
     }
     let div_64 = divisor as u64;
-    let shift = divisor.next_power_of_two().trailing_zeros();
+    // `ceil(log2(divisor))`; `next_power_of_two` would overflow for divisors above `2^31`.
+    let shift = u32::BITS - (divisor - 1).leading_zeros();
     let multiplier = ((1u64 << 32) * ((1u64 << shift) - div_64)) / div_64 + 1;
     (shift, multiplier as u32)
 }
@@ -94,7 +101,7 @@ fn find_params_u64(divisor: u64) -> (u32, u64) {
         return (0, 0);
     }
     let div_128 = divisor as u128;
-    let shift = divisor.next_power_of_two().trailing_zeros();
+    let shift = u64::BITS - (divisor - 1).leading_zeros();
     let multiplier = ((1u128 << 64) * ((1u128 << shift) - div_128)) / div_128 + 1;
     (shift, multiplier as u64)
 }
