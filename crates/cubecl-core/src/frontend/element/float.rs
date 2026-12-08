@@ -143,6 +143,11 @@ macro_rules! impl_float {
                 $new(value)
             }
         }
+        impl HostShareable for $primitive {
+            fn __expand_runtime_place(_: &Scope, field_ptr: ExpandValue) -> NativeExpand<Self> {
+                field_ptr.into()
+            }
+        }
 
         impl ConstantTyped for $primitive {
             fn __expand_as_type(scope: &Scope) -> TypeHandle {
@@ -175,8 +180,11 @@ macro_rules! impl_float {
 
         impl NativeAssign for $primitive {}
 
-        impl IntoMut for $primitive {
-            fn into_mut(self, _scope: &Scope) -> Self {
+        impl PlaceExpand for $primitive {
+            fn create_mut_place(self, _scope: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _scope: &Scope) -> Self {
                 self
             }
         }

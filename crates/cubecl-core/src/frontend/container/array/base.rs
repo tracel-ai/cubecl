@@ -80,7 +80,7 @@ mod new {
 
     impl<T: CubePrimitive> ArrayExpand<T> {
         pub fn __expand_clone_method(&self, scope: &Scope) -> Self {
-            Self::into_mut(*self, scope)
+            Self::create_mut_place(*self, scope)
         }
     }
 
@@ -113,7 +113,7 @@ mod new {
         }
 
         pub fn __expand_clone_method(&self, scope: &Scope) -> Self {
-            Self::into_mut(*self, scope)
+            Self::create_mut_place(*self, scope)
         }
     }
 }
@@ -236,6 +236,18 @@ impl<T: CubePrimitive, const N: usize> ConstantTyped for [T; N] {
     }
 }
 
+impl<T: CubePrimitive + HostShareable, const N: usize> HostShareable for [T; N] {
+    fn __expand_runtime_place(scope: &Scope, field_ptr: ExpandValue) -> NativeExpand<Self> {
+        let slice = slice::from_raw_parts::<T>(
+            scope,
+            field_ptr.value(scope),
+            0usize.into_expand(scope),
+            N.into_expand(scope),
+        );
+        slice.expand.into()
+    }
+}
+
 impl<T: CubePrimitive> ReadValue for NativeExpand<Array<T>> {
     fn read_value(&self, scope: &Scope) -> Value {
         read_value(scope, self.__extract_list(scope))
@@ -248,19 +260,25 @@ impl<T: CubePrimitive, const N: usize> ReadValue for NativeExpand<[T; N]> {
     }
 }
 
-impl<C: CubePrimitive> IntoMut for ArrayExpand<C> {
-    fn into_mut(self, scope: &Scope) -> Self {
+impl<C: CubePrimitive> PlaceExpand for ArrayExpand<C> {
+    fn create_mut_place(self, scope: &Scope) -> Self {
         let mut out = Array::__expand_new(scope, self.__expand_len_method(scope));
         out.__expand_assign_method(scope, self);
         out
     }
+    fn read_place(self, scope: &Scope) -> Self {
+        self.create_mut_place(scope)
+    }
 }
 
-impl<C: CubePrimitive, const N: usize> IntoMut for NativeExpand<[C; N]> {
-    fn into_mut(self, scope: &Scope) -> Self {
+impl<C: CubePrimitive, const N: usize> PlaceExpand for NativeExpand<[C; N]> {
+    fn create_mut_place(self, scope: &Scope) -> Self {
         let mut uninit = Self::__expand_zeroed(scope);
         uninit.__expand_assign_method(scope, self);
         uninit
+    }
+    fn read_place(self, scope: &Scope) -> Self {
+        self.create_mut_place(scope)
     }
 }
 
@@ -315,6 +333,14 @@ impl<T: CubePrimitive> Deref for ArrayExpand<T> {
 
     fn deref(&self) -> &Self::Target {
         unsafe { self.as_type_ref_unchecked() }
+    }
+}
+
+impl<T: CubePrimitive, const N: usize> DerefExpand for NativeExpand<[T; N]> {
+    type Target = Self;
+
+    fn __expand_deref_method(&self, scope: &Scope) -> NativeExpand<[T; N]> {
+        self.__expand_clone_method(scope)
     }
 }
 

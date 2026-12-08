@@ -8,6 +8,7 @@ license.workspace = true
 name = "cubecl-hip"
 readme.workspace = true
 repository = "https://github.com/tracel-ai/cubecl/tree/main/crates/cubecl-hip"
+rust-version.workspace = true
 version.workspace = true
 
 
@@ -36,17 +37,10 @@ cpp = []
 pliron-dump = ["cubecl-cpp/pliron-dump", "cubecl-llvm/pliron-dump"]
 rocwmma = []
 
-tracing = [
-    "dep:tracing",
-    "cubecl-server/tracing",
-    "cubecl-common/tracing",
-    "cubecl-core/tracing",
-]
 
 [dependencies]
 # Runtime Deps
 log = { workspace = true }
-tracing = { workspace = true, features = ["attributes"], optional = true }
 
 cubecl-common = { workspace = true, default-features = true, features = [
     "std",
@@ -58,7 +52,7 @@ cubecl-core = { workspace = true, features = [
 ] }
 cubecl-cpp = { workspace = true, features = [
 ] }
-cubecl-hip-sys = { version = "7.14.6085001" }
+cubecl-hip-sys = { version = "7.14.6085002" }
 cubecl-llvm = { workspace = true, features = [
     "std",
     "amdgpu",

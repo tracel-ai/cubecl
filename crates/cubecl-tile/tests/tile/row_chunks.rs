@@ -1,8 +1,11 @@
 //! A stage whose block rows are swizzled ([`RowChunks::Swizzled`]) or padded
 //! ([`RowChunks::Padded`]) holds the same product as one whose rows lie in order: filled whole,
-//! filled through registers, and read by the manual mma transport a cell at a time or through
-//! `ldmatrix` — or, padded, by the cmma one — a row-major rhs and a weight stored `{n, k}` alike.
-//! The `ldmatrix` transport is also held to what it cannot read: a global window, read manually.
+//! filled through registers, and read by the instruction the accumulator picks for the leaf: the
+//! manual mma transport (through `ldmatrix` where the device has it) or, in order or padded, the
+//! cmma one where the device offers the leaf's shape — a row-major rhs and a weight stored
+//! `{n, k}` alike. A swizzled stage only the manual mma reads, so where the accumulator picks cmma
+//! for the leaf (Metal's `8×8×8`) the stage is padded instead, as the Step arranges it
+//! ([`ProductStep::stage_storage`]). A global window is read manually.
 //!
 //! In `f16` (and `bf16` through `ldmatrix`) summed in `f32`, at `16×16×16` where the device offers
 //! it and at the shape it does otherwise (NVIDIA's manual mma is `16×8×16`); a device with no such
@@ -12,15 +15,15 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{ir::ElemType, prelude::*, zspace::shape};
-use cubecl_tile::ops::matmul::{LoadMethod, MmaIo};
-use cubecl_tile::stage::{Prefetch, RowChunks};
+use cubecl_tile::launch::CopyEngine;
+use cubecl_tile::stage::{RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use super::{Form, implied};
 
-const M: Axis = Axis(0);
-const N: Axis = Axis(1);
-const K: Axis = Axis(2);
+const M: Dimension = Dimension(0);
+const N: Dimension = Dimension(1);
+const K: Dimension = Dimension(2);
 
 /// Where the fragments are read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,63 +37,36 @@ enum Staging {
     Global,
 }
 
-/// Which transport reads a stage's fragments.
+/// Which instruction's shapes the leaf is cut to: the accumulator picks the instruction for that
+/// shape, the stage's arrangement and the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Leaf {
-    /// The manual mma, each unit computing its own addresses.
+    /// A shape the device offers through the manual mma.
     Mma,
-    /// The vendor's fragment API, rows off a pointer and a stride.
+    /// A shape the device offers through the vendor's fragment API.
     Cmma,
-    /// The manual mma, both operands' fragments handed out by `ldmatrix` from each unit's
-    /// row address: the swizzle applied where the unit addresses its row.
-    MmaLoadMatrix,
 }
 
 /// `c = a · b` over a walk along `K` whose every region is one stage of `outer`'s tile, read a
-/// fragment of `inner` at a time through `leaf`, the stage laid out as `storage`.
-#[cube(launch)]
+/// fragment of `inner` at a time through the instruction the accumulator picks, the stage laid
+/// out as `storage`.
+#[cube(launch, create_dummy_kernel)]
 fn staged_k_walk<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
-    #[comptime] leaf: Leaf,
     #[comptime] staging: Staging,
     #[define(EA)] _sum: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let mut acc = match comptime!(leaf) {
-        Leaf::Mma => c.accumulator::<EA>(
-            &a,
-            &b,
-            comptime!(Instruction::Mma {
-                io: MmaIo::manual(),
-                operands: MmaOperands::Plain,
-            }),
-            Semiring::SUM_PROD,
-        ),
-        Leaf::MmaLoadMatrix => c.accumulator::<EA>(
-            &a,
-            &b,
-            comptime!(Instruction::Mma {
-                io: MmaIo {
-                    lhs_load_method: LoadMethod::LoadMatrix,
-                    rhs_load_method: LoadMethod::LoadMatrix,
-                    ..MmaIo::manual()
-                },
-                operands: MmaOperands::Plain,
-            }),
-            Semiring::SUM_PROD,
-        ),
-        Leaf::Cmma => c.accumulator::<EA>(&a, &b, Instruction::Cmma, Semiring::SUM_PROD),
-    };
+    let c = c.tile_mut(&space);
+    let mut acc = c.accumulator::<EA>(&a, &b, Semiring::SumProd);
     let walk = space.over(&outer);
     if comptime!(staging == Staging::Global) {
         for region in walk {
@@ -106,10 +82,9 @@ fn staged_k_walk<EA: Numeric>(
             &b,
             &mut acc,
             walk,
-            comptime!(inner.clone()),
+            inner.clone(),
             storage,
             depth,
-            schedule,
             staging,
         );
     }
@@ -118,7 +93,6 @@ fn staged_k_walk<EA: Numeric>(
 
 /// The walk through a shared-memory stage, `staging` saying what is declared before it.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn staged(
     a: &Tile,
     b: &Tile,
@@ -127,7 +101,6 @@ fn staged(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] staging: Staging,
 ) {
     if comptime!(staging == Staging::StageAfterSmallAllocation) {
@@ -138,19 +111,18 @@ fn staged(
             small[0] = 1u32;
         }
         sync_cube();
-        walk_stages(a, b, acc, walk, inner, storage, depth, schedule);
+        walk_stages(a, b, acc, walk, inner, storage, depth);
         sync_cube();
         if small[0] != 1u32 {
             acc.zero();
         }
     } else {
-        walk_stages(a, b, acc, walk, inner, storage, depth, schedule);
+        walk_stages(a, b, acc, walk, inner, storage, depth);
     }
 }
 
 /// `a · b` into `acc`, a stage of `storage` at a time.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn walk_stages(
     a: &Tile,
     b: &Tile,
@@ -159,10 +131,20 @@ fn walk_stages(
     #[comptime] inner: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
 ) {
-    let mut stages = Stages::smem(&walk, a, b, storage, depth, None);
-    stages.walk(walk, schedule, |slot, region| {
+    let staged = comptime!(StagedOperands::Both);
+    let mut stages = Stages::smem_factors(
+        &walk,
+        a,
+        b,
+        staged,
+        K,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for fragment in region.over(&inner).unrolled() {
@@ -178,26 +160,21 @@ fn walk_stages(
 /// stages are read by the instruction each device has. A case whose lines run along `K` asks for a
 /// line's depth: a step must start on a line, and NVIDIA lists its `16×8×8` mma before its
 /// `16×8×16` one.
-/// Where `reads_ldmatrix`, the device must also load `input` through `ldmatrix`; a case the
-/// transport reads manually whatever it was asked needs only the mma. Reported rather than silently
-/// passed where the device has neither.
+/// Reported rather than silently passed where the device has none. The manual mma loads through
+/// `ldmatrix` where the device has it for `input`, and addresses each unit's lines itself
+/// otherwise.
 fn instruction_shape(
     client: &cubecl::client::Client,
     leaf: Leaf,
     input: ElemType,
-    reads_ldmatrix: bool,
     line_depth: usize,
 ) -> Option<(usize, usize, usize)> {
     let f32 = f32::elem_type_native();
     let matmul = &client.properties().features.matmul;
     let configs = match leaf {
-        Leaf::Mma | Leaf::MmaLoadMatrix => &matmul.mma,
+        Leaf::Mma => &matmul.mma,
         Leaf::Cmma => &matmul.cmma,
     };
-    if reads_ldmatrix && !matmul.ldmatrix.contains(&input) {
-        ValidationResult::Skipped(format!("device has no {input:?} ldmatrix")).enforce();
-        return None;
-    }
     let shapes: Vec<(usize, usize, usize)> = configs
         .iter()
         .filter(|cfg| cfg.a_type == input && cfg.b_type == input && cfg.cd_type == f32)
@@ -216,7 +193,7 @@ fn instruction_shape(
     shape
 }
 
-/// Small integers, exact in `f16`, and differing between neighbours along every axis.
+/// Small integers, exact in `f16`, and differing between neighbours along every dimension.
 fn values(len: usize, seed: usize) -> Vec<f32> {
     (0..len)
         .map(|i| ((i * 7 + seed) % 13) as f32 - 6.0)
@@ -232,6 +209,8 @@ struct Case {
     mn: usize,
     /// How much of `K` one stage holds.
     stage_k: usize,
+    /// The blocks one stage holds along `K`, each `stage_k / k_blocks` deep.
+    k_blocks: usize,
     /// The width the operands are served in.
     v: usize,
     /// The rhs stored `{n, k}` rather than `{k, n}`.
@@ -240,7 +219,6 @@ struct Case {
     lhs_transposed: bool,
     /// Stages in flight.
     depth: usize,
-    schedule: Prefetch,
     leaf: Leaf,
     /// Where the fragments are read from.
     staging: Staging,
@@ -255,11 +233,11 @@ impl Case {
         chunks: RowChunks::InOrder,
         mn: 16,
         stage_k: 32,
+        k_blocks: 1,
         v: 8,
         transposed: false,
         lhs_transposed: false,
         depth: 1,
-        schedule: Prefetch::InSlots,
         leaf: Leaf::Mma,
         staging: Staging::Stage,
         input: ElemType::Float(cubecl::ir::FloatKind::F16),
@@ -271,27 +249,20 @@ fn check(case: Case) {
         chunks,
         mn,
         stage_k,
+        k_blocks,
         v,
         transposed,
         lhs_transposed,
         depth,
-        schedule,
         leaf,
         staging,
         input,
     } = case;
     let client = cubecl::test_device().client();
-    // Where the transport reads through `ldmatrix`: a stage whose lines a 16-byte row holds whole.
-    // A global window or wider lines are read manually whatever the case asked.
-    let reads_ldmatrix = leaf == Leaf::MmaLoadMatrix
-        && staging != Staging::Global
-        && (16 / input.size()).is_multiple_of(v);
     // A `{m, k}` lhs or a `{n, k}` rhs runs its lines along `K`.
     let lines_along_k = !lhs_transposed || transposed;
     let line_depth = if lines_along_k { v } else { 1 };
-    let Some((edge_m, edge_n, edge_k)) =
-        instruction_shape(&client, leaf, input, reads_ldmatrix, line_depth)
-    else {
+    let Some((edge_m, edge_n, edge_k)) = instruction_shape(&client, leaf, input, line_depth) else {
         return;
     };
     let (m, n, k) = (mn, mn, 128usize);
@@ -376,17 +347,34 @@ fn check(case: Case) {
         Form::Static,
     );
     // A stage holds the whole of `M` and `N`, `stage_k` of `K`; a block is one fragment's rows,
-    // `stage_k` deep, and the stage a grid of them wherever `mn` passes the fragment's edge.
-    let storage = StageStorage::Tiled {
-        block: vec![(M, edge_m), (N, edge_n), (K, stage_k)],
-        chunks,
+    // `stage_k` deep, and the stage a grid of them wherever `mn` passes the fragment's edge. Its
+    // rows are arranged as the Step's instruction reads them: a swizzle the fragment API cannot
+    // read (Metal's `8×8×8`) is padded instead.
+    let step = ProductStep {
+        shape: [edge_m, edge_n, edge_k],
+        holder: space::ComputeScope::Plane,
+        lhs: FragmentSource::Values(input),
+        rhs: FragmentSource::Values(input),
+        sum: f32::elem_type_native(),
     };
-    let a_axes: &'static [Axis] = if lhs_transposed { &[K, M] } else { &[M, K] };
-    let b_axes: &'static [Axis] = if transposed { &[N, K] } else { &[K, N] };
-    let bind = |binding, element, axes: &'static [Axis], width| {
+    let storage = step
+        .stage_storage(
+            StageStorage::Tiled {
+                block: vec![(M, edge_m), (N, edge_n), (K, stage_k / k_blocks)],
+                chunks,
+                order: StageOrder::AsSource,
+            },
+            CopyEngine::default(),
+            client.properties(),
+            client.target_properties(),
+        )
+        .expect("the device offers the Step's instruction");
+    let a_dimensions: &'static [Dimension] = if lhs_transposed { &[K, M] } else { &[M, K] };
+    let b_dimensions: &'static [Dimension] = if transposed { &[N, K] } else { &[K, N] };
+    let bind = |binding, element, dimensions: &'static [Dimension], width| {
         launcher
             .arg(binding, element)
-            .axes(axes)
+            .dimensions(dimensions)
             .vectorize(width)
             .build()
             .unwrap()
@@ -395,16 +383,14 @@ fn check(case: Case) {
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
-        bind(a_handle.clone().binding(), input, a_axes, v).arg(),
-        bind(b_handle.clone().binding(), input, b_axes, v).arg(),
+        bind(a_handle.clone().binding(), input, a_dimensions, v).arg(),
+        bind(b_handle.clone().binding(), input, b_dimensions, v).arg(),
         bind(out.clone().binding(), f32::elem_type_native(), &[M, N], 1).arg(),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
         storage,
         depth,
-        schedule,
-        leaf,
         staging,
         f32::elem_type_native(),
     );
@@ -414,6 +400,93 @@ fn check(case: Case) {
         .custom(expected)
         .generate_with_f32_host_data();
     crate::support::assert_equals_approx(&got, &expected, 1e-3).enforce()
+}
+
+/// The IR hash of [`staged_k_walk`] over a `16 × 16` product of `f16` 128 deep in 8-wide lines,
+/// cut to the `instruction` shape, expanded against `device` and `target`: its fragments read out
+/// of a stage 32 deep in order, or out of the global tiles where `global`.
+pub(crate) fn fragment_ir_hash(
+    device: std::sync::Arc<cubecl::ir::DeviceProperties>,
+    target: std::sync::Arc<cubecl::ir::TargetProperties>,
+    instruction: [usize; 3],
+    global: bool,
+) -> u64 {
+    let client = cubecl::test_device().client();
+    let [edge_m, edge_n, edge_k] = instruction;
+    let (mn, k, stage_k, v) = (16, 128, 32, 8);
+    let input = ElemType::Float(cubecl::ir::FloatKind::F16);
+    let sum = f32::elem_type_native();
+    let tensor = |shape| {
+        TestInput::builder(client.clone(), shape)
+            .dtype(input)
+            .zeros()
+            .generate_without_host_data()
+    };
+    let (a, b) = (tensor(shape![mn, k]), tensor(shape![k, mn]));
+    let out = TestInput::builder(client.clone(), shape![mn, mn])
+        .dtype(sum)
+        .zeros()
+        .generate_without_host_data();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, mn), (N, mn), (K, k)]),
+            Levels::leaf(&[(M, edge_m), (N, edge_n), (K, edge_k)])
+                .walk(&[(M, mn / edge_m), (N, mn / edge_n), (K, stage_k / edge_k)])
+                .walk_every(&[M, N, K])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let step = ProductStep {
+        shape: instruction,
+        holder: space::ComputeScope::Plane,
+        lhs: FragmentSource::Values(input),
+        rhs: FragmentSource::Values(input),
+        sum,
+    };
+    let storage = step
+        .stage_storage(
+            StageStorage::Tiled {
+                block: vec![(M, edge_m), (N, edge_n), (K, stage_k)],
+                chunks: RowChunks::InOrder,
+                order: StageOrder::AsSource,
+            },
+            CopyEngine::default(),
+            &device,
+            &target,
+        )
+        .expect("the stub offers the Step's instruction");
+    let bind = |binding, element, dimensions: &'static [Dimension], width| {
+        launcher
+            .arg(binding, element)
+            .dimensions(dimensions)
+            .vectorize(width)
+            .build()
+            .unwrap()
+    };
+    let staging = if global {
+        Staging::Global
+    } else {
+        Staging::Stage
+    };
+    let kernel = staged_k_walk::create_dummy_kernel(
+        device,
+        target,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        bind(a.binding(), input, &[M, K], v).arg(),
+        bind(b.binding(), input, &[K, N], v).arg(),
+        bind(out.binding(), sum, &[M, N], 1).arg(),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        launcher.partitioning().level(1),
+        storage,
+        1,
+        staging,
+        sum,
+    );
+    super::schedule_ir::ir_hash(&kernel, "staged_k_walk")
 }
 
 /// A 64-byte row (32 `f16` of `K`), the block the cmma transport conflicts on, swizzled or padded:
@@ -480,18 +553,17 @@ fn a_weight_stored_along_k_is_read_where_it_lies() {
     }
 }
 
-/// Two stages in flight, and the next held in registers across the contraction: both fills
-/// write an arranged stage where its reads look.
+/// Two and three stages in flight, the waiting ones held in registers across the contraction:
+/// every fill writes an arranged stage where its reads look.
 #[test]
 fn an_arranged_stage_is_filled_ahead_and_through_registers() {
     for chunks in [RowChunks::Swizzled, RowChunks::Padded] {
-        for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+        for depth in [2, 3] {
             for transposed in [false, true] {
                 check(Case {
                     chunks,
                     transposed,
-                    depth: 2,
-                    schedule,
+                    depth,
                     ..Case::DEFAULT
                 });
             }
@@ -521,12 +593,12 @@ fn the_fragment_api_reads_a_padded_stage() {
 fn an_arranged_stage_of_several_blocks_holds_the_product() {
     for chunks in [RowChunks::Swizzled, RowChunks::Padded] {
         for transposed in [false, true] {
-            for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+            for depth in [1, 2] {
                 check(Case {
                     chunks,
                     mn: 32,
                     transposed,
-                    schedule,
+                    depth,
                     ..Case::DEFAULT
                 });
             }
@@ -573,13 +645,12 @@ fn the_fragment_api_reads_a_padded_stage_of_several_blocks() {
 fn the_ldmatrix_transport_reads_every_arrangement() {
     for chunks in [RowChunks::InOrder, RowChunks::Swizzled, RowChunks::Padded] {
         for transposed in [false, true] {
-            for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
+            for depth in [2, 3] {
                 check(Case {
                     chunks,
                     transposed,
-                    depth: 2,
-                    schedule,
-                    leaf: Leaf::MmaLoadMatrix,
+                    depth,
+                    leaf: Leaf::Mma,
                     ..Case::DEFAULT
                 });
             }
@@ -591,17 +662,14 @@ fn the_ldmatrix_transport_reads_every_arrangement() {
 /// arrangement: the manual transport reads the same product.
 #[test]
 fn the_ldmatrix_transport_reads_a_col_major_lhs() {
-    for leaf in [Leaf::Mma, Leaf::MmaLoadMatrix] {
-        for chunks in [RowChunks::InOrder, RowChunks::Swizzled, RowChunks::Padded] {
-            for transposed in [false, true] {
-                check(Case {
-                    chunks,
-                    transposed,
-                    lhs_transposed: true,
-                    leaf,
-                    ..Case::DEFAULT
-                });
-            }
+    for chunks in [RowChunks::InOrder, RowChunks::Swizzled, RowChunks::Padded] {
+        for transposed in [false, true] {
+            check(Case {
+                chunks,
+                transposed,
+                lhs_transposed: true,
+                ..Case::DEFAULT
+            });
         }
     }
 }
@@ -616,21 +684,21 @@ fn the_ldmatrix_transport_reads_blocks_shallow_rows_and_narrow_lines() {
                 chunks,
                 mn: 32,
                 transposed,
-                leaf: Leaf::MmaLoadMatrix,
+                leaf: Leaf::Mma,
                 ..Case::DEFAULT
             });
             check(Case {
                 chunks,
                 stage_k: 16,
                 transposed,
-                leaf: Leaf::MmaLoadMatrix,
+                leaf: Leaf::Mma,
                 ..Case::DEFAULT
             });
             check(Case {
                 chunks,
                 v: 2,
                 transposed,
-                leaf: Leaf::MmaLoadMatrix,
+                leaf: Leaf::Mma,
                 ..Case::DEFAULT
             });
         }
@@ -646,7 +714,7 @@ fn the_ldmatrix_transport_reads_wide_lines_manually() {
             v: 16,
             stage_k: 64,
             transposed: true,
-            leaf: Leaf::MmaLoadMatrix,
+            leaf: Leaf::Mma,
             ..Case::DEFAULT
         });
     }
@@ -664,7 +732,7 @@ fn the_ldmatrix_transport_reads_a_stage_declared_after_another_allocation() {
                 v,
                 transposed,
                 staging: Staging::StageAfterSmallAllocation,
-                leaf: Leaf::MmaLoadMatrix,
+                leaf: Leaf::Mma,
                 ..Case::DEFAULT
             });
         }
@@ -679,7 +747,7 @@ fn the_ldmatrix_transport_reads_a_global_window_manually() {
         check(Case {
             transposed,
             staging: Staging::Global,
-            leaf: Leaf::MmaLoadMatrix,
+            leaf: Leaf::Mma,
             ..Case::DEFAULT
         });
     }
@@ -694,9 +762,40 @@ fn the_ldmatrix_transport_reads_bf16() {
                 chunks,
                 transposed,
                 input: ElemType::Float(cubecl::ir::FloatKind::BF16),
-                leaf: Leaf::MmaLoadMatrix,
+                leaf: Leaf::Mma,
                 ..Case::DEFAULT
             });
+        }
+    }
+}
+
+/// A row-major rhs, and an lhs stored `{k, m}` beside it, read by the fragment API, filled in
+/// slots and through registers alike, over boxes of one and three blocks a side, one or two
+/// blocks deep, from 8- and 4-wide lines. Where the target's fragment load reads a run laid across
+/// its memory's rows more slowly than a contiguous one, each stage lays its `k` innermost, filled
+/// by blocks of source lines along `k` transposed in registers, every unit's blocks read before
+/// it stores any where each takes as many and block by block where some take more; elsewhere
+/// each keeps its source's order.
+#[test]
+fn transposed_fill_lands_every_cell() {
+    for mn in [16, 48] {
+        for depth in [1, 2] {
+            for lhs_transposed in [false, true] {
+                for k_blocks in [1, 2] {
+                    for v in [8, 4] {
+                        check(Case {
+                            chunks: RowChunks::Padded,
+                            mn,
+                            k_blocks,
+                            v,
+                            lhs_transposed,
+                            depth,
+                            leaf: Leaf::Cmma,
+                            ..Case::DEFAULT
+                        });
+                    }
+                }
+            }
         }
     }
 }

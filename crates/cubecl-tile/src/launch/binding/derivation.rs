@@ -4,12 +4,11 @@
 use std::sync::{LazyLock, Mutex};
 
 use cubecl::prelude::CubeDim;
-use cubecl::zspace::Tiling;
 use hashbrown::{Equivalent, HashMap};
 
 use super::base::{ArgData, Derived};
 use crate::{
-    Axis, BoundaryPolicy, Delivery, Geometry, Packing, Partitioning, Projection, Refusal, Space,
+    BoundaryPolicy, Decline, Dimension, Geometry, Packing, Partitioning, Projection, Space,
 };
 
 /// Every input [`Arg::realize`](super::Arg) derives an operand's spec and settled geometry from:
@@ -22,17 +21,15 @@ use crate::{
 /// issues every launch. Keyed by its whole input, a kept derivation cannot answer a launch it was
 /// not derived for.
 #[derive(PartialEq, Eq, Hash)]
-pub(crate) struct Derivation {
+pub struct Derivation {
     geometry: Geometry,
-    axes: Vec<Axis>,
-    batches: Vec<Axis>,
+    dimensions: Vec<Dimension>,
+    batches: Vec<Dimension>,
     projection: Option<Projection>,
     width: usize,
     boundary: Option<BoundaryPolicy>,
     packing: Packing,
-    delivery: Delivery,
     in_stride_order: bool,
-    stored: Tiling,
     partitioning: Partitioning,
     space: Space,
     cube_dim: CubeDim,
@@ -41,17 +38,15 @@ pub(crate) struct Derivation {
 /// A [`Derivation`] borrowed from the operand being bound: what a lookup hashes and compares, so
 /// finding a kept derivation copies none of its input.
 #[derive(Hash)]
-pub(crate) struct DerivationView<'a> {
+pub struct DerivationView<'a> {
     geometry: &'a Geometry,
-    axes: &'a [Axis],
-    batches: &'a [Axis],
+    dimensions: &'a [Dimension],
+    batches: &'a [Dimension],
     projection: &'a Option<Projection>,
     width: usize,
     boundary: Option<BoundaryPolicy>,
     packing: Packing,
-    delivery: Delivery,
     in_stride_order: bool,
-    stored: Tiling,
     partitioning: &'a Partitioning,
     space: &'a Space,
     cube_dim: CubeDim,
@@ -63,28 +58,21 @@ const KEPT: usize = 4096;
 
 /// The derivations made so far, across every client: a derivation reads the device only through
 /// the packing, which its key holds as read.
-static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Refusal>>>> =
+static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decline>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl Derivation {
-    /// The derivation `data` asks for, its packing read as `packing` and its buffer stored as
-    /// `stored`.
-    pub(crate) fn view<'a>(
-        data: &'a ArgData<'a>,
-        packing: Packing,
-        stored: Tiling,
-    ) -> DerivationView<'a> {
+    /// The derivation `data` asks for, its packing read as `packing`.
+    pub fn view<'a>(data: &'a ArgData<'a>, packing: Packing) -> DerivationView<'a> {
         DerivationView {
             geometry: &data.geometry,
-            axes: data.axes,
+            dimensions: data.dimensions,
             batches: data.batches,
             projection: &data.projection,
-            width: data.width,
+            width: data.vector_value_count,
             boundary: data.boundary,
             packing,
-            delivery: data.delivery,
             in_stride_order: data.in_stride_order,
-            stored,
             partitioning: data.launch.partitioning(),
             space: data.launch.space(),
             cube_dim: data.launch.cube_dim(),
@@ -94,34 +82,40 @@ impl Derivation {
 
 impl DerivationView<'_> {
     /// What this derivation derived, made by `derive` the first time it is asked for.
-    pub(crate) fn derived(
+    pub fn derived(
         self,
-        derive: impl FnOnce() -> Result<Derived, Refusal>,
-    ) -> Result<Derived, Refusal> {
+        derive: impl FnOnce() -> Result<Derived, Decline>,
+    ) -> Result<Derived, Decline> {
         if let Some(kept) = KEPT_DERIVATIONS.lock().unwrap().get(&self) {
             return kept.clone();
         }
         let derived = derive();
+        self.keep(derived.clone());
+        derived
+    }
+}
+
+impl DerivationView<'_> {
+    /// Keep what this derivation `derived` for the next time it is asked for, the kept ones
+    /// cleared once they reach their bound.
+    fn keep(self, derived: Result<Derived, Decline>) {
         let mut kept = KEPT_DERIVATIONS.lock().unwrap();
         if kept.len() >= KEPT {
             kept.clear();
         }
-        kept.insert(self.owned(), derived.clone());
-        derived
+        kept.insert(self.owned(), derived);
     }
 
     fn owned(self) -> Derivation {
         Derivation {
             geometry: self.geometry.clone(),
-            axes: self.axes.to_vec(),
+            dimensions: self.dimensions.to_vec(),
             batches: self.batches.to_vec(),
             projection: self.projection.clone(),
             width: self.width,
             boundary: self.boundary,
             packing: self.packing,
-            delivery: self.delivery,
             in_stride_order: self.in_stride_order,
-            stored: self.stored,
             partitioning: self.partitioning.clone(),
             space: self.space.clone(),
             cube_dim: self.cube_dim,
@@ -132,15 +126,13 @@ impl DerivationView<'_> {
 impl Equivalent<Derivation> for DerivationView<'_> {
     fn equivalent(&self, kept: &Derivation) -> bool {
         *self.geometry == kept.geometry
-            && self.axes == kept.axes
+            && self.dimensions == kept.dimensions
             && self.batches == kept.batches
             && *self.projection == kept.projection
             && self.width == kept.width
             && self.boundary == kept.boundary
             && self.packing == kept.packing
-            && self.delivery == kept.delivery
             && self.in_stride_order == kept.in_stride_order
-            && self.stored == kept.stored
             && *self.partitioning == kept.partitioning
             && *self.space == kept.space
             && self.cube_dim == kept.cube_dim

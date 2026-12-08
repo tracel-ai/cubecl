@@ -9,7 +9,7 @@ use crate::*;
 
 /// What an accumulation starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum InitFrom {
+pub enum InitFrom {
     /// Combine with the cell's existing value.
     Cell,
     /// Start from the monoid's identity; the cell is never read.
@@ -18,7 +18,7 @@ pub(crate) enum InitFrom {
 
 /// Where the cell's own value enters the result: at most one site reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum CellRead {
+pub enum CellRead {
     /// This unit owns the cell whole, so the block starts from it.
     AtSeed,
     /// The units each hold a partial, so the elected writer combines the cell in once.
@@ -47,7 +47,7 @@ impl CellRead {
 /// The view a register block accumulates through: [`seed`](AccumulateView::seed) it, contract into
 /// it, [`commit`](AccumulateView::commit) it back.
 #[derive(CubeType)]
-pub(crate) struct AccumulateView<'a, E: Numeric, V: Size, C: Coordinates + 'a = Coords2d> {
+pub struct AccumulateView<'a, E: Numeric, V: Size, C: Coordinates + 'a = Coords2d> {
     values: MaskedMut<'a, Vector<E, V>, C>,
     #[cube(comptime)]
     units: UnitShare,
@@ -61,7 +61,7 @@ pub(crate) struct AccumulateView<'a, E: Numeric, V: Size, C: Coordinates + 'a = 
 
 #[cube]
 impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
-    pub(crate) fn new(
+    pub fn new(
         values: MaskedMut<'a, Vector<E, V>, C>,
         #[comptime] units: UnitShare,
         #[comptime] split_share: SplitShare,
@@ -69,7 +69,14 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
         #[comptime] monoid: Monoid,
         #[comptime] init_from: InitFrom,
     ) -> Self {
-        write.admits(split_share, monoid, "AccumulateView");
+        comptime!(
+            AccumulationDrain {
+                write,
+                split: split_share,
+                monoid
+            }
+            .assert_admitted("AccumulateView")
+        );
         AccumulateView::<'a, E, V, C> {
             values,
             units,
@@ -80,28 +87,28 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     }
 
     /// The underlying overhang-mask flag.
-    pub(crate) fn check(&self) -> comptime_type!(bool) {
-        comptime!(self.values.check)
+    pub fn check(&self) -> comptime_type!(bool) {
+        comptime!(self.values.check())
     }
 
     /// How these cells are shared across the plane's units. Past `Whole`,
     /// [`commit`](Self::commit) is a plane op and must not run under divergent control flow.
-    pub(crate) fn unit_share(&self) -> comptime_type!(UnitShare) {
+    pub fn unit_share(&self) -> comptime_type!(UnitShare) {
         comptime!(self.units)
     }
 
     /// The monoid these cells combine under.
-    pub(crate) fn monoid(&self) -> comptime_type!(Monoid) {
+    pub fn monoid(&self) -> comptime_type!(Monoid) {
         comptime!(self.monoid)
     }
 
     /// Whether a non-empty output block is wholly valid for unchecked seed/commit accesses.
-    pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
+    pub fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         self.values.block_in_bounds(pos, extent)
     }
 
     /// A block's starting value: the cell where this site reads it, else the monoid's identity.
-    pub(crate) fn seed(&self, pos: C) -> Vector<E, V> {
+    pub fn seed(&self, pos: C) -> Vector<E, V> {
         match comptime!(self.cell_read) {
             CellRead::AtSeed => self.values.read(pos),
             CellRead::AtCommit | CellRead::Never => {
@@ -111,35 +118,42 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     }
 
     /// Reduce a finished block across the plane; one unit writes the total.
-    pub(crate) fn commit(&mut self, pos: C, value: Vector<E, V>) {
+    pub fn commit(&mut self, pos: C, value: Vector<E, V>) {
         match comptime!(self.drain) {
-            Drain::PlaneReduce => {
-                let combined = self.units.reduce::<Vector<E, V>>(value, self.monoid);
-                self.commit_shared(pos, combined, UNIT_POS_X == 0);
-            }
-            Drain::GroupReduce { unit_bits } => {
-                let combined = self.units.reduce::<Vector<E, V>>(value, self.monoid);
-                let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
-                self.commit_shared(pos, combined, unit_in_group == 0);
-            }
+            Drain::PlaneReduce => self.commit_shared(
+                pos,
+                self.units.reduce::<Vector<E, V>>(value, self.monoid),
+                UNIT_POS_X == 0,
+            ),
+            Drain::GroupReduce { unit_bits } => self.commit_shared(
+                pos,
+                self.units.reduce::<Vector<E, V>>(value, self.monoid),
+                (UNIT_POS_X & comptime!(unit_bits as u32)) == 0,
+            ),
             // A combine from repeating units would land once per unit, so one makes it.
             Drain::UnitZero => self.commit_shared(pos, value, UNIT_POS_X == 0),
             Drain::EachUnit => self.values.write(pos, value),
         }
     }
+}
 
+#[cube]
+impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
     /// Commit a shared cell under the one unit elected to write it.
     fn commit_shared(&mut self, pos: C, combined: Vector<E, V>, leader: bool) {
         if leader {
             match comptime!(self.cell_read) {
-                CellRead::AtCommit => {
-                    let old = self.values.read(pos.clone());
-                    self.values
-                        .write(pos, self.monoid.combine::<Vector<E, V>>(old, combined));
-                }
+                CellRead::AtCommit => self.combine_into_cell(pos, combined),
                 CellRead::AtSeed | CellRead::Never => self.values.write(pos, combined),
             }
         }
+    }
+
+    /// `combined` combined into the cell at `pos`, read at commit.
+    fn combine_into_cell(&mut self, pos: C, combined: Vector<E, V>) {
+        let old = self.values.read(pos.clone());
+        self.values
+            .write(pos, self.monoid.combine::<Vector<E, V>>(old, combined));
     }
 }
 

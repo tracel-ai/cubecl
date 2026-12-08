@@ -13,12 +13,11 @@ use cubecl_tile::procedural::Recipe;
 use cubecl_tile::procedural::RecipeCoords;
 use cubecl_tile::procedural::RecipeExpand;
 use cubecl_tile::procedural::Sum;
-use cubecl_tile::procedural::affine_along;
-use cubecl_tile::procedural::sum_of;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
-const ROW: Axis = Axis(0);
-const COL: Axis = Axis(1);
+const ROW: Dimension = Dimension(0);
+const COL: Dimension = Dimension(1);
 const ROWS: usize = 4;
 const COLS: usize = 6;
 
@@ -29,16 +28,16 @@ const OFFSET: i32 = -3;
 const DIVISOR: u32 = 4;
 
 #[derive(CubeType, Clone)]
-struct AxisValue {
+struct DimensionValue {
     #[cube(comptime)]
-    axis: Axis,
+    dimension: Dimension,
     scale: f32,
 }
 
 #[cube]
-impl<T: Float> Recipe<T> for AxisValue {
+impl<T: Float> Recipe<T> for DimensionValue {
     fn evaluate(&self, coordinates: &RecipeCoords) -> T {
-        T::cast_from(coordinates.along(self.axis)) * T::cast_from(self.scale)
+        T::cast_from(coordinates.along(self.dimension)) * T::cast_from(self.scale)
     }
 }
 
@@ -47,11 +46,11 @@ impl<T: Float> Recipe<T> for AxisValue {
 #[cube]
 fn materialize(
     source: &Tile,
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: &Partitioning,
     #[comptime] level: Level,
 ) {
-    let output = output.tile(space);
+    let output = output.tile_mut(space);
     for region in source.over(&level) {
         let mut output_region = output.at(&region);
         output_region.copy_from(&source.at(&region));
@@ -69,27 +68,27 @@ fn runtime_scalar<E: Numeric>(value: E) -> E {
 /// the staging walk rather than evaluating at comptime.
 #[cube]
 fn along_col<E: Float>(#[comptime] offset: ComptimeFloat<f32>) -> AffineCoordinate<E> {
-    affine_along(
+    AffineCoordinate::along(
         COL,
         runtime_scalar::<E>(E::new(comptime!(f64::from(offset.get())))),
         runtime_scalar::<E>(E::new(1.0)),
     )
 }
 
-/// The sum recipe `row + col` evaluated where it is read: every region of the walk copies its window of
-/// the source straight into the output.
+/// The sum recipe `row + col` evaluated where it is read: every region of the walk copies its
+/// window of the source straight into the output.
 #[cube(launch)]
 fn sum_kernel_in_place<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
 ) {
     let source = Procedural::new::<E, Sum<AffineCoordinate<E>, AffineCoordinate<E>>>(
         comptime!(space.space().clone()),
-        sum_of(
-            affine_along(ROW, E::from_int(0), E::from_int(1)),
-            affine_along(COL, E::from_int(0), E::from_int(1)),
+        Sum::of(
+            AffineCoordinate::along(ROW, E::from_int(0), E::from_int(1)),
+            AffineCoordinate::along(COL, E::from_int(0), E::from_int(1)),
         ),
     )
     .tile::<E>();
@@ -100,23 +99,29 @@ fn sum_kernel_in_place<E: Float>(
 /// window cooperatively, and the output copies the stage. The grid must be the same either way.
 #[cube(launch)]
 fn sum_kernel_staged<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
 ) {
     let source = Procedural::new::<E, Sum<AffineCoordinate<E>, AffineCoordinate<E>>>(
         comptime!(space.space().clone()),
-        sum_of(
-            affine_along(ROW, E::from_int(0), E::from_int(1)),
-            affine_along(COL, E::from_int(0), E::from_int(1)),
+        Sum::of(
+            AffineCoordinate::along(ROW, E::from_int(0), E::from_int(1)),
+            AffineCoordinate::along(COL, E::from_int(0), E::from_int(1)),
         ),
     )
     .tile::<E>();
-    let output = output.tile(&space);
+    let output = output.tile_mut(&space);
     let walk = source.over(&level);
-    let mut stages = Stages::smem_single(&walk, &source, StageStorage::Strided, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_single(
+        &walk,
+        &source,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut output_region = output.at(region);
         slot.consume(|staged| {
             output_region.copy_from(staged);
@@ -124,8 +129,8 @@ fn sum_kernel_staged<E: Float>(
     });
 }
 
-/// The recipe under test: `row - frac((col * scale + offset) / divisor)`, a two-axis expression
-/// built by composition, which is the shape a resampling weight takes.
+/// The recipe under test: `row - frac((col * scale + offset) / divisor)`, a two-dimension
+/// expression built by composition, which is the shape a resampling weight takes.
 #[cube]
 fn affine_plus_phase<E: Float>(
     #[comptime] space: Space,
@@ -135,11 +140,11 @@ fn affine_plus_phase<E: Float>(
 ) -> Tile {
     Procedural::new::<E, Sum<AffineCoordinate<E>, Phase<E>>>(
         space,
-        sum_of(
-            affine_along(ROW, E::from_int(0), runtime_scalar::<E>(E::new(1.0))),
+        Sum::of(
+            AffineCoordinate::along(ROW, E::from_int(0), runtime_scalar::<E>(E::new(1.0))),
             Phase::<E> {
                 coefficient: runtime_scalar::<E>(E::new(-1.0)),
-                axis: COL,
+                dimension: COL,
                 numerator_scale: scale,
                 numerator_offset: offset,
                 divisor,
@@ -149,18 +154,18 @@ fn affine_plus_phase<E: Float>(
     .tile::<E>()
 }
 
-/// `launch_ratio` decides whether the fraction is spelled in constants, which evaluate at expand time,
-/// or in values the kernel only receives at launch. Both go through the same `Phase`, and the grid
-/// must come out the same.
+/// `launch_ratio` decides whether the fraction is spelled in constants, which evaluate at expand
+/// time, or in values the kernel only receives at launch. Both go through the same `Phase`, and the
+/// grid must come out the same.
 #[cube(launch)]
 fn phase_kernel<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] launch_ratio: bool,
     #[define(E)] _dtype: ElemType,
 ) {
-    let source = if comptime!(launch_ratio) {
+    let source = if launch_ratio {
         affine_plus_phase::<E>(
             comptime!(space.space().clone()),
             SCALE.runtime(),
@@ -175,15 +180,15 @@ fn phase_kernel<E: Float>(
 
 #[cube(launch)]
 fn rebase_kernel<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
 ) {
-    let source = Procedural::new::<E, AxisValue>(
+    let source = Procedural::new::<E, DimensionValue>(
         comptime!(space.space().clone()),
-        AxisValue {
-            axis: ROW,
+        DimensionValue {
+            dimension: ROW,
             scale: 2.0,
         },
     )
@@ -193,7 +198,7 @@ fn rebase_kernel<E: Float>(
 
 #[cube(launch)]
 fn constant_kernel<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
@@ -210,7 +215,7 @@ fn constant_kernel<E: Float>(
 
 #[cube(launch)]
 fn affine_kernel<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] offset: ComptimeFloat<f32>,
@@ -228,7 +233,7 @@ fn affine_kernel<E: Float>(
 /// nothing about a procedural source requires floats.
 #[cube(launch)]
 fn integer_kernel<E: Int>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
@@ -246,7 +251,7 @@ fn integer_kernel<E: Int>(
 /// A direct procedural read must use the masked view path on trailing partial tiles.
 #[cube(launch)]
 fn direct_copy_kernel<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
@@ -257,14 +262,14 @@ fn direct_copy_kernel<E: Float>(
         },
     )
     .tile::<E>();
-    let mut output = output.tile(&space);
+    let mut output = output.tile_mut(&space);
     output.copy_from(&source);
 }
 
 /// Descend once before a direct read: the procedural bound remains in the parent coordinates.
 #[cube(launch)]
 fn divided_direct_copy_kernel<E: Float>(
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
@@ -279,12 +284,12 @@ fn divided_direct_copy_kernel<E: Float>(
     let region = Region::trailing(
         comptime!(0usize),
         comptime!(space.space().clone()),
-        comptime!(level.clone()),
+        level.clone(),
         0usize,
         0usize,
     );
     let source = source.at(&region);
-    let output = output.tile(&space);
+    let output = output.tile_mut(&space);
     let mut output = output.at(&region);
     output.copy_from(&source);
 }
@@ -294,19 +299,19 @@ fn divided_direct_copy_kernel<E: Float>(
 #[cube(launch)]
 fn memory_values_kernel<E: Float>(
     values: &TileTensor<'_>,
-    output: &TileTensor<'_>,
+    output: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
 ) {
     let values = values.tile(&space);
-    let output = output.tile(&space);
+    let output = output.tile_mut(&space);
     for region in output.over(&level) {
-        let source = Procedural::new::<E, Sum<AxisValue, MemoryValues>>(
+        let source = Procedural::new::<E, Sum<DimensionValue, MemoryValues>>(
             comptime!(space.space().clone()),
-            sum_of(
-                AxisValue {
-                    axis: ROW,
+            Sum::of(
+                DimensionValue {
+                    dimension: ROW,
                     scale: 1.0,
                 },
                 values.at(&region).values(),
@@ -433,8 +438,8 @@ fn selecting_a_region_rebases_the_recipe_origin() {
     assert_grid(&h.read(output), |row, _| 2.0 * row as f32);
 }
 
-/// Walk the affine-plus-phase recipe with the fraction constant or passed at launch; the grid is the
-/// same either way.
+/// Walk the affine-plus-phase recipe with the fraction constant or passed at launch; the grid is
+/// the same either way.
 fn check_phase(launch_ratio: bool) {
     let h = Harness::new();
     let output = h.output();
@@ -455,7 +460,7 @@ fn check_phase(launch_ratio: bool) {
 }
 
 #[test]
-fn a_sum_of_an_affine_term_and_a_phase_reads_both_axes() {
+fn a_sum_of_an_affine_term_and_a_phase_reads_both_dimensions() {
     check_phase(false);
 }
 
@@ -624,10 +629,10 @@ fn memory_values_read_each_cell() {
     });
 }
 
-/// A memory tile that leaves out an axis broadcasts over it: values over the columns alone serve
-/// every row.
+/// A memory tile that leaves out a dimension broadcasts over it: values over the columns alone
+/// serve every row.
 #[test]
-fn memory_values_broadcast_over_an_axis_they_leave_out() {
+fn memory_values_broadcast_over_a_dimension_they_leave_out() {
     let h = Harness::new();
     let held: Vec<f32> = (0..COLS).map(|col| (col * 5 % 4) as f32).collect();
     let values = TestInput::builder(h.client.clone(), shape![COLS])

@@ -23,7 +23,9 @@ use cubecl::std::tensor::{
 };
 use cubecl::{prelude::*, unexpanded, zspace::shape};
 use cubecl_tile::kind::{GlobalOperand, Write};
-use cubecl_tile::launch::{Buffered, Destination, DestinationLaunch, Unbound};
+use cubecl_tile::launch::{
+    Buffered, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand, Unbound,
+};
 use cubecl_tile::layout::RuntimeGeometry;
 use cubecl_tile::*;
 
@@ -51,12 +53,13 @@ struct DoubledArg<'a, E: Numeric> {
 #[cube]
 impl Destination for Doubled {
     type Arg<E: Numeric> = DoubledArg<'static, E>;
+    type Served<E: Numeric> = Tile;
 
-    fn tile<E: Numeric, V: Size>(arg: &Self::Arg<E>, partitioning: &Partitioning) -> Tile {
+    fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
         let mut geometry = RuntimeGeometry::new();
         #[unroll]
-        for axis in 0..comptime!(arg.rank) {
-            geometry.push(*arg.shape.index(axis), *arg.strides.index(axis));
+        for dimension in 0..comptime!(arg.rank) {
+            geometry.push(*arg.shape.index(dimension), *arg.strides.index(dimension));
         }
         let sink = doubling_sink::<E, V>(arg.values);
         // Read at expansion, not as a Rust constant: a launch-time `Size` has no `value()` until
@@ -72,8 +75,6 @@ impl Destination for Doubled {
         )
         .tile::<E>(comptime!(partitioning.levels().to_vec()))
     }
-
-    fn finish<E: Numeric>(_arg: &Self::Arg<E>) {}
 }
 
 /// What [`Doubled`] launches from: the tensor the values land in, and what the launcher derived
@@ -163,8 +164,8 @@ fn store_doubled<E: Numeric, N: Size>(values: &mut Tensor<E>, index: usize, valu
 // A store, generic over its destination
 // ===========================================================================
 
-const ROW: Axis = Axis(0);
-const COL: Axis = Axis(1);
+const ROW: Dimension = Dimension(0);
+const COL: Dimension = Dimension(1);
 const ROWS: usize = 4;
 const COLS: usize = 6;
 /// Two values a line, so the sink is handed lines rather than scalars.
@@ -177,14 +178,15 @@ const WIDTH: usize = 2;
 #[cube(launch)]
 fn store<E: Float, V: Size, O: Destination>(
     input: &TileTensor<'_>,
-    out: &O::Arg<E>,
+    out: &mut O::Arg<E>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
     let src = input.tile(&space);
-    let mut dst = O::tile::<E, V>(out, &space);
+    let dest = O::serve::<E, V>(out, &space);
+    let mut dst = dest.tile();
     dst.copy_from(&src);
-    O::finish::<E>(out);
+    dest.finish();
 }
 
 /// Cut so the store is not one contiguous run.
@@ -212,7 +214,7 @@ fn run_store(sink: bool) -> HostData {
         .generate_without_host_data();
     let src = launcher
         .arg(input.binding(), dtype)
-        .axes(&[ROW, COL])
+        .dimensions(&[ROW, COL])
         .vectorize(WIDTH)
         .build()
         .unwrap();
@@ -220,12 +222,12 @@ fn run_store(sink: bool) -> HostData {
         .dtype(dtype)
         .zeros()
         .generate_without_host_data();
-    let (count, dim) = (launcher.cube_count(), launcher.cube_dim());
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
     match sink {
         true => {
             let derived = launcher
                 .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
-                .axes(&[ROW, COL])
+                .dimensions(&[ROW, COL])
                 .vectorize(WIDTH)
                 .build_spec()
                 .unwrap();
@@ -236,7 +238,7 @@ fn run_store(sink: bool) -> HostData {
             store::launch::<Doubled>(
                 &client,
                 count,
-                dim,
+                axis,
                 WIDTH,
                 src.arg(),
                 Doubled::arg(operand),
@@ -247,14 +249,14 @@ fn run_store(sink: bool) -> HostData {
         false => {
             let bound = launcher
                 .arg(output.clone().binding(), dtype)
-                .axes(&[ROW, COL])
+                .dimensions(&[ROW, COL])
                 .vectorize(WIDTH)
                 .build()
                 .unwrap();
             store::launch::<Buffered>(
                 &client,
                 count,
-                dim,
+                axis,
                 WIDTH,
                 src.arg(),
                 Buffered::arg((bound, Write::Replace)),
@@ -293,10 +295,10 @@ fn one_kernel_stores_into_a_buffer_or_a_caller_sink() {
 // A contraction draining into the sink
 // ===========================================================================
 
-const M: Axis = Axis(2);
-const N: Axis = Axis(3);
-const K: Axis = Axis(4);
-const BLOCK: RegisterBlock = RegisterBlock::new(16);
+const M: Dimension = Dimension(2);
+const N: Dimension = Dimension(3);
+const K: Dimension = Dimension(4);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The promoted matmul over any destination: `K` sums in registers and the drain is the only
 /// touch of the output, which is the shape of a kernel a fused epilogue is handed to.
@@ -304,7 +306,7 @@ const BLOCK: RegisterBlock = RegisterBlock::new(16);
 fn contract<E: Numeric, EA: Numeric, O: Destination>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    out: &O::Arg<E>,
+    out: &mut O::Arg<E>,
     space: Partitioning,
     #[comptime] level: Level,
     #[define(E)] _dtype: ElemType,
@@ -312,19 +314,15 @@ fn contract<E: Numeric, EA: Numeric, O: Destination>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = O::tile::<E, Const<1>>(out, &space);
-    let acc = c.accumulator::<EA>(
-        &a,
-        &b,
-        comptime!(Instruction::Registers { config: BLOCK }),
-        Semiring::SUM_PROD,
-    );
+    let dest = O::serve::<E, Const<1>>(out, &space);
+    let c = dest.tile();
+    let acc = c.register_accumulator::<EA>(&a, &b, comptime!(BLOCK), Semiring::SumProd);
     for region in space.over(&level).unrolled() {
         let mut acc_region = acc.at(&region);
         acc_region.mma(&a.at(&region), &b.at(&region));
     }
     acc.drained_into(&c);
-    O::finish::<E>(out);
+    dest.finish();
 }
 
 fn run_contract(sink: bool) -> HostData {
@@ -352,13 +350,13 @@ fn run_contract(sink: bool) -> HostData {
         .untiled()
         .uniform(4242, 10., 100.);
 
-    let (count, dim) = (launcher.cube_count(), launcher.cube_dim());
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
     let level = launcher.partitioning().level(0);
     match sink {
         true => {
             let derived = launcher
                 .unbound(&Geometry::new(&[(m, n), (n, 1)]))
-                .axes(&[M, N])
+                .dimensions(&[M, N])
                 .build_spec()
                 .unwrap();
             let operand = DoubledOperand {
@@ -368,7 +366,7 @@ fn run_contract(sink: bool) -> HostData {
             contract::launch::<Doubled>(
                 &client,
                 count,
-                dim,
+                axis,
                 a.arg(&launcher, 1),
                 b.arg(&launcher, 1),
                 Doubled::arg(operand),
@@ -381,13 +379,13 @@ fn run_contract(sink: bool) -> HostData {
         false => {
             let bound = launcher
                 .arg(c.handle().binding(), dtype)
-                .axes(&[M, N])
+                .dimensions(&[M, N])
                 .build()
                 .unwrap();
             contract::launch::<Buffered>(
                 &client,
                 count,
-                dim,
+                axis,
                 a.arg(&launcher, 1),
                 b.arg(&launcher, 1),
                 Buffered::arg((bound, Write::Replace)),
@@ -447,14 +445,45 @@ struct TotaledArg<'a, E: Numeric> {
 #[cube]
 impl Destination for Totaled {
     type Arg<E: Numeric> = TotaledArg<'static, E>;
+    type Served<E: Numeric> = TotaledServed<E>;
 
-    fn tile<E: Numeric, V: Size>(arg: &Self::Arg<E>, partitioning: &Partitioning) -> Tile {
-        Doubled::tile::<E, V>(&arg.doubled, partitioning)
+    fn serve<E: Numeric, V: Size>(
+        arg: &mut Self::Arg<E>,
+        partitioning: &Partitioning,
+    ) -> TotaledServed<E> {
+        TotaledServed::<E> {
+            tile: Doubled::serve::<E, V>(&mut arg.doubled, partitioning),
+            values: arg.doubled.values,
+            arrivals: arg.arrivals,
+            total: arg.total,
+        }
+    }
+}
+
+/// [`Totaled`] as served to the kernel: the doubling tile, and the argument `finish` reads.
+#[derive(CubeType)]
+struct TotaledServed<E: Numeric> {
+    tile: Tile,
+    values: &'static Tensor<E>,
+    arrivals: &'static [Atomic<u32>],
+    total: &'static [Atomic<u32>],
+}
+
+#[cube]
+impl<E: Numeric> ServedDestination for TotaledServed<E> {
+    type Opened = Tile;
+
+    fn tile(&self) -> Tile {
+        self.tile.clone()
     }
 
-    fn finish<E: Numeric>(arg: &Self::Arg<E>) {
+    fn open(&self, _owner: &Region, _sum: &Tile) -> Tile {
+        self.tile.clone()
+    }
+
+    fn finish(&self) {
         sync_storage();
-        let before = arg.arrivals[0].fetch_add(1);
+        let before = self.arrivals[0].fetch_add(1);
         let mut last = Shared::<[u32]>::new_slice(1usize);
         if UNIT_POS == 0 {
             last[0] = 0;
@@ -469,10 +498,10 @@ impl Destination for Totaled {
             sync_storage();
             if UNIT_POS == 0 {
                 let mut sum = E::from_int(0);
-                for i in 0..arg.doubled.values.len() {
-                    sum += arg.doubled.values[i];
+                for i in 0..self.values.len() {
+                    sum += self.values[i];
                 }
-                arg.total[0].store(u32::cast_from(sum));
+                self.total[0].store(u32::cast_from(sum));
             }
         }
     }
@@ -511,15 +540,15 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
     let CubeCount::Static(x, y, z) = launcher.cube_count() else {
         panic!("a static space spawns a static grid");
     };
-    let dim = launcher.cube_dim();
-    let units = (x + extra) * y * z * dim.num_elems();
+    let axis = launcher.cube_dim();
+    let units = (x + extra) * y * z * axis.num_elems();
     let input = TestInput::builder(client.clone(), shape![ROWS, COLS])
         .dtype(dtype)
         .arange()
         .generate_without_host_data();
     let src = launcher
         .arg(input.binding(), dtype)
-        .axes(&[ROW, COL])
+        .dimensions(&[ROW, COL])
         .vectorize(WIDTH)
         .build()
         .unwrap();
@@ -529,7 +558,7 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
         .generate_without_host_data();
     let derived = launcher
         .unbound(&Geometry::new(&[(ROWS, COLS), (COLS, 1)]))
-        .axes(&[ROW, COL])
+        .dimensions(&[ROW, COL])
         .vectorize(WIDTH)
         .build_spec()
         .unwrap();
@@ -546,7 +575,7 @@ fn run_totaled(extra: u32) -> Option<(HostData, u32, u32, u32)> {
     store::launch::<Totaled>(
         &client,
         CubeCount::Static(x + extra, y, z),
-        dim,
+        axis,
         WIDTH,
         src.arg(),
         out,

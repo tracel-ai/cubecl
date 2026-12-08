@@ -7,6 +7,7 @@
 //! place themselves at.
 #![allow(non_snake_case)]
 
+use super::quant::column_reads::offset;
 use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{
@@ -14,17 +15,22 @@ use cubecl::{
     zspace::Shape,
 };
 use cubecl_tile::kind::Boundary;
-use cubecl_tile::launch::Refusal;
+use cubecl_tile::kind::Write;
+use cubecl_tile::launch::{
+    Buffered, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand,
+};
+use cubecl_tile::layout::StorageLevels;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 /// Row: a token, or a token's slot.
-const M: Axis = Axis(0);
+const M: Dimension = Dimension(0);
 /// Output feature.
-const N: Axis = Axis(1);
+const N: Dimension = Dimension(1);
 /// Contracted feature.
-const K: Axis = Axis(2);
+const K: Dimension = Dimension(2);
 /// Which expert. Three of them, and the space says so; no level cuts it.
-const EXPERT: Axis = Axis(3);
+const EXPERT: Dimension = Dimension(3);
 
 const ROWS: usize = 4;
 const FEATURES: usize = 4;
@@ -34,7 +40,7 @@ const EXPERTS: usize = 3;
 /// cannot land on the right answer.
 const ROUTES: [u32; ROWS] = [2, 0, 2, 1];
 
-const REGISTER_BLOCK: RegisterBlock = RegisterBlock::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The steps of `K` a walking kernel takes: two of them over the features.
 const K_STEP: usize = 2;
@@ -85,8 +91,8 @@ fn assert_cells(got: &HostData, want: &[Vec<f32>], what: &str) {
     }
 }
 
-/// A `u32` table of `entries` over `keys`, one dim each, shaped `shape`.
-fn table(client: &Client, entries: &[u32], shape: Shape, keys: &[Axis]) -> TileTensorLaunch {
+/// A `u32` table of `entries` over `keys`, one axis each, shaped `shape`.
+fn table(client: &Client, entries: &[u32], shape: Shape, keys: &[Dimension]) -> TileTensorLaunch {
     let handle = TestInput::builder(client.clone(), shape)
         .dtype(u32::elem_type_native())
         .custom(entries.iter().map(|&e| e as f32).collect())
@@ -124,42 +130,44 @@ fn f32_arg(handle: TensorHandle, spec: TileSpec) -> TileTensorLaunch {
 fn indexed_matmul_kernel(
     x: &TileTensor<'_>,
     w: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] rows: Level,
 ) {
     let x = x.tile(&space);
     let w = w.tile(&space);
-    let out = out.tile(&space);
+    let out = out.tile_mut(&space);
 
     for tile in space.over(&rows) {
         let mut o = out
             .at(&tile)
-            .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         o.mm(&x.at(&tile), &w.at(&tile));
     }
 }
 
 /// [`indexed_matmul_kernel`] with the weights staged in shared memory over the walk of rows: the
-/// weights span no axis that walk steps, so only their table tells the plan to refill the stage.
+/// weights span no dimension that walk steps, so only their table tells the plan to refill the
+/// stage.
 #[cube(launch)]
 fn indexed_staged_matmul_kernel(
     x: &TileTensor<'_>,
     w: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] rows: Level,
 ) {
     let x = x.tile(&space);
     let w = w.tile(&space);
-    let out = out.tile(&space);
+    let out = out.tile_mut(&space);
 
     let tiles = space.over(&rows);
-    let mut stages = Stages::smem_single(&tiles, &w, StageStorage::Strided, 1usize, None);
-    stages.pipelined(tiles, |slot, tile| {
+    let mut stages =
+        Stages::smem_single(&tiles, &w, StageStorage::STRIDED, Pipelining::SINGLE, None);
+    stages.walk(tiles, |slot, tile| {
         let mut o = out
             .at(tile)
-            .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|w_s| {
             o.mm(&x.at(tile), w_s);
         });
@@ -173,25 +181,19 @@ fn indexed_staged_matmul_kernel(
 fn indexed_walking_matmul_kernel<E: Numeric>(
     x: &TileTensor<'_>,
     w: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] rows: Level,
     #[define(E)] _dtype: ElemType,
 ) {
     let x = x.tile(&space);
     let w = w.tile(&space);
-    let out = out.tile(&space);
+    let out = out.tile_mut(&space);
 
     for tile in space.over(&rows) {
         let (o, x_t, w_t) = (out.at(&tile), x.at(&tile), w.at(&tile));
-        let mut sum = o.accumulator::<E>(
-            &x_t,
-            &w_t,
-            comptime!(Instruction::Registers {
-                config: REGISTER_BLOCK
-            }),
-            Semiring::SUM_PROD,
-        );
+        let mut sum =
+            o.register_accumulator::<E>(&x_t, &w_t, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
         sum.zero();
         for k_step in tile.walk_within(&w_t) {
             sum.mma(&x_t.at(&k_step), &w_t.at(&k_step));
@@ -209,9 +211,99 @@ enum Reading {
     Walking,
 }
 
-/// The rows in tiles of `tile`, the weights `[EXPERT, K, N]` keyed by the row tile: `entries`
-/// holds one expert per tile.
-fn run(entries: &[u32], tile: usize, weights_spec: TileSpec, reading: Reading) -> HostData {
+/// How each slab of the weights `[EXPERT, K, N]` lies, the slabs one after another.
+#[derive(Clone, Copy, Debug)]
+enum SlabLayout {
+    /// Each slab's `K × N` in plain rows.
+    Rows,
+    /// Each slab's `K × N` stored in tiles of `k × n`.
+    Tiles { k: usize, n: usize },
+}
+
+/// What an entry past the last slab reads.
+#[derive(Clone, Copy, Debug)]
+enum PastTheStack {
+    /// The last slab, as a routed walk clamps: the table is device data, and a read past the
+    /// weights would land outside their buffer.
+    Clamped,
+    /// Zeros: the operand checks its expert axis.
+    Zero,
+}
+
+impl SlabLayout {
+    /// The weights on `client`, laid as this says, and the spec they are read under, reading
+    /// `past` the last slab as it says.
+    fn weights(self, client: &Client, past: PastTheStack) -> (TensorHandle, TileSpec) {
+        let f32_ty = f32::elem_type_native();
+        let w = weights();
+        let (handle, spec) = match self {
+            SlabLayout::Rows => {
+                let (handle, _) =
+                    TestInput::builder(client.clone(), Shape::new([EXPERTS, FEATURES, FEATURES]))
+                        .dtype(f32_ty)
+                        .custom(w)
+                        .generate_with_f32_host_data();
+                (handle, TileSpec::direct(&[EXPERT, K, N]))
+            }
+            SlabLayout::Tiles {
+                k: tile_k,
+                n: tile_n,
+            } => {
+                let axes = [K, N];
+                let storage = StorageLevels::new(&[(N, tile_n)])
+                    .tile(&[(K, tile_k)])
+                    .grid(&[N, K]);
+                let geometry = storage
+                    .physical(&[(K, FEATURES), (N, FEATURES)])
+                    .expect("the tiles should close a slab");
+                let labels = geometry
+                    .labels(&axes)
+                    .expect("the tiles should name both axes");
+                let slab = FEATURES * FEATURES;
+                let mut stored = vec![0f32; EXPERTS * slab];
+                for e in 0..EXPERTS {
+                    for k in 0..FEATURES {
+                        for n in 0..FEATURES {
+                            let at = offset(&geometry, &labels, &axes, &[k, n]);
+                            stored[e * slab + at] = w[e * slab + k * FEATURES + n];
+                        }
+                    }
+                }
+                let lead = |first: usize, rest: &[usize]| [&[first][..], rest].concat();
+                let handle = TensorHandle::new(
+                    client.create(Bytes::from_elems(stored)),
+                    lead(EXPERTS, geometry.shape()),
+                    lead(slab, geometry.strides()),
+                    f32_ty,
+                );
+                let pieces = [
+                    &[(EXPERT, 0)][..],
+                    &geometry
+                        .pieces(&axes)
+                        .expect("the tiles should name both axes"),
+                ]
+                .concat();
+                let spec = TileSpec::new(Projection::tiled(&[EXPERT, K, N], &pieces))
+                    .stored(storage.tiles());
+                (handle, spec)
+            }
+        };
+        match past {
+            PastTheStack::Clamped => (handle, spec),
+            PastTheStack::Zero => (handle, spec.boundaries(&[Some(Boundary::Zero), None, None])),
+        }
+    }
+}
+
+/// The rows in tiles of `tile`, the weights `[EXPERT, K, N]` laid as `layout` says and keyed by
+/// the row tile: `entries` holds one expert per tile, an entry past the last read as `past` says.
+fn run(
+    entries: &[u32],
+    tile: usize,
+    layout: SlabLayout,
+    past: PastTheStack,
+    reading: Reading,
+) -> HostData {
     let client = cubecl::test_device().client();
     let launcher = implied(
         &client,
@@ -234,10 +326,7 @@ fn run(entries: &[u32], tile: usize, weights_spec: TileSpec, reading: Reading) -
         .dtype(f32_ty)
         .custom(activations())
         .generate_with_f32_host_data();
-    let (w, _) = TestInput::builder(client.clone(), Shape::new([EXPERTS, FEATURES, FEATURES]))
-        .dtype(f32_ty)
-        .custom(weights())
-        .generate_with_f32_host_data();
+    let (w, weights_spec) = layout.weights(&client, past);
     let routes = table(&client, entries, Shape::new([entries.len()]), &[M]);
     let out = unwritten_output(&client);
 
@@ -246,13 +335,13 @@ fn run(entries: &[u32], tile: usize, weights_spec: TileSpec, reading: Reading) -
         .indexed(routes, Indexing::Coordinate(EXPERT))
         .unwrap();
     let o = f32_arg(out.clone(), TileSpec::direct(&[M, N]));
-    let (count, dim) = (launcher.cube_count(), launcher.cube_dim());
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
     let level = launcher.partitioning().level(0);
     match reading {
         Reading::InPlace => indexed_matmul_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             x,
             w,
             o,
@@ -262,7 +351,7 @@ fn run(entries: &[u32], tile: usize, weights_spec: TileSpec, reading: Reading) -
         Reading::Staged => indexed_staged_matmul_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             x,
             w,
             o,
@@ -272,7 +361,7 @@ fn run(entries: &[u32], tile: usize, weights_spec: TileSpec, reading: Reading) -
         Reading::Walking => indexed_walking_matmul_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             x,
             w,
             o,
@@ -285,16 +374,18 @@ fn run(entries: &[u32], tile: usize, weights_spec: TileSpec, reading: Reading) -
     HostData::from_tensor_handle(&client, out, HostDataType::F32)
 }
 
-fn weights_spec() -> TileSpec {
-    TileSpec::direct(&[EXPERT, K, N])
-}
-
 /// One entry a row: each row's expert. Two tables over the same weights, so the answer follows
 /// the table; an index that did nothing would read the first slab under both.
 #[test]
 fn a_routed_operand_contracts_each_row_against_the_expert_its_table_names() {
     for routes in [ROUTES, [1, 1, 0, 2]] {
-        let got = run(&routes, 1, weights_spec(), Reading::InPlace);
+        let got = run(
+            &routes,
+            1,
+            SlabLayout::Rows,
+            PastTheStack::Clamped,
+            Reading::InPlace,
+        );
         let want = expected(|m| routes[m] as usize, &weights());
         assert_cells(&got, &want, "routed");
     }
@@ -304,17 +395,28 @@ fn a_routed_operand_contracts_each_row_against_the_expert_its_table_names() {
 /// data, and a read past the weights would land outside their buffer.
 #[test]
 fn a_route_past_the_last_expert_clamps_to_it() {
-    let got = run(&[99, 0, 2, 1], 1, weights_spec(), Reading::InPlace);
+    let got = run(
+        &[99, 0, 2, 1],
+        1,
+        SlabLayout::Rows,
+        PastTheStack::Clamped,
+        Reading::InPlace,
+    );
     let want = expected(|m| [EXPERTS - 1, 0, 2, 1][m], &weights());
     assert_cells(&got, &want, "clamped");
 }
 
-/// Weights that check their expert axis read zero past it instead: the row a padded route names
-/// drains the identity, with no branch in the kernel.
+/// Weights that check their expert dimension read zero past it instead: the row a padded route
+/// names drains the identity, with no branch in the kernel.
 #[test]
 fn a_route_past_the_last_expert_reads_zero_where_the_operand_checks_it() {
-    let checked = weights_spec().boundaries(&[Some(Boundary::Zero), None, None]);
-    let got = run(&[99, 0, 2, 1], 1, checked, Reading::InPlace);
+    let got = run(
+        &[99, 0, 2, 1],
+        1,
+        SlabLayout::Rows,
+        PastTheStack::Zero,
+        Reading::InPlace,
+    );
     let want = expected(|m| [99, 0, 2, 1][m], &weights());
     assert_cells(&got, &want, "checked");
 }
@@ -324,7 +426,13 @@ fn a_route_past_the_last_expert_reads_zero_where_the_operand_checks_it() {
 #[test]
 fn a_row_whose_route_names_no_expert_holds_nothing_to_walk() {
     let routes = [99, 0, 2, 1];
-    let got = run(&routes, 1, weights_spec(), Reading::Walking);
+    let got = run(
+        &routes,
+        1,
+        SlabLayout::Rows,
+        PastTheStack::Clamped,
+        Reading::Walking,
+    );
     let want = expected(|m| routes[m] as usize, &weights());
     assert_cells(&got, &want, "routed, walked");
 }
@@ -334,7 +442,13 @@ fn a_row_whose_route_names_no_expert_holds_nothing_to_walk() {
 #[test]
 fn a_tile_whose_group_names_no_slab_holds_nothing_to_walk() {
     let groups = [99u32, 2];
-    let got = run(&groups, 2, weights_spec(), Reading::Walking);
+    let got = run(
+        &groups,
+        2,
+        SlabLayout::Rows,
+        PastTheStack::Clamped,
+        Reading::Walking,
+    );
     let want = expected(|m| groups[m / 2] as usize, &weights());
     assert_cells(&got, &want, "grouped, walked");
 }
@@ -345,7 +459,13 @@ fn a_tile_whose_group_names_no_slab_holds_nothing_to_walk() {
 #[test]
 fn a_grouped_operand_contracts_each_tile_of_rows_against_its_group() {
     let groups = [2u32, 0];
-    let got = run(&groups, 2, weights_spec(), Reading::InPlace);
+    let got = run(
+        &groups,
+        2,
+        SlabLayout::Rows,
+        PastTheStack::Clamped,
+        Reading::InPlace,
+    );
     let want = expected(|m| groups[m / 2] as usize, &weights());
     assert_cells(&got, &want, "grouped");
 }
@@ -355,9 +475,48 @@ fn a_grouped_operand_contracts_each_tile_of_rows_against_its_group() {
 #[test]
 fn a_grouped_operand_stages_the_slab_of_each_tile() {
     let groups = [1u32, 2];
-    let got = run(&groups, 2, weights_spec(), Reading::Staged);
+    let got = run(
+        &groups,
+        2,
+        SlabLayout::Rows,
+        PastTheStack::Clamped,
+        Reading::Staged,
+    );
     let want = expected(|m| groups[m / 2] as usize, &weights());
     assert_cells(&got, &want, "grouped, staged");
+}
+
+/// Each slab's `K × N` stored in tiles, the slabs one after another: the table moves the window
+/// along the expert, a dim the storage tiling leaves whole, by its stride, read in place, staged,
+/// or walked a step of `K` at a time. Routed rows and grouped tiles alike.
+#[test]
+fn a_routed_operand_stored_in_tiles_reads_the_expert_its_table_names() {
+    let tiles = SlabLayout::Tiles { k: 2, n: 2 };
+    for reading in [Reading::InPlace, Reading::Staged, Reading::Walking] {
+        let got = run(&ROUTES, 1, tiles, PastTheStack::Clamped, reading);
+        let want = expected(|m| ROUTES[m] as usize, &weights());
+        assert_cells(&got, &want, "routed, in tiles");
+        let groups = [2u32, 0];
+        let got = run(&groups, 2, tiles, PastTheStack::Clamped, reading);
+        let want = expected(|m| groups[m / 2] as usize, &weights());
+        assert_cells(&got, &want, "grouped, in tiles");
+    }
+}
+
+/// Slabs stored in tiles whose expert axis is checked read zero past the last slab, as slabs in
+/// rows do.
+#[test]
+fn a_route_past_the_last_expert_reads_zero_over_slabs_stored_in_tiles() {
+    let tiles = SlabLayout::Tiles { k: 2, n: 2 };
+    let got = run(
+        &[99, 0, 2, 1],
+        1,
+        tiles,
+        PastTheStack::Zero,
+        Reading::InPlace,
+    );
+    let want = expected(|m| [99, 0, 2, 1][m], &weights());
+    assert_cells(&got, &want, "checked, in tiles");
 }
 
 /// `out[rows] = x[rows] · (W[e] ⊗ s[e])` with `W` packed eight bits a field, four to a word, and
@@ -468,11 +627,11 @@ fn a_routed_packed_operand_reads_its_scales_at_the_same_expert() {
 }
 
 /// Which group.
-const G: Axis = Axis(0);
+const G: Dimension = Dimension(0);
 /// The packed row: every group's rows, end to end in one buffer.
-const P: Axis = Axis(1);
+const P: Dimension = Dimension(1);
 /// The feature a row carries.
-const D: Axis = Axis(2);
+const D: Dimension = Dimension(2);
 
 const GROUPS: usize = 4;
 /// Rows of every group, end to end, and rows past the last group's end.
@@ -485,14 +644,14 @@ const BLOCK: usize = 4;
 #[cube(launch)]
 fn indexed_ragged_sum_kernel<E: Numeric>(
     packed: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] group: Level,
     #[comptime] block: Level,
     #[define(E)] _dtype: ElemType,
 ) {
     let packed = packed.tile(&space);
-    let out = out.tile(&space);
+    let out = out.tile_mut(&space);
 
     for g in space.over(&group) {
         let rows = packed.at(&g);
@@ -500,7 +659,7 @@ fn indexed_ragged_sum_kernel<E: Numeric>(
         total.init::<E>(Monoid::identity::<E>(comptime!(Monoid::Sum)));
         for blk in rows.over(&block) {
             let mut cell = total.at(&blk);
-            cell.reduce_axis_accumulate(&rows.at(&blk), comptime!(Monoid::Sum));
+            cell.reduce_dimension_accumulate(&rows.at(&blk), comptime!(Monoid::Sum));
         }
     }
 }
@@ -510,25 +669,31 @@ fn indexed_ragged_sum_kernel<E: Numeric>(
 #[cube(launch)]
 fn indexed_staged_ragged_sum_kernel<E: Numeric>(
     packed: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] group: Level,
     #[comptime] depth: usize,
     #[define(E)] _dtype: ElemType,
 ) {
     let packed = packed.tile(&space);
-    let out = out.tile(&space);
+    let out = out.tile_mut(&space);
 
     for g in space.over(&group) {
         let rows = packed.at(&g);
         let mut total = out.at(&g);
         total.init::<E>(Monoid::identity::<E>(comptime!(Monoid::Sum)));
         let blocks = g.walk_within(&rows);
-        let mut stages = Stages::smem_single(&blocks, &rows, StageStorage::Strided, depth, None);
-        stages.pipelined(blocks, |slot, blk| {
+        let mut stages = Stages::smem_single(
+            &blocks,
+            &rows,
+            StageStorage::STRIDED,
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
+        stages.walk(blocks, |slot, blk| {
             let mut cell = total.at(blk);
             slot.consume(|rows_s| {
-                cell.reduce_axis_accumulate(rows_s, comptime!(Monoid::Sum));
+                cell.reduce_dimension_accumulate(rows_s, comptime!(Monoid::Sum));
             });
         });
     }
@@ -543,7 +708,7 @@ fn packed_values() -> Vec<f32> {
 }
 
 /// How the packed rows lie: each row's features together, or each feature's rows together, the
-/// rows along the innermost dim, as a transposed operand reads them.
+/// rows along the innermost axis, as a transposed operand reads them.
 #[derive(Clone, Copy, Debug)]
 enum Rows {
     Lined,
@@ -600,7 +765,7 @@ fn run_ragged(ends: &[u32], rows: Rows, read: BlockRead) -> HostData {
         )
         .unwrap();
     let total = f32_arg(out.clone(), TileSpec::direct(&[G, D]));
-    let (count, dim) = (launcher.cube_count(), launcher.cube_dim());
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
     let (group, block) = (
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
@@ -609,7 +774,7 @@ fn run_ragged(ends: &[u32], rows: Rows, read: BlockRead) -> HostData {
         BlockRead::InPlace => indexed_ragged_sum_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             packed,
             total,
             launcher.partitioning_arg(),
@@ -620,7 +785,7 @@ fn run_ragged(ends: &[u32], rows: Rows, read: BlockRead) -> HostData {
         BlockRead::Staged(depth) => indexed_staged_ragged_sum_kernel::launch(
             &client,
             count,
-            dim,
+            axis,
             packed,
             total,
             launcher.partitioning_arg(),
@@ -663,6 +828,86 @@ fn assert_ragged(got: &HostData, ends: &[u32], what: &str) {
     }
 }
 
+/// Fills every row of each group's run with one.
+#[cube(launch)]
+fn fill_runs_kernel<E: Float, V: Size, O: Destination>(
+    out: &mut O::Arg<E>,
+    space: Partitioning,
+    #[comptime] group: Level,
+    #[comptime] block: Level,
+    #[define(E)] _dtype: ElemType,
+) {
+    let dest = O::serve::<E, V>(out, &space);
+    let out = dest.tile();
+    for g in space.over(&group) {
+        let rows = out.at(&g);
+        for blk in rows.over(&block) {
+            let mut cell = rows.at(&blk);
+            cell.init::<E>(E::new(1.0));
+        }
+    }
+    dest.finish();
+}
+
+/// An output [`Bound`] carrying `Run(P)` keyed by the group dimension, served through
+/// [`Buffered`], is written over each group's rows alone: runs of 2, 0, 5 and 3 rows leave the
+/// six rows past the last end as they were.
+#[test]
+fn an_output_carrying_its_table_is_written_over_each_groups_run() {
+    let client = cubecl::test_device().client();
+    let f32_ty = f32::elem_type_native();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(G, GROUPS), (P, PACKED), (D, FEATURES)]),
+            Levels::leaf(&[(G, 1), (P, BLOCK)])
+                .walk_every(&[P])
+                .walk_every(&[G])
+                .build(),
+        ),
+        Form::DynamicAlong(&[P]),
+    );
+    let ends = [2u32, 2, 7, 10];
+    let out = TestInput::builder(client.clone(), Shape::new([PACKED, FEATURES]))
+        .dtype(f32_ty)
+        .custom(vec![-1.0; PACKED * FEATURES])
+        .generate_without_host_data();
+    let bound = launcher
+        .arg(out.clone().binding(), f32_ty)
+        .dimensions(&[P, D])
+        .vectorize(1)
+        .build()
+        .unwrap()
+        .indexed(
+            table(&client, &ends, Shape::new([ends.len()]), &[G]),
+            Indexing::Run(P),
+        )
+        .unwrap();
+    let (group, block) = (
+        launcher.partitioning().level(0),
+        launcher.partitioning().level(1),
+    );
+    fill_runs_kernel::launch::<Buffered>(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        1,
+        Buffered::arg((bound, Write::Replace)),
+        launcher.partitioning_arg(),
+        group,
+        block,
+        f32_ty,
+    );
+
+    let got = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    for p in 0..PACKED {
+        for d in 0..FEATURES {
+            let want = if p < 10 { 1.0 } else { -1.0 };
+            assert_eq!(got.get_f32(&[p, d]), want, "row {p} feature {d}");
+        }
+    }
+}
+
 /// Each group's run off its cumulative end: runs of 2, 0, 5 and 3 rows, then 3, 0, 3 and 4. The
 /// answer follows the table, which it could not if the run did nothing, since every group would
 /// sum from row zero under both.
@@ -677,10 +922,10 @@ fn a_ragged_operand_sums_each_group_over_its_own_rows() {
     }
 }
 
-/// The rows along the innermost dim, read one value a line: a run placed there is an element
+/// The rows along the innermost axis, read one value a line: a run placed there is an element
 /// offset like any other, as a transposed operand's rows are.
 #[test]
-fn a_ragged_operand_runs_along_its_innermost_dim() {
+fn a_ragged_operand_runs_along_its_innermost_axis() {
     let ends = [2u32, 2, 7, 10];
     assert_ragged(
         &run_ragged(&ends, Rows::Transposed, BlockRead::InPlace),
@@ -728,17 +973,17 @@ fn a_run_that_ends_before_it_starts_is_empty() {
 #[cube(launch)]
 fn indexed_whole_sum_kernel<E: Numeric>(
     packed: &TileTensor<'_>,
-    out: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] block: Level,
     #[define(E)] _dtype: ElemType,
 ) {
     let rows = packed.tile(&space);
-    let mut total = out.tile(&space);
+    let mut total = out.tile_mut(&space);
     total.init::<E>(Monoid::identity::<E>(comptime!(Monoid::Sum)));
     for blk in rows.over(&block) {
         let mut cell = total.at(&blk);
-        cell.reduce_axis_accumulate(&rows.at(&blk), comptime!(Monoid::Sum));
+        cell.reduce_dimension_accumulate(&rows.at(&blk), comptime!(Monoid::Sum));
     }
 }
 
@@ -817,7 +1062,7 @@ fn run_steps_kernel(
 /// Each group walks its own run's blocks in every column tile: 1, 0, 2 and 1 blocks of four rows
 /// for runs of 2, 0, 5 and 3 rows.
 #[test]
-fn a_regions_walk_steps_the_run_its_operand_holds_over_every_axis() {
+fn a_regions_walk_steps_the_run_its_operand_holds_over_every_dimension() {
     let client = cubecl::test_device().client();
     let f32_ty = f32::elem_type_native();
     let columns = FEATURES / COLUMN;
@@ -867,87 +1112,5 @@ fn a_regions_walk_steps_the_run_its_operand_holds_over_every_axis() {
                 "group {g} column tile {c}"
             );
         }
-    }
-}
-
-/// The table's statement is checked where it is bound, on the caller's thread.
-mod refused {
-    use super::*;
-
-    /// The weights, read four values a line along `N`.
-    fn weights(client: &Client) -> TileTensorLaunch {
-        let handle = TestInput::builder(client.clone(), Shape::new([EXPERTS, FEATURES, FEATURES]))
-            .dtype(f32::elem_type_native())
-            .zeros()
-            .generate_without_host_data();
-        TileTensorLaunch::new(
-            handle.binding().into_tensor_arg(),
-            f32::elem_type_native(),
-            FEATURES,
-            TileSpec::direct(&[EXPERT, K, N]),
-        )
-    }
-
-    fn refusal(table: TileTensorLaunch, indexing: Indexing) -> Refusal {
-        let client = cubecl::test_device().client();
-        match weights(&client).indexed(table, indexing) {
-            Ok(_) => panic!("the statement was taken"),
-            Err(refusal) => refusal,
-        }
-    }
-
-    #[test]
-    fn a_table_of_floats() {
-        let client = cubecl::test_device().client();
-        let handle = TestInput::builder(client.clone(), Shape::new([ROWS]))
-            .dtype(f32::elem_type_native())
-            .zeros()
-            .generate_without_host_data();
-        let floats = f32_arg(handle, TileSpec::direct(&[M]));
-        assert_eq!(
-            refusal(floats, Indexing::Coordinate(EXPERT)),
-            Refusal::IndexTableNotU32
-        );
-    }
-
-    #[test]
-    fn a_table_of_more_dims_than_keys() {
-        let client = cubecl::test_device().client();
-        let two_dims = table(&client, &[0; ROWS], Shape::new([2, 2]), &[M]);
-        assert_eq!(
-            refusal(two_dims, Indexing::Coordinate(EXPERT)),
-            Refusal::IndexTableRank { keys: 1, rank: 2 }
-        );
-    }
-
-    /// The weights read four values a line along `N`: a coordinate there would split a line.
-    #[test]
-    fn an_entry_placing_the_innermost_axis_read_in_lines() {
-        let client = cubecl::test_device().client();
-        let routes = table(&client, &ROUTES, Shape::new([ROWS]), &[M]);
-        assert_eq!(
-            refusal(routes, Indexing::Coordinate(N)),
-            Refusal::IndexAlongALine(N)
-        );
-    }
-
-    #[test]
-    fn an_entry_placing_an_axis_the_operand_does_not_span() {
-        let client = cubecl::test_device().client();
-        let routes = table(&client, &ROUTES, Shape::new([ROWS]), &[M]);
-        assert_eq!(
-            refusal(routes, Indexing::Coordinate(M)),
-            Refusal::IndexOfAnAxisNotSpanned(M)
-        );
-    }
-
-    #[test]
-    fn a_run_keyed_by_two_axes() {
-        let client = cubecl::test_device().client();
-        let ends = table(&client, &[0; 4], Shape::new([2, 2]), &[M, N]);
-        assert_eq!(
-            refusal(ends, Indexing::Run(EXPERT)),
-            Refusal::RunKeyedByMany(2)
-        );
     }
 }

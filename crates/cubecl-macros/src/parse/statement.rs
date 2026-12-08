@@ -17,7 +17,7 @@ impl Statement {
         let statement = match stmt {
             Stmt::Local(mut local) => {
                 if let Some((name, kind, init)) = parse_define_macro(&local) {
-                    let init = Expression::from_expr(init, context)?;
+                    let init = Expression::from_expr_value(init, context)?;
 
                     Statement::Define {
                         name,
@@ -37,7 +37,7 @@ impl Statement {
 
                     let init = local
                         .init
-                        .map(|init| Expression::from_expr(*init.expr, context))
+                        .map(|init| Expression::from_expr_value(*init.expr, context))
                         .transpose()?
                         .map(Box::new);
                     let Pattern {
@@ -59,9 +59,13 @@ impl Statement {
                 }
             }
             Stmt::Expr(expr, semi) => {
-                let expression = Box::new(Expression::from_expr(expr, context)?);
+                let mut expression = Box::new(Expression::from_expr(expr, context)?);
+                let terminated = semi.is_some() || !expression.needs_terminator();
+                if expression.is_place() && !expression.is_const() && !terminated {
+                    expression = Box::new(Expression::ReadPlace { inner: expression });
+                }
                 Statement::Expression {
-                    terminated: semi.is_some() || !expression.needs_terminator(),
+                    terminated,
                     expression,
                     span,
                 }
@@ -167,7 +171,7 @@ pub fn parse_macros(mac: Macro, context: &mut Context) -> syn::Result<Expression
         let args = arg_exprs
             .elems
             .into_iter()
-            .map(|expr| Expression::from_expr(expr, context))
+            .map(|expr| Expression::from_expr_value(expr, context))
             .collect::<Result<_, _>>()?;
         Ok(Expression::ExpressionMacro {
             ident: mac.path.get_ident().cloned().unwrap(),
@@ -238,12 +242,15 @@ fn redundant_comptime_warning(_mac: &Macro, _context: &Context) -> proc_macro2::
 /// Whether `comptime!(expr)` can go without changing the kernel. A lone literal or a lone comptime
 /// local can't: where the macro reads a value in runtime code (a match arm, a branch's value) it
 /// turns those into runtime variables, while it leaves a `comptime!` block and any other comptime
-/// expression (a field, a method call, an operator) a host value.
+/// expression (a field, a method call, an operator) a host value. The exception is the whole
+/// condition of an `if` or value of a `match`, where a lone comptime local picks a comptime branch
+/// just like the `comptime!` block does.
 #[cfg(feature = "warn-redundant-comptime")]
 fn is_redundant_comptime(expr: &Expr, context: &Context) -> bool {
     match expr {
         Expr::Paren(paren) => is_redundant_comptime(&paren.expr, context),
         Expr::Group(group) => is_redundant_comptime(&group.expr, context),
+        Expr::Path(_) if context.in_branch_selector => is_comptime_without_wrapper(expr, context),
         Expr::Lit(_) | Expr::Path(_) => false,
         expr => is_comptime_without_wrapper(expr, context),
     }

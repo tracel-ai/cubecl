@@ -247,15 +247,12 @@ impl Harness {
                 Ok(reserved) => reserved,
                 Err(err) => panic!("the harness never outgrows its pools: {err}"),
             };
-        stream
-            .memory
-            .bind(
-                reserved,
-                handle.memory.clone(),
-                0,
-                device.failures.graph_mut(),
-            )
-            .unwrap();
+        stream.memory.bind(
+            reserved,
+            handle.memory.clone(),
+            0,
+            device.failures.graph_mut(),
+        );
 
         self.buffers.push(Buffer {
             binding: handle.clone().binding(),
@@ -311,6 +308,7 @@ impl Harness {
         });
 
         for (index, range) in writes {
+            #[allow(clippy::needless_range_loop)]
             for byte in range.start as usize..range.end as usize {
                 self.buffers[index].stale[byte] = fail;
             }
@@ -329,6 +327,7 @@ impl Harness {
         let _id = binding.stream;
         let _ = ExecuteScope::over(&mut self.device, StreamId::current(), vec![binding])
             .execute(|_| Ok::<(), ServerError>(()));
+        #[allow(clippy::needless_range_loop)]
         for byte in range.start as usize..range.end as usize {
             self.buffers[index].stale[byte] = false;
         }

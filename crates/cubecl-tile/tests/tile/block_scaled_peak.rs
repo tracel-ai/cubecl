@@ -2,7 +2,7 @@
 //! way: each cube is one plane holding a `64 × 64` grid of fragments, its operands staged in
 //! shared memory once and contracted `repeats` times over the same stage, so a fragment load is
 //! shared by the whole grid and global memory is read once. The same kernel at `f16`, through
-//! the plain manual-mma instruction, is the yardstick.
+//! the instruction the device offers for a drained `f16` sum, is the yardstick.
 //!
 //! Two forms of scales: one `f32` per block, read and narrowed one at a time, and words of four
 //! `e4m3` scales, as an NVFP4 checkpoint packs them, each one load straight into the
@@ -16,34 +16,25 @@
 //!     -- block_scaled_peak --ignored --nocapture
 //! ```
 
+use cubecl_tile::stage::Pipelining;
 use std::time::Instant;
 
-use crate::support::{HostData, HostDataType, TestInput};
+use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{
     client::Client, ir::FloatKind, ir::types::Fp8Format, prelude::*, quant::scheme::QuantValue,
     zspace::Shape,
 };
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::{
-    Axis, BlockScaledOperands, Instruction, Level, Levels, MmaOperands, Partitioning, Projection,
-    Semiring, Space, StageStorage, Stages, TileSpec, TileTensor, TileTensorLaunch, kind::Field,
-    layout::PhysicalAxisMap, ops::matmul::MmaIo,
+    Dimension, Level, Levels, Partitioning, Projection, Semiring, Space, StageStorage, Stages,
+    TileSpec, TileTensor, TileTensorLaunch, kind::Field, layout::PhysicalAxisMap,
 };
 
 use super::{Form, implied};
 
-/// NVFP4 as the block-scaled instruction takes it: `e2m1` codes two to a byte under an `e4m3`
-/// scale every sixteen of `k`.
-const NVFP4: BlockScaledOperands = BlockScaledOperands {
-    lhs: FloatKind::E2M1x2,
-    rhs: FloatKind::E2M1x2,
-    scales: FloatKind::E4M3,
-    block: 16,
-};
-
-const M: Axis = Axis(0);
-const N: Axis = Axis(1);
-const K: Axis = Axis(2);
+const M: Dimension = Dimension(0);
+const N: Dimension = Dimension(1);
+const K: Dimension = Dimension(2);
 
 /// Values one scale covers along `k`: NVFP4's block.
 const BLOCK: usize = 16;
@@ -68,13 +59,12 @@ enum ScaleForm {
 
 /// `c = repeats · (a ⊗ sa) · (b ⊗ sb)` per cube, over one stage contracted `repeats` times.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn block_scaled_peak<E: Numeric>(
     a: &TileTensor<'_>,
     a_scales: &TileTensor<'_>,
     b: &TileTensor<'_>,
     b_scales: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] cubes: Level,
     #[comptime] steps: Level,
@@ -83,21 +73,26 @@ fn block_scaled_peak<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space.over(&cubes) {
         let (a, b, c) = (a.at(&cube), b.at(&cube), c.at(&cube));
+        // Opened on the operands as the instruction reads them, codes under their block scales, so
+        // the device's block-scaled instruction is the one picked.
         let acc = c.accumulator::<E>(
-            &a,
-            &b,
-            comptime!(Instruction::Mma {
-                io: MmaIo::manual(),
-                operands: MmaOperands::BlockScaled(NVFP4),
-            }),
-            Semiring::SUM_PROD,
+            &a.mul(&a_scales.tile(&space).at(&cube)).scales_kept_beside(),
+            &b.mul(&b_scales.tile(&space).at(&cube)).scales_kept_beside(),
+            Semiring::SumProd,
         );
         let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-        stages.pipelined(walk, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, region| {
             let acc_r = acc.at(region);
             slot.consume(|a_s, b_s| {
                 let a_s = a_s.mul(&a_scales.tile(&space).at(region));
@@ -118,14 +113,13 @@ fn block_scaled_peak<E: Numeric>(
     }
 }
 
-/// `c = repeats · a · bᵀ` per cube at `f16`, the same walk through the plain manual-mma
-/// instruction.
+/// `c = repeats · a · bᵀ` per cube at `f16`, the same walk through the instruction the device
+/// offers for a drained `f16` sum.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn float_peak(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] cubes: Level,
     #[comptime] steps: Level,
@@ -133,21 +127,20 @@ fn float_peak(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space.over(&cubes) {
         let (a, b, c) = (a.at(&cube), b.at(&cube), c.at(&cube));
-        let acc = c.accumulator::<f32>(
+        let acc = c.accumulator::<f32>(&a, &b, Semiring::SumProd);
+        let walk = cube.over(&steps);
+        let mut stages = Stages::smem(
+            &walk,
             &a,
             &b,
-            comptime!(Instruction::Mma {
-                io: MmaIo::manual(),
-                operands: MmaOperands::Plain,
-            }),
-            Semiring::SUM_PROD,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
         );
-        let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-        stages.pipelined(walk, |slot, region| {
+        stages.walk(walk, |slot, region| {
             let acc_r = acc.at(region);
             slot.consume(|a_s, b_s| {
                 for plane in region {
@@ -278,7 +271,7 @@ fn launch_nvfp4(
     let c = TestInput::builder(client.clone(), Shape::from(vec![m, n]))
         .zeros()
         .generate_without_host_data();
-    let values = |rows: Axis| {
+    let values = |rows: Dimension| {
         TileSpec::new(Projection::direct(&[rows, K])).packed(Field::Quant(QuantValue::E2M1))
     };
     let per = match form {
@@ -286,7 +279,7 @@ fn launch_nvfp4(
         ScaleForm::Words => STEP,
     };
     // Floats are bound as the words they are stored in, and served as `f32`; words as they are.
-    let scales = |rows: Axis| {
+    let scales = |rows: Dimension| {
         let spec = TileSpec::new(Projection::new(
             &[rows, K],
             &[PhysicalAxisMap::of(rows), PhysicalAxisMap::of(K).over(per)],
@@ -357,7 +350,7 @@ fn launch_f16(
     let c = TestInput::builder(client.clone(), Shape::from(vec![m, n]))
         .zeros()
         .generate_without_host_data();
-    let rows = |axis: Axis| TileSpec::new(Projection::direct(&[axis, K]));
+    let rows = |dimension: Dimension| TileSpec::new(Projection::direct(&[dimension, K]));
     let element = half::f16::elem_type_native();
     float_peak::launch(
         client,
@@ -383,6 +376,8 @@ fn launch_f16(
 fn check_repeated_stage(form: ScaleForm) {
     let client = cubecl::test_device().client();
     if !super::block_scaled::offers_nvfp4(&client) {
+        ValidationResult::Skipped("the device offers no NVFP4 matrix instruction".to_string())
+            .enforce();
         return;
     }
     let (m, n, k) = BOX;

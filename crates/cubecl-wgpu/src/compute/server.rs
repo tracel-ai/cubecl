@@ -30,12 +30,12 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
-#[cfg(feature = "spirv")]
-use cubecl_server::compiler::compilation_store;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
+#[cfg(feature = "spirv")]
+use cubecl_server::compiler::{ArtifactRoot, compilation_store};
 use cubecl_server::memory_management::{
     ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
-    relocation::{RelocatingStreams, RelocationReason},
+    relocation::{DeviceRelocator, RelocationReason},
 };
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
@@ -149,7 +149,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         );
 
         let config = CubeClRuntimeConfig::get();
-        let max_streams = config.streaming.max_streams;
+        let max_stream_count = config.streaming.max_stream_count;
 
         let compiler = WgpuArtifactCompiler::new(
             device,
@@ -161,7 +161,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
             compiler,
             #[cfg(feature = "spirv")]
             compilation_store(
-                "vulkan",
+                ArtifactRoot::Vulkan,
                 format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device),
             ),
             #[cfg(feature = "spirv")]
@@ -176,13 +176,13 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                 utilities.logger.clone(),
                 backend_scheduler,
                 SchedulerMultiStreamOptions {
-                    max_streams,
+                    max_stream_count,
                     max_tasks: tasks_max,
                     strategy: SchedulerStrategy::Interleave,
                 },
             ),
             utilities: Arc::new(utilities),
-            shared_bindings_pool: LeasePool::with_capacity(tasks_max * max_streams as usize),
+            shared_bindings_pool: LeasePool::with_capacity(tasks_max * max_stream_count as usize),
             graphs: HashMap::new(),
             _compiler: PhantomData,
         }
@@ -268,15 +268,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             Err(err) => {
                 // Nothing to allocate: the buffer carries the error instead.
                 let err = ServerError::from(err);
-                failures.fail_unallocated(&memory, err.clone());
+                failures.fail_unallocated(&memory.to_binding(), err.clone());
                 return Err(err);
             }
         };
-        if let Err(err) = stream.memory.bind(reserved, memory.clone(), 0, failures) {
-            let err = ServerError::from(err);
-            failures.fail_unallocated(&memory, err.clone());
-            return Err(err);
-        }
+        // The handle moves into the pool rather than a clone of it: see
+        // `Command::initialize_memory`.
+        stream.memory.bind(reserved, memory, 0, failures);
         Ok(())
     }
 
@@ -511,6 +509,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             written,
         )
         .execute(|server| {
+            // Arguments refused while they were registered never run: the scope
+            // leaves the outputs carrying why.
+            args.check_arguments()?;
             server.streams_pool.clear();
             // Reuse a pooled buffer to avoid allocating on every launch; it returns to the pool
             // automatically when the guard drops.
@@ -631,7 +632,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         Some(StreamMemoryReport {
             stream: stream_id,
             pools: stream.memory.memory_report(),
-            auxiliary: stream.auxiliary.report(),
+            auxiliary: vec![stream.auxiliary.report(), stream.info_memory.report()],
         })
     }
 
@@ -653,11 +654,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             .relocating(stream_id)
             .refuse_while_recording()?;
         let stream = self.scheduler.stream(&stream_id);
-        // The info cache's buffers are live slices in the uniforms pool; an
-        // explicit cleanup exists to leave the pools empty, so every entry not
-        // pinned by a live graph goes too (entries are recreated on their next
-        // miss).
-        stream.info_cache.clear_unpinned();
+        // An explicit cleanup gives back every info page no live graph pins a
+        // slot of. Submitted first, so no queued launch reads a slot given back.
+        stream.submit();
+        stream.info_memory.clear_unpinned();
         self.scheduler.relocating(stream_id).reclaim()
     }
 
@@ -686,15 +686,34 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         Ok(())
     }
 
+    fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        // Refused as on every backend with graph support. wgpu's graphs share
+        // no room, so the plan never places anything and one run settles it:
+        // no fence has to reclaim the run's frees first, and no second run
+        // has anything to learn.
+        self.scheduler
+            .stream(&stream_id)
+            .capturing
+            .end_run(stream_id)
+            .map(|_| true)
+    }
+
+    fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.scheduler
+            .stream(&stream_id)
+            .capturing
+            .start_run(stream_id)
+    }
+
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        // Materialize the warmup work queued in the scheduler before the
+        // Materialize the planning run's work queued in the scheduler before the
         // recording window opens.
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
 
         stream.capturing.begin()?;
 
-        // Submit the warmup work and surface its failure now, so a warmup
+        // Submit the planning run's work and surface its failure now, so a planning run
         // failure is reported here — where the diagnostic points at the cause
         // — instead of dooming `end_capture` later.
         let stream = self.scheduler.stream(&stream_id);
@@ -702,7 +721,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             // The capture never opened: return to `NoCapture`, so a failed
             // `start_capture` leaves the stream fully usable and
             // re-capturable.
-            stream.info_cache.capture_discard();
+            stream.info_memory.capture_discard();
             stream.capturing.abort();
             return Err(err);
         }
@@ -725,12 +744,12 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             Err(err) => {
                 // A capture prepared but never opened still holds the stream,
                 // and a `graph_prepare` retry is refused while it does.
-                // Closing is the only call the caller has left — a warmup that
+                // Closing is the only call the caller has left — a planning run that
                 // failed never reaches `start_capture` — so a close from
                 // `Prepare` unwinds it, as `begin_capture` does when the
-                // warmup flush fails, instead of leaving it held forever.
+                // planning flush fails, instead of leaving it held forever.
                 if stream.capturing.is_active() {
-                    stream.info_cache.capture_discard();
+                    stream.info_memory.capture_discard();
                     stream.capturing.abort();
                 }
                 return Err(err);
@@ -759,7 +778,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             false => doomed,
         };
         if let Some(err) = discarded {
-            stream.info_cache.capture_discard();
+            stream.info_memory.capture_discard();
             // The recording is thrown away, so the launches in it never run:
             // every buffer they were given is left as it was. The caller gets
             // the error below; the taint is what makes a read of one of those
@@ -771,7 +790,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let id = GraphId::new();
         // Seal the info-cache entries this capture pinned under the graph's
         // id, so `graph_destroy` can release them later.
-        stream.info_cache.capture_commit(id);
+        stream.info_memory.capture_commit(id);
         // Guard every page the recording touched, on whichever stream owns
         // it, so nothing on them moves or is reused for the graph's lifetime.
         let guards = touched
@@ -788,7 +807,6 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             WgpuGraph {
                 tasks: recording.tasks,
                 _guards: guards,
-                _uniforms: recording.uniform_pins,
                 _shared: recording.shared,
                 written,
             },
@@ -849,13 +867,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // submit, ahead of everything already in the encoder, so it would reach
         // the GPU before the still-unsubmitted replay that reads it. The `Write`
         // path flushes on its own account, so this covers the writes that do
-        // not — the uniform uploads in `create_uniform`/`info_uniform`. Once the
+        // not — the uniform uploads in `info_uniform`. Once the
         // replay is submitted, queue ordering makes releasing the slices safe
         // with no host sync, unlike CUDA.
         stream.submit();
         // Release the info-cache entries this graph pinned; entries no other
         // live graph still pins are dropped, freeing their buffers.
-        stream.info_cache.graph_release(graph);
+        stream.info_memory.graph_release(graph);
         drop(wgpu_graph);
     }
 }
@@ -863,7 +881,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
 pub(crate) fn contiguous_strides(shape: &Shape) -> Strides {
     let rank = shape.len();
     let mut strides = strides![1; rank];
-    for i in (0..rank - 1).rev() {
+    for i in (0..rank.saturating_sub(1)).rev() {
         strides[i] = strides[i + 1] * shape[i + 1];
     }
     strides
@@ -890,5 +908,24 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
             binding.offset_start,
             binding.offset_end,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod contiguous_strides_tests {
+    use super::contiguous_strides;
+    use cubecl_core::zspace::{shape, strides};
+
+    /// A scalar has no dimensions, so it has no strides.
+    #[test]
+    fn rank_zero_has_no_strides() {
+        assert_eq!(contiguous_strides(&shape![]), strides![]);
+    }
+
+    /// The last dimension is unit stride and each one before it spans the rest.
+    #[test]
+    fn strides_are_row_major() {
+        assert_eq!(contiguous_strides(&shape![7]), strides![1]);
+        assert_eq!(contiguous_strides(&shape![2, 3, 4]), strides![12, 4, 1]);
     }
 }

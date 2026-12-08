@@ -1,4 +1,4 @@
-//! Matmul as a client of the axis-agnostic tile DSL engine: every kernel here writes its own
+//! Matmul as a client of the dimension-agnostic tile DSL engine: every kernel here writes its own
 //! walk, allocates its own stages and opens its own accumulator, one kernel per shape the tests
 //! drive.
 #![allow(non_snake_case)]
@@ -8,11 +8,11 @@ use crate::support::{
     skip_unless_plane_holds,
 };
 use cubecl::{ir::ElemType, prelude::*, std::tensor::TensorHandle, zspace::shape};
+use cubecl_tile::stage::Pipelining;
 
 use cubecl_tile::launch::Grid;
-use cubecl_tile::ops::matmul::MmaIo;
 use cubecl_tile::space::CubeOrder;
-use cubecl_tile::stage::{Prefetch, RowChunks};
+use cubecl_tile::stage::{FragmentLoads, RowChunks, StagedOperands};
 use cubecl_tile::*;
 
 use half::f16;
@@ -48,54 +48,38 @@ pub(crate) fn require_cmma_8x8x8(client: &Client, operands: ElemType, sum: ElemT
     supported
 }
 
-/// The manual-mma twin of [`require_cmma_8x8x8_f32`]. The *shape*, not just the feature: a
-/// backend can advertise manual mma and offer only `16x16x16` (gfx1151 does), and running `8x8x8`
-/// there is an instruction the hardware lacks: it reads back zeros, which looks like a leaf bug.
-fn require_mma_8x8x8_f32(client: &Client) -> bool {
-    let f32_ty = f32::elem_type_native();
-    let supported = client.properties().features.matmul.mma.iter().any(|cfg| {
-        cfg.a_type == f32_ty
-            && cfg.b_type == f32_ty
-            && cfg.cd_type == f32_ty
-            && (cfg.m, cfg.n, cfg.k) == (8, 8, 8)
-    });
-    if !supported {
-        ValidationResult::Skipped("backend offers no 8x8x8 f32 manual mma".to_string()).enforce();
-    }
-    supported
-}
+// Matmul's dimensions: the labels this client gives the engine's opaque `Dimension`. `B`
+// is the leading batch dimension; `M`/`N`/`K` are the matrix dimensions.
+const M: Dimension = Dimension(0);
+const N: Dimension = Dimension(1);
+const K: Dimension = Dimension(2);
+const B: Dimension = Dimension(3);
 
-// Matmul's axes: the labels this client gives the engine's opaque `Axis`. `B`
-// is the leading batch axis; `M`/`N`/`K` are the matrix axes.
-const M: Axis = Axis(0);
-const N: Axis = Axis(1);
-const K: Axis = Axis(2);
-const B: Axis = Axis(3);
+// A broadcast batch carried as two independent dimensions: `lhs` spans `B0`, `rhs` spans
+// `B1`, the output spans both. Each operand simply omits the dimension it broadcasts.
+const B0: Dimension = Dimension(4);
+const B1: Dimension = Dimension(5);
 
-// A broadcast batch carried as two independent axes: `lhs` spans `B0`, `rhs` spans
-// `B1`, the output spans both. Each operand simply omits the axis it broadcasts.
-const B0: Axis = Axis(4);
-const B1: Axis = Axis(5);
-
-// A second contracted axis, so a contraction that is otherwise a plain matmul takes the N-D nest.
-const K2: Axis = Axis(6);
+// A second contracted dimension, so a contraction that is otherwise a plain matmul takes the N-D
+// nest.
+const K2: Dimension = Dimension(6);
 
 /// The software instruction most tests contract through: a 16-cell budget, no edge split, no
 /// unit fan-out.
-const REGISTER_BLOCK: RegisterBlock = RegisterBlock::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The kernel-side level of one cube naming nothing: the whole space is its box.
 fn one_cube() -> Level {
     Levels::leaf(&[]).cubes(&[]).level()
 }
 
-/// The edge of the innermost level naming `axis`: the tile the inputs are laid out in.
-fn leaf_edge(levels: &[Level], axis: Axis) -> usize {
+/// The edge of the innermost level naming `dimension`: the tile the inputs are laid out in.
+fn leaf_edge(levels: &[Level], dimension: Dimension) -> usize {
     levels
         .iter()
         .rev()
-        .find_map(|level| level.tile(axis))
-        .unwrap_or_else(|| panic!("leaf_edge: no level names {axis:?}"))
+        .find_map(|level| level.tile(dimension))
+        .unwrap_or_else(|| panic!("leaf_edge: no level names {dimension:?}"))
 }
 
 /// The walk between a worker level and the steps under it, where a tiling states one: the
@@ -139,42 +123,26 @@ fn assert_matmul_arange(client: &Client, handle: TensorHandle, m: usize, n: usiz
 fn matmul_in_place<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] runs: Option<Level>,
     #[comptime] inner: Level,
-    #[comptime] config: RegisterBlock,
+    #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
     #[define(E)] _dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for outer in space.over(&outer) {
-        match comptime!(runs.clone()) {
+        match runs.clone() {
             Some(runs) => {
                 for run in outer.over(&runs) {
-                    contract_in_place::<E>(
-                        &a,
-                        &b,
-                        &c,
-                        &run,
-                        comptime!(inner.clone()),
-                        config,
-                        semiring,
-                    );
+                    contract_in_place::<E>(&a, &b, &c, &run, inner.clone(), config, semiring);
                 }
             }
-            None => contract_in_place::<E>(
-                &a,
-                &b,
-                &c,
-                &outer,
-                comptime!(inner.clone()),
-                config,
-                semiring,
-            ),
+            None => contract_in_place::<E>(&a, &b, &c, &outer, inner.clone(), config, semiring),
         }
     }
 }
@@ -188,15 +156,15 @@ fn contract_in_place<E: Numeric>(
     c: &Tile,
     owned: &Region,
     #[comptime] inner: Level,
-    #[comptime] config: RegisterBlock,
+    #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
     // This instance's windows of `c`, each initialized once: the level projected onto `c`'s
-    // own axes walks nothing it does not span.
+    // own dimensions walks nothing it does not span.
     let c_o = c.at(owned);
     for region in c_o.over(&inner) {
         let mut c_w = c_o.at(&region);
-        c_w.init::<E>(Monoid::identity::<E>(comptime!(semiring.add())));
+        c_w.init::<E>(Monoid::identity::<E>(semiring.add()));
     }
     for region in owned.over(&inner) {
         let mut c_r = c.at(&region).accumulating(config, semiring);
@@ -211,7 +179,7 @@ fn contract_in_place<E: Numeric>(
 fn matmul_smem_ring(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] cubes: Level,
     #[comptime] runs: Option<Level>,
@@ -220,15 +188,15 @@ fn matmul_smem_ring(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space.over(&cubes) {
-        match comptime!(runs.clone()) {
+        match runs.clone() {
             Some(runs) => {
                 for run in cube.over(&runs) {
-                    contract_staged(&a, &b, &c, &run, comptime!(steps.clone()), depth);
+                    contract_staged(&a, &b, &c, &run, steps.clone(), depth);
                 }
             }
-            None => contract_staged(&a, &b, &c, &cube, comptime!(steps.clone()), depth),
+            None => contract_staged(&a, &b, &c, &cube, steps.clone(), depth),
         }
     }
 }
@@ -252,34 +220,41 @@ fn contract_staged(
         c_w.zero();
     }
     let walk = owned.over(&steps);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
-            .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|a_s, b_s| {
             c_r.mma(a_s, b_s);
         });
     });
 }
 
-/// [`matmul_smem_ring`] under either of the ring's schedules ([`Prefetch`]).
+/// [`matmul_smem_ring`] with `depth` stages in flight, its waiting stages where the Lowering puts
+/// them.
 #[cube(launch)]
 fn matmul_smem_ring_scheduled(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] cubes: Level,
     #[comptime] steps: Level,
     #[comptime] depth: usize,
-    #[comptime] schedule: Prefetch,
     #[comptime] unrolled: bool,
     #[comptime] streamed: bool,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space.over(&cubes) {
         let a = a.at(&cube);
         let b = b.at(&cube);
@@ -288,23 +263,28 @@ fn matmul_smem_ring_scheduled(
             let mut c_w = c.at(&region);
             c_w.zero();
         }
-        let walk = match comptime!(unrolled) {
+        let walk = match unrolled {
             true => cube.over(&steps).unrolled(),
             false => cube.over(&steps),
         };
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, depth, None);
-        if comptime!(schedule == Prefetch::InRegisters) {
-            // A fallback to the slots would pass these tests too, so say where the stage waits:
-            // a walk of one region holds its operands fixed, which the slots fill once, and a
-            // ring deeper than two slots waits in them as well.
-            let in_registers = stages.prefetches_in_registers();
-            comptime!(assert_eq!(
-                in_registers,
-                streamed && depth <= 2,
-                "where a plain SyncPerUnit pair at depth {depth} waits"
-            ));
-        }
-        stages.walk(walk, schedule, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
+        // A fallback to the slots would pass these tests too, so say where the stages wait: the
+        // units hold every stage behind the one contracted in registers, but where a walk of one
+        // region holds its operands fixed, which the slots fill once.
+        let ring = stages.ring();
+        comptime!(assert_eq!(
+            ring.held,
+            streamed && depth >= 2,
+            "where a pair the units fill waits with {depth} stages in flight"
+        ));
+        stages.walk(walk, |slot, region| {
             let c_r = c.at(region);
             slot.consume(|a_s, b_s| {
                 contract_on_the_last_unit(&c_r, a_s, b_s);
@@ -320,7 +300,7 @@ fn matmul_smem_ring_scheduled(
 #[cube]
 fn contract_on_the_last_unit(c: &Tile, a: &Tile, b: &Tile) {
     if UNIT_POS == CUBE_DIM - 1 {
-        let mut c = c.clone().accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+        let mut c = c.clone().accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         c.mma(a, b);
     }
 }
@@ -331,69 +311,85 @@ fn contract_on_the_last_unit(c: &Tile, a: &Tile, b: &Tile) {
 fn matmul_smem_ring_accumulate(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] depth: usize,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
-            .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         slot.consume(|a_s, b_s| {
             c_r.mma(a_s, b_s);
         });
     });
 }
 
-/// `c = a · b` with the lhs alone staged, the rhs read where it lies, `depth` regions in flight.
+/// `c = a · b` with the operands `staged` names staged, the other read where it lies, `depth`
+/// regions in flight.
 #[cube(launch)]
-fn matmul_lhs_smem_ring(
+fn matmul_smem_ring_staging(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
+    #[comptime] staged: StagedOperands,
     #[comptime] depth: usize,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let mut c = c.tile(&space);
+    let mut c = c.tile_mut(&space);
     c.zero();
     let walk = space.over(&level);
-    let mut stages = Stages::smem_single(&walk, &a, StageStorage::Strided, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem_staging(
+        &walk,
+        &a,
+        &b,
+        staged,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
-            .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
-        let b_r = b.at(region);
-        slot.consume(|a_s| {
-            c_r.mma(a_s, &b_r);
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+        slot.consume(|a_r, b_r| {
+            c_r.mma(a_r, b_r);
         });
     });
 }
 
 /// `c = a · b` with the scalar rhs staged into `width`-wide shared-memory lines: the stage pads
-/// its innermost axis out to whole lines an unvectorized global read could not give.
+/// its innermost dimension out to whole lines an unvectorized global read could not give.
 #[cube(launch)]
 fn matmul_padded_rhs_stage(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] width: usize,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     // This instance's windows of `c`, each initialized once: the level projected
-    // onto `c`'s own axes walks nothing it does not span.
+    // onto `c`'s own dimensions walks nothing it does not span.
     for region in c.over(&level) {
         let mut c_w = c.at(&region);
         c_w.zero();
@@ -402,15 +398,15 @@ fn matmul_padded_rhs_stage(
     let mut stages = Stages::smem_single_at(
         &walk,
         &b,
-        StageStorage::Strided,
+        StageStorage::STRIDED,
         comptime!(Some(width)),
-        1usize,
+        Pipelining::SINGLE,
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
-            .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
         let a_r = a.at(region);
         slot.consume(|b_s| {
             c_r.mma(&a_r, b_s);
@@ -424,7 +420,7 @@ fn matmul_padded_rhs_stage(
 fn matmul_padded_lhs_stage_two_levels(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -432,9 +428,9 @@ fn matmul_padded_lhs_stage_two_levels(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     // This instance's windows of `c`, each initialized once: the level projected
-    // onto `c`'s own axes walks nothing it does not span.
+    // onto `c`'s own dimensions walks nothing it does not span.
     for region in c.over(&outer) {
         let mut c_w = c.at(&region);
         c_w.zero();
@@ -447,15 +443,15 @@ fn matmul_padded_lhs_stage_two_levels(
         let mut stages = Stages::smem_single_at(
             &walk,
             &a_o,
-            StageStorage::Strided,
+            StageStorage::STRIDED,
             comptime!(Some(width)),
-            1usize,
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, region| {
+        stages.walk(walk, |slot, region| {
             let mut c_r = c_o
                 .at(region)
-                .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+                .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
             let b_r = b_o.at(region);
             slot.consume(|a_s| {
                 c_r.mma(a_s, &b_r);
@@ -470,7 +466,7 @@ fn matmul_padded_lhs_stage_two_levels(
 fn matmul_two_levels_smem_then_in_place(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -479,17 +475,24 @@ fn matmul_two_levels_smem_then_in_place(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let mut c = c.tile(&space);
+    let mut c = c.tile_mut(&space);
     c.zero();
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &a, &b, storage, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let c_o = c.at(region);
         slot.consume(|a_s, b_s| {
             for cell in region.over(&inner) {
                 let mut c_r = c_o
                     .at(&cell)
-                    .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+                    .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
                 c_r.mma(&a_s.at(&cell), &b_s.at(&cell));
             }
         });
@@ -501,7 +504,7 @@ fn matmul_two_levels_smem_then_in_place(
 fn matmul_two_levels_smem_then_smem(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -511,16 +514,23 @@ fn matmul_two_levels_smem_then_smem(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     // This instance's windows of `c`, each initialized once: the level projected
-    // onto `c`'s own axes walks nothing it does not span.
+    // onto `c`'s own dimensions walks nothing it does not span.
     for region in c.over(&outer) {
         let mut c_w = c.at(&region);
         c_w.zero();
     }
     let walk = space.over(&outer);
-    let mut stages = Stages::smem(&walk, &a, &b, comptime!(storage.clone()), depth_outer, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage.clone(),
+        comptime!(crate::support::in_flight(depth_outer)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let c_o = c.at(region);
         slot.consume(|a_s, b_s| {
             let cells = region.over(&inner);
@@ -528,14 +538,14 @@ fn matmul_two_levels_smem_then_smem(
                 &cells,
                 a_s,
                 b_s,
-                comptime!(storage.clone()),
-                depth_inner,
+                storage.clone(),
+                comptime!(crate::support::in_flight(depth_inner)),
                 None,
             );
-            inner_ring.pipelined(cells, |slot, cell| {
+            inner_ring.walk(cells, |slot, cell| {
                 let mut c_r = c_o
                     .at(cell)
-                    .accumulating(REGISTER_BLOCK, Semiring::SUM_PROD);
+                    .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
                 slot.consume(|a_i, b_i| {
                     c_r.mma(a_i, b_i);
                 });
@@ -551,22 +561,17 @@ fn matmul_two_levels_smem_then_smem(
 fn promoted_matmul_in_place<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
-    #[comptime] config: RegisterBlock,
+    #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
     #[define(EA)] _acc_dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<EA>(
-        &a,
-        &b,
-        comptime!(Instruction::Registers { config }),
-        semiring,
-    );
+    let c = c.tile_mut(&space);
+    let acc = c.register_accumulator::<EA>(&a, &b, config, semiring);
     for region in space.over(&level) {
         let mut acc_r = acc.at(&region);
         acc_r.mma(&a.at(&region), &b.at(&region));
@@ -574,31 +579,26 @@ fn promoted_matmul_in_place<EA: Numeric>(
     acc.drained_into(&c);
 }
 
-/// [`promoted_matmul_in_place`] over the two-level cube/plane nest a real staged matmul composes: the
-/// block is opened per plane region and contracted along the inner K walk.
+/// [`promoted_matmul_in_place`] over the two-level cube/plane nest a real staged matmul composes:
+/// the block is opened per plane region and contracted along the inner K walk.
 #[cube(launch)]
 fn promoted_matmul_two_levels_in_place<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
-    #[comptime] config: RegisterBlock,
+    #[comptime] config: SoftwareMatmul,
     #[define(EA)] _acc_dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space {
         for plane in cube {
             let c_p = c.at(&plane);
             let a_p = a.at(&plane);
             let b_p = b.at(&plane);
-            let acc = c_p.accumulator::<EA>(
-                &a_p,
-                &b_p,
-                comptime!(Instruction::Registers { config }),
-                Semiring::SUM_PROD,
-            );
+            let acc = c_p.register_accumulator::<EA>(&a_p, &b_p, config, Semiring::SumProd);
             for step in plane {
                 let mut acc_s = acc.at(&step);
                 acc_s.mma(&a_p.at(&step), &b_p.at(&step));
@@ -615,7 +615,7 @@ fn promoted_matmul_two_levels_in_place<EA: Numeric>(
 fn block_matmul_two_levels_smem_below<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -623,22 +623,22 @@ fn block_matmul_two_levels_smem_below<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(
-        &a,
-        &b,
-        comptime!(Instruction::Registers {
-            config: REGISTER_BLOCK
-        }),
-        Semiring::SUM_PROD,
-    );
+    let c = c.tile_mut(&space);
+    let acc = c.register_accumulator::<E>(&a, &b, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
     for outer in space.over(&outer) {
         let acc_o = acc.at(&outer);
         let a_o = a.at(&outer);
         let b_o = b.at(&outer);
         let walk = outer.over(&inner).unrolled();
-        let mut stages = Stages::smem(&walk, &a_o, &b_o, StageStorage::Strided, 1usize, None);
-        stages.pipelined(walk, |slot, cell| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a_o,
+            &b_o,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, cell| {
             let mut acc_r = acc_o.at(cell);
             slot.consume(|a_s, b_s| {
                 acc_r.mma(a_s, b_s);
@@ -657,7 +657,7 @@ fn block_matmul_two_levels_smem_below<E: Numeric>(
 fn cmma_matmul_k_walk<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] storage: StageStorage,
@@ -666,46 +666,18 @@ fn cmma_matmul_k_walk<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(&a, &b, Instruction::Cmma, Semiring::SUM_PROD);
+    let c = c.tile_mut(&space);
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, storage, depth, None);
-    stages.pipelined(walk, |slot, region| {
-        let mut acc_r = acc.at(region);
-        slot.consume(|a_s, b_s| {
-            acc_r.mma(a_s, b_s);
-        });
-    });
-    acc.drained_into(&c);
-}
-
-/// [`cmma_matmul_k_walk`] through the manual-mma instruction, whose fragment transports are
-/// `io`'s.
-#[cube(launch)]
-fn mma_matmul_k_walk<E: Numeric>(
-    a: &TileTensor<'_>,
-    b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
-    space: Partitioning,
-    #[comptime] level: Level,
-    #[comptime] io: MmaIo,
-    #[define(E)] _dtype: ElemType,
-) {
-    let a = a.tile(&space);
-    let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(
+    let mut stages = Stages::smem(
+        &walk,
         &a,
         &b,
-        comptime!(Instruction::Mma {
-            io,
-            operands: MmaOperands::Plain,
-        }),
-        Semiring::SUM_PROD,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
     );
-    let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
             acc_r.mma(a_s, b_s);
@@ -721,7 +693,7 @@ fn mma_matmul_k_walk<E: Numeric>(
 fn cmma_matmul_two_levels_planes<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -730,8 +702,8 @@ fn cmma_matmul_two_levels_planes<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(&a, &b, Instruction::Cmma, Semiring::SUM_PROD);
+    let c = c.tile_mut(&space);
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&outer);
     let mut stages = Stages::smem(
         &walk,
@@ -743,13 +715,15 @@ fn cmma_matmul_two_levels_planes<E: Numeric>(
                 vec![outer.clone(), inner.clone()]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
+            order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&inner) {
@@ -768,7 +742,7 @@ fn cmma_matmul_two_levels_planes<E: Numeric>(
 fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] stage: Level,
     #[comptime] plane: Level,
@@ -778,8 +752,8 @@ fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(&a, &b, Instruction::Cmma, Semiring::SUM_PROD);
+    let c = c.tile_mut(&space);
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&stage);
     let mut stages = Stages::smem(
         &walk,
@@ -791,13 +765,15 @@ fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
                 vec![stage.clone(), plane.clone(), fragment.clone()]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
+            order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
@@ -820,18 +796,19 @@ fn cmma_matmul_three_levels_planes_fragments<E: Numeric>(
 fn cmma_matmul_partition_in_one_call<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] stage: Level,
     #[comptime] plane: Level,
     #[comptime] fragment: Level,
     #[comptime] depth: usize,
+    #[comptime] fragments: FragmentLoads,
     #[define(E)] _dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(&a, &b, Instruction::Cmma, Semiring::SUM_PROD);
+    let c = c.tile_mut(&space);
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&stage);
     let mut stages = Stages::smem(
         &walk,
@@ -843,18 +820,20 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
                 vec![stage.clone(), plane.clone(), fragment.clone()]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
+            order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
                 let mut acc_p = acc_o.at(&region);
-                acc_p.mma(&a_s.at(&region), &b_s.at(&region));
+                acc_p.mma_loading(&a_s.at(&region), &b_s.at(&region), fragments);
             }
         });
     });
@@ -868,7 +847,7 @@ fn cmma_matmul_partition_in_one_call<E: Numeric>(
 fn cmma_matmul_five_levels<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] stage: Level,
     #[comptime] plane: Level,
@@ -880,8 +859,8 @@ fn cmma_matmul_five_levels<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(&a, &b, Instruction::Cmma, Semiring::SUM_PROD);
+    let c = c.tile_mut(&space);
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&stage);
     let mut stages = Stages::smem(
         &walk,
@@ -899,13 +878,15 @@ fn cmma_matmul_five_levels<E: Numeric>(
                 ]
             )
             .leaf()
-            .extents(),
+            .extents()
+            .collect(),
             chunks: RowChunks::InOrder,
+            order: StageOrder::AsSource,
         }),
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);
         slot.consume(|a_s, b_s| {
             for region in region.over(&plane) {
@@ -958,9 +939,9 @@ fn matmul_one_tile_per_cube() {
 }
 
 /// Cubes distributed their boxes in a swizzled order whose strips the grid does not divide: a 3x5
-/// grid in strips of 2 and of 4 along either axis, the last strip narrower than the rest. Each box
-/// must still go to exactly one cube: one distributed twice doubles its product, one distributed to
-/// no cube keeps the poison `c` came in with.
+/// grid in strips of 2 and of 4 along either dimension, the last strip narrower than the rest. Each
+/// box must still go to exactly one cube: one distributed twice doubles its product, one
+/// distributed to no cube keeps the poison `c` came in with.
 #[test]
 fn matmul_ragged_swizzle_distributes_every_box_once() {
     for order in [
@@ -1118,7 +1099,7 @@ enum Binding {
     /// By the input's own statement: its stored tiles read through one projection, unchecked,
     /// the launch's units stated on it. For the two layouts the launcher refuses although this
     /// reads them in bounds: a run of tiles that stops at the edge of the buffer (the launcher
-    /// masks the axis, and nothing is masked inside a storage tile), and lines narrower than a
+    /// masks the dimension, and nothing is masked inside a storage tile), and lines narrower than a
     /// stored tile. Bind those through the launch once the launcher reads them.
     Stated,
 }
@@ -1130,9 +1111,14 @@ impl Binding {
             Binding::Launch => input.arg(launcher, width),
             Binding::Stated => {
                 let space = input.space();
-                let axes: Vec<Axis> = (0..space.rank()).map(|i| space.axis_at(i)).collect();
-                let mut spec = TileSpec::new(Projection::tiled(&axes, &axes.repeat(2)));
-                spec.units = launcher.cube_dim().num_elems() as usize;
+                let dimensions: Vec<Dimension> =
+                    (0..space.rank()).map(|i| space.dimension_at(i)).collect();
+                let pieces: Vec<(Dimension, usize)> = [0, 1]
+                    .into_iter()
+                    .flat_map(|piece| dimensions.iter().map(move |&d| (d, piece)))
+                    .collect();
+                let spec = TileSpec::new(Projection::tiled(&dimensions, &pieces))
+                    .cube_units(launcher.cube_dim().num_elems() as usize);
                 TileTensorLaunch::new(input.tensor_arg(1), input.handle().dtype, width, spec)
             }
         }
@@ -1140,7 +1126,7 @@ impl Binding {
 }
 
 /// Drives [`matmul_smem_ring_scheduled`] for `C = A @ B` over `tiling`, whose last level is the
-/// walk it stages, `depth` regions in flight under `schedule`, on a cube of `units` units reading
+/// walk it stages, `depth` regions in flight, on a cube of `units` units reading
 /// every operand in lines `width` wide, bound as `binding` says.
 #[allow(clippy::too_many_arguments)]
 fn check_matmul_scheduled(
@@ -1149,7 +1135,6 @@ fn check_matmul_scheduled(
     k: usize,
     tiling: Levels,
     depth: usize,
-    schedule: Prefetch,
     units: u32,
     width: usize,
     unrolled: bool,
@@ -1189,15 +1174,14 @@ fn check_matmul_scheduled(
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
         depth,
-        schedule,
         unrolled,
         streamed,
     );
     assert_tiled_matmul(&client, c.handle(), m, n, k, tile_edge);
 }
 
-/// The register-staged schedule against the one it splits, over one slot and two (all it takes),
-/// over a `K` walk of four regions a cube and of one: the last region prefetches nothing, and a
+/// One stage in flight, and two and three held in registers, over a `K` walk of four regions a
+/// cube and of one: the last region prefetches nothing, and a
 /// walk of one region is its prologue alone. Read in scalars and in lines four wide, on one unit,
 /// on a few units of one plane, and on a cube of 70 units over stages of 256 elements, whose lines
 /// they do not divide: every unit fills its share and the last one contracts, so a missing or
@@ -1206,7 +1190,7 @@ fn check_matmul_scheduled(
 /// holds as many units as the host has cores, and a small CI runner has four.
 #[test]
 fn a_register_staged_ring_matches_a_slot_ahead_ring() {
-    // A leaf `edge` wide on every axis, walked along `K`.
+    // A leaf `edge` wide on every dimension, walked along `K`.
     let tiling = |edge: usize| {
         Levels::leaf(&[(M, edge), (N, edge), (K, edge)])
             .walk_every(&[K])
@@ -1231,31 +1215,28 @@ fn a_register_staged_ring_matches_a_slot_ahead_ring() {
             continue;
         }
         for k in ks {
-            for depth in [1, 2] {
-                for schedule in [Prefetch::InSlots, Prefetch::InRegisters] {
-                    check_matmul_scheduled(
-                        edge,
-                        edge,
-                        k,
-                        tiling(leaf),
-                        depth,
-                        schedule,
-                        units,
-                        width,
-                        false,
-                        binding,
-                    );
-                }
+            for depth in [1, 2, 3] {
+                check_matmul_scheduled(
+                    edge,
+                    edge,
+                    k,
+                    tiling(leaf),
+                    depth,
+                    units,
+                    width,
+                    false,
+                    binding,
+                );
             }
         }
     }
 }
 
-/// Every walk of one to seven regions under both schedules, at every depth each takes, walked at
-/// runtime and unrolled: a ring runs the laps whose every region has the one ahead of it to fill
-/// with no branch around the fill, then the laps where the walk runs out with it. Walks shorter
-/// than the ring, one region past it, and ones whose last laps are two all land here; a register ring
-/// three deep prefetches into its slots.
+/// Every walk of one to seven regions with one to four stages in flight, walked at runtime and
+/// unrolled: a ring runs the laps whose every region has the one ahead of it to fill with no
+/// branch around the fill, then the laps where the walk runs out with it. Walks shorter than the
+/// ring, one region past it, and ones whose last laps are two all land here, and past two in
+/// flight a lap brings several register buffers round.
 #[test]
 fn every_walk_length_matches_the_whole_under_both_schedules() {
     let tiling = || {
@@ -1263,27 +1244,20 @@ fn every_walk_length_matches_the_whole_under_both_schedules() {
             .walk_every(&[K])
             .cubes(&[M, N])
     };
-    let schedules: [(Prefetch, &[usize]); 2] = [
-        (Prefetch::InSlots, &[1, 2, 3]),
-        (Prefetch::InRegisters, &[1, 2, 3]),
-    ];
     for regions in 1..=7 {
-        for (schedule, depths) in schedules {
-            for &depth in depths {
-                for unrolled in [false, true] {
-                    check_matmul_scheduled(
-                        8,
-                        8,
-                        4 * regions,
-                        tiling(),
-                        depth,
-                        schedule,
-                        3,
-                        1,
-                        unrolled,
-                        Binding::Launch,
-                    );
-                }
+        for depth in 1..=4 {
+            for unrolled in [false, true] {
+                check_matmul_scheduled(
+                    8,
+                    8,
+                    4 * regions,
+                    tiling(),
+                    depth,
+                    3,
+                    1,
+                    unrolled,
+                    Binding::Launch,
+                );
             }
         }
     }
@@ -1482,11 +1456,11 @@ fn check_matmul_batched(
     assert_equals_approx(&output, &expected, 1e-3).enforce()
 }
 
-/// Selective batch broadcast over two batch axes `B0 = b0`, `B1 = b1`: `lhs` carries
+/// Selective batch broadcast over two batch dimensions `B0 = b0`, `B1 = b1`: `lhs` carries
 /// `B0` (and broadcasts `B1`), `rhs` carries `B1` (and broadcasts `B0`). The merge
 /// rebuilds the full `{B0, B1}` output batch so every operand reads the right slice.
 #[test]
-fn matmul_broadcast_two_batch_axes() {
+fn matmul_broadcast_two_batch_dimensions() {
     check_matmul_broadcast(
         4,
         3,
@@ -1510,11 +1484,12 @@ fn matmul_broadcast_lhs_only() {
     );
 }
 
-/// Both batch axes ride cube-Z at once: `B0` and `B1` are `Spatial { Cube(Z) }`, so the launch
-/// puts their *product* on Z and the walk decodes one cube's `CUBE_POS_Z` back into `(b0, b1)`.
-/// Same broadcast result as the sequential variants; this lets `CpuGemm` parallelise a batch on Z.
+/// Both batch dimensions ride cube-Z at once: `B0` and `B1` are `Spatial { Cube(Z) }`, so the
+/// launch puts their *product* on Z and the walk decodes one cube's `CUBE_POS_Z` back into `(b0,
+/// b1)`. Same broadcast result as the sequential variants; this lets `CpuGemm` parallelise a batch
+/// on Z.
 #[test]
-fn matmul_broadcast_two_batch_axes_on_z() {
+fn matmul_broadcast_two_batch_dimensions_on_z() {
     check_matmul_broadcast(
         4,
         3,
@@ -1526,9 +1501,10 @@ fn matmul_broadcast_two_batch_axes_on_z() {
     );
 }
 
-/// The two-axis broadcast tiled across *two* levels: L0 walks the batch (`batch_edge = 1`) and
+/// The two-dimension broadcast tiled across *two* levels: L0 walks the batch (`batch_edge = 1`) and
 /// stages the whole `4×4` matrix, then L1 tiles that matrix into `2×2` final tiles. The broadcast
-/// (omitted) batch axes must stay correct through both `divide`s; the result is the same matmul.
+/// (omitted) batch dimensions must stay correct through both `divide`s; the result is the same
+/// matmul.
 #[test]
 fn matmul_broadcast_multilevel() {
     check_matmul_broadcast(
@@ -1542,9 +1518,10 @@ fn matmul_broadcast_multilevel() {
     );
 }
 
-/// `C = A @ B` where the batch is two independent axes `B0`, `B1` and each operand carries only
-/// one: `lhs ∈ {B0, M, K}`, `rhs ∈ {B1, K, N}`, `out ∈ {B0, B1, M, N}`. Each operand omits the
-/// batch axis it broadcasts, and the kernel's `Space::merge` fills the omitted axis back wholesale.
+/// `C = A @ B` where the batch is two independent dimensions `B0`, `B1` and each operand carries
+/// only one: `lhs ∈ {B0, M, K}`, `rhs ∈ {B1, K, N}`, `out ∈ {B0, B1, M, N}`. Each operand omits the
+/// batch dimension it broadcasts, and the kernel's `Space::merge` fills the omitted dimension back
+/// wholesale.
 ///
 /// Single tile per matrix (`t³`) with `batch_edge = 1`, so each output batch element is its own
 /// walk point. Every level stages, whatever the caller stacked.
@@ -1596,7 +1573,7 @@ fn check_matmul_broadcast(b0: usize, b1: usize, t: usize, levels: &[Level]) {
             launcher.partitioning_arg(),
             launcher.partitioning().level(0),
             launcher.partitioning().level(1),
-            StageStorage::Strided,
+            StageStorage::STRIDED,
             1,
             1,
         ),
@@ -1708,16 +1685,16 @@ fn check_matmul_cpu(m: usize, n: usize, k: usize, levels: Vec<Level>) {
         launcher.partitioning().level(0),
         runs,
         inner,
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
     assert_tiled_matmul(&client, c.handle(), m, n, k, tile_edge);
 }
 
 /// The "global matmul" shape: M and N stay comptime (`Static`) and only K is `Dynamic`, resolved
-/// from the tensor at runtime while M/N evaluate and unroll: the mixed `merged_space`/`Extents` path
-/// that `all_dynamic` skips. Allocation uses the concrete nest, the kernel the K-dynamic one.
+/// from the tensor at runtime while M/N evaluate and unroll: the mixed `merged_space`/`Extents`
+/// path that `all_dynamic` skips. Allocation uses the concrete nest, the kernel the K-dynamic one.
 #[test]
 fn matmul_cpu_dynamic_k() {
     let client = cubecl::test_device().client();
@@ -1760,20 +1737,21 @@ fn matmul_cpu_dynamic_k() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
     assert_tiled_matmul(&client, c.handle(), m, n, k, edge);
 }
 
-/// N spread across a plane's units (`ComputeScope::Unit`): each unit owns a disjoint column of
-/// the register-leaf output and contracts all of K in registers: the one-row product's perpendicular mapping.
-/// `plane_size == 1` on CPU is one unit doing all of N (still correct); the win is on GPU's units.
+/// N spread across a plane's units (`ComputeScope::Unit`): each unit owns a disjoint column of the
+/// register-leaf output and contracts all of K in registers: the one-row product's perpendicular
+/// mapping. `plane_size == 1` on CPU is one unit doing all of N (still correct); the win is on
+/// GPU's units.
 ///
 /// A bare `units()` declares the split without the unit count; [`Space::resolve_units`] (the
-/// launch's stamping pass) fills it from the hardware `plane_size`, so the Unit axis rides the
-/// warp's units on the cube's X dim.
+/// launch's stamping pass) fills it from the hardware `plane_size`, so the Unit dimension rides the
+/// warp's units on the cube's X axis.
 #[test]
 fn register_matmul_unit_spread_n() {
     let client = cubecl::test_device().client();
@@ -1811,8 +1789,8 @@ fn register_matmul_unit_spread_n() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -1876,17 +1854,17 @@ fn check_padded_rhs_stage((m, n, k): (usize, usize, usize), expected: Vec<f32>) 
     );
     let a_op = launcher
         .arg(a.handle().binding(), f32::elem_type_native())
-        .axes(&[M, K])
+        .dimensions(&[M, K])
         .build()
         .unwrap();
     let b_op = launcher
         .arg(b.handle().binding(), f32::elem_type_native())
-        .axes(&[K, N])
+        .dimensions(&[K, N])
         .build()
         .unwrap();
     let c_op = launcher
         .arg(c.handle().binding(), f32::elem_type_native())
-        .axes(&[M, N])
+        .dimensions(&[M, N])
         .build()
         .unwrap();
 
@@ -1946,17 +1924,17 @@ fn matmul_padded_lhs_stage_direct_tail() {
     );
     let a_op = launcher
         .arg(a.handle().binding(), f32::elem_type_native())
-        .axes(&[M, K])
+        .dimensions(&[M, K])
         .build()
         .unwrap();
     let b_op = launcher
         .arg(b.handle().binding(), f32::elem_type_native())
-        .axes(&[K, N])
+        .dimensions(&[K, N])
         .build()
         .unwrap();
     let c_op = launcher
         .arg(c.handle().binding(), f32::elem_type_native())
-        .axes(&[M, N])
+        .dimensions(&[M, N])
         .build()
         .unwrap();
 
@@ -2018,7 +1996,7 @@ fn matmul_multilevel_staged_then_direct() {
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
-        StageStorage::Strided,
+        StageStorage::STRIDED,
         1,
     );
     assert_tiled_matmul(&client, c.handle(), m, n, k, final_edge);
@@ -2069,10 +2047,11 @@ impl StageLayout {
     fn storage(self, launcher: &Launcher) -> StageStorage {
         match self {
             StageLayout::Tiled => StageStorage::Tiled {
-                block: launcher.partitioning().leaf().extents(),
+                block: launcher.partitioning().leaf().extents().collect(),
                 chunks: RowChunks::InOrder,
+                order: StageOrder::AsSource,
             },
-            StageLayout::Strided => StageStorage::Strided,
+            StageLayout::Strided => StageStorage::STRIDED,
         }
     }
 }
@@ -2180,7 +2159,7 @@ fn matmul_staged_invariant_lhs() {
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
-        StageStorage::Strided,
+        StageStorage::STRIDED,
         1,
         1,
     );
@@ -2204,7 +2183,7 @@ fn matmul_a_level_that_cuts_nothing_is_kept() {
         ),
         Form::Static,
     );
-    // The second level's edges are the first's: every axis's count is 1.
+    // The second level's edges are the first's: every dimension's count is 1.
     let launcher = implied(
         &client,
         Partitioning::new(
@@ -2244,7 +2223,7 @@ fn matmul_a_level_that_cuts_nothing_is_kept() {
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         launcher.partitioning().level(1),
-        StageStorage::Strided,
+        StageStorage::STRIDED,
         1,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -2254,7 +2233,7 @@ fn matmul_a_level_that_cuts_nothing_is_kept() {
 // nothing combines them: a register accumulator drains by storing, so the last cube to arrive
 // erases the others, and one accumulating in place reads, adds and writes back: a lost update.
 //
-// Both are refused (`SplitShare::validate`), and the refusal is unit-tested where it can be
+// Both are refused (`SplitShare::validate`), and the decline is unit-tested where it can be
 // observed, `space::base`. Not here, for the reason `blocked.rs` gives: this one fires inside the
 // kernel, on a worker thread, where `#[should_panic]` never sees it and the launch returns zeros.
 
@@ -2296,8 +2275,8 @@ fn matmul_direct_vectorized() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -2307,21 +2286,21 @@ fn matmul_direct_vectorized() {
 /// Regression for the line-vs-scalar unit bug.
 #[test]
 fn matmul_staged_vectorized() {
-    check_matmul_vectorized((8, 8, 8), Staged::Both, 1);
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Both, 1);
 }
 
 /// The same operands through a depth-2 stages: each region's fill overlaps the previous region's
 /// compute. Depth is the only difference from the staged case above.
 #[test]
 fn matmul_double_buffered_vectorized() {
-    check_matmul_vectorized((8, 8, 8), Staged::Both, 2);
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Both, 2);
 }
 
 /// Depth 3: two fills in flight over one compute. Regression for stages whose drain leaves more
 /// than one slot outstanding.
 #[test]
 fn matmul_triple_buffered_vectorized() {
-    check_matmul_vectorized((8, 8, 8), Staged::Both, 3);
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Both, 3);
 }
 
 /// A depth deeper than the walk has regions: the prologue runs out of regions to prime and every
@@ -2329,7 +2308,7 @@ fn matmul_triple_buffered_vectorized() {
 /// regions: two operands per slot, and Metal caps a kernel's threadgroup arguments at 31.
 #[test]
 fn matmul_buffered_deeper_than_the_walk() {
-    check_matmul_vectorized((8, 8, 8), Staged::Both, 9);
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Both, 9);
 }
 
 /// A depth-2 stages whose walk cuts only `M`: `rhs` spans `K`/`N` alone, so the walk never moves
@@ -2337,20 +2316,32 @@ fn matmul_buffered_deeper_than_the_walk() {
 /// the one sound way for two slots to share a buffer, and why a stage count is derived, not stated.
 #[test]
 fn matmul_double_buffered_with_a_fixed_operand() {
-    check_matmul_vectorized((8, 4, 4), Staged::Both, 2);
+    check_matmul_vectorized((8, 4, 4), StagedOperands::Both, 2);
 }
 
 /// The same fixed operand three slots deep, so two slots reuse the first slot's buffer.
 #[test]
 fn matmul_triple_buffered_with_a_fixed_operand() {
-    check_matmul_vectorized((8, 4, 4), Staged::Both, 3);
+    check_matmul_vectorized((8, 4, 4), StagedOperands::Both, 3);
 }
 
 /// One operand staged beside one read where it lies, at depth 2: the slot rendezvouses for the
 /// staged one alone while the other is read where it lies, in every slot of the stages.
 #[test]
-fn matmul_double_buffered_mixed_residence_vectorized() {
-    check_matmul_vectorized((8, 8, 8), Staged::LhsOnly, 2);
+fn matmul_double_buffered_lhs_staged_vectorized() {
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Lhs, 2);
+}
+
+/// [`matmul_double_buffered_lhs_staged_vectorized`] with the rhs staged instead.
+#[test]
+fn matmul_double_buffered_rhs_staged_vectorized() {
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Rhs, 2);
+}
+
+/// One operand read where it lies beside a stage filled and read in turn.
+#[test]
+fn matmul_single_buffered_mixed_residence_vectorized() {
+    check_matmul_vectorized((8, 8, 8), StagedOperands::Rhs, 1);
 }
 
 /// Double buffering with only the lhs staged, on tiled buffers: `a` takes a shared stage while
@@ -2381,7 +2372,7 @@ fn matmul_double_buffered_with_only_the_lhs_staged() {
         .tile(&[tile_edge, tile_edge])
         .uniform(7, -100.0, 100.0);
 
-    matmul_lhs_smem_ring::launch(
+    matmul_smem_ring_staging::launch(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
@@ -2390,19 +2381,13 @@ fn matmul_double_buffered_with_only_the_lhs_staged() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
+        StagedOperands::Lhs,
         2,
     );
     assert_tiled_matmul(&client, c.handle(), m, n, k, tile_edge);
 }
 
-/// Which operands are staged.
-#[derive(Clone, Copy)]
-enum Staged {
-    Both,
-    LhsOnly,
-}
-
-fn check_matmul_vectorized((m, n, k): (usize, usize, usize), staged: Staged, depth: usize) {
+fn check_matmul_vectorized((m, n, k): (usize, usize, usize), staged: StagedOperands, depth: usize) {
     let client = cubecl::test_device().client();
     let (edge, v) = (4usize, 2usize);
     let launcher = implied(
@@ -2426,32 +2411,18 @@ fn check_matmul_vectorized((m, n, k): (usize, usize, usize), staged: Staged, dep
         .untiled()
         .zeros();
 
-    match staged {
-        Staged::Both => matmul_smem_ring::launch(
-            &client,
-            launcher.cube_count(),
-            launcher.cube_dim(),
-            a.arg(&launcher, v),
-            b.arg(&launcher, v),
-            c.arg(&launcher, v),
-            launcher.partitioning_arg(),
-            one_cube(),
-            None,
-            launcher.partitioning().level(0),
-            depth,
-        ),
-        Staged::LhsOnly => matmul_lhs_smem_ring::launch(
-            &client,
-            launcher.cube_count(),
-            launcher.cube_dim(),
-            a.arg(&launcher, v),
-            b.arg(&launcher, v),
-            c.arg(&launcher, v),
-            launcher.partitioning_arg(),
-            launcher.partitioning().level(0),
-            depth,
-        ),
-    }
+    matmul_smem_ring_staging::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a.arg(&launcher, v),
+        b.arg(&launcher, v),
+        c.arg(&launcher, v),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        staged,
+        depth,
+    );
     assert_matmul_arange(&client, c.handle(), m, n, k);
 }
 
@@ -2498,8 +2469,8 @@ fn register_matmul_promoted_accumulator() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         dtype,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -2545,8 +2516,8 @@ fn tropical_matmul_in_place() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::MIN_SUM,
+        SOFTWARE_MATMUL,
+        Semiring::MinSum,
         f32::elem_type_native(),
     );
 
@@ -2604,8 +2575,8 @@ fn tropical_matmul_promoted() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::MAX_SUM,
+        SOFTWARE_MATMUL,
+        Semiring::MaxSum,
         dtype,
     );
 
@@ -2626,8 +2597,8 @@ fn tropical_matmul_promoted() {
     assert_equals_approx(&output, &expected, 1e-3).enforce()
 }
 
-/// The promoted register accumulator under the two-level cube/plane nest a real staged matmul composes,
-/// with **vectorized** operands (rhs and output in 2-wide lines).
+/// The promoted register accumulator under the two-level cube/plane nest a real staged matmul
+/// composes, with **vectorized** operands (rhs and output in 2-wide lines).
 ///
 /// This once failed to compile on the CPU backend, when the block was allocated scalar and
 /// re-viewed as lines; the block is now allocated at its vector element (`Array<Vector<T, RA>>`),
@@ -2671,7 +2642,7 @@ fn register_matmul_promoted_cube_plane() {
         b.arg(&launcher, 2),
         c.arg(&launcher, 2),
         launcher.partitioning_arg(),
-        REGISTER_BLOCK,
+        SOFTWARE_MATMUL,
         dtype,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -2730,30 +2701,35 @@ fn a_plane_stages_its_own_walk() {
 fn plane_staged_matmul<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] depth: usize,
     #[define(E)] _dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space {
         for plane in cube {
             let c_p = c.at(&plane);
             let a_p = a.at(&plane);
             let b_p = b.at(&plane);
-            let acc = c_p.accumulator::<E>(
+            let acc = c_p.register_accumulator::<E>(
                 &a_p,
                 &b_p,
-                comptime!(Instruction::Registers {
-                    config: REGISTER_BLOCK
-                }),
-                Semiring::SUM_PROD,
+                comptime!(SOFTWARE_MATMUL),
+                Semiring::SumProd,
             );
             let walk = plane.walk();
-            let mut stages = Stages::smem(&walk, &a_p, &b_p, StageStorage::Strided, depth, None);
-            stages.pipelined(walk, |slot, step| {
+            let mut stages = Stages::smem(
+                &walk,
+                &a_p,
+                &b_p,
+                StageStorage::STRIDED,
+                comptime!(crate::support::in_flight(depth)),
+                None,
+            );
+            stages.walk(walk, |slot, step| {
                 let mut acc_s = acc.at(step);
                 slot.consume(|a_s, b_s| {
                     acc_s.mma(a_s, b_s);
@@ -2764,30 +2740,34 @@ fn plane_staged_matmul<E: Numeric>(
     }
 }
 
-/// One body, whatever a plane contracts through: the instruction is an argument, stated once to
-/// [`Tile::accumulator`].
+/// One body, whatever a plane sums into: a register block of `registers`, or the matrix
+/// instruction the device offers where `None`, picked by [`Tile::accumulator`].
 ///
-/// The kernel a derivation writes when it elects a form from what the device offers. It matches
-/// on nothing: the register form reads its operands out of the tiles it was handed and the
-/// matrix forms load fragments, and that difference is the engine's.
+/// Past the accumulator it matches on nothing: the register form reads its operands out of the
+/// tiles it was handed and the matrix forms load fragments, and that difference is the engine's.
 #[cube(launch)]
-fn matmul_on_a_stated_instruction<EA: Numeric>(
+fn matmul_on_either_sum<EA: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
-    #[comptime] instruction: Instruction,
+    #[comptime] registers: Option<SoftwareMatmul>,
     #[define(EA)] _acc_dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space {
         for plane in cube {
             let c_p = c.at(&plane);
             let a_p = a.at(&plane);
             let b_p = b.at(&plane);
-            let acc = c_p.accumulator::<EA>(&a_p, &b_p, instruction, Semiring::SUM_PROD);
+            let acc = match registers {
+                Some(config) => {
+                    c_p.register_accumulator::<EA>(&a_p, &b_p, config, Semiring::SumProd)
+                }
+                None => c_p.accumulator::<EA>(&a_p, &b_p, Semiring::SumProd),
+            };
             for step in plane {
                 let mut acc_s = acc.at(&step);
                 acc_s.mma(&a_p.at(&step), &b_p.at(&step));
@@ -2797,13 +2777,13 @@ fn matmul_on_a_stated_instruction<EA: Numeric>(
     }
 }
 
-/// The register form of [`matmul_on_a_stated_instruction`], which every device runs.
+/// The register form of [`matmul_on_either_sum`], which every device runs.
 ///
-/// What it proves is that the pair is form-blind on the side that asks nothing of the hardware:
+/// What it proves is that the body is form-blind on the side that asks nothing of the hardware:
 /// `operand` hands a register block the tile it was given, so a kernel written for a fragment
-/// form runs unchanged without one; the cmma form is [`instruction_stated_once_runs_on_cmma`].
+/// form runs unchanged without one.
 #[test]
-fn instruction_stated_once_runs_in_registers() {
+fn one_body_runs_in_registers() {
     let client = cubecl::test_device().client();
     let (m, n, k) = (4usize, 4usize, 16usize);
     let (leaf_m, leaf_n, leaf_k) = (2usize, 2usize, 4usize);
@@ -2831,7 +2811,7 @@ fn instruction_stated_once_runs_in_registers() {
         .untiled()
         .uniform(4242, 10., 100.);
 
-    matmul_on_a_stated_instruction::launch(
+    matmul_on_either_sum::launch(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
@@ -2839,9 +2819,7 @@ fn instruction_stated_once_runs_in_registers() {
         b.arg(&launcher, 1),
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
-        Instruction::Registers {
-            config: REGISTER_BLOCK,
-        },
+        Some(SOFTWARE_MATMUL),
         dtype,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -2852,7 +2830,8 @@ fn instruction_stated_once_runs_in_registers() {
 ///
 /// The regression this guards is silent in both directions: `#[unroll(flag)]` rolls the loop
 /// without complaint unless the macro sees `flag` as a comptime binding, and the lap arithmetic
-/// must be constants or the coordinates come out runtime even unrolled. Either slip panics in `Tile::at`.
+/// must be constants or the coordinates come out runtime even unrolled. Either slip panics in
+/// `Tile::at`.
 ///
 /// The other unrolled shape, a fragment stage, needs a fragment leaf and so only runs on
 /// tensor-core hardware ([`cmma_matmul_staged_n_walk_partition`]); this one runs everywhere.
@@ -2945,8 +2924,8 @@ fn register_matmul_lined_lhs() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -2982,8 +2961,8 @@ fn register_matmul_promoted_lined_lhs() {
         c.arg(&launcher, 2),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        REGISTER_BLOCK,
-        Semiring::SUM_PROD,
+        SOFTWARE_MATMUL,
+        Semiring::SumProd,
         dtype,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -3003,7 +2982,7 @@ fn summing_step_matmul_reference(m: usize, n: usize, k: usize) -> Vec<f32> {
 
 /// Both operands lined along `K` with a scalar output: a step consumes a whole line, the block's
 /// units are `K`-partials of one cell, and one horizontal sum collapses them. The rhs is declared
-/// `[N, K]`, which puts its line on the contracted axis.
+/// `[N, K]`, which puts its line on the contracted dimension.
 ///
 /// `budget` sizes the block: too small for the shape and the rolled body runs, indexing its local
 /// arrays at runtime.
@@ -3031,8 +3010,8 @@ fn check_summing_step(launcher: Launcher, (m, n, k): (usize, usize, usize), budg
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        RegisterBlock::new(budget),
-        Semiring::SUM_PROD,
+        SoftwareMatmul::with_register_budget(budget),
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
 
@@ -3061,18 +3040,18 @@ fn register_matmul_summing_step_rolled() {
 /// the output between regions, hence [`a_promoted_folded_step_sums_wider_than_its_output`].
 #[test]
 fn register_matmul_promoted_summing_step() {
-    check_promoted_summing_step(RegisterBlock::new(64));
+    check_promoted_summing_step(SoftwareMatmul::with_register_budget(64));
 }
 
 /// [`register_matmul_promoted_summing_step`] with the block opened for partials: each cell a line
 /// of the run's products, a lane each, summed once at the drain rather than every step.
 #[test]
 fn register_matmul_promoted_partials_step() {
-    check_promoted_summing_step(RegisterBlock::new(64).partials());
+    check_promoted_summing_step(SoftwareMatmul::with_register_budget(64).partials());
 }
 
 /// A promoted block under `config` contracting two operands lined along `K` into a scalar output.
-fn check_promoted_summing_step(config: RegisterBlock) {
+fn check_promoted_summing_step(config: SoftwareMatmul) {
     let client = cubecl::test_device().client();
     let (m, n, k) = (4usize, 4usize, 8usize);
     let launcher = lined_lhs_space(m, n, k);
@@ -3098,7 +3077,7 @@ fn check_promoted_summing_step(config: RegisterBlock) {
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         config,
-        Semiring::SUM_PROD,
+        Semiring::SumProd,
         dtype,
     );
 
@@ -3109,26 +3088,28 @@ fn check_promoted_summing_step(config: RegisterBlock) {
     assert_equals_approx(&output, &expected, 1e-3).enforce()
 }
 
-/// A half-precision output summing a long contraction a line a step: `4096` products of one. Summed in
-/// its own element the cell stops at `2048`, where one more product falls under half its spacing
+/// A half-precision output summing a long contraction a line a step: `4096` products of one. Summed
+/// in its own element the cell stops at `2048`, where one more product falls under half its spacing
 /// and rounds away; carried in `f32` across the walk and cast once on drain, it lands `4096`.
 ///
 /// The property a weight stored along `K` needs from a register block, the summing step being
 /// the only way such a weight contracts.
 #[test]
 fn a_promoted_summing_step_sums_wider_than_its_output() {
-    check_a_promoted_step_sums_wider_than_its_output(RegisterBlock::new(64));
+    check_a_promoted_step_sums_wider_than_its_output(SoftwareMatmul::with_register_budget(64));
 }
 
 /// [`a_promoted_summing_step_sums_wider_than_its_output`] with the block opened for partials: the
 /// lanes are summed at the drain in `f32`, before the cast down to the output's `f16`.
 #[test]
 fn a_promoted_partials_step_sums_wider_than_its_output() {
-    check_a_promoted_step_sums_wider_than_its_output(RegisterBlock::new(64).partials());
+    check_a_promoted_step_sums_wider_than_its_output(
+        SoftwareMatmul::with_register_budget(64).partials(),
+    );
 }
 
 /// A `1x1` cell of an `f16` output summing `4096` products of one in `f32` under `config`.
-fn check_a_promoted_step_sums_wider_than_its_output(config: RegisterBlock) {
+fn check_a_promoted_step_sums_wider_than_its_output(config: SoftwareMatmul) {
     let client = cubecl::test_device().client();
     let (m, n, k) = (1usize, 1usize, 4096usize);
     let launcher = lined_lhs_space(m, n, k);
@@ -3174,7 +3155,7 @@ fn check_a_promoted_step_sums_wider_than_its_output(config: RegisterBlock) {
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         config,
-        Semiring::SUM_PROD,
+        Semiring::SumProd,
         acc,
     );
 
@@ -3186,10 +3167,10 @@ fn check_a_promoted_step_sums_wider_than_its_output(config: RegisterBlock) {
     );
 }
 
-/// The N-D nest at a summing step: two contracted axes, both operands lined along the faster of
-/// them. The reduce nest steps by the served width, so each step lands on a line start.
+/// The N-D nest at a summing step: two contracted dimensions, both operands lined along the faster
+/// of them. The reduce nest steps by the served width, so each step lands on a line start.
 #[test]
-fn register_matmul_summing_step_two_contracted_axes() {
+fn register_matmul_summing_step_two_contracted_dimensions() {
     let client = cubecl::test_device().client();
     let (m, n, k1, k2) = (4usize, 4usize, 2usize, 4usize);
     let k = k1 * k2;
@@ -3225,8 +3206,8 @@ fn register_matmul_summing_step_two_contracted_axes() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        RegisterBlock::new(64),
-        Semiring::SUM_PROD,
+        SoftwareMatmul::with_register_budget(64),
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
 
@@ -3239,9 +3220,10 @@ fn register_matmul_summing_step_two_contracted_axes() {
 
 // ---- the sub-plane reduction: UnitShare::Group --------------------------------------
 
-/// The nest a rows-in-flight one-row product cuts: the plane splits into aligned groups of `group_units`,
-/// each group owning one output row and its units interleaving `K` between them. Every unit holds
-/// a *partial* of the row, so the drain is a segmented reduction: `UnitShare::Group`, not `Plane`.
+/// The nest a rows-in-flight one-row product cuts: the plane splits into aligned groups of
+/// `group_units`, each group owning one output row and its units interleaving `K` between them.
+/// Every unit holds a *partial* of the row, so the drain is a segmented reduction:
+/// `UnitShare::Group`, not `Plane`.
 ///
 /// `groups == 1` is the same nest at `UnitShare::Plane`, which is the case already covered; the
 /// point here is a plane carrying several cells at once.
@@ -3302,8 +3284,8 @@ fn register_matmul_unit_group_reduce() {
         one_cube(),
         None,
         launcher.partitioning().level(0),
-        RegisterBlock::new(edge * n),
-        Semiring::SUM_PROD,
+        SoftwareMatmul::with_register_budget(edge * n),
+        Semiring::SumProd,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -3349,19 +3331,21 @@ fn register_matmul_promoted_unit_group_reduce() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        RegisterBlock::new(edge * n),
-        Semiring::SUM_PROD,
+        SoftwareMatmul::with_register_budget(edge * n),
+        Semiring::SumProd,
         dtype,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
 }
 
-/// The one-row product's own layout, promoted: a plane split into groups, each owning a row, its units
-/// interleaving `K`, and the weight stored along `K` lining both operands along the contraction.
-/// Every unit's block is one line of partials, so the drain reduces line then group and writes once.
+/// The one-row product's own layout, promoted: a plane split into groups, each owning a row, its
+/// units interleaving `K`, and the weight stored along `K` lining both operands along the
+/// contraction. Every unit's block is one line of partials, so the drain reduces line then group
+/// and writes once.
 ///
-/// The memory-backed leaf does both reductions per visit and rounds the cell at each; a half-precision
-/// cell rounds away the walk that way, so this is the block a half-precision one-row product runs in.
+/// The memory-backed leaf does both reductions per visit and rounds the cell at each; a
+/// half-precision cell rounds away the walk that way, so this is the block a half-precision one-row
+/// product runs in.
 #[test]
 fn register_matmul_promoted_summing_step_unit_group_reduce() {
     let client = cubecl::test_device().client();
@@ -3394,8 +3378,8 @@ fn register_matmul_promoted_summing_step_unit_group_reduce() {
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
-        RegisterBlock::new(edge * n),
-        Semiring::SUM_PROD,
+        SoftwareMatmul::with_register_budget(edge * n),
+        Semiring::SumProd,
         dtype,
     );
 
@@ -3453,18 +3437,120 @@ fn cmma_matmul_double_buffered_k_walk_transposed_rhs() {
 }
 
 /// The staged cmma K walk with the lhs stored `{K, M}`: the `A` fragment loads col-major off a
-/// stage whose trailing axis is its rows, as a score kept keys first is read by a product whose
-/// rows are the queries.
+/// stage whose trailing dimension is its rows, as a score kept keys first is read by a product
+/// whose rows are the queries.
 #[test]
 fn cmma_matmul_double_buffered_k_walk_transposed_lhs() {
     check_cmma_matmul_k_walk_with(32, 2, 1, StageLayout::Tiled, Transposed::Lhs);
 }
 
-/// Both operands stored along the output's axes, `{K, M}` and `{N, K}`, as a weight gradient's
-/// are: a strided stage read straight by the `A` and `B` fragments, both col-major.
+/// Both operands stored along the output's dimensions, `{K, M}` and `{N, K}`, as a weight
+/// gradient's are: a strided stage read straight by the `A` and `B` fragments, both col-major.
 #[test]
 fn cmma_matmul_staged_k_walk_transposed_operands() {
     check_cmma_matmul_k_walk_with(16, 1, 1, StageLayout::Strided, Transposed::Both);
+}
+
+/// A plane holding a tile wider than any instruction, its nest stating no instruction: the tile
+/// cuts the plane's `16 × 32` into the calls of the instruction it picks (`8 × 8` cells on Metal),
+/// and the drain lays each cell where it lies.
+#[test]
+fn a_plane_tile_wider_than_its_instruction_is_cut_by_the_tile() {
+    let client = cubecl::test_device().client();
+    if !require_cmma_8x8x8_f32(&client) {
+        return;
+    }
+
+    let (m, n, k) = (16usize, 32usize, 32usize);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(M, m), (N, n), (K, 8)])
+                .walk_every(&[M, N, K])
+                .build(),
+        ),
+        Form::Static,
+    );
+    for layout in [StageLayout::Strided, StageLayout::Tiled] {
+        for v in [1, 4] {
+            let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
+                .untiled()
+                .arange();
+            let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
+                .untiled()
+                .arange();
+            // Poisoned, not zeroed: the kernel zeroes the accumulator.
+            let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+                .untiled()
+                .uniform(4242, 10., 100.);
+            cmma_matmul_k_walk::launch(
+                &client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                a.arg(&launcher, v),
+                b.arg(&launcher, v),
+                c.arg(&launcher, v),
+                launcher.partitioning_arg(),
+                launcher.partitioning().level(0),
+                layout.storage(&launcher),
+                1,
+                f32::elem_type_native(),
+            );
+            assert_matmul_arange(&client, c.handle(), m, n, k);
+        }
+    }
+}
+
+/// A plane holding a tile deeper than any instruction, its nest stating no step of `K`: the tile
+/// walks the plane's `32` of `K` in the steps of the instruction it picks (`8` deep on Metal, in
+/// `f32`, which no fragment loads deeper) and cuts its `16 × 32` into that one's cells.
+#[test]
+fn a_plane_tile_deeper_than_its_instruction_is_walked_by_the_tile() {
+    let client = cubecl::test_device().client();
+    if !require_cmma_8x8x8_f32(&client) {
+        return;
+    }
+
+    let (m, n, k) = (16usize, 32usize, 32usize);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(M, m), (N, n), (K, k)])
+                .walk_every(&[M, N, K])
+                .build(),
+        ),
+        Form::Static,
+    );
+    for layout in [StageLayout::Strided, StageLayout::Tiled] {
+        for v in [1, 4] {
+            let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
+                .untiled()
+                .arange();
+            let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
+                .untiled()
+                .arange();
+            // Poisoned, not zeroed: the kernel zeroes the accumulator.
+            let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+                .untiled()
+                .uniform(4242, 10., 100.);
+            cmma_matmul_k_walk::launch(
+                &client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                a.arg(&launcher, v),
+                b.arg(&launcher, v),
+                c.arg(&launcher, v),
+                launcher.partitioning_arg(),
+                launcher.partitioning().level(0),
+                layout.storage(&launcher),
+                1,
+                f32::elem_type_native(),
+            );
+            assert_matmul_arange(&client, c.handle(), m, n, k);
+        }
+    }
 }
 
 /// The one level always stages, whatever its depth: a cmma leaf cannot consume the global inputs
@@ -3512,18 +3598,18 @@ fn check_cmma_matmul_k_walk_with(
     );
     let storage = layout.storage(&launcher);
 
-    let a_axes: &[Axis] = match transposed {
+    let a_dimensions: &[Dimension] = match transposed {
         Transposed::Lhs | Transposed::Both => &[K, M],
         Transposed::Neither | Transposed::Rhs => &[M, K],
     };
-    let a = TileInput::builder(&client, launcher.space().subspace(a_axes))
+    let a = TileInput::builder(&client, launcher.space().subspace(a_dimensions))
         .untiled()
         .arange();
-    let b_axes: &[Axis] = match transposed {
+    let b_dimensions: &[Dimension] = match transposed {
         Transposed::Rhs | Transposed::Both => &[N, K],
         Transposed::Neither | Transposed::Lhs => &[K, N],
     };
-    let b = TileInput::builder(&client, launcher.space().subspace(b_axes))
+    let b = TileInput::builder(&client, launcher.space().subspace(b_dimensions))
         .untiled()
         .arange();
     // Poisoned, not zeroed: the kernel zeroes the accumulator fragment.
@@ -3569,31 +3655,40 @@ fn check_cmma_matmul_k_walk_with(
     assert_equals_approx(&output, &expected, 1e-3).enforce()
 }
 
-/// [`cmma_matmul_k_walk`] with the instruction stated rather than picked: one body, launched at
-/// a register block and at cmma.
+/// [`cmma_matmul_k_walk`] as one body, launched at a register block of `registers` and, where
+/// `None`, at the matrix instruction [`Tile::accumulator`] picks.
 ///
-/// The whole of the difference between the two is the argument. Nothing below matches on it —
-/// [`Tile::accumulator`] opens what the plane sums into, and `mma` reads the staged operands the
-/// way that accumulator wants them.
+/// The whole of the difference between the two is the accumulator. Nothing below matches on it:
+/// `mma` reads the staged operands the way that accumulator wants them.
 #[cube(launch)]
-fn staged_matmul_on_a_stated_instruction<E: Numeric>(
+fn staged_matmul_on_either_sum<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
-    c: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] storage: StageStorage,
     #[comptime] depth: usize,
-    #[comptime] instruction: Instruction,
+    #[comptime] registers: Option<SoftwareMatmul>,
     #[define(E)] _dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
-    let acc = c.accumulator::<E>(&a, &b, instruction, Semiring::SUM_PROD);
+    let c = c.tile_mut(&space);
+    let acc = match registers {
+        Some(config) => c.register_accumulator::<E>(&a, &b, config, Semiring::SumProd),
+        None => c.accumulator::<E>(&a, &b, Semiring::SumProd),
+    };
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, storage, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        storage,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
             acc_r.mma(a_s, b_s);
@@ -3602,7 +3697,8 @@ fn staged_matmul_on_a_stated_instruction<E: Numeric>(
     acc.drained_into(&c);
 }
 
-/// A grid of manual-mma fragments over `f16` operands, contracted out of a shared stage a slice of
+/// A grid of manual-mma fragments over `f16` operands, the instruction a `16×8` leaf gets,
+/// contracted out of a shared stage a slice of
 /// `K` at a time: each slice loads the grid's `B` fragments once, two to one `ldmatrix`, beside
 /// the `A` column. `B` is stored `{K, N}`, its fragments neighbours along the stage's columns, or
 /// `{N, K}`, neighbours along its rows; both read back the host's product, small integers summed
@@ -3656,22 +3752,23 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
     );
     let a_at = |i: usize, p: usize| ((i * 3 + p) % 7) as f32 - 3.0;
     let b_at = |p: usize, j: usize| ((p * 5 + j) % 9) as f32 - 4.0;
-    let operand = |shape: [usize; 2], axes: &[Axis], value: &dyn Fn(usize, usize) -> f32| {
-        let values = (0..shape[0] * shape[1])
-            .map(|at| value(at / shape[1], at % shape[1]))
-            .collect();
-        let handle = TestInput::builder(client.clone(), shape![shape[0], shape[1]])
-            .dtype(f16_ty)
-            .custom(values)
-            .generate_without_host_data();
-        launcher
-            .arg(handle.binding(), f16_ty)
-            .axes(axes)
-            .vectorize(1)
-            .build()
-            .unwrap_or_else(|refusal| panic!("the operand binds: {refusal}"))
-            .arg()
-    };
+    let operand =
+        |shape: [usize; 2], dimensions: &[Dimension], value: &dyn Fn(usize, usize) -> f32| {
+            let values = (0..shape[0] * shape[1])
+                .map(|at| value(at / shape[1], at % shape[1]))
+                .collect();
+            let handle = TestInput::builder(client.clone(), shape![shape[0], shape[1]])
+                .dtype(f16_ty)
+                .custom(values)
+                .generate_without_host_data();
+            launcher
+                .arg(handle.binding(), f16_ty)
+                .dimensions(dimensions)
+                .vectorize(1)
+                .build()
+                .unwrap_or_else(|decline| panic!("the operand binds: {decline}"))
+                .arg()
+        };
     let expected: Vec<f32> = (0..m * n)
         .map(|at| (0..k).map(|p| a_at(at / n, p) * b_at(p, at % n)).sum())
         .collect();
@@ -3685,7 +3782,7 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
         let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
             .untiled()
             .uniform(4242, 10., 100.);
-        staged_matmul_on_a_stated_instruction::launch(
+        staged_matmul_on_either_sum::launch(
             &client,
             launcher.cube_count(),
             launcher.cube_dim(),
@@ -3694,12 +3791,9 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
             c.arg(&launcher, 1),
             launcher.partitioning_arg(),
             launcher.partitioning().level(0),
-            StageStorage::Strided,
+            StageStorage::STRIDED,
             1,
-            Instruction::Mma {
-                io: MmaIo::default(),
-                operands: MmaOperands::Plain,
-            },
+            None,
             f32_ty,
         );
         let output = HostData::from_tensor_handle(&client, c.handle(), HostDataType::F32);
@@ -3712,28 +3806,27 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
 
 /// The staged body at a register block, which every device runs.
 #[test]
-fn one_staged_body_at_a_register_block() {
-    check_staged_matmul_on_a_stated_instruction(Instruction::Registers {
-        config: REGISTER_BLOCK,
-    });
+fn one_staged_body_at_a_software_matmul() {
+    check_staged_matmul_on_either_sum(Some(SOFTWARE_MATMUL));
 }
 
-/// The same body at cmma, on a device that offers `8x8x8`.
+/// The same body at the matrix instruction the accumulator picks, cmma on a device that offers
+/// `8x8x8`.
 ///
-/// The pair of tests is the claim the stated instruction exists for: a kernel whose form is
-/// *data* is written once. Two tests rather than one loop, so a device without tensor cores
-/// reports the cmma leg as skipped instead of quietly running half the claim.
+/// The pair of tests is the claim: a kernel is written once, whatever its sum holds. Two tests
+/// rather than one loop, so a device without tensor cores reports the cmma leg as skipped instead
+/// of quietly running half the claim.
 #[test]
 fn one_staged_body_at_cmma() {
     let client = cubecl::test_device().client();
     if !require_cmma_8x8x8_f32(&client) {
         return;
     }
-    check_staged_matmul_on_a_stated_instruction(Instruction::Cmma);
+    check_staged_matmul_on_either_sum(None);
 }
 
-/// [`staged_matmul_on_a_stated_instruction`] against the arange reference, at whichever form.
-fn check_staged_matmul_on_a_stated_instruction(instruction: Instruction) {
+/// [`staged_matmul_on_either_sum`] against the arange reference, at whichever form.
+fn check_staged_matmul_on_either_sum(registers: Option<SoftwareMatmul>) {
     let client = cubecl::test_device().client();
     let (m, n, k, edge) = (8usize, 8usize, 16usize, 8usize);
     let launcher = implied(
@@ -3756,7 +3849,7 @@ fn check_staged_matmul_on_a_stated_instruction(instruction: Instruction) {
         .untiled()
         .uniform(4242, 10., 100.);
 
-    staged_matmul_on_a_stated_instruction::launch(
+    staged_matmul_on_either_sum::launch(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
@@ -3767,107 +3860,7 @@ fn check_staged_matmul_on_a_stated_instruction(instruction: Instruction) {
         launcher.partitioning().level(0),
         StageLayout::Tiled.storage(&launcher),
         1,
-        instruction,
-        f32::elem_type_native(),
-    );
-    assert_matmul_arange(&client, c.handle(), m, n, k);
-}
-
-/// The raw-mma twin of `cmma_matmul_staged_k_walk`: the same open → zero → mma → drain kernel,
-/// but the contraction runs through `MmaDefinition::execute` over register fragments rather than
-/// the cooperative `cmma::execute`.
-///
-/// Gated on the backend exposing the manual-mma feature (`features.matmul.mma`); uses the
-/// universal manual transport (`MmaIo::manual()`), so no `ldmatrix`/`stmatrix` path is
-/// taken. Run with `cargo test-metal` / `test-cuda` on a backend that advertises manual mma.
-#[test]
-fn mma_matmul_8x8x8() {
-    let client = cubecl::test_device().client();
-    if !require_mma_8x8x8_f32(&client) {
-        return;
-    }
-
-    let (m, n, k, edge) = (8usize, 8usize, 8usize, 8usize);
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(M, m), (N, n), (K, k)]),
-            Levels::leaf(&[(M, edge), (N, edge), (K, edge)])
-                .walk_every(&[M, N, K])
-                .build(),
-        ),
-        Form::Static,
-    );
-
-    let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
-        .untiled()
-        .arange();
-    let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
-        .untiled()
-        .arange();
-    // Poisoned, not zeroed: the kernel zeroes the accumulator fragment.
-    let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
-        .untiled()
-        .uniform(4242, 10., 100.);
-
-    mma_matmul_k_walk::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        a.arg(&launcher, 1),
-        b.arg(&launcher, 1),
-        c.arg(&launcher, 1),
-        launcher.partitioning_arg(),
-        launcher.partitioning().level(0),
-        MmaIo::manual(),
-        f32::elem_type_native(),
-    );
-    assert_matmul_arange(&client, c.handle(), m, n, k);
-}
-
-/// [`mma_matmul_8x8x8`] with a stage four instructions deep: the fragment is read off the shared
-/// stage one instruction's `k` at a time, whatever layout the target's registers take, and the
-/// steps sum into one accumulator.
-#[test]
-fn mma_matmul_8x8x8_four_instructions_deep() {
-    let client = cubecl::test_device().client();
-    if !require_mma_8x8x8_f32(&client) {
-        return;
-    }
-
-    let (m, n, k) = (8usize, 8usize, 32usize);
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(M, m), (N, n), (K, k)]),
-            Levels::leaf(&[(M, m), (N, n), (K, k)])
-                .walk_every(&[M, N, K])
-                .build(),
-        ),
-        Form::Static,
-    );
-
-    let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
-        .untiled()
-        .arange();
-    let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
-        .untiled()
-        .arange();
-    // Poisoned, not zeroed: the kernel zeroes the accumulator fragment.
-    let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
-        .untiled()
-        .uniform(4242, 10., 100.);
-
-    mma_matmul_k_walk::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        a.arg(&launcher, 1),
-        b.arg(&launcher, 1),
-        c.arg(&launcher, 1),
-        launcher.partitioning_arg(),
-        launcher.partitioning().level(0),
-        MmaIo::manual(),
+        registers,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -3924,7 +3917,7 @@ fn cmma_matmul_plane_partitioned_stage() {
 }
 
 /// [`cmma_matmul_plane_partitioned_stage`] over a `12×12` output its four `8×8` fragments overhang,
-/// every operand bound through the launch, which masks the axes its tiles reach past: each
+/// every operand bound through the launch, which masks the dimensions its tiles reach past: each
 /// plane's fragment bounces through the plane's own window of scratch to land masked, the plane
 /// meeting only itself at the bounce's barriers. Tensor-core only.
 #[test]
@@ -3958,10 +3951,10 @@ fn cmma_matmul_plane_partitioned_stage_bounces_where_it_overhangs() {
     let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
         .untiled()
         .uniform(4242, 10., 100.);
-    let bind = |input: &TileInput, axes: &[Axis]| {
+    let bind = |input: &TileInput, dimensions: &[Dimension]| {
         launcher
             .arg(input.handle().binding(), f32::elem_type_native())
-            .axes(axes)
+            .dimensions(dimensions)
             .build()
             .unwrap()
     };
@@ -4039,10 +4032,10 @@ fn cmma_matmul_plane_partitioned_stage_overhangs_at_f16_fragments() {
     let (c, _) = TestInput::builder(client.clone(), shape![m, n])
         .uniform(4242, 10., 100.)
         .generate_with_f32_host_data();
-    let bind = |handle: &TensorHandle, element, axes: &[Axis]| {
+    let bind = |handle: &TensorHandle, element, dimensions: &[Dimension]| {
         launcher
             .arg(handle.clone().binding(), element)
-            .axes(axes)
+            .dimensions(dimensions)
             .build()
             .unwrap()
     };
@@ -4129,13 +4122,36 @@ fn cmma_matmul_multi_fragment_partition() {
 /// walks the level below it, which steps `K` as well as the cells. Tensor-core only.
 #[test]
 fn cmma_matmul_partition_contracts_in_one_call() {
+    check_cmma_matmul_partition_in_one_call(32, 16, FragmentLoads::Whole);
+}
+
+/// A plane's partition of one fragment contracted in one call steps `K` as a grid does: one
+/// `8x8x8` fragment under a walk of two steps of `K`, never one fragment `16` deep, which a device
+/// offering only `8x8x8` (Metal) fails to compile. Tensor-core only.
+#[test]
+fn cmma_matmul_one_fragment_partition_steps_k() {
+    check_cmma_matmul_partition_in_one_call(16, 8, FragmentLoads::Whole);
+}
+
+/// **A walk of `K` steps under fragments loaded ahead is fenced step by step and sums the same.**
+/// The partitions above, each step's instruction fenced from the next.
+#[test]
+fn cmma_matmul_steps_fenced_ahead_contract_the_same() {
+    let ahead = FragmentLoads::Ahead { steps_ahead: 0 };
+    check_cmma_matmul_partition_in_one_call(32, 16, ahead);
+    check_cmma_matmul_partition_in_one_call(16, 8, ahead);
+}
+
+/// [`cmma_matmul_partition_in_one_call`] on an `m × m` output, `k = 32` staged `16` at a time,
+/// each plane's partition `part` square, of `8x8x8` fragments, loaded as `fragments` says.
+fn check_cmma_matmul_partition_in_one_call(m: usize, part: usize, fragments: FragmentLoads) {
     let client = cubecl::test_device().client();
     if !require_cmma_8x8x8_f32(&client) {
         return;
     }
 
-    let (m, n, k) = (32usize, 32usize, 32usize);
-    let (part, i, stage_k) = (16usize, 8usize, 16usize);
+    let (n, k) = (m, 32usize);
+    let (i, stage_k) = (8usize, 16usize);
     let launcher = implied(
         &client,
         Partitioning::new(
@@ -4172,6 +4188,7 @@ fn cmma_matmul_partition_contracts_in_one_call() {
         launcher.partitioning().level(1),
         launcher.partitioning().level(2),
         2,
+        fragments,
         f32::elem_type_native(),
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
@@ -4247,6 +4264,108 @@ fn cmma_matmul_staged_n_walk_partition() {
 
 // ---- Quantized B (RHS) through the register leaf ---------------------------------------
 //
-// The one-row product's production shape: the *weight* is the streamed RHS at `(K, N) = (d_in, d_out)`, packed
-// along `d_out` (the innermost axis) with one scale per `(k, N-group)` block (`[1, bn]`); A stays
-// float. The RHS's served width drives the accumulator's line width, so `C` launches at that width.
+// The one-row product's production shape: the *weight* is the streamed RHS at `(K, N) = (d_in,
+// d_out)`, packed along `d_out` (the innermost dimension) with one scale per `(k, N-group)` block
+// (`[1, bn]`); A stays float. The RHS's served width drives the accumulator's line width, so `C`
+// launches at that width.
+
+/// Software matmul with `split_edge: true`, `K` split across the plane's units, and overhanging `K`
+/// so some lanes are in bounds while others are at the edge: `seed` and `commit` must remain
+/// converged outside the edge-split branch.
+#[cube(launch)]
+fn unit_split_overhang_matmul_kernel(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] level: Level,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let mut c = c.tile_mut(&space);
+    c.zero();
+    for region in space.over(&level) {
+        let mut c_region = c.at(&region).accumulating(
+            comptime!(SoftwareMatmul::with_register_budget(16).split_edge()),
+            Semiring::SumProd,
+        );
+        c_region.mma(&a.at(&region), &b.at(&region));
+    }
+}
+
+#[test]
+fn unit_split_overhang_matmul_converges_across_edge_split() {
+    let client = cubecl::test_device().client();
+    let plane_size = client.properties().hardware.plane_size_max as usize;
+    let (m, n, kr) = (2usize, 2usize, 2usize);
+    // The first half of the units' `kr`-long runs lie in bounds, the next straddles the edge and
+    // the rest lie past it, at a plane of 32 and of 64 alike.
+    let k = (plane_size / 2) * kr + 1;
+
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(K, kr)]).units(&[(K, plane_size)]).build(),
+        ),
+        Form::Static,
+    );
+
+    let f32_ty = f32::elem_type_native();
+    let (a_handle, a_data) = TestInput::builder(client.clone(), shape![m, k])
+        .dtype(f32_ty)
+        .uniform(11, -1.0, 1.0)
+        .generate_with_f32_host_data();
+    let (b_handle, b_data) = TestInput::builder(client.clone(), shape![k, n])
+        .dtype(f32_ty)
+        .uniform(13, -1.0, 1.0)
+        .generate_with_f32_host_data();
+    let c_handle = TestInput::builder(client.clone(), shape![m, n])
+        .dtype(f32_ty)
+        .zeros()
+        .generate_without_host_data();
+
+    let a_bound = launcher
+        .arg(a_handle.binding(), f32_ty)
+        .dimensions(&[M, K])
+        .vectorize(1)
+        .build()
+        .unwrap();
+    let b_bound = launcher
+        .arg(b_handle.binding(), f32_ty)
+        .dimensions(&[K, N])
+        .vectorize(1)
+        .build()
+        .unwrap();
+    let c_bound = launcher
+        .arg(c_handle.clone().binding(), f32_ty)
+        .dimensions(&[M, N])
+        .vectorize(1)
+        .build()
+        .unwrap();
+
+    unit_split_overhang_matmul_kernel::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a_bound.arg(),
+        b_bound.arg(),
+        c_bound.arg(),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+    );
+
+    let got = HostData::from_tensor_handle(&client, c_handle, HostDataType::F32);
+    for i in 0..m {
+        for j in 0..n {
+            let want: f32 = (0..k)
+                .map(|p| a_data.get_f32(&[i, p]) * b_data.get_f32(&[p, j]))
+                .sum();
+            assert!(
+                (got.get_f32(&[i, j]) - want).abs() < 1e-3,
+                "mismatch at ({i}, {j}): got {}, want {want}",
+                got.get_f32(&[i, j])
+            );
+        }
+    }
+}

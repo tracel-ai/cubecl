@@ -1,19 +1,22 @@
 use alloc::sync::Arc;
-use cubecl_common::{device::ServiceId, device_handle::DeviceHandle};
-use cubecl_environment::{stream::StreamId, sync::Mutex};
+use cubecl_common::device::ServiceId;
+use cubecl_environment::stream::StreamId;
 use cubecl_zspace::{Shape, Strides};
 
 use crate::{
     memory_management::{
         ManagedMemoryBinding, ManagedMemoryHandle, ManagedMemoryId, WeakMemoryBinding,
+        WriteFailureRecord,
     },
-    server::{CopyDescriptor, Server, ServerError, TensorMapBinding},
+    server::{CopyDescriptor, IoError, PeerAccess, TensorMapBinding},
 };
+use cubecl_environment::backtrace::BackTrace;
 
-/// How two handles' bytes relate.
+/// How two handles' bytes relate within one allocation. Handles over different allocations are
+/// [`Disjoint`](Overlap::Disjoint), even two imports of the same host memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlap {
-    /// No byte in common.
+    /// No byte of one allocation in common.
     Disjoint,
     /// The same bytes.
     Same,
@@ -37,7 +40,7 @@ pub struct Handle {
     /// The stream where the data was created.
     pub stream: StreamId,
     /// Length of the underlying buffer ignoring offsets
-    pub(crate) size: u64,
+    pub size: u64,
     /// The address kernels on other devices bind this memory at, once the
     /// owning client [shared](crate::client::Client::share_with_peers) it.
     pub peer: Option<PeerMemory>,
@@ -55,10 +58,11 @@ pub struct Handle {
 /// order them by synchronizing the devices, or by handing off inside the
 /// kernels through system-scope atomics.
 ///
-/// Failures cross over through it. The owner marks it when work that should
-/// have written the memory failed, so a peer kernel reading it does not run on
-/// stale bytes, and a peer kernel that failed to write it marks it and taints
-/// the buffer on its owner, so a read there fails on the cause.
+/// Failures cross over through the allocation's
+/// [`WriteFailureRecord`](crate::memory_management::WriteFailureRecord), set up
+/// when the owner shared it: a peer kernel reading a range a failed write left
+/// does not run on stale bytes, and a read on the owner of a range a failed
+/// peer kernel was writing fails on the cause.
 #[derive(Clone)]
 pub struct PeerMemory {
     inner: Arc<PeerMemoryInner>,
@@ -69,55 +73,22 @@ struct PeerMemoryInner {
     pin: ManagedMemoryBinding,
     /// The device address of the allocation's first byte.
     address: u64,
-    /// The device that owns the memory, which a peer's failure is reported to.
-    owner: DeviceHandle<dyn Server>,
-    /// The failure the memory carries, as far as peers are concerned.
-    failure: Mutex<Option<ServerError>>,
 }
 
 impl PeerMemory {
-    /// Memory at `address` on `owner`, held in place by `pin`.
+    /// Memory at `address`, held in place by `pin`.
     ///
     /// Only the owning client builds one, from the address its device
     /// resolved: a kernel dereferences the address as it is.
-    pub(crate) fn new(
-        pin: ManagedMemoryBinding,
-        address: u64,
-        owner: DeviceHandle<dyn Server>,
-    ) -> Self {
+    pub(crate) fn new(pin: ManagedMemoryBinding, address: u64) -> Self {
         Self {
-            inner: Arc::new(PeerMemoryInner {
-                pin,
-                address,
-                owner,
-                failure: Mutex::new(None),
-            }),
+            inner: Arc::new(PeerMemoryInner { pin, address }),
         }
     }
 
     /// The device address of the allocation's first byte.
     pub fn address(&self) -> u64 {
         self.inner.address
-    }
-
-    /// The device that owns the memory.
-    pub fn owner(&self) -> &DeviceHandle<dyn Server> {
-        &self.inner.owner
-    }
-
-    /// The failure of the work that should have written the memory last, if it failed.
-    pub fn failure(&self) -> Option<ServerError> {
-        self.inner.failure.lock().clone()
-    }
-
-    /// The work that should have written the memory failed with `error`.
-    pub fn fail(&self, error: ServerError) {
-        *self.inner.failure.lock() = Some(error);
-    }
-
-    /// Work writing the memory was enqueued. Whether it carried a failure until now.
-    pub fn repair(&self) -> bool {
-        self.inner.failure.lock().take().is_some()
     }
 
     /// Whether this is the memory `binding` names.
@@ -199,14 +170,21 @@ impl Handle {
 
     /// Returns the [`BufferBinding`] corresponding to the current handle.
     pub fn binding(self) -> BufferBinding {
+        self.to_binding()
+    }
+
+    /// The [`BufferBinding`] for this handle, which stays where it is (see
+    /// [`ManagedMemoryHandle::to_binding`]).
+    #[doc(hidden)]
+    pub fn to_binding(&self) -> BufferBinding {
         BufferBinding {
-            memory: self.memory.binding(),
+            memory: self.memory.to_binding(),
             service: self.service,
             offset_start: self.offset_start,
             offset_end: self.offset_end,
             stream: self.stream,
             size: self.size,
-            peer: self.peer,
+            peer: self.peer.clone(),
         }
     }
 
@@ -245,14 +223,14 @@ impl Handle {
             handle: self.binding(),
         }
     }
-    /// How this handle's bytes relate to `other`'s.
+    /// How this handle's bytes relate to `other`'s, within one allocation.
     pub fn overlap(&self, other: &Self) -> Overlap {
         let bytes = |handle: &Self| {
             handle.offset_start.unwrap_or(0)..handle.size - handle.offset_end.unwrap_or(0)
         };
         let mine = bytes(self);
         let theirs = bytes(other);
-        if self.memory.descriptor().id != other.memory.descriptor().id
+        if self.memory.descriptor().id() != other.memory.descriptor().id()
             || mine.end <= theirs.start
             || theirs.end <= mine.start
         {
@@ -308,18 +286,28 @@ pub struct PeerBinding {
     binding: BufferBinding,
     /// The device address of the bound bytes, offsets applied.
     address: u64,
+    required_access: PeerAccess,
 }
 
 impl PeerBinding {
     /// `binding` at the address its owner shared, or `None` when it was
     /// never shared, or the shared memory is not the memory it names.
-    pub fn new(binding: BufferBinding) -> Option<Self> {
+    pub fn new(binding: BufferBinding, required_access: PeerAccess) -> Option<Self> {
         let peer = binding.peer.as_ref()?;
         if !peer.names(&binding) {
             return None;
         }
         let address = peer.address() + binding.offset_start.unwrap_or(0);
-        Some(Self { binding, address })
+        Some(Self {
+            binding,
+            address,
+            required_access,
+        })
+    }
+
+    /// Access required by the kernel parameter's declared element type.
+    pub fn required_access(&self) -> PeerAccess {
+        self.required_access
     }
 
     /// The buffer on its own device.
@@ -407,6 +395,41 @@ impl WeakBufferBinding {
 }
 
 impl BufferBinding {
+    /// Whether the device may write this memory.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for [imported](crate::client::Client::import_host_memory)
+    /// host memory, which the device only reads.
+    pub fn ensure_device_writable(&self) -> Result<(), IoError> {
+        match self.memory.descriptor().is_device_writable() {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason: "imported host memory is read-only on the device".into(),
+                backtrace: BackTrace::capture(),
+            }),
+        }
+    }
+
+    /// Whether a peer, a collective or a transfer between devices may hold this memory.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for [imported](crate::client::Client::import_host_memory)
+    /// host memory: the work of another stream may still read it after the bindings keeping it
+    /// imported are released.
+    pub fn ensure_shareable(&self) -> Result<(), IoError> {
+        match self.memory.descriptor().is_shareable() {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason:
+                    "imported host memory stays on its device: import it on each device instead"
+                        .into(),
+                backtrace: BackTrace::capture(),
+            }),
+        }
+    }
+
     /// This binding, without keeping its memory reserved.
     pub fn downgrade(&self) -> WeakBufferBinding {
         WeakBufferBinding {
@@ -430,6 +453,13 @@ impl BufferBinding {
     /// writing through it lands.
     pub fn range(&self) -> core::ops::Range<u64> {
         self.offset_start.unwrap_or(0)..self.size - self.offset_end.unwrap_or(0)
+    }
+
+    /// The taint of the allocation this binding names, once it is shared
+    /// with peers: its failures are held there instead of on its slice.
+    #[doc(hidden)]
+    pub fn write_failures(&self) -> Option<&WriteFailureRecord> {
+        self.memory.descriptor().write_failures()
     }
 
     /// The identity a claim on this binding is stored under: the allocation

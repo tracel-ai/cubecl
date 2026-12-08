@@ -8,6 +8,7 @@ license.workspace = true
 name = "cubecl-llvm"
 readme.workspace = true
 repository = "https://github.com/tracel-ai/cubecl/tree/main/crates/cubecl-llvm"
+rust-version.workspace = true
 version.workspace = true
 
 
@@ -26,7 +27,6 @@ jitdump = []
 pliron-dump = []
 std = ["cubecl-core/std", "cubecl-runtime/std"]
 
-tracing = ["cubecl-core/tracing", "cubecl-runtime/tracing", "cubecl-opt/tracing"]
 amdgpu = []
 nvptx = ["cubecl-core/nvidia"]
 

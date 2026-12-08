@@ -30,7 +30,12 @@ pub(crate) fn handle_command(
                 "cubecl-metal".to_string(),
             ]);
         }
+        // `--only` names every crate to test, so the feature runs of other crates are left out.
+        let feature_runs = args.only.is_empty();
         base_commands::test::handle_command(args.try_into().unwrap(), env, context)?;
+        if !feature_runs {
+            return Ok(());
+        }
         // Specific additional commands to test specific features
         // cubecl-wgpu with exclusive-memory-only
         build_helpers::custom_crates_tests(

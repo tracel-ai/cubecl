@@ -31,8 +31,26 @@ use crate::sync::{Arc, LazyLock, Mutex};
 
 pub use crate::persistence::{CacheOption, Namespace, Store, StoreOptions};
 
+mod build_stamp;
+pub use build_stamp::*;
+
+mod environment_bundle;
+pub use environment_bundle::*;
+
 mod id;
 pub use id::*;
+
+#[cfg(native_cache)]
+mod scratch_file;
+
+mod prune;
+pub use prune::*;
+
+mod summary;
+pub use summary::*;
+
+mod work_uses;
+pub use work_uses::*;
 
 /// The environment used when none is chosen.
 pub const DEFAULT: &str = "default";
@@ -133,8 +151,7 @@ pub fn activate<N: AsRef<str>>(name: N) {
 /// another for backends that key by it rather than by a file path.
 ///
 /// The database backend already isolates environments by their file path; the
-/// in-memory fallback ([`MemoryStorage`](crate::persistence::MemoryStorage))
-/// has no file, so it scopes its process-wide entries by this instead, and a
+/// in-memory fallback has no file, so it scopes its process-wide entries by this instead, and a
 /// switch reaches it the same way. On targets with a file system the identity
 /// is the database path, which folds in the name, the root and any mounted
 /// file; elsewhere the name is the whole identity, since [`load`]/[`set_root`]
@@ -290,7 +307,10 @@ pub fn list() -> Vec<String> {
 pub async fn open() {
     #[cfg(any(native_cache, browser_cache))]
     if let Err(error) = crate::persistence::database::open_ahead().await {
-        log::warn!("Unable to open the Turso cache ahead of its use: {error}");
+        log::warn!(
+            "Unable to open the {} cache ahead of its use: {error}",
+            crate::persistence::sql::ENGINE
+        );
     }
 }
 
@@ -357,7 +377,16 @@ impl Bundle {
 ///
 /// This is what you consult before bundling, to see which namespaces are warm
 /// and worth shipping.
+///
+/// A database that refuses the count reads as empty, and the database logs
+/// why.
 pub fn namespaces() -> Vec<crate::persistence::NamespaceSummary> {
+    active_namespaces().unwrap_or_default()
+}
+
+/// [`namespaces`], failing when the active environment's database opened and
+/// refused the count.
+pub(crate) fn active_namespaces() -> Result<Vec<crate::persistence::NamespaceSummary>, String> {
     #[cfg(any(native_cache, browser_cache))]
     if crate::persistence::database::database().is_ok() {
         return crate::persistence::database::summary();
@@ -365,7 +394,7 @@ pub fn namespaces() -> Vec<crate::persistence::NamespaceSummary> {
 
     // No database means nothing was ever written durably; whatever this
     // process warmed is in memory.
-    crate::persistence::MemoryStorage::namespaces()
+    Ok(crate::persistence::MemoryEntryKeeper::namespaces())
 }
 
 #[cfg(test)]

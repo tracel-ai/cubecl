@@ -25,8 +25,8 @@ impl<F: Float + CubeElement> Benchmark for ReductionBench<F> {
         format!("{}-reduction-{:?}", self.client.name(), self.input_shape).to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).expect("Failed to synchronize device")
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn execute(&self, input: Self::Input) -> Result<Self::Output, String> {

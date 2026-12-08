@@ -1,5 +1,7 @@
 use cubecl_core::ir::{
-    dialect::synchronization::{SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp, SyncScope},
+    dialect::synchronization::{
+        FenceOp, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp, SyncScope,
+    },
     prelude::*,
 };
 
@@ -78,8 +80,23 @@ cuda_op!(SyncOp, |op, ctx| {
     .into()
 });
 
+// CUDA has only the sequentially consistent fence, stronger than any order asked for. A unit's
+// own accesses are ordered at the block's scope for the plane and the cube alike.
+cuda_op!(FenceOp, |op, ctx| {
+    match op.scope(ctx).0 {
+        SyncScope::Plane | SyncScope::Cube => "__threadfence_block();\n",
+        SyncScope::Device => "__threadfence();\n",
+        SyncScope::System => "__threadfence_system();\n",
+        SyncScope::Unit => unreachable!("a unit fence is dropped at expansion"),
+    }
+    .into()
+});
+
 // `__syncwarp` already orders every memory the warp's threads wrote, global included.
 cuda_op!(SyncPlaneStorageOp, |_, _| "__syncwarp();\n".into());
+
+// CUDA C++ has no way to fence NVCC's scheduler.
+cuda_op!(ScheduleBarrierOp, |_, _| String::new());
 
 cuda_op!(SyncAsyncProxyOp, |_, _| {
     "cuda::device::experimental::fence_proxy_async_shared_cta();".into()

@@ -1,13 +1,13 @@
 use cubecl_core::{
     self as cubecl, define_scalar, define_size,
-    frontend::polyfills::{expand_dp4a_polyfill, powi_int},
+    frontend::polyfills::{expand_byte_permute_polyfill, expand_dp4a_polyfill, powi_int},
     ir::{
         dialect::{
             bitwise::*,
             cmp::*,
             general::{BoolAndOp, BoolOrOp},
             math::*,
-            memory::{self, IndexOp},
+            memory::{self, IndexOp, StructFieldOp},
         },
         interfaces::TypedExt,
         prelude::*,
@@ -46,6 +46,18 @@ impl LowerOp for Dp4aOp {
         )]
     }
 }
+
+#[op_interface_impl]
+impl LowerOp for BytePermuteOp {
+    fn should_lower(&self, ctx: &Context) -> bool {
+        ctx.target() == Target::Metal
+    }
+
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        vec![expand_byte_permute_polyfill(scope, self)]
+    }
+}
+unrolling!(BytePermuteOp);
 
 macro_rules! operator {
     ($name:ident, $op:expr) => {
@@ -475,6 +487,9 @@ no_half!(RhypotOp);
 
 shared_op_with_out!(IndexOp, |op, ctx| {
     format!("&{}", fmt_index(ctx, op.base(ctx), op.index(ctx)))
+});
+shared_op_with_out!(StructFieldOp, |op, ctx| {
+    format!("&{}->_{}", op.base(ctx).name(ctx), op.field(ctx).0)
 });
 
 pub fn fmt_index(ctx: &Context, list: Value, index: Value) -> String {
