@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use cubecl_environment::sync::Once;
 
@@ -10,8 +11,9 @@ use super::WriteFailureRecord;
 /// pools move the allocation after the handle exists (on `reserve`, `bind` or a
 /// relocation), so the location is updated through a shared reference.
 ///
-/// All mutation happens on the device thread, so `Relaxed` is all the ordering
-/// it needs, and on the targets that matter that is a plain load and store.
+/// The location is only changed on the device thread, so `Relaxed` is all the
+/// ordering it needs, and on the targets that matter that is a plain load and
+/// store. The write failure record of a shared allocation keeps its own lock.
 /// Being atomic rather than a `Cell` is what makes the descriptor `Sync` by
 /// construction: these methods are public so the pools in `cubecl-server` can
 /// reach them, and anything public can be called from any thread.
@@ -23,7 +25,7 @@ pub struct ManagedMemoryDescriptor {
     /// failures live here, for its owner and its peers alike. On the
     /// descriptor so it ends with the allocation and a reused slice never
     /// sees it.
-    write_failures: Once<WriteFailureRecord>,
+    write_failures: Once<Box<WriteFailureRecord>>,
 }
 
 /// The id of one allocation, never given to another.
@@ -125,13 +127,13 @@ impl ManagedMemoryDescriptor {
     /// [`write_failures`](Self::write_failures) record from now on.
     #[doc(hidden)]
     pub fn share(&self) {
-        self.write_failures.call_once(WriteFailureRecord::default);
+        self.write_failures.call_once(Box::default);
     }
 
     /// The record of the allocation's write failures, once it is shared.
     #[doc(hidden)]
     pub fn write_failures(&self) -> Option<&WriteFailureRecord> {
-        self.write_failures.get()
+        self.write_failures.get().map(|record| &**record)
     }
 
     /// The index of the allocation's slice in its page.

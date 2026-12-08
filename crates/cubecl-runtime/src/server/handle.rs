@@ -457,6 +457,7 @@ impl BufferBinding {
 
     /// The taint of the allocation this binding names, once it is shared
     /// with peers: its failures are held there instead of on its slice.
+    #[doc(hidden)]
     pub fn write_failures(&self) -> Option<&WriteFailureRecord> {
         self.memory.descriptor().write_failures()
     }
