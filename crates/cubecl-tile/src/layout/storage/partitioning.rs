@@ -39,6 +39,9 @@ pub struct StoragePartitioning {
     rest_counts: SmallVec<[Option<usize>; MAX_RANK]>,
     /// How far apart the coarsest pieces start: back to back where `None`.
     stagger: Option<Stagger>,
+    /// The dimension whose piece the stagger pads, where one is named
+    /// ([`staggered_along`](Self::staggered_along)); the coarsest piece that steps otherwise.
+    stagger_along: Option<Dimension>,
     /// The dimension of the finest piece that some finer piece of its own lies outside of, where a
     /// buffer's order has one: the tiles and the order stop before it, as no tile holds it.
     unnested: Option<Dimension>,
@@ -64,6 +67,23 @@ impl StoragePartitioning {
     pub fn staggered(self, stagger: Stagger) -> Self {
         Self {
             stagger: Some(stagger),
+            stagger_along: None,
+            ..self
+        }
+    }
+
+    /// This partitioning with the pieces of `dimension`'s rest laid `stagger` apart, and every
+    /// coarser piece stepping by whole padded pieces: the runs a coarser piece groups lie as
+    /// they would with that piece folded into `dimension`'s, each run a pitch from the last.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is in the [`order`](Self::order); where its rest is a single piece, the
+    /// stagger pads nothing.
+    pub fn staggered_along(self, stagger: Stagger, dimension: Dimension) -> Self {
+        Self {
+            stagger: Some(stagger),
+            stagger_along: Some(dimension),
             ..self
         }
     }
@@ -170,6 +190,7 @@ impl StoragePartitioning {
             order: rest.iter().map(|&(axis, _, _)| label(axis)).collect(),
             rest_counts,
             stagger: None,
+            stagger_along: None,
             unnested,
         })
     }
@@ -196,6 +217,7 @@ impl StoragePartitioning {
             order: SmallVec::from_slice(order),
             rest_counts: SmallVec::new(),
             stagger: None,
+            stagger_along: None,
             unnested: None,
         }
     }
@@ -232,6 +254,7 @@ impl StoragePartitioning {
             order: &self.order,
             rest_counts: &self.rest_counts,
             stagger: self.stagger,
+            stagger_along: self.stagger_along,
             unnested: self.unnested,
         }
     }
@@ -248,6 +271,8 @@ pub struct StatedStoragePartitioning<'a> {
     /// The count of each piece of `order` read off a buffer: a Position Usage.
     pub rest_counts: &'a [Option<usize>],
     pub stagger: Option<Stagger>,
+    /// The dimension whose piece the stagger pads; the coarsest piece that steps where `None`.
+    pub stagger_along: Option<Dimension>,
     pub unnested: Option<Dimension>,
 }
 
@@ -286,10 +311,12 @@ impl<'a> StatedStoragePartitioning<'a> {
         })?;
         let tiling = Tiling::new(&self.fragments(&dimensions))
             .map_err(Decline::StoragePiecesUnrecordable)?;
-        // A piece of one steps nowhere, so the stagger pads the coarsest piece that steps.
-        let staggered = self
-            .stagger
-            .zip(pieces.iter().rposition(|piece| piece.count > 1));
+        // A piece of one steps nowhere, so the stagger pads the coarsest piece that steps, of the
+        // dimension it is laid along where it names one.
+        let padded = |piece: &Piece| {
+            piece.count > 1 && self.stagger_along.is_none_or(|along| piece.dimension == along)
+        };
+        let staggered = self.stagger.zip(pieces.iter().rposition(padded));
         let strides: PieceList<usize> = pieces
             .iter()
             .enumerate()
@@ -656,6 +683,34 @@ mod tests {
             .find(|&(extent, _)| extent == 256)
             .expect("4096 / 16 should tile down K");
         assert_eq!(k_rest.1, 3 * 256);
+    }
+
+    /// A stagger laid along a finer piece of the grid pads that piece, and the coarser one steps
+    /// by whole padded pieces: strips of `[k, 2, n]`, a pair of them along N, each strip a pitch
+    /// from the last, as one dimension's strips would lie.
+    #[test]
+    fn a_stagger_along_a_dimension_pads_its_piece() {
+        const S: Dimension = Dimension(7);
+        let stagger = Stagger::new(1024, 4).expect("a 4-bit value should divide a transaction");
+        let pairs = StorageLevels::new(&[(K, 16)])
+            .tile(&[(N, 32)])
+            .grid(&[K, S, N])
+            .staggered_along(stagger, S);
+        // Each strip is 4096 values down K by 32 along N, 512 transactions: 513 hold it.
+        let geometry = pairs.physical(&[(K, 4096), (S, 2), (N, 96)]).unwrap();
+        let labels = geometry.labels(&[K, S, N]).unwrap();
+        let stride = |dimension: Dimension, extent: usize| {
+            geometry
+                .as_stated()
+                .axes()
+                .zip(&labels)
+                .find(|&((size, _), &label)| label == dimension && size == extent)
+                .map(|((_, stride), _)| stride)
+                .expect("the grid should hold the piece")
+        };
+        let strip = stagger.pitch(4096 * 32);
+        assert_eq!(stride(S, 2), strip);
+        assert_eq!(stride(N, 3), 2 * strip);
     }
 
     /// An untiled buffer states no tiles: its order is its axes by stride.
