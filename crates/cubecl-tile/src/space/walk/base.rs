@@ -618,15 +618,24 @@ impl Iterable for WalkExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        self.expand_with_no_speculate(scope, false, body)
+    }
+
+    fn expand_with_no_speculate(
+        self,
+        scope: &Scope,
+        no_speculate: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
         match self.expansion() {
             WalkExpansion::Bounded { sure, most } => self.expand_bounded(scope, body, sure, most),
-            WalkExpansion::Strided => self.expand_strided(scope, body),
-            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll),
+            WalkExpansion::Strided => self.expand_strided(scope, body, no_speculate),
+            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll, no_speculate),
         }
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_steps(scope, body, true)
+        self.expand_steps(scope, body, true, false)
     }
 
     /// The region count when it is a constant, so a single region needs no loop.
@@ -809,9 +818,15 @@ impl WalkExpand {
 
     /// `body` over the regions of a walk whose units take its one dimension in turns, as a
     /// stride from the unit's place.
-    fn expand_strided(&self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+    fn expand_strided(
+        &self,
+        scope: &Scope,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+        no_speculate: bool,
+    ) {
         let (first, lines, units) = self.__expand_stride_method(scope);
-        range_stepped::expand(scope, first, lines, units).expand(scope, &mut |scope, tile| {
+        let tiles = range_stepped::expand(scope, first, lines, units);
+        tiles.expand_with_no_speculate(scope, no_speculate, &mut |scope, tile| {
             body(scope, self.__expand_region_at_tile_method(scope, tile))
         });
     }
@@ -822,6 +837,7 @@ impl WalkExpand {
         scope: &Scope,
         body: &mut dyn FnMut(&Scope, RegionExpand),
         unroll: bool,
+        no_speculate: bool,
     ) {
         let start = 0usize.into_expand(scope);
         let total = self.__expand_total_method(scope);
@@ -830,7 +846,7 @@ impl WalkExpand {
         if unroll {
             range.expand_unroll(scope, &mut each)
         } else {
-            range.expand(scope, &mut each)
+            range.expand_with_no_speculate(scope, no_speculate, &mut each)
         }
     }
 }

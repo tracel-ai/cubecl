@@ -34,8 +34,9 @@ arise when trying to execute that kernel.
 
 At a divergent branch, the optimizer may hoist work out of the branches so it runs once for every
 unit instead of once on each path. When each branch reads different memory, such as one input out of
-many, that turns one read into a read per branch. Mark the `if` with `no_speculate` to keep its work
-inside the branch.
+many, that turns one read into a read per branch. Mark the `if` with `no_speculate` to stop this
+speculation at that branch. `for`, `while` and `loop` take the same attribute for their loop
+condition. It only affects this speculative hoisting, and does nothing on a loop that is unrolled.
 
 ```rust
 #[cube]

@@ -14,11 +14,21 @@ where
 {
     type Item = I::Item;
 
-    fn expand(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
-        self.iter.expand(scope, &mut |scope, item| {
-            let keep = (self.predicate)(scope, &item);
-            if_expand(scope, keep, |scope| body(scope, item));
-        });
+    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
+        self.expand_with_no_speculate(scope, false, body)
+    }
+
+    fn expand_with_no_speculate(
+        mut self,
+        scope: &Scope,
+        no_speculate: bool,
+        body: &mut dyn FnMut(&Scope, I::Item),
+    ) {
+        self.iter
+            .expand_with_no_speculate(scope, no_speculate, &mut |scope, item| {
+                let keep = (self.predicate)(scope, &item);
+                if_expand(scope, keep, |scope| body(scope, item));
+            });
     }
 
     fn expand_unroll(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {

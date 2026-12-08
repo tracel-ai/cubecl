@@ -14,11 +14,21 @@ where
 {
     type Item = B;
 
-    fn expand(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, B)) {
-        self.iter.expand(scope, &mut |scope, item| {
-            let mapped = (self.f)(scope, item);
-            body(scope, mapped);
-        });
+    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, B)) {
+        self.expand_with_no_speculate(scope, false, body)
+    }
+
+    fn expand_with_no_speculate(
+        mut self,
+        scope: &Scope,
+        no_speculate: bool,
+        body: &mut dyn FnMut(&Scope, B),
+    ) {
+        self.iter
+            .expand_with_no_speculate(scope, no_speculate, &mut |scope, item| {
+                let mapped = (self.f)(scope, item);
+                body(scope, mapped);
+            });
     }
 
     fn expand_unroll(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, B)) {

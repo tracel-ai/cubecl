@@ -138,6 +138,12 @@ fn inline_block(
     }
 }
 
+fn copy_no_speculate(ctx: &Context, from: Ptr<Operation>, to: Ptr<Operation>) {
+    if from.get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR).is_some() {
+        to.set_attr(ctx, &NO_SPECULATE_ATTR, UnitAttr::new());
+    }
+}
+
 #[op_interface_impl]
 impl BranchToSCFOp for branch::IfOp {
     fn to_scf(
@@ -149,12 +155,7 @@ impl BranchToSCFOp for branch::IfOp {
         let branch = self.get_operation();
         let opds = branch.operands(ctx);
         let op = Operation::new(ctx, IfOp::get_concrete_op_info(), vec![], opds, vec![], 0);
-        if branch
-            .get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR)
-            .is_some()
-        {
-            op.set_attr(ctx, &NO_SPECULATE_ATTR, UnitAttr::new());
-        }
+        copy_no_speculate(ctx, branch, op);
 
         let regions = branch.regions(ctx);
         for region in regions {
@@ -985,6 +986,7 @@ impl BranchToSCFOp for branch::RangeLoopOp {
         let (operands, segments) = ForOp::compute_segment_sizes(vec![opds, vec![]]);
         let info = ForOp::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
+        copy_no_speculate(ctx, self.get_operation(), op);
 
         let regions = self.get_operation().regions(ctx);
         for region in regions {
@@ -1283,6 +1285,7 @@ impl BranchToSCFOp for branch::WhileOp {
         let opds = self.get_operation().operands(ctx);
         let info = WhileOp::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], opds, vec![], 0);
+        copy_no_speculate(ctx, self.get_operation(), op);
 
         let regions = self.get_operation().regions(ctx);
         for region in regions {

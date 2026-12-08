@@ -19,11 +19,13 @@ use pliron::{
         op_interfaces::OneRegionInterface,
         types::{IntegerType, Signedness},
     },
+    context::Ptr,
     irbuild::{
         listener::DummyListener,
         rewriter::{IRRewriter, Rewriter},
     },
     op::Op,
+    operation::Operation,
     region::Region,
     r#type::Typed,
     utils::apint::{APInt, bw},
@@ -57,6 +59,17 @@ pub trait Iterable: Sized {
     /// expands once per iterable instead of once per loop body. See
     /// [`for_expand`].
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item));
+    /// [`Iterable::expand`] for a loop marked `#[no_speculate]`. An iterable that expands to a
+    /// runtime loop marks the loops it creates, but not the loops in `body`. By default the marker
+    /// is ignored.
+    fn expand_with_no_speculate(
+        self,
+        scope: &Scope,
+        _no_speculate: bool,
+        body: &mut dyn FnMut(&Scope, Self::Item),
+    ) {
+        self.expand(scope, body);
+    }
     /// Expand an unrolled loop. The body should be invoced `n` times, where `n` is the number of
     /// iterations.
     ///
@@ -84,22 +97,39 @@ pub fn for_expand<I: Iterable>(
     scope: &Scope,
     range: I,
     unroll: bool,
+    body: impl FnMut(&Scope, I::Item),
+) {
+    for_expand_with_no_speculate(scope, range, unroll, false, body);
+}
+
+/// [`for_expand`] for a loop marked `#[no_speculate]`, which keeps speculative code motion from
+/// hoisting work out of the loop. Has no effect when the loop is unrolled.
+pub fn for_expand_with_no_speculate<I: Iterable>(
+    scope: &Scope,
+    range: I,
+    unroll: bool,
+    no_speculate: bool,
     mut body: impl FnMut(&Scope, I::Item),
 ) {
-    for_expand_dyn(scope, range, unroll, &mut body);
+    for_expand_dyn(scope, range, unroll, no_speculate, &mut body);
 }
 
 fn for_expand_dyn<I: Iterable>(
     scope: &Scope,
     range: I,
     unroll: bool,
+    no_speculate: bool,
     body: &mut dyn FnMut(&Scope, I::Item),
 ) {
     if unroll || range.const_len() == Some(1) {
         range.expand_unroll(scope, body);
     } else {
-        range.expand(scope, body);
+        range.expand_with_no_speculate(scope, no_speculate, body);
     }
+}
+
+fn set_no_speculate(scope: &Scope, op: Ptr<Operation>) {
+    op.set_attr(scope.ctx(), &NO_SPECULATE_ATTR, UnitAttr::new());
 }
 
 pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnce(&Scope)) {
@@ -141,8 +171,21 @@ pub fn if_expand_with_no_speculate(
 fn new_if_op(scope: &Scope, condition: Value, no_speculate: bool) -> IfOp {
     let op = IfOp::new(scope.ctx_mut(), condition);
     if no_speculate {
-        op.get_operation()
-            .set_attr(scope.ctx(), &NO_SPECULATE_ATTR, UnitAttr::new());
+        set_no_speculate(scope, op.get_operation());
+    }
+    op
+}
+
+pub(crate) fn new_range_loop(
+    scope: &Scope,
+    start: Value,
+    end: Value,
+    step: Value,
+    no_speculate: bool,
+) -> RangeLoopOp {
+    let op = RangeLoopOp::new(scope.ctx_mut(), start, end, step);
+    if no_speculate {
+        set_no_speculate(scope, op.get_operation());
     }
     op
 }
@@ -868,8 +911,21 @@ pub struct WhileBuilder {
 }
 
 impl WhileBuilder {
-    pub fn new(scope: &Scope, mut cond: impl FnMut(&Scope) -> NativeExpand<bool>) -> Self {
+    pub fn new(scope: &Scope, cond: impl FnMut(&Scope) -> NativeExpand<bool>) -> Self {
+        Self::new_with_no_speculate(scope, false, cond)
+    }
+
+    /// [`WhileBuilder::new`] for a loop marked `#[no_speculate]`, which keeps speculative code
+    /// motion from hoisting work out of the loop.
+    pub fn new_with_no_speculate(
+        scope: &Scope,
+        no_speculate: bool,
+        mut cond: impl FnMut(&Scope) -> NativeExpand<bool>,
+    ) -> Self {
         let while_op = WhileOp::new(scope.ctx_mut());
+        if no_speculate {
+            set_no_speculate(scope, while_op.get_operation());
+        }
         let cond_scope = scope.branch_child(OpInserter::new_at_block_start(
             while_op.before_block(scope.ctx()),
         ));
@@ -932,6 +988,10 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
         inv_continue_flag: _,
         return_value: _,
     } = *body.expand_state();
+    let no_speculate = for_op
+        .get_operation()
+        .get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR)
+        .is_some();
     if !may_break && !may_return && !may_terminate {
         body.terminate_yield();
         scope.register(for_op);
@@ -995,10 +1055,23 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
     Region::move_to_op(for_op.get_region(ctx), while_op.get_operation(), ctx);
     rewriter.erase_operation(ctx, for_op.get_operation());
 
+    if no_speculate {
+        set_no_speculate(scope, while_op.get_operation());
+    }
     scope.register(&while_op);
 }
 
 // Don't make this `FnOnce`, it must be executable multiple times
 pub fn loop_expand(scope: &Scope, block: impl FnMut(&Scope)) {
-    WhileBuilder::new(scope, |scope| true.__expand_runtime_method(scope)).with_body(scope, block);
+    loop_expand_with_no_speculate(scope, false, block);
+}
+
+/// [`loop_expand`] for a loop marked `#[no_speculate]`, which keeps speculative code motion from
+/// hoisting work out of the loop.
+// Don't make this `FnOnce`, it must be executable multiple times
+pub fn loop_expand_with_no_speculate(scope: &Scope, no_speculate: bool, block: impl FnMut(&Scope)) {
+    WhileBuilder::new_with_no_speculate(scope, no_speculate, |scope| {
+        true.__expand_runtime_method(scope)
+    })
+    .with_body(scope, block);
 }

@@ -88,13 +88,24 @@ impl VisitMut for RemoveHelpers {
 
     fn visit_expr_for_loop_mut(&mut self, i: &mut syn::ExprForLoop) {
         let unroll = Unroll::unroll_expr(&i.attrs);
-        i.attrs.retain(|attr| !is_unroll_attr(attr));
+        i.attrs
+            .retain(|attr| !is_unroll_attr(attr) && !is_no_speculate_attr(attr));
         if let Some(unroll) = unroll {
             i.body
                 .stmts
                 .insert(0, parse_quote![let __unroll = #unroll;])
         }
         visit_mut::visit_expr_for_loop_mut(self, i);
+    }
+
+    fn visit_expr_while_mut(&mut self, i: &mut syn::ExprWhile) {
+        i.attrs.retain(|attr| !is_no_speculate_attr(attr));
+        visit_mut::visit_expr_while_mut(self, i);
+    }
+
+    fn visit_expr_loop_mut(&mut self, i: &mut syn::ExprLoop) {
+        i.attrs.retain(|attr| !is_no_speculate_attr(attr));
+        visit_mut::visit_expr_loop_mut(self, i);
     }
 
     fn visit_local_mut(&mut self, i: &mut syn::Local) {

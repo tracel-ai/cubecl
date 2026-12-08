@@ -52,12 +52,17 @@ pub trait IndexedIteratorExpand: IteratorExpand {
 pub(crate) fn expand_indexed<I: IndexedIteratorExpand>(
     mut iter: I,
     scope: &Scope,
+    no_speculate: bool,
     body: &mut dyn FnMut(&Scope, I::Item),
 ) {
     let start = NativeExpand::<usize>::from_lit(scope, 0);
     let end = iter.__expand_len_method(scope);
-    RangeExpand::new(start, end).expand(scope, &mut |scope, index| {
-        let item = iter.get(scope, index);
-        body(scope, item);
-    });
+    RangeExpand::new(start, end).expand_with_no_speculate(
+        scope,
+        no_speculate,
+        &mut |scope, index| {
+            let item = iter.get(scope, index);
+            body(scope, item);
+        },
+    );
 }

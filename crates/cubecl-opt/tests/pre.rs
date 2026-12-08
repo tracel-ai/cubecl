@@ -904,17 +904,66 @@ fn pre_no_speculate_branch_keeps_shape_conditional() -> Result<()> {
 }
 
 #[test]
+fn pre_no_speculate_for_keeps_work_in_loop() -> Result<()> {
+    let input = pre_loop_motion_input(true);
+
+    for marked in [false, true] {
+        let ctx = &mut Context::new();
+        let root =
+            parse_from_str(spaced(Operation::top_level_parser()), ctx, &input).expect_ok(ctx);
+        if marked {
+            find_single_op(ctx, root, "scf.for").set_attr(
+                ctx,
+                &ident!("no_speculate"),
+                UnitAttr::new(),
+            );
+        }
+
+        verify_operation(root, ctx)?;
+        run_pre(ctx, root, AnticipatedMode::Speculative, InsertMode::Sparse)?;
+        verify_operation(root, ctx)?;
+
+        assert_eq!(find_ops(ctx, root, "math.i_add").len(), 1);
+        assert_eq!(
+            find_ops_in(ctx, root, "entry", "math.i_add").len(),
+            usize::from(!marked),
+            "marked: {marked}",
+        );
+        assert_eq!(
+            find_ops_in(ctx, root, "body", "math.i_add").len(),
+            usize::from(marked),
+            "marked: {marked}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn branch_to_scf_preserves_no_speculate() -> Result<()> {
     let input = r#"
     builtin.module @module {
       ^module_block():
-      builtin.func @f: builtin.function <(cube.bool) -> ()> {
-        ^entry(cond: cube.bool):
+      builtin.func @f: builtin.function <(
+          cube.bool, builtin.integer ui32, builtin.integer ui32, builtin.integer ui32
+      ) -> ()> {
+        ^entry(cond: cube.bool, start: builtin.integer ui32, end: builtin.integer ui32, step: builtin.integer ui32):
           branch.if cond then {
             ^then():
               branch.yield ()
           } else {
             ^else():
+              branch.yield ()
+          };
+          branch.range_loop (start, end, step) [] []:
+              <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> ()> {
+            ^body(iv: builtin.integer ui32):
+              branch.yield ()
+          };
+          branch.while while {
+            ^before():
+              branch.condition (cond)
+          } do {
+            ^after():
               branch.yield ()
           };
           branch.return
@@ -924,16 +973,21 @@ fn branch_to_scf_preserves_no_speculate() -> Result<()> {
     let ctx = &mut Context::new();
     let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
     let marker = ident!("no_speculate");
-    find_single_op(ctx, root, "branch.if").set_attr(ctx, &marker, UnitAttr::new());
+    for name in ["branch.if", "branch.range_loop", "branch.while"] {
+        find_single_op(ctx, root, name).set_attr(ctx, &marker, UnitAttr::new());
+    }
 
     BranchToSCFPass::default().run(root, ctx, &mut AnalysisManager::default())?;
     verify_operation(root, ctx)?;
 
-    assert!(
-        find_single_op(ctx, root, "scf.if")
-            .get_attr::<UnitAttr>(ctx, &marker)
-            .is_some()
-    );
+    for name in ["scf.if", "scf.for", "scf.while"] {
+        assert!(
+            find_single_op(ctx, root, name)
+                .get_attr::<UnitAttr>(ctx, &marker)
+                .is_some(),
+            "{name}",
+        );
+    }
     Ok(())
 }
 

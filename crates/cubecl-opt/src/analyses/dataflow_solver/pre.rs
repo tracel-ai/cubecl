@@ -872,9 +872,10 @@ fn seed_speculative(
                 let successors = region_op.successor_regions(ctx, RegionPredecessor::Parent);
                 (op, before, successors)
             } else if let Some(term) = op.cast::<dyn UniformRegionTerminatorOpInterface>(ctx)
+                && let Some(region_op) = term.get_operation().deref(ctx).get_parent_op(ctx)
+                && !is_no_speculate(ctx, region_op)
                 && is_region_terminator_divergent(ctx, solver, &*term)
             {
-                let region_op = term.get_operation().deref(ctx).get_parent_op(ctx).unwrap();
                 let before = ProgramPoint::after_op(ctx, op);
                 let successors = term.all_successor_regions(ctx);
                 (region_op, before, successors)
@@ -921,13 +922,18 @@ fn is_branch_divergent(
     branch.successor_uniformity(ctx, &operands) <= Uniformity::None
 }
 
+/// Marked `#[no_speculate]` in the kernel, so treated as uniform.
+fn is_no_speculate(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op.get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR).is_some()
+}
+
 fn is_region_op_divergent(
     ctx: &Context,
     solver: &DataflowSolver,
     region_op: &dyn UniformRegionOpInterface,
 ) -> bool {
     let op = region_op.get_operation();
-    if op.get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR).is_some() {
+    if is_no_speculate(ctx, op) {
         return false;
     }
     let mut operands = SmallPtrVec::new();

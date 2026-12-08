@@ -405,6 +405,7 @@ impl Expression {
                 var_ty,
                 block,
                 scope,
+                no_speculate,
             } => {
                 let for_ty = frontend_type("branch");
 
@@ -416,24 +417,29 @@ impl Expression {
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
                 let var_ty = var_ty.as_ref().map(|it| quote![: #it]);
 
-                quote![#for_ty::for_expand(scope, #range, #unroll, |scope, #var_name #var_ty| {#block})]
+                quote![#for_ty::for_expand_with_no_speculate(scope, #range, #unroll, #no_speculate, |scope, #var_name #var_ty| {#block})]
             }
             Expression::WhileLoop {
                 cond,
                 cond_scope,
                 body,
                 scope,
+                no_speculate,
             } => {
                 let loop_ty = frontend_type("WhileBuilder");
                 let cond = context.in_fn_mut(cond_scope, |ctx| cond.to_tokens(ctx));
                 let block = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
-                quote![#loop_ty::new(scope, |scope| #cond).with_body(scope, |scope| {#block})]
+                quote![#loop_ty::new_with_no_speculate(scope, #no_speculate, |scope| #cond).with_body(scope, |scope| {#block})]
             }
-            Expression::Loop { block, scope } => {
+            Expression::Loop {
+                block,
+                scope,
+                no_speculate,
+            } => {
                 let loop_ty = frontend_type("branch");
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
 
-                quote![#loop_ty::loop_expand(scope, |scope| {#block})]
+                quote![#loop_ty::loop_expand_with_no_speculate(scope, #no_speculate, |scope| {#block})]
             }
             Expression::If {
                 condition,

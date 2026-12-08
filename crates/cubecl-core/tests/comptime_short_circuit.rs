@@ -5,8 +5,12 @@ use cubecl::prelude::*;
 use cubecl_core as cubecl;
 use cubecl_core::ir::{
     AddressType,
-    dialect::branch::IfOp,
-    pliron::{builtin::attributes::UnitAttr, ident, linked_list::ContainsLinkedList},
+    dialect::branch::{IfOp, RangeLoopOp, WhileOp},
+    pliron::irbuild::inserter::OpInsertionPoint,
+    pliron::{
+        builtin::attributes::UnitAttr, context::Ptr, ident, linked_list::ContainsLinkedList,
+        op::Op, operation::Operation,
+    },
     prelude::OperationPtrExt,
     settings::{Dim3, ExecutionMode, KernelSettings},
 };
@@ -52,6 +56,241 @@ fn no_speculate_if_marks_branch_op() {
                 .get_attr::<UnitAttr>(ctx, &ident!("no_speculate"))
                 .is_some()
         );
+    });
+}
+
+#[cube]
+fn sum_range_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut sum = 0u32;
+    #[no_speculate]
+    for i in tile..tiles {
+        for j in 0..i {
+            sum += j;
+        }
+    }
+    sum
+}
+
+#[cube]
+fn sum_range_until_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut sum = 0u32;
+    #[no_speculate]
+    for i in tile..tiles {
+        if sum > tiles {
+            break;
+        }
+        sum += i;
+    }
+    sum
+}
+
+#[cube]
+fn count_while_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut i = tile;
+    #[no_speculate]
+    while i < tiles {
+        i += 1;
+    }
+    i
+}
+
+#[cube]
+fn count_loop_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut i = tile;
+    #[no_speculate]
+    loop {
+        if i >= tiles {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cube]
+fn sum_range_return_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut sum = 0u32;
+    #[no_speculate]
+    for i in tile..tiles {
+        if sum > tiles {
+            return i;
+        }
+        sum += i;
+    }
+    sum
+}
+
+#[cube]
+fn sum_range_terminate_no_speculate(tile: u32, tiles: u32) {
+    let mut sum = 0u32;
+    #[no_speculate]
+    for i in tile..tiles {
+        if sum > tiles {
+            terminate!();
+        }
+        sum += i;
+    }
+}
+
+#[cube]
+fn sum_stepped_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut sum = 0u32;
+    #[no_speculate]
+    for i in range_stepped(tile, tiles, 2u32) {
+        sum += i;
+    }
+    sum
+}
+
+#[cube]
+fn sum_sequence_no_speculate(tile: u32, tiles: u32) -> u32 {
+    let mut items = Sequence::<u32>::new();
+    items.push(tile);
+    items.push(tiles);
+    let mut sum = 0u32;
+    #[no_speculate]
+    for item in items {
+        for i in 0..item {
+            sum += i;
+        }
+    }
+    sum
+}
+
+#[cube]
+fn sum_range(tile: u32, tiles: u32) -> u32 {
+    let mut sum = 0u32;
+    for i in tile..tiles {
+        sum += i;
+    }
+    sum
+}
+
+/// Expands to no ops at all.
+struct Nothing;
+
+impl Iterable for Nothing {
+    type Item = ();
+
+    fn expand(self, _scope: &Scope, _body: &mut dyn FnMut(&Scope, ())) {}
+
+    fn expand_unroll(self, _scope: &Scope, _body: &mut dyn FnMut(&Scope, ())) {}
+}
+
+/// The single op of type `T` in the kernel's entry block.
+fn entry_op<T: Op>(scope: &Scope) -> Ptr<Operation> {
+    let ctx = scope.ctx();
+    let block = scope.state().entry_func.get_entry_block(ctx);
+    let mut ops = block.deref(ctx).iter(ctx).filter(|op| op.is_op::<T>(ctx));
+    let op = ops.next().unwrap();
+    assert!(ops.next().is_none());
+    op
+}
+
+fn is_no_speculate(scope: &Scope, op: Ptr<Operation>) -> bool {
+    op.get_attr::<UnitAttr>(scope.ctx(), &ident!("no_speculate"))
+        .is_some()
+}
+
+#[test]
+fn no_speculate_for_marks_only_its_loop() {
+    expand_counting(|scope, tile, tiles| {
+        sum_range_no_speculate::expand(scope, tile, tiles);
+        let outer = entry_op::<RangeLoopOp>(scope);
+        assert!(is_no_speculate(scope, outer));
+
+        let ctx = scope.ctx();
+        let body = outer
+            .deref(ctx)
+            .get_region(0)
+            .deref(ctx)
+            .get_head()
+            .unwrap();
+        let inner = body
+            .deref(ctx)
+            .iter(ctx)
+            .find(|op| op.is_op::<RangeLoopOp>(ctx))
+            .unwrap();
+        assert!(!is_no_speculate(scope, inner));
+    });
+}
+
+#[test]
+fn no_speculate_for_with_break_marks_its_while_loop() {
+    expand_counting(|scope, tile, tiles| {
+        sum_range_until_no_speculate::expand(scope, tile, tiles);
+        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+    });
+}
+
+#[test]
+fn no_speculate_while_marks_loop() {
+    expand_counting(|scope, tile, tiles| {
+        count_while_no_speculate::expand(scope, tile, tiles);
+        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+    });
+}
+
+#[test]
+fn no_speculate_loop_marks_loop() {
+    expand_counting(|scope, tile, tiles| {
+        count_loop_no_speculate::expand(scope, tile, tiles);
+        let op = entry_op::<WhileOp>(scope);
+        assert!(is_no_speculate(scope, op));
+    });
+}
+
+#[test]
+fn no_speculate_for_with_return_marks_its_while_loop() {
+    expand_counting(|scope, tile, tiles| {
+        sum_range_return_no_speculate::expand(scope, tile, tiles);
+        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+    });
+}
+
+#[test]
+fn no_speculate_for_with_terminate_marks_its_while_loop() {
+    expand_counting(|scope, tile, tiles| {
+        sum_range_terminate_no_speculate::expand(scope, tile, tiles);
+        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+    });
+}
+
+#[test]
+fn no_speculate_for_stepped_marks_its_loop() {
+    expand_counting(|scope, tile, tiles| {
+        sum_stepped_no_speculate::expand(scope, tile, tiles);
+        assert!(is_no_speculate(scope, entry_op::<RangeLoopOp>(scope)));
+    });
+}
+
+#[test]
+fn no_speculate_for_over_sequence_leaves_body_loops_unmarked() {
+    expand_counting(|scope, tile, tiles| {
+        sum_sequence_no_speculate::expand(scope, tile, tiles);
+        let ctx = scope.ctx();
+        let block = scope.state().entry_func.get_entry_block(ctx);
+        let loops: Vec<_> = block
+            .deref(ctx)
+            .iter(ctx)
+            .filter(|op| op.is_op::<RangeLoopOp>(ctx))
+            .collect();
+        assert_eq!(loops.len(), 2);
+        assert!(loops.iter().all(|op| !is_no_speculate(scope, *op)));
+    });
+}
+
+#[test]
+fn no_speculate_for_over_nothing_leaves_existing_loops_unmarked() {
+    expand_counting(|scope, tile, tiles| {
+        sum_range::expand(scope, tile, tiles);
+        let existing = entry_op::<RangeLoopOp>(scope);
+        scope
+            .inserter()
+            .set_insertion_point(OpInsertionPoint::BeforeOperation(existing));
+
+        for_expand_with_no_speculate(scope, Nothing, false, true, |_, _| {});
+        assert!(!is_no_speculate(scope, existing));
     });
 }
 
