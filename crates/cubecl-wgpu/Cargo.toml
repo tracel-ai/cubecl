@@ -108,8 +108,9 @@ cfg-if = { workspace = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen-futures = { workspace = true }
 
-# The device's memory budget (`memory_available`), read through wgpu's Vulkan handles.
-[target.'cfg(all(not(target_family = "wasm"), not(target_os = "macos")))'.dependencies]
+# The device's memory budget (`memory_available`), read through wgpu's Vulkan handles. The
+# `vulkan_memory` alias in build.rs names the same targets, plus Apple under `spirv`.
+[target.'cfg(all(not(target_family = "wasm"), not(target_vendor = "apple")))'.dependencies]
 ash = { workspace = true }
 
 ## wgpu dependency for platforms other than macOS

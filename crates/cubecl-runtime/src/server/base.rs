@@ -1143,11 +1143,18 @@ pub trait Server:
     /// device, and a wait on a stream that records aborts its capture.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
 
-    /// Bytes the device could still allocate beyond what this server holds,
-    /// when its driver says so: a CUDA device's free memory, the budget left
-    /// on the heap a Vulkan device binds its storage buffers to. `None` where
-    /// the runtime has no figure, which a caller reads as unknown, never as
-    /// nothing.
+    /// Bytes the device could still allocate for the buffers of `stream_id`
+    /// beyond what this server's pools hold, as the driver reports them at the
+    /// moment of the call. An implementation answers the driver's figure for
+    /// the memory those buffers are bound to, or `None` when the driver gives
+    /// none.
+    ///
+    /// # Guarantees
+    ///
+    /// - The figure counts what other processes, the driver and the display
+    ///   hold as used.
+    /// - `Some(0)` means the device is full; `None` means the figure is
+    ///   unknown, including when the driver failed to answer.
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
         None
     }
