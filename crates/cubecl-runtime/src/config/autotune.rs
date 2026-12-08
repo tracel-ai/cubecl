@@ -23,6 +23,13 @@ pub struct AutotuneConfig {
     #[serde(default)]
     pub level: AutotuneLevel,
 
+    /// Override for the fraction of modeled peak throughput a candidate must reach to
+    /// short-circuit a tuning round, independent of [`level`](Self::level)'s key anchoring.
+    ///
+    /// When `None`, the fraction comes from [`Thresholds::for_level`](crate::tune::Thresholds::for_level).
+    #[serde(default)]
+    pub threshold_fraction: Option<f32>,
+
     /// Whether to disable the persistent cache of autotune results.
     ///
     /// The in-memory cache is unaffected: a key is still tuned only once per process.

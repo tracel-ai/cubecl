@@ -176,4 +176,18 @@ mod tests {
 
         assert!(tracker.skips(None));
     }
+
+    #[test]
+    fn priority_band_holds_after_unprioritized_member() {
+        let mut tracker = GroupTracker::new(Patience {
+            min_measured_count: 1,
+            max_miss_count: 1,
+            wait_for_priority_drop: true,
+        });
+        tracker.track(Duration::from_micros(100), None);
+        tracker.track(Duration::from_micros(120), None);
+
+        assert!(!tracker.skips(None));
+        assert!(!tracker.skips(Some(1)));
+    }
 }

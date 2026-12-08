@@ -516,20 +516,7 @@ impl<'i> Scheduler<'i> {
         <F as TuneInputs>::At<'a>: Clone,
     {
         let (limit, required) = self.confirmation_bar()?;
-        self.confirmable.clear();
-        self.confirmable
-            .extend(planner.planned().iter().copied().filter_map(|slot| {
-                let candidate = candidates
-                    .get(slot)
-                    .expect("a planned slot should be one of the batch's candidates");
-                let eligible = !planner.skips_slot(slot)
-                    && candidate.state().live
-                    && candidate.any_under(limit);
-                eligible
-                    .then(|| candidate.state().live_best())
-                    .flatten()
-                    .map(|best| (Reverse(best), Reverse(slot)))
-            }));
+        self.fill_confirmable(candidates, planner, limit);
         while let Some((_, Reverse(slot))) = self.confirmable.pop() {
             let candidate = candidates
                 .get_mut(slot)
@@ -548,6 +535,30 @@ impl<'i> Scheduler<'i> {
         }
 
         None
+    }
+
+    /// Fill `self.confirmable` with eligible planned slots ordered fastest-first, breaking ties by
+    /// lowest slot index.
+    fn fill_confirmable(
+        &mut self,
+        candidates: &[CandidateTracker],
+        planner: &FirstPassPlanner,
+        limit: Duration,
+    ) {
+        self.confirmable.clear();
+        self.confirmable
+            .extend(planner.planned().iter().copied().filter_map(|slot| {
+                let candidate = candidates
+                    .get(slot)
+                    .expect("a planned slot should be one of the batch's candidates");
+                let eligible = !planner.skips_slot(slot)
+                    && candidate.state().live
+                    && candidate.any_under(limit);
+                eligible
+                    .then(|| candidate.state().live_best())
+                    .flatten()
+                    .map(|best| (Reverse(best), Reverse(slot)))
+            }));
     }
 
     /// Queue one sample and resolve it immediately. Returns whether the candidate survived.
@@ -1130,6 +1141,33 @@ mod tests {
         ];
 
         assert_eq!(short_circuiting().short_circuit_hit(&candidates), Some(1));
+    }
+
+    #[test]
+    fn confirmable_orders_eligible_slots_fastest_first() {
+        let mut scheduler = short_circuiting();
+        let candidates = vec![
+            candidate(0, [180]),
+            candidate(1, [120]),
+            candidate(2, [120]),
+            candidate(3, [250]),
+        ];
+        let batch = Batch::unconditional(0..4);
+        let mut planner = FirstPassPlanner::new(
+            &batch,
+            CompileWindows {
+                first_count: 1,
+                later_count: 1,
+            },
+        );
+        while planner.plan_next().is_some() {}
+
+        scheduler.fill_confirmable(&candidates, &planner, Duration::from_micros(200));
+
+        let order: Vec<usize> = core::iter::from_fn(|| scheduler.confirmable.pop())
+            .map(|(_, Reverse(slot))| slot)
+            .collect();
+        assert_eq!(order, vec![1, 2, 0]);
     }
 
     #[test]
