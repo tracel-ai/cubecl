@@ -33,6 +33,15 @@ impl<'a> MemoryReporter<'a> {
             .unwrap_or_resume()
     }
 
+    /// Bytes the device has left for this client's stream, as its server answers.
+    pub fn available(&self) -> Option<u64> {
+        let stream_id = self.client.stream_id();
+        self.client
+            .device()
+            .submit_blocking(move |server| server.memory_available(stream_id))
+            .unwrap_or_resume()
+    }
+
     /// The device's report written to the environment's records under `label`, when the
     /// environment records.
     pub fn record(&self, label: &str) {
