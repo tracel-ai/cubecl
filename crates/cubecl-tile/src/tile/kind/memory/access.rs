@@ -1135,6 +1135,110 @@ pub fn placed_at(this: &Memory, #[comptime] dimension: Dimension, coord: u32) ->
 }
 
 #[cube]
+pub fn restricted<H: Numeric>(
+    this: &Memory,
+    #[comptime] dimension: Dimension,
+    #[comptime] index: usize,
+) -> Memory {
+    let axes = comptime!(RestrictedAxes::of(
+        &this.projection(),
+        &this.layout().projection,
+        &this.layout().rows,
+        this.layout().order,
+        this.layout().paging.is_some(),
+        this.store().vector_size(),
+        this.store().packing().as_stored(),
+        dimension,
+        index,
+    ));
+    let (position, physical) = comptime!((axes.position, axes.physical));
+    let stride = this.layout().physical_strides.at(physical);
+    let origin = this.window().origin.at(position).cast::<u32>();
+    let first_line = origin.plus(comptime!(index as u32).runtime()).times(stride);
+    let vector_size = comptime!(this.store().vector_size());
+    let layout = BufferLayout {
+        physical_shape: this.layout().physical_shape.without(physical),
+        physical_strides: this.layout().physical_strides.without(physical),
+        projection: comptime!(axes.positional.clone()),
+        rows: comptime!(this.layout().rows),
+        order: comptime!(this.layout().order),
+        paging: ComptimeOption::new_None(),
+    };
+    this.rebased(
+        this.store()
+            .starting_at::<H>(first_line.cast::<usize>() * vector_size),
+        layout,
+        this.window().restricted(position),
+        comptime!(axes.coordinates.clone()),
+        this.window_start().minus(origin.times(stride)),
+        RuntimeMap::integral(comptime!(axes.coordinates.physical_rank())),
+        comptime!(Access {
+            whole: false,
+            ..this.access().clone()
+        }),
+    )
+}
+
+/// The axes [`restricted`](Memory::restricted) drops, and the maps it reads through after.
+struct RestrictedAxes {
+    /// The window's axis along the dimension held, which is its position in the tile's Space.
+    pub position: usize,
+    /// The buffer's axis that carries it.
+    pub physical: usize,
+    /// The window's map with the dimension held ([`Projection::fixing`]).
+    pub coordinates: Projection,
+    /// The buffer's map by position with that coordinate held, relabeled by position.
+    pub positional: Projection,
+}
+
+impl RestrictedAxes {
+    /// The axes a window read through `coordinates` over a buffer laid by `positional`, `rows`
+    /// and `order`, `width` values a load, drops once `dimension` is held at `index`.
+    ///
+    /// # Panics
+    ///
+    /// Where the window is not one [`Memory::restricted`] serves, naming why.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        coordinates: &Projection,
+        positional: &Projection,
+        rows: &RowArrangement,
+        order: StageOrder,
+        paged: bool,
+        width: usize,
+        unpacked: bool,
+        dimension: Dimension,
+        index: usize,
+    ) -> RestrictedAxes {
+        assert!(
+            coordinates.is_direct() && !paged && unpacked,
+            "Tile::restricted: a window gathered, paged or packed is not restricted; restrict a \
+             window whose buffer each dimension addresses directly"
+        );
+        assert!(
+            rows.swizzle().is_none() && order == StageOrder::AsSource,
+            "Tile::restricted: a stage whose rows are swizzled, or laid in another order than its \
+             Space's, moves with its coordinates; restrict a stage laid in order"
+        );
+        let position = coordinates.position(dimension);
+        let carriers = positional.carriers(Dimension(position as u8));
+        assert!(
+            carriers.len() == 1 && (width == 1 || position + 1 < coordinates.logical_rank()),
+            "Tile::restricted: {dimension:?} should lie on one axis of the buffer, outside a load \
+             of {width} values"
+        );
+        RestrictedAxes {
+            position,
+            physical: carriers[0],
+            coordinates: coordinates.fixing(dimension, index),
+            positional: positional
+                .fixing(Dimension(position as u8), index)
+                .positional(),
+        }
+    }
+}
+
+#[cube]
 pub fn within(
     this: &Memory,
     #[comptime] dimension: Dimension,

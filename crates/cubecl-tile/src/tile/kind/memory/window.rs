@@ -93,6 +93,27 @@ impl Window {
         valid
     }
 
+    /// This window without axis `position`: its origin, extent, bound and boundary there dropped,
+    /// the other axes in order. What a window reads once that axis is held at one index folded
+    /// into its buffer's base ([`Memory::restricted`]).
+    ///
+    /// # Assumptions
+    ///
+    /// `position` is one of the window's axes, and its bound states one extent per axis.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
+    pub fn restricted(&self, #[comptime] position: usize) -> Window {
+        Window {
+            origin: self.origin.without(position),
+            extent: self.extent.without(position),
+            bound: self.bound.without(position),
+            signed: comptime!(self.signed),
+            boundaries: comptime!(boundaries_without(&self.boundaries, position)),
+        }
+    }
+
     /// This window under `guard`: [`Guard::Proved`] drops clamping and [`Boundary`] modes.
     pub fn with_guard(self, #[comptime] guard: Guard) -> Window {
         Window {
@@ -160,6 +181,19 @@ impl Window {
         // Both arms evaluate: a zero-extent axis's wrapped `bound - 1` is discarded.
         select(bound == 0u32, 0u32, edge)
     }
+}
+
+/// `boundaries` without the one of axis `position`; none stated stays none.
+fn boundaries_without(
+    boundaries: &SmallVec<[Option<Boundary>; MAX_RANK]>,
+    position: usize,
+) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
+    boundaries
+        .iter()
+        .enumerate()
+        .filter(|&(axis, _)| axis != position)
+        .map(|(_, &boundary)| boundary)
+        .collect()
 }
 
 /// Where a gathered stage sits inside the buffer it was filled from; invariant under

@@ -500,6 +500,37 @@ impl Tile {
         navigation::within(self, dimension, from, until)
     }
 
+    /// The Restriction of this tile: its values at `index` along `dimension`, as a tile on the
+    /// Subspace of its other dimensions.
+    ///
+    /// # Assumptions
+    ///
+    /// - `dimension` is a dimension of this tile's Space, and `index` is below its extent at this
+    ///   tile's place.
+    /// - This tile is a window of memory that carries no scales: stored data, a shared-memory box
+    ///   or a sum drained into memory. A register sum is not restricted, since one plane's
+    ///   fragments need not hold every index.
+    /// - Each dimension of the window addresses its buffer directly: not gathered, paged, packed,
+    ///   swizzled or laid in another order than its Space's. `dimension` lies on one axis of the
+    ///   buffer, outside a load where a load holds more than one value.
+    ///
+    /// # Guarantees
+    ///
+    /// - The result's Space is this tile's without `dimension`, at this tile's place on the other
+    ///   dimensions, under the same levels.
+    /// - It reads and writes exactly this tile's cells whose coordinate along `dimension` is
+    ///   `index`, a load at a time as this tile does.
+    /// - It allocates, launches and synchronizes nothing.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where this tile breaks an Assumption a kernel can see: on a kind
+    /// that is not memory, naming it, on scales, on an `index` past a static extent, and on a
+    /// window or a `dimension` the third Assumption excludes.
+    pub fn restricted(&self, #[comptime] dimension: Dimension, #[comptime] index: usize) -> Tile {
+        navigation::restricted_parts(self, dimension, index)
+    }
+
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
     /// table unless an entry handed to this tile already named it. It is [`PageEntry::unlisted`]
     /// for a tile not read through a page table.
@@ -1892,6 +1923,26 @@ mod tests {
         let (_, scale) = values.__expand_factor_method(&scope);
 
         assert!(scale.is_one());
+    }
+
+    #[test]
+    fn a_restriction_holds_the_other_dimensions() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(ROW, 4), (COL, 8)]);
+
+        let restricted = values.__expand_restricted_method(&scope, ROW, 2);
+
+        assert_eq!(restricted.place.space, Space::new(&[(COL, 8)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "a recipe computes its values from their coordinates")]
+    fn a_recipe_is_not_restricted() {
+        let scope = test_scope();
+        let recipe = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(ROW, 4), (COL, 8)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        recipe.__expand_restricted_method(&scope, ROW, 2);
     }
 
     #[test]

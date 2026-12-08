@@ -647,6 +647,30 @@ impl Memory {
         access::within(self, dimension, from, until)
     }
 
+    /// This window at `index` along `dimension`, as a window of the same buffer over its other
+    /// dimensions: the buffer from the line that index lands on, read through the map and the
+    /// window without `dimension`'s axis. `H` is the element the buffer holds.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`Tile::restricted`](crate::Tile::restricted)'s.
+    ///
+    /// # Guarantees
+    ///
+    /// The same buffer, its origin moved by `index` along `dimension`, which no coordinate
+    /// reaches any more.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, as [`Tile::restricted`](crate::Tile::restricted) says.
+    pub fn restricted<H: Numeric>(
+        &self,
+        #[comptime] dimension: Dimension,
+        #[comptime] index: usize,
+    ) -> Memory {
+        access::restricted::<H>(self, dimension, index)
+    }
+
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
     // The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
     #[allow(clippy::needless_range_loop)]
@@ -1105,6 +1129,43 @@ impl MemoryExpand {
     }
 }
 
+#[cube]
+impl Memory {
+    /// This window over `store`, laid by `layout` as `window` cuts it and addressed through
+    /// `projection` and `map` from line `window_start` on, touched as `access` says: the rest
+    /// carried as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rebased(
+        &self,
+        store: Store,
+        layout: BufferLayout,
+        window: Window,
+        #[comptime] projection: Projection,
+        window_start: u32,
+        map: RuntimeMap,
+        #[comptime] access: Access,
+    ) -> Memory {
+        Memory {
+            address: comptime!(self.address),
+            store,
+            layout,
+            window,
+            projection,
+            map,
+            offsets: self.offsets.clone(),
+            window_start,
+            access,
+            unit_share: comptime!(self.unit_share),
+            split_share: comptime!(self.split_share),
+            init_from: comptime!(self.init_from),
+            contraction: comptime!(self.contraction),
+            source_window: self.source_window.clone(),
+            codebook: self.codebook.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 impl MemoryExpand {
     /// Moves this window into `address`: a test's stand-in for a buffer of global memory, which
@@ -1273,6 +1334,43 @@ impl Store {
             ),
         }
     }
+}
+
+#[cube]
+impl Store {
+    /// This store's buffer from element `start` on, held at `H`: the same bytes, read and written
+    /// as before, its first line moved to `start`.
+    ///
+    /// # Assumptions
+    ///
+    /// The buffer holds `H` and `start` lies in it.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, on a backing reached through a call, which has no address to move.
+    pub(crate) fn starting_at<H: Numeric>(&self, start: usize) -> Store {
+        let backing = match &self.backing {
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
+                "Store::starting_at: this tile's backing is reached through a call, which has no \
+                 address to move; restrict the buffer the call writes or reads instead"
+            ),
+        };
+        Store::new(
+            backing,
+            comptime!(self.vector_size),
+            comptime!(self.packing),
+            comptime!(self.stored_tiles.clone()),
+        )
+    }
+}
+
+/// `buffer`, holding `H`, from element `start` to its end.
+#[cube]
+fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
+    let all = buffer.at::<H>();
+    Raw::<Slice>::of::<H>(unsafe { all.slice(start, all.len()).as_boxed_unchecked() })
 }
 
 impl StoreExpand {

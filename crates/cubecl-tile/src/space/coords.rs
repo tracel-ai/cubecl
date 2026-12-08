@@ -65,6 +65,19 @@ impl<C: Int> Coords<C> {
         intrinsic!(|scope| self.folded(scope, &picks, 0, simplified_add))
     }
 
+    /// These coordinates without the one at comptime `position`, the others in order.
+    ///
+    /// # Assumptions
+    ///
+    /// `position` is below the list's length.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
+    pub(crate) fn without(&self, #[comptime] position: usize) -> Coords<C> {
+        intrinsic!(|_| self.removed(position))
+    }
+
     /// Copy these coordinates into mutable kernel registers.
     pub(crate) fn stored(&self) -> Coords<C> {
         intrinsic!(|scope| self.in_registers(scope))
@@ -259,6 +272,18 @@ impl<C: Int> CoordsExpand<C> {
         self.values
             .iter_mut()
             .filter(|v| matches!(v.expand, ExpandValue::Value(_)))
+    }
+
+    /// These entries without the one at `position`, each keeping its constness.
+    fn removed(&self, position: usize) -> Self {
+        assert!(
+            position < self.values.len(),
+            "Coords::without: position {position} should be below the length {}",
+            self.values.len()
+        );
+        let mut values = self.values.clone();
+        values.remove(position);
+        CoordsExpand { values }
     }
 
     /// The entry at `i`, which the kernel knows as it compiles.

@@ -4,6 +4,7 @@ use crate::Addressed;
 use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
+use crate::layout::projection::fixing::fixed_axes;
 use crate::layout::storage::pieces_named;
 use crate::{
     AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
@@ -245,6 +246,38 @@ impl Projection {
             .iter()
             .map(|map| map.clone().flattened(into, merged))
             .collect()
+    }
+
+    /// This operand with `dimension` held at `index`: the map of its other dimensions.
+    ///
+    /// # Assumptions
+    ///
+    /// - `dimension` is one of the operand's dimensions, stored whole: no axis holds a piece of
+    ///   it beside others.
+    /// - Every term on `dimension` has a static coefficient and reads no digit, and every axis it
+    ///   addresses has a static offset.
+    /// - `index` is below the extent of every physical axis `dimension` reaches; the projection
+    ///   never sees an extent, so nothing checks it.
+    ///
+    /// # Guarantees
+    ///
+    /// Every other point maps, on every axis kept, to the coordinate it mapped to with
+    /// `dimension` at `index`: each axis `dimension` reached keeps `index` times its coefficient as
+    /// a constant offset, so its cells are still reached through this projection. An axis that
+    /// addressed only `dimension`, at offset `0`, is dropped; it held `index`, which its caller
+    /// adds to the operand's base. The other axes keep their order.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimension` breaks the first two Assumptions.
+    pub(crate) fn fixing(&self, dimension: Dimension, index: usize) -> Projection {
+        assert!(
+            self.dimensions.contains(&dimension) && self.fragments(dimension) == 1,
+            "Projection::fixing: {dimension:?} should be one of {:?}, stored whole",
+            self.dimensions
+        );
+        let (physical, dimensions) = fixed_axes(&self.physical, &self.dimensions, dimension, index);
+        Projection::of_maps(&dimensions, physical)
     }
 
     /// [`direct`](Projection::direct) over a space's own dimensions.
@@ -946,6 +979,55 @@ impl Projection {
 mod tests {
     use super::*;
     use crate::Scale;
+
+    /// The coordinate each axis of `projection` maps `point` to, `point` one coordinate per
+    /// dimension in its order: `(Σ coordinate · coefficient + offset) / divisor`.
+    fn mapped(projection: &Projection, point: &[isize]) -> Vec<isize> {
+        projection
+            .physical
+            .iter()
+            .map(|map| {
+                let stated = map.as_stated();
+                let sum: isize = stated
+                    .terms
+                    .iter()
+                    .map(|term| point[projection.position(term.dimension)] * term.scale.get())
+                    .sum();
+                (sum + stated.offset.get()).div_euclid(stated.divisor.bound() as isize)
+            })
+            .collect()
+    }
+
+    /// Holding `S` at 1 keeps `4` on an axis it shares with `A`, `[n pieces, a + 4·s, n pieces]`,
+    /// and drops an axis of its own, `[a, s, n]`: every `(a, n)` lands where `(a, 1, n)` did.
+    #[test]
+    fn fixing_a_dimension_offsets_each_axis_it_reaches() {
+        const A: Dimension = Dimension(0);
+        const S: Dimension = Dimension(1);
+        const N: Dimension = Dimension(2);
+        let shared = Projection::new(
+            &[A, S, N],
+            &[
+                PhysicalAxisMap::piece_of(N, 0),
+                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
+                PhysicalAxisMap::piece_of(N, 1),
+            ],
+        );
+        let own = Projection::direct(&[A, S, N]);
+        for (whole, dropped) in [(shared, None), (own, Some(1))] {
+            let fixed = whole.fixing(S, 1);
+            assert_eq!(fixed.dimensions(), &[A, N]);
+            for a in 0..3 {
+                for n in 0..5 {
+                    let mut kept = mapped(&whole, &[a, 1, n]);
+                    if let Some(axis) = dropped {
+                        kept.remove(axis);
+                    }
+                    assert_eq!(mapped(&fixed, &[a, n]), kept, "at ({a}, {n})");
+                }
+            }
+        }
+    }
 
     /// Block scales omit the in-block dimension and count the split axis in blocks.
     #[test]

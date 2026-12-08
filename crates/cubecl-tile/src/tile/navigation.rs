@@ -26,6 +26,54 @@ pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until:
     )
 }
 
+/// [`Tile::restricted`]: the memory window at `index` along `dimension`, placed on the Subspace of
+/// the other dimensions.
+#[cube]
+pub fn restricted_parts(
+    this: &Tile,
+    #[comptime] dimension: Dimension,
+    #[comptime] index: usize,
+) -> Tile {
+    let define!(H) = this.element();
+    let scaled = this.carried_scales().scaled();
+    if comptime!(scaled) {
+        panic!(
+            "Tile::restricted: these values carry scales, which a restriction of the values \
+             alone would leave over the dimension it holds; take them out first (`Tile::factor`)"
+        )
+    }
+    comptime!(assert!(
+        this.placement().space.is_dynamic(dimension)
+            || index < this.placement().space.extent(dimension),
+        "Tile::restricted: index {index} should be below {dimension:?}'s extent"
+    ));
+    let kind = match &this.kind() {
+        TileKind::Memory(g) => TileKind::new_Memory(g.restricted::<H>(dimension, index)),
+        TileKind::TmaGmem(_) => panic!(
+            "Tile::restricted: a tensor map's box is no memory the kernel addresses; restrict \
+             the shared memory it lands in"
+        ),
+        TileKind::Procedural(_) => panic!(
+            "Tile::restricted: a recipe computes its values from their coordinates and holds \
+             none; restrict the memory it is written into"
+        ),
+        TileKind::Lines(_) => panic!(
+            "Tile::restricted: a plane's lines hold the values its units read, not every index; \
+             restrict the memory they are read from"
+        ),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => panic!(
+            "Tile::restricted: a register sum, a plane's fragments or registers, need not hold \
+             every index of a dimension; drain it into memory and restrict that"
+        ),
+    };
+    Tile::from_parts(
+        kind,
+        this.carried_scales().clone(),
+        comptime!(this.placement().restricted(dimension)),
+        comptime!(this.element()),
+    )
+}
+
 /// The scales `this` carries over the run from `from` until `until` along `dimension`: all of
 /// them where the run starts at the first cell.
 #[cube]

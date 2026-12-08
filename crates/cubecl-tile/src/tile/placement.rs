@@ -1,6 +1,6 @@
 //! Where a tile sits in its partitioning.
 
-use crate::{ComputeScope, Level, Space};
+use crate::{ComputeScope, Dimension, Level, Space};
 
 /// A tile's place in its nest: its box (`space`), how many levels down it sits (`depth`), and the
 /// partitioning levels it is walked with (`levels`).
@@ -54,6 +54,31 @@ impl Placement {
             Some(at) => &self.levels[at + 1..],
             None => &[],
         }
+    }
+
+    /// This place without `dimension`: the box on the Subspace of its other dimensions, at the
+    /// same depth of the same levels. A level that cuts `dimension` still names it, as a level
+    /// names every dimension of the kernel's Space whatever an operand's Subspace omits, so the
+    /// levels count the same regions along every other dimension.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is one of the box's dimensions.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn restricted(&self, dimension: Dimension) -> Placement {
+        let others: Vec<Dimension> = self
+            .space
+            .dimensions()
+            .filter(|&other| other != dimension)
+            .collect();
+        assert!(
+            others.len() < self.space.rank(),
+            "Placement::restricted: {dimension:?} should be a dimension of this box"
+        );
+        Placement::new(self.space.subspace(&others), self.depth, self.levels.clone())
     }
 
     /// One level down, through `level`.

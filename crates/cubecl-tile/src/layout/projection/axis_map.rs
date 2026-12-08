@@ -591,6 +591,45 @@ impl PhysicalAxisMap {
         self.piece = 0;
         self
     }
+
+    /// This axis with `dimension` held at `index`: its term on `dimension` taken out and the value
+    /// that term takes at `index` added to its offset; the axis as it is where it has no such
+    /// term. `None` where that term was the axis's only one and its offset was `0`: the axis then
+    /// addresses nothing but that one index, which no longer has a coordinate.
+    ///
+    /// # Assumptions
+    ///
+    /// The term on `dimension` has a static coefficient and reads no digit, and the axis's offset
+    /// is static.
+    ///
+    /// # Panics
+    ///
+    /// Where the term or the offset breaks that Assumption.
+    pub(crate) fn fixed(&self, dimension: Dimension, index: usize) -> Option<PhysicalAxisMap> {
+        let Some(at) = self.terms.iter().position(|term| term.dimension == dimension) else {
+            return Some(self.clone());
+        };
+        let (Scale::Static(scale), None, Offset::Static(offset)) =
+            (self.terms[at].scale, self.terms[at].digit, self.offset)
+        else {
+            panic!(
+                "PhysicalAxisMap::fixed: {dimension:?} is held at an index only where its \
+                 coefficient and the axis's offset are static and it reads no digit ({self:?})"
+            )
+        };
+        if self.terms.len() == 1 && offset == 0 {
+            return None;
+        }
+        let mut terms = self.terms.clone();
+        terms.remove(at);
+        Some(PhysicalAxisMap {
+            terms,
+            offset: Offset::Static(offset + scale * index as isize),
+            divisor: self.divisor,
+            composition: self.composition.shifted(),
+            piece: self.piece,
+        })
+    }
 }
 
 /// A physical axis map's terms, offset, divisor and composition as data: the queries a
