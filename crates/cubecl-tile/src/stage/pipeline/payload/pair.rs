@@ -8,7 +8,7 @@ use super::base::{
     Payload, PayloadExpand, StageOperand, StageRequest, StageSpec, bring_if_refilled,
     moved_by_lowering, stage_bytes_of, stage_one,
 };
-use crate::stage::pipeline::base::registers_holding_fill;
+use crate::stage::pipeline::base::ring_fill_of;
 
 /// Which operands of a contraction its slots stage. One not staged is read where it lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,15 +93,18 @@ fn moved_if_staged(
     }
 }
 
-/// Whether `stage`'s fill from `src` is held in registers between its loads and stores, or the
-/// operand is not `staged`.
+/// What the units hold of `stage`'s fill from `src` ([`ring_fill_of`]); a copy where the operand
+/// is not `staged`, which leaves the other operand's fill the slot's.
 #[cube]
-fn held_or_unstaged(stage: &Tile, src: &Tile, #[comptime] staged: bool) -> comptime_type!(bool) {
+fn fill_or_unstaged(
+    stage: &Tile,
+    src: &Tile,
+    #[comptime] staged: bool,
+) -> comptime_type!(RingFill) {
     if staged {
-        let registers = registers_holding_fill(stage, src);
-        comptime!(registers.is_some())
+        ring_fill_of(stage, src)
     } else {
-        comptime!(true)
+        comptime!(RingFill::Copied)
     }
 }
 
@@ -187,10 +190,10 @@ impl Payload<OperandPair> for OperandPair {
         }
     }
 
-    fn holds_fill_in_registers(&self, src: &OperandPair) -> comptime_type!(bool) {
-        let lhs = held_or_unstaged(&self.lhs, &src.lhs, comptime!(self.staged.lhs()));
-        let rhs = held_or_unstaged(&self.rhs, &src.rhs, comptime!(self.staged.rhs()));
-        comptime!(lhs && rhs)
+    fn ring_fill(&self, src: &OperandPair) -> comptime_type!(RingFill) {
+        let lhs = fill_or_unstaged(&self.lhs, &src.lhs, comptime!(self.staged.lhs()));
+        let rhs = fill_or_unstaged(&self.rhs, &src.rhs, comptime!(self.staged.rhs()));
+        comptime!(lhs.beside(rhs))
     }
 
     fn stage_bytes(&self) -> comptime_type!(usize) {

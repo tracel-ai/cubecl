@@ -45,8 +45,8 @@ impl Payload<Tile> for Tile {
 
     /// A sole operand's waiting stages take slots of their own: its register-held schedule is a
     /// pair's.
-    fn holds_fill_in_registers(&self, _src: &Tile) -> comptime_type!(bool) {
-        comptime!(false)
+    fn ring_fill(&self, _src: &Tile) -> comptime_type!(RingFill) {
+        comptime!(RingFill::Unheld)
     }
 
     fn stage_bytes(&self) -> comptime_type!(usize) {

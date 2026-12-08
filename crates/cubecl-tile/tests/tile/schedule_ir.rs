@@ -34,7 +34,9 @@ use cubecl::prelude::*;
 use cubecl::profile::TimingMethod;
 use cubecl::zspace::shape;
 use cubecl_tile::launch::Grid;
-use cubecl_tile::stage::{StagedOperands, StepContractor, StepContractorExpand};
+use cubecl_tile::stage::{
+    RingRoom, RingShape, StagedOperands, StepContractor, StepContractorExpand,
+};
 use cubecl_tile::*;
 
 use crate::support::TestInput;
@@ -278,13 +280,112 @@ fn a_walk_of_steps_staging_both_operands_contracts_each_stage_whole() {
     }
 }
 
+/// `Stages::smem_factors` lays out its ring in `room` when stated and in the built stage against
+/// the device's shared memory otherwise, asserting that the resulting ring matches `expected`.
+#[cube(launch, create_dummy_kernel)]
+fn ir_ring_factors_room(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] cubes: Level,
+    #[comptime] steps: Level,
+    #[comptime] depth: usize,
+    #[comptime] room: Option<RingRoom>,
+    #[comptime] expected: RingShape,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = c.tile_mut(&space);
+    for cube in space.over(&cubes) {
+        let a = a.at(&cube);
+        let b = b.at(&cube);
+        let c = c.at(&cube);
+        let walk = cube.over(&steps);
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = Stages::smem_factors(
+            &walk,
+            &a,
+            &b,
+            comptime!(StagedOperands::Both),
+            K,
+            StageStorage::STRIDED,
+            pipelining,
+            room,
+            None,
+        );
+        let ring = stages.ring();
+        comptime!(assert_eq!(ring, expected));
+        stages.walk(walk, |slot, region| {
+            let mut c_r = c
+                .at(region)
+                .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+            slot.consume(|a_s, b_s| {
+                c_r.mma(a_s, b_s);
+            });
+        });
+    }
+}
+
+/// `Stages::smem_factors` honors a stated `RingRoom` even when the stage it builds would fit two
+/// slots in the device's whole shared memory.
+#[test]
+fn smem_factors_lays_out_its_ring_in_a_stated_room() {
+    let client = cubecl::test_device().client();
+    let boxed = Box {
+        units: 16,
+        ..Box::SMALL
+    };
+    let one_slot = RingRoom {
+        stage_bytes: 36864,
+        budget_bytes: 64 * 1024 - 4,
+    };
+    for (room, expected) in [
+        (
+            None,
+            RingShape {
+                in_flight: 2,
+                slot_count: 2,
+                held: true,
+            },
+        ),
+        (
+            Some(one_slot),
+            RingShape {
+                in_flight: 2,
+                slot_count: 1,
+                held: true,
+            },
+        ),
+    ] {
+        let (launcher, [a, b, c], cubes, steps, _) = ring_operands(&client, boxed);
+        let kernel = ir_ring_factors_room::create_dummy_kernel(
+            Stub::Rdna4.properties(),
+            Arc::new(TargetProperties::default()),
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            a,
+            b,
+            c,
+            launcher.partitioning_arg(),
+            cubes,
+            steps,
+            2,
+            room,
+            expected,
+        );
+        kernel.define();
+    }
+}
+
 /// A device stub, by what the Lowering reads of it to choose an engine and a ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stub {
     /// No copy engine, no TMA, 64 KiB a cube: an RDNA4-like device, every stage filled by the
     /// units.
     Rdna4,
-    /// [`Rdna4`](Stub::Rdna4) with 1.5 KiB a cube: one slot of the small box fits, two do not.
+    /// [`Rdna4`](Stub::Rdna4) with 1.5 KiB a cube: one slot of the small box fits, two do not,
+    /// and two stages of the decoded weight do not either.
     Rdna4Tight,
     /// An async copy engine, a TMA engine and the barrier their copies land on, 227 KiB a cube:
     /// an H100-like device.
@@ -596,6 +697,9 @@ enum Expect {
     AsBaseline(&'static str, &'static str),
     /// A kernel no baseline configuration expanded to, for the reason given.
     Changed(&'static str),
+    /// A configuration the baseline did not pin, for the reason given: only its recorded hash
+    /// holds it.
+    Added(&'static str),
 }
 
 impl Expect {
@@ -603,7 +707,7 @@ impl Expect {
     fn reason(&self) -> &'static str {
         match self {
             Expect::Kept => "kept",
-            Expect::AsBaseline(_, why) | Expect::Changed(why) => why,
+            Expect::AsBaseline(_, why) | Expect::Changed(why) | Expect::Added(why) => why,
         }
     }
 }
@@ -658,6 +762,11 @@ const STEPS: Kernel = Kernel::Steps(Box::SMALL);
 /// Two in flight hold the next stage in registers behind two slots where the units fill them.
 const HELD_IN_TWO_SLOTS: &str = "two in flight, the units filling: the next stage is held in \
                                  registers behind two slots, the old register prefetch two deep";
+/// Two in flight of a decoding fill wait in slots where both fit.
+const DECODED_IN_SLOTS: &str = "a decoding fill waits in slots where its stages in flight fit";
+/// Two in flight of a decoding fill whose two slots do not fit hold the next stage in registers.
+const DECODED_HELD: &str = "a decoding fill whose stages in flight do not fit holds the next \
+                            stage in registers behind one slot";
 /// The device has a copy engine, which the Lowering now chooses for a stage copied as it lies.
 const CHOSEN_ENGINE: &str = "the device has the copy engine, which the Lowering chooses for a \
                              stage copied as it lies; it was the binding's to state";
@@ -787,14 +896,21 @@ const ROWS: &[Row] = &[
         Kernel::Decoded,
         Stub::Rdna4,
         2,
-        Expect::AsBaseline("decoded_registers_2", HELD_IN_TWO_SLOTS),
+        Expect::Changed(DECODED_IN_SLOTS),
     ),
     row(
         "decoded_registers_2",
         Kernel::Decoded,
         Stub::Rdna4,
         2,
-        Expect::Kept,
+        Expect::Changed(DECODED_IN_SLOTS),
+    ),
+    row(
+        "decoded_tight_registers_1",
+        Kernel::Decoded,
+        Stub::Rdna4Tight,
+        2,
+        Expect::Added(DECODED_HELD),
     ),
     row(
         "fragments_cuda_stage",
@@ -866,32 +982,33 @@ const BASELINE: &[(&str, u64)] = &[
 
 /// The hash each row's IR has now, by name.
 const RECORDED: &[(&str, u64)] = &[
-    ("units_small_slots_1", 0x76a4afb7c9e86c09),
-    ("units_small_slots_2", 0x1ef81a28aad00036),
-    ("units_small_slots_3", 0x4deae2499c704150),
-    ("units_small_registers_1", 0x1ef81a28aad00036),
-    ("units_small_registers_2", 0x1ef81a28aad00036),
-    ("units_small_tight_slots_1", 0x76a4afb7c9e86c09),
-    ("units_small_tight_registers_1", 0xb9e5470961f810f5),
-    ("units_big_slots_1", 0x5f6c4786f8dafd0f),
-    ("units_big_slots_2", 0x1096b9fe974e6b32),
-    ("units_big_registers_1", 0x1096b9fe974e6b32),
-    ("units_big_registers_2", 0x1096b9fe974e6b32),
-    ("async_small_slots_1", 0x8f21cbe72782fd41),
-    ("async_small_slots_2", 0x87ebf0dfc783df2b),
-    ("async_small_slots_3", 0xd7b2dfaba67f4881),
-    ("h100_units_small_slots_1", 0x8f21cbe72782fd41),
-    ("h100_units_small_slots_2", 0x87ebf0dfc783df2b),
-    ("h100_units_small_registers_2", 0x87ebf0dfc783df2b),
-    ("steps_slots_1", 0x881336da26b62fa3),
-    ("steps_ahead_1", 0xb75f2ec944e113f5),
-    ("decoded_slots_1", 0x7155e468eb3dc262),
-    ("decoded_registers_1", 0xdf5b51ed6e57d634),
-    ("decoded_registers_2", 0xdf5b51ed6e57d634),
-    ("fragments_cuda_stage", 0x1e38ddb640e25cf5),
-    ("fragments_cuda_global", 0xb5dc1bf483cf993a),
-    ("fragments_rdna4_stage", 0x6d1a6bf9a0a2fe6d),
-    ("fragments_rdna4_global", 0x8db31d39d287830c),
+    ("units_small_slots_1", 0x626e366b0795e69b),
+    ("units_small_slots_2", 0x2ae27463a3d66b2d),
+    ("units_small_slots_3", 0xcdcdbaf2155e2821),
+    ("units_small_registers_1", 0x2ae27463a3d66b2d),
+    ("units_small_registers_2", 0x2ae27463a3d66b2d),
+    ("units_small_tight_slots_1", 0x626e366b0795e69b),
+    ("units_small_tight_registers_1", 0x1fdf85497851254b),
+    ("units_big_slots_1", 0x514426ecd4756548),
+    ("units_big_slots_2", 0x926c10a7be1bf106),
+    ("units_big_registers_1", 0x926c10a7be1bf106),
+    ("units_big_registers_2", 0x926c10a7be1bf106),
+    ("async_small_slots_1", 0xd616d1fae2597c90),
+    ("async_small_slots_2", 0xa0dc92fe35dcab0d),
+    ("async_small_slots_3", 0xe2b863048a1fdd4e),
+    ("h100_units_small_slots_1", 0xd616d1fae2597c90),
+    ("h100_units_small_slots_2", 0xa0dc92fe35dcab0d),
+    ("h100_units_small_registers_2", 0xa0dc92fe35dcab0d),
+    ("steps_slots_1", 0xa99891cd3091f417),
+    ("steps_ahead_1", 0x2f93ac9bfcc216cb),
+    ("decoded_slots_1", 0xd672c87a45571118),
+    ("decoded_registers_1", 0x17c3b79b4bb90877),
+    ("decoded_registers_2", 0x17c3b79b4bb90877),
+    ("decoded_tight_registers_1", 0xcf172a0e4077df40),
+    ("fragments_cuda_stage", 0xa580c3b9e94c3187),
+    ("fragments_cuda_global", 0x3c96c596bcbf9f23),
+    ("fragments_rdna4_stage", 0xcb0611d032f6a627),
+    ("fragments_rdna4_global", 0xf302e301579e56d5),
 ];
 
 /// The hash `table` holds for `name`.
@@ -929,11 +1046,11 @@ fn the_stage_schedules_expand_to_the_recorded_ir() {
                 row.name
             ));
         }
-        let baseline = hash_in(BASELINE, row.name);
         let holds = match row.expect {
-            Expect::Kept => hash == baseline,
+            Expect::Kept => hash == hash_in(BASELINE, row.name),
             Expect::AsBaseline(other, _) => hash == hash_in(BASELINE, other),
-            Expect::Changed(_) => hash != baseline,
+            Expect::Changed(_) => hash != hash_in(BASELINE, row.name),
+            Expect::Added(_) => true,
         };
         if !holds {
             mismatches.push(format!("{}: not {:?}", row.name, row.expect));

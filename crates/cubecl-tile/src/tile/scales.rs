@@ -445,6 +445,18 @@ pub fn free_scales(this: &Tile) {
     })
 }
 
+/// [`Tile::staged_scales_bytes`].
+#[cube]
+pub fn staged_scales_bytes(this: &Tile) -> comptime_type!(usize) {
+    intrinsic!(|scope| {
+        if this.carried_scales().staged_beside(scope) {
+            this.carried_scales().staged_bytes(scope)
+        } else {
+            0
+        }
+    })
+}
+
 /// [`Tile::lookup`].
 #[cube]
 pub fn lookup(this: &Tile, table: &Tile) -> Tile {
