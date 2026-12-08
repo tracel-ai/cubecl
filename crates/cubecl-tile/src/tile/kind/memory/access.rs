@@ -1155,7 +1155,6 @@ pub fn restricted<H: Numeric>(
     let stride = this.layout().physical_strides.at(physical);
     let origin = this.window().origin.at(position).cast::<u32>();
     let first_line = origin.plus(comptime!(index as u32).runtime()).times(stride);
-    let vector_size = comptime!(this.store().vector_size());
     let layout = BufferLayout {
         physical_shape: this.layout().physical_shape.without(physical),
         physical_strides: this.layout().physical_strides.without(physical),
@@ -1165,8 +1164,7 @@ pub fn restricted<H: Numeric>(
         paging: ComptimeOption::new_None(),
     };
     this.rebased(
-        this.store()
-            .starting_at::<H>(first_line.cast::<usize>() * vector_size),
+        this.store().starting_at::<H>(first_line.cast::<usize>()),
         layout,
         this.window().restricted(position),
         comptime!(axes.coordinates.clone()),

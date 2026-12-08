@@ -1338,8 +1338,9 @@ impl Store {
 
 #[cube]
 impl Store {
-    /// This store's buffer from element `start` on, held at `H`: the same bytes, read and written
-    /// as before, its first line moved to `start`.
+    /// This store's buffer from line `start` on, held at `H`: the same bytes, read and written
+    /// as before, its first line moved to `start`. A slice of the buffer counts in its lines,
+    /// [`vector_size`](StoreExpand::vector_size) values each.
     ///
     /// # Assumptions
     ///
@@ -1366,7 +1367,7 @@ impl Store {
     }
 }
 
-/// `buffer`, holding `H`, from element `start` to its end.
+/// `buffer`, holding `H`, from line `start` to its end.
 #[cube]
 fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
     let all = buffer.at::<H>();

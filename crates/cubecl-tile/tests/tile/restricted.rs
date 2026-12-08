@@ -12,12 +12,15 @@ use cubecl_tile::*;
 const A: Dimension = Dimension(0);
 /// The dimension a restriction holds: two indices, as a weight's gate and up are.
 const S: Dimension = Dimension(1);
-/// Columns, the innermost: five, so a load of five is the whole row.
+/// Columns, the innermost.
 const B: Dimension = Dimension(2);
 
 const ROWS: usize = 3;
 const ROLES: usize = 2;
-const COLUMNS: usize = 5;
+const COLUMNS: usize = 6;
+/// The vector widths a row is read and written in: one value a load, and two, a load that holds
+/// several of `B`'s values and none of `S`'s.
+const WIDTHS: [usize; 2] = [1, 2];
 
 /// `x[a, s, b]`, distinct everywhere, so a read of the wrong index lands on another value.
 fn value(a: usize, s: usize, b: usize) -> f32 {
@@ -142,15 +145,15 @@ fn assert_rows(client: &Client, got: TensorHandle, want: impl Fn(usize, usize) -
     }
 }
 
-/// Restricted at either index, read one value a load or the whole row at once, the tile reads
-/// that index's cells and no other.
+/// Restricted at either index, read one value a load or two, the tile reads that index's cells and
+/// no other.
 #[test]
 fn a_restriction_reads_the_cells_at_its_index() {
     let client: Client = cubecl::test_device().client();
     let x = whole(&client);
     let launch = uncut(&client, &space(), &space());
     for index in 0..ROLES {
-        for width in [1, COLUMNS] {
+        for width in WIDTHS {
             let out = unwritten(&client);
             read_restricted::launch(
                 &client,
@@ -173,7 +176,7 @@ fn a_restriction_reads_the_cells_at_its_index() {
 fn a_restriction_writes_only_its_index() {
     let client: Client = cubecl::test_device().client();
     let launch = uncut(&client, &space(), &space());
-    for width in [1, COLUMNS] {
+    for width in WIDTHS {
         let x = whole(&client);
         let written = |a: usize, b: usize| -((a * COLUMNS + b) as f32) - 2.0;
         let from = input(
