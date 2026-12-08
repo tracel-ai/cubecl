@@ -5,13 +5,17 @@
 //! itself lives in `cubecl-runtime` and is re-exported here.
 
 mod base;
+mod cache_key;
 mod loader;
 mod record;
 mod store;
 mod target;
 
 pub use base::*;
+pub use cache_key::*;
 pub use loader::*;
 pub use record::*;
 pub use store::*;
 pub use target::*;
+
+pub use cubecl_environment::persistence::{ArtifactRoot, NamespaceRoot};

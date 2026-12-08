@@ -4,45 +4,50 @@ use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl::{bytes::Bytes, prelude::*, std::tensor::TensorHandle, zspace::shape};
 use cubecl_common::{e2m1, e4m3, ue8m0};
 use cubecl_tile::{
-    Axis, Launcher, Levels, Partitioning, Projection, Space, TileArg, TileArgLaunch, TileSpec,
+    Dimension, Launcher, Levels, Partitioning, Projection, Space, TileSpec, TileTensor,
+    TileTensorLaunch,
     kind::Field,
     launch::Grid,
-    layout::{PhysicalAxisMap, split},
+    layout::PhysicalAxisMap,
     space::{CubeOrder, PlaneOrder},
 };
 
-const M: Axis = Axis(0);
-const KB: Axis = Axis(1);
-const KI: Axis = Axis(2);
-/// The blocks of the rows, one: the axis a packed matrix's rows split into beside [`M`], which a
-/// source restated over its block axes leaves out.
-const MB: Axis = Axis(3);
+const M: Dimension = Dimension(0);
+const KB: Dimension = Dimension(1);
+const KI: Dimension = Dimension(2);
+/// The blocks of the rows, one: the dimension a packed matrix's rows split into beside [`M`], which
+/// a source restated over its block dimensions leaves out.
+const MB: Dimension = Dimension(3);
 
 /// The values packed from `input`, under the block scales they carry, which the copy computes.
 #[cube(launch)]
-fn quantize_copy(input: &TileArg<'_>, packed: &TileArg<'_>, space: Partitioning) {
+fn quantize_copy(input: &TileTensor<'_>, packed: &mut TileTensor<'_>, space: Partitioning) {
     let input = input.tile(&space);
-    let mut packed = packed.tile(&space);
+    let mut packed = packed.tile_mut(&space);
     packed.quantize_from(&input);
 }
 
 /// Each plane of the launch writing its box of the packed values from the float ones.
 #[cube(launch)]
-fn quantize_planes(input: &TileArg<'_>, packed: &TileArg<'_>, partitioning: Partitioning) {
+fn quantize_planes(
+    input: &TileTensor<'_>,
+    packed: &mut TileTensor<'_>,
+    partitioning: Partitioning,
+) {
     let input = input.tile(&partitioning);
-    let packed = packed.tile(&partitioning);
+    let packed = packed.tile_mut(&partitioning);
     for plane in &partitioning {
         let mut packed = packed.at(&plane);
         packed.quantize_from(&input.at(&plane));
     }
 }
 
-/// How the float values are bound: as the words are, both block axes one dim of the row, or a
-/// dim an axis, the rows' one block left out.
+/// How the float values are bound: as the words are, both block dimensions one axis of the row, or
+/// a axis a dimension, the rows' one block left out.
 #[derive(Clone, Copy)]
 enum Source {
     AsTheWords,
-    PerAxis,
+    PerDimension,
 }
 
 /// Which workers copy: one unit over the whole space, or a plane a row, its units taking the
@@ -126,6 +131,7 @@ fn check_quantize(value: QuantValue, block: usize, scales: Scales, global: Optio
     check_quantize_as(
         value,
         block,
+        BLOCKS,
         scales,
         global,
         Source::AsTheWords,
@@ -133,17 +139,22 @@ fn check_quantize(value: QuantValue, block: usize, scales: Scales, global: Optio
     );
 }
 
-/// [`check_quantize`], the source bound as `source` says and copied by `workers`.
+/// Blocks a row of the quantized values holds, unless a check names its own.
+const BLOCKS: usize = 160;
+
+/// [`check_quantize`], `blocks` blocks a row, the source bound as `source` says and copied by
+/// `workers`.
 fn check_quantize_as(
     value: QuantValue,
     block: usize,
+    blocks: usize,
     scales: Scales,
     global: Option<f32>,
     source: Source,
     workers: Workers,
 ) {
     let client = cubecl::test_device().client();
-    let (rows, blocks) = (4, 160);
+    let rows = 4;
     let cols = block * blocks;
     let bits = value.size_bits();
     let per_word = 32 / bits;
@@ -178,7 +189,7 @@ fn check_quantize_as(
     let projection = Projection::new(
         &[MB, M, KB, KI],
         &[
-            split(&[(MB, 1), (M, rows)]),
+            PhysicalAxisMap::split(&[(MB, 1), (M, rows)]),
             PhysicalAxisMap::disjoint(&[(KB, block), (KI, 1)]),
         ],
     );
@@ -188,7 +199,7 @@ fn check_quantize_as(
                 .dtype(f32::elem_type_native())
                 .zeros()
                 .generate_without_host_data();
-            let arg = TileArgLaunch::new(
+            let arg = TileTensorLaunch::new(
                 t.clone().binding().into_tensor_arg(),
                 f32::elem_type_native(),
                 1,
@@ -203,7 +214,7 @@ fn check_quantize_as(
                 client.create(Bytes::from_elems(vec![0u32; rows * blocks / per_word])),
                 u32::elem_type_native(),
             );
-            let arg = TileArgLaunch::new(
+            let arg = TileTensorLaunch::new(
                 in_values(&t, rows, blocks),
                 u32::elem_type_native(),
                 1,
@@ -216,7 +227,7 @@ fn check_quantize_as(
         Workers::OneUnit => 1,
         Workers::PlaneARow { words, .. } => words,
     };
-    let values = TileArgLaunch::new(
+    let values = TileTensorLaunch::new(
         in_values(&words, rows, cols),
         u32::elem_type_native(),
         words_a_load,
@@ -231,7 +242,7 @@ fn check_quantize_as(
                 .custom(vec![g])
                 .generate_without_host_data();
             let per_tensor = Projection::new(&[MB, M, KB, KI], &[PhysicalAxisMap::broadcast()]);
-            values.scales(TileArgLaunch::new(
+            values.scales(TileTensorLaunch::new(
                 t.binding().into_tensor_arg(),
                 f32::elem_type_native(),
                 1,
@@ -240,17 +251,17 @@ fn check_quantize_as(
         }
     };
     let input_arg = match source {
-        Source::AsTheWords => TileArgLaunch::new(
+        Source::AsTheWords => TileTensorLaunch::new(
             input_t.binding().into_tensor_arg(),
             f32::elem_type_native(),
             width,
             TileSpec::new(projection),
         ),
-        Source::PerAxis => {
+        Source::PerDimension => {
             let mut binding = input_t.binding();
             binding.shape = vec![rows, blocks, block].into();
             binding.strides = vec![cols, block, 1].into();
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 binding.into_tensor_arg(),
                 f32::elem_type_native(),
                 width,
@@ -358,15 +369,17 @@ fn q8_quantizes_under_bf16_scales() {
     check_quantize(QuantValue::Q8S, 32, Scales::Packed(ScaleDtype::BF16), None);
 }
 
-/// MXFP8 from a source bound a dim an axis, as a tensor restated over the block axes is.
+/// MXFP8 from a source bound an axis a dimension, as a tensor restated over the block dimensions
+/// is.
 #[test]
-fn mxfp8_quantizes_from_a_source_per_axis() {
+fn mxfp8_quantizes_from_a_source_per_dimension() {
     check_quantize_as(
         QuantValue::E4M3,
         32,
+        BLOCKS,
         Scales::Packed(ScaleDtype::UE8M0),
         None,
-        Source::PerAxis,
+        Source::PerDimension,
         Workers::OneUnit,
     );
 }
@@ -379,9 +392,10 @@ fn nvfp4_quantizes_a_plane_a_row() {
         check_quantize_as(
             QuantValue::E2M1,
             16,
+            BLOCKS,
             Scales::Packed(ScaleDtype::UE4M3),
             Some(0.01),
-            Source::PerAxis,
+            Source::PerDimension,
             Workers::PlaneARow { planes, words },
         );
     }
@@ -393,9 +407,10 @@ fn mxfp8_quantizes_four_words_a_load() {
     check_quantize_as(
         QuantValue::E4M3,
         32,
+        BLOCKS,
         Scales::Packed(ScaleDtype::UE8M0),
         None,
-        Source::PerAxis,
+        Source::PerDimension,
         Workers::PlaneARow {
             planes: 2,
             words: 4,
@@ -434,5 +449,52 @@ fn nvfp4_quantizes_under_its_per_tensor_scale() {
         16,
         Scales::Packed(ScaleDtype::UE4M3),
         Some(0.01),
+    );
+}
+
+/// `e4m3` under one `f32` scale a block of 512 values, more lines than a block's scan unrolls, as
+/// one scale a row of a wide row is: the scan runs as a loop and calibrates as burn does.
+#[test]
+fn e4m3_quantizes_a_block_of_many_lines() {
+    check_quantize(QuantValue::E4M3, 512, Scales::Plain, None);
+}
+
+/// `e4m3` under one `f32` scale a block, copied a plane a row: the units of a row's plane encode
+/// its loads under the scale one of them calibrated, read back once the plane meets, a block of
+/// a few lines and one of more lines than a block's scan unrolls.
+#[test]
+fn e4m3_quantizes_a_plane_a_row_under_scales_read_back() {
+    for block in [32, 512] {
+        check_quantize_as(
+            QuantValue::E4M3,
+            block,
+            BLOCKS,
+            Scales::Plain,
+            None,
+            Source::AsTheWords,
+            Workers::PlaneARow {
+                planes: 2,
+                words: 1,
+            },
+        );
+    }
+}
+
+/// `e4m3` under one `f32` scale a row of 2048 values, copied a plane a row: the row is the
+/// plane's one block, so its lanes scan it together, each its share of the lines, and meet on its
+/// largest magnitude.
+#[test]
+fn e4m3_quantizes_one_scale_a_row_scanned_by_the_planes_lanes() {
+    check_quantize_as(
+        QuantValue::E4M3,
+        2048,
+        1,
+        Scales::Plain,
+        None,
+        Source::AsTheWords,
+        Workers::PlaneARow {
+            planes: 2,
+            words: 1,
+        },
     );
 }

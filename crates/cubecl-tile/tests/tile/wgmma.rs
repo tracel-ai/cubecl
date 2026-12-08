@@ -1,10 +1,10 @@
-//! A plane group's warpgroup MMA over stages the TMA engine lands: two groups of four planes a
+//! A plane group's MMA over stages the TMA engine lands: two groups of four planes a
 //! cube, each one `64 × 128` accumulator, its MMAs reading both operands K-major straight out of
 //! the stage, beside a plane that fills the stages and frees each once the MMAs that read it are
 //! done ([`Stages::consume_async`]). Checked against the host product, one stage in flight and
 //! two.
 //!
-//! A device without the warpgroup MMA or the TMA engine skips: Hopper alone has both.
+//! A device without the plane group MMA or the TMA engine skips: Hopper alone has both.
 
 use crate::support::ValidationResult;
 use cubecl::{
@@ -19,9 +19,9 @@ use cubecl_tile::*;
 
 use super::{Form, implied};
 
-const M: Axis = Axis(0);
-const N: Axis = Axis(1);
-const K: Axis = Axis(2);
+const M: Dimension = Dimension(0);
+const N: Dimension = Dimension(1);
+const K: Dimension = Dimension(2);
 
 /// One plane group's tile and one instruction step of `K`.
 const GROUP: (usize, usize) = (64, 128);
@@ -59,9 +59,9 @@ impl AsyncStage for GroupMma {
 /// `c = a · bᵀ`, each cube's box walked a stage of `K` at a time.
 #[cube(launch)]
 fn wgmma_walk(
-    a: &TileArg<'_>,
-    b: &TileArg<'_>,
-    c: &TileArg<'_>,
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] cubes: Level,
     #[comptime] storage: StageStorage,
@@ -69,13 +69,20 @@ fn wgmma_walk(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = c.tile(&space);
+    let c = c.tile_mut(&space);
     for cube in space.over(&cubes) {
         let (a, b, c) = (a.at(&cube), b.at(&cube), c.at(&cube));
         let walk = cube.walk();
-        let mut stages = Stages::smem(&walk, &a, &b, comptime!(storage.clone()), depth, None);
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            storage.clone(),
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
         let total = walk.total();
-        let laps = (total + comptime!(depth - 1)) / comptime!(depth);
+        let laps = (total + (depth - 1)) / comptime!(depth);
         match stages.role() {
             Role::Fill => {
                 for lap in 0..laps {
@@ -89,8 +96,7 @@ fn wgmma_walk(
                 }
             }
             Role::Compute => {
-                let mut sum =
-                    c.accumulator::<f32>(&a, &b, comptime!(Instruction::Wgmma), Semiring::SUM_PROD);
+                let mut sum = c.accumulator::<f32>(&a, &b, Semiring::SumProd);
                 sum.zero();
                 let mma = GroupMma { sum: sum.clone() };
                 stages.consume_async::<GroupMma>(&walk, &mma);
@@ -125,10 +131,11 @@ fn storage() -> StageStorage {
     StageStorage::Tiled {
         block: vec![(M, gm), (N, gn), (K, STEP * STEPS)],
         chunks: RowChunks::Swizzled,
+        order: StageOrder::AsSource,
     }
 }
 
-/// Whether this device runs a `64 × 128` warpgroup MMA of `f16` into `f32` and lands its stages
+/// Whether this device runs a `64 × 128` plane group MMA of `f16` into `f32` and lands its stages
 /// by TMA; a test without them is skipped, not passed.
 fn runs_wgmma(client: &Client) -> bool {
     let props = client.properties();
@@ -152,7 +159,7 @@ fn runs_wgmma(client: &Client) -> bool {
     if wgmma && props.features.tma.contains(Tma::Base) {
         return true;
     }
-    ValidationResult::Skipped("the device has no warpgroup MMA or no TMA engine".to_string())
+    ValidationResult::Skipped("the device has no plane group MMA or no TMA engine".to_string())
         .enforce();
     false
 }
@@ -164,9 +171,9 @@ fn tma_matrix(
     values: &[half::f16],
     (rows, cols): (usize, usize),
     (stage_rows, stage_cols): (usize, usize),
-    axes: [Axis; 2],
+    dimensions: [Dimension; 2],
     swizzle: TensorMapSwizzle,
-) -> TileArgLaunch {
+) -> TileTensorLaunch {
     let handle = client.create_from_slice(half::f16::as_bytes(values));
     let tensor = unsafe {
         TensorArg::from_raw_parts(
@@ -183,12 +190,12 @@ fn tma_matrix(
         half::f16::elem_type_native(),
     )
     .with_swizzle(swizzle);
-    TileArgLaunch::tensor_map(
+    TileTensorLaunch::tensor_map(
         map,
-        &axes,
+        &dimensions,
         TmaBox {
-            rows: rows as u32,
-            cols: cols as u32,
+            row_count: rows as u32,
+            col_count: cols as u32,
             batch: None,
             transposed: false,
         },
@@ -212,11 +219,11 @@ fn check_wgmma_walk(m: usize, n: usize, k: usize, depth: usize) {
 
     let launcher = implied(&client, partitioning(m, n, k), Form::Static);
     let storage = storage();
-    let stage = |rows: Axis| {
+    let stage = |rows: Dimension| {
         let space = launcher.partitioning().box_of(ComputeScope::Cube);
         Space::new(&[(rows, space.extent(rows)), (K, STEP * STEPS)])
     };
-    let swizzle = |rows: Axis| {
+    let swizzle = |rows: Dimension| {
         storage
             .tma_swizzle(&stage(rows), 1, 16)
             .expect("a box lands the stage")
@@ -247,7 +254,7 @@ fn check_wgmma_walk(m: usize, n: usize, k: usize, depth: usize) {
         launcher.cube_dim(),
         a,
         b,
-        TileArgLaunch::new(c, f32::elem_type_native(), 1, TileSpec::direct(&[M, N])),
+        TileTensorLaunch::new(c, f32::elem_type_native(), 1, TileSpec::direct(&[M, N])),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         storage,
@@ -272,12 +279,12 @@ fn check_wgmma_walk(m: usize, n: usize, k: usize, depth: usize) {
 
 /// Two stages in their slots: each slot freed a stage after its MMAs were issued.
 #[test]
-fn a_warpgroup_mma_walk_frees_each_stage_a_stage_late() {
+fn a_plane_group_mma_walk_frees_each_stage_a_stage_late() {
     check_wgmma_walk(256, 256, 256, 2);
 }
 
 /// One slot: the MMAs that read it are waited for before it is refilled.
 #[test]
-fn a_warpgroup_mma_walk_over_one_slot_waits_at_once() {
+fn a_plane_group_mma_walk_over_one_slot_waits_at_once() {
     check_wgmma_walk(128, 128, 192, 1);
 }

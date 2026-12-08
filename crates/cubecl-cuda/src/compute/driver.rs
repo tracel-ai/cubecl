@@ -12,11 +12,11 @@ use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
 use cubecl_server::id::KernelId;
+use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
-use cubecl_server::metadata_cache::MetadataInfoCache;
-use cubecl_server::server::{Handle, IoError, LaunchError, ServerError};
-use cubecl_server::storage::{ComputeStorage, PinnedMemoryAllocController};
+use cubecl_server::server::{IoError, LaunchError, ServerError};
+use cubecl_server::storage::{PinnedMemoryProvider, StorageAllocator};
 use cubecl_server::stream::StreamCapture;
 use cudarc::driver::sys::{CUDA_MEMCPY2D_st, CUmemorytype, CUstream_st, cuMemcpy2DAsync_v2};
 use std::ffi::c_void;
@@ -43,8 +43,8 @@ impl DeviceStream for Stream {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&mut self) -> &mut InfoMemory<GpuStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> Self::Signal {
@@ -57,7 +57,7 @@ impl DeviceStream for Stream {
 }
 
 /// CUDA, as the shared command sees it.
-pub(crate) struct Cuda;
+pub struct Cuda;
 
 impl Driver for Cuda {
     type Backend = CudaStreamBackend;
@@ -70,13 +70,14 @@ impl Driver for Cuda {
 
     unsafe fn pinned_bytes(
         binding: ManagedMemoryBinding,
-        resource: <PinnedMemoryStorage as ComputeStorage>::Resource,
+        resource: <PinnedMemoryStorage as StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let controller = Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(
@@ -220,8 +221,8 @@ impl Driver for Cuda {
     fn wait_outside_streams(ctx: &mut CudaContext) -> Result<(), ServerError> {
         // Collectives and transfers run on streams of their own: one still
         // reading or writing an allocation has to finish before it moves.
-        Fence::new(ctx.comm_stream).wait_sync()?;
-        Fence::new(ctx.transfer_stream).wait_sync()
+        Fence::new(ctx.comm_stream).sync_host()?;
+        Fence::new(ctx.transfer_stream).sync_host()
     }
 }
 

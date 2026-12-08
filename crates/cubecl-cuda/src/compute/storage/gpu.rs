@@ -1,16 +1,16 @@
+use crate::compute::events::Cuda;
 use crate::compute::uninit_vec;
 use cubecl_core::server::IoError;
 use cubecl_environment::backtrace::BackTrace;
-use cubecl_server::config::memory::CudaAllocator;
-use cubecl_server::storage::{ComputeStorage, StorageHandle, StorageId, StorageUtilization};
+use cubecl_server::storage::{
+    HostImports, HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+};
 use cudarc::driver::DriverError;
 use std::collections::HashMap;
 
-/// Records the actual allocation path, which may differ from the configured
-/// [`CudaAllocator`] when asynchronous allocation falls back to synchronous.
+/// Whether an allocation has backing memory to free.
 #[derive(Debug, Clone, Copy)]
 enum AllocationKind {
-    Async,
     Sync,
     /// A zero-size buffer has no backing allocation.
     Empty,
@@ -26,9 +26,7 @@ pub struct GpuStorage {
     /// The bytes `memory` holds.
     allocated: u64,
     ptr_bindings: PtrBindings,
-    stream: cudarc::driver::sys::CUstream,
-    mem_alignment: usize,
-    allocator: CudaAllocator,
+    host_imports: HostImports<Cuda>,
 }
 
 /// A GPU memory resource allocated for CUDA using [`GpuStorage`].
@@ -50,33 +48,29 @@ impl GpuResource {
 }
 
 impl GpuStorage {
-    /// Creates storage using the selected allocator and CUDA stream.
+    /// Storage whose imports `stream`'s work reads.
     ///
-    /// # Arguments
+    /// # Safety
     ///
-    /// * `mem_alignment` - The memory alignment requirement in bytes.
-    /// * `stream` - The stream used for asynchronous allocation and deallocation.
-    /// * `allocator` - How CUDA obtains backing memory for `CubeCL`'s pools.
-    pub fn new(
-        mem_alignment: usize,
-        stream: cudarc::driver::sys::CUstream,
-        allocator: CudaAllocator,
-    ) -> Self {
+    /// `stream` outlives the storage: the release of every import is recorded on it.
+    pub unsafe fn on_stream(stream: cudarc::driver::sys::CUstream) -> Self {
         Self {
             memory: HashMap::new(),
             deallocations: Vec::new(),
             allocated: 0,
             ptr_bindings: PtrBindings::new(),
-            mem_alignment,
-            stream,
-            allocator,
+            // SAFETY: the caller keeps `stream` alive for as long as the storage.
+            host_imports: unsafe { HostImports::on_stream(stream) },
         }
     }
+}
 
+impl GpuStorage {
     /// Deallocates buffers marked for deallocation.
     ///
     /// This method processes all pending deallocations by freeing the associated GPU memory.
     fn perform_deallocations(&mut self) {
+        self.host_imports.release_after_stream(&self.deallocations);
         self.deallocations
             .drain(..)
             .filter_map(|id| self.memory.remove(&id))
@@ -87,7 +81,6 @@ impl GpuStorage {
                 let result = match kind {
                     AllocationKind::Empty => Ok(()),
                     AllocationKind::Sync => cudarc::driver::result::free_sync(ptr),
-                    AllocationKind::Async => cudarc::driver::result::free_async(ptr, self.stream),
                 };
                 if let Err(e) = result {
                     eprintln!("CUDA free error: {}", e);
@@ -153,61 +146,45 @@ impl PtrBindings {
     }
 }
 
-impl ComputeStorage for GpuStorage {
+impl StorageAllocator for GpuStorage {
     type Resource = GpuResource;
 
-    fn alignment(&self) -> usize {
-        self.mem_alignment
-    }
-
-    fn get(&mut self, handle: &StorageHandle) -> Result<Self::Resource, IoError> {
-        let (ptr, _, _) =
-            self.memory
-                .get(&handle.id)
-                .ok_or_else(|| IoError::StorageHandleNotFound {
-                    reason: format!("{} in the CUDA gpu storage", handle.id).into(),
-                    backtrace: BackTrace::capture(),
-                })?;
+    fn get(&mut self, handle: &StorageHandle) -> Self::Resource {
+        let ptr = match self.memory.get(&handle.id) {
+            Some((ptr, _, _)) => *ptr,
+            None => self
+                .host_imports
+                .device_ptr(&handle.id)
+                .expect("the handle should name a live allocation of this storage"),
+        };
 
         let offset = handle.offset();
         let size = handle.size();
         let ptr = self.ptr_bindings.register(ptr + offset);
 
-        Ok(GpuResource::new(
+        GpuResource::new(
             *ptr,
             ptr as *const cudarc::driver::sys::CUdeviceptr as *mut std::ffi::c_void,
             size,
-        ))
+        )
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(level = "trace", skip(self, size))
-    )]
-    fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError> {
+    fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
         let id = StorageId::new();
-        // CubeCL pools these allocations itself. Sync avoids CUDA's additional
-        // pool; async preserves stream ordering and the existing sync fallback.
+        // CubeCL pools these allocations itself, so the synchronous allocator is
+        // the only one: CUDA's stream-ordered pool would be a second pool under
+        // it, and its memory is not reachable from peer devices without
+        // `cuMemPoolSetAccess`.
         let allocation = if size == 0 {
             // cuMemAlloc rejects zero bytes. Empty buffers still need a storage
             // entry for binding resolution, but no CUDA allocation or free.
             Ok((0, AllocationKind::Empty))
         } else {
-            // SAFETY: The context and stream are valid. Successful allocations
-            // remain owned by `self.memory` and are freed by their actual kind.
+            // SAFETY: The context is valid. Successful allocations remain owned
+            // by `self.memory` and are freed by `perform_deallocations`.
             unsafe {
-                match self.allocator {
-                    CudaAllocator::Sync => cudarc::driver::result::malloc_sync(size as usize)
-                        .map(|ptr| (ptr, AllocationKind::Sync)),
-                    CudaAllocator::Async => {
-                        cudarc::driver::result::malloc_async(self.stream, size as usize)
-                            .map(|ptr| (ptr, AllocationKind::Async))
-                            .or_else(|_| {
-                                cudarc::driver::result::malloc_sync(size as usize)
-                                    .map(|ptr| (ptr, AllocationKind::Sync))
-                            })
-                    }
-                }
+                cudarc::driver::result::malloc_sync(size as usize)
+                    .map(|ptr| (ptr, AllocationKind::Sync))
             }
         };
         let (ptr, kind) = match allocation {
@@ -233,16 +210,21 @@ impl ComputeStorage for GpuStorage {
         self.allocated += size;
         Ok(StorageHandle::new(
             id,
-            StorageUtilization { offset: 0, size },
+            StorageUtilization {
+                offset_bytes: 0,
+                size_bytes: size,
+            },
         ))
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
-    fn dealloc(&mut self, id: StorageId) {
+    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+        self.host_imports.import(host)
+    }
+
+    fn deallocate(&mut self, id: StorageId) {
         self.deallocations.push(id);
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
     fn flush(&mut self) {
         self.perform_deallocations();
     }
@@ -261,21 +243,20 @@ mod tests {
         let context = cudarc::driver::CudaContext::new(0).unwrap();
         let stream = context.new_stream().unwrap();
 
-        for allocator in [CudaAllocator::Sync, CudaAllocator::Async] {
-            let mut storage = GpuStorage::new(512, stream.cu_stream(), allocator);
-            for size in [0, 16] {
-                let handle = storage.alloc(size).unwrap();
-                let resource = storage.get(&handle).unwrap();
-                assert_eq!(handle.size(), size);
-                assert_eq!(resource.size, size);
-                assert_eq!(resource.ptr == 0, size == 0);
-                assert_eq!(storage.bytes_allocated(), size);
+        // SAFETY: `stream` lives until the end of the test, past the storage.
+        let mut storage = unsafe { GpuStorage::on_stream(stream.cu_stream()) };
+        for size in [0, 16] {
+            let handle = storage.allocate_bytes(size).unwrap();
+            let resource = storage.get(&handle);
+            assert_eq!(handle.size(), size);
+            assert_eq!(resource.size, size);
+            assert_eq!(resource.ptr == 0, size == 0);
+            assert_eq!(storage.bytes_allocated(), size);
 
-                storage.dealloc(handle.id);
-                storage.flush();
-                stream.synchronize().unwrap();
-                assert_eq!(storage.bytes_allocated(), 0);
-            }
+            storage.deallocate(handle.id);
+            storage.flush();
+            stream.synchronize().unwrap();
+            assert_eq!(storage.bytes_allocated(), 0);
         }
     }
 }

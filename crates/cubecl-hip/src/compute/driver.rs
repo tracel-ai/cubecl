@@ -16,11 +16,11 @@ use cubecl_hip_sys::{
 };
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
 use cubecl_server::id::KernelId;
+use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
-use cubecl_server::metadata_cache::MetadataInfoCache;
-use cubecl_server::server::{Handle, IoError, LaunchError};
-use cubecl_server::storage::PinnedMemoryAllocController;
+use cubecl_server::server::{IoError, LaunchError, ServerError};
+use cubecl_server::storage::PinnedMemoryProvider;
 use cubecl_server::stream::StreamCapture;
 
 impl DeviceStream for Stream {
@@ -45,8 +45,8 @@ impl DeviceStream for Stream {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&mut self) -> &mut InfoMemory<GpuStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> Self::Signal {
@@ -59,7 +59,7 @@ impl DeviceStream for Stream {
 }
 
 /// HIP, as the shared command sees it.
-pub(crate) struct Hip;
+pub struct Hip;
 
 impl Driver for Hip {
     type Backend = HipStreamBackend;
@@ -70,14 +70,14 @@ impl Driver for Hip {
 
     unsafe fn pinned_bytes(
         binding: ManagedMemoryBinding,
-        resource: <PinnedMemoryStorage as cubecl_server::storage::ComputeStorage>::Resource,
+        resource: <PinnedMemoryStorage as cubecl_server::storage::StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let controller =
-            alloc::boxed::Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = alloc::boxed::Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(
@@ -212,5 +212,12 @@ impl Driver for Hip {
         args: &mut [GpuResource],
     ) -> Result<(), LaunchError> {
         ctx.execute_task(stream, id, kernel, count, args)
+    }
+
+    fn wait_outside_streams(ctx: &mut HipContext) -> Result<(), ServerError> {
+        // Collectives and transfers run on streams of their own: one still
+        // reading or writing an allocation has to finish before it moves.
+        Fence::new(ctx.comm_stream).sync_host()?;
+        Fence::new(ctx.transfer_stream).sync_host()
     }
 }

@@ -2,7 +2,7 @@ use crate::{
     CollectVerCapExtPass, ConvertArgsPass, PARAMS_NAME, SpirvKernel,
     lower::LowerOpsSpirvPass,
     ops::{
-        branch::BranchToSpirvConversionPass, builtin::LowerBuiltinsPass, memory::lower_shared,
+        branch::SCFToSpirvConversionPass, builtin::LowerBuiltinsPass, memory::lower_shared,
         to_spirv_dialect::ToSpirvDialectPass,
     },
     params_storage_class,
@@ -11,10 +11,11 @@ use cubecl_core::{
     Compiler, WgpuCompilationOptions,
     codegen::KernelDump,
     ir::{
-        ContextExt, attributes::FuncInterface, features::EnumSet, ident, metadata::Info,
+        ContextExt, attributes::FuncInterface, features::EnumSet, metadata::Info,
         rewrite::SimplifyOpsPass,
     },
     post_processing::{
+        bf16::LowerWideBf16CastPass,
         bitwise::PromoteBitwisePass,
         checked_io::{CheckedIo, CheckedIoPass},
         minifloat::{
@@ -35,6 +36,7 @@ use cubecl_ir::{
         CanonicalizePass, InheritLocationPass, LowerOpsPass, visit_all_ops_of_type,
         visit_all_ops_of_type_mut,
     },
+    settings::FloatContraction,
     settings::{DebugInfo, Dim3, KernelSettings},
 };
 use cubecl_opt::passes::{
@@ -42,9 +44,11 @@ use cubecl_opt::passes::{
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass,
     inst_combine::InstCombinePass,
     mem2reg::Mem2RegPass,
+    pre::SSCMPre,
     sccp::SCCPPass,
     simple_cse::SimpleCSEPass,
     sroa::SROAPass,
+    stack_move::RemoveStackMoves,
     uniformity::{DYNAMICALLY_UNIFORM_ATTR, MarkDynamicallyUniformPass, UniformAttr},
 };
 use cubecl_runtime::compiler::CompilationError;
@@ -55,6 +59,7 @@ use pliron::{
         ops::{ConstantOp, FuncOp, ModuleOp},
     },
     context::{Context, Ptr},
+    ident,
     identifier::Identifier,
     irbuild::{
         inserter::BlockInsertionPoint,
@@ -70,8 +75,11 @@ use pliron::{
 use pliron_spirv::{
     ToSpirvOp,
     attrs::VerCapExtAttr,
-    decorations::{DecoratableOp, set_decoration_uniform, set_decoration_uniform_id},
-    ops::{EntryPointOp, ExecutionModeOp, GlobalVariableOp, SpirvModuleOp},
+    decorations::{
+        DecoratableOp, set_decoration_no_contraction, set_decoration_uniform,
+        set_decoration_uniform_id,
+    },
+    ops::{EntryPointOp, ExecutionModeOp, FAddOp, FMulOp, FSubOp, GlobalVariableOp, SpirvModuleOp},
 };
 use rspirv::{
     binary::Assemble,
@@ -215,6 +223,7 @@ impl SpirvCompiler {
             }
             false => EnumSet::empty(),
         };
+        func_passes.add_pass(LowerWideBf16CastPass::default());
         func_passes.add_pass(LowerMinifloatCastPass::new(LowerMinifloatCast::new(
             native_fp8,
             Fp8Container::Bytes,
@@ -239,15 +248,23 @@ impl SpirvCompiler {
         // Polyfills such as powi can introduce loops after the initial branch conversion.
         func_passes.add_pass(BranchToSCFPass::default());
         func_passes.add_pass(DCEPass);
+        func_passes.add_pass(RemoveStackMoves);
+        func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);
 
         func_passes.add_pass(Mem2RegPass);
-
         func_passes.add_pass(SROAPass);
+        func_passes.add_pass(DCEPass);
+
+        passes.add_pass(NestedOpsPass::new(func_passes));
+        passes.add_pass(SSCMPre);
+
+        let mut func_passes = OpPass::<FuncOp, Passes>::default();
         func_passes.add_pass(SCCPPass);
-        func_passes.add_pass(SimpleCSEPass::with_memory());
+        func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(CanonicalizePass::default());
+        func_passes.add_pass(DCEPass);
 
         passes.add_pass(NestedOpsPass::new(func_passes));
         passes.add_pass(AnnotateGlobalVisibilityPass);
@@ -273,7 +290,7 @@ impl SpirvCompiler {
         let mut passes = OpPass::<ModuleOp, Passes>::default();
         let mut func_passes = OpPass::<FuncOp, Passes>::default();
 
-        func_passes.add_pass(BranchToSpirvConversionPass::default());
+        func_passes.add_pass(SCFToSpirvConversionPass::default());
         func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(SCCPPass);
@@ -333,7 +350,7 @@ fn insert_spirv_module(ctx: &mut Context, module: ModuleOp) -> SpirvModuleOp {
 
     let spirv_module = SpirvModuleOp::new(
         ctx,
-        ident("kernel"),
+        ident!("kernel"),
         AddressingModel::PhysicalStorageBuffer64,
         MemoryModel::Vulkan,
     );
@@ -422,6 +439,23 @@ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Ve
             execution_mode.get_operation().insert_at_front(block, ctx);
         },
     );
+}
+
+/// Keeps the driver from fusing a float add, subtract or multiply into a multiply-add, when the
+/// kernel turned [float contraction](FloatContraction) off.
+pub(crate) fn decorate_contraction(ctx: &Context, op: Ptr<Operation>) {
+    if ctx.float_contraction() == FloatContraction::Allowed {
+        return;
+    }
+    let is_float_arith = op.as_op::<FAddOp>(ctx).is_some()
+        || op.as_op::<FSubOp>(ctx).is_some()
+        || op.as_op::<FMulOp>(ctx).is_some();
+    if !is_float_arith {
+        return;
+    }
+    if let Some(can_decorate) = op_cast::<dyn DecoratableOp>(&*op.dyn_op(ctx)) {
+        set_decoration_no_contraction(can_decorate, ctx);
+    }
 }
 
 pub(crate) fn decorate_uniform(ctx: &Context, op: Ptr<Operation>, uniformity: Option<UniformAttr>) {

@@ -34,6 +34,7 @@ use crate::server::{BufferBinding, ServerError};
 use crate::stream::{FailureStore, StreamCapture};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
+use cubecl_runtime::execution::LaunchPurpose;
 
 /// A server whose device work runs inside an [`ExecuteScope`].
 ///
@@ -98,10 +99,10 @@ pub trait WriteScoped: Sized {
 pub enum ScopedOutcome<R> {
     /// It ran, and its write set has a writer again.
     Executed(R),
-    /// It did not run, because an input it needed carried a failure. Its
+    /// It did not run, because an input it needed carried this failure. Its
     /// write set carries that same failure now, so a read of one of those
     /// buffers names the original cause.
-    Skipped,
+    Skipped(ServerError),
     /// It ran and failed. Its write set carries the error.
     Failed(ServerError),
 }
@@ -119,7 +120,7 @@ impl<R> ScopedOutcome<R> {
         match self {
             ScopedOutcome::Executed(result) => Ok(result),
             ScopedOutcome::Failed(error) => Err(error),
-            ScopedOutcome::Skipped => Err(ServerError::Skipped),
+            ScopedOutcome::Skipped(_) => Err(ServerError::Skipped),
         }
     }
 }
@@ -136,7 +137,7 @@ enum Opened {
     },
     /// Skipped: the write set already carries the failure its inputs did, and
     /// nothing else is owed.
-    Skipped,
+    Skipped(ServerError),
 }
 
 /// One scope around a unit of device work.
@@ -204,13 +205,13 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
         Self {
             server,
             stream,
-            opened: Opened::Skipped,
+            opened: Opened::Skipped(found.error),
         }
     }
 
     /// Whether this scope skipped, so its body will not run.
     pub fn skipped(&self) -> bool {
-        matches!(self.opened, Opened::Skipped)
+        matches!(self.opened, Opened::Skipped(_))
     }
 
     /// Run `body` and settle the write set.
@@ -224,12 +225,12 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
         self,
         body: impl FnOnce(&mut S) -> Result<R, ServerError>,
     ) -> ScopedOutcome<R> {
-        let Opened::Entered {
-            provisional,
-            written,
-        } = self.opened
-        else {
-            return ScopedOutcome::Skipped;
+        let (provisional, written) = match self.opened {
+            Opened::Entered {
+                provisional,
+                written,
+            } => (provisional, written),
+            Opened::Skipped(error) => return ScopedOutcome::Skipped(error),
         };
 
         let result = body(self.server);
@@ -261,11 +262,29 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
 /// Claim `written` for `error` without running anything: work that never
 /// started leaves its destinations exactly as they were, so a read of one of
 /// them has to fail on the error that stopped it.
+///
+/// A race's launch refused before it ran claims nothing: its destinations
+/// keep the claims they carried, and the race's next candidate writes them
+/// again. Claiming them would make every later candidate that reads one skip
+/// and report this refusal as its own. A measurement in flight and a recording
+/// window still hear of it.
 pub fn failed_writing<S: WriteScoped>(
     server: &mut S,
     stream: StreamId,
     written: Vec<BufferBinding>,
     error: ServerError,
 ) {
+    if error.is_refusal() && LaunchPurpose::running().is_race() {
+        return refused_to_race(server, stream, &error);
+    }
     let _ = ExecuteScope::over(server, stream, written).execute(|_| Err::<(), _>(error));
+}
+
+/// Tell the measurement in flight on `stream` and its recording window of a
+/// race's launch `error` refused, leaving every buffer's claims as they were.
+fn refused_to_race<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerError) {
+    if let Some(capture) = server.capturing(stream) {
+        capture.fail(error.clone());
+    }
+    server.on_failure(stream, error);
 }

@@ -1,4 +1,4 @@
-use crate::compute::stream::CpuStream;
+use crate::compute::{cpu_kernel::CpuCompiledKernel, stream::CpuStream};
 use cubecl_common::bytes::Bytes;
 use cubecl_core::{
     CubeDim, MemoryConfiguration, ir::MemoryDeviceProperties, server::MetadataBindingInfo,
@@ -29,6 +29,30 @@ pub enum ScheduleTask {
         cube_dim: CubeDim,
         cube_count: [u32; 3],
     },
+}
+
+impl ScheduleTask {
+    /// The run of `kernel` over `cube_count` cubes on `bindings`, issued on `stream_id`.
+    pub fn execute(
+        kernel: &CpuCompiledKernel,
+        cube_count: [u32; 3],
+        bindings: BindingsResource,
+        stream_id: StreamId,
+    ) -> Self {
+        let pliron_engine = kernel
+            .mlir
+            .repr
+            .clone()
+            .expect("the compiler should refuse a kernel without a representation")
+            .expect_jit();
+        Self::Execute {
+            stream_id,
+            pliron_engine,
+            bindings,
+            cube_dim: kernel.mlir.cube_dim,
+            cube_count,
+        }
+    }
 }
 
 impl core::fmt::Debug for ScheduleTask {

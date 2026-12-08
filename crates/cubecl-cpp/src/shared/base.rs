@@ -10,7 +10,7 @@ use crate::{
         metadata::LowerInfoPass,
         signature::{
             CollectIncludesPass, DeclareComplexHelpersOp, DeclareInfoTypeOp,
-            DeclareVectorTypesPass, buffer_io, buffers, shared_memory_size,
+            DeclareStructTypesPass, DeclareVectorTypesPass, buffer_io, buffers, shared_memory_size,
         },
         unroll::CppUnrollPass,
     },
@@ -47,7 +47,8 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_opt::passes::{
     alloc_shared_memory::AllocateSharedMemoryBlockPass,
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
-    resolve_pending::ResolvePendingPass, sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass,
+    mem2reg::Mem2RegPass, resolve_pending::ResolvePendingPass, scalar_extract::ScalarExtractPass,
+    sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass, stack_move::RemoveStackMoves,
 };
 use cubecl_runtime::compiler::{CompilationError, Compiler};
 use pliron::{
@@ -56,7 +57,7 @@ use pliron::{
     irbuild::match_rewrite::MatchRewrite,
     op::Op,
     operation::verify_operation,
-    opts::{dce::DCEPass, mem2reg::Mem2RegPass},
+    opts::dce::DCEPass,
     pass::{AnalysisManager, NestedOpsPass, OpPass, Pass, Passes},
 };
 use std::fmt::Debug;
@@ -104,6 +105,9 @@ pub struct CppSupportedFeatures {
     pub fast_tanh: bool,
     pub elect_sync: bool,
     pub dp4a: bool,
+    /// The device converts its byte-wide minifloat pairs (`e2m1x2`) itself, so a word of them
+    /// converts a byte at a time out of the one register it lies in.
+    pub byte_pair_conversion: bool,
 }
 
 impl Default for CompilationOptions {
@@ -286,11 +290,16 @@ where
         func_passes.add_pass(CppUnrollPass::default());
         func_passes.add_pass(LowerBuiltinsPass::<T>::default());
         func_passes.add_pass(LowerOpsAfterUnrollCppPass::<T>::default());
+        // The unroll packs the lanes of each op into a vector the next op extracts from again.
+        // Fold those first, so the fusion below sees each lane's product as it sees a scalar one.
+        func_passes.add_pass(SROAPass);
 
         func_passes.add_pass(SCCPPass);
         func_passes.add_pass(InstCombinePass::default());
         func_passes.add_pass(SimpleCSEPass::without_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
+        func_passes.add_pass(DCEPass);
+        func_passes.add_pass(RemoveStackMoves);
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);
 
@@ -299,6 +308,8 @@ where
 
         func_passes.add_pass(SROAPass);
         func_passes.add_pass(SCCPPass);
+        // Ahead of the CSE, which merges the casts and widths each lane's load brings.
+        func_passes.add_pass(ScalarExtractPass::default());
         func_passes.add_pass(SimpleCSEPass::with_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(CanonicalizePass::default());
@@ -309,6 +320,7 @@ where
 
         passes.add_pass(NestedOpsPass::new(func_passes));
         passes.add_pass(AnnotateGlobalVisibilityPass);
+        passes.add_pass(DeclareStructTypesPass);
         passes.add_pass(DeclareVectorTypesPass);
         passes.add_pass(CollectIncludesPass::<T>::default());
         // Some passes insert ops without a location. They get the location of the op before them,
@@ -421,7 +433,9 @@ pub fn register_supported_types(props: &mut DeviceProperties) {
         props.register_type_usage(ty, TypeUsage::all());
     }
 
-    for ty in [FloatKind::E4M3, FloatKind::E5M2] {
+    // Every target converts these, in software where it has no instruction for them: `ue8m0` is
+    // the block scale of MXFP4 and MXFP8, so a device without it refuses both formats.
+    for ty in [FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0] {
         props.register_type_usage(
             ElemType::Float(ty),
             TypeUsage::Conversion | TypeUsage::Buffer,
@@ -441,6 +455,38 @@ pub fn register_supported_types(props: &mut DeviceProperties) {
 }
 
 #[cfg(test)]
+mod supported_types_tests {
+    use super::register_supported_types;
+    use cubecl_common::quant::scheme::ScaleDtype;
+    use cubecl_core::{
+        ir::{ElemType, features::TypeUsage},
+        runtime_tests::offline::offline_device_properties,
+    };
+
+    /// A quantized tensor is usable where its block scale is a buffer the device converts, which
+    /// is what burn asks before it packs one. Every device these types are registered for, HIP and
+    /// CUDA before Blackwell included, holds each scale a scheme names.
+    #[test]
+    fn every_block_scale_is_a_buffer_the_device_converts() {
+        let mut properties = offline_device_properties(32);
+        register_supported_types(&mut properties);
+        for scale in [
+            ScaleDtype::F32,
+            ScaleDtype::F16,
+            ScaleDtype::BF16,
+            ScaleDtype::UE8M0,
+            ScaleDtype::UE4M3,
+        ] {
+            let usage = properties.type_usage(ElemType::from_scale_dtype(scale));
+            assert!(
+                usage.is_superset(TypeUsage::Buffer | TypeUsage::Conversion),
+                "{scale:?} scales are not usable: {usage:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod shared_memory_tests {
     use cubecl_core::{
         self as cubecl, Compiler,
@@ -452,8 +498,8 @@ mod shared_memory_tests {
         prelude::*,
     };
 
-    use super::CompilationOptions;
-    use crate::MslCompiler;
+    use super::{CompilationOptions, CppCompiler};
+    use crate::{MslCompiler, target::Cuda};
 
     /// How `two_arrays` frees its first array and waits for the cube before using its second.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -473,7 +519,7 @@ mod shared_memory_tests {
         let mut first = Shared::<[f32]>::new_slice(256usize);
         first[UNIT_POS as usize] = 1.0;
         sync_cube();
-        match comptime!(freed) {
+        match freed {
             Freed::Synced | Freed::DeclaredBeforeTheBarrier | Freed::Unsynced => unsafe {
                 first.free()
             },
@@ -502,18 +548,38 @@ mod shared_memory_tests {
         second[UNIT_POS as usize] = 2.0;
     }
 
-    /// The shared memory `two_arrays` compiles to under `freed`.
-    fn shared_bytes(freed: Freed) -> usize {
+    fn two_arrays_kernel(freed: Freed) -> KernelDefinition {
         let builder = KernelBuilder::new(KernelSettings::new(
             Dim3::new_1d(256),
             ExecutionMode::Checked,
             AddressType::U32,
         ));
         two_arrays::expand(&builder.scope, freed);
+        builder.build()
+    }
+
+    fn shared_bytes(freed: Freed) -> usize {
         MslCompiler::default()
-            .compile(builder.build(), &CompilationOptions::default())
+            .compile(two_arrays_kernel(freed), &CompilationOptions::default())
             .expect("the kernel compiles")
             .shared_memory_size
+    }
+
+    #[test]
+    fn cuda_shared_arrays_generate_stable_source() {
+        let compile = || {
+            CppCompiler::<Cuda>::default()
+                .compile(
+                    two_arrays_kernel(Freed::Never),
+                    &CompilationOptions::default(),
+                )
+                .expect("the shared-array kernel should compile")
+                .to_string()
+        };
+        let expected = compile();
+        for _ in 0..16 {
+            assert_eq!(compile(), expected);
+        }
     }
 
     /// An array declared after another is freed takes the freed one's bytes: a kernel that holds

@@ -1,6 +1,8 @@
 use crate::device::{
     DeviceId, DeviceService, DeviceServiceStage, ServerUtilitiesHandle,
-    handle::{CallError, DeviceHandleSpec, ServiceCreationError},
+    handle::{
+        CallError, DeviceHandleSpec, ServiceCloseError, ServiceCreationError, SpawnedCall, exit,
+    },
 };
 use core::time::Duration;
 use cubecl_environment::future::channel::oneshot;
@@ -71,13 +73,33 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
     ) -> Result<R, CallError> {
         let state = self.state.service.clone();
         let current = StreamId::current();
-        self.run_scoped(move || state.act_on(|s| current.executes(|| task(s.as_mut()))))
+        self.run_scoped(move || state.act_on(|s| current.executes(|| task(s.as_mut()))))?
     }
 
     /// Asynchronously dispatches a task to the device thread.
     fn submit<T: FnOnce(&mut dyn Any) + Send + 'static>(&self, task: T) {
         self.submit_inner::<_, SEND_NO_FLUSH>(task)
             .expect("Can't have an error when submitting a task");
+    }
+
+    fn spawn<R: Send + 'static, T: FnOnce(&mut dyn Any) -> R + Send + 'static>(
+        &self,
+        task: T,
+    ) -> SpawnedCall<R> {
+        let state = self.state.service.clone();
+        let current = StreamId::current();
+        let (sender, receiver) = oneshot::channel();
+        let call = move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                state.act_on(|s| current.executes(|| task(s.as_mut())))
+            }))
+            .unwrap_or_else(|payload| Err(CallError::from_panic(payload)));
+            let _ = sender.send(answer_with_unanswered_panic(result));
+        };
+        match self.send::<_, SEND_FLUSH>(call) {
+            Ok(()) => SpawnedCall::running(receiver),
+            Err(error) => SpawnedCall::done(Err(error)),
+        }
     }
 
     fn flush_queue(&self) {
@@ -96,6 +118,10 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
     fn shutdown(device_id: DeviceId) {
         shutdown_device(device_id);
     }
+
+    fn close<S: DeviceService>(device_id: DeviceId) -> Result<(), ServiceCloseError> {
+        close_service_of::<S>(device_id, Release::Drop, SHUTDOWN_JOIN_TIMEOUT)
+    }
 }
 
 const SEND_FLUSH: bool = true;
@@ -112,7 +138,13 @@ impl ChannelDeviceHandle {
         let current = StreamId::current();
 
         let func_init = move || {
-            state.act_on(|state| current.executes(|| task(state.as_mut())));
+            // Nobody waits on an asynchronous task, so a closed service has nobody to tell.
+            if state
+                .act_on(|state| current.executes(|| task(state.as_mut())))
+                .is_err()
+            {
+                log::debug!("a task sent to a closed device service was dropped");
+            }
         };
 
         self.send::<_, FLUSH>(func_init)
@@ -124,11 +156,11 @@ impl ChannelDeviceHandle {
         &self,
         task: T,
     ) -> Result<R, CallError> {
-        type Outcome<R> = Result<R, Box<dyn Any + Send>>;
+        type Outcome<R> = Result<R, CallError>;
 
         /// Builds a `'static` shim that consumes `*slot` on the device
         /// thread. The caller has to keep `*slot` alive until the shim has run,
-        /// `run_scoped` does this by blocking on `recv.recv()`.
+        /// `run_scoped` does this by joining the call.
         ///
         /// The task runs in its own frame and the outcome is sent from the one
         /// above: references into the caller's frame stay protected for as long
@@ -157,8 +189,8 @@ impl ChannelDeviceHandle {
                         .take()
                         .unwrap_unchecked()
                 };
-                let outcome = catch_unwind(AssertUnwindSafe(task));
-                let _ = sender.send(outcome);
+                let result = catch_unwind(AssertUnwindSafe(task)).map_err(CallError::from_panic);
+                let _ = sender.send(answer_with_unanswered_panic(result));
             }
         }
 
@@ -166,13 +198,7 @@ impl ChannelDeviceHandle {
         let mut slot = Some((task, sender));
         // Send the erased shim to the device thread.
         self.send::<_, SEND_FLUSH>(create_shim(&mut slot))?;
-        match recv.recv() {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(payload)) => Err(CallError::from_panic(payload)),
-            // The sender was dropped without sending (e.g. the runner thread died)
-            // so no panic payload is available.
-            Err(_) => Err(CallError::disconnected()),
-        }
+        SpawnedCall::running(recv).join()
     }
 
     /// Dispatches a task to the runner.
@@ -218,8 +244,39 @@ std::thread_local! {
     static SERVER_THREAD: RefCell<Option<RunnerId>> = const { RefCell::new(None) };
 
     /// Heterogeneous map of service states owned by this thread.
-    #[allow(clippy::type_complexity)]
-    static STATES: RefCell<HashMap<TypeId, RefCell<Box<dyn Any + 'static>>>> = RefCell::new(HashMap::new());
+    static STATES: RefCell<HashMap<TypeId, ServiceSlot>> = RefCell::new(HashMap::new());
+
+    /// The first panic of a task nobody waits on, held for the next call that does
+    /// ([`answer_with_unanswered_panic`]).
+    static UNANSWERED_PANIC: RefCell<Option<CallError>> = const { RefCell::new(None) };
+}
+
+/// `result` as the answer of a call that waits on this runner, or the panic of a task nobody
+/// waited on, queued before it, which this answer then reports in its place.
+///
+/// A task submitted without waiting, such as a kernel's launch, has no caller to answer: left
+/// in a log, its panic turns the work it was for into a silent no-op, and the next sync or read
+/// reports success. So the first such panic is held on its runner and answers the next call
+/// that waits on it. The call's own panic wins over a held one, which stays for the call after.
+fn answer_with_unanswered_panic<R>(result: Result<R, CallError>) -> Result<R, CallError> {
+    match result {
+        Ok(value) => match UNANSWERED_PANIC.with_borrow_mut(Option::take) {
+            Some(error) => {
+                drop(value);
+                Err(error)
+            }
+            None => Ok(value),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// A service's place on its runner thread.
+enum ServiceSlot {
+    Open(RefCell<Box<dyn Any + 'static>>),
+    /// Closed by [`close_service`]: every call to it is refused, and it is never started again,
+    /// since the runtime under it is being torn down.
+    Closed,
 }
 
 /// Internal runner logic to manage background thread spawning.
@@ -378,18 +435,28 @@ impl ChannelDeviceState {
                     ),
                 };
 
-                if service.is_some() && map.contains_key(&type_id) {
-                    callback.send(Err(())).unwrap();
-                } else {
-                    let service = service.unwrap_or_else(|| S::init(device_id));
-                    let utilities = service.utilities();
-
-                    map.entry(type_id)
-                        .or_insert_with(|| RefCell::new(Box::new(service)));
-                    callback
-                        .send(Ok(ChannelService { type_id, utilities }))
-                        .unwrap();
-                }
+                let started = match map.get(&type_id) {
+                    Some(ServiceSlot::Closed) => Err("the service was closed"),
+                    Some(ServiceSlot::Open(_)) if service.is_some() => {
+                        Err("Service already initialized.")
+                    }
+                    Some(ServiceSlot::Open(state)) => Ok(state
+                        .borrow()
+                        .downcast_ref::<S>()
+                        .expect("State type mismatch in the device registry")
+                        .utilities()),
+                    // Refused before `S::init`, which would reach a runtime being torn down.
+                    None if exit::is_exiting() => Err("the process is exiting"),
+                    None => {
+                        let service = service.unwrap_or_else(|| S::init(device_id));
+                        let utilities = service.utilities();
+                        map.insert(type_id, ServiceSlot::Open(RefCell::new(Box::new(service))));
+                        Ok(utilities)
+                    }
+                };
+                callback
+                    .send(started.map(|utilities| ChannelService { type_id, utilities }))
+                    .unwrap();
             });
         };
 
@@ -406,15 +473,17 @@ impl ChannelDeviceState {
             device_client.flush();
         };
 
-        let service = recv.recv().unwrap();
+        // The initialization drops its callback unanswered only by panicking.
+        let service = recv.recv().map_err(|_| {
+            ServiceCreationError::new(std::format!(
+                "the initialization of the device service {} panicked; its panic is logged",
+                core::any::type_name::<S>()
+            ))
+        })?;
 
         let service = match service {
             Ok(service) => service,
-            Err(_) => {
-                return Err(ServiceCreationError::new(
-                    "Service already initialized.".into(),
-                ));
-            }
+            Err(reason) => return Err(ServiceCreationError::new(reason.into())),
         };
 
         let channel = Self {
@@ -423,6 +492,14 @@ impl ChannelDeviceState {
         };
 
         channels.insert(key, channel.clone());
+        // Released before asking for the exit close, which may close the service right away and
+        // wait on its runner, whose queued work may need a handle of its own.
+        drop(guard_channel);
+
+        // Asked here, once per service, rather than by each handle: started, the service has
+        // loaded its runtime's libraries, so the close runs ahead of their exit teardown.
+        #[cfg(multi_threading)]
+        exit::close_at_exit(device_id, type_id, close_at_exit::<S>);
 
         Ok(channel)
     }
@@ -433,16 +510,21 @@ impl ChannelDeviceState {
 }
 
 impl ChannelService {
-    /// Borrows the service state from thread-local storage and passes it to `f`.
+    /// Borrows the service state from thread-local storage and passes it to `f`, or refuses
+    /// with [`CallError::is_closed`] once the service is closed.
     /// Panics if the state is already borrowed (re-entrant access).
-    fn act_on<R>(&self, f: impl FnOnce(&mut Box<dyn Any + 'static>) -> R) -> R {
-        STATES.with_borrow(|map| {
-            let cell = map.get(&self.type_id).expect("Service state not found");
-            let mut guard = cell
-                .try_borrow_mut()
-                .expect("Service state is already borrowed");
-            f(&mut guard)
-        })
+    fn act_on<R>(&self, f: impl FnOnce(&mut Box<dyn Any + 'static>) -> R) -> Result<R, CallError> {
+        STATES.with_borrow(
+            |map| match map.get(&self.type_id).expect("Service state not found") {
+                ServiceSlot::Open(cell) => {
+                    let mut guard = cell
+                        .try_borrow_mut()
+                        .expect("Service state is already borrowed");
+                    Ok(f(&mut guard))
+                }
+                ServiceSlot::Closed => Err(CallError::closed()),
+            },
+        )
     }
 }
 
@@ -531,6 +613,11 @@ pub(crate) fn shutdown_device(device_id: DeviceId) {
     // before the servers can exit.
     drop(channels);
 
+    // Its services are gone, so there is nothing left to close at exit. A service started on
+    // the device again asks anew.
+    #[cfg(multi_threading)]
+    exit::forget_device(device_id);
+
     for (runner_id, runner) in runners {
         runner.client.request_shutdown();
         drop(runner.client);
@@ -546,6 +633,96 @@ pub(crate) fn shutdown_device(device_id: DeviceId) {
     // A concurrent `shutdown_device` for the same device may still be joining. This call
     // promises the runners are gone once it returns, so wait that one out too.
     wait_for_device_shutdown(device_id);
+}
+
+/// What a close does with the service it takes out of its runner.
+#[derive(Clone, Copy, Debug)]
+enum Release {
+    /// Drops it, freeing what it holds.
+    Drop,
+    /// Leaks it. The process is exiting and frees everything anyway, while a drop would run the
+    /// runtime's teardown as its libraries are being torn down too.
+    Leak,
+}
+
+/// Closes `S` on `device_id` as the process exits, waiting up to `timeout` for its runner: the
+/// work queued ahead of the close runs, later calls are refused, and the service is leaked
+/// rather than dropped.
+fn close_at_exit<S: DeviceService>(
+    device_id: DeviceId,
+    timeout: Duration,
+) -> Result<(), ServiceCloseError> {
+    close_service_of::<S>(device_id, Release::Leak, timeout)
+}
+
+fn close_service_of<S: DeviceService>(
+    device_id: DeviceId,
+    release: Release,
+    timeout: Duration,
+) -> Result<(), ServiceCloseError> {
+    let runner_id = RunnerId {
+        device: device_id,
+        stage: S::stage(),
+    };
+    close_service(runner_id, TypeId::of::<S>(), release, timeout)
+}
+
+/// Closes the service `type_id` on `runner_id`, though clients of it remain, waiting up to
+/// `timeout` for the runner to reach the close.
+///
+/// The close is one more task on the runner, so everything queued ahead of it runs first, and
+/// every call queued after it is answered [`CallError::closed`]: no caller is left waiting. The
+/// runner keeps serving its other services, which may belong to another runtime on a colliding
+/// [`DeviceId`]. A runner never started, or already gone, has nothing to close.
+fn close_service(
+    runner_id: RunnerId,
+    type_id: TypeId,
+    release: Release,
+    timeout: Duration,
+) -> Result<(), ServiceCloseError> {
+    let client = match RUNNERS
+        .lock()
+        .as_ref()
+        .and_then(|runners| runners.get(&runner_id))
+    {
+        Some(runner) => runner.client.clone(),
+        None => return Ok(()),
+    };
+    if is_device_runner_thread(&runner_id) {
+        return remove_service(type_id, release);
+    }
+
+    let (sender, recv) = oneshot::channel();
+    let close = move || {
+        let _ = sender.send(remove_service(type_id, release));
+    };
+    if client.enqueue(close).is_err() {
+        return Ok(());
+    }
+    client.flush();
+    match recv.recv_timeout(timeout) {
+        Ok(closed) => closed,
+        Err(oneshot::RecvTimeoutError::Disconnected) => Ok(()),
+        Err(oneshot::RecvTimeoutError::Timeout) => Err(ServiceCloseError::new(std::format!(
+            "device runner {runner_id:?} did not reach the close within {timeout:?}"
+        ))),
+    }
+}
+
+/// Takes the service `type_id` out of this runner thread, leaves it closed, and releases it.
+fn remove_service(type_id: TypeId, release: Release) -> Result<(), ServiceCloseError> {
+    let open = STATES.with(|states| match states.try_borrow_mut() {
+        Ok(mut map) => Ok(map.insert(type_id, ServiceSlot::Closed)),
+        Err(_) => Err(ServiceCloseError::new(
+            "a service cannot be closed from inside a call on its own runner".into(),
+        )),
+    })?;
+    // Released once the map is: dropping a service may call another one on this thread.
+    match release {
+        Release::Drop => drop(open),
+        Release::Leak => core::mem::forget(open),
+    }
+    Ok(())
 }
 
 /// Waits for `thread` to exit, giving up after [`SHUTDOWN_JOIN_TIMEOUT`].
@@ -663,6 +840,36 @@ mod task {
         assert!(core::mem::offset_of!(Task, data) == 0);
     };
 
+    /// Holds the panic of a task nobody waits on for the next call that waits on this runner
+    /// ([`answer_with_unanswered_panic`](super::answer_with_unanswered_panic)), logged as it
+    /// happens. Where one is already held, this one is logged and dropped: the first is the
+    /// cause the caller needs.
+    ///
+    /// A dropped payload is dropped under `catch_unwind` too: a payload whose `Drop` panics would
+    /// otherwise unwind out of the runner thread and end it, leaving every task queued behind
+    /// it, and every caller waiting on one, waiting forever. A payload that panics again as it
+    /// drops is leaked rather than dropped a second time. A held payload drops on the caller's
+    /// thread, as any panic a call answers with does.
+    fn hold_panic(payload: Box<dyn core::any::Any + Send>) {
+        let error = CallError::from_panic(payload);
+        log::warn!(
+            "a task nobody waits on panicked; the next call that waits answers with it: {error:?}"
+        );
+        let Some(error) = UNANSWERED_PANIC.with_borrow_mut(|held| match held {
+            None => {
+                *held = Some(error);
+                None
+            }
+            Some(_) => Some(error),
+        }) else {
+            return;
+        };
+        if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(error))) {
+            log::warn!("dropping the payload of a task's panic panicked too; leaking it");
+            core::mem::forget(again);
+        }
+    }
+
     impl Task {
         pub fn new(large_data_ptr: *mut u8) -> Self {
             Self {
@@ -690,7 +897,7 @@ mod task {
                     // SAFETY: Paired with the ptr::write to data above.
                     let f = unsafe { std::ptr::read(task.data.as_mut_ptr() as *mut F) };
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-                        log::warn!("{:?}", CallError::from_panic(payload));
+                        hold_panic(payload);
                     }
                 };
             } else if fits_arena {
@@ -704,7 +911,7 @@ mod task {
                         std::ptr::read(task.data_large_ptr.load(Ordering::Relaxed) as *mut F)
                     };
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-                        log::warn!("{:?}", CallError::from_panic(payload));
+                        hold_panic(payload);
                     }
                 };
             } else {
@@ -717,6 +924,9 @@ mod task {
         }
 
         /// Runs the task.
+        ///
+        /// A panic in the task never unwinds out of this call: the runner thread outlives
+        /// every task it runs, so nothing queued behind a panic is left unanswered.
         ///
         /// The task must be initialized and run only once per initialization.
         /// Tasks must run, otherwise we will create memory leaks since we don't
@@ -910,23 +1120,30 @@ mod custom_channel {
         pub fn enqueue<F: FnOnce() + Send + 'static>(&self, func: F) -> Result<(), CallError> {
             let mut idle_count: u32 = 0;
             loop {
-                let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
-                if index >= CHANNEL_MAX_TASK {
-                    // The queue is full; back off until the server flushes/swaps buffers.
-                    if idle_count < SPIN_BUDGET_CLIENT {
-                        spin_loop();
-                    } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(SLEEP_STEP_CLIENT);
+                // Claim a slot only when one looks free. While the queue is full, waiting
+                // clients then only read the index, so its cache line stays shared until the
+                // server resets it, instead of every client writing it on every iteration and
+                // pulling the line, which `enqueued_count` and `queue_ptr` share, away from the
+                // server and from each other.
+                if (self.state.available_index.load(Ordering::Relaxed) as usize) < CHANNEL_MAX_TASK
+                {
+                    let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
+                    if index < CHANNEL_MAX_TASK {
+                        self.state.init_task_at(index, func);
+                        self.state.enqueued(1);
+                        return Ok(());
                     }
-                    idle_count = idle_count.saturating_add(1);
-                    continue;
                 }
 
-                self.state.init_task_at(index, func);
-                self.state.enqueued(1);
-                return Ok(());
+                // The queue is full; back off until the server flushes/swaps buffers.
+                if idle_count < SPIN_BUDGET_CLIENT {
+                    spin_loop();
+                } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(SLEEP_STEP_CLIENT);
+                }
+                idle_count = idle_count.saturating_add(1);
             }
         }
 
@@ -1225,7 +1442,7 @@ mod tests {
 
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     // A mock service to track state changes and initialization
@@ -1566,6 +1783,32 @@ mod tests {
         assert_eq!(ok, 0);
     }
 
+    #[test]
+    fn test_spawn_returns_before_the_task_finishes() {
+        let handle = mock_fixture();
+        let (release, released) = oneshot::channel::<()>();
+
+        let pending =
+            handle.spawn(move |_state| released.recv_timeout(Duration::from_secs(5)).is_ok());
+        release.send(()).unwrap();
+
+        assert!(pending.join().unwrap(), "the task was never released");
+    }
+
+    #[test]
+    fn test_spawn_panic_returns_err() {
+        let handle = mock_fixture();
+
+        let err = handle
+            .spawn(|_state| -> usize { panic!("boom") })
+            .join()
+            .expect_err("panicking task must return Err");
+
+        assert_eq!(err.message(), Some("boom"));
+        let ok = handle.submit_blocking(|state| state.counter).unwrap();
+        assert_eq!(ok, 0);
+    }
+
     /// Same guarantees for `exclusive`.
     #[test]
     fn test_exclusive_panic_drops_and_returns_err() {
@@ -1897,5 +2140,271 @@ mod tests {
             let _: usize = d.data.iter().map(|&b| b as usize).sum();
         });
         task.run();
+    }
+
+    /// A service whose drop is observable, for the close tests: each test spells its own type
+    /// so the statics are its own.
+    macro_rules! observed_service {
+        ($name:ident, $dropped:ident) => {
+            static $dropped: AtomicBool = AtomicBool::new(false);
+
+            struct $name;
+
+            impl Drop for $name {
+                fn drop(&mut self) {
+                    $dropped.store(true, Ordering::SeqCst);
+                }
+            }
+
+            impl DeviceService for $name {
+                fn init(_id: DeviceId) -> Self {
+                    Self
+                }
+
+                fn utilities(&self) -> ServerUtilitiesHandle {
+                    Arc::new(())
+                }
+            }
+        };
+    }
+
+    /// The exit contract: a close takes the service down though a handle to it remains, and
+    /// the handle's later calls are answered as closed instead of reaching it or waiting.
+    #[test]
+    fn test_close_drops_the_service_and_answers_every_later_call() {
+        observed_service!(Closing, DROPPED);
+        let handle = DeviceFixture::new(
+            DeviceHandle::<Closing, ChannelDeviceHandle>::new,
+            shutdown_device,
+        );
+        handle.submit_blocking(|_| ()).unwrap();
+
+        DeviceHandle::<Closing, ChannelDeviceHandle>::close(handle.device_id()).unwrap();
+
+        assert!(
+            DROPPED.load(Ordering::SeqCst),
+            "dropped before close returns"
+        );
+        let refused = handle.submit_blocking(|_| ()).unwrap_err();
+        assert!(refused.is_closed(), "{refused:?}");
+        handle.submit(|_| unreachable!("a closed service runs nothing"));
+        let refused = handle.submit_blocking(|_| ()).unwrap_err();
+        assert!(refused.is_closed(), "{refused:?}");
+    }
+
+    /// Work queued ahead of a close still runs: the close is one more task on the runner, so
+    /// what a thread sent before it is not lost.
+    #[test]
+    fn test_work_queued_ahead_of_a_close_runs() {
+        static RAN: AtomicBool = AtomicBool::new(false);
+        let handle = mock_fixture();
+        handle.submit(|_| RAN.store(true, Ordering::SeqCst));
+
+        DeviceHandle::<MockService, ChannelDeviceHandle>::close(handle.device_id()).unwrap();
+
+        assert!(RAN.load(Ordering::SeqCst));
+    }
+
+    /// Runtimes number their devices alike, so one runner serves several runtimes' services:
+    /// closing one runtime's service at exit must leave the others serving.
+    #[test]
+    fn test_closing_one_service_leaves_the_runner_serving_the_others() {
+        observed_service!(Closing, DROPPED);
+        let handle = mock_fixture();
+        let closing = DeviceHandle::<Closing, ChannelDeviceHandle>::new(handle.device_id());
+        closing.submit_blocking(|_| ()).unwrap();
+
+        DeviceHandle::<Closing, ChannelDeviceHandle>::close(handle.device_id()).unwrap();
+
+        assert!(DROPPED.load(Ordering::SeqCst));
+        let counted = handle.submit_blocking(|state| {
+            state.counter += 1;
+            state.counter
+        });
+        assert_eq!(counted.unwrap(), 1);
+    }
+
+    /// A closed service is never started again: its `init` would reach the runtime being torn
+    /// down.
+    #[test]
+    fn test_a_closed_service_is_not_started_again() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+
+        struct Never;
+
+        impl DeviceService for Never {
+            fn init(_id: DeviceId) -> Self {
+                STARTED.store(true, Ordering::SeqCst);
+                Self
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                Arc::new(())
+            }
+        }
+
+        let handle = mock_fixture();
+        DeviceHandle::<Never, ChannelDeviceHandle>::close(handle.device_id()).unwrap();
+
+        assert!(ChannelDeviceState::init::<Never>(handle.device_id(), None).is_err());
+        assert!(!STARTED.load(Ordering::SeqCst));
+    }
+
+    /// A close from inside a call to the service it closes is refused rather than taking the
+    /// service out from under that call.
+    #[test]
+    fn test_a_close_inside_the_services_own_call_is_refused() {
+        let handle = mock_fixture();
+        let device_id = handle.device_id();
+
+        let closed = handle
+            .submit_blocking(move |_| {
+                DeviceHandle::<MockService, ChannelDeviceHandle>::close(device_id)
+            })
+            .unwrap();
+
+        assert!(closed.is_err());
+        assert!(handle.submit_blocking(|_| ()).is_ok());
+    }
+
+    /// A panic payload whose `Drop` panics with another such payload, `depth` deep.
+    struct PanicsAsItDrops(u32);
+
+    impl Drop for PanicsAsItDrops {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                std::panic::panic_any(PanicsAsItDrops(self.0 - 1));
+            }
+        }
+    }
+
+    /// Submits a task nobody waits on that panics with `payload`, then makes two calls queued
+    /// behind it, each bounded so a runner that died fails the test instead of hanging it. A
+    /// held payload is leaked here: these payloads panic as they drop.
+    fn calls_after_a_panic_of(
+        payload: fn() -> PanicsAsItDrops,
+    ) -> [Result<usize, std::string::String>; 2] {
+        let handle = mock_fixture();
+        handle.submit(move |_| std::panic::panic_any(payload()));
+        let call = || {
+            let caller = (*handle).clone();
+            let (answered, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let answer = caller.submit_blocking(|state| state.counter + 1);
+                let _ = answered.send(answer.map_err(|error| {
+                    let panicked = error.message().is_none() && !error.is_closed();
+                    core::mem::forget(error);
+                    std::format!("panicked: {panicked}")
+                }));
+            });
+            match answer.recv_timeout(Duration::from_secs(30)) {
+                Ok(result) => result,
+                Err(_) => Err("the call queued behind the panic was never answered".into()),
+            }
+        };
+        [call(), call()]
+    }
+
+    /// The runner outlives a task whose panic payload panics as it drops: the call queued
+    /// behind that task answers with the panic, and the call after it is served.
+    #[test]
+    fn test_a_payload_that_panics_as_it_drops_leaves_the_runner_serving() {
+        assert_eq!(
+            calls_after_a_panic_of(|| PanicsAsItDrops(1)),
+            [Err("panicked: true".into()), Ok(1)]
+        );
+    }
+
+    /// A payload that panics again as its own panic's payload drops still answers the next call,
+    /// and the runner serves the call after it.
+    #[test]
+    fn test_a_payload_that_keeps_panicking_as_it_drops_leaves_the_runner_serving() {
+        assert_eq!(
+            calls_after_a_panic_of(|| PanicsAsItDrops(3)),
+            [Err("panicked: true".into()), Ok(1)]
+        );
+    }
+
+    /// A task nobody waits on that panics, as a kernel that panics while it expands, answers the
+    /// next call that waits on its device with its own panic, which re-raises at the caller: a
+    /// sync or a read after it never reports success. Only the first is held, and the call after
+    /// is served as usual.
+    #[test]
+    fn test_an_unwaited_panic_answers_the_next_waiting_call() {
+        let handle = mock_fixture();
+        handle.submit(|_| panic!("expansion failed"));
+        handle.submit(|_| panic!("a later failure"));
+
+        let answered = handle.submit_blocking(|state| state.counter + 1);
+        let error = answered.expect_err("the call after an unwaited panic must not succeed");
+        assert_eq!(error.message(), Some("expansion failed"));
+
+        let reraised = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            handle.submit_blocking(|_| ()).unwrap_or_resume();
+        }));
+        assert!(reraised.is_ok(), "only the first unwaited panic is held");
+
+        handle.submit(|_| panic!("expansion failed again"));
+        let reraised = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            handle.submit_blocking(|_| ()).unwrap_or_resume();
+        }))
+        .expect_err("unwrap_or_resume re-raises the held panic at the caller");
+        assert_eq!(
+            reraised.downcast_ref::<&str>(),
+            Some(&"expansion failed again")
+        );
+
+        assert_eq!(
+            handle.submit_blocking(|state| state.counter + 1).ok(),
+            Some(1)
+        );
+    }
+
+    /// A spawned call answers with an unwaited panic queued before it, as a blocking one does.
+    #[test]
+    fn test_an_unwaited_panic_answers_a_spawned_call() {
+        let handle = mock_fixture();
+        handle.submit(|_| panic!("expansion failed"));
+        let error = handle
+            .spawn(|state| state.counter + 1)
+            .join()
+            .expect_err("the spawned call after an unwaited panic must not succeed");
+        assert_eq!(error.message(), Some("expansion failed"));
+    }
+
+    /// Many clients submitting at once, most of them waiting on a full queue: every task
+    /// still gets a slot of its own and runs exactly once.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_contended_submits_each_run_once() {
+        const THREADS: usize = 8;
+        const TASKS: usize = 1000;
+
+        let handle = mock_fixture();
+        let runs = Arc::new(
+            (0..THREADS * TASKS)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<_>>(),
+        );
+
+        std::thread::scope(|s| {
+            for thread in 0..THREADS {
+                let handle = &handle;
+                let runs = &runs;
+                s.spawn(move || {
+                    for task in 0..TASKS {
+                        let runs = Arc::clone(runs);
+                        handle.submit(move |_| {
+                            runs[thread * TASKS + task].fetch_add(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+        let _ = handle.submit_blocking(|_| {});
+
+        for (index, count) in runs.iter().enumerate() {
+            assert_eq!(count.load(Ordering::SeqCst), 1, "task {index}");
+        }
     }
 }

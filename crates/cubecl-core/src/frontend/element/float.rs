@@ -21,6 +21,7 @@ pub trait Float:
     + FloatOps
     + ScalarNeg
     + ScalarExp
+    + ScalarExp2
     + ScalarLog
     + ScalarLog1p
     + ScalarExpm1
@@ -135,16 +136,22 @@ macro_rules! impl_float {
             type Size = Const<1>;
             type WithScalar<S: Scalar> = S;
 
-            /// Return the element type to use on GPU
-            fn __expand_as_type(scope: &Scope) -> TypeHandle {
-                <$ty>::get(scope.ctx()).into()
-            }
-
             fn from_const_value(value: ConstantValue) -> Self {
                 let ConstantValue::Float(value) = value else {
                     unreachable!()
                 };
                 $new(value)
+            }
+        }
+        impl HostShareable for $primitive {
+            fn __expand_runtime_place(_: &Scope, field_ptr: ExpandValue) -> NativeExpand<Self> {
+                field_ptr.into()
+            }
+        }
+
+        impl ConstantTyped for $primitive {
+            fn __expand_as_type(scope: &Scope) -> TypeHandle {
+                <$ty>::get(scope.ctx()).into()
             }
         }
 
@@ -173,8 +180,11 @@ macro_rules! impl_float {
 
         impl NativeAssign for $primitive {}
 
-        impl IntoMut for $primitive {
-            fn into_mut(self, _scope: &Scope) -> Self {
+        impl PlaceExpand for $primitive {
+            fn create_mut_place(self, _scope: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _scope: &Scope) -> Self {
                 self
             }
         }

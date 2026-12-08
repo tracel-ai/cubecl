@@ -1,11 +1,12 @@
 #[cfg(feature = "amdgpu")]
-use crate::amdgpu::{abi::AmdGpuLowering, matrix::CtxWmma};
+use crate::amdgpu::{abi::AmdGpuLowering, matrix::set_matrix_core};
 #[cfg(feature = "nvptx")]
 use crate::nvptx::{
     abi::NvptxLowering,
     codegen::{MetadataParams, NvptxEntry},
     ptx_version::PtxVersion,
 };
+use crate::shared::native_decode::NativeDecode;
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
 use crate::shared::{
     buffer_params::AtomicReads, plane::CtxPlaneDim, shared_memory::CtxSharedMemory,
@@ -42,10 +43,8 @@ use cubecl_core::{
         rewrite::{CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass},
     },
     post_processing::{
-        bf16::LowerWideBf16CastPass,
-        bitwise::PromoteBitwisePass,
-        fp4::{LowerFp4Cast, LowerFp4CastPass},
-        minifloat::{Fp8Container, LowerMinifloatCastPass, LowerMinifloatComparePass},
+        bf16::LowerWideBf16CastPass, bitwise::PromoteBitwisePass,
+        minifloat::LowerMinifloatComparePass,
     },
     prelude::*,
 };
@@ -54,14 +53,15 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::bytes::Bytes;
 use cubecl_opt::passes::{
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
-    resolve_pending::ResolvePendingPass, sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass,
+    mem2reg::Mem2RegPass, resolve_pending::ResolvePendingPass, sccp::SCCPPass,
+    simple_cse::SimpleCSEPass, sroa::SROAPass, stack_move::RemoveStackMoves,
 };
 use cubecl_runtime::{
     compiler::CompilationError, config::compilation::F16Evaluation, kernel::BufferIOAttr,
 };
 use pliron::{
     operation::verify_operation,
-    opts::{dce::DCEPass, mem2reg::Mem2RegPass, simplify_cfg::SimplifyCFGPass},
+    opts::{dce::DCEPass, simplify_cfg::SimplifyCFGPass},
 };
 use pliron_llvm::builtin_to_llvm::builtin_to_llvm_pass;
 use std::rc::Rc;
@@ -292,9 +292,14 @@ impl PlironCompiler {
         ctx.set_grid_constants(false);
         ctx.set_shared_memory_size(0);
         ctx.set_plane_dim(plane_dim);
-        ctx.set_wmma(arch.wmma());
+        let matrix = arch.matrix_core();
+        set_matrix_core(&mut ctx, matrix);
 
-        let Lowered { io, atomic_reads } = lower(&mut ctx, &ir, &AmdGpuLowering { plane_dim })?;
+        let Lowered {
+            io,
+            atomic_reads,
+            peers,
+        } = lower(&mut ctx, &ir, &AmdGpuLowering { plane_dim, matrix })?;
 
         let shared_memory_size = ctx.shared_memory_size();
 
@@ -308,6 +313,7 @@ impl PlironCompiler {
                 shared_memory_size,
                 io,
                 atomic_reads,
+                peers,
             },
             kernel.settings.debug_info,
         )
@@ -339,7 +345,11 @@ impl PlironCompiler {
         ctx.set_plane_dim(plane_dim);
 
         let tensor_maps = crate::nvptx::tensor_map::TensorMapParams::new(&ctx, ir.entry_func);
-        let Lowered { io, atomic_reads } = lower(&mut ctx, &ir, &NvptxLowering { plane_dim })?;
+        let Lowered {
+            io,
+            atomic_reads,
+            peers,
+        } = lower(&mut ctx, &ir, &NvptxLowering { plane_dim, arch })?;
 
         let shared_memory_size = ctx.shared_memory_size();
 
@@ -363,6 +373,7 @@ impl PlironCompiler {
                 shared_memory_size,
                 io,
                 atomic_reads,
+                peers,
                 metadata,
                 tensor_maps,
             },
@@ -451,6 +462,9 @@ struct Lowered {
     /// The global buffers the kernel's atomics read.
     #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
     atomic_reads: AtomicReads,
+    /// The bindings of buffers in memory shared with peers.
+    #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+    peers: Vec<usize>,
 }
 
 fn lower(
@@ -466,6 +480,7 @@ fn lower(
     let mut func_passes = OpPass::<FuncOp, Passes>::default();
     func_passes.add_pass(LowerOpsPass::default());
     target.prologue(&mut func_passes);
+    func_passes.add_pass(BranchToSCFPass::default());
     func_passes.add_pass(SROAPass);
     func_passes.add_pass(ResolvePendingPass);
     func_passes.add_pass(SCCPPass);
@@ -476,21 +491,28 @@ fn lower(
     func_passes.add_pass(InstCombinePass::default());
     // LLVM converts between `f32` and `bfloat`; a wider source would round twice through `f32`.
     func_passes.add_pass(LowerWideBf16CastPass::default());
-    func_passes.add_pass(LowerMinifloatCastPass::default());
-    // No LLVM target converts `e2m1x2` itself, so every cast from or to it is the software codec,
-    // its decode through `f16` pairs, which every target holds.
-    func_passes.add_pass(LowerFp4CastPass::new(LowerFp4Cast::new(
-        true,
-        Fp8Container::Bytes,
-    )));
+    NativeDecode::add_codec_passes(target.native_decodes(), &mut func_passes);
     func_passes.add_pass(LowerMinifloatComparePass::default());
     func_passes.add_pass(LowerComplexOpPass::default());
     target.epilogue(&mut func_passes);
+    func_passes.add_pass(BranchToSCFPass::default());
+    func_passes.add_pass(DCEPass);
+    func_passes.add_pass(Mem2RegPass);
+    func_passes.add_pass(RemoveStackMoves);
     func_passes.add_pass(DCEPass);
     func_passes.add_pass(SROAPass);
+    func_passes.add_pass(DCEPass);
+
+    let mut after_pre_func_passes = OpPass::<FuncOp, Passes>::default();
+    after_pre_func_passes.add_pass(SCCPPass);
+    after_pre_func_passes.add_pass(SimplifyOpsPass::default());
+    after_pre_func_passes.add_pass(DCEPass);
+    after_pre_func_passes.add_pass(CanonicalizePass::default());
+    after_pre_func_passes.add_pass(DCEPass);
+    after_pre_func_passes.add_pass(RemoveStackMoves);
 
     let mut lowering_passes = OpPass::<FuncOp, Passes>::default();
-    lowering_passes.add_pass(BranchToSCFPass::default());
+
     lowering_passes.add_pass(SCFToLlvmCf::default());
     lowering_passes.add_pass(LowerEntryAbiPass::new(
         kernel.info.clone(),
@@ -503,6 +525,8 @@ fn lower(
 
     let mut passes = OpPass::<ModuleOp, Passes>::default();
     passes.add_pass(NestedOpsPass::new(func_passes));
+    target.pre(&mut passes);
+    passes.add_pass(NestedOpsPass::new(after_pre_func_passes));
     // Memory effects must be annotated before cube operations are lowered.
     passes.add_pass(AnnotateGlobalVisibilityPass);
     run(&mut passes, module_op, ctx, &mut analyses)?;
@@ -510,6 +534,8 @@ fn lower(
     let io = cubecl_core::ir::attributes::buffer_io_by_position(ctx, entry_func);
     #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
     let atomic_reads = AtomicReads::of(ctx, module_op);
+    #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+    let peers = cubecl_core::ir::attributes::peer_buffer_positions(ctx, entry_func);
 
     let mut passes = OpPass::<ModuleOp, Passes>::default();
     passes.add_pass(NestedOpsPass::new(lowering_passes));
@@ -529,6 +555,8 @@ fn lower(
         io,
         #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
         atomic_reads,
+        #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+        peers,
     })
 }
 

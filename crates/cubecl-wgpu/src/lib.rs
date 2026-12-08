@@ -35,6 +35,7 @@ mod tests {
     //
     // Also include f16, this is an extension but supported by wgpu and WebGPU.
     cubecl_core::testgen_all!(f32: [f16, f32], i32: [i32, i64], u32: [u32, u64]);
+    cubecl_core::testgen_stream_untyped!();
     cubecl_std::testgen!();
     cubecl_std::testgen_tensor_identity!([flex32, f32, u32]);
     cubecl_std::testgen_quantized_view!(f32);
@@ -203,10 +204,27 @@ mod tests_spirv {
     use half::f16;
 
     cubecl_core::testgen_all!(f32: [f16, flex32, f32], i32: [i8, i16, i32, i64], u32: [u8, u16, u32, u64]);
+    cubecl_core::testgen_stream_untyped!();
     cubecl_std::testgen!();
     cubecl_std::testgen_tensor_identity!([f16, flex32, f32, u32]);
     cubecl_std::testgen_quantized_view!(f16);
     cubecl_core::testgen_profiling!();
+
+    /// The kernels above run on `flex32` whether or not the backend declares it; what the
+    /// declaration decides is whether a caller may *select* it (`supports_type`), which is
+    /// what a device's default float type is checked against.
+    #[test]
+    fn flex32_is_a_registered_type() {
+        use cubecl_core::ir::{ElemType, FloatKind};
+        use cubecl_server::runtime::Runtime;
+
+        let client = TestRuntime::client(&Default::default());
+        assert!(
+            client
+                .properties()
+                .supports_type(ElemType::Float(FloatKind::Flex32))
+        );
+    }
 }
 
 #[cfg(all(test, feature = "msl"))]
@@ -216,6 +234,7 @@ mod tests_msl {
     use half::{bf16, f16};
 
     cubecl_core::testgen_all!(f32: [f16, bf16, f32], i32: [i8, i16, i32, i64], u32: [u8, u16, u32, u64]);
+    cubecl_core::testgen_stream_untyped!();
     cubecl_std::testgen!();
     cubecl_std::testgen_tensor_identity!([f16, flex32, f32, u32]);
     cubecl_std::testgen_quantized_view!(f16);

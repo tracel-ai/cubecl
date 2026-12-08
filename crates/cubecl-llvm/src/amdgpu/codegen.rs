@@ -77,6 +77,8 @@ pub struct AmdGpuEntry {
     pub io: Vec<BufferIOAttr>,
     /// The global buffers the kernel's atomics read.
     pub atomic_reads: AtomicReads,
+    /// The bindings of buffers in memory shared with peers.
+    pub peers: Vec<usize>,
 }
 
 pub fn emit_code_object(
@@ -172,6 +174,7 @@ fn finalize(
         &entry_fn,
         &entry.io,
         &entry.atomic_reads,
+        &entry.peers,
         &[],
         METADATA_PARAMS,
     );
@@ -193,10 +196,13 @@ fn require_work_group_size(entry: &EntryFunction<'_>, cube_dim: Dim3) {
 /// What every atomic here may assume about the memory it touches, as the metadata the AMDGPU
 /// backend reads.
 ///
-/// Kernel buffers are device allocations: coarse-grained, and never another device's memory,
-/// so no atomic has to stay correct against a concurrent host or peer access. Without saying
-/// so, the backend expands float atomics to CAS loops on the parts whose native instruction
-/// is not coherent for fine-grained memory (RDNA3, CDNA2). An f32 add also ignores the
+/// Kernel buffers are device allocations: coarse-grained, and another device's memory only
+/// when a kernel binds a buffer a peer shared, so no device-scope atomic has to stay correct
+/// against a concurrent host or peer access. Without saying so, the backend expands float
+/// atomics to CAS loops on the parts whose native instruction is not coherent for fine-grained
+/// memory (RDNA3, CDNA2). An atomic on a `Peer` buffer synchronizes at system scope, which is how
+/// one reaching another device's memory is told apart, so it makes no such promise. An f32 add
+/// also ignores the
 /// denormal mode, where the native instruction flushes, which is the trade NVRTC's
 /// `atomicAdd(float*)` makes and the NVPTX target makes too.
 const DEVICE_LOCAL_ATOMIC: [&str; 2] = ["amdgpu.no.fine.grained.memory", "amdgpu.no.remote.memory"];
@@ -207,8 +213,10 @@ fn mark_atomics_device_local(entry: &EntryFunction<'_>) {
         let Some(op) = inst.atomic_rmw_op() else {
             continue;
         };
-        for kind in DEVICE_LOCAL_ATOMIC {
-            entry.set_flag_metadata(&inst, kind);
+        if !inst.is_system_scope() {
+            for kind in DEVICE_LOCAL_ATOMIC {
+                entry.set_flag_metadata(&inst, kind);
+            }
         }
         if op == LLVMAtomicRMWBinOp::LLVMAtomicRMWBinOpFAdd {
             entry.set_flag_metadata(&inst, DENORMAL_AGNOSTIC_ATOMIC);
@@ -474,7 +482,7 @@ exit:
         // acquire must reach memory, where a scalar load is served from a cache it does not
         // invalidate. `weights`, which no cube writes, keeps its promises.
         let ir = r#"
-define void @k(ptr addrspace(1) %turns, ptr addrspace(1) %carry, ptr addrspace(1) %weights, ptr addrspace(1) %out) {
+define void @k(ptr addrspace(1) %turns, ptr addrspace(1) %carry, ptr addrspace(1) %weights, ptr addrspace(1) %out, ptr addrspace(1) %metadata) {
 entry:
   br label %spin
 spin:
@@ -507,8 +515,8 @@ taken:
             .unwrap();
         for written in ["%turns", "%carry", "%out"] {
             assert!(
-                !signature.contains(&format!("noalias {written}")),
-                "{written} is written by some cube within the launch:\n{signature}"
+                signature.contains(&format!("ptr addrspace(1) {written}")),
+                "{written} is written by some cube within the launch, so it is promised nothing:\n{signature}"
             );
         }
         assert!(
@@ -522,6 +530,68 @@ taken:
         assert_eq!(
             scalar_loads, 1,
             "the weight alone is a scalar load, the carry is not:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn a_read_after_a_storage_barrier_handoff_is_not_scalar() {
+        // The first unit writes `slots`, the cube meets at a storage barrier, then every unit
+        // reads the one address back: the read must reach memory after the barrier, where a
+        // scalar load of a buffer promised to nobody else is hoisted above it. `weights`, which
+        // no unit writes, keeps its promises.
+        let ir = r#"
+declare i32 @llvm.amdgcn.workitem.id.x()
+declare void @llvm.amdgcn.s.barrier()
+
+define void @k(ptr addrspace(1) %slots, ptr addrspace(1) %weights, ptr addrspace(1) %out, ptr addrspace(1) %metadata) {
+entry:
+  %unit = call i32 @llvm.amdgcn.workitem.id.x()
+  %first = icmp eq i32 %unit, 0
+  br i1 %first, label %write, label %meet
+write:
+  store float 3.0, ptr addrspace(1) %slots, align 4
+  br label %meet
+meet:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+  %slot = load float, ptr addrspace(1) %slots, align 4
+  %weight = load float, ptr addrspace(1) %weights, align 4
+  %sum = fadd float %slot, %weight
+  %at = getelementptr float, ptr addrspace(1) %out, i32 %unit
+  store float %sum, ptr addrspace(1) %at, align 4
+  ret void
+}
+"#;
+        let arch = GfxArch::parse("gfx1201");
+        let io = [
+            BufferIOAttr::ReadWrite,
+            BufferIOAttr::ReadOnly,
+            BufferIOAttr::WriteOnly,
+        ];
+        let finalized =
+            finalize_ir(ir, "k", &arch, Dim3::new_1d(64), &io, AtomicReads::None).unwrap();
+        let signature = finalized
+            .lines()
+            .find(|line| line.starts_with("define"))
+            .unwrap();
+        for written in ["%slots", "%out"] {
+            assert!(
+                signature.contains(&format!("ptr addrspace(1) {written}")),
+                "{written} is written by a unit within the launch, so it is promised nothing:\n{signature}"
+            );
+        }
+        assert!(
+            signature.contains("noalias readonly %weights"),
+            "no unit writes the weights:\n{signature}"
+        );
+
+        let (_, asm) = compile_to_object(&finalized, &arch, Assembly::Keep).unwrap();
+        let asm = asm.unwrap();
+        let scalar_loads = asm.matches("s_load_b32").count();
+        assert_eq!(
+            scalar_loads, 1,
+            "the weight alone is a scalar load, the slot is not:\n{asm}"
         );
     }
 
@@ -613,6 +683,7 @@ entry:
             shared_memory_size: 0,
             io: io.to_vec(),
             atomic_reads,
+            peers: Vec::new(),
         };
         finalize(&module, entrypoint, arch, &entry)?;
         Ok(module.print())

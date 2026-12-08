@@ -18,7 +18,8 @@ use crate::{
     attributes::{BoolAttr, FloatAttr, IndexAttr, IntAttrExt},
     dialect::{pure_binop, pure_unop},
     interfaces::{
-        Expression, ExpressionCanonicalize, ExpressionValue, TriviallyUnrollable, TypedExt,
+        Deterministic, Expression, ExpressionCanonicalize, ExpressionValue, TriviallyUnrollable,
+        TypedExt,
         side_effects::{ConditionallySpeculatable, Speculatability},
     },
     prelude::*,
@@ -64,6 +65,13 @@ pub struct CImagOp {
 pure_unop!("math.exp", ExpOp);
 const_eval!(ExpOp, {
     FloatAttr(f16, bf16, f32, f64): |inp| inp.exp(),
+});
+
+// `2^x` at the precision GPUs compute it natively: within a couple of ulp, and a result below
+// the normal range may flush to zero.
+pure_unop!("math.exp2", Exp2Op);
+const_eval!(Exp2Op, {
+    FloatAttr(f16, bf16, f32, f64): |inp| inp.exp2(),
 });
 
 pure_unop!("math.log", LogOp);
@@ -400,7 +408,12 @@ simplify!(FMulOp, {
 
 #[cube_op(name = "math.s_div")]
 #[result_ty(same_as = lhs)]
-#[op_interfaces(SameOperandsType, SameOperandsAndResultType, TriviallyUnrollable)]
+#[op_interfaces(
+    Deterministic,
+    SameOperandsType,
+    SameOperandsAndResultType,
+    TriviallyUnrollable
+)]
 #[op_traits(CanMaterialize, NoSideEffects, NoMemoryEffect, PropagatesUniformity)] // Not pure because divide by zero
 pub struct SDivOp {
     pub lhs: Value,
@@ -446,7 +459,12 @@ impl ConditionallySpeculatable for SDivOp {
 
 #[cube_op(name = "math.u_div")]
 #[result_ty(same_as = lhs)]
-#[op_interfaces(SameOperandsType, SameOperandsAndResultType, TriviallyUnrollable)]
+#[op_interfaces(
+    Deterministic,
+    SameOperandsType,
+    SameOperandsAndResultType,
+    TriviallyUnrollable
+)]
 #[op_traits(CanMaterialize, NoSideEffects, NoMemoryEffect, PropagatesUniformity)] // Not pure because divide by zero
 pub struct UDivOp {
     pub lhs: Value,
@@ -569,7 +587,12 @@ const_eval!(RhypotOp, {
 
 #[cube_op(name = "math.s_rem")]
 #[result_ty(same_as = lhs)]
-#[op_interfaces(SameOperandsType, SameOperandsAndResultType, TriviallyUnrollable)]
+#[op_interfaces(
+    Deterministic,
+    SameOperandsType,
+    SameOperandsAndResultType,
+    TriviallyUnrollable
+)]
 #[op_traits(CanMaterialize, NoSideEffects, NoMemoryEffect, PropagatesUniformity)] // Not pure because divide by zero
 pub struct SRemOp {
     pub lhs: Value,
@@ -582,16 +605,10 @@ const_eval!(SRemOp, {
         ConstantValue::Int(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None
     },
-    // x % 1 -> 0
+    // x % 1 -> 0; x % -1 -> 0, so no `MIN % -1` is left to run
     custom: |_, rhs| match rhs?.as_const_val(ctx) {
-        ConstantValue::Int(1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
+        ConstantValue::Int(1 | -1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None
-    }
-});
-simplify!(SRemOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
-        ConstantValue::Int(1) => Some(self.lhs(ctx)),
-        _ => None?,
     }
 });
 
@@ -611,7 +628,12 @@ impl ConditionallySpeculatable for SRemOp {
 
 #[cube_op(name = "math.u_rem")]
 #[result_ty(same_as = lhs)]
-#[op_interfaces(SameOperandsType, SameOperandsAndResultType, TriviallyUnrollable)]
+#[op_interfaces(
+    Deterministic,
+    SameOperandsType,
+    SameOperandsAndResultType,
+    TriviallyUnrollable
+)]
 #[op_traits(CanMaterialize, NoSideEffects, NoMemoryEffect, PropagatesUniformity)] // Not pure because divide by zero
 pub struct URemOp {
     pub lhs: Value,
@@ -628,12 +650,6 @@ const_eval!(URemOp, {
     custom: |_, rhs| match rhs?.as_const_val(ctx) {
         ConstantValue::UInt(1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None
-    }
-});
-simplify!(URemOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
-        ConstantValue::UInt(1) => Some(self.lhs(ctx)),
-        _ => None?,
     }
 });
 
@@ -661,7 +677,12 @@ const_eval!(FRemOp, {
 /// Division by zero and `MIN mod_floor -1` have no portable result or error guarantee.
 #[cube_op(name = "math.s_mod_floor")]
 #[result_ty(same_as = lhs)]
-#[op_interfaces(SameOperandsType, SameOperandsAndResultType, TriviallyUnrollable)]
+#[op_interfaces(
+    Deterministic,
+    SameOperandsType,
+    SameOperandsAndResultType,
+    TriviallyUnrollable
+)]
 #[op_traits(CanMaterialize, NoSideEffects, NoMemoryEffect, PropagatesUniformity)] // Not pure because divide by zero
 pub struct SModFloorOp {
     pub lhs: Value,
@@ -674,9 +695,9 @@ const_eval!(SModFloorOp, {
         ConstantValue::Int(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None?
     },
-    // x % 1 -> 0
+    // x % 1 -> 0; x % -1 -> 0, so no `MIN mod_floor -1` is left to run
     custom: |_, rhs| match rhs?.as_const_val(ctx) {
-        ConstantValue::Int(1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
+        ConstantValue::Int(1 | -1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None?
     }
 });
@@ -707,19 +728,11 @@ const_eval!(SMulHiOp, {
     IntegerAttr(i64): |lhs, rhs| ((lhs as i128 * rhs as i128) >> 64) as i64,
     IntegerAttr(i32): |lhs, rhs| ((lhs as i64 * rhs as i64) >> 32) as i32,
     // 0 * x -> 0; x * 0 -> 0
+    // No rule for a factor of one: the high half of `x * 1` is the sign of `x` (0 or -1), a
+    // shift of `x` and no operand of this op.
     custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
         ConstantValue::Int(0) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
-    }
-});
-simplify!(SMulHiOp, {
-    |lhs, _| match lhs?.as_const_val(ctx) {
-        ConstantValue::Int(1) => Some(self.rhs(ctx)),
-        _ => None?,
-    },
-    |_, rhs| match rhs?.as_const_val(ctx) {
-        ConstantValue::Int(1) => Some(self.lhs(ctx)),
-        _ => None?,
     }
 });
 
@@ -733,16 +746,11 @@ const_eval!(UMulHiOp, {
     custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
         ConstantValue::UInt(0) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
-    }
-});
-simplify!(UMulHiOp, {
-    |lhs, _| match lhs?.as_const_val(ctx) {
-        ConstantValue::UInt(1) => Some(self.rhs(ctx)),
-        _ => None?,
     },
-    |_, rhs| match rhs?.as_const_val(ctx) {
-        ConstantValue::UInt(1) => Some(self.lhs(ctx)),
-        _ => None?,
+    // 1 * x -> 0; x * 1 -> 0: the product fits in the low half
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+        ConstantValue::UInt(1) => Some(int_attr(ctx, self.result_type(ctx), 0)),
+        _ => None?
     }
 });
 

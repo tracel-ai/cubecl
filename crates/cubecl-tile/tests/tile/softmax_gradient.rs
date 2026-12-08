@@ -1,33 +1,34 @@
-//! The softmax's backward pass on tiles a unit holds in registers: its probabilities read back
-//! from a saved logsumexp ([`AxisSlices::probabilities`]), its gradient against the scores
-//! ([`AxisSlices::softmax_gradient`]), the dot product that gradient subtracts ([`Tile::dot`]),
-//! and the logsumexp an online softmax leaves behind
+//! The softmax's backward pass on tiles a unit holds in registers: its probabilities read back from
+//! a saved logsumexp ([`DimensionSlices::probabilities`]), its gradient against the scores
+//! ([`DimensionSlices::softmax_gradient`]), the dot product that gradient subtracts
+//! ([`Tile::dot`]), and the logsumexp an online softmax leaves behind
 //! ([`OnlineSoftmax::store_logsumexp`](cubecl_tile::ops::softmax::OnlineSoftmax::store_logsumexp)).
 //!
 //! The logsumexp and the dot product are tiles over the queries, which the scores broadcast
-//! along the axis they omit. A unit that owns queries holds its scores `[q, s]` and reads one
+//! along the dimension they omit. A unit that owns queries holds its scores `[q, s]` and reads one
 //! value a slice; a unit that owns keys holds them `[s, q]`, as attention's backward pass does to
 //! sum the keys' gradients, and reads one value a position along each slice.
 //!
-//! [`AxisSlices::probabilities`]: cubecl_tile::AxisSlices::probabilities
-//! [`AxisSlices::softmax_gradient`]: cubecl_tile::AxisSlices::softmax_gradient
+//! [`DimensionSlices::probabilities`]: cubecl_tile::DimensionSlices::probabilities
+//! [`DimensionSlices::softmax_gradient`]: cubecl_tile::DimensionSlices::softmax_gradient
 //! [`Tile::dot`]: cubecl_tile::Tile::dot
 
-use crate::support::{HostData, HostDataType, TestInput};
+use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
-    Axis, Instruction, Levels, Partitioning, RegisterBlock, Semiring, Space, TileArg,
-    TileArgLaunch, TileSpec,
+    Dimension, Levels, Partitioning, Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile,
+    TileSpec, TileTensor, TileTensorLaunch,
     ops::softmax::OnlineSoftmax,
     procedural::{Procedural, Reads, Recipe, RecipeCoords, RecipeExpand},
 };
 
 use super::{Form, implied};
 
-const Q: Axis = Axis(0);
-const S: Axis = Axis(1);
-const D: Axis = Axis(2);
-const V: Axis = Axis(3);
+const Q: Dimension = Dimension(0);
+const S: Dimension = Dimension(1);
+const D: Dimension = Dimension(2);
+const V: Dimension = Dimension(3);
 
 /// The bias a score is summed with: zero at a key its query sees, the minimum value past its own
 /// position, aligned at the bottom right.
@@ -46,24 +47,23 @@ impl Recipe<f32> for Causal {
 }
 
 impl Reads for CausalExpand {
-    fn reads(&self, _scope: &cubecl::ir::Scope, axis: Axis) -> bool {
-        axis == S || axis == Q
+    fn reads(&self, _scope: &cubecl::ir::Scope, dimension: Dimension) -> bool {
+        dimension == S || dimension == Q
     }
 }
 
 /// Every unit owning `rows` queries: their dot product of the output and its gradient, then, a
 /// step of keys at a time, the gradient against their scores.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn by_queries(
-    query: &TileArg<'_>,
-    key: &TileArg<'_>,
-    value: &TileArg<'_>,
-    out: &TileArg<'_>,
-    out_gradient: &TileArg<'_>,
-    logsumexp: &TileArg<'_>,
-    delta: &TileArg<'_>,
-    score_gradient: &TileArg<'_>,
+    query: &TileTensor<'_>,
+    key: &TileTensor<'_>,
+    value: &TileTensor<'_>,
+    out: &TileTensor<'_>,
+    out_gradient: &TileTensor<'_>,
+    logsumexp: &TileTensor<'_>,
+    delta: &mut TileTensor<'_>,
+    score_gradient: &mut TileTensor<'_>,
     keys: u32,
     queries: u32,
     scale: f32,
@@ -73,16 +73,14 @@ fn by_queries(
 ) {
     let (query, key, value) = (query.tile(&space), key.tile(&space), value.tile(&space));
     let (out, out_gradient) = (out.tile(&space), out_gradient.tile(&space));
-    let (logsumexp, delta) = (logsumexp.tile(&space), delta.tile(&space));
-    let score_gradient = score_gradient.tile(&space);
+    let (logsumexp, delta) = (logsumexp.tile(&space), delta.tile_mut(&space));
+    let score_gradient = score_gradient.tile_mut(&space);
     let bias = Procedural::new::<f32, Causal>(
         comptime!(space.space().subspace(&[Q, S])),
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let instruction = comptime!(Instruction::Registers {
-        config: RegisterBlock::new(rows * block)
-    });
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let mut delta_u = delta.at(&unit);
@@ -95,16 +93,16 @@ fn by_queries(
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
                 let (value_s, out_gradient_s) = (value_u.at(&step), out_gradient_u.at(&step));
                 let mut score =
-                    bias_s.accumulator::<f32>(&query_s, &key_s, instruction, Semiring::SUM_PROD);
+                    bias_s.register_accumulator::<f32>(&query_s, &key_s, config, Semiring::SumProd);
                 score.mma(&query_s, &key_s);
                 score
                     .along(S)
                     .probabilities::<f32>(scale, &bias_s, &logsumexp_u);
-                let mut gradient = bias_s.accumulator::<f32>(
+                let mut gradient = bias_s.register_accumulator::<f32>(
                     &out_gradient_s,
                     &value_s,
-                    instruction,
-                    Semiring::SUM_PROD,
+                    config,
+                    Semiring::SumProd,
                 );
                 gradient.mma(&out_gradient_s, &value_s);
                 gradient
@@ -119,15 +117,14 @@ fn by_queries(
 /// Every unit owning `rows` keys, its scores held keys first: a step of queries at a time, the
 /// gradient against their scores, each query's logsumexp and dot product read along the slices.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn by_keys(
-    query: &TileArg<'_>,
-    key: &TileArg<'_>,
-    value: &TileArg<'_>,
-    out_gradient: &TileArg<'_>,
-    logsumexp: &TileArg<'_>,
-    delta: &TileArg<'_>,
-    score_gradient: &TileArg<'_>,
+    query: &TileTensor<'_>,
+    key: &TileTensor<'_>,
+    value: &TileTensor<'_>,
+    out_gradient: &TileTensor<'_>,
+    logsumexp: &TileTensor<'_>,
+    delta: &mut TileTensor<'_>,
+    score_gradient: &mut TileTensor<'_>,
     keys: u32,
     queries: u32,
     scale: f32,
@@ -137,16 +134,14 @@ fn by_keys(
 ) {
     let (query, key, value) = (query.tile(&space), key.tile(&space), value.tile(&space));
     let out_gradient = out_gradient.tile(&space);
-    let (logsumexp, delta) = (logsumexp.tile(&space), delta.tile(&space));
-    let score_gradient = score_gradient.tile(&space);
+    let (logsumexp, delta) = (logsumexp.tile(&space), delta.tile_mut(&space));
+    let score_gradient = score_gradient.tile_mut(&space);
     let bias = Procedural::new::<f32, Causal>(
         comptime!(space.space().subspace(&[S, Q])),
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let instruction = comptime!(Instruction::Registers {
-        config: RegisterBlock::new(rows * block)
-    });
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, value_u) = (query.at(&unit), key.at(&unit), value.at(&unit));
@@ -158,16 +153,16 @@ fn by_keys(
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
                 let (value_s, out_gradient_s) = (value_u.at(&step), out_gradient_u.at(&step));
                 let mut score =
-                    bias_s.accumulator::<f32>(&key_s, &query_s, instruction, Semiring::SUM_PROD);
+                    bias_s.register_accumulator::<f32>(&key_s, &query_s, config, Semiring::SumProd);
                 score.mma(&key_s, &query_s);
                 score
                     .along(Q)
                     .probabilities::<f32>(scale, &bias_s, &logsumexp_u.at(&step));
-                let mut gradient = bias_s.accumulator::<f32>(
+                let mut gradient = bias_s.register_accumulator::<f32>(
                     &value_s,
                     &out_gradient_s,
-                    instruction,
-                    Semiring::SUM_PROD,
+                    config,
+                    Semiring::SumProd,
                 );
                 gradient.mma(&value_s, &out_gradient_s);
                 gradient
@@ -179,14 +174,124 @@ fn by_keys(
     }
 }
 
+/// Every plane owning its rows of the scores, keys or queries, holding them in manual-mma
+/// fragments: a step of the other dimension at a time, the probabilities and the gradient against
+/// the scores taken in the registers that hold them, then drained. Keys first, each cell reads its
+/// query's logsumexp and dot product along its column; queries first, along its row.
+#[cube(launch)]
+fn by_plane_fragments(
+    query: &TileTensor<'_>,
+    key: &TileTensor<'_>,
+    value: &TileTensor<'_>,
+    out_gradient: &TileTensor<'_>,
+    logsumexp: &TileTensor<'_>,
+    delta: &mut TileTensor<'_>,
+    score_gradient: &mut TileTensor<'_>,
+    keys: u32,
+    queries: u32,
+    scale: f32,
+    space: Partitioning,
+    #[comptime] keys_first: bool,
+) {
+    // The plane owns `rows` and walks `cols`; the score is `rows · colsᵀ` over the head, its
+    // gradient against the probabilities `rows' · cols'ᵀ` over the value.
+    let (owned, walked) = comptime!(match keys_first {
+        true => (S, Q),
+        false => (Q, S),
+    });
+    let (query, key) = (query.tile(&space), key.tile(&space));
+    let (value, out_gradient) = (value.tile(&space), out_gradient.tile(&space));
+    let (logsumexp, delta) = (logsumexp.tile(&space), delta.tile_mut(&space));
+    let score_gradient = score_gradient.tile_mut(&space);
+    let bias = Procedural::new::<f32, Causal>(
+        comptime!(space.space().subspace(&[owned, walked])),
+        Causal { keys, queries },
+    )
+    .tile_in::<f32>(&space);
+    let (rows, cols, rows_gradient, cols_gradient) = match keys_first {
+        true => (
+            key.clone(),
+            query.clone(),
+            value.clone(),
+            out_gradient.clone(),
+        ),
+        false => (
+            query.clone(),
+            key.clone(),
+            out_gradient.clone(),
+            value.clone(),
+        ),
+    };
+    for cube in space {
+        for plane in cube {
+            let walk = plane.walk();
+            let mut rows_s = rows
+                .at(&plane)
+                .stage_for(&walk, StageStorage::STRIDED, None);
+            rows_s.copy_from(&rows.at(&plane));
+            let mut rows_gradient_s =
+                rows_gradient
+                    .at(&plane)
+                    .stage_for(&walk, StageStorage::STRIDED, None);
+            rows_gradient_s.copy_from(&rows_gradient.at(&plane));
+            sync_plane();
+            let scores =
+                Tile::stage_accumulator::<f32>(&walk, comptime!(vec![owned, walked]), &rows_s);
+            let gradients = Tile::stage_accumulator::<f32>(
+                &walk,
+                comptime!(vec![owned, walked]),
+                &rows_gradient_s,
+            );
+            let (bias_p, logsumexp_p) = (bias.at(&plane), logsumexp.at(&plane));
+            let (delta_p, score_gradient_p) = (delta.at(&plane), score_gradient.at(&plane));
+            let mut stages = Stages::smem(
+                &walk,
+                &cols.at(&plane),
+                &cols_gradient.at(&plane),
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
+                let bias_s = bias_p.at(stage);
+                slot.consume(|cols_s, cols_gradient_s| {
+                    let mut score = scores.clone();
+                    score.reset();
+                    for fragment in stage.walk().routed(V, 0).unrolled() {
+                        let mut cell = score.at(&fragment);
+                        cell.mma(&rows_s.at(&fragment), &cols_s.at(&fragment));
+                    }
+                    score.along(walked).probabilities::<f32>(
+                        scale,
+                        &bias_s,
+                        &logsumexp_p.at(stage),
+                    );
+                    let mut gradient = gradients.clone();
+                    gradient.reset();
+                    for fragment in stage.walk().routed(D, 0).unrolled() {
+                        let mut cell = gradient.at(&fragment);
+                        cell.mma(
+                            &rows_gradient_s.at(&fragment),
+                            &cols_gradient_s.at(&fragment),
+                        );
+                    }
+                    gradient
+                        .along(walked)
+                        .softmax_gradient::<f32>(&score.along(walked), &delta_p.at(stage));
+                    gradient.drained_into(&score_gradient_p.at(stage));
+                });
+            });
+        }
+    }
+}
+
 /// Every unit owning `rows` queries, taking its scores into an online softmax a step of keys at
 /// a time and leaving each query's logsumexp behind.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn logsumexp_of(
-    query: &TileArg<'_>,
-    key: &TileArg<'_>,
-    logsumexp: &TileArg<'_>,
+    query: &TileTensor<'_>,
+    key: &TileTensor<'_>,
+    logsumexp: &mut TileTensor<'_>,
     keys: u32,
     queries: u32,
     scale: f32,
@@ -194,15 +299,17 @@ fn logsumexp_of(
     #[comptime] rows: usize,
     #[comptime] block: usize,
 ) {
-    let (query, key, logsumexp) = (query.tile(&space), key.tile(&space), logsumexp.tile(&space));
+    let (query, key, logsumexp) = (
+        query.tile(&space),
+        key.tile(&space),
+        logsumexp.tile_mut(&space),
+    );
     let bias = Procedural::new::<f32, Causal>(
         comptime!(space.space().subspace(&[Q, S])),
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let instruction = comptime!(Instruction::Registers {
-        config: RegisterBlock::new(rows * block)
-    });
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, bias_u) = (query.at(&unit), key.at(&unit), bias.at(&unit));
@@ -211,7 +318,7 @@ fn logsumexp_of(
                 let bias_s = bias_u.at(&step);
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
                 let mut score =
-                    bias_s.accumulator::<f32>(&query_s, &key_s, instruction, Semiring::SUM_PROD);
+                    bias_s.register_accumulator::<f32>(&query_s, &key_s, config, Semiring::SumProd);
                 score.mma(&query_s, &key_s);
                 softmax.step(&score, &bias_s, scale);
             }
@@ -360,13 +467,13 @@ fn zeros(client: &Client, shape: Shape) -> cubecl::std::tensor::TensorHandle {
         .generate_without_host_data()
 }
 
-/// `handle` bound as a tile over `axes`.
-fn arg(handle: &cubecl::std::tensor::TensorHandle, axes: &[Axis]) -> TileArgLaunch {
-    TileArgLaunch::new(
+/// `handle` bound as a tile over `dimensions`.
+fn arg(handle: &cubecl::std::tensor::TensorHandle, dimensions: &[Dimension]) -> TileTensorLaunch {
+    TileTensorLaunch::new(
         handle.clone().binding().into_tensor_arg(),
         f32::elem_type_native(),
         1,
-        TileSpec::direct(axes),
+        TileSpec::direct(dimensions),
     )
 }
 
@@ -553,4 +660,147 @@ fn an_online_softmax_leaves_its_logsumexp() {
         [queries, 1],
         &reference.logsumexp,
     );
+}
+
+/// Whether `client` offers the `m16n8k16` instruction on `f16` summing in `f32`, which the plane
+/// fragment tests run.
+fn offers_f16_mma(client: &Client) -> bool {
+    let (f16_ty, f32_ty) = (half::f16::elem_type_native(), f32::elem_type_native());
+    client.properties().features.matmul.mma.iter().any(|cfg| {
+        cfg.a_type == f16_ty
+            && cfg.b_type == f16_ty
+            && cfg.cd_type == f32_ty
+            && [cfg.m, cfg.n, cfg.k] == [16, 8, 16]
+    })
+}
+
+/// `handle`, an `f32` tensor of `shape`, copied to `f16`: the test's values are multiples of
+/// 1/512 within ±2, which `f16` holds exactly, so the host reference holds for the copy.
+fn as_f16(
+    client: &Client,
+    handle: &cubecl::std::tensor::TensorHandle,
+    shape: [usize; 2],
+) -> cubecl::std::tensor::TensorHandle {
+    let host = HostData::from_tensor_handle(client, handle.clone(), HostDataType::F32);
+    TestInput::builder(client.clone(), Shape::new(shape))
+        .dtype(half::f16::elem_type_native())
+        .custom(
+            (0..shape[0] * shape[1])
+                .map(|at| host.get_f32(&[at / shape[1], at % shape[1]]))
+                .collect(),
+        )
+        .generate_without_host_data()
+}
+
+/// Planes holding their scores in manual-mma fragments take the probabilities and the gradient
+/// against the scores in place, keys first as a walk owned by the keys holds them, or queries
+/// first: each against the host's gradient, in that orientation.
+fn plane_fragments_take_the_softmax_gradient(keys_first: bool) {
+    let client: Client = cubecl::test_device().client();
+    if !offers_f16_mma(&client) {
+        ValidationResult::Skipped("no m16n8k16 f16 instruction summing in f32".to_string())
+            .enforce();
+        return;
+    }
+    let case = Case {
+        queries: 32,
+        keys: 32,
+        head: 16,
+        value: 16,
+        rows: 1,
+        block: 2,
+        units: 1,
+    };
+    let (reference, [query, key, value, out_gradient]) = case.reference(&client);
+    let (queries, keys) = (case.queries, case.keys);
+    let query = as_f16(&client, &query, [queries, case.head]);
+    let key = as_f16(&client, &key, [keys, case.head]);
+    let value = as_f16(&client, &value, [keys, case.value]);
+    let out_gradient = as_f16(&client, &out_gradient, [queries, case.value]);
+    let logsumexp = device(&client, Shape::new([queries]), &reference.logsumexp);
+    let delta = device(&client, Shape::new([queries]), &reference.delta);
+    let (owned, walked, owned_extent, walked_extent) = match keys_first {
+        true => (S, Q, keys, queries),
+        false => (Q, S, queries, keys),
+    };
+    let score_gradient = zeros(&client, Shape::new([owned_extent, walked_extent]));
+    // A plane owns sixteen rows, one instruction's `m`, and walks the other dimension two `n8`
+    // fragments a step; a cube is one plane.
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[
+                (owned, owned_extent),
+                (walked, walked_extent),
+                (D, case.head),
+                (V, case.value),
+            ]),
+            Levels::leaf(&[(owned, 16), (walked, 8), (D, 16), (V, 16)])
+                .walk(&[(walked, case.block)])
+                .walk_every(&[walked])
+                .planes(&[(owned, 1)])
+                .cubes(&[owned])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let f16_ty = half::f16::elem_type_native();
+    let input = |handle: &cubecl::std::tensor::TensorHandle, dimensions: &[Dimension]| {
+        TileTensorLaunch::new(
+            handle.clone().binding().into_tensor_arg(),
+            f16_ty,
+            1,
+            TileSpec::direct(dimensions),
+        )
+    };
+    by_plane_fragments::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        input(&query, &[Q, D]),
+        input(&key, &[S, D]),
+        input(&value, &[S, V]),
+        input(&out_gradient, &[Q, V]),
+        arg(&logsumexp, &[Q]),
+        arg(&delta, &[Q]),
+        arg(&score_gradient, &[owned, walked]),
+        keys as u32,
+        queries as u32,
+        case.scale(),
+        launcher.partitioning_arg(),
+        keys_first,
+    );
+    let score_gradient = HostData::from_tensor_handle(&client, score_gradient, HostDataType::F32);
+    let expected: Vec<f64> = match keys_first {
+        true => (0..keys * queries)
+            .map(|at| reference.score_gradient[(at % queries) * keys + at / queries])
+            .collect(),
+        false => reference.score_gradient.clone(),
+    };
+    // f16 operands into f32 sums: a few ulps of a value near one.
+    for i in 0..owned_extent {
+        for j in 0..walked_extent {
+            let (got, want) = (
+                score_gradient.get_f32(&[i, j]) as f64,
+                expected[i * walked_extent + j],
+            );
+            assert!(
+                (got - want).abs() <= 2e-3 * (1. + want.abs()),
+                "score_gradient[{i}, {j}] = {got}, expected {want} (keys first: {keys_first})"
+            );
+        }
+    }
+}
+
+/// A walk owned by the keys holds its scores keys first, in fragments: each cell reads its
+/// query's logsumexp and dot product along its column.
+#[test]
+fn plane_fragments_take_the_softmax_gradient_keys_first() {
+    plane_fragments_take_the_softmax_gradient(true);
+}
+
+/// A walk owned by the queries holds them queries first: each cell reads its row's.
+#[test]
+fn plane_fragments_take_the_softmax_gradient_queries_first() {
+    plane_fragments_take_the_softmax_gradient(false);
 }

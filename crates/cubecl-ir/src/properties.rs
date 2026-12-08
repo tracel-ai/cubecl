@@ -8,7 +8,7 @@ use core::{
 use crate::{
     AddressType, ElemType, EnumSet, EnumSetType, OpaqueType, SemanticType, Type, TypeHash,
     VectorSize,
-    features::{AtomicUsage, ComplexUsage, Features, TypeUsage},
+    features::{AtomicUsage, ComplexUsage, EmulatedInstruction, Features, TypeUsage},
 };
 use cubecl_common::profile::TimingMethod;
 
@@ -26,6 +26,7 @@ use cubecl_common::profile::TimingMethod;
 /// For Intel GPUs, this is variable based on the number of registers used in the kernel. No way to
 /// query this at compile time is currently available. As a result, the minimum value should usually
 /// be assumed.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HardwareProperties {
     /// The widest single load instruction, in bits.
@@ -51,6 +52,11 @@ pub struct HardwareProperties {
     pub num_streaming_multiprocessors: Option<u32>,
     /// Number of available parallel cpu units, if the runtime is CPU.
     pub num_cpu_cores: Option<u32>,
+    /// The physical cores among `num_cpu_cores`, which a kernel whose units
+    /// each fill a core's arithmetic should count rather than the hardware
+    /// threads. `None` where the topology cannot be read; use
+    /// `.or(num_cpu_cores)` there.
+    pub num_cpu_physical_cores: Option<u32>,
     /// Bytes of the device's last level cache, and `None`, never `Some(0)`,
     /// where the runtime cannot read one.
     ///
@@ -110,16 +116,35 @@ impl VectorRegisters {
 }
 
 /// Properties of the device related to allocation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct MemoryDeviceProperties {
-    /// The maximum nr. of bytes that can be allocated in one go.
+    /// The maximum nr. of bytes a pool page holds, and the largest allocation
+    /// the pools serve. An allocation outside the pools is bounded by
+    /// [`max_allocation_size`](Self::max_allocation_size) instead.
     pub max_page_size: u64,
     /// The required memory offset alignment in bytes.
     pub alignment: u64,
     /// Private because [`set_max_memory`](Self::set_max_memory) is its only
-    /// writer, and that is where a zero becomes `None`.
+    /// writer, and that is where a zero becomes `None`; a deserialized one
+    /// goes through the same rule.
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_max_memory"))]
     max_memory: Option<u64>,
+    /// Private because [`max_allocation_size`](Self::max_allocation_size)
+    /// reads it against [`max_page_size`](Self::max_page_size), which a
+    /// runtime may still raise after stating this.
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_allocation_size: Option<u64>,
+}
+
+/// A stated capacity as [`MemoryDeviceProperties::set_max_memory`] takes it: a zero is no figure.
+#[cfg(feature = "serde")]
+fn deserialize_max_memory<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    let stated = <Option<u64> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(stated.filter(|bytes| *bytes != 0))
 }
 
 impl MemoryDeviceProperties {
@@ -130,7 +155,35 @@ impl MemoryDeviceProperties {
             max_page_size,
             alignment,
             max_memory: None,
+            max_allocation_size: None,
         }
+    }
+
+    /// The largest single device allocation the memory may ask for: never
+    /// less than [`max_page_size`](Self::max_page_size), and more only where
+    /// the runtime states a larger figure with
+    /// [`with_max_allocation_size`](Self::with_max_allocation_size).
+    ///
+    /// Pages are bounded by `max_page_size`; this bounds the allocations made
+    /// outside the pools, one per buffer (dedicated and persistent memory). On
+    /// a runtime whose `max_page_size` is the device's own limit (wgpu's
+    /// largest buffer, Metal's largest buffer) the two are the same. On one
+    /// whose page size is a policy below what the device allocates (CUDA and
+    /// HIP size pages at a quarter of the device), the runtime states the
+    /// larger figure, so a buffer outside the pools is not refused at a size
+    /// the device would serve.
+    pub const fn max_allocation_size(&self) -> u64 {
+        match self.max_allocation_size {
+            Some(size) if size > self.max_page_size => size,
+            _ => self.max_page_size,
+        }
+    }
+
+    /// States the largest single allocation the device serves, where it is
+    /// more than [`max_page_size`](Self::max_page_size).
+    pub const fn with_max_allocation_size(mut self, max_allocation_size: u64) -> Self {
+        self.max_allocation_size = Some(max_allocation_size);
+        self
     }
 
     /// How many bytes this memory may be asked to hold at once, or `None`,
@@ -178,6 +231,7 @@ impl MemoryDeviceProperties {
 /// point: a backend derives it once and hands it to both consumers, so the
 /// identity a bundle is stamped with and the namespace its kernels live under
 /// cannot drift apart.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DeviceIdentity {
     /// The device as it names itself — `AMD Radeon 8060S Graphics`,
@@ -190,6 +244,10 @@ pub struct DeviceIdentity {
     pub fingerprint: String,
     /// The card behind the device, `None` for a device that is no card: a CPU, or a software
     /// rasterizer.
+    ///
+    /// Never serialized: every id on a card is local to the host that reported it, so a card read
+    /// on another host would match that host's own card at the same PCI address.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub physical: Option<PhysicalDevice>,
 }
 
@@ -386,6 +444,7 @@ impl FromStr for PciAddress {
 
 /// Properties of what the device can do, like what `Feature` are
 /// supported by it and what its memory properties are.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceProperties {
     /// The features supported by the runtime.
@@ -537,6 +596,13 @@ impl DeviceProperties {
         self.features.types.emulated_arithmetic.insert(ty.into());
     }
 
+    /// Register `instruction` as lowered to a polyfill ([`Features::emulated_instructions`]).
+    ///
+    /// [`Features::emulated_instructions`]: crate::features::Features::emulated_instructions
+    pub fn register_emulated_instruction(&mut self, instruction: EmulatedInstruction) {
+        self.features.emulated_instructions.insert(instruction);
+    }
+
     /// Register complex capability families for an element type.
     pub fn register_complex_usage(
         &mut self,
@@ -623,7 +689,72 @@ fn vector_sizes_down_from(widest: usize) -> impl Iterator<Item = VectorSize> + C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FloatKind;
     use alloc::string::ToString;
+
+    /// Properties sent to another host read back as they were sent, the element-type tables
+    /// keyed by a non-string type included, and a stated capacity of zero reads back as none.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn device_properties_round_trip_through_a_binary_format() {
+        let mut sent = DeviceProperties::new(
+            Features::default(),
+            MemoryDeviceProperties::new(1 << 30, 256).with_max_memory(8 << 30),
+            hardware(128, Some(256)),
+            TimingMethod::Device,
+            DeviceIdentity {
+                name: "a card".to_string(),
+                fingerprint: "hip-kernel_gfx1102".to_string(),
+                physical: None,
+            },
+        );
+        sent.register_type_usage(ElemType::Float(FloatKind::F16), TypeUsage::Arithmetic);
+        sent.register_emulated_conversion(ElemType::Float(FloatKind::BF16));
+
+        let mut bytes = alloc::vec::Vec::new();
+        ciborium::into_writer(&sent, &mut bytes).unwrap();
+        let received: DeviceProperties = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(received, sent);
+
+        /// What another host could send: a capacity of zero, which no writer here produces.
+        #[derive(serde::Serialize)]
+        struct Stated {
+            max_page_size: u64,
+            alignment: u64,
+            max_memory: Option<u64>,
+        }
+        let mut zero = alloc::vec::Vec::new();
+        let stated = Stated {
+            max_page_size: 1,
+            alignment: 1,
+            max_memory: Some(0),
+        };
+        ciborium::into_writer(&stated, &mut zero).unwrap();
+        let memory: MemoryDeviceProperties = ciborium::from_reader(zero.as_slice()).unwrap();
+        assert_eq!(memory.max_memory(), None);
+    }
+
+    /// A card read on another host is no card here: its PCI address would name whichever local
+    /// card sits at the same address, and every check keyed to the card would read that one.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_card_never_leaves_the_host_that_reported_it() {
+        let sent = DeviceIdentity {
+            name: "a card".to_string(),
+            fingerprint: "hip-kernel_gfx1102".to_string(),
+            physical: Some(PhysicalDevice {
+                pci_address: Some("0000:03:00.0".parse().unwrap()),
+                vendor: Some(PciVendor::Amd),
+                ..PhysicalDevice::default()
+            }),
+        };
+
+        let mut bytes = alloc::vec::Vec::new();
+        ciborium::into_writer(&sent, &mut bytes).unwrap();
+        let received: DeviceIdentity = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(received.physical, None);
+        assert_eq!(received.fingerprint, sent.fingerprint);
+    }
 
     #[test]
     fn a_device_without_a_fixed_register_set_has_no_budget() {
@@ -731,6 +862,25 @@ mod tests {
         let mut props = MemoryDeviceProperties::new(1024, 32).with_max_memory(4096);
         props.set_max_memory(0);
         assert_eq!(props.max_memory(), None);
+    }
+
+    /// The largest allocation is the page size unless a larger one is stated,
+    /// and never falls below the page size, which a runtime may raise after.
+    #[test]
+    fn the_largest_allocation_is_never_below_a_page() {
+        let props = MemoryDeviceProperties::new(1024, 32);
+        assert_eq!(props.max_allocation_size(), 1024);
+        assert_eq!(
+            props
+                .clone()
+                .with_max_allocation_size(4096)
+                .max_allocation_size(),
+            4096
+        );
+
+        let mut raised = props.with_max_allocation_size(2048);
+        raised.max_page_size = 8192;
+        assert_eq!(raised.max_allocation_size(), 8192);
     }
 
     #[test]
@@ -915,6 +1065,7 @@ mod tests {
             max_cube_dim: (16, 16, 16),
             num_streaming_multiprocessors: None,
             num_cpu_cores: Some(16),
+            num_cpu_physical_cores: None,
             last_level_cache_size: None,
             num_tensor_cores: None,
             min_tensor_cores_dim: None,

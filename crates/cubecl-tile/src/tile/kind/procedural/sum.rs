@@ -9,10 +9,12 @@ pub struct Sum<A: CubeType, B: CubeType> {
     pub rhs: B,
 }
 
-/// Construct a [`Sum`].
 #[cube]
-pub fn sum_of<A: CubeType, B: CubeType>(lhs: A, rhs: B) -> Sum<A, B> {
-    Sum::<A, B> { lhs, rhs }
+impl<A: CubeType, B: CubeType> Sum<A, B> {
+    /// `lhs` plus `rhs`, each evaluated at the same coordinates.
+    pub fn of(lhs: A, rhs: B) -> Self {
+        Sum::<A, B> { lhs, rhs }
+    }
 }
 
 #[cube]
@@ -27,7 +29,7 @@ where
     A::ExpandType: Reads,
     B::ExpandType: Reads,
 {
-    fn reads(&self, scope: &Scope, axis: crate::Axis) -> bool {
-        self.lhs.reads(scope, axis) || self.rhs.reads(scope, axis)
+    fn reads(&self, scope: &Scope, dimension: crate::Dimension) -> bool {
+        self.lhs.reads(scope, dimension) || self.rhs.reads(scope, dimension)
     }
 }

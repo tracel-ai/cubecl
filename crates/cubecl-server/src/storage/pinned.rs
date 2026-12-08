@@ -7,7 +7,9 @@
 //! whichever driver page-locked it.
 
 use crate::memory_management::ManagedMemoryBinding;
-use cubecl_common::bytes::{AccessError, AccessPolicy, AllocationController, AllocationProperty};
+use cubecl_common::bytes::{
+    AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider,
+};
 
 /// The alignment pinned allocations are handed out at.
 ///
@@ -34,14 +36,14 @@ unsafe impl Send for PinnedMemoryResource {}
 ///
 /// The binding is held and never read: dropping it is what returns the pages
 /// to the pool, so a caller that still has the slice still has the memory.
-pub struct PinnedMemoryAllocController {
+pub struct PinnedMemoryProvider {
     resource: PinnedMemoryResource,
     /// The memory binding, kept alive until deallocation.
     _binding: ManagedMemoryBinding,
 }
 
-impl PinnedMemoryAllocController {
-    /// A controller over the pinned allocation `binding` names, resolved to
+impl PinnedMemoryProvider {
+    /// A provider of the pinned allocation `binding` names, resolved to
     /// `resource`.
     pub fn init(binding: ManagedMemoryBinding, resource: PinnedMemoryResource) -> Self {
         Self {
@@ -51,18 +53,24 @@ impl PinnedMemoryAllocController {
     }
 }
 
-impl AllocationController for PinnedMemoryAllocController {
-    fn alloc_align(&self) -> usize {
-        PINNED_MEMORY_ALIGNMENT
-    }
+// SAFETY: `&self` only reads the pinned pages, which stay valid and pinned
+// whichever thread reads them while the binding is alive.
+unsafe impl Sync for PinnedMemoryProvider {}
 
-    fn property(&self) -> AllocationProperty {
-        AllocationProperty::Pinned
+impl MemoryProvider for PinnedMemoryProvider {
+    fn facts(&self) -> MemoryFacts {
+        MemoryFacts {
+            align_bytes: PINNED_MEMORY_ALIGNMENT,
+            capacity_bytes: self.resource.size,
+            property: AllocationProperty::Pinned,
+            may_alias_mutable_storage: false,
+            detach_align_bytes: None,
+        }
     }
 
     // Pinned host memory is always host-resident: the policy never forces a
     // copy here.
-    unsafe fn memory_mut(
+    unsafe fn provide_mut(
         &mut self,
         _policy: AccessPolicy,
     ) -> Result<&mut [core::mem::MaybeUninit<u8>], AccessError> {
@@ -85,8 +93,8 @@ impl AllocationController for PinnedMemoryAllocController {
         })
     }
 
-    fn memory(&self, _policy: AccessPolicy) -> Result<&[core::mem::MaybeUninit<u8>], AccessError> {
-        // See `memory_mut`: a zero-size resource carries a NULL pointer.
+    fn provide(&self, _policy: AccessPolicy) -> Result<&[core::mem::MaybeUninit<u8>], AccessError> {
+        // See `provide_mut`: a zero-size resource carries a NULL pointer.
         if self.resource.size == 0 {
             return Ok(empty_pinned_slice_mut());
         }
@@ -101,7 +109,7 @@ impl AllocationController for PinnedMemoryAllocController {
 }
 
 /// An empty slice whose dangling pointer still satisfies
-/// [`PINNED_MEMORY_ALIGNMENT`], matching what `alloc_align` advertises.
+/// [`PINNED_MEMORY_ALIGNMENT`], matching what `facts` advertises.
 fn empty_pinned_slice_mut<'a>() -> &'a mut [core::mem::MaybeUninit<u8>] {
     // SAFETY: a dangling, well-aligned, non-null pointer is valid for a
     // zero-length slice.

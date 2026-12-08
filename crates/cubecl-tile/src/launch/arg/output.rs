@@ -2,37 +2,34 @@
 
 use cubecl::prelude::*;
 
-use crate::{AccumulateArg, AccumulateArgLaunch, Bound, Partitioning, Tile, TileArg};
+use crate::{AccumulateArg, AccumulateArgLaunch, Bound, Partitioning, Tile, TileTensor};
 
-/// The operand a kernel leaves by: a tensor read and replaced ([`TileArg`]), or an atomic tensor
+/// The operand a kernel leaves by: a tensor read and replaced ([`TileTensor`]), or an atomic tensor
 /// added into and never read ([`AccumulateArg`]).
 #[derive(CubeType, CubeLaunch)]
+// A kernel argument: its value is only ever expanded, never built on the host.
+#[allow(clippy::large_enum_variant)]
 pub enum Output<'a, E: Numeric> {
-    Tensor(TileArg<'a>),
+    Tensor(TileTensor<'a>),
     Atomic(AccumulateArg<'a, E>),
 }
 
 #[cube]
 impl<'a, E: Numeric> Output<'a, E> {
-    /// Serve this operand as a [`Tile`] under the kernel's one `partitioning`.
-    pub fn tile(&self, partitioning: &Partitioning) -> Tile {
+    /// Serve this operand as a written [`Tile`] under the kernel's one `partitioning`.
+    pub fn tile_mut(&mut self, partitioning: &Partitioning) -> Tile {
         match self {
-            Output::Tensor(arg) => arg.tile(partitioning),
-            Output::Atomic(arg) => arg.tile(partitioning),
+            Output::Tensor(arg) => arg.tile_mut(partitioning),
+            Output::Atomic(arg) => arg.tile_mut(partitioning),
         }
     }
 }
 
-impl Bound {
-    /// This operand as an [`Output::Tensor`]: read and replaced.
-    pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
-        OutputArgs::Tensor(self.arg())
-    }
+pub fn output<E: Numeric>(this: Bound) -> OutputArgs<'static, E> {
+    OutputArgs::Tensor(this.arg())
+}
 
-    /// This operand as an [`Output::Atomic`]; the buffer must arrive holding zero, since it only
-    /// ever adds.
-    pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
-        let (spec, width) = (self.spec.clone(), self.vector_size);
-        OutputArgs::Atomic(AccumulateArgLaunch::new(self.tensor(), width, spec))
-    }
+pub fn atomic<E: Numeric>(this: Bound) -> OutputArgs<'static, E> {
+    let (spec, width) = (this.spec().clone(), this.vector_size());
+    OutputArgs::Atomic(AccumulateArgLaunch::new(this.tensor(), width, spec))
 }

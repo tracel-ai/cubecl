@@ -9,7 +9,9 @@ extern crate self as cubecl_ir;
 pub mod features;
 
 mod address;
+mod element_positions;
 mod enum_set;
+mod mma_lanes;
 mod properties;
 mod runtime_properties;
 mod scope;
@@ -37,7 +39,9 @@ pub mod settings;
 pub mod types;
 
 pub use address::*;
+pub use element_positions::*;
 pub use enum_set::*;
+pub use mma_lanes::*;
 pub use properties::*;
 pub use runtime_properties::*;
 pub use scope::*;

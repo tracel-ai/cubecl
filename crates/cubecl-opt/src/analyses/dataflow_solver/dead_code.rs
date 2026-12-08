@@ -1,4 +1,4 @@
-use core::{any::TypeId, cell::RefCell, hash::Hash};
+use core::{cell::RefCell, fmt::Display, hash::Hash};
 
 use alloc::string::ToString;
 use cubecl_environment::collections::HashMap;
@@ -26,14 +26,17 @@ use pliron::{
     opts::constants::BranchOpFoldInterface,
     printable::{Printable, indented_nl},
     symbol_table::SymbolTableCollection,
-    utils::table::{ISet, SmallSet},
+    utils::table::SmallSet,
 };
 use smallvec::SmallVec;
 
 use crate::analyses::{
     dataflow_solver::{
-        AnalysisState, ChangeResult, DataflowAnalysis, ProgramPoint, SolverWorkItem,
-        sccp::{ConstantLattice, ConstantValue, SparseConstantPropagationAnalysis},
+        AnalysisId, AnalysisState, ChangeResult, DataflowAnalysis, ProgramPoint, SolverWorkItem,
+        sccp::{
+            ConstantLattice, ConstantValue, DummySparseConstantPropagation,
+            SparseConstantPropagationAnalysis,
+        },
     },
     symbol_table::walk_symbol_tables,
 };
@@ -64,7 +67,8 @@ impl Printable for CFGEdge {
 
 #[derive(PartialEq, Eq, Hash, From, Clone)]
 pub enum ControlFlowAnchor {
-    ProgramPoint(ProgramPoint),
+    Block(Ptr<BasicBlock>),
+    AfterOp(Ptr<Operation>),
     Edge(CFGEdge),
 }
 
@@ -76,9 +80,8 @@ impl Printable for ControlFlowAnchor {
         f: &mut core::fmt::Formatter<'_>,
     ) -> core::fmt::Result {
         match self {
-            ControlFlowAnchor::ProgramPoint(program_point) => {
-                Printable::fmt(program_point, ctx, state, f)
-            }
+            ControlFlowAnchor::Block(block) => Printable::fmt(&block.label(ctx), ctx, state, f),
+            ControlFlowAnchor::AfterOp(op) => OpDbg { op: *op, ctx }.fmt(f),
             ControlFlowAnchor::Edge(edge) => Printable::fmt(edge, ctx, state, f),
         }
     }
@@ -87,8 +90,8 @@ impl Printable for ControlFlowAnchor {
 pub struct Executable {
     anchor: ControlFlowAnchor,
     live: bool,
-    dependents: RefCell<ISet<SolverWorkItem>>,
-    subscribers: RefCell<SmallSet<TypeId, 4>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
+    subscribers: RefCell<SmallSet<AnalysisId, 4>>,
 }
 
 impl Printable for Executable {
@@ -125,21 +128,23 @@ impl Executable {
         }
     }
 
-    pub fn block_content_subscribe<A: 'static>(&self) {
-        self.subscribers.borrow_mut().insert(TypeId::of::<A>());
+    pub fn block_content_subscribe(&self, analysis: AnalysisId) {
+        self.subscribers.borrow_mut().insert(analysis);
     }
 }
 
-pub fn is_block_live<A: 'static>(
-    solver: &DataflowSolver,
-    ctx: &Context,
-    point: ProgramPoint,
-) -> bool {
+pub fn is_block_live<A: 'static>(solver: &DataflowSolver, point: ProgramPoint) -> bool {
     let Some(block) = point.block() else {
         return true;
     };
-    let executable = solver
-        .get_or_create_for::<A, Executable>(point, ProgramPoint::at_block_start(ctx, block).into());
+    // A live block never turns dead, so only a dead one needs to wake `A` when it turns live.
+    if solver
+        .lookup_state::<Executable>(block.into())
+        .is_some_and(|executable| executable.deref().is_live())
+    {
+        return true;
+    }
+    let executable = solver.get_or_create_for::<A, Executable>(point, block.into());
     executable.deref().is_live()
 }
 
@@ -155,10 +160,8 @@ impl AnalysisState for Executable {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver) {
@@ -167,19 +170,17 @@ impl AnalysisState for Executable {
         }
 
         match &self.anchor {
-            ControlFlowAnchor::ProgramPoint(point) => {
-                if point.is_block_start(ctx) {
-                    let block = point.block().unwrap();
-                    for analysis in self.subscribers.borrow().iter() {
-                        solver.enqueue((ProgramPoint::at_block_start(ctx, block), *analysis));
-                    }
-                    for analysis in self.subscribers.borrow().iter() {
-                        for op in block.deref(ctx).iter(ctx) {
-                            solver.enqueue((ProgramPoint::after_op(ctx, op), *analysis));
-                        }
+            &ControlFlowAnchor::Block(block) => {
+                for analysis in self.subscribers.borrow().iter() {
+                    solver.enqueue((ProgramPoint::at_block_start(ctx, block), *analysis));
+                }
+                for analysis in self.subscribers.borrow().iter() {
+                    for op in block.deref(ctx).iter(ctx) {
+                        solver.enqueue((ProgramPoint::after_op(ctx, op), *analysis));
                     }
                 }
             }
+            ControlFlowAnchor::AfterOp(_) => {}
             ControlFlowAnchor::Edge(edge) => {
                 for analysis in self.subscribers.borrow().iter() {
                     solver.enqueue((ProgramPoint::at_block_start(ctx, edge.to), *analysis));
@@ -194,7 +195,7 @@ pub struct PredecessorState {
     all_known: bool,
     known_predecessors: SmallSet<Ptr<Operation>, 4>,
     successor_inputs: HashMap<Ptr<Operation>, Vec<Value>>,
-    dependents: RefCell<ISet<SolverWorkItem>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
 }
 
 impl Printable for PredecessorState {
@@ -291,10 +292,8 @@ impl AnalysisState for PredecessorState {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, _ctx: &Context, solver: &DataflowSolver) {
@@ -388,11 +387,10 @@ impl DeadCodeAnalysis {
             || op.impls::<dyn CallOpInterface>(ctx)
         {
             if let Some(block) = op.deref(ctx).get_parent_block() {
-                let point = ProgramPoint::at_block_start(ctx, block);
                 solver
-                    .get_or_create::<Executable>(point.into())
+                    .get_or_create::<Executable>(block.into())
                     .deref()
-                    .block_content_subscribe::<Self>();
+                    .block_content_subscribe(solver.analysis_id::<Self>());
             }
             self.visit(solver, ctx, ProgramPoint::after_op(ctx, op))?;
         }
@@ -417,8 +415,7 @@ impl DeadCodeAnalysis {
         from: Ptr<BasicBlock>,
         to: Ptr<BasicBlock>,
     ) {
-        let state =
-            solver.get_or_create_mut::<Executable>(ProgramPoint::at_block_start(ctx, to).into());
+        let state = solver.get_or_create_mut::<Executable>(to.into());
         solver.update_state(ctx, &state, |it| it.set_to_live());
         let edge_state = solver.get_or_create_mut::<Executable>(CFGEdge::new(from, to).into());
         solver.update_state(ctx, &edge_state, |it| it.set_to_live());
@@ -434,8 +431,7 @@ impl DeadCodeAnalysis {
             let Some(entry) = region.deref(ctx).get_entry_block() else {
                 continue;
             };
-            let state = solver
-                .get_or_create_mut::<Executable>(ProgramPoint::at_block_start(ctx, entry).into());
+            let state = solver.get_or_create_mut::<Executable>(entry.into());
             solver.update_state(ctx, &state, |it| it.set_to_live());
         }
     }
@@ -490,7 +486,7 @@ impl DeadCodeAnalysis {
         let mut operands = SmallVec::with_capacity(op.deref(ctx).get_num_operands());
         for operand in op.deref(ctx).operands() {
             let cv = solver.get_or_create::<ConstantLattice>(operand);
-            cv.deref().use_def_subscribe::<Self>();
+            cv.deref().use_def_subscribe(solver.analysis_id::<Self>());
             // Not yet initialized, skip until SCCP runs
             if matches!(cv.deref().value(), ConstantValue::Uninitialized) {
                 return None;
@@ -561,20 +557,24 @@ impl DeadCodeAnalysis {
             // The successor can be either an entry block or an operation to resume
             // after.
             // Skip empty regions — they have no entry block to mark executable.
-            let point = match successor {
+            let (point, anchor) = match successor {
                 RegionSuccessor::Region(region) if let Some(entry) = region.entry_node(ctx) => {
-                    ProgramPoint::at_block_start(ctx, entry)
+                    let point = ProgramPoint::at_block_start(ctx, entry);
+                    let anchor = ControlFlowAnchor::Block(entry);
+                    (point, anchor)
                 }
                 RegionSuccessor::Region(_) => {
                     continue;
                 }
                 RegionSuccessor::AfterOp => {
-                    ProgramPoint::after_op(ctx, region_branch_op.get_operation())
+                    let point = ProgramPoint::after_op(ctx, region_branch_op.get_operation());
+                    let anchor = ControlFlowAnchor::AfterOp(region_branch_op.get_operation());
+                    (point, anchor)
                 }
             };
 
             // Mark the entry block as executable.
-            let state = solver.get_or_create_mut::<Executable>(point.into());
+            let state = solver.get_or_create_mut::<Executable>(anchor);
             solver.update_state(ctx, &state, |it| it.set_to_live());
 
             // Add the region branch predecessor.
@@ -620,15 +620,17 @@ pub(crate) fn is_region_or_callable_return(ctx: &Context, op: Ptr<Operation>) ->
     };
     let parent_op = block.deref(ctx).get_parent_op(ctx).unwrap();
     let parent_region_or_callable = parent_op.impls::<dyn RegionBranchOpInterface>(ctx)
-        || parent_op.impls::<dyn CallOpInterface>(ctx);
+        || parent_op.impls::<dyn CallableOpInterface>(ctx);
     op.deref(ctx).get_num_successors() == 0
         && parent_region_or_callable
         && block.deref(ctx).get_terminator(ctx) == Some(op)
 }
 
 impl DataflowAnalysis for DeadCodeAnalysis {
-    fn verify(&self, solver: &DataflowSolver, _ctx: &Context, _root: Ptr<Operation>) -> Result<()> {
-        solver.require_loaded::<SparseConstantPropagationAnalysis>()
+    fn on_load(&self, solver: &mut DataflowSolver) {
+        if !solver.is_loaded::<DummySparseConstantPropagation>() {
+            solver.ensure_loaded(SparseConstantPropagationAnalysis::default);
+        }
     }
 
     fn initialize(
@@ -641,8 +643,7 @@ impl DataflowAnalysis for DeadCodeAnalysis {
             let Some(entry) = region.entry_node(ctx) else {
                 continue;
             };
-            let state = solver
-                .get_or_create_mut::<Executable>(ProgramPoint::at_block_start(ctx, entry).into());
+            let state = solver.get_or_create_mut::<Executable>(entry.into());
             solver.update_state(ctx, &state, |it| it.set_to_live());
         }
 
@@ -664,7 +665,7 @@ impl DataflowAnalysis for DeadCodeAnalysis {
         // If the parent block is not executable, there is nothing to do.
         if let Some(block) = op.deref(ctx).get_parent_block()
             && !solver
-                .get_or_create::<Executable>(ProgramPoint::at_block_start(ctx, block).into())
+                .get_or_create::<Executable>(block.into())
                 .deref()
                 .is_live()
         {

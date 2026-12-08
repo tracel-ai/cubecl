@@ -6,20 +6,23 @@ use crate::Space;
 
 /// What a normalized factor run sums and divides by, over the complete runs of `over`.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) struct Normalization {
+pub struct Normalization {
     pub taps: TapSupport,
     pub guard: DivGuard,
     pub over: Space,
 }
 
 impl Normalization {
-    pub(crate) fn new(taps: TapSupport, guard: DivGuard, over: Space) -> Self {
+    pub fn new(taps: TapSupport, guard: DivGuard, over: Space) -> Self {
         Normalization { taps, guard, over }
     }
 }
 
 /// How division handles a denominator too small to divide by. The default maps it to zero.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+///
+/// Two guards are equal where their thresholds have the same bits, so a guard is a comptime value
+/// a kernel is keyed by: `0.0` and `-0.0` are distinct guards.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DivGuard {
     pub epsilon: f32,
     pub fallback: f32,
@@ -37,6 +40,27 @@ impl DivGuard {
     }
 }
 
+impl PartialEq for DivGuard {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits() == other.bits()
+    }
+}
+
+impl Eq for DivGuard {}
+
+impl core::hash::Hash for DivGuard {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.bits().hash(state);
+    }
+}
+
+impl DivGuard {
+    /// The bits of the epsilon and the fallback, which equality and hashing compare.
+    fn bits(&self) -> (u32, u32) {
+        (self.epsilon.to_bits(), self.fallback.to_bits())
+    }
+}
+
 /// Which taps contribute to the sum of a normalized separable filter factor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TapSupport {
@@ -48,11 +72,12 @@ pub enum TapSupport {
     Whole,
 }
 
-/// A guarded reciprocal that preserves the sign of a valid denominator; NaN takes the fallback.
-#[cube]
-pub(crate) fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
-    let epsilon = E::cast_from(comptime!(guard.epsilon));
-    let fallback = E::cast_from(comptime!(guard.fallback));
+/// The reciprocal of `d` where its magnitude exceeds the guard's epsilon, keeping its sign; the
+/// guard's fallback otherwise, a NaN `d` among them.
+#[cube(harness)]
+pub fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E {
+    let epsilon = E::cast_from(guard.epsilon);
+    let fallback = E::cast_from(guard.fallback);
     let valid = d.abs() > epsilon;
     let safe = select(valid, d, E::from_int(1));
     select(valid, E::from_int(1) / safe, fallback)
@@ -61,6 +86,52 @@ pub(crate) fn guarded_recip<E: Numeric>(d: E, #[comptime] guard: DivGuard) -> E 
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    const EPSILON: f32 = 1.0e-3;
+    const GUARD: DivGuard = DivGuard {
+        epsilon: EPSILON,
+        fallback: 7.0,
+    };
+
+    #[test]
+    fn a_denominator_beyond_epsilon_takes_its_reciprocal() {
+        assert_eq!(guarded_recip::harness::<TestRuntime, f32>(4.0, GUARD), 0.25);
+    }
+
+    #[test]
+    fn a_negative_denominator_keeps_its_sign() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(-4.0, GUARD),
+            -0.25
+        );
+    }
+
+    #[test]
+    fn a_denominator_within_epsilon_takes_the_fallback() {
+        assert_eq!(guarded_recip::harness::<TestRuntime, f32>(0.0, GUARD), 7.0);
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(-1.0e-4, GUARD),
+            7.0
+        );
+    }
+
+    #[test]
+    fn a_denominator_at_epsilon_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(EPSILON, GUARD),
+            7.0
+        );
+    }
+
+    #[test]
+    fn a_nan_denominator_takes_the_fallback() {
+        assert_eq!(
+            guarded_recip::harness::<TestRuntime, f32>(f32::NAN, GUARD),
+            7.0
+        );
+    }
 
     #[test]
     fn division_guard_accepts_finite_non_negative_thresholds() {

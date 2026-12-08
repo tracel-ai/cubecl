@@ -11,7 +11,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 rust-version = "1.95"
-version = "0.12.0-pre.1"
+version = "0.12.0-pre.3"
 
 [workspace.lints.rust]
 warnings = "warn"
@@ -30,29 +30,28 @@ invalid_html_tags = "warn"
 ### Internal cubecl crates ###
 # Declared here so each consumer Cargo.toml can use `workspace = true` instead of
 # repeating the path and version.
-cubecl = { path = "crates/cubecl", version = "0.12.0-pre.1", default-features = false }
-cubecl-common = { path = "crates/cubecl-common", version = "0.12.0-pre.1", default-features = false }
-cubecl-core = { path = "crates/cubecl-core", version = "0.12.0-pre.1", default-features = false }
-cubecl-cpp = { path = "crates/cubecl-cpp", version = "0.12.0-pre.1", default-features = false }
-cubecl-cpu = { path = "crates/cubecl-cpu", version = "0.12.0-pre.1", default-features = false }
-cubecl-cuda = { path = "crates/cubecl-cuda", version = "0.12.0-pre.1", default-features = false }
-cubecl-environment = { path = "crates/cubecl-environment", version = "0.12.0-pre.1", default-features = false }
-cubecl-hip = { path = "crates/cubecl-hip", version = "0.12.0-pre.1", default-features = false }
-cubecl-inspect = { path = "crates/cubecl-inspect", version = "0.12.0-pre.1", default-features = false }
-cubecl-ir = { path = "crates/cubecl-ir", version = "0.12.0-pre.1", default-features = false }
-cubecl-llvm = { path = "crates/cubecl-llvm", version = "0.12.0-pre.1", default-features = false }
-cubecl-macros = { path = "crates/cubecl-macros", version = "0.12.0-pre.1", default-features = false }
-cubecl-macros-internal = { path = "crates/cubecl-macros-internal", version = "0.12.0-pre.1", default-features = false }
-cubecl-metal = { path = "crates/cubecl-metal", version = "0.12.0-pre.1", default-features = false }
-cubecl-monitoring = { path = "crates/cubecl-monitoring", version = "0.12.0-pre.1", default-features = false }
-cubecl-opt = { path = "crates/cubecl-opt", version = "0.12.0-pre.1", default-features = false }
-cubecl-runtime = { path = "crates/cubecl-runtime", version = "0.12.0-pre.1", default-features = false }
-cubecl-server = { path = "crates/cubecl-server", version = "0.12.0-pre.1", default-features = false }
-cubecl-spirv = { path = "crates/cubecl-spirv", version = "0.12.0-pre.1", default-features = false }
-cubecl-std = { path = "crates/cubecl-std", version = "0.12.0-pre.1", default-features = false }
-cubecl-tile = { path = "crates/cubecl-tile", version = "0.12.0-pre.1", default-features = false }
-cubecl-wgpu = { path = "crates/cubecl-wgpu", version = "0.12.0-pre.1", default-features = false }
-cubecl-zspace = { path = "crates/cubecl-zspace", version = "0.12.0-pre.1", default-features = false }
+cubecl = { path = "crates/cubecl", version = "0.12.0-pre.3", default-features = false }
+cubecl-common = { path = "crates/cubecl-common", version = "0.12.0-pre.3", default-features = false }
+cubecl-core = { path = "crates/cubecl-core", version = "0.12.0-pre.3", default-features = false }
+cubecl-cpp = { path = "crates/cubecl-cpp", version = "0.12.0-pre.3", default-features = false }
+cubecl-cpu = { path = "crates/cubecl-cpu", version = "0.12.0-pre.3", default-features = false }
+cubecl-cuda = { path = "crates/cubecl-cuda", version = "0.12.0-pre.3", default-features = false }
+cubecl-environment = { path = "crates/cubecl-environment", version = "0.12.0-pre.3", default-features = false }
+cubecl-hip = { path = "crates/cubecl-hip", version = "0.12.0-pre.3", default-features = false }
+cubecl-ir = { path = "crates/cubecl-ir", version = "0.12.0-pre.3", default-features = false }
+cubecl-llvm = { path = "crates/cubecl-llvm", version = "0.12.0-pre.3", default-features = false }
+cubecl-macros = { path = "crates/cubecl-macros", version = "0.12.0-pre.3", default-features = false }
+cubecl-macros-internal = { path = "crates/cubecl-macros-internal", version = "0.12.0-pre.3", default-features = false }
+cubecl-metal = { path = "crates/cubecl-metal", version = "0.12.0-pre.3", default-features = false }
+cubecl-monitoring = { path = "crates/cubecl-monitoring", version = "0.12.0-pre.3", default-features = false }
+cubecl-opt = { path = "crates/cubecl-opt", version = "0.12.0-pre.3", default-features = false }
+cubecl-runtime = { path = "crates/cubecl-runtime", version = "0.12.0-pre.3", default-features = false }
+cubecl-server = { path = "crates/cubecl-server", version = "0.12.0-pre.3", default-features = false }
+cubecl-spirv = { path = "crates/cubecl-spirv", version = "0.12.0-pre.3", default-features = false }
+cubecl-std = { path = "crates/cubecl-std", version = "0.12.0-pre.3", default-features = false }
+cubecl-tile = { path = "crates/cubecl-tile", version = "0.12.0-pre.3", default-features = false }
+cubecl-wgpu = { path = "crates/cubecl-wgpu", version = "0.12.0-pre.3", default-features = false }
+cubecl-zspace = { path = "crates/cubecl-zspace", version = "0.12.0-pre.3", default-features = false }
 
 bitflags = { version = "2.13.1", features = ["serde"] }
 derive-new = { version = "0.7.0", default-features = false }
@@ -73,19 +72,14 @@ tynm = { version = "0.2" }
 clap = { version = "4.6" }
 
 log = { default-features = false, version = "^0.4.22" }
+libloading = "0.8"
 
 tokio = { version = "^1.53.1", default-features = false }
 
 approx = { version = "^0.5.1", default-features = false }
 test-log = { version = "^0.2", default-features = false }
 
-tracing = { version = "^0.1.43", default-features = false }
-tracing-opentelemetry = "^0.33.0"
-tracing-subscriber = "^0.3.20"
 
-opentelemetry = "^0.32.0"
-opentelemetry-otlp = "^0.32.0"
-opentelemetry_sdk = "^0.32.0"
 
 
 ciborium = { version = "0.2.2", default-features = false }
@@ -123,6 +117,7 @@ js-sys = "0.3"
 parking_lot = { version = "0.12.5", default-features = false }
 sanitize-filename = "0.6"
 turso = { version = "0.8.2", default-features = false }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Turso's branches dependency uses a removed intrinsic on nightly without std.
 branches = { version = "0.4.6", default-features = false, features = ["std"] }
 wasm-bindgen = "0.2"
@@ -264,5 +259,23 @@ md-5 = "0.11"
 cc = "1.2"
 cfg_aliases = "0.2.2"
 
+
 [profile.dev.build-override]
+opt-level = 3
+
+# The kernel compilers run on every cold launch, tests included, and unoptimized they dominate a
+# test suite's time.
+[profile.dev.package.pliron]
+opt-level = 3
+
+[profile.dev.package.pliron-llvm]
+opt-level = 3
+
+[profile.dev.package.cubecl-opt]
+opt-level = 3
+
+[profile.dev.package.cubecl-llvm]
+opt-level = 3
+
+[profile.dev.package.naga]
 opt-level = 3

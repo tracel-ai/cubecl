@@ -12,6 +12,12 @@ mod channel;
 #[cfg(feature = "std")]
 mod placement;
 
+#[cfg(feature = "std")]
+pub use placement::ProcessCpus;
+
+#[cfg(feature = "std")]
+mod exit;
+
 #[allow(dead_code)]
 mod mutex;
 
@@ -73,6 +79,25 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             cast: downcast::<S>,
         }
     }
+
+    /// Stops serving `S` on `device_id` now, though handles to it remain, and drops it on its
+    /// runner.
+    ///
+    /// Everything queued ahead of the close runs; every call after it is answered an error
+    /// ([`CallError::is_closed`]) instead of reaching the service, and `S` is not started on
+    /// the device again. Other services on the same runner keep serving.
+    ///
+    /// Not needed at process exit: every service the threaded transport starts is closed then on
+    /// its own, ahead of the exit teardown of the libraries it loaded, and leaked rather than
+    /// dropped, since dropping it would run the runtime's teardown alongside its libraries'.
+    ///
+    /// # Errors
+    ///
+    /// When called from inside a call on the service's own runner, which holds the service, or
+    /// when the runner does not reach the close in time. The service may still be serving.
+    pub fn close(device_id: DeviceId) -> Result<(), ServiceCloseError> {
+        I::close::<S>(device_id)
+    }
 }
 
 #[allow(missing_docs)]
@@ -116,6 +141,15 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
     pub fn submit<T: FnOnce(&mut S) + Send + 'static>(&self, task: T) {
         let cast = self.cast;
         self.handle.submit(move |state| task(cast(state)))
+    }
+
+    /// Runs `task` without waiting for it, so calls to several devices can run at once.
+    pub fn spawn<R: Send + 'static, T: FnOnce(&mut S) -> R + Send + 'static>(
+        &self,
+        task: T,
+    ) -> SpawnedCall<R> {
+        let cast = self.cast;
+        self.handle.spawn(move |state| task(cast(state)))
     }
 
     pub fn flush_queue(&self) {

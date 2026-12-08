@@ -1,6 +1,7 @@
 use super::wgsl;
 use crate::AutoRepresentationRef;
 use cubecl_core::WgpuCompilationOptions;
+use cubecl_ir::features::{EmulatedInstruction, Features};
 use cubecl_ir::{DeviceProperties, PhysicalDevice};
 use cubecl_server::compiler::CompilationError;
 use wgpu::{Adapter, Device, Queue};
@@ -130,6 +131,7 @@ pub fn register_features(
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) {
+    register_polyfilled_instructions(&mut props.features);
     if register_vulkan_features(adapter, props, comp_options) {
         return;
     }
@@ -137,6 +139,14 @@ pub fn register_features(
         return;
     }
     wgsl::register_wgsl_features(adapter, props, comp_options);
+}
+
+/// The instructions every compiler this runtime picks lowers to a polyfill: SPIR-V, MSL and
+/// WGSL have no byte permute, so each lowers it to shifts and masks.
+fn register_polyfilled_instructions(features: &mut Features) {
+    features
+        .emulated_instructions
+        .insert(EmulatedInstruction::BytePermute);
 }
 
 #[cfg(feature = "spirv")]
@@ -231,4 +241,16 @@ fn is_vulkan(adapter: &Adapter) -> bool {
 #[cfg(all(feature = "msl", target_os = "macos"))]
 fn is_metal(adapter: &Adapter) -> bool {
     unsafe { adapter.as_hal::<wgpu::hal::api::Metal>().is_some() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgsl_and_spirv_report_byte_permute_emulated() {
+        let mut features = Features::default();
+        register_polyfilled_instructions(&mut features);
+        assert!(features.instruction_is_emulated(EmulatedInstruction::BytePermute));
+    }
 }

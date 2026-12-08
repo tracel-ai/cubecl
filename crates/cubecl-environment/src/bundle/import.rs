@@ -1,8 +1,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use alloc::boxed::Box;
+use core::convert::Infallible;
+
 use crate::bytes::Bytes;
-use crate::persistence::{InsertSummary, Origin, storage};
+use crate::persistence::{EntryKeeper, InsertSummary, Namespace, Origin};
 
 use super::Bundle;
 
@@ -18,11 +21,10 @@ const BATCH: usize = 1024;
 /// whatever [`BATCH`] allows.
 ///
 /// A transaction's pages sit in the write-ahead log until it commits, and the
-/// log index the engine shares between processes holds 262,144 frames, about
-/// 1 GiB of 4 KiB pages. A transaction past that can never be checkpointed:
-/// the index is marked overflowed and every later transaction on the file
-/// fails as busy. A compiled kernel runs to hundreds of kilobytes, so a batch
-/// of [`BATCH`] of them passes it alone; this keeps each one far below.
+/// log keeps the size its largest transaction grew it to until the next
+/// checkpoint truncates it. A compiled kernel runs to hundreds of kilobytes,
+/// so a batch of [`BATCH`] of them would grow the log by hundreds of
+/// megabytes; this keeps each one far below.
 const BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// What an [`import`] copied.
@@ -55,10 +57,29 @@ pub struct ImportReport {
 /// [`environment::activate`](crate::environment::activate) beforehand to
 /// target another one.
 pub fn import(bundle: &dyn Bundle) -> ImportReport {
+    let opened: Result<_, Infallible> = import_into(bundle, |namespace| {
+        Ok(Namespace::from(namespace).open_keeper())
+    });
+    let Ok(report) = opened;
+    report
+}
+
+/// Copies every entry of `bundle` into the storage `open` answers for each of
+/// its namespaces, under the rules of [`import`]: what an environment that is
+/// not the active one is filled through.
+///
+/// # Errors
+///
+/// The first error `open` answers. The namespaces imported before it stay
+/// imported, which is harmless: importing again skips them.
+pub(crate) fn import_into<E>(
+    bundle: &dyn Bundle,
+    open: impl Fn(&str) -> Result<Box<dyn EntryKeeper>, E>,
+) -> Result<ImportReport, E> {
     let mut report = ImportReport::default();
 
     for namespace in bundle.namespaces() {
-        let target = storage::open(&namespace);
+        let target = open(&namespace)?;
 
         let mut batch: Vec<(Bytes, Bytes)> = Vec::with_capacity(BATCH);
         let mut batch_bytes = 0;
@@ -68,10 +89,7 @@ pub fn import(bundle: &dyn Bundle) -> ImportReport {
                 return;
             }
 
-            let summary = target.insert_many(&mut batch.drain(..), Origin::Imported);
-            total.stored += summary.stored;
-            total.conflict += summary.conflict;
-            total.failed += summary.failed;
+            *total = *total + target.keep_many(&mut batch.drain(..), Origin::Imported);
         };
 
         bundle.scan(&namespace, &mut |key, value| {
@@ -87,16 +105,19 @@ pub fn import(bundle: &dyn Bundle) -> ImportReport {
         });
         commit(&mut batch, &mut total);
 
-        let (imported, skipped) = (total.stored, total.conflict);
+        let (imported, skipped) = (total.stored_count, total.conflict_count);
         log::debug!("Imported {imported} entries into {namespace} ({skipped} already present)");
-        if total.failed > 0 {
-            log::warn!("Failed to import {} entries into {namespace}", total.failed);
+        if total.failed_count > 0 {
+            log::warn!(
+                "Failed to import {} entries into {namespace}",
+                total.failed_count
+            );
         }
 
         report.namespaces.push(namespace);
         report.imported += imported;
         report.skipped += skipped;
-        report.failed += total.failed;
+        report.failed += total.failed_count;
     }
 
     log::info!(
@@ -107,5 +128,5 @@ pub fn import(bundle: &dyn Bundle) -> ImportReport {
         report.skipped,
     );
 
-    report
+    Ok(report)
 }

@@ -135,7 +135,9 @@ impl SparseForwardDataflowAnalysis for DynamicValueUniformity {
                 let op = branch.get_operation().deref(ctx);
                 let operand_lattices = op.operands().map(|operand| {
                     let lattice = this.get_lattice_element(solver, operand);
-                    lattice.deref().use_def_subscribe::<SparseForward<Self>>();
+                    lattice
+                        .deref()
+                        .use_def_subscribe(solver.analysis_id::<SparseForward<Self>>());
                     lattice.deref().value().0
                 });
                 let operand_lattices: SmallPtrVec<_> = operand_lattices.collect();
@@ -164,10 +166,9 @@ pub struct StrictValueUniformity;
 impl SparseForwardDataflowAnalysis for StrictValueUniformity {
     type LatticeValue = StrictUniformity;
 
-    fn verify(solver: &DataflowSolver, _ctx: &Context, _root: Ptr<Operation>) -> Result<()> {
-        solver.require_loaded::<BlockUniformityAnalysis>()?;
-        solver.require_loaded::<SparseForward<DynamicValueUniformity>>()?;
-        Ok(())
+    fn on_load(&self, solver: &mut DataflowSolver) {
+        solver.ensure_loaded(SparseForward::<DynamicValueUniformity>::default);
+        solver.ensure_loaded(BlockUniformityAnalysis::default);
     }
 
     // Strict uniformity = dynamic uniformity ∩ parent block uniformity
@@ -241,7 +242,9 @@ impl SparseForwardDataflowAnalysis for StrictValueUniformity {
                 let op = branch.get_operation().deref(ctx);
                 let operand_lattices = op.operands().map(|operand| {
                     let lattice = this.get_lattice_element(solver, operand);
-                    lattice.deref().use_def_subscribe::<SparseForward<Self>>();
+                    lattice
+                        .deref()
+                        .use_def_subscribe(solver.analysis_id::<SparseForward<Self>>());
                     lattice.deref().value().0
                 });
                 let operand_lattices: SmallPtrVec<_> = operand_lattices.collect();

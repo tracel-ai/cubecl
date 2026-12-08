@@ -1,4 +1,4 @@
-use core::{any::TypeId, cell::RefCell};
+use core::cell::RefCell;
 
 use alloc::vec::Vec;
 use cubecl_ir::{
@@ -6,8 +6,8 @@ use cubecl_ir::{
     interfaces::{
         ReturnLike,
         control_flow::{
-            CallOpInterface, CallableOpInterface, RegionBranchOpInterface,
-            RegionBranchTerminatorOpInterface, RegionPredecessor, RegionSuccessor,
+            CallableOpInterface, RegionBranchOpInterface, RegionBranchTerminatorOpInterface,
+            RegionPredecessor, RegionSuccessor,
         },
     },
     prelude::*,
@@ -15,19 +15,15 @@ use cubecl_ir::{
 use derive_more::Deref;
 use derive_new::new;
 use pliron::{
-    basic_block::BasicBlock,
-    linked_list::ContainsLinkedList,
-    printable::Printable,
-    symbol_table::SymbolTableCollection,
-    utils::table::{ISet, SmallSet},
-    value::Use,
+    basic_block::BasicBlock, linked_list::ContainsLinkedList, printable::Printable,
+    symbol_table::SymbolTableCollection, utils::table::SmallSet, value::Use,
 };
 use smallvec::SmallVec;
 
 use crate::{
     analyses::dataflow_solver::{
-        AnalysisState, ChangeResult, DataflowSolver, ReadRef, SmallPtrVec, SolverWorkItem,
-        WriteRef,
+        AnalysisId, AnalysisState, ChangeResult, DataflowSolver, ReadRef, SmallPtrVec,
+        SolverWorkItem, WriteRef,
         dead_code::{CFGEdge, DeadCodeAnalysis, Executable, PredecessorState},
     },
     operand_range_to_uses,
@@ -49,8 +45,8 @@ pub trait LatticeValue: Default + PartialEq + Printable + Sized + 'static {
 pub struct SparseLattice<T: LatticeValue> {
     anchor: Value,
     pub value: T,
-    dependents: RefCell<ISet<SolverWorkItem>>,
-    use_def_subscribers: RefCell<SmallSet<TypeId, 4>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
+    use_def_subscribers: RefCell<SmallSet<AnalysisId, 4>>,
 }
 
 impl<T: LatticeValue> Printable for SparseLattice<T> {
@@ -86,10 +82,8 @@ impl<T: LatticeValue> SparseLattice<T> {
         self.set(new_value)
     }
 
-    pub fn use_def_subscribe<A: 'static>(&self) {
-        self.use_def_subscribers
-            .borrow_mut()
-            .insert(TypeId::of::<A>());
+    pub fn use_def_subscribe(&self, analysis: AnalysisId) {
+        self.use_def_subscribers.borrow_mut().insert(analysis);
     }
 
     pub fn anchor(&self) -> Value {
@@ -113,10 +107,8 @@ impl<T: LatticeValue> AnalysisState for SparseLattice<T> {
         }
     }
 
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint) {
-        self.dependents
-            .borrow_mut()
-            .insert((point, TypeId::of::<A>()));
+    fn add_dependency(&self, dependent: SolverWorkItem) {
+        self.dependents.borrow_mut().insert(dependent);
     }
 
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver) {
@@ -135,6 +127,10 @@ impl<T: LatticeValue> AnalysisState for SparseLattice<T> {
 
 pub trait SparseForwardDataflowAnalysis: Sized + 'static {
     type LatticeValue: LatticeValue;
+
+    fn on_load(&self, solver: &mut DataflowSolver) {
+        let _ = solver;
+    }
 
     /// Verify analysis can be run on the solver. Should be used to verify required analyses are
     /// loaded.
@@ -302,9 +298,9 @@ impl<T: SparseForwardDataflowAnalysis> SparseForward<T> {
         for region in op.regions(ctx) {
             for block in region.deref(ctx).iter(ctx) {
                 solver
-                    .get_or_create::<Executable>(ProgramPoint::at_block_start(ctx, block).into())
+                    .get_or_create::<Executable>(block.into())
                     .deref()
-                    .block_content_subscribe::<Self>();
+                    .block_content_subscribe(solver.analysis_id::<Self>());
                 self.visit_block(solver, ctx, block);
                 for op in block.deref(ctx).iter(ctx) {
                     self.initialize_recursively(solver, ctx, op)?;
@@ -328,7 +324,7 @@ impl<T: SparseForwardDataflowAnalysis> SparseForward<T> {
         // If the containing block is not executable, bail out.
         if let Some(block) = op.deref(ctx).get_parent_block()
             && !solver
-                .get_or_create::<Executable>(ProgramPoint::at_block_start(ctx, block).into())
+                .get_or_create::<Executable>(block.into())
                 .deref()
                 .is_live()
         {
@@ -357,7 +353,9 @@ impl<T: SparseForwardDataflowAnalysis> SparseForward<T> {
         let mut operand_lattices = SmallPtrVec::with_capacity(op.deref(ctx).get_num_operands());
         for operand in op.deref(ctx).operands() {
             let operand_lattice = self.get_lattice_element(solver, operand);
-            operand_lattice.deref().use_def_subscribe::<Self>();
+            operand_lattice
+                .deref()
+                .use_def_subscribe(solver.analysis_id::<Self>());
             operand_lattices.push(operand_lattice);
         }
 
@@ -383,7 +381,7 @@ impl<T: SparseForwardDataflowAnalysis> SparseForward<T> {
 
         let block_start = ProgramPoint::at_block_start(ctx, block);
         if !solver
-            .get_or_create::<Executable>(block_start.into())
+            .get_or_create::<Executable>(block.into())
             .deref()
             .is_live()
         {
@@ -441,7 +439,9 @@ impl<T: SparseForwardDataflowAnalysis> SparseForward<T> {
             // bail out.
             let edge_executable =
                 solver.get_or_create::<Executable>(CFGEdge::new(predecessor, block).into());
-            edge_executable.deref().block_content_subscribe::<Self>();
+            edge_executable
+                .deref()
+                .block_content_subscribe(solver.analysis_id::<Self>());
             if !edge_executable.deref().is_live() {
                 continue;
             }
@@ -643,6 +643,11 @@ impl<T: SparseForwardDataflowAnalysis> SparseForward<T> {
 }
 
 impl<T: SparseForwardDataflowAnalysis + 'static> DataflowAnalysis for SparseForward<T> {
+    fn on_load(&self, solver: &mut DataflowSolver) {
+        solver.ensure_loaded(DeadCodeAnalysis::default);
+        self.inner.on_load(solver);
+    }
+
     fn verify(&self, solver: &DataflowSolver, ctx: &Context, root: Ptr<Operation>) -> Result<()> {
         T::verify(solver, ctx, root)
     }
@@ -674,6 +679,10 @@ impl<T: SparseForwardDataflowAnalysis + 'static> DataflowAnalysis for SparseForw
 
 pub trait SparseBackwardDataflowAnalysis: Sized + 'static {
     type LatticeValue: LatticeValue;
+
+    fn on_load(&self, solver: &mut DataflowSolver) {
+        let _ = solver;
+    }
 
     /// Verify analysis can be run on the solver. Should be used to verify required analyses are
     /// loaded.
@@ -856,9 +865,10 @@ impl<T: SparseBackwardDataflowAnalysis> SparseBackward<T> {
 
         for region in op.deref(ctx).regions() {
             for block in region.deref(ctx).iter(ctx) {
-                let executable = solver
-                    .get_or_create::<Executable>(ProgramPoint::at_block_start(ctx, block).into());
-                executable.deref().block_content_subscribe::<Self>();
+                let executable = solver.get_or_create::<Executable>(block.into());
+                executable
+                    .deref()
+                    .block_content_subscribe(solver.analysis_id::<Self>());
 
                 // Initialize ops in reverse order, so we can do as much initial
                 // propagation as possible without having to go through the
@@ -880,7 +890,7 @@ impl<T: SparseBackwardDataflowAnalysis> SparseBackward<T> {
         // If the containing block is not executable, bail out.
         if let Some(block) = op.deref(ctx).get_parent_block()
             && !solver
-                .get_or_create::<Executable>(ProgramPoint::at_block_start(ctx, block).into())
+                .get_or_create::<Executable>(block.into())
                 .deref()
                 .is_live()
         {
@@ -937,7 +947,7 @@ impl<T: SparseBackwardDataflowAnalysis> SparseBackward<T> {
             // If the call invokes an external function (or a function treated as
             // external due to config), defer to the corresponding extension hook.
             // By default, it just does `visitCallOperand` for all operands.
-            let arg_operands = operand_range_to_uses(ctx, op, call.args_range(ctx));
+            let arg_operands = operand_range_to_uses(ctx, op, call.arg_range(ctx));
             let region = callable.callable_region(ctx);
             if region.is_none_or(|region| region.is_empty(ctx))
                 || !solver.config().is_interprocedural

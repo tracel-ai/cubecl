@@ -4,14 +4,15 @@ use super::{
     poll::WgpuPoll,
     timings::{QueryProfiler, TimestampQuerySetBudget, TimestampSampling},
 };
-use crate::compute::copies::WgpuCopies;
 use crate::compute::device_poison::PoisonWatch;
+use crate::compute::relocation_copier::WgpuRelocationCopier;
 use crate::{
     WgpuResource, WgpuStorage,
-    controller::WgpuAllocController,
     schedule::{Addresses, ScheduleTask},
+    staging::MappingStaging,
 };
 use core::iter;
+use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(renderdoc)]
 use core::{cell::LazyCell, ptr::null};
 use cubecl_common::{
@@ -30,13 +31,13 @@ use cubecl_environment::stream::StreamId;
 use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::memory_management::relocation::{
-    RelocatableStream, RelocationNeed, RelocationReason,
+    RelocationReason, StreamRelocationState, StreamRelocator, StreamsSubmitted,
 };
 use cubecl_server::memory_management::{Cleanup, MemoryManagement};
 use cubecl_server::{
+    info_memory::{InfoMemory, SlotId, StagedInfo},
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId, ManagedMemoryHandle, SharedMemoryBindings},
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
+    memory_management::{ErrorGraph, FailureId, PageUpdate, SharedMemoryBindings},
     stream::{StreamCapture, StreamMemory},
     timestamp_profiler::TimestampProfiler,
 };
@@ -82,7 +83,7 @@ impl Timings {
 pub struct WgpuStream {
     /// The memory every buffer a user allocates lives in.
     pub memory: MemoryManagement<WgpuStorage>,
-    /// The memories the stream keeps for its own reads and launches.
+    /// The staging memory the stream's reads map.
     pub auxiliary: AuxiliaryMemory,
     pub device: wgpu::Device,
     /// Whether the device is poisoned, shared with every other stream on the device.
@@ -98,19 +99,17 @@ pub struct WgpuStream {
     /// Number of consecutive `write_buffer` calls without a `queue.submit()`.
     /// Used to prevent wgpu staging buffer pool exhaustion during bulk writes
     /// (e.g. model loading with hundreds of tensors).
-    pending_write_count: usize,
+    ///
+    /// Shared by every stream where buffers are mapped, as [`Self::write_mapped`] has to see the
+    /// writes any of them queued. Elsewhere it is this stream's own.
+    pending_write_count: Arc<AtomicUsize>,
     /// Cross-stream input bindings for tasks recorded but not yet submitted.
     /// Kept alive here until the next `flush` ties their release to the submission's completion.
     /// See [`ScheduleTask::Execute::pins`](crate::schedule::ScheduleTask).
     shared_bindings: SharedMemoryBindings,
-    /// Reusable per-launch info uniforms (kernel shapes/strides/scalars), keyed
-    /// by the exact info words they were built from — same scheme as the CUDA
-    /// and HIP servers. A hit reuses the already-uploaded uniform buffer, so a
-    /// stable-shape launch costs no uniform reservation and no
-    /// `queue.write_buffer`. The cached [`ManagedMemoryHandle`] keeps the slice
-    /// reserved past the per-flush release in
-    /// [`AuxiliaryMemory::release_uniforms`].
-    pub(crate) info_cache: MetadataInfoCache<(ManagedMemoryHandle, WgpuResource)>,
+    /// The uniforms the stream's launches read their info from, as on CUDA and
+    /// HIP. A slot given back is handed out again only after the next submit.
+    pub(crate) info_memory: InfoMemory<WgpuStorage>,
     /// This stream's position in the graph-capture lifecycle (see
     /// [`StreamCapture`]). Enforces the ordered `graph_prepare` →
     /// `begin_capture` → `end_capture` transitions; while recording, enqueued
@@ -137,32 +136,36 @@ impl StreamMemory for WgpuStream {
     }
 }
 
-impl RelocatableStream for WgpuStream {
-    fn recording(&self) -> bool {
-        self.capturing.device().any_recording()
+impl StreamRelocator for WgpuStream {
+    fn relocation_state(&self) -> StreamRelocationState {
+        StreamRelocationState {
+            need: self
+                .memory
+                .relocation_need()
+                .while_recording(self.capturing.device().any_recording()),
+            allocated_bytes: self.memory.bytes_allocated()
+                + self.auxiliary.bytes_allocated()
+                + self.info_memory.bytes_allocated(),
+        }
     }
 
-    fn has_outdated(&self) -> bool {
-        self.memory.has_outdated()
-    }
-
-    fn relocation_need(&self) -> RelocationNeed {
-        self.memory.relocation_need()
-    }
-
-    fn bytes_allocated(&self) -> u64 {
-        self.memory.bytes_allocated() + self.auxiliary.bytes_allocated()
-    }
-
-    fn relocate(&mut self, reason: RelocationReason, failures: &mut ErrorGraph) {
-        let mut copier =
-            WgpuCopies::new(self.device.clone(), self.queue.clone(), self.poison.clone());
+    fn relocate(
+        &mut self,
+        reason: RelocationReason,
+        submitted: &StreamsSubmitted,
+        failures: &mut ErrorGraph,
+    ) {
+        let mut copier = WgpuRelocationCopier::new(
+            self.device.clone(),
+            self.queue.clone(),
+            self.poison.clone(),
+            submitted,
+        );
         self.memory.relocate(&mut copier, reason, failures);
     }
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
         self.memory.cleanup(Cleanup::Explicit, failures);
-        self.auxiliary.cleanup_uniforms();
     }
 }
 
@@ -188,6 +191,7 @@ impl WgpuStream {
         use_vulkan_compiler: bool,
         captures: &DeviceCaptures,
         poison: PoisonWatch,
+        pending_write_count: Arc<AtomicUsize>,
     ) -> Self {
         let timings = match timing_method {
             TimingMethod::Device => Timings::Unclaimed {
@@ -214,8 +218,9 @@ impl WgpuStream {
             logger.clone(),
             use_vulkan_compiler,
         );
-        let auxiliary =
-            AuxiliaryMemory::new(&device, &memory_properties, logger, use_vulkan_compiler);
+        let auxiliary = AuxiliaryMemory::new(&device, &memory_properties, logger);
+        let info_memory =
+            mem_manager::info_memory(&device, &memory_properties, use_vulkan_compiler);
 
         Self {
             memory,
@@ -234,13 +239,9 @@ impl WgpuStream {
             tasks_max,
             poll,
             submission_load: SubmissionLoad::default(),
-            pending_write_count: 0,
+            pending_write_count,
             shared_bindings: SharedMemoryBindings::default(),
-            // Tighter entry cap than the default policy: the uniforms pool is
-            // bucketed exclusive pages with a 32 KiB minimum, so every cached
-            // entry pins a whole page (512 × 32 KiB ≈ 16 MiB worst case) —
-            // unlike CUDA/HIP where an entry is a small dynamic-pool slice.
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::new(512, 2048)),
+            info_memory,
             capturing: StreamCapture::new(captures),
             recording: GraphRecording::default(),
         }
@@ -338,30 +339,17 @@ impl WgpuStream {
                 resources,
                 mut shared_inputs,
             } => {
-                // The capture lifecycle drives the info cache: while a graph is
-                // prepared or recording, every buffer is cached, none is
-                // evicted, and touched entries are pinned to the graph being
-                // built (see [`StreamCapture::cache_mode`]). Set on the
-                // launch path, before anything resolves an info buffer, as the
-                // hardware backends do.
-                self.info_cache.mode(self.capturing.cache_mode());
-
                 if self.capturing.is_recording() {
                     // Cross-stream input pins belong to the graph for its whole
                     // lifetime, not to the next submission.
-                    self.recording
-                        .shared
-                        .bindings
-                        .append(&mut shared_inputs.bindings);
+                    self.recording.shared.append(&mut shared_inputs);
                     let (resources, custom_handles, addresses) = resources.into_resources(self);
                     self.record_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
                     return;
                 }
                 // Drain into the stream's pending pins; the handle returns its buffer to the
                 // server pool when it drops at the end of this arm.
-                self.shared_bindings
-                    .bindings
-                    .append(&mut shared_inputs.bindings);
+                self.shared_bindings.append(&mut shared_inputs);
                 let (resources, custom_handles, addresses) = resources.into_resources(self);
                 self.register_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
             }
@@ -427,22 +415,26 @@ impl WgpuStream {
             return Box::pin(async move { Err(err) });
         }
 
-        for entry in staging_info.iter() {
-            if let Some((staging, _binding, _size)) = entry {
+        let mut staged = Vec::with_capacity(staging_info.len());
+        for entry in staging_info {
+            if let Some((staging, binding, size)) = entry {
                 let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
                 self.poison.wake_on_loss(&sender);
-                staging
-                    .buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |v| {
+                // Held until the map completes, which an abandoned read's staging buffer waits on.
+                let polling = self.poll.start_polling();
+                let staging =
+                    MappingStaging::map(staging.buffer, binding, size, &self.poison, move |v| {
                         // This might fail if the channel is closed (eg. the future is dropped).
                         // This is fine, just means results aren't needed anymore.
                         let _ = sender.try_send(v);
+                        core::mem::drop(polling);
                     });
 
                 callbacks.push(Some(receiver));
+                staged.push(Some(staging));
             } else {
                 callbacks.push(None);
+                staged.push(None);
             }
         }
 
@@ -474,21 +466,13 @@ impl WgpuStream {
             // Can stop polling now.
             core::mem::drop(poll);
 
-            let result = {
-                staging_info
-                    .into_iter()
-                    .map(|entry| {
-                        if let Some((staging, binding, size)) = entry {
-                            let controller =
-                                Box::new(WgpuAllocController::init(binding, staging.buffer));
-                            // SAFETY: The binding has initialized memory for at least `size` bytes.
-                            unsafe { Bytes::from_controller(controller, size) }
-                        } else {
-                            Bytes::from_bytes_vec(vec![])
-                        }
-                    })
-                    .collect()
-            };
+            let result = staged
+                .into_iter()
+                .map(|entry| match entry {
+                    Some(staging) => staging.into_bytes(),
+                    None => Bytes::from_bytes_vec(vec![]),
+                })
+                .collect();
 
             Ok(result)
         })
@@ -704,37 +688,35 @@ impl WgpuStream {
         })
     }
 
-    pub(crate) fn create_uniform(&mut self, data: &[u8]) -> WgpuResource {
-        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64);
-        // A uniform created inside a recording window (e.g. a Vulkan address
-        // buffer) is referenced by the recorded task on every replay, so it is
-        // pinned to the recording instead of released on the next flush.
-        if self.capturing.is_recording() {
-            self.recording.uniform_pins.push(handle);
+    /// Stage the info `words` of a launch, or its Vulkan address buffer, into
+    /// a uniform of the info memory, reusing the one a launch already staged
+    /// with the same words. While a graph is prepared or recorded every info
+    /// is kept and pinned to the graph (see [`StreamCapture::cache_mode`]).
+    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
+        let size_bytes = core::mem::size_of_val(words.as_slice()) as u64;
+        // A software graph allocates as any launch does.
+        let staged = self
+            .info_memory
+            .stage(&words, self.capturing.cache_mode(), PageUpdate::Allow)
+            .expect("the info memory should have room for a launch's info");
+        let (slot, keep) = match staged {
+            StagedInfo::Hit(slot) => return self.info_slot(slot, size_bytes),
+            StagedInfo::Miss { slot, keep } => (slot, keep),
+        };
+        let resource = self.info_slot(slot, size_bytes);
+        self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
+        match keep {
+            true => self.info_memory.keep(words, slot),
+            // Handed out again only after the next submit, which runs this launch.
+            false => self.info_memory.release(slot),
         }
-        self.write_to_buffer(&resource, data);
         resource
     }
 
-    /// Stage the metadata info `words` into a uniform, reusing a cached one
-    /// when a launch has already staged these exact words. The info is
-    /// read-only metadata (no buffer bindings), so sharing it across launches —
-    /// even of different kernels — is sound; see
-    /// [`MetadataInfoCache`](cubecl_server::metadata_cache::MetadataInfoCache).
-    /// `words` is taken by value so a miss hands it to the cache as the key
-    /// without cloning. A hit's buffer bytes always equal the key bytes, so it
-    /// is byte-identical to what the miss path would have built and uploaded.
-    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
-        let size = core::mem::size_of_val(words.as_slice());
-        if !self.info_cache.should_cache(size) {
-            return self.create_uniform(bytemuck::cast_slice(&words));
-        }
-        if let Some((_handle, resource)) = self.info_cache.get(&words) {
-            return resource;
-        }
-        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64);
-        self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
-        self.info_cache.insert(words, (handle, resource.clone()));
+    /// The uniform of `slot`, bound to its first `size_bytes`.
+    fn info_slot(&mut self, slot: SlotId, size_bytes: u64) -> WgpuResource {
+        let mut resource = self.info_memory.resolve(slot);
+        resource.size = size_bytes;
         resource
     }
 
@@ -748,6 +730,11 @@ impl WgpuStream {
         };
         // The copy below is unchecked; the queue path validates.
         if data.len() as u64 > resource.size {
+            return false;
+        }
+
+        // A queued write lands at the next submit, so it would overwrite a copy made now.
+        if self.pending_write_count.load(Ordering::Relaxed) > 0 {
             return false;
         }
 
@@ -766,7 +753,8 @@ impl WgpuStream {
             }
         }
 
-        // SAFETY: The range is in bounds and the queue is idle.
+        // SAFETY: `data` fits the resource, which `WgpuStorage::get` checks lies within
+        // its mapped buffer, and the queue is idle.
         unsafe {
             let dst = host_ptr.0.as_ptr().add(resource.offset as usize);
             core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
@@ -815,7 +803,7 @@ impl WgpuStream {
             buffer.slice(0..data.len()).copy_from_slice(data);
         }
 
-        self.pending_write_count += 1;
+        let pending_write_count = self.pending_write_count.fetch_add(1, Ordering::Relaxed) + 1;
 
         // Prevent wgpu staging buffer pool exhaustion during bulk writes (e.g. model
         // loading with hundreds of tensors). queue.write_buffer() is async — wgpu
@@ -826,7 +814,7 @@ impl WgpuStream {
         // See: https://github.com/tracel-ai/cubecl/issues/1120
         const MAX_PENDING_WRITES: usize = 64;
 
-        if self.pending_write_count >= MAX_PENDING_WRITES {
+        if pending_write_count >= MAX_PENDING_WRITES {
             // Submit a fresh, empty command buffer to flush all pending write_buffer work.
             // wgpu flushes its internal staging-buffer copies on any queue.submit(),
             // so we don't need to touch the main compute encoder here.
@@ -847,7 +835,7 @@ impl WgpuStream {
                 log::warn!("wgpu: write flush poll failed ({e})");
             }
 
-            self.pending_write_count = 0;
+            self.pending_write_count.store(0, Ordering::Relaxed);
         }
     }
 
@@ -921,7 +909,7 @@ impl WgpuStream {
 
         // The main pool's pages are cleaned up by the server before it
         // reserves, and only while no stream records.
-        self.auxiliary.release_uniforms();
+        self.info_memory.release_retired();
 
         #[cfg(renderdoc)]
         RENDERDOC.with(|renderdoc| {
@@ -933,7 +921,7 @@ impl WgpuStream {
         });
 
         self.tasks_count = 0;
-        self.pending_write_count = 0;
+        self.pending_write_count.store(0, Ordering::Relaxed);
     }
 
     /// Drain the driver's validation canary into the log.

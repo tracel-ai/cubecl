@@ -13,9 +13,9 @@ on:
       - "!LICENSE-APACHE"
       - "!LICENSE-MIT"
   pull_request:
-    types: [opened, synchronize]
-    branches-ignore:
-      - "staging/**"
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, closed]
+    branches:
+      - main
     paths:
       - "Cargo.lock"
       - "**.rs"
@@ -30,11 +30,15 @@ env:
   RUST_PREVIOUS_VERSION: 1.95.0
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A merged PR's ref becomes main. Keep it in its PR group so closing it
+  # cancels its remaining jobs without interrupting the main branch run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   prepare-checks:
+    # Draft and closed PR events can still cancel previous runs through concurrency.
+    if: github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)
     runs-on: ubuntu-22.04
     outputs:
       rust-prev-version: ${{ env.RUST_PREVIOUS_VERSION }}
@@ -106,7 +110,7 @@ jobs:
 
   linux-std-tests:
     runs-on: [
-      '@id:cubecl-linux-std-tests-${{ matrix.rust }}-${{ github.run_id }}-${{ github.run_attempt }}',
+      '@id:cubecl-linux-std-tests-${{ matrix.rust }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}',
       '@image-family:ubuntu-2404-lts-amd64',
       '@image-project:ubuntu-os-cloud',
       '@disk-size:100',
@@ -119,7 +123,18 @@ jobs:
     strategy:
       matrix:
         rust: [stable, prev]
+        # cubecl-tile's tests share a runner with cubecl-core's trybuild tests, which build their
+        # own copy of the dependencies. The rest run on the other, so both take about as long.
+        part: [tile-core, rest]
         include:
+          - part: tile-core
+            # The CPU runtime compiles the kernels of every test thread together, where lavapipe
+            # compiles them one at a time on its device thread.
+            test-args: --target crates --only cubecl-tile --features cubecl/cpu
+            # cubecl-core has no `cubecl/cpu` feature, so it runs on its own.
+            more-test-args: --target crates --only cubecl-core
+          - part: rest
+            test-args: --exclude cubecl-tile,cubecl-core
           - rust: stable
             toolchain: stable
           - rust: prev
@@ -132,7 +147,7 @@ jobs:
         uses: tracel-ai/github-actions/install-rust@v12
         with:
           rust-toolchain: ${{ matrix.toolchain }}
-          cache-key: ${{ matrix.rust }}-linux
+          cache-key: ${{ matrix.rust }}-${{ matrix.part }}-linux
           apt-packages: build-essential
       # --------------------------------------------------------------------------------
       - name: Install Mesa
@@ -142,7 +157,18 @@ jobs:
         uses: tracel-ai/github-actions/install-vulkan-sdk@v12
       # --------------------------------------------------------------------------------
       - name: Tests
-        run: xtask test --ci
+        env:
+          # Every test expands and compiles its kernels at launch, which at opt-level 0 is most
+          # of the suite's time. Debug assertions and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
+          # Full debug info at opt-level 1 fills the runner's disk once trybuild builds its own
+          # copy of the dependencies. Line tables still turn on the kernels' own debug info.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          xtask test --ci ${{ matrix.test-args }}
+          if [ -n "${{ matrix.more-test-args }}" ]; then
+            xtask test --ci ${{ matrix.more-test-args }}
+          fi
 
   linux-miri-tests:
     runs-on: [

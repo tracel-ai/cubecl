@@ -14,9 +14,9 @@ use cubecl_core::{
     cmma::{LdMatrixForm, MatrixLayout, StMatrixForm},
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
-        ComplexKind, ContiguousElements, DeviceIdentity, DeviceProperties, ElemType, FloatKind,
-        HardwareProperties, MemoryDeviceProperties, MmaProperties, OpaqueType, PciVendor,
-        PhysicalDevice, TargetProperties, Type, VectorSize,
+        ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
+        MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
+        TargetProperties, Type, VectorSize,
         features::{AtomicUsage, ComplexUsage, Plane, Tma, TypeUsage},
         nvidia::SmArch,
     },
@@ -27,7 +27,7 @@ use cubecl_cpp::{
     cuda::{
         self,
         arch::{CudaArchitecture, CudaToolkitVersion},
-        mma::{CudaCmmaCompiler, manual::contiguous_elements_cuda},
+        mma::CudaCmmaCompiler,
     },
     register_supported_types,
     shared::{
@@ -46,6 +46,7 @@ use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     logging::ServerLogger,
     runtime::{DeviceDescription, DeviceKind, Runtime},
+    server::DeviceTransport,
 };
 #[cfg(windows)]
 use cudarc::driver::sys::cuDeviceGetLuid;
@@ -135,8 +136,11 @@ impl DeviceService for CudaServer {
                 .expect("the memory pools are sized against the device's capacity");
             bytes.assume_init() as u64
         };
+        // Pages are a quarter of the device by policy; `cuMemAlloc` itself
+        // serves a single buffer up to the whole device.
         let mem_properties = MemoryDeviceProperties::new(max_memory / 4, mem_alignment as u64)
-            .with_max_memory(max_memory);
+            .with_max_memory(max_memory)
+            .with_max_allocation_size(max_memory);
 
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
@@ -204,6 +208,7 @@ impl DeviceService for CudaServer {
                     Some(8)
                 },
                 num_cpu_cores: None,
+                num_cpu_physical_cores: None,
                 last_level_cache_size,
                 max_vector_size: VectorSize::MAX,
                 cube_mma_reserved_shared_memory: 0,
@@ -227,6 +232,13 @@ impl DeviceService for CudaServer {
             },
         );
         register_supported_types(&mut device_props);
+        // SAFETY: as above, read-only queries of a valid device.
+        device_props.features.host_memory_import = unsafe {
+            use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
+            let supports = |attribute| get_attribute(device_ptr, attribute).is_ok_and(|on| on != 0);
+            supports(CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)
+                && supports(CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED)
+        };
         for kind in [ComplexKind::C32, ComplexKind::C64] {
             let ty = ElemType::Complex(kind);
             device_props.register_type_usage(ty, TypeUsage::Conversion | TypeUsage::Buffer);
@@ -234,6 +246,13 @@ impl DeviceService for CudaServer {
                 ty,
                 ComplexUsage::Core | ComplexUsage::Compare | ComplexUsage::Math,
             );
+        }
+        // A 16-bit float's atomic load and store are plain volatile accesses, which every arch
+        // has; its exchange is not, since `atomicExch` has no 16-bit overload.
+        for kind in [FloatKind::F16, FloatKind::BF16] {
+            let ty = Type::atomic(ElemType::Float(kind));
+            device_props.register_atomic_type_usage(ty, AtomicUsage::LoadStore);
+            device_props.register_shared_atomic_type_usage(ty, AtomicUsage::LoadStore);
         }
         // Shared memory takes the scalar atomics: PTX's vector atomics (`.v2`, `.v4`, `.v8`)
         // address global memory only.
@@ -380,6 +399,7 @@ impl DeviceService for CudaServer {
         // major version. Try to keep this up to date with new arch major revisions if they also
         // implement it.
         if arch_major == 10 || arch_major == 11 || arch_major == 12 {
+            comp_opts.supports_features.byte_pair_conversion = true;
             device_props
                 .register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
             device_props.register_type_usage(
@@ -392,10 +412,6 @@ impl DeviceService for CudaServer {
             );
             device_props.register_type_usage(
                 ElemType::Float(FloatKind::E3M2),
-                TypeUsage::Conversion | TypeUsage::Buffer,
-            );
-            device_props.register_type_usage(
-                ElemType::Float(FloatKind::UE8M0),
                 TypeUsage::Conversion | TypeUsage::Buffer,
             );
 
@@ -469,14 +485,16 @@ impl DeviceService for CudaServer {
             logger,
             policy,
         );
-        utilities.device_transport = Nccl::new(arch_version)
-            .map(|nccl| nccl.transport(utilities.properties.features.types.elem.keys().copied()));
+        utilities.device_transport = DeviceTransport::configured(|| {
+            Nccl::new(arch_version).map(|nccl| {
+                nccl.transport(utilities.properties.features.types.elem.keys().copied())
+            })
+        });
 
         CudaServer::new(
             cuda_ctx,
             mem_properties,
             options.memory_config,
-            mem_alignment,
             device_id,
             utilities,
             captures,
@@ -511,14 +529,12 @@ impl Runtime for CudaRuntime {
         TargetProperties {
             mma: MmaProperties {
                 register_size_bits: 32,
-                const_plane_size: 32,
+                const_plane_lane_count: 32,
                 register_layout_a: MatrixLayout::RowMajor,
                 register_layout_b: MatrixLayout::ColMajor,
                 register_layout_acc: MatrixLayout::RowMajor,
-                register_duplication_a: 1,
-                register_duplication_b: 1,
-                register_duplication_acc: 1,
-                contiguous_elements: ContiguousElements::new(contiguous_elements_cuda),
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
             },
         }
     }

@@ -1,10 +1,10 @@
 //! Key-value persistence.
 //!
 //! A [`Store`] is a typed in-memory map that syncs its content to an optional
-//! [`Storage`]: an embedded Turso database (feature `persistence`) on a file
-//! system natively and on OPFS in the browser, or nothing at all.
-//! [`CacheOption`] decides whether the whole namespace is ingested at open or
-//! entries are faulted in one key at a time.
+//! keeper: an embedded SQL database (feature `persistence`) on a file
+//! system natively and on OPFS in the browser, this process's memory, or nothing
+//! at all. [`CacheOption`] decides whether the whole namespace is ingested at
+//! open or entries are faulted in one key at a time.
 //!
 //! Every cache is identified by a [`Namespace`], a `/`-separated string such
 //! as `autotune/0.11.0/layout-v1/cuda_ptx-sm89_NVIDIA-L4_par58/matmul`. All
@@ -13,31 +13,50 @@
 //! can share a root safely through WAL, and shipping a subset of them is a
 //! query away (see [`crate::bundle`]).
 
-/// The writable half of persistence: where a namespace's entries live.
-pub mod storage;
-
-pub use storage::*;
-
+mod active;
+mod codec;
+mod entry;
+mod entry_keeper;
+mod memory_entry_keeper;
 mod namespace;
+mod namespace_root;
 mod store;
+mod store_options;
 
+pub use entry::{InsertSummary, Insertion, NamespaceSummary, Origin};
+pub(crate) use entry_keeper::EntryKeeper;
 pub use namespace::Namespace;
-pub use store::*;
-
-/// Turso persistence: the database file shared by every namespace of an
-/// environment.
-#[cfg(any(native_cache, browser_cache))]
-pub(crate) mod turso;
+pub use namespace_root::{ArtifactRoot, NamespaceContent, NamespaceRoot};
+pub use store::{Store, StoreError, StoreKey, StoreValue};
+pub use store_options::{CacheOption, StoreOptions};
 
 #[cfg(any(native_cache, browser_cache))]
-pub use turso::{Access, Database, TursoStorage};
+pub(crate) use codec::encode;
+pub(crate) use memory_entry_keeper::MemoryEntryKeeper;
+
+/// The database file shared by every namespace of an environment.
+#[cfg(any(native_cache, browser_cache))]
+pub(crate) mod database;
+
+#[cfg(any(native_cache, browser_cache))]
+mod database_entry_keeper;
+
+#[cfg(any(native_cache, browser_cache))]
+pub use database::{Access, Database};
+
+#[cfg(any(native_cache, browser_cache))]
+pub(crate) use database_entry_keeper::DatabaseEntryKeeper;
+
+/// The SQL engine under the database.
+#[cfg(any(native_cache, browser_cache))]
+pub(crate) mod sql;
 
 #[cfg(browser_cache)]
 mod turso_browser;
 
 /// Cache root location selection.
 ///
-/// Available wherever there is a file system, not only when the Turso
+/// Available wherever there is a file system, not only when the database
 /// backend is compiled in: the root is what names an environment on disk, and
 /// [`crate::environment`] exposes it independently of how entries are stored.
 #[cfg(std_io)]

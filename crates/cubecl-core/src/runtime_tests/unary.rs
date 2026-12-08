@@ -553,6 +553,27 @@ test_unary_impl!(test_exp, F, Vector::exp, [
     }
 ]);
 
+test_unary_impl!(test_exp2, F, Vector::exp2, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 0., 1., -1., 3., 0.5, -0.5, -10., 1.5],
+        expected: as_type![F: 1., 2., 0.5, 8., 1.414_213_6, 0.707_106_77, 0.000_976_562_5, 2.828_427_1]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 0., 1., -1., 3., 0.5, -0.5, -10., 1.5],
+        expected: as_type![F: 1., 2., 0.5, 8., 1.414_213_6, 0.707_106_77, 0.000_976_562_5, 2.828_427_1]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 0., 1., -1., 3., 0.5, -0.5, -10., 1.5],
+        expected: as_type![F: 1., 2., 0.5, 8., 1.414_213_6, 0.707_106_77, 0.000_976_562_5, 2.828_427_1]
+    }
+]);
+
 test_unary_impl!(test_ln, F, Vector::ln, [
     {
         input_vectorization: 1,
@@ -657,6 +678,134 @@ test_unary_impl!(test_sqrt, F, Vector::sqrt, [
         expected: as_type![F: 0., 1., 2., 3.]
     }
 ]);
+
+// Multiples of 90 are where `sin(to_radians(x))` misses 0 and ±1.
+test_unary_impl!(test_sind, F, sind, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 0., 30., 90., 180., -90., 270., 360., 390.],
+        expected: as_type![F: 0., 0.5, 1., 0., -1., -1., 0., 0.5]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 0., 30., 90., 180., -90., 270., 360., 390.],
+        expected: as_type![F: 0., 0.5, 1., 0., -1., -1., 0., 0.5]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 0., 30., 90., 180., -90., 270., 360., 390.],
+        expected: as_type![F: 0., 0.5, 1., 0., -1., -1., 0., 0.5]
+    }
+]);
+
+test_unary_impl!(test_cosd, F, cosd, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 0., 60., 90., 180., -90., 270., 360., 120.],
+        expected: as_type![F: 1., 0.5, 0., -1., 0., 0., 1., -0.5]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 0., 60., 90., 180., -90., 270., 360., 120.],
+        expected: as_type![F: 1., 0.5, 0., -1., 0., 0., 1., -0.5]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 0., 60., 90., 180., -90., 270., 360., 120.],
+        expected: as_type![F: 1., 0.5, 0., -1., 0., 0., 1., -0.5]
+    }
+]);
+
+test_unary_impl!(test_tand, F, tand, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 0., 45., 60., -45., 135., 180., 225., -30.],
+        expected: as_type![F: 0., 1., 1.732_050_8, -1., -1., 0., 1., -0.577_350_26]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 0., 45., 60., -45., 135., 180., 225., -30.],
+        expected: as_type![F: 0., 1., 1.732_050_8, -1., -1., 0., 1., -0.577_350_26]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 0., 45., 60., -45., 135., 180., 225., -30.],
+        expected: as_type![F: 0., 1., 1.732_050_8, -1., -1., 0., 1., -0.577_350_26]
+    }
+]);
+
+// `f16` holds 180 to within 0.125, as in `test_degrees`.
+test_unary_impl!(test_asind, F, asind, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 0., 0.5, 1., -0.5, -1., 0.707_106_77, -0.866_025_4, 0.],
+        expected: as_type![F: 0., 30., 90., -30., -90., 45., -60., 0.]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 0., 0.5, 1., -0.5, -1., 0.707_106_77, -0.866_025_4, 0.],
+        expected: as_type![F: 0., 30., 90., -30., -90., 45., -60., 0.]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 0., 0.5, 1., -0.5, -1., 0.707_106_77, -0.866_025_4, 0.],
+        expected: as_type![F: 0., 30., 90., -30., -90., 45., -60., 0.]
+    }
+], 0.3);
+
+test_unary_impl!(test_acosd, F, acosd, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 1., 0.5, 0., -0.5, -1., 0.707_106_77, -0.866_025_4, 1.],
+        expected: as_type![F: 0., 60., 90., 120., 180., 45., 150., 0.]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 1., 0.5, 0., -0.5, -1., 0.707_106_77, -0.866_025_4, 1.],
+        expected: as_type![F: 0., 60., 90., 120., 180., 45., 150., 0.]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 1., 0.5, 0., -0.5, -1., 0.707_106_77, -0.866_025_4, 1.],
+        expected: as_type![F: 0., 60., 90., 120., 180., 45., 150., 0.]
+    }
+], 0.3);
+
+test_unary_impl!(test_atand, F, atand, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 0., 1., -1., 1.732_050_8, -0.577_350_26, 1000., -1000., 0.],
+        expected: as_type![F: 0., 45., -45., 60., -30., 89.942_7, -89.942_7, 0.]
+    },
+    {
+        input_vectorization: 2,
+        out_vectorization: 2,
+        input: as_type![F: 0., 1., -1., 1.732_050_8, -0.577_350_26, 1000., -1000., 0.],
+        expected: as_type![F: 0., 45., -45., 60., -30., 89.942_7, -89.942_7, 0.]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 0., 1., -1., 1.732_050_8, -0.577_350_26, 1000., -1000., 0.],
+        expected: as_type![F: 0., 45., -45., 60., -30., 89.942_7, -89.942_7, 0.]
+    }
+], 0.3);
 
 test_unary_impl!(test_degrees, F, Vector::to_degrees, [
     {
@@ -953,6 +1102,79 @@ test_unary_impl_fixed!(
     ]
 );
 
+pub fn test_log1p_f32<R: Runtime>(client: Client) {
+    #[cube(launch_unchecked)]
+    fn test_function<In: Size, Out: Size>(
+        input: &[Vector<f32, In>],
+        output: &mut [Vector<f32, Out>],
+    ) {
+        if ABSOLUTE_POS < input.len() {
+            output[ABSOLUTE_POS] = Vector::cast_from(input[ABSOLUTE_POS].log1p());
+        }
+    }
+
+    // Small values where `(1 + x).ln()` is 0 or loses most of its bits, plus ordinary,
+    // large and edge inputs.
+    let input = &[
+        1.0e-8f32, -2.0e-8, 1.0e-5, -1.0e-5, 0.5, 10.0, 1.0e30, -0.999,
+    ];
+
+    for &(input_vectorization, out_vectorization) in &[(1usize, 1usize), (2, 2), (4, 4)] {
+        let output_handle = client.empty(input.len() * core::mem::size_of::<f32>());
+        let input_handle = client.create_from_slice(f32::as_bytes(input));
+
+        unsafe {
+            test_function::launch_unchecked(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d((input.len() / input_vectorization) as u32),
+                input_vectorization,
+                out_vectorization,
+                BufferArg::from_raw_parts(input_handle, input.len()),
+                BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+            )
+        };
+
+        let actual = client.read_one_unchecked(output_handle);
+        let actual = f32::from_bytes(&actual);
+
+        for (i, &x) in input.iter().enumerate() {
+            assert_f32_ulp_le(actual[i], x.ln_1p(), 4);
+        }
+    }
+}
+
+pub fn test_log1p_f32_edges<R: Runtime>(client: Client) {
+    #[cube(launch_unchecked)]
+    fn test_function(input: &[f32], output: &mut [f32]) {
+        if ABSOLUTE_POS < input.len() {
+            output[ABSOLUTE_POS] = input[ABSOLUTE_POS].log1p();
+        }
+    }
+
+    let input = &[0.0f32, -1.0, f32::INFINITY, f32::NAN];
+    let output_handle = client.empty(input.len() * core::mem::size_of::<f32>());
+    let input_handle = client.create_from_slice(f32::as_bytes(input));
+
+    unsafe {
+        test_function::launch_unchecked(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(input.len() as u32),
+            BufferArg::from_raw_parts(input_handle, input.len()),
+            BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+        )
+    };
+
+    let actual = client.read_one_unchecked(output_handle);
+    let actual = f32::from_bytes(&actual);
+
+    assert_eq!(actual[0], 0.0);
+    assert_eq!(actual[1], f32::NEG_INFINITY);
+    assert_eq!(actual[2], f32::INFINITY);
+    assert!(actual[3].is_nan());
+}
+
 pub fn test_expm1_f32<R: Runtime>(client: Client) {
     #[cube(launch_unchecked)]
     fn test_function<In: Size, Out: Size>(
@@ -1103,6 +1325,59 @@ test_unary_impl_int_fixed!(test_trailing_zeros, I, u32, Vector::trailing_zeros, 
     }
 ]);
 
+#[cube(launch_unchecked)]
+fn non_finite_constants_kernel<F: Float>(scalars: &mut [F], vectors: &mut [Vector<F, Const<4>>]) {
+    if ABSOLUTE_POS == 0 {
+        scalars[0] = F::new(f64::INFINITY);
+        scalars[1] = F::new(f64::NEG_INFINITY);
+        scalars[2] = F::new(f64::NAN);
+        vectors[0] = Vector::new(F::new(f64::INFINITY));
+        vectors[1] = Vector::new(F::new(f64::NEG_INFINITY));
+        vectors[2] = Vector::new(F::new(f64::NAN));
+    }
+}
+
+/// Infinite and NaN constants compile and keep their value, as scalars and vector splats.
+pub fn test_non_finite_constants<
+    R: Runtime,
+    F: Float + num_traits::Float + CubeElement + Display,
+>(
+    client: Client,
+) {
+    let scalars = client.empty(3 * size_of::<F>());
+    let vectors = client.empty(3 * 4 * size_of::<F>());
+    unsafe {
+        non_finite_constants_kernel::launch_unchecked::<F>(
+            &client,
+            CubeCount::new_single(),
+            CubeDim::new_1d(1),
+            BufferArg::from_raw_parts(scalars.clone(), 3),
+            BufferArg::from_raw_parts(vectors.clone(), 3 * 4),
+        );
+    }
+
+    let scalars = client.read_one_unchecked(scalars);
+    let vectors = client.read_one_unchecked(vectors);
+    let scalars = F::from_bytes(&scalars);
+    let vectors = F::from_bytes(&vectors);
+    assert_eq!(scalars.len(), 3, "a failed launch reads back nothing");
+    for (i, value) in scalars.iter().chain(vectors).enumerate() {
+        // Each scalar, then each vector's four lanes: +inf, -inf, NaN.
+        let which = if i < 3 { i } else { (i - 3) / 4 };
+        let value = num_traits::ToPrimitive::to_f64(value).unwrap();
+        let ok = match which {
+            0 => value.is_infinite() && value.is_sign_positive(),
+            1 => value.is_infinite() && value.is_sign_negative(),
+            _ => value.is_nan(),
+        };
+        assert!(
+            ok,
+            "value {i} is {value}, expected {}",
+            ["inf", "-inf", "NaN"][which]
+        );
+    }
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_unary {
@@ -1122,6 +1397,7 @@ macro_rules! testgen_unary {
                 };
             }
 
+            add_test!(test_non_finite_constants);
             add_test!(test_sin);
             add_test!(test_cos);
             add_test!(test_tan);
@@ -1129,6 +1405,7 @@ macro_rules! testgen_unary {
             add_test!(test_cosh);
             add_test!(test_tanh);
             add_test!(test_exp);
+            add_test!(test_exp2);
             add_test!(test_ln);
             add_test!(test_asin);
             add_test!(test_acos);
@@ -1138,6 +1415,12 @@ macro_rules! testgen_unary {
             add_test!(test_atanh);
             add_test!(test_degrees);
             add_test!(test_radians);
+            add_test!(test_sind);
+            add_test!(test_cosd);
+            add_test!(test_tand);
+            add_test!(test_asind);
+            add_test!(test_acosd);
+            add_test!(test_atand);
             add_test!(test_normalize);
             add_test!(test_magnitude);
             add_test!(test_vector_sum);
@@ -1155,6 +1438,18 @@ macro_rules! testgen_unary {
             fn test_expm1_f32() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::unary::test_expm1_f32::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_log1p_f32() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_log1p_f32::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_log1p_f32_edges() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_log1p_f32_edges::<TestRuntime>(client);
             }
         }
     };

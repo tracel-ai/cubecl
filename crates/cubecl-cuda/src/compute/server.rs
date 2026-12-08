@@ -1,10 +1,8 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
 use crate::compute::modules::CudaCompiledKernel;
-use crate::compute::{
-    Captures, Command, Window, communication::BYTES, context::CudaContext, events::Fence,
-    stream::CudaStreamBackend,
-};
+use crate::compute::{Captures, Command, Window, context::CudaContext, stream::CudaStreamBackend};
+use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
 use cubecl_core::{
@@ -13,9 +11,9 @@ use cubecl_core::{
     ir::{ElemType, FloatKind, IntKind, MemoryDeviceProperties, UIntKind},
     prelude::*,
     server::{
-        BufferBinding, CollectiveBuffer, CommunicationId, ComputeWait, CopyDescriptor, Handle,
-        KernelArguments, KernelResource, LaunchError, ProfileError, ProfilingToken,
-        ReduceOperation, Reduction, ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, Handle, KernelArguments,
+        KernelResource, LaunchError, PeerAccess, PeerBinding, ProfileError, ProfilingToken,
+        Reduction, SendOutcome, SendReport, ServerCommunication, ServerError, ServerUtilities,
         TensorMapBinding, TensorMapMeta,
     },
     zspace::SmallVec,
@@ -23,8 +21,9 @@ use cubecl_core::{
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::{self, DynFut};
 use cubecl_environment::stream::StreamId;
-use cubecl_server::command::{CollectiveDriver, Collectives, DeviceStream, Refused};
+use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
+use cubecl_server::device::CudaDevice;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -33,67 +32,37 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{ComputeStorage, ManagedResource},
-    stream::{ExecuteScope, FailureStore, MultiStream, StreamCapture, WriteScoped, failed_writing},
+    storage::{HostRange, ManagedResource},
+    stream::{
+        ExecuteScope, FailureStore, MultiStream, ScopedOutcome, StreamCapture, WriteScoped,
+        failed_writing,
+    },
 };
 use cudarc::driver::sys::{
     CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
     CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col, cuTensorMapEncodeTiled,
 };
-use std::{collections::HashMap, convert::Infallible, ffi::c_void, sync::Arc};
-
-/// Stage `words` into a device buffer, reusing a cached one when a launch has
-/// already staged these exact info words. The info is read-only metadata (no
-/// tensor pointers), so sharing it across launches — even of different kernels
-/// — is sound, and it means a stable-shape decode allocates and copies no info
-/// inside a capture window (all launches hit warm buffers, so the captured
-/// graph gains no memcpy nodes for them).
-///
-/// The cache's policy makes every decision (see
-/// [`MetadataInfoCache`](cubecl_server::metadata_cache::MetadataInfoCache)),
-/// and the capture lifecycle drives its mode so that during capture every
-/// buffer is cached and none is evicted. We ask the policy first and only touch
-/// the cache when it says to — otherwise we just build the buffer, never
-/// cloning a key we wouldn't keep. The buffer's bytes always equal the key
-/// bytes, so a hit is byte-identical to what the miss path would have built.
-fn info_buffer(command: &mut Command<'_>, words: &[u64]) -> Result<Handle, ServerError> {
-    let size = core::mem::size_of_val(words);
-    let cache_mode = command.stream().capturing.cache_mode();
-    command.stream().info_cache.mode(cache_mode);
-
-    if !command.stream().info_cache.should_cache(size) {
-        return Ok(command.create_with_data(bytemuck::cast_slice(words))?);
-    }
-    // Look up by the borrowed words — a hit clones nothing. On a miss we build
-    // the buffer and clone the words into the cache as the key.
-    if let Some(handle) = command.stream().info_cache.get(words) {
-        return Ok(handle);
-    }
-    let handle = command.create_with_data(bytemuck::cast_slice(words))?;
-    command
-        .stream()
-        .info_cache
-        .insert(words.to_vec(), handle.clone());
-    Ok(handle)
-}
+use std::collections::HashSet;
+use std::{ffi::c_void, sync::Arc};
 
 #[derive(Debug)]
 pub struct CudaServer {
     ctx: CudaContext,
     device_id: DeviceId,
+    /// The devices whose memory kernels here can address: peer access is
+    /// enabled once per pair, the first time a kernel binds that device's
+    /// memory.
+    peers: HashSet<DeviceId>,
     streams: MultiStream<CudaStreamBackend>,
     utilities: Arc<ServerUtilities>,
     /// The groups this device has joined — see [`Collectives`].
-    collectives: Collectives<Cuda>,
+    collectives: Collectives<Cuda, crate::compute::events::Cuda>,
     /// Captured graphs owned by this server, keyed by the [`GraphId`] handed to
     /// the client. `end_capture` inserts, `replay` looks up, `graph_destroy`
     /// removes (dropping the [`CudaGraph`] destroys its executable and unpins the
     /// buffers it retained). Referencing graphs by id keeps the raw
     /// `CUgraphExec` inside the server, never boxed across the actor boundary.
     graphs: Captures,
-    /// Allocation modes set on streams that did not exist yet, applied when the stream is
-    /// created rather than creating it only to hold the mode.
-    pending_allocation_modes: HashMap<StreamId, MemoryAllocationMode>,
 }
 
 // SAFETY: `CudaServer` is only accessed from one thread at a time via the `DeviceHandle`,
@@ -139,22 +108,35 @@ impl Server for CudaServer {
         Box::pin(command.read_async(descriptors))
     }
 
+    fn import_host_memory(
+        &mut self,
+        host: HostRange,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        Ok(self
+            .command_no_inputs(stream_id)?
+            .import_host_memory(&host)?)
+    }
+
     fn initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        // Taken before the handle moves into the pool, for a failure to land on: a binding,
+        // which no `can_mut` counts, rather than a clone of the handle.
+        let binding = memory.to_binding();
         let result = match self.command_no_inputs(stream_id) {
             Ok(mut command) => command
-                .initialize_memory(memory.clone(), size)
+                .initialize_memory(memory, size)
                 .map_err(ServerError::from),
             Err(error) => Err(error),
         };
         // No stream to allocate on, or no memory to allocate: the buffer carries the
         // error instead.
         if let Err(error) = &result {
-            self.streams.fail_unallocated(&memory, error.clone());
+            self.streams.fail_unallocated(&binding, error.clone());
         }
         result
     }
@@ -205,11 +187,30 @@ impl Server for CudaServer {
         // that touches a buffer: resolving resources, building tensor maps,
         // uploading metadata or reading a dynamic cube count would materialize
         // memory the run exists to leave unmapped.
+        // A planning run's launch builds what the launch path allocates — its
+        // metadata buffer, the staging that uploads it — and stops before the
+        // dispatch, so the recorded run allocates none of it.
+        if launch_mode == LaunchMode::Resolve {
+            // A failure here is the recorded run's to report: it repeats this
+            // launch and needs what failed to build.
+            let _ = self.launch_checked(
+                id.kernel,
+                &loaded,
+                (1, 1, 1),
+                bindings,
+                stream_id,
+                launch_mode,
+            );
+            return;
+        }
         if launch_mode.discards_launch() {
             return;
         }
         let kernel_id = id.kernel;
         let io = loaded.io.as_deref();
+        // What the launch does with memory of other devices, settled with
+        // their owners however the launch ends.
+        let peers = PeerLaunch::new(&bindings, io);
 
         // The count resolves before the scope opens, because entering the
         // scope replaces whatever claim the outputs carry — and a count that
@@ -224,6 +225,7 @@ impl Server for CudaServer {
                 // count buffer travels to everything downstream of it.
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io).cloned());
+                peers.failed(&err);
                 failed_writing(self, stream_id, written, err);
                 return;
             }
@@ -242,14 +244,31 @@ impl Server for CudaServer {
         // the launch instead, and the scope settles that too.
         let mut written = self.write_set();
         written.extend(bindings.buffers_written(io).cloned());
-        ExecuteScope::launching(
+        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
+        else {
+            return;
+        };
+        // A peer input that carries a failure stops the launch as a failed
+        // input of this device would: nothing runs on its stale bytes.
+        if let Some(error) = peers.input_failure() {
+            peers.failed(&error);
+            failed_writing(self, stream_id, written, error);
+            return;
+        }
+        let outcome = ExecuteScope::launching(
             self,
             kernel_id.clone(),
             stream_id,
             bindings.buffers_read(io),
             written,
         )
-        .execute(|server| server.launch_checked(kernel_id, &loaded, count, bindings, stream_id));
+        .execute(|server| {
+            server.launch_checked(kernel_id, &loaded, count, bindings, stream_id, launch_mode)
+        });
+        match outcome {
+            ScopedOutcome::Executed(()) => peers.enqueued(),
+            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
+        }
     }
 
     fn check(
@@ -269,7 +288,7 @@ impl Server for CudaServer {
         // left unwritten, and a read of one of them is what surfaces it.
         let mut command = self.command_no_inputs(stream_id)?;
         command.flush_drops();
-        command.stream().memory_management_gpu.storage().flush();
+        command.flush_storage();
 
         Ok(())
     }
@@ -277,6 +296,21 @@ impl Server for CudaServer {
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).prepare(stream_id)
+    }
+
+    fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).prepare_retry(stream_id)
+    }
+
+    fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).end_run(stream_id)
+    }
+
+    fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -433,23 +467,16 @@ impl Server for CudaServer {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
-        match self.streams.try_stream_mut(&stream_id) {
-            Some(stream) => stream.device_memory().mode(mode),
-            None => {
-                self.pending_allocation_modes.insert(stream_id, mode);
-            }
+        // A failed stream creation is reported by the next command on it.
+        if let Ok(mut command) = self.command_no_inputs(stream_id) {
+            command.allocation_mode(mode);
         }
     }
 }
 
 impl ServerCommunication for CudaServer {
     fn comm_init(&mut self, device_ids: Vec<DeviceId>) -> Result<(), ServerError> {
-        // A group already joined is joined once, so the membership is
-        // announced once too.
-        if let Some(id) = self.collectives.join(device_ids)? {
-            self.connect(&id)?;
-        }
-        Ok(())
+        CollectiveServer::comm_init(self, device_ids)
     }
 
     fn all_reduce(
@@ -461,28 +488,7 @@ impl ServerCommunication for CudaServer {
         device_ids: Vec<DeviceId>,
         wait: ComputeWait,
     ) -> Result<(), ServerError> {
-        let size = src.size_in_used();
-        let checked = CollectiveBuffer::Destination
-            .expect_size(&dst, size)
-            .and_then(|()| Cuda::elements(reduction.dtype, size));
-        let group = CommunicationId::from(device_ids);
-        self.settle_collective(
-            &group,
-            [src],
-            dst,
-            checked,
-            |server, [src], dst, elements| {
-                server.run_collective(
-                    stream_id,
-                    &group,
-                    [src, dst],
-                    wait,
-                    |comm, [src, dst], stream| {
-                        Cuda::all_reduce(comm, src, dst, elements, reduction.op, stream)
-                    },
-                )
-            },
-        )
+        CollectiveServer::all_reduce(self, src, dst, reduction, stream_id, device_ids, wait)
     }
 
     fn all_gather(
@@ -492,26 +498,7 @@ impl ServerCommunication for CudaServer {
         stream_id: StreamId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
-        let size = src.size_in_used();
-        let checked = CollectiveBuffer::Destination
-            .expect_size(&dst, size * device_ids.len() as u64)
-            .and_then(|()| Cuda::elements(BYTES, size));
-        let group = CommunicationId::from(device_ids);
-        self.settle_collective(
-            &group,
-            [src],
-            dst,
-            checked,
-            |server, [src], dst, elements| {
-                server.run_collective(
-                    stream_id,
-                    &group,
-                    [src, dst],
-                    ComputeWait::Now,
-                    |comm, [src, dst], stream| Cuda::all_gather(comm, src, dst, elements, stream),
-                )
-            },
-        )
+        CollectiveServer::all_gather(self, src, dst, stream_id, device_ids)
     }
 
     fn reduce_scatter(
@@ -522,28 +509,7 @@ impl ServerCommunication for CudaServer {
         stream_id: StreamId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
-        let size = dst.size_in_used();
-        let checked = CollectiveBuffer::Source
-            .expect_size(&src, size * device_ids.len() as u64)
-            .and_then(|()| Cuda::elements(reduction.dtype, size));
-        let group = CommunicationId::from(device_ids);
-        self.settle_collective(
-            &group,
-            [src],
-            dst,
-            checked,
-            |server, [src], dst, elements| {
-                server.run_collective(
-                    stream_id,
-                    &group,
-                    [src, dst],
-                    ComputeWait::Now,
-                    |comm, [src, dst], stream| {
-                        Cuda::reduce_scatter(comm, src, dst, elements, reduction.op, stream)
-                    },
-                )
-            },
-        )
+        CollectiveServer::reduce_scatter(self, src, dst, reduction, stream_id, device_ids)
     }
 
     fn broadcast(
@@ -554,52 +520,7 @@ impl ServerCommunication for CudaServer {
         root: DeviceId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
-        let size = dst.size_in_used();
-        let root_rank = self.collectives.rank(root, &device_ids);
-        let group = CommunicationId::from(device_ids);
-        match (src, self.device_id == root) {
-            (Some(src), true) => {
-                let checked = CollectiveBuffer::Source
-                    .expect_size(&src, size)
-                    .and(root_rank);
-                self.settle_collective(&group, [src], dst, checked, |server, [src], dst, root| {
-                    server.run_collective(
-                        stream_id,
-                        &group,
-                        [src, dst],
-                        ComputeWait::Now,
-                        |comm, [src, dst], stream| {
-                            let elements = Cuda::elements(BYTES, size)?;
-                            Cuda::broadcast(comm, Some(src), dst, elements, root, stream)
-                        },
-                    )
-                })
-            }
-            (None, false) => {
-                self.settle_collective(&group, [], dst, root_rank, |server, [], dst, root| {
-                    server.run_collective(
-                        stream_id,
-                        &group,
-                        [dst],
-                        ComputeWait::Now,
-                        |comm, [dst], stream| {
-                            let elements = Cuda::elements(BYTES, size)?;
-                            Cuda::broadcast(comm, None, dst, elements, root, stream)
-                        },
-                    )
-                })
-            }
-            // Only the root sends, so a source anywhere else, or none there, has nothing to send.
-            _ => {
-                let refused = Err::<Infallible, _>(ServerError::Generic {
-                    reason: format!(
-                        "a broadcast from {root:?} takes a source on the root and nowhere else"
-                    ),
-                    backtrace: BackTrace::capture(),
-                });
-                self.settle_collective(&group, [], dst, refused, |_, [], _, never| match never {})
-            }
-        }
+        CollectiveServer::broadcast(self, src, dst, stream_id, root, device_ids)
     }
 
     fn all_to_all(
@@ -609,118 +530,174 @@ impl ServerCommunication for CudaServer {
         stream_id: StreamId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
-        let ranks = device_ids.len();
-        let size = src.size_in_used();
-        let checked = CollectiveBuffer::Destination
-            .expect_size(&dst, size)
-            .and_then(|()| match size.is_multiple_of(ranks as u64) {
-                true => Cuda::elements(BYTES, size / ranks as u64),
-                false => Err(ServerError::Generic {
-                    reason: format!(
-                        "an all_to_all over {ranks} ranks splits {size} bytes unevenly"
-                    ),
-                    backtrace: BackTrace::capture(),
-                }),
-            });
-        let group = CommunicationId::from(device_ids);
-        self.settle_collective(&group, [src], dst, checked, |server, [src], dst, chunk| {
-            server.run_collective(
-                stream_id,
-                &group,
-                [src, dst],
-                ComputeWait::Now,
-                |comm, [src, dst], stream| {
-                    // Its sends would read chunks its receives are overwriting.
-                    if src.ptr < dst.ptr + dst.size && dst.ptr < src.ptr + src.size {
-                        return Err(ServerError::Generic {
-                            reason: "an all_to_all's source and destination overlap".into(),
-                            backtrace: BackTrace::capture(),
-                        });
-                    }
-                    Cuda::all_to_all(comm, src, dst, chunk, ranks, stream)
-                },
-            )
-        })
+        CollectiveServer::all_to_all(self, src, dst, stream_id, device_ids)
     }
 
     fn sync_collective(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
-        let stream = command.stream().sys;
-        drop(command);
-
-        // The collectives ran on their own stream; this is where the compute
-        // stream waits for them.
-        Fence::new(self.comm_stream()).wait_async(stream)?;
-        Ok(())
+        CollectiveServer::sync_collective(self, stream_id)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(desc)))]
+    fn time_next_communication(&mut self, timing: CommunicationTiming) {
+        CollectiveServer::time_next_communication(self, timing)
+    }
+
     fn send(
         &mut self,
         desc: CopyDescriptor,
         stream_id: StreamId,
         device_id_dst: DeviceId,
+        report: SendReport,
     ) -> Result<(), ServerError> {
-        // Joined before anything that can fail: on a pair's first transfer the
-        // peer's thread waits in its own join until this one arrives.
-        let comm = *self.collectives.transfers_with(device_id_dst)?;
-        let peer = self
-            .collectives
-            .peer_rank(&pair(self.device_id, device_id_dst))?;
-        let transfers = self.transfer_stream();
-
-        // The send reads the source, so it is worth no more than the work
-        // that wrote it; see `FailureStore::ensure_written`. Skipping this
-        // hands the peer stale bytes on a handle that carries no claim over
-        // there — the failure would be laundered across the device boundary.
-        self.streams.ensure_written([&desc.handle].into_iter())?;
-
-        let binding = desc.handle.clone();
-
-        // A command on the source server retrieves the resource from the right
-        // memory pool, and aligns the current stream with the one the binding
-        // was allocated on.
-        let mut command = self.command(stream_id, [&desc.handle].into_iter())?;
-        let resource = command.resource(binding)?;
-        let stream = command.stream().sys;
-
-        // Wait for the data to be ready on the compute stream.
-        Fence::new(stream).wait_async(transfers)?;
-        let bytes = Cuda::elements(BYTES, resource.size)?;
-        Cuda::send(&comm, &resource, bytes, peer, transfers)?;
-        // This stream's pool may reuse the source from here, and dropping the command releases one
-        // borrowed from another stream once this stream gets here: both wait for the send.
-        Fence::new(transfers).wait_async(stream)?;
-        drop(command);
-        Ok(())
+        CollectiveServer::send(self, desc, stream_id, device_id_dst, report)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace"))]
     fn recv(
         &mut self,
         handle: Handle,
         stream_id: StreamId,
         device_id_src: DeviceId,
+        outcome: SendOutcome,
     ) -> Result<(), ServerError> {
-        // Staged before the handle is consumed below.
-        let destination = handle.clone().binding();
+        CollectiveServer::recv(self, handle, stream_id, device_id_src, outcome)
+    }
 
-        // Every failure from here leaves the destination holding whatever it
-        // held, so a read of it has to fail on that rather than take those
-        // bytes for a result.
-        let received = self.recv_checked(handle, stream_id, device_id_src);
-        match received {
-            Ok(()) => {
-                // The data is on its way, so an earlier failure that left the
-                // destination stale has nothing left to say about it.
-                self.mark_written(&destination);
-                Ok(())
-            }
-            Err(error) => {
-                self.taint_returned(error.clone(), &destination);
-                Err(error)
-            }
+    fn peer_access(&mut self, peer: DeviceId) -> PeerAccess {
+        use cudarc::driver::sys::CUdevice_P2PAttribute as Attribute;
+        let (Ok(own), Ok(other)) = (cuda_device(self.device_id), cuda_device(peer)) else {
+            return PeerAccess::None;
+        };
+        let attribute = |attribute| {
+            let mut value = 0;
+            // SAFETY: `value` is a valid stack variable the driver writes through.
+            let status = unsafe {
+                cudarc::driver::sys::cuDeviceGetP2PAttribute(&mut value, attribute, own, other)
+            };
+            status.result().is_ok() && value != 0
+        };
+        if !attribute(Attribute::CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED) {
+            PeerAccess::None
+        } else if attribute(Attribute::CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED) {
+            PeerAccess::MemoryAndAtomics
+        } else {
+            PeerAccess::Memory
         }
+    }
+
+    fn peer_address(&mut self, binding: BufferBinding) -> Result<u64, ServerError> {
+        // The same claim check a read makes: a peer reads these bytes with
+        // nothing ordering it behind a failed write here.
+        let stream = binding.stream;
+        Ok(self.get_resource(binding, stream)?.resource().ptr)
+    }
+
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => failed_writing(self, stream, written, error),
+            None => self.streams.written(written.iter()),
+        }
+    }
+}
+
+/// The driver's handle on the device `device_id` names.
+fn cuda_device(device_id: DeviceId) -> Result<cudarc::driver::sys::CUdevice, ServerError> {
+    let index = CudaDevice::from_id(device_id).index as i32;
+    cudarc::driver::result::device::get(index).map_err(|err| ServerError::Generic {
+        reason: format!("cuDeviceGet({index}) failed: {err}"),
+        backtrace: BackTrace::capture(),
+    })
+}
+
+impl CudaServer {
+    /// Let kernels on this device address the memory of `peer`, once.
+    ///
+    /// Unified addressing maps every allocation of the peer, present and
+    /// future, into this context, so the address the peer resolved is the one
+    /// a kernel here dereferences.
+    fn enable_peer(&mut self, peer: DeviceId) -> Result<(), ServerError> {
+        if self.peers.contains(&peer) {
+            return Ok(());
+        }
+        let device = cuda_device(peer)?;
+        // Access is granted to the current context, so this device's is made
+        // current first rather than trusting whatever the thread last set.
+        self.ctx
+            .unsafe_set_current()
+            .map_err(|err| ServerError::Generic {
+                reason: format!(
+                    "making the context of {:?} current failed: {err}",
+                    self.device_id
+                ),
+                backtrace: BackTrace::capture(),
+            })?;
+        // SAFETY: the peer's primary context is retained for the call and
+        // released after: its own server holds it for as long as it runs, and
+        // the access lives as long as both contexts do.
+        let status = unsafe {
+            let peer_ctx = cudarc::driver::result::primary_ctx::retain(device).map_err(|err| {
+                ServerError::Generic {
+                    reason: format!("retaining the context of {peer:?} failed: {err}"),
+                    backtrace: BackTrace::capture(),
+                }
+            })?;
+            let status = cudarc::driver::sys::cuCtxEnablePeerAccess(peer_ctx, 0);
+            // Releasing what was retained above cannot fail on a live device.
+            let _ = cudarc::driver::result::primary_ctx::release(device);
+            status
+        };
+        if status != cudarc::driver::sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            status.result().map_err(|err| ServerError::Generic {
+                reason: format!("cuCtxEnablePeerAccess to {peer:?} failed: {err}"),
+                backtrace: BackTrace::capture(),
+            })?;
+        }
+        self.peers.insert(peer);
+        Ok(())
+    }
+}
+
+impl CollectiveServer for CudaServer {
+    type Driver = Cuda;
+    type Events = crate::compute::events::Cuda;
+
+    fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    fn collectives(&mut self) -> &mut Collectives<Cuda, crate::compute::events::Cuda> {
+        &mut self.collectives
+    }
+
+    fn profiler(&mut self) -> &mut crate::compute::events::EventProfiler {
+        // Its first mark creates events and a stream, which belong to the current context.
+        self.unsafe_set_current();
+        &mut self.ctx.profiler
+    }
+
+    fn streams(&mut self) -> &mut MultiStream<CudaStreamBackend> {
+        &mut self.streams
+    }
+
+    fn command<'a>(
+        &mut self,
+        stream_id: StreamId,
+        handles: impl Iterator<Item = &'a BufferBinding>,
+    ) -> Result<Command<'_>, ServerError> {
+        CudaServer::command(self, stream_id, handles)
+    }
+
+    fn comm_stream(&self) -> CUstream {
+        self.ctx.comm_stream
+    }
+
+    fn transfer_stream(&self) -> CUstream {
+        self.ctx.transfer_stream
+    }
+
+    fn connect_element(&self) -> &GpuResource {
+        &self.ctx.connect_element
     }
 }
 
@@ -748,13 +725,12 @@ impl CudaServer {
         ctx: CudaContext,
         mem_props: MemoryDeviceProperties,
         mem_config: MemoryConfiguration,
-        mem_alignment: usize,
         device_id: DeviceId,
         utilities: ServerUtilities,
         captures: DeviceCaptures,
     ) -> Self {
         let config = CubeClRuntimeConfig::get();
-        let max_streams = config.streaming.max_streams;
+        let max_stream_count = config.streaming.max_stream_count;
         let stream_priority = config.streaming.priority;
 
         ctx.unsafe_set_current().unwrap();
@@ -762,49 +738,22 @@ impl CudaServer {
         Self {
             ctx,
             device_id,
+            peers: HashSet::new(),
             streams: MultiStream::new(
                 utilities.logger.clone(),
                 CudaStreamBackend::new(
                     mem_props,
                     mem_config,
-                    mem_alignment,
                     utilities.logger.clone(),
                     stream_priority,
-                    config.memory.cuda.allocator,
                     captures,
                 ),
-                max_streams,
+                max_stream_count,
             ),
             utilities: Arc::new(utilities),
             collectives: Collectives::new(device_id),
             graphs: Captures::default(),
-            pending_allocation_modes: HashMap::new(),
         }
-    }
-
-    /// The stream collectives run on.
-    fn comm_stream(&self) -> CUstream {
-        self.ctx.comm_stream
-    }
-
-    fn transfer_stream(&self) -> CUstream {
-        self.ctx.transfer_stream
-    }
-
-    /// Runs one single-element `all_reduce` over the group `id`, so NCCL connects its peers now:
-    /// it connects them on a communicator's first operation, which waits on the host for every
-    /// peer. A single element connects the algorithm it picks, the ring on a single node.
-    fn connect(&self, id: &CommunicationId) -> Result<(), ServerError> {
-        let element = &self.ctx.connect_element;
-        let elements = Cuda::elements(ElemType::Float(FloatKind::F32), element.size)?;
-        Cuda::all_reduce(
-            self.collectives.get(id)?,
-            element,
-            element,
-            elements,
-            ReduceOperation::Sum,
-            self.comm_stream(),
-        )
     }
 
     fn command_no_inputs(&mut self, stream_id: StreamId) -> Result<Command<'_>, ServerError> {
@@ -823,10 +772,7 @@ impl CudaServer {
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<Command<'_>, ServerError> {
         self.unsafe_set_current();
-        let mut streams = self.streams.resolve(stream_id, handles)?;
-        if let Some(mode) = self.pending_allocation_modes.remove(&stream_id) {
-            streams.current().device_memory().mode(mode);
-        }
+        let streams = self.streams.resolve(stream_id, handles)?;
         Ok(Command::new(&mut self.ctx, streams, self.utilities.service))
     }
 
@@ -865,130 +811,13 @@ impl CudaServer {
             // shares them, an autotune sweep above all.
             let mut written = self.write_set();
             written.extend(bindings.buffers_written(None).cloned());
-            failed_writing(self, stream_id, written, ServerError::Launch(err));
+            let err = ServerError::Launch(err);
+            PeerLaunch::new(bindings, None).failed(&err);
+            failed_writing(self, stream_id, written, err);
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
         None
-    }
-
-    /// Runs `collective` over `group`, which reads `reads` and writes `dst`, under the
-    /// tainted-buffer rules: a broken group, a tainted read, a failed `checked` or any later
-    /// refusal leaves `dst` carrying the failure, the only report a fire-and-forget submit keeps,
-    /// and breaks the group.
-    fn settle_collective<const N: usize, Plan>(
-        &mut self,
-        group: &CommunicationId,
-        reads: [BufferBinding; N],
-        dst: BufferBinding,
-        checked: Result<Plan, ServerError>,
-        collective: impl FnOnce(
-            &mut Self,
-            [BufferBinding; N],
-            BufferBinding,
-            Plan,
-        ) -> Result<(), ServerError>,
-    ) -> Result<(), ServerError> {
-        let destination = dst.clone();
-        let ran = self
-            .collectives
-            .ensure_intact(group)
-            .and_then(|()| self.streams.ensure_written(reads.iter()))
-            .and(checked)
-            .and_then(|plan| collective(self, reads, dst, plan));
-        match ran {
-            Ok(()) => {
-                // The result is on its way, so an earlier failure that left the
-                // destination stale has nothing left to say about it.
-                self.mark_written(&destination);
-                Ok(())
-            }
-            Err(error) => {
-                self.collectives.mark_broken(group, error.clone());
-                self.taint_returned(error.clone(), &destination);
-                Err(error)
-            }
-        }
-    }
-
-    /// Runs `collective` on the collective stream over `bindings`, once the compute stream has
-    /// written them, keeping them borrowed until the compute stream waits as `wait` says.
-    ///
-    /// # Errors
-    ///
-    /// A group never joined, a binding that names no live allocation, a fence the driver
-    /// refuses, and whatever `collective` returns.
-    fn run_collective<const N: usize>(
-        &mut self,
-        stream_id: StreamId,
-        group: &CommunicationId,
-        bindings: [BufferBinding; N],
-        wait: ComputeWait,
-        collective: impl FnOnce(
-            &<Cuda as CollectiveDriver>::Communicator,
-            [&GpuResource; N],
-            CUstream,
-        ) -> Result<(), ServerError>,
-    ) -> Result<(), ServerError> {
-        let comm = *self.collectives.get(group)?;
-        let comm_stream = self.comm_stream();
-
-        let mut command = self.command(stream_id, bindings.iter())?;
-        let mut resources = Vec::with_capacity(N);
-        for binding in bindings {
-            resources.push(command.resource(binding)?);
-        }
-        let stream = command.stream().sys;
-
-        Fence::new(stream).wait_async(comm_stream)?;
-        collective(&comm, core::array::from_fn(|i| &resources[i]), comm_stream)?;
-        if let ComputeWait::Now = wait {
-            Fence::new(comm_stream).wait_async(stream)?;
-        }
-        // Dropping the command releases bindings borrowed from other streams at this point of
-        // the compute stream, which only waits for the collective under `ComputeWait::Now`.
-        drop(command);
-        Ok(())
-    }
-
-    /// The receive itself, so every way it can fail settles the destination
-    /// through one path in [`recv`](ServerCommunication::recv).
-    ///
-    /// # Errors
-    ///
-    /// A reservation the device cannot back, a group never joined, a peer
-    /// outside it, an element type NCCL has no name for, and NCCL's refusal
-    /// to enqueue.
-    fn recv_checked(
-        &mut self,
-        handle: Handle,
-        stream_id: StreamId,
-        device_id_src: DeviceId,
-    ) -> Result<(), ServerError> {
-        // Joined before anything that can fail or relocate: on a pair's first
-        // transfer the peer's thread waits in its own join until this one arrives.
-        let comm = *self.collectives.transfers_with(device_id_src)?;
-        let peer = self
-            .collectives
-            .peer_rank(&pair(self.device_id, device_id_src))?;
-
-        // A command on the destination server reserves the memory the incoming
-        // data lands in.
-        let mut command_dst = self.command_no_inputs(stream_id)?;
-        let memory = command_dst.reserve(handle.size())?;
-        command_dst.bind(memory, handle.memory.clone())?;
-        let resource_dst = command_dst.resource(handle.binding())?;
-        let stream = command_dst.stream().sys;
-        drop(command_dst);
-
-        // Compute work queued before the reservation may still use its memory, and compute work
-        // queued after it reads what arrives.
-        let transfers = self.transfer_stream();
-        Fence::new(stream).wait_async(transfers)?;
-        let bytes = Cuda::elements(BYTES, resource_dst.size)?;
-        Cuda::recv(&comm, &resource_dst, bytes, peer, transfers)?;
-        Fence::new(transfers).wait_async(stream)?;
-        Ok(())
     }
 
     /// The stream a profiling window records its events into.
@@ -1031,18 +860,6 @@ impl CudaServer {
     /// no-op with no profile open.
     fn profile_failure(&mut self, error: &ServerError) {
         self.ctx.profiler.failure(error);
-    }
-
-    /// Taint what a failure the caller is already being handed left as it was,
-    /// so a read of it still fails on some other stream. Nothing is queued:
-    /// the caller holds the only report owed.
-    fn taint_returned(&mut self, error: ServerError, written: &BufferBinding) {
-        self.streams.taint(error, [written].into_iter());
-    }
-
-    /// Release the failure on `written`: work that writes it is on its way.
-    fn mark_written(&mut self, written: &BufferBinding) {
-        self.streams.written([written].into_iter());
     }
 
     /// The grid dimensions this launch runs with, host-read from the count
@@ -1093,14 +910,28 @@ impl CudaServer {
         count: (u32, u32, u32),
         bindings: KernelArguments,
         stream_id: StreamId,
+        launch_mode: LaunchMode,
     ) -> Result<(), ServerError> {
-        let address_type = kernel_id.address_type;
+        // Arguments refused while they were registered never run: the scope
+        // leaves the outputs carrying why.
+        bindings.check_arguments()?;
+        let address_type = kernel_id.address_type();
         let grid_constants = self
             .ctx
             .compilation_options()
             .cpp
             .supports_features
             .grid_constants;
+        for peer in bindings.peers() {
+            self.enable_peer(peer.binding().service.device)?;
+        }
+        // The kernel argument a peer buffer is passed through: the driver
+        // copies the arguments when the launch is enqueued, so these only have
+        // to outlive the call.
+        let peer_addresses: Vec<u64> = bindings.peers().map(PeerBinding::address).collect();
+        let mut peer_slots = peer_addresses.iter();
+        let mut peers = Vec::with_capacity(peer_addresses.len());
+
         let mut command = self.command(stream_id, bindings.buffers())?;
 
         let (info_const, info_binding) = if grid_constants {
@@ -1112,14 +943,14 @@ impl CudaServer {
                 // buffer on this path; scalars and static metadata ride in the
                 // kernel's parameter block via `info_const` below.
                 let dyn_meta = &info.data[info.dynamic_metadata_offset..];
-                handle = Some(info_buffer(&mut command, dyn_meta)?);
+                handle = Some(command.info_resource(dyn_meta.to_vec())?);
             }
 
             (Some(info.data.as_ptr() as *mut c_void), handle)
         } else {
             let mut handle = Option::None;
             if !bindings.info.data.is_empty() {
-                handle = Some(info_buffer(&mut command, &bindings.info.data)?);
+                handle = Some(command.info_resource(bindings.info.data.clone())?);
             }
             (None, handle)
         };
@@ -1147,15 +978,24 @@ impl CudaServer {
                     resources.push(&*tensor_map as *const _ as *mut c_void);
                     tensor_maps.push(tensor_map);
                 }
+                KernelResource::Peer(peer) => {
+                    let slot = peer_slots.next().expect("one slot per peer binding");
+                    resources.push(std::ptr::from_ref(slot) as *mut c_void);
+                    peers.push(peer);
+                }
             }
         }
 
-        if let Some(binding) = info_binding {
-            resources.push(command.resource(binding.binding())?.binding);
+        if let Some(info) = info_binding {
+            resources.push(info.binding);
         }
         resources.extend(info_const);
+        if launch_mode == LaunchMode::Resolve {
+            return Ok(());
+        }
 
         command.kernel(&kernel_id, kernel, count, &mut resources)?;
+        command.hold_peers(peers);
 
         Ok(())
     }
@@ -1573,16 +1413,6 @@ fn check_tma_im2col(
     )?;
 
     Ok(())
-}
-
-/// The two devices of a peer-to-peer transfer, sorted.
-///
-/// Sorted because a rank is a position: `send` and `recv` are the two sides of
-/// one transfer and have to agree on which device is which.
-fn pair(this: DeviceId, peer: DeviceId) -> Vec<DeviceId> {
-    let mut devices = vec![this, peer];
-    devices.sort();
-    devices
 }
 
 impl ServerStorage for CudaServer {

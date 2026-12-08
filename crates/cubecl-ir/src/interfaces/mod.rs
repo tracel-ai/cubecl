@@ -1,9 +1,9 @@
 use core::fmt::{self, Debug};
 
 use crate::{
-    CanMaterialize, ConstantValue, ElemType,
+    ConstantValue, ElemType,
     dialect::synchronization::SyncScope,
-    interfaces::memory_slot::MemoryValue,
+    interfaces::{memory_slot::MemoryValue, side_effects::MemoryEffectsOp},
     prelude::*,
     types::{AtomicType, PointerType, VectorType, scalar::*},
 };
@@ -16,11 +16,13 @@ use pliron::{
     builtin::{attr_interfaces::TypedAttrInterface, ops::ConstantOp, types::IntegerType},
     context::Context,
     derive::{op_interface, type_interface},
-    op::OpId,
+    op::{Op, OpId},
     printable::{self, Printable},
+    result::Result,
     r#type::{TypeHandle, type_cast},
     utils::apint::APInt,
     value::Use,
+    verify_err,
 };
 
 pub mod aliasing;
@@ -100,8 +102,6 @@ pub trait MaterializableOp {
     ) -> Ptr<Operation>;
 }
 
-CanMaterialize!(ConstantOp);
-
 #[op_interface]
 pub trait Synchronizes {
     verify_op_succ!();
@@ -152,11 +152,11 @@ macro_rules! aligned {
 }
 
 #[type_interface]
-pub trait SizedType: AlignedType {
+pub trait MaybeSizedType: AlignedType {
     verify_ty_succ!();
-    fn size(&self, ctx: &Context) -> usize;
-    fn size_bits(&self, ctx: &Context) -> usize {
-        self.size(ctx) * 8
+    fn size(&self, ctx: &Context) -> Option<usize>;
+    fn size_bits(&self, ctx: &Context) -> Option<usize> {
+        Some(self.size(ctx)? * 8)
     }
 }
 
@@ -164,10 +164,10 @@ pub trait SizedType: AlignedType {
 macro_rules! sized {
     ($ty: ty, $size: expr) => {
         #[::pliron::derive::type_interface_impl]
-        impl $crate::interfaces::SizedType for $ty {
+        impl $crate::interfaces::MaybeSizedType for $ty {
             #[allow(unused_variables)]
-            fn size(&self, ctx: &::pliron::context::Context) -> usize {
-                $size
+            fn size(&self, ctx: &::pliron::context::Context) -> Option<usize> {
+                Some($size)
             }
         }
     };
@@ -255,9 +255,15 @@ pub trait HasElementType {
     fn element_type(&self, ctx: &Context) -> Option<TypeHandle>;
 }
 
+/// An op that an identity can replace with one of its operands, such as `x * 1` with `x`.
 #[op_interface]
 pub trait SimplifyInterface {
     verify_op_succ!();
+    /// The operand the op is equal to, given the constant each operand holds in every lane.
+    ///
+    /// The value returned must be one of the op's own operands. A vector operand's constant is
+    /// the scalar its lanes hold, so a vector op only folds to a value of its own type when the
+    /// result is an operand, never a value built from the constant.
     fn check_fold(&self, ctx: &Context, operand_attrs: &[Option<AttrObj>]) -> Option<Value>;
 }
 
@@ -326,6 +332,48 @@ impl Debug for Expression {
             .field("mem_value", &self.mem_value)
             .finish()
     }
+}
+
+/// The op is deterministic given the operands, attributes, and memory state.
+/// This applies to most ops, but not things like plane ops that have hidden runtime state.
+#[op_interface]
+pub trait Deterministic: MemoryEffectsOp {
+    verify_op_succ!();
+}
+
+/// Constant-like ops, i.e. `address_of` or constants, that do not have a runtime cost and carry no
+/// SSA values so should be freshly materialized instead of merged.
+#[op_interface]
+pub trait ConstantLike: MaterializableOp + OneResultInterface {
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let loc = op.loc(ctx);
+        let op = op.get_operation();
+        if op.deref(ctx).get_num_operands() > 0 {
+            return verify_err!(loc, "Constant-like ops can't have operands");
+        }
+        if op.deref(ctx).num_regions() > 0 {
+            return verify_err!(loc, "Constant-like ops can't have regions");
+        }
+        if op.deref(ctx).get_num_successors() > 0 {
+            return verify_err!(loc, "Constant-like ops can't have successors");
+        }
+        Ok(())
+    }
+}
+
+#[op_interface_impl]
+impl ConstantLike for ConstantOp {}
+
+/// Ops that are so trivial it's better to recompute than insert a block arg/region result.
+/// They are excluded from the single-leader rule in PRE. Should be used for things like pointer
+/// offsets, this mirrors LLVM's specific exclusion of GEP in its PRE implementation.
+/// It ends up being more expensive to merge the offset pointers than to simply recompute them.
+#[op_interface]
+pub trait TrivialOp: MaterializableOp {
+    verify_op_succ!();
 }
 
 #[op_interface]
@@ -405,16 +453,22 @@ macro_rules! match_ty {
 }
 
 pub trait TypedExt: Typed {
+    fn try_size(&self, ctx: &Context) -> Option<usize> {
+        let ty = self.get_type(ctx).deref(ctx);
+        let sized = type_cast::<dyn MaybeSizedType>(&*ty)?;
+        sized.size(ctx)
+    }
+
     fn size(&self, ctx: &Context) -> usize {
         let ty = self.get_type(ctx).deref(ctx);
-        let sized = try_cast_ty!(ty, ctx, dyn SizedType);
-        sized.size(ctx)
+        let sized = try_cast_ty!(ty, ctx, dyn MaybeSizedType);
+        sized.size(ctx).unwrap()
     }
 
     fn size_bits(&self, ctx: &Context) -> usize {
         let ty = self.get_type(ctx).deref(ctx);
-        let sized = try_cast_ty!(ty, ctx, dyn SizedType);
-        sized.size_bits(ctx)
+        let sized = try_cast_ty!(ty, ctx, dyn MaybeSizedType);
+        sized.size_bits(ctx).unwrap()
     }
 
     fn unpacked_size_bits(&self, ctx: &Context) -> usize {
@@ -571,6 +625,7 @@ impl<T: Typed> TypedExt for T {}
 
 pub trait TypeExt {
     fn as_ptr(&self, ctx: &Context) -> PointerType;
+    fn map_ptr(&self, ctx: &Context, new_inner: TypeHandle) -> TypeHandle;
 }
 
 impl TypeExt for TypeHandle {
@@ -578,6 +633,11 @@ impl TypeExt for TypeHandle {
         *TypedHandle::from_handle(*self, ctx)
             .expect("Should be pointer")
             .deref(ctx)
+    }
+
+    fn map_ptr(&self, ctx: &Context, new_inner: TypeHandle) -> TypeHandle {
+        let this_ty = self.as_ptr(ctx);
+        PointerType::get(ctx, new_inner, this_ty.address_space).to_handle()
     }
 }
 

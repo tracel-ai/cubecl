@@ -1,14 +1,15 @@
 //! Distributing a level's work as one index: the hypercube scope taking every step of the
 //! contraction as dependent work.
 //!
-//! Distributing each axis on its own gives a cube the product of its per-axis runs, which is a box
-//! of the grid. A share of the work is not a box: it is a range of the index the axes make
-//! together, and may start in one tile and end in another; no box of a four by two grid holds three
-//! regions.
+//! Distributing each dimension on its own gives a cube the product of its per-dimension runs, which
+//! is a box of the grid. A share of the work is not a box: it is a range of the index the
+//! dimensions make together, and may start in one tile and end in another; no box of a four by two
+//! grid holds three regions.
 //!
-//! [`Walk::portion`] is that range, and the [`Portion`] it returns the walk over it. The axes of the
-//! distributed work stay `Sequential`, so the walk's counts are the whole grid and its flat index
-//! carries every coordinate; an instance's run is `base` and `steps` into it, both runtime values.
+//! [`Walk::portion`] is that range, and the [`Portion`] it returns the walk over it. The dimensions
+//! of the distributed work stay `Sequential`, so the walk's counts are the whole grid and its flat
+//! index carries every coordinate; an instance's run is `base` and `steps` into it, both runtime
+//! values.
 //!
 //! The first tests here are the assignment on a copy, with no contraction and nothing partial:
 //! they prove the runs cover the grid exactly once, and that a run starting late reads the
@@ -28,10 +29,11 @@ use cubecl_tile::kind::Boundary;
 use cubecl_tile::launch::AccumulateArg;
 use cubecl_tile::launch::AccumulateArgLaunch;
 use cubecl_tile::launch::BoundaryPolicy;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
-const ROW: Axis = Axis(0);
-const COL: Axis = Axis(1);
+const ROW: Dimension = Dimension(0);
+const COL: Dimension = Dimension(1);
 const ROWS: usize = 12;
 const COLS: usize = 10;
 /// Tile edges: a 4 by 2 grid, so 8 regions in the flat step space.
@@ -44,14 +46,14 @@ const REGIONS: usize = (ROWS / TILE_ROWS) * (COLS / TILE_COLS);
 /// branch: the runs abut, cover the grid once, and differ in length by at most one.
 #[cube(launch)]
 fn copy_run(
-    src: &TileArg<'_>,
-    dst: &TileArg<'_>,
+    src: &TileTensor<'_>,
+    dst: &mut TileTensor<'_>,
     space: Partitioning,
     #[comptime] level: Level,
     #[comptime] cubes: usize,
 ) {
     let src = src.tile(&space);
-    let dst = dst.tile(&space);
+    let dst = dst.tile_mut(&space);
     let walk = dst.over(&level);
     let total = walk.total();
     let pos = CUBE_POS_X as usize;
@@ -68,15 +70,15 @@ fn copy_run(
 /// regions rather than the same ones in another order.
 #[cube(launch)]
 fn copy_one_run(
-    src: &TileArg<'_>,
-    dst: &TileArg<'_>,
+    src: &TileTensor<'_>,
+    dst: &mut TileTensor<'_>,
     #[comptime] start: usize,
     #[comptime] steps: usize,
     space: Partitioning,
     #[comptime] level: Level,
 ) {
     let src = src.tile(&space);
-    let dst = dst.tile(&space);
+    let dst = dst.tile_mut(&space);
     let walk = dst.over(&level);
 
     // Stated at launch but taken as runtime values: a window whose bounds evaluate to constants
@@ -129,15 +131,19 @@ impl Harness {
     }
 
     /// `src` and `dst` as the launch arguments, served at the harness's element.
-    fn tile_args(&self, src: &TensorHandle, dst: &TensorHandle) -> (TileArgLaunch, TileArgLaunch) {
+    fn tile_tensors(
+        &self,
+        src: &TensorHandle,
+        dst: &TensorHandle,
+    ) -> (TileTensorLaunch, TileTensorLaunch) {
         (
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 src.clone().binding().into_tensor_arg(),
                 self.dtype,
                 1,
                 TileSpec::direct(&[ROW, COL]),
             ),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 dst.clone().binding().into_tensor_arg(),
                 self.dtype,
                 1,
@@ -154,7 +160,7 @@ fn runs_cover_the_grid(cubes: usize) {
     let h = Harness::new();
     let (src, want) = h.source();
     let dst = h.destination();
-    let (src_arg, dst_arg) = h.tile_args(&src, &dst);
+    let (src_arg, dst_arg) = h.tile_tensors(&src, &dst);
 
     copy_run::launch(
         &h.client,
@@ -187,7 +193,7 @@ fn runs_dividing_the_grid_cover_it_once() {
 
 #[test]
 fn runs_that_do_not_divide_the_grid_still_cover_it_once() {
-    // 8 regions over 3 cubes: 2, 3, 3. The case a per-axis distribute cannot express, since no
+    // 8 regions over 3 cubes: 2, 3, 3. The case a per-dimension distribute cannot express, since no
     // rectangle of a 4 by 2 grid has three regions in it.
     runs_cover_the_grid(3);
     // And one region each for five of eight, which leaves three cubes with an empty run.
@@ -199,7 +205,7 @@ fn a_run_starting_late_copies_the_regions_it_was_given() {
     let h = Harness::new();
     let (src, want) = h.source();
     let dst = h.destination();
-    let (src_arg, dst_arg) = h.tile_args(&src, &dst);
+    let (src_arg, dst_arg) = h.tile_tensors(&src, &dst);
 
     // Regions 3 and 4 of the row-major walk: the second half of row band 1, and the first half of
     // row band 2. A rectangle cannot name that pair either.
@@ -237,17 +243,18 @@ fn a_run_starting_late_copies_the_regions_it_was_given() {
 
 // -- The contraction ---------------------------------------------------------
 //
-// The assignment above, over a matmul. `K` is not cut at cube scope and no axis is: the line runs
-// over the output's tiles and each tile's `K` blocks together, and a cube takes a run of it. A run
-// spans whole tiles inside, partial ones at each end; cubes then share cells, which the sink sums.
+// The assignment above, over a matmul. `K` is not cut at cube scope and no dimension is: the line
+// runs over the output's tiles and each tile's `K` blocks together, and a cube takes a run of it. A
+// run spans whole tiles inside, partial ones at each end; cubes then share cells, which the sink
+// sums.
 
-const MM: Axis = Axis(2);
-const NN: Axis = Axis(3);
-const KK: Axis = Axis(4);
-const BB: Axis = Axis(5);
+const MM: Dimension = Dimension(2);
+const NN: Dimension = Dimension(3);
+const KK: Dimension = Dimension(4);
+const BB: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const REGISTER_BLOCK: RegisterBlock = RegisterBlock::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// One step of the contraction into `acc`'s cell at `region`.
 #[cube]
@@ -264,9 +271,9 @@ fn contract(acc: &Tile, a: &Tile, b: &Tile, region: &Region) {
 /// itself walked (a unit's run of `K`), or none where the step is the contraction's own.
 #[cube(launch)]
 fn stream_matmul<E: Numeric>(
-    a: &TileArg<'_>,
-    b: &TileArg<'_>,
-    out: &AccumulateArg<'_, E>,
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    out: &mut AccumulateArg<'_, E>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -275,24 +282,22 @@ fn stream_matmul<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = out.tile(&space);
-    let portion = space.over(&outer).portion(comptime!(inner.clone()));
+    let c = out.tile_mut(&space);
+    let portion = space.over(&outer).portion(inner.clone());
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, steps) = portion.steps(i);
+        let (from, steps) = portion.nth_steps(i);
         let c_region = c.at(&region);
         let a_region = a.at(&region);
         let b_region = b.at(&region);
-        let acc = c_region.accumulator::<E>(
+        let acc = c_region.register_accumulator::<E>(
             &a_region,
             &b_region,
-            comptime!(Instruction::Registers {
-                config: REGISTER_BLOCK
-            }),
-            Semiring::SUM_PROD,
+            comptime!(SOFTWARE_MATMUL),
+            Semiring::SumProd,
         );
         for cell in region.over(&inner).range(from, steps) {
-            match comptime!(leaf.clone()) {
+            match leaf.clone() {
                 Some(leaf) => {
                     for step in cell.over(&leaf) {
                         contract(&acc, &a_region, &b_region, &step);
@@ -310,9 +315,9 @@ fn stream_matmul<E: Numeric>(
 /// what any walk does.
 #[cube(launch)]
 fn stream_matmul_staged_rhs<E: Numeric>(
-    a: &TileArg<'_>,
-    b: &TileArg<'_>,
-    out: &AccumulateArg<'_, E>,
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    out: &mut AccumulateArg<'_, E>,
     space: Partitioning,
     #[comptime] outer: Level,
     #[comptime] inner: Level,
@@ -320,32 +325,71 @@ fn stream_matmul_staged_rhs<E: Numeric>(
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let c = out.tile(&space);
-    let portion = space.over(&outer).portion(comptime!(inner.clone()));
+    let c = out.tile_mut(&space);
+    let portion = space.over(&outer).portion(inner.clone());
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, steps) = portion.steps(i);
+        let (from, steps) = portion.nth_steps(i);
         let c_region = c.at(&region);
         let a_region = a.at(&region);
         let b_region = b.at(&region);
-        let acc = c_region.accumulator::<E>(
+        let acc = c_region.register_accumulator::<E>(
             &a_region,
             &b_region,
-            comptime!(Instruction::Registers {
-                config: REGISTER_BLOCK
-            }),
-            Semiring::SUM_PROD,
+            comptime!(SOFTWARE_MATMUL),
+            Semiring::SumProd,
         );
         let cells = region.over(&inner).range(from, steps);
-        let mut stages =
-            Stages::smem_single(&cells, &b_region, StageStorage::Strided, 1usize, None);
-        stages.pipelined(cells, |slot, cell| {
+        let mut stages = Stages::smem_single(
+            &cells,
+            &b_region,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(cells, |slot, cell| {
             let mut acc_cell = acc.at(cell);
             let a_cell = a_region.at(cell);
             slot.consume(|b_s| {
                 acc_cell.mma(&a_cell, b_s);
             });
         });
+        acc.drained_into(&c_region);
+    }
+}
+
+/// [`stream_matmul`] over the first `prefix` steps of every tile's contraction alone, the runs
+/// sharing that prefix ([`Walk::portion_of`]): the steps past it are no run's.
+#[cube(launch)]
+fn stream_matmul_prefix<E: Numeric>(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    out: &mut AccumulateArg<'_, E>,
+    space: Partitioning,
+    prefix: usize,
+    #[comptime] outer: Level,
+    #[comptime] inner: Level,
+    #[define(E)] _dtype: ElemType,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = out.tile_mut(&space);
+    let portion = space.over(&outer).portion_of(prefix);
+    for i in 0..portion.touched() {
+        let region = portion.region(i);
+        let (from, steps) = portion.nth_steps(i);
+        let c_region = c.at(&region);
+        let a_region = a.at(&region);
+        let b_region = b.at(&region);
+        let acc = c_region.register_accumulator::<E>(
+            &a_region,
+            &b_region,
+            comptime!(SOFTWARE_MATMUL),
+            Semiring::SumProd,
+        );
+        for cell in region.over(&inner).range(from, steps) {
+            contract(&acc, &a_region, &b_region, &cell);
+        }
         acc.drained_into(&c_region);
     }
 }
@@ -402,13 +446,13 @@ fn run_shared_index(m: usize, n: usize, k: usize, runs: usize, rhs: RhsStage) ->
             &client,
             launcher.cube_count(),
             launcher.cube_dim(),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 a_handle.clone().binding().into_tensor_arg(),
                 dtype,
                 1,
                 TileSpec::direct(&[MM, KK]),
             ),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 b_handle.clone().binding().into_tensor_arg(),
                 dtype,
                 1,
@@ -429,13 +473,13 @@ fn run_shared_index(m: usize, n: usize, k: usize, runs: usize, rhs: RhsStage) ->
             &client,
             launcher.cube_count(),
             launcher.cube_dim(),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 a_handle.clone().binding().into_tensor_arg(),
                 dtype,
                 1,
                 TileSpec::direct(&[MM, KK]),
             ),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 b_handle.clone().binding().into_tensor_arg(),
                 dtype,
                 1,
@@ -456,14 +500,85 @@ fn run_shared_index(m: usize, n: usize, k: usize, runs: usize, rhs: RhsStage) ->
     HostData::from_tensor_handle(&client, out, HostDataType::F32)
 }
 
+/// `a · b` over the first `prefix` blocks of `K` alone, shared between `runs` cubes, added
+/// atomically into a zeroed output.
+fn run_shared_prefix(m: usize, n: usize, k: usize, runs: usize, prefix: usize) -> HostData {
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+
+    let a: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 - 3.0).collect();
+    let b: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 - 2.0).collect();
+    let (a_handle, _) = TestInput::builder(client.clone(), shape![m, k])
+        .dtype(dtype)
+        .custom(a)
+        .generate_with_f32_host_data();
+    let (b_handle, _) = TestInput::builder(client.clone(), shape![k, n])
+        .dtype(dtype)
+        .custom(b)
+        .generate_with_f32_host_data();
+    let out = TestInput::builder(client.clone(), shape![m, n])
+        .dtype(dtype)
+        .zeros()
+        .generate_without_host_data();
+
+    // The cubes take whole output tiles and share the line of them, each tile `k / BLOCK_K` steps.
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(MM, m), (NN, n), (KK, k)]),
+            Levels::leaf(&[(MM, TILE_M), (NN, TILE_N), (KK, BLOCK_K)])
+                .walk(&[(MM, 1), (NN, 1), (KK, k / BLOCK_K)])
+                .cubes(&[MM, NN])
+                .shared_by(runs)
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    stream_matmul_prefix::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        TileTensorLaunch::new(
+            a_handle.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(&[MM, KK]),
+        ),
+        TileTensorLaunch::new(
+            b_handle.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(&[KK, NN]),
+        ),
+        AccumulateArgLaunch::new(
+            out.clone().binding().into_tensor_arg(),
+            1,
+            TileSpec::direct(&[MM, NN]),
+        ),
+        launcher.partitioning_arg(),
+        prefix,
+        launcher.partitioning().level(0),
+        launcher.partitioning().level(1),
+        dtype,
+    );
+
+    HostData::from_tensor_handle(&client, out, HostDataType::F32)
+}
+
 /// The same contraction on the host, from the same seeds.
 fn reference(m: usize, n: usize, k: usize) -> Vec<f32> {
+    reference_over(m, n, k, k)
+}
+
+/// [`reference`] summed over the first `contracted` of `K` alone.
+fn reference_over(m: usize, n: usize, k: usize, contracted: usize) -> Vec<f32> {
     let a = |i: usize, p: usize| ((i * k + p) % 7) as f32 - 3.0;
     let b = |p: usize, j: usize| ((p * n + j) % 5) as f32 - 2.0;
     let mut out = vec![0.0; m * n];
     for i in 0..m {
         for j in 0..n {
-            out[i * n + j] = (0..k).map(|p| a(i, p) * b(p, j)).sum();
+            out[i * n + j] = (0..contracted).map(|p| a(i, p) * b(p, j)).sum();
         }
     }
     out
@@ -499,7 +614,7 @@ fn a_stream_of_one_run_is_the_whole_contraction() {
 }
 
 /// Runs that end on a tile boundary: the same work a split of `K` would do, reached by distributing
-/// a line rather than by cutting an axis.
+/// a line rather than by cutting a dimension.
 #[test]
 fn runs_that_end_on_a_tile_do_the_split_a_cut_would() {
     if !adds_atomically() {
@@ -523,6 +638,35 @@ fn runs_that_straddle_a_tile_boundary_still_sum_to_the_whole() {
     shared_index_agrees_with_the_whole(7);
     // More runs than the line has steps, so some cubes get nothing at all.
     shared_index_agrees_with_the_whole(24);
+}
+
+/// Runs sharing a prefix of every tile's steps, which the launch states: the steps past it are no
+/// run's, so the runs split the prefix evenly and every tile sums its prefix alone, whether a run
+/// starts and ends inside a tile or holds several, and where some runs hold nothing.
+#[test]
+fn runs_share_the_prefix_of_every_tile_the_launch_states() {
+    if !adds_atomically() {
+        return;
+    }
+    // 4 tiles of 6 K blocks, of which the first 4, then 1, are shared.
+    let (m, n, k) = (8usize, 8usize, 24usize);
+    for prefix in [4usize, 1] {
+        let want = reference_over(m, n, k, prefix * BLOCK_K);
+        for runs in [1usize, 3, 5, 24] {
+            let got = run_shared_prefix(m, n, k, runs, prefix);
+            for i in 0..m {
+                for j in 0..n {
+                    let have = got.get_f32(&[i, j]);
+                    let want = want[i * n + j];
+                    assert!(
+                        (have - want).abs() < 1e-3,
+                        "{runs} runs over a prefix of {prefix}: at ({i}, {j}): got {have}, want \
+                         {want}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The drain adds atomically, so a device without a float atomic add cannot run any of this.
@@ -616,13 +760,13 @@ fn cubes_take_shares_while_the_units_cut_k_between_them() {
             &client,
             launcher.cube_count(),
             launcher.cube_dim(),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 a_handle.clone().binding().into_tensor_arg(),
                 dtype,
                 1,
                 TileSpec::direct(&[MM, KK]),
             ),
-            TileArgLaunch::new(
+            TileTensorLaunch::new(
                 b_handle.clone().binding().into_tensor_arg(),
                 dtype,
                 1,
@@ -655,46 +799,46 @@ fn cubes_take_shares_while_the_units_cut_k_between_them() {
     }
 }
 
-// -- Merged by the last arrival ---------------------------------------------------------------------
+// -- Merged by the last arrival
+// ---------------------------------------------------------------------
 //
-// The same line, with no float atomic and no cube waiting on another: a cube holding a tile whole drains
-// it into the output, and of the cubes holding parts of one, each parks its part in a slot and the
-// last to count itself in adds them in the order of their runs and casts the total into the output.
+// The same line, with no float atomic and no cube waiting on another: a cube holding a tile whole
+// drains it into the output, and of the cubes holding parts of one, each parks its part in a slot
+// and the last to count itself in adds them in the order of their runs and casts the total into the
+// output.
 
 /// The streamed contraction merged by [`LastArrival`](cubecl_tile::launch::LastArrival): each cube
 /// contracts its part of every tile its run touches into a register accumulator opened on its slot,
 /// then hands it on, cast to the output's element `O`.
 #[cube(launch)]
 fn merged_stream_matmul(
-    a: &TileArg<'_>,
-    b: &TileArg<'_>,
-    slots: &TileArg<'_>,
-    out: &TileArg<'_>,
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    slots: &mut TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     arrivals: &[Atomic<u32>],
     space: Partitioning,
     #[comptime] steps: Level,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
-    let mut out = out.tile(&space);
-    let portion = space.walk().portion(comptime!(steps.clone()));
+    let out = out.tile_mut(&space);
+    let portion = space.walk().portion(steps.clone());
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, count) = portion.steps(i);
+        let (from, count) = portion.nth_steps(i);
         let merge = slots.last_arrival::<Const<1>>(&space, &portion, i, arrivals);
         let (a_region, b_region) = (a.at(&region), b.at(&region));
-        let acc = merge.tile().accumulator::<f32>(
+        let acc = merge.tile().register_accumulator::<f32>(
             &a_region,
             &b_region,
-            comptime!(Instruction::Registers {
-                config: REGISTER_BLOCK
-            }),
-            Semiring::SUM_PROD,
+            comptime!(SOFTWARE_MATMUL),
+            Semiring::SumProd,
         );
         for cell in region.over(&steps).range(from, count) {
             contract(&acc, &a_region, &b_region, &cell);
         }
-        merge.hand_on(&acc, &mut out);
+        merge.hand_on::<Tile>(&acc, &out);
     }
 }
 
@@ -777,15 +921,17 @@ fn run_merged_stream<O: Float + CubeElement>(
         .generate_without_host_data();
     let counters = launcher.partitioning().arrival_counters();
     let arrivals = client.create_from_slice(u32::as_bytes(&vec![0u32; counters]));
-    // Checked on every axis: a tile past the output's edge reads zero there and writes nothing.
-    let spec =
-        |axes: &[Axis]| TileSpec::direct(axes).boundary(BoundaryPolicy::Every(Boundary::Zero));
-    let arg = |handle: &TensorHandle, axes: &[Axis]| {
-        TileArgLaunch::new(
+    // Checked on every dimension: a tile past the output's edge reads zero there and writes
+    // nothing.
+    let spec = |dimensions: &[Dimension]| {
+        TileSpec::direct(dimensions).boundary(BoundaryPolicy::Every(Boundary::Zero))
+    };
+    let arg = |handle: &TensorHandle, dimensions: &[Dimension]| {
+        TileTensorLaunch::new(
             handle.clone().binding().into_tensor_arg(),
             handle.dtype,
             1,
-            spec(axes),
+            spec(dimensions),
         )
     };
     let mut outputs = Vec::with_capacity(launches);

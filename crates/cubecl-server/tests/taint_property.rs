@@ -247,15 +247,12 @@ impl Harness {
                 Ok(reserved) => reserved,
                 Err(err) => panic!("the harness never outgrows its pools: {err}"),
             };
-        stream
-            .memory
-            .bind(
-                reserved,
-                handle.memory.clone(),
-                0,
-                device.failures.graph_mut(),
-            )
-            .unwrap();
+        stream.memory.bind(
+            reserved,
+            handle.memory.clone(),
+            0,
+            device.failures.graph_mut(),
+        );
 
         self.buffers.push(Buffer {
             binding: handle.clone().binding(),
@@ -311,6 +308,7 @@ impl Harness {
         });
 
         for (index, range) in writes {
+            #[allow(clippy::needless_range_loop)]
             for byte in range.start as usize..range.end as usize {
                 self.buffers[index].stale[byte] = fail;
             }
@@ -329,6 +327,7 @@ impl Harness {
         let _id = binding.stream;
         let _ = ExecuteScope::over(&mut self.device, StreamId::current(), vec![binding])
             .execute(|_| Ok::<(), ServerError>(()));
+        #[allow(clippy::needless_range_loop)]
         for byte in range.start as usize..range.end as usize {
             self.buffers[index].stale[byte] = false;
         }
@@ -611,7 +610,7 @@ fn a_skip_returns_the_pooled_write_set() {
     .execute(|_| -> Result<(), ServerError> {
         unreachable!("a skipped scope must not run its body")
     });
-    assert!(matches!(outcome, ScopedOutcome::Skipped));
+    assert!(matches!(outcome, ScopedOutcome::Skipped(_)));
 
     let returned = FailureStore::write_set(&mut harness.device);
     assert_eq!(
@@ -650,7 +649,7 @@ fn a_skipped_scope_claims_the_failure_its_input_carried_and_mints_none() {
     .execute(|_| -> Result<(), ServerError> {
         unreachable!("a skipped scope must not run its body")
     });
-    assert!(matches!(outcome, ScopedOutcome::Skipped));
+    assert!(matches!(outcome, ScopedOutcome::Skipped(_)));
 
     // No second failure was minted: the output names the original one.
     assert_eq!(
@@ -788,7 +787,7 @@ fn a_skipped_scope_dooms_the_recording_window() {
     .execute(|_| -> Result<(), ServerError> {
         unreachable!("a skipped scope must not run its body")
     });
-    assert!(matches!(outcome, ScopedOutcome::Skipped));
+    assert!(matches!(outcome, ScopedOutcome::Skipped(_)));
 
     harness.device.capture.end(StreamId::current()).unwrap();
     assert!(

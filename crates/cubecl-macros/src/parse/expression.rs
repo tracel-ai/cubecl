@@ -29,10 +29,41 @@ pub(crate) const PRIMITIVES: &[&str] = &[
 ];
 
 impl Expression {
+    /// Parses the whole condition of an `if` or the whole value of a `match`.
+    pub fn from_branch_selector(expr: Expr, context: &mut Context) -> syn::Result<Self> {
+        let is_comptime = matches!(&expr, Expr::Macro(mac) if mac.mac.path.is_ident("comptime"));
+        let outer = core::mem::replace(&mut context.in_branch_selector, is_comptime);
+        let result = Self::from_expr(expr, context);
+        context.in_branch_selector = outer;
+        result
+    }
+
+    /// Parses the whole condition of an `if` or the whole value of a `match`.
+    pub fn from_branch_selector_value(expr: Expr, context: &mut Context) -> syn::Result<Self> {
+        let is_comptime = matches!(&expr, Expr::Macro(mac) if mac.mac.path.is_ident("comptime"));
+        let outer = core::mem::replace(&mut context.in_branch_selector, is_comptime);
+        let result = Self::from_expr_value(expr, context);
+        context.in_branch_selector = outer;
+        result
+    }
+
+    /// Expression that gets passed by value in the place context, note this includes references.
+    /// It only ensures a place like `x.field` is actually materialized as a value.
+    pub fn from_expr_value(expr: Expr, context: &mut Context) -> syn::Result<Self> {
+        let inner = Expression::from_expr(expr, context)?;
+        if inner.is_place() && !inner.is_const() {
+            Ok(Expression::ReadPlace {
+                inner: Box::new(inner),
+            })
+        } else {
+            Ok(inner)
+        }
+    }
+
     pub fn from_expr(expr: Expr, context: &mut Context) -> syn::Result<Self> {
         let result = match expr.clone() {
             Expr::Assign(assign) => {
-                let right = Self::from_expr(*assign.right, context)?;
+                let right = Self::from_expr_value(*assign.right, context)?;
                 let left = Self::from_expr_lhs(*assign.left, context)?;
                 Expression::Assignment {
                     left: Box::new(left),
@@ -43,12 +74,20 @@ impl Expression {
                 let span = binary.span();
                 let operator = parse_binop(&binary.op)?;
 
-                let right = Self::from_expr(*binary.right, context)?;
+                let short_circuits = matches!(binary.op, syn::BinOp::And(_) | syn::BinOp::Or(_));
+                let outer =
+                    core::mem::replace(&mut context.in_short_circuit_operand, short_circuits);
+                let right = Self::from_expr_value(*binary.right, context);
+                // A comptime left operand picks the branch on the host with or without the
+                // wrapper.
+                context.in_short_circuit_operand = false;
                 let left = if operator.is_assign() {
-                    Self::from_expr_lhs(*binary.left, context)?
+                    Self::from_expr_lhs(*binary.left, context)
                 } else {
-                    Self::from_expr(*binary.left, context)?
+                    Self::from_expr_value(*binary.left, context)
                 };
+                context.in_short_circuit_operand = outer;
+                let (right, left) = (right?, left?);
 
                 // `is_const()` doesn't guarantee `as_const()` succeeds (e.g. a compiler
                 // intrinsic), so fall back to runtime instead of unwrapping a `None`.
@@ -94,9 +133,31 @@ impl Expression {
                     }
                 }
             }
-            Expr::Unary(unary) => {
+            Expr::Unary(
+                unary @ ExprUnary {
+                    op: UnOp::Deref(..),
+                    ..
+                },
+            ) => {
                 let span = unary.span();
                 let input = Self::from_expr(*unary.expr, context)?;
+                let folded = input.is_const().then(|| input.as_const(context)).flatten();
+                if let Some(input) = folded {
+                    let op = unary.op;
+                    Expression::Verbatim {
+                        tokens: quote![(#op #input)],
+                    }
+                } else {
+                    Expression::Unary {
+                        input: Box::new(input),
+                        operator: parse_unop(&unary.op)?,
+                        span,
+                    }
+                }
+            }
+            Expr::Unary(unary) => {
+                let span = unary.span();
+                let input = Self::from_expr_value(*unary.expr, context)?;
                 let folded = input.is_const().then(|| input.as_const(context)).flatten();
                 if let Some(input) = folded {
                     let op = unary.op;
@@ -125,7 +186,7 @@ impl Expression {
                 let args = call
                     .args
                     .into_iter()
-                    .map(|arg| Expression::from_expr(arg, context))
+                    .map(|arg| Expression::from_expr_value(arg, context))
                     .collect::<Result<Vec<_>, _>>()?;
                 match *func {
                     Expression::Path { path, .. } if is_intrinsic(&path) => {
@@ -147,12 +208,17 @@ impl Expression {
                 let args = method
                     .args
                     .iter()
-                    .map(|arg| Expression::from_expr(arg.clone(), context))
+                    .map(|arg| Expression::from_expr_value(arg.clone(), context))
                     .collect::<Result<Vec<_>, _>>()?;
                 // Hack to at least somewhat support mutable methods
                 let ends_in_mut = method.method.to_string().ends_with("_mut");
-                let receiver =
-                    Expression::from_expr_receiver(*method.receiver.clone(), ends_in_mut, context)?;
+                let ends_in_ref = method.method.to_string().ends_with("_ref");
+                let receiver = Expression::from_expr_receiver(
+                    *method.receiver.clone(),
+                    ends_in_ref,
+                    ends_in_mut,
+                    context,
+                )?;
 
                 if receiver.is_const()
                     && args.iter().all(|arg| arg.is_const())
@@ -184,7 +250,7 @@ impl Expression {
                         _ => unreachable!(),
                     }
                 }
-                let from = Expression::from_expr(from_expr, context)?;
+                let from = Expression::from_expr_value(from_expr, context)?;
                 if let Some(as_const) = from.as_const(context) {
                     let ty = cast.ty;
                     Expression::Verbatim {
@@ -208,7 +274,7 @@ impl Expression {
                 context.has_early_return = true;
                 let span = ret.span();
                 let value = match ret.expr {
-                    Some(value) => Some(Box::new(Expression::from_expr(*value, context)?)),
+                    Some(value) => Some(Box::new(Expression::from_expr_value(*value, context)?)),
                     None => None,
                 };
                 Expression::Return {
@@ -226,12 +292,12 @@ impl Expression {
                 let span = range.span();
                 let start = range
                     .start
-                    .map(|start| Expression::from_expr(*start, context))
+                    .map(|start| Expression::from_expr_value(*start, context))
                     .transpose()?
                     .map(Box::new);
                 let end = range
                     .end
-                    .map(|end| Expression::from_expr(*end, context))
+                    .map(|end| Expression::from_expr_value(*end, context))
                     .transpose()?
                     .map(Box::new);
                 Expression::Range {
@@ -255,7 +321,7 @@ impl Expression {
                 let elements = array
                     .elems
                     .into_iter()
-                    .map(|elem| Expression::from_expr(elem, context))
+                    .map(|elem| Expression::from_expr_value(elem, context))
                     .collect::<Result<_, _>>()?;
                 Expression::Array { elements, span }
             }
@@ -263,37 +329,15 @@ impl Expression {
                 let elements = tuple
                     .elems
                     .into_iter()
-                    .map(|elem| Expression::from_expr(elem, context))
+                    .map(|elem| Expression::from_expr_value(elem, context))
                     .collect::<Result<_, _>>()?;
                 Expression::Tuple { elements }
             }
-            Expr::Index(expr_index) => {
-                let span = expr_index.span();
-                let index = parse_index_expr(expr_index, context, false)?;
-                if matches!(index, Expression::Verbatim { .. }) {
-                    index
-                } else {
-                    Expression::Unary {
-                        input: Box::new(index),
-                        operator: Operator::Deref,
-                        span,
-                    }
-                }
-            }
-            Expr::Repeat(repeat) => {
-                let span = repeat.span();
-                let len = Expression::from_expr(*repeat.len, context)?;
-                if !len.is_const() {
-                    Err(syn::Error::new(
-                        span,
-                        "Array initializer length must be known at compile time",
-                    ))?
-                }
-                Expression::ArrayInit {
-                    init: Box::new(Expression::from_expr(*repeat.expr, context)?),
-                    len: Box::new(len),
-                }
-            }
+            Expr::Index(expr_index) => parse_index_expr(expr_index, context, false, false)?,
+            Expr::Repeat(repeat) => Expression::ArrayInit {
+                init: Box::new(Expression::from_expr_value(*repeat.expr, context)?),
+                len: repeat.len,
+            },
             Expr::Let(expr) => {
                 let span = expr.span();
                 let elem = Expression::from_expr(*expr.expr.clone(), context)?;
@@ -309,14 +353,17 @@ impl Expression {
                 }
             }
             Expr::Match(mat) => {
-                let expr = Expression::from_expr(*mat.expr.clone(), context)?;
+                let expr = Expression::from_branch_selector(*mat.expr.clone(), context)?;
                 if expr.is_const() {
                     let mut arms = Vec::new();
 
                     for arm in mat.arms.iter() {
                         arms.push(MatchArm {
                             pat: arm.pat.clone(),
-                            expr: Box::new(Self::from_expr(arm.body.as_ref().clone(), context)?),
+                            expr: Box::new(Self::from_expr_value(
+                                arm.body.as_ref().clone(),
+                                context,
+                            )?),
                         });
                     }
 
@@ -335,7 +382,7 @@ impl Expression {
                                 let (expr, _) = context.in_scope(|context| {
                                     add_variables_from_pat(&arm.pat, context);
                                     context.in_closure_scope(scope, |context| {
-                                        Self::from_expr(arm.body.as_ref().clone(), context)
+                                        Self::from_expr_value(arm.body.as_ref().clone(), context)
                                     })
                                 })?;
                                 arms.push(MatchArm {
@@ -399,7 +446,7 @@ impl Expression {
                     .into_iter()
                     .map(|field| {
                         let member = field.member;
-                        let value = Expression::from_expr(field.expr, context)?;
+                        let value = Expression::from_expr_value(field.expr, context)?;
                         syn::Result::Ok((member, value))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -425,7 +472,7 @@ impl Expression {
                         add_variables_from_pat(arg, ctx);
                     }
                     ctx.in_closure_scope(ClosureScope::Closure, |ctx| {
-                        Expression::from_expr(*expr.body, ctx)
+                        Expression::from_expr_value(*expr.body, ctx)
                     })
                 })?;
                 let has_early_return = context.has_early_return;
@@ -474,11 +521,19 @@ impl Expression {
             // Skip deref and always use mutable index
             Expr::Index(ExprIndex { expr, index, .. }) => {
                 let index = Self::from_expr(*index, context)?;
-                let expr = Self::from_expr(*expr, context)?;
+                let expr = Self::from_expr_lhs(*expr, context)?;
                 Ok(Expression::IndexMut {
                     expr: Box::new(expr),
                     index: Box::new(index),
                     span,
+                })
+            }
+            // A field of a place is a place: `buf[i].x = v` writes the field in the buffer
+            Expr::Field(field) => {
+                let base = Self::from_expr_lhs(*field.base, context)?;
+                Ok(Expression::FieldAccess {
+                    base: Box::new(base),
+                    field: field.member,
                 })
             }
             other => Self::from_expr(other, context),
@@ -488,7 +543,7 @@ impl Expression {
     pub fn from_expr_reference(expr: ExprReference, context: &mut Context) -> syn::Result<Self> {
         let is_mutable = expr.mutability.is_some();
         let expression = match *expr.expr {
-            Expr::Index(expr_index) => parse_index_expr(expr_index, context, is_mutable)?,
+            Expr::Index(expr_index) => parse_index_expr(expr_index, context, true, is_mutable)?,
             Expr::Unary(ExprUnary {
                 op: UnOp::Deref(_),
                 expr,
@@ -507,7 +562,12 @@ impl Expression {
                 }
             }
             other => {
-                let inner = Expression::from_expr(other, context)?;
+                let inner = match other {
+                    // A field of an indexed element is a place in the container: `&mut buf[i].x`
+                    // refers to the field in the buffer, not to a copy of it.
+                    Expr::Field(_) => Self::from_expr_place(other, true, is_mutable, context)?,
+                    other => Expression::from_expr(other, context)?,
+                };
                 match is_mutable {
                     true => Expression::MutReference {
                         inner: Box::new(inner),
@@ -521,15 +581,36 @@ impl Expression {
         Ok(expression)
     }
 
+    /// A place: an indexed element is not read, so a field of it is the field's place in the
+    /// container. Anything else is parsed as a value.
+    fn from_expr_place(
+        expr: Expr,
+        is_ref: bool,
+        is_mut: bool,
+        context: &mut Context,
+    ) -> syn::Result<Self> {
+        match expr {
+            Expr::Index(expr_index) => parse_index_expr(expr_index, context, is_ref, is_mut),
+            Expr::Field(field) => Ok(Expression::FieldAccess {
+                base: Box::new(Self::from_expr_place(*field.base, is_ref, is_mut, context)?),
+                field: field.member,
+            }),
+            other => Self::from_expr(other, context),
+        }
+    }
+
     pub fn from_expr_receiver(
         expr: Expr,
+        ends_in_ref: bool,
         ends_in_mut: bool,
         context: &mut Context,
     ) -> syn::Result<Self> {
         match expr {
             // Assuming immutable is not ideal, but unsure we can fix this. For now just make atomics work.
             // Rust does a lot of magic around indexing that we can't really replicate
-            Expr::Index(expr_index) => parse_index_expr(expr_index, context, ends_in_mut),
+            Expr::Index(expr_index) => {
+                parse_index_expr(expr_index, context, ends_in_ref || ends_in_mut, ends_in_mut)
+            }
             other => Self::from_expr(other, context),
         }
     }
@@ -538,11 +619,12 @@ impl Expression {
 fn parse_index_expr(
     expr_index: ExprIndex,
     context: &mut Context,
+    is_ref: bool,
     is_mut: bool,
 ) -> syn::Result<Expression> {
     let span = expr_index.span();
-    let expr = Expression::from_expr_receiver(*expr_index.expr.clone(), is_mut, context)?;
-    let index = Expression::from_expr(*expr_index.index.clone(), context)?;
+    let expr = Expression::from_expr(*expr_index.expr.clone(), context)?;
+    let index = Expression::from_expr_value(*expr_index.index.clone(), context)?;
     let expression = if expr.is_const() && index.is_const() {
         Expression::Verbatim {
             tokens: expr_index.to_token_stream(),
@@ -552,8 +634,14 @@ fn parse_index_expr(
             Expression::Array { elements, span } => generate_strided_index(&expr, elements, span)?,
             index => index,
         };
-        if is_mut {
+        if is_ref && is_mut {
             Expression::IndexMut {
+                expr: Box::new(expr),
+                index: Box::new(index),
+                span,
+            }
+        } else if is_ref {
+            Expression::IndexRef {
                 expr: Box::new(expr),
                 index: Box::new(index),
                 span,

@@ -1,4 +1,4 @@
-use cubecl_ir::{ConstantValue, ElemType};
+use cubecl_ir::ConstantValue;
 use pliron::{
     builtin::types::{IntegerType, Signedness},
     r#type::TypeHandle,
@@ -8,7 +8,7 @@ use crate::frontend::{CubeType, Numeric};
 use crate::ir::{IntKind, Scope};
 use crate::prelude::*;
 
-use super::{__expand_new, CubePrimitive, IntoMut, IntoRuntime, NativeAssign, NativeExpand};
+use super::{__expand_new, CubePrimitive, IntoRuntime, NativeAssign, NativeExpand, PlaceExpand};
 
 /// Signed or unsigned integer. Used as input in int kernels
 pub trait Int:
@@ -69,16 +69,23 @@ macro_rules! impl_int {
             type Size = Const<1>;
             type WithScalar<S: Scalar> = S;
 
-            fn __expand_as_type(scope: &Scope) -> TypeHandle {
-                let width = IntKind::$kind.size_bits() as u32;
-                IntegerType::get(scope.ctx(), width, Signedness::Signed).into()
-            }
-
             fn from_const_value(value: ConstantValue) -> Self {
                 let ConstantValue::Int(value) = value else {
                     unreachable!()
                 };
                 value as $type
+            }
+        }
+        impl HostShareable for $type {
+            fn __expand_runtime_place(_: &Scope, field_ptr: ExpandValue) -> NativeExpand<Self> {
+                field_ptr.into()
+            }
+        }
+
+        impl ConstantTyped for $type {
+            fn __expand_as_type(scope: &Scope) -> TypeHandle {
+                let width = IntKind::$kind.size_bits() as u32;
+                IntegerType::get(scope.ctx(), width, Signedness::Signed).into()
             }
         }
 
@@ -96,8 +103,11 @@ macro_rules! impl_int {
             }
         }
 
-        impl IntoMut for $type {
-            fn into_mut(self, _scope: &Scope) -> Self {
+        impl PlaceExpand for $type {
+            fn create_mut_place(self, _scope: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _scope: &Scope) -> Self {
                 self
             }
         }

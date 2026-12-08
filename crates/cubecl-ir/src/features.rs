@@ -3,12 +3,14 @@ use crate::{
     types::{LdMatrixForm, MatrixShape, StMatrixForm},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
+use cubecl_common::quant::scheme::{QuantValue, ScaleDtype};
 
 use crate::EnumSetType;
 
 pub use crate::EnumSet;
 
 /// Features supported by a runtime
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct Features {
     /// Plane features supported by this runtime.
@@ -38,9 +40,34 @@ pub struct Features {
     /// Whether vectors can be read from / stored to addresses not aligned
     /// with the `vector_size`
     pub unaligned_io: bool,
+    /// Whether the compiler addresses a binding of at most
+    /// [`NarrowBindings::MAX_BYTES`](crate::settings::NarrowBindings::MAX_BYTES) with 32-bit byte
+    /// offsets when a launch marks it in its
+    /// [`NarrowBindings`](crate::settings::NarrowBindings). Only then do launches mark bindings.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub narrow_bindings: bool,
+    /// Whether the device can import host memory, which a kernel then reads in place beside its
+    /// device buffers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub host_memory_import: bool,
+    /// Instructions the compiler lowers to a sequence of other instructions, where the device
+    /// has none of its own. The instruction still works, but a caller choosing between ways to
+    /// compute the same values can prefer one that does not reach for it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub emulated_instructions: EnumSet<EmulatedInstruction>,
+}
+
+/// An instruction a compiler may lower to a polyfill ([`Features::emulated_instructions`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
+pub enum EmulatedInstruction {
+    /// `byte_permute`: four bytes picked out of two words by a selector, which CUDA's `prmt` and
+    /// AMD's `v_perm_b32` run in one instruction, and other targets as shifts and masks.
+    BytePermute,
 }
 
 /// Type support for a device
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct Types {
     /// Valid address types
@@ -74,6 +101,7 @@ pub struct Types {
 }
 
 /// Matrix multiplication-related features
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct MatmulFeatures {
     /// The cmma feature enables cooperative matrix-multiply and accumulate operations.
@@ -89,7 +117,12 @@ pub struct MatmulFeatures {
     /// Scaled MMA allows combining matrix multiplication with unscaling quantized values into a single
     /// instruction. Scales must fit a specific layout and block size.
     pub scaled_mma: BTreeSet<ScaledMmaConfig>,
-    /// Warpgroup MMA (Hopper's `wgmma.mma_async`): four planes multiply a tile of `B`, and
+    /// Quantized MMA multiplies operands as their quantization scheme stores them, codes under
+    /// block scales, and sums each block's product into `f32` under its two scales. A device
+    /// lowers it to a block-scaled instruction where it has one, and otherwise to its plain MMA
+    /// over the codes, one block at a time.
+    pub quantized_mma: BTreeSet<QuantizedMmaConfig>,
+    /// Plane group MMA (Hopper's `wgmma.mma_async`): four planes multiply a tile of `B`, and
     /// optionally `A`, read straight from shared memory through matrix descriptors, and
     /// accumulate asynchronously in registers.
     pub wgmma: BTreeSet<WgmmaConfig>,
@@ -106,6 +139,7 @@ pub struct MatmulFeatures {
 }
 
 /// Operations allowed for this type. CMMA is defined separately.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
 pub enum TypeUsage {
     /// Conversion to/from the type. All types should support this.
@@ -119,6 +153,7 @@ pub enum TypeUsage {
 }
 
 /// Complex capability families allowed for a complex element type.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
 pub enum ComplexUsage {
     /// Arithmetic, negation, conjugation, and real/imaginary extraction.
@@ -148,6 +183,7 @@ impl TypeUsage {
 }
 
 /// Atomic operations allowed for this type.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
 pub enum AtomicUsage {
     /// Atomic loads and stores
@@ -171,6 +207,7 @@ impl AtomicUsage {
 }
 
 /// Supported plane features
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
 pub enum Plane {
     /// Basic plane-wide operations
@@ -228,7 +265,7 @@ pub struct CubeMmaConfig {
     pub units_per_block: Option<u32>,
 }
 
-/// Shape and element types of a valid warpgroup MMA configuration.
+/// Shape and element types of a valid plane group MMA configuration.
 /// `m` and `k` are fixed by the element types, and `n` may be any multiple of `n_granularity` up
 /// to `n_max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -262,7 +299,7 @@ impl WgmmaConfig {
     }
 }
 
-/// The element types of a warpgroup MMA.
+/// The element types of a plane group MMA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WgmmaElems {
@@ -298,7 +335,33 @@ pub struct ScaledMmaConfig {
     pub scales_factor: u32,
 }
 
+/// A quantized MMA a device lowers: an `m × n × k` tile of `a` codes by `b` codes, both under
+/// block scales of `scales`, one every `block_k` values of `k`, summing in `f32`.
+///
+/// The tile lies within one block: `block_k` is a multiple of `k`, so a block longer than the
+/// tile is several tiles under the same scales. A per-tensor scale above the block ones is the
+/// caller's to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct QuantizedMmaConfig {
+    /// The codes of the A matrix.
+    pub a: QuantValue,
+    /// The codes of the B matrix.
+    pub b: QuantValue,
+    /// The type both operands' block scales are stored in.
+    pub scales: ScaleDtype,
+    /// Values of `k` one scale covers.
+    pub block_k: u32,
+    /// The size of the tile on the `m` dimension.
+    pub m: u32,
+    /// The size of the tile on the `n` dimension.
+    pub n: u32,
+    /// The size of the tile on the `k` dimension.
+    pub k: u32,
+}
+
 /// Atomic features that may be supported by a ``Runtime``.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, EnumSetType)]
 pub enum Tma {
     /// Base feature set for tensor memory accelerator features. Includes tiling and im2col
@@ -313,6 +376,13 @@ impl Features {
     /// Whether converting `ty` is emulated in software ([`Types::emulated_conversion`]).
     pub fn conversion_is_emulated(&self, ty: ElemType) -> bool {
         self.types.emulated_conversion.contains(&ty)
+    }
+
+    /// Whether the compiler lowers `instruction` to a polyfill
+    /// ([`Features::emulated_instructions`]).
+    #[must_use]
+    pub fn instruction_is_emulated(&self, instruction: EmulatedInstruction) -> bool {
+        self.emulated_instructions.contains(instruction)
     }
 
     /// Whether arithmetic on `ty` is emulated through a wider type

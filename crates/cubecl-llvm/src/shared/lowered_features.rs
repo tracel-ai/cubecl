@@ -3,15 +3,16 @@
 //! A GPU runtime's properties come from its C++ backend, which gained each generation's hardware
 //! features as they shipped. The LLVM backend runs ordinary kernels: arithmetic, memory, shared
 //! memory, the plane operations, the two barriers and the matrix instructions it has register
-//! shapes for, plus Hopper's TMA and warpgroup MMA on NVPTX. Everything else is taken away here
-//! rather than left to fail at compile time, because a consumer picks its algorithm off these
-//! properties — cubek's matmul selectors ask for `mma` before they ask anything else — and an
-//! advertisement that cannot be honoured is a launch that fails rather than one that falls back.
+//! shapes for, plus the copy engine's unit copies (`cp.async`), Hopper's TMA and plane group MMA
+//! and Blackwell's block-scaled fp4 MMA on NVPTX. Everything else is taken away here rather than
+//! left to fail at compile time, because a consumer picks its algorithm off these properties —
+//! cubek's matmul selectors ask for `mma` before they ask anything else — and an advertisement that
+//! cannot be honoured is a launch that fails rather than one that falls back.
 //! The CPU runtime builds its properties from what this backend lowers, so it has nothing to
 //! narrow.
 
 #[cfg(feature = "amdgpu")]
-use cubecl_core::ir::amd::AmdWmma;
+use cubecl_core::ir::amd::AmdMatrixCore;
 use cubecl_core::ir::{ComplexKind, DeviceProperties, ElemType, FloatKind, OpaqueType};
 #[cfg(feature = "nvptx")]
 use cubecl_core::ir::{
@@ -20,6 +21,7 @@ use cubecl_core::ir::{
     types::{LdMatrixForm, StMatrixForm},
 };
 
+#[cfg(any(test, feature = "nvptx"))]
 const HALF: ElemType = ElemType::Float(FloatKind::F16);
 const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 
@@ -29,28 +31,40 @@ pub enum GpuTarget {
     /// `arch` is the part's architecture.
     #[cfg(feature = "nvptx")]
     Nvptx { arch: SmArch },
-    /// `wmma` is the part's WMMA generation, `None` on a part without one.
+    /// `matrix` is the part's matrix core, `None` on a part without one this backend lowers.
     #[cfg(feature = "amdgpu")]
-    AmdGpu { wmma: Option<AmdWmma> },
+    AmdGpu { matrix: Option<AmdMatrixCore> },
 }
 
 /// Narrows `props` to what the LLVM backend lowers for `target`: the matrix forms that target
 /// has register shapes for, and nothing that neither target lowers. It also adds what only this
 /// backend lowers, which the C++ backend that built `props` never advertised: Hopper's
-/// warpgroup MMA.
+/// plane group MMA.
 pub fn restrict_features(props: &mut DeviceProperties, target: GpuTarget) {
     props.features.matmul.wgmma.clear();
+    // The quantized MMA lowers through AMDGPU's plain one alone, so only that target offers it.
+    props.features.matmul.quantized_mma.clear();
+    // 32-bit byte offsets into narrow bindings lower on AMDGPU alone.
+    props.features.narrow_bindings = false;
     match target {
         #[cfg(feature = "nvptx")]
         GpuTarget::Nvptx { arch } => {
             keep_nvptx_matrix_forms(props);
+            keep_nvptx_scaled_forms(props);
             keep_nvptx_tma(props);
             let configs = crate::nvptx::wgmma::configs(arch);
             props.features.matmul.wgmma.extend(configs.iter().copied());
         }
         #[cfg(feature = "amdgpu")]
-        GpuTarget::AmdGpu { wmma } => {
-            keep_amdgpu_matrix_forms(props, wmma);
+        GpuTarget::AmdGpu { matrix } => {
+            advertise_amdgpu_matrix_forms(props, matrix);
+            let quantized = matrix.map(crate::amdgpu::matrix::quantized_configs);
+            props.features.matmul.quantized_mma = quantized.into_iter().flatten().collect();
+            props.features.matmul.scaled_mma = Default::default();
+            // `copy_async` lowers to NVPTX's `cp.async` alone.
+            props.features.copy_async = false;
+            // A narrow binding's loads take their base from scalar registers.
+            props.features.narrow_bindings = true;
             remove_tma(props);
         }
     }
@@ -91,14 +105,21 @@ fn is_half_or_single(ty: ElemType) -> bool {
 /// Keeps the matrix forms NVPTX has register shapes for.
 #[cfg(feature = "nvptx")]
 fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
-    // Both matrix families support f16, bf16 and TF32 operands. TF32 uses FP32 storage,
-    // rounded casts, and opaque i32 registers at the NVVM matrix call boundary; bf16 packs two
-    // `bfloat` lanes to an i32 register and accumulates in f32. Keep only the TF32 geometries
-    // NVVM implements.
+    // Both matrix families support f16, bf16 and TF32 operands, and the manual one FP8 too.
+    // TF32 uses FP32 storage, rounded casts, and opaque i32 registers at the NVVM matrix call
+    // boundary; bf16 packs two `bfloat` lanes to an i32 register and accumulates in f32; FP8
+    // packs four codes to an i32 register, as the integer bytes do. Keep only the TF32
+    // geometries NVVM implements.
     let byte = |ty: ElemType| {
         matches!(
             ty,
             ElemType::Int(IntKind::I8) | ElemType::UInt(UIntKind::U8)
+        )
+    };
+    let fp8 = |ty: ElemType| {
+        matches!(
+            ty,
+            ElemType::Float(FloatKind::E4M3) | ElemType::Float(FloatKind::E5M2)
         )
     };
 
@@ -130,53 +151,89 @@ fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
             && config.m == 16
             && config.n == 8
             && matches!(config.k, 4 | 8);
-        floats || integers || tf32
+        // The FP8 forms of `m16n8k32` into `f32`, any pairing of `e4m3` and `e5m2`, which the
+        // runtime advertises from Ada on.
+        let fp8 = fp8(config.a_type)
+            && fp8(config.b_type)
+            && config.cd_type == f32
+            && (config.m, config.n, config.k) == (16, 8, 32);
+        floats || integers || tf32 || fp8
     });
     // The manual `mma.sync` family, `ldmatrix` and `stmatrix` are advertised as lowered;
-    // `test_cmma_manual` checks them element by element.
+    // `test_cmma_manual` checks them element by element, and
+    // `test_ldmatrix_forms_place_each_byte_where_ptx_says` the 8-bit transposing `ldmatrix`
+    // (inline PTX, which NVVM has no intrinsic for).
     matmul
         .ldmatrix_forms
-        .retain(|form| *form == LdMatrixForm::M8N8B16);
+        .retain(|form| matches!(form, LdMatrixForm::M8N8B16 | LdMatrixForm::M16N16B8));
     matmul
         .stmatrix_forms
         .retain(|form| *form == StMatrixForm::M8N8B16);
 }
 
-/// Keeps the matrix forms AMDGPU lowers. The matrix lowering is RDNA's WMMA with `f16` or `bf16`
-/// operands accumulating in their own type or `f32`: CDNA's MFMA and the integer and fp8 WMMA
-/// forms have none. The plane operations work under
-/// divergence, since they read the active lanes from `exec`, so they are left as advertised.
+/// Keeps the block-scaled `mma` forms NVPTX lowers: `e2m1x2` pairs into `f32`, scaled two times
+/// along `k` by `ue8m0` (MXFP4) or four times by `ue4m3` or `ue8m0` (NVFP4). The `mxf8f6f4`
+/// forms, a scale for all of `k`, have no lowering.
+#[cfg(feature = "nvptx")]
+fn keep_nvptx_scaled_forms(props: &mut DeviceProperties) {
+    let pairs = ElemType::Float(FloatKind::E2M1x2);
+    let ue8m0 = ElemType::Float(FloatKind::UE8M0);
+    let e4m3 = ElemType::Float(FloatKind::E4M3);
+    props.features.matmul.scaled_mma.retain(|config| {
+        let operands = config.a_type == pairs
+            && config.b_type == pairs
+            && config.cd_type == ElemType::Float(FloatKind::F32);
+        let scales = match config.scales_factor {
+            2 => config.scales_type == ue8m0,
+            4 => config.scales_type == ue8m0 || config.scales_type == e4m3,
+            _ => false,
+        };
+        operands && scales
+    });
+}
+
+/// Advertises the matrix forms AMDGPU lowers, in place of the ones the C++ backend's rocWMMA
+/// table offers: RDNA's WMMA for `f16` and `bf16` operands accumulating in their own type or `f32`,
+/// 8-bit integers into `i32`, and on RDNA4 `e4m3` and `e5m2` into `f32`
+/// ([`WmmaForm::configs`](crate::amdgpu::matrix::WmmaForm::configs)), and CDNA's MFMA for `f16`
+/// and `bf16` into `f32` and signed 8-bit integers into `i32`
+/// ([`MfmaForm::configs`](crate::amdgpu::mfma::MfmaForm::configs)). The plane operations work
+/// under divergence, since they read the active lanes from `exec`, so they are left as
+/// advertised.
 #[cfg(feature = "amdgpu")]
-fn keep_amdgpu_matrix_forms(props: &mut DeviceProperties, wmma: Option<AmdWmma>) {
-    let lowered = |a: ElemType, b: ElemType, cd: ElemType| {
-        let operands = (a == HALF || a == BF16) && b == a;
-        let accumulator = cd == a || cd == ElemType::Float(FloatKind::F32);
-        wmma.is_some() && operands && accumulator
+fn advertise_amdgpu_matrix_forms(props: &mut DeviceProperties, matrix: Option<AmdMatrixCore>) {
+    let configs = match matrix {
+        Some(AmdMatrixCore::Wmma(generation)) => {
+            crate::amdgpu::matrix::WmmaForm::configs(generation)
+        }
+        Some(AmdMatrixCore::Mfma(generation)) => crate::amdgpu::mfma::MfmaForm::configs(generation),
+        None => Vec::new(),
     };
+    props.hardware.min_tensor_cores_dim = (!configs.is_empty()).then_some(16);
     let matmul = &mut props.features.matmul;
-    matmul
-        .cmma
-        .retain(|config| lowered(config.a_type, config.b_type, config.cd_type));
-    matmul
-        .mma
-        .retain(|config| lowered(config.a_type, config.b_type, config.cd_type));
+    matmul.cmma = configs.iter().copied().collect();
+    matmul.mma = configs.into_iter().collect();
 }
 
 /// What neither GPU target lowers.
 fn restrict_common(props: &mut DeviceProperties) {
-    // The cube-level matrix API, and the scaled instructions with their `block_scale` operands.
+    // The cube-level matrix API.
     let matmul = &mut props.features.matmul;
     matmul.cube_mma = Default::default();
-    matmul.scaled_mma = Default::default();
     matmul.cmma_tensor_addressing = false;
     if matmul.cmma.is_empty() && matmul.mma.is_empty() {
         props.hardware.num_tensor_cores = None;
         props.hardware.min_tensor_cores_dim = None;
     }
 
-    // No clusters, and no `copy_async` (`cp.async`). `memcpy_async` lowers with the barriers.
+    // No clusters. `memcpy_async` lowers with the barriers.
     props.features.cube_cluster = false;
-    props.features.copy_async = false;
+
+    // A unit's async copies complete on a barrier, and the C++ backend never advertises them
+    // without one: a device left without the barrier type keeps no `copy_async`.
+    if !props.features.types.opaque.contains(&OpaqueType::Barrier) {
+        props.features.copy_async = false;
+    }
 
     // `bf16` atomics have no test on any target this backend lowers for, so they are not
     // offered until one checks the read-modify-write LLVM expands them into.
@@ -195,6 +252,12 @@ fn restrict_common(props: &mut DeviceProperties) {
     props.features.types.complex.clear();
     for kind in [ComplexKind::C32, ComplexKind::C64] {
         props.features.types.elem.remove(&ElemType::Complex(kind));
+    }
+
+    // The fp6 formats are converted by the C++ backends alone: a cast from or to `e2m3` or `e3m2`
+    // has no lowering here, so a device offering them would hand over kernels that fail to compile.
+    for kind in [FloatKind::E2M3, FloatKind::E3M2] {
+        props.features.types.elem.remove(&ElemType::Float(kind));
     }
 
     // Vectorized float atomics: the shared atomic lowering handles the scalar widths, and a
@@ -221,28 +284,116 @@ mod tests {
         features::{AtomicUsage, MmaConfig, TypeUsage},
     };
 
-    /// A part with no WMMA has no matrix lowering at all, so it must offer none.
+    /// `copy_async` has no AMDGPU lowering, so a part keeps none whatever it advertised.
     #[test]
-    fn a_part_without_wmma_advertises_no_matrix_form() {
-        let props = restricted_for("gfx90a");
-        assert!(props.features.matmul.cmma.is_empty());
-        assert!(props.features.matmul.mma.is_empty());
-        assert_eq!(props.hardware.num_tensor_cores, None);
+    fn a_part_keeps_no_copy_async() {
+        let mut props = advertising_every_matrix_form();
+        props.features.copy_async = true;
+        restrict_features(
+            &mut props,
+            GpuTarget::AmdGpu {
+                matrix: GfxArch::parse("gfx1201").matrix_core(),
+            },
+        );
+        assert!(!props.features.copy_async);
     }
 
-    /// The lowering has register shapes for `f16` and `bf16` operands alone: the integer and fp8
-    /// forms rocWMMA advertises would fail to compile.
+    /// A part with neither WMMA nor MFMA has no matrix lowering at all, so it must offer none.
     #[test]
-    fn rdna_keeps_the_half_precision_forms_only() {
-        let props = restricted_for("gfx1201");
-        for kept in [&props.features.matmul.cmma, &props.features.matmul.mma] {
-            assert_eq!(kept.len(), 3, "{kept:?}");
+    fn a_part_without_a_matrix_core_advertises_no_matrix_form() {
+        for arch in ["gfx1030", "gfx908"] {
+            let props = restricted_for(arch);
+            assert!(props.features.matmul.cmma.is_empty(), "{arch}");
+            assert!(props.features.matmul.mma.is_empty(), "{arch}");
+            assert_eq!(props.hardware.num_tensor_cores, None, "{arch}");
+        }
+    }
+
+    /// MI300 offers its MFMA forms, all accumulating in 32 bits: the 16-bit accumulator and the
+    /// 32x32 form the C++ backend's table had are gone.
+    #[test]
+    fn cdna3_offers_the_mfma_forms_its_lowering_emits() {
+        let props = restricted_for("gfx942");
+        let f32 = ElemType::Float(FloatKind::F32);
+        let i8 = ElemType::Int(IntKind::I8);
+        let i32 = ElemType::Int(IntKind::I32);
+        for offered in [&props.features.matmul.cmma, &props.features.matmul.mma] {
+            assert!(offered.contains(&config(HALF, f32)));
+            assert!(offered.contains(&config(BF16, f32)));
+            assert!(offered.contains(&MmaConfig {
+                k: 32,
+                ..config(i8, i32)
+            }));
+            assert!(!offered.contains(&config(i8, i32)), "MI300 is 32 deep");
+            assert!(!offered.contains(&config(HALF, HALF)));
             assert!(
-                kept.iter()
-                    .all(|config| config.a_type == HALF || config.a_type == BF16),
-                "{kept:?}"
+                offered
+                    .iter()
+                    .all(|config| config.m == 16 && config.n == 16)
             );
         }
+        assert_eq!(props.hardware.min_tensor_cores_dim, Some(16));
+    }
+
+    /// RDNA4 offers what its lowering emits, fp8 among it, whatever the C++ backend's table
+    /// said: a form only that table had is gone, and one it lacked or garbled is there.
+    #[test]
+    fn rdna4_offers_the_forms_its_lowering_emits() {
+        let props = restricted_for("gfx1201");
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e5m2 = ElemType::Float(FloatKind::E5M2);
+        let f32 = ElemType::Float(FloatKind::F32);
+        for offered in [&props.features.matmul.cmma, &props.features.matmul.mma] {
+            assert!(offered.contains(&MmaConfig {
+                b_type: e5m2,
+                k: 32,
+                ..config(e4m3, f32)
+            }));
+            assert!(offered.contains(&config(
+                ElemType::Int(IntKind::I8),
+                ElemType::Int(IntKind::I32)
+            )));
+            assert!(!offered.contains(&MmaConfig {
+                m: 32,
+                n: 32,
+                ..config(HALF, f32)
+            }));
+        }
+        assert_eq!(props.hardware.min_tensor_cores_dim, Some(16));
+    }
+
+    /// MI300 offers the quantized MMA over its 8-bit float and integer codes; RDNA2 has no matrix
+    /// core to lower it through.
+    #[test]
+    fn mi300_offers_quantized_fp8() {
+        use cubecl_core::quant::scheme::QuantValue;
+        let props = restricted_for("gfx942");
+        let quantized = &props.features.matmul.quantized_mma;
+        assert!(quantized.iter().any(|config| config.a == QuantValue::E4M3));
+        assert!(quantized.iter().any(|config| config.a == QuantValue::Q8S));
+        assert!(
+            restricted_for("gfx1030")
+                .features
+                .matmul
+                .quantized_mma
+                .is_empty()
+        );
+    }
+
+    /// RDNA3 has no fp8 WMMA.
+    #[test]
+    fn rdna3_offers_no_fp8_form() {
+        let props = restricted_for("gfx1151");
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        assert!(!props.features.matmul.mma.is_empty());
+        assert!(
+            props
+                .features
+                .matmul
+                .mma
+                .iter()
+                .all(|config| config.a_type != e4m3)
+        );
     }
 
     /// `bf16` lowers as LLVM `bfloat`, arithmetic and conversions alike; its atomics are not
@@ -253,7 +404,7 @@ mod tests {
         let mut props = (*device_properties(32)).clone();
         props.register_type_usage(bf16, TypeUsage::all());
         props.register_atomic_type_usage(Type::atomic(bf16), AtomicUsage::all());
-        restrict_features(&mut props, GpuTarget::AmdGpu { wmma: None });
+        restrict_features(&mut props, GpuTarget::AmdGpu { matrix: None });
         assert!(props.features.types.elem.contains_key(&bf16));
         assert!(
             props
@@ -265,10 +416,18 @@ mod tests {
         );
     }
 
+    /// AMDGPU addresses a narrow binding's loads from a scalar base, so it offers narrow bindings.
+    #[test]
+    fn amdgpu_offers_narrow_bindings() {
+        let mut props = (*device_properties(32)).clone();
+        restrict_features(&mut props, GpuTarget::AmdGpu { matrix: None });
+        assert!(props.features.narrow_bindings);
+    }
+
     fn restricted_for(arch: &str) -> DeviceProperties {
         let mut props = advertising_every_matrix_form();
-        let wmma = GfxArch::parse(arch).wmma();
-        restrict_features(&mut props, GpuTarget::AmdGpu { wmma });
+        let matrix = GfxArch::parse(arch).matrix_core();
+        restrict_features(&mut props, GpuTarget::AmdGpu { matrix });
         props
     }
 
@@ -283,6 +442,7 @@ mod tests {
         }
     }
 
+    /// What the C++ backend may hand over: forms the lowering has, and a CDNA form it does not.
     fn advertising_every_matrix_form() -> DeviceProperties {
         let mut props = (*device_properties(32)).clone();
         let f32 = ElemType::Float(FloatKind::F32);
@@ -291,6 +451,11 @@ mod tests {
             config(HALF, HALF),
             config(ElemType::Float(FloatKind::BF16), f32),
             config(ElemType::Int(IntKind::I8), ElemType::Int(IntKind::I32)),
+            MmaConfig {
+                m: 32,
+                n: 32,
+                ..config(HALF, f32)
+            },
         ];
         props.features.matmul.cmma.extend(forms);
         props.features.matmul.mma.extend(forms);
@@ -303,6 +468,20 @@ mod nvptx_tests {
     use super::*;
     use crate::shared::offline_kernels::device_properties;
     use cubecl_core::ir::features::MmaConfig;
+
+    /// NVPTX keeps element-indexed addresses, so a property claiming otherwise is taken away.
+    #[test]
+    fn nvptx_offers_no_narrow_bindings() {
+        let mut props = (*device_properties(32)).clone();
+        props.features.narrow_bindings = true;
+        restrict_features(
+            &mut props,
+            GpuTarget::Nvptx {
+                arch: SmArch::new(80, true),
+            },
+        );
+        assert!(!props.features.narrow_bindings);
+    }
 
     #[test]
     fn tf32_keeps_only_supported_matrix_shapes() {
@@ -407,12 +586,47 @@ mod nvptx_tma_tests {
         assert!(!props.features.tma.contains(Tma::Im2colWide));
         assert!(props.features.types.opaque.contains(&OpaqueType::TensorMap));
         assert!(props.features.types.opaque.contains(&OpaqueType::Barrier));
+    }
+
+    /// NVPTX lowers `copy_async` to `cp.async`, so a device that keeps its barriers keeps the
+    /// `copy_async` its C++ backend advertised.
+    #[test]
+    fn a_device_with_barriers_keeps_the_copy_async_it_advertises() {
+        for advertised in [true, false] {
+            let mut props = (*device_properties(32)).clone();
+            props.register_opaque_type(OpaqueType::Barrier);
+            props.register_opaque_type(OpaqueType::TensorMap);
+            props.features.tma.insert(Tma::Base);
+            props.features.copy_async = advertised;
+            restrict_features(
+                &mut props,
+                GpuTarget::Nvptx {
+                    arch: SmArch::new(90, true),
+                },
+            );
+            assert_eq!(props.features.copy_async, advertised);
+        }
+    }
+
+    /// A device without TMA keeps no barrier, so it keeps no `copy_async` either, though its C++
+    /// backend advertised it from `sm_80`: the copies would have nothing to complete on.
+    #[test]
+    fn a_device_without_barriers_keeps_no_copy_async() {
+        let mut props = (*device_properties(32)).clone();
+        props.register_opaque_type(OpaqueType::Barrier);
+        props.features.copy_async = true;
+        restrict_features(
+            &mut props,
+            GpuTarget::Nvptx {
+                arch: SmArch::new(80, true),
+            },
+        );
         assert!(!props.features.copy_async);
     }
 
-    /// Hopper alone gets warpgroup MMA.
+    /// Hopper alone gets plane group MMA.
     #[test]
-    fn only_hopper_gets_warpgroup_mma() {
+    fn only_hopper_gets_plane_group_mma() {
         for (sm, expected) in [(80, false), (90, true), (100, false)] {
             let mut props = (*device_properties(32)).clone();
             let arch = SmArch::new(sm, true);
@@ -428,5 +642,33 @@ mod nvptx_tma_tests {
         let props = restricted(&[]);
         assert!(props.features.tma.is_empty());
         assert!(!props.features.types.opaque.contains(&OpaqueType::Barrier));
+    }
+
+    /// A Blackwell part advertising the fp6 formats, as the C++ backend's properties do, keeps
+    /// none: no cast from or to them lowers here.
+    #[test]
+    fn a_device_offering_fp6_keeps_none() {
+        use cubecl_core::ir::features::TypeUsage;
+
+        let mut props = (*device_properties(32)).clone();
+        for kind in [FloatKind::E2M3, FloatKind::E3M2] {
+            props.register_type_usage(ElemType::Float(kind), TypeUsage::Conversion);
+        }
+        restrict_features(
+            &mut props,
+            GpuTarget::Nvptx {
+                arch: SmArch::new(120, true),
+            },
+        );
+        for kind in [FloatKind::E2M3, FloatKind::E3M2] {
+            assert!(
+                !props
+                    .features
+                    .types
+                    .elem
+                    .contains_key(&ElemType::Float(kind)),
+                "{kind:?}"
+            );
+        }
     }
 }

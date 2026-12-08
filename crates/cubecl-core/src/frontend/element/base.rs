@@ -1,5 +1,6 @@
 use super::{CubePrimitive, Numeric};
 use crate::{
+    frontend::ConstRuntimeAssign,
     ir::{ConstantValue, ExpandValue, Scope},
     prelude::{DynamicSize, KernelBuilder, KernelLauncher, Scalar, assign},
     unexpanded,
@@ -8,7 +9,9 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{fmt::Debug, marker::PhantomData};
 use cubecl_common::{e2m1, e2m1x2, e2m3, e3m2, e4m3, e5m2, flex32, tf32, ue8m0};
 use cubecl_ir::{
-    VectorSize, ident,
+    VectorSize,
+    attributes::ZeroAttr,
+    ident,
     interfaces::TypedExt,
     pliron::{printable::Printable, r#type::Typed, value::Value},
     types::PointerType,
@@ -33,7 +36,7 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 pub trait CubeType {
     type ExpandType: IntoExpand<Expand = Self::ExpandType>
         + ExpandTypeClone
-        + IntoMut
+        + PlaceExpand
         + CubeDebug
         + AsRefExpand
         + AsMutExpand;
@@ -225,6 +228,13 @@ impl<T> AsDerefExpand for &mut T {
     }
 }
 
+/// `&mut *x` on a mutable reference: a reborrow, so a `&mut` field passes on without moving out.
+impl<T> AsDerefMutExpand for &mut T {
+    fn __expand_as_deref_mut_method(&mut self, _: &Scope) -> &mut T {
+        self
+    }
+}
+
 pub trait CubeEnum: Sized {
     type RuntimeValue: ExpandTypeClone + CubeDebug;
 
@@ -266,6 +276,12 @@ impl<T: CubePrimitive + IntoExpand<Expand = NativeExpand<T>>> RuntimeAssign for 
         init_mut_of_type(scope, T::__expand_as_type(scope)).into()
     }
 }
+#[diagnostic::do_not_recommend]
+impl<T: CubePrimitive + IntoExpand<Expand = NativeExpand<T>>> ConstRuntimeAssign for T {
+    fn const_init_mut(scope: &Scope) -> NativeExpand<T> {
+        init_mut_of_type(scope, T::__expand_as_type(scope)).into()
+    }
+}
 
 impl<T: NativeAssign + NativeCubeType + CanReadValue> Assign for NativeExpand<T> {
     fn __expand_assign_method(&mut self, scope: &Scope, value: Self) {
@@ -277,6 +293,11 @@ impl<T: NativeAssign + NativeCubeType + CanReadValue> Assign for NativeExpand<T>
 impl<T: NativeAssign + NativeCubeType + CanReadValue> RuntimeAssign for NativeExpand<T> {
     fn init_mut(&self, scope: &Scope) -> Self::Expand {
         T::elem_init_mut(scope, self.expand).into()
+    }
+}
+impl<T: CubePrimitive> ConstRuntimeAssign for NativeExpand<T> {
+    fn const_init_mut(scope: &Scope) -> Self::Expand {
+        init_mut_of_type(scope, T::__expand_as_type(scope)).into()
     }
 }
 
@@ -333,36 +354,49 @@ pub trait IntoComptime: Sized {
 impl<T: Sized> IntoComptime for T {}
 
 /// Convert an expand type to a version with mutable registers when necessary.
-pub trait IntoMut: Sized {
+pub trait PlaceExpand: Sized {
     /// Convert the variable into a potentially new mutable variable in `scope`, copying if needed.
-    fn into_mut(self, scope: &Scope) -> Self;
+    fn create_mut_place(self, scope: &Scope) -> Self;
+    fn read_place(self, scope: &Scope) -> Self;
 }
 
-impl<T: IntoMut> IntoMut for &T {
-    fn into_mut(self, _: &Scope) -> Self {
+impl<T: PlaceExpand> PlaceExpand for &T {
+    fn create_mut_place(self, _: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _: &Scope) -> Self {
         self
     }
 }
 
-impl<T: IntoMut> IntoMut for &mut T {
-    fn into_mut(self, _: &Scope) -> Self {
+impl<T: PlaceExpand> PlaceExpand for &mut T {
+    fn create_mut_place(self, _: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _: &Scope) -> Self {
         self
     }
 }
 
-impl<T: IntoMut> IntoMut for *const T {
-    fn into_mut(self, _: &Scope) -> Self {
+impl<T: PlaceExpand> PlaceExpand for *const T {
+    fn create_mut_place(self, _: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _: &Scope) -> Self {
         self
     }
 }
 
-impl<T: IntoMut> IntoMut for *mut T {
-    fn into_mut(self, _: &Scope) -> Self {
+impl<T: PlaceExpand> PlaceExpand for *mut T {
+    fn create_mut_place(self, _: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _: &Scope) -> Self {
         self
     }
 }
 
-pub fn into_mut_assign<T: RuntimeAssign>(value: T, scope: &Scope) -> T::Expand {
+pub fn create_mut_place_assign<T: RuntimeAssign>(value: T, scope: &Scope) -> T::Expand {
     let mut out = value.init_mut(scope);
     out.__expand_assign_method(scope, value.into_expand(scope));
     out
@@ -741,12 +775,18 @@ macro_rules! tuple_cube_type {
 }
 macro_rules! tuple_init {
     ($($P:ident),*) => {
-        impl<$($P: IntoMut),*> IntoMut for ($($P,)*) {
+        impl<$($P: PlaceExpand),*> PlaceExpand for ($($P,)*) {
             #[allow(non_snake_case, unused, clippy::unused_unit)]
-            fn into_mut(self, scope: &Scope) -> Self {
+            fn create_mut_place(self, scope: &Scope) -> Self {
                 let ($($P,)*) = self;
                 ($(
-                    $P.into_mut(scope),
+                    $P.create_mut_place(scope),
+                )*)
+            }
+            fn read_place(self, scope: &Scope) -> Self {
+                let ($($P,)*) = self;
+                ($(
+                    $P.read_place(scope),
                 )*)
             }
         }
@@ -791,6 +831,15 @@ macro_rules! tuple_assign {
                 )*)
             }
         }
+
+        impl<$($P: ConstRuntimeAssign),*> ConstRuntimeAssign for ($($P,)*) {
+            #[allow(non_snake_case, unused, clippy::unused_unit)]
+            fn const_init_mut(scope: &Scope) -> Self::Expand {
+                ($(
+                    $P::const_init_mut(scope),
+                )*)
+            }
+        }
     }
 }
 
@@ -807,9 +856,16 @@ pub trait NativeAssign: CubeType {
     }
 }
 
-impl<T: NativeAssign + NativeCubeType + CanReadValue> IntoMut for NativeExpand<T> {
-    fn into_mut(self, scope: &Scope) -> Self {
-        into_mut_assign(self, scope)
+impl<T: NativeAssign + NativeCubeType + CanReadValue> PlaceExpand for NativeExpand<T> {
+    fn create_mut_place(self, scope: &Scope) -> Self {
+        create_mut_place_assign(self, scope)
+    }
+    fn read_place(self, scope: &Scope) -> Self {
+        // Need to preserve constants for loop unrolling
+        match self.expand {
+            ExpandValue::Value(_) => self.read_value(scope).into(),
+            ExpandValue::Constant { .. } => self,
+        }
     }
 }
 
@@ -864,6 +920,18 @@ impl<T: Scalar + Into<ConstantValue>> NativeExpand<T> {
     }
 }
 
+pub(crate) fn zeroed_mut_of_type(scope: &Scope, mut ty: TypeHandle) -> ExpandValue {
+    let ctx = scope.ctx();
+    if let Some(PointerType { inner, .. }) = ty.deref(ctx).downcast_ref() {
+        ty = *inner;
+    }
+    if ty.is_ptr(ctx) {
+        panic!("tried initializing mut for ptr {}", ty.disp(ctx));
+    }
+    let zero = ZeroAttr::new(ty);
+    scope.create_local_mut(ty, Some(zero.into())).into()
+}
+
 pub(crate) fn init_mut_of_type(scope: &Scope, mut ty: TypeHandle) -> ExpandValue {
     let ctx = scope.ctx();
     if let Some(PointerType { inner, .. }) = ty.deref(ctx).downcast_ref() {
@@ -875,9 +943,12 @@ pub(crate) fn init_mut_of_type(scope: &Scope, mut ty: TypeHandle) -> ExpandValue
     scope.create_local_mut(ty, None).into()
 }
 
-impl<T: IntoMut> IntoMut for Option<T> {
-    fn into_mut(self, scope: &Scope) -> Self {
-        self.map(|o| IntoMut::into_mut(o, scope))
+impl<T: PlaceExpand> PlaceExpand for Option<T> {
+    fn create_mut_place(self, scope: &Scope) -> Self {
+        self.map(|o| PlaceExpand::create_mut_place(o, scope))
+    }
+    fn read_place(self, scope: &Scope) -> Self {
+        self.map(|o| PlaceExpand::read_place(o, scope))
     }
 }
 
@@ -899,9 +970,14 @@ impl<T: ExpandTypeClone> ExpandTypeClone for Vec<T> {
     }
 }
 
-impl<T: IntoMut> IntoMut for Vec<T> {
-    fn into_mut(self, scope: &Scope) -> Self {
-        self.into_iter().map(|e| e.into_mut(scope)).collect()
+impl<T: PlaceExpand> PlaceExpand for Vec<T> {
+    fn create_mut_place(self, scope: &Scope) -> Self {
+        self.into_iter()
+            .map(|e| e.create_mut_place(scope))
+            .collect()
+    }
+    fn read_place(self, scope: &Scope) -> Self {
+        self.into_iter().map(|e| e.read_place(scope)).collect()
     }
 }
 impl<T: CubeDebug> CubeDebug for Vec<T> {}
@@ -949,6 +1025,9 @@ impl Assign for () {
 impl RuntimeAssign for () {
     fn init_mut(&self, _: &Scope) {}
 }
+impl ConstRuntimeAssign for () {
+    fn const_init_mut(_: &Scope) -> Self::Expand {}
+}
 
 impl IntoRuntime for () {
     fn __expand_runtime_method(self, _: &Scope) -> Self::ExpandType {
@@ -972,10 +1051,9 @@ impl ExpandTypeClone for () {
     }
 }
 
-impl IntoMut for () {
-    fn into_mut(self, _: &Scope) -> Self {
-        self
-    }
+impl PlaceExpand for () {
+    fn create_mut_place(self, _: &Scope) {}
+    fn read_place(self, _: &Scope) {}
 }
 
 impl AsRefExpand for () {
@@ -986,6 +1064,28 @@ impl AsRefExpand for () {
 impl AsMutExpand for () {
     fn __expand_ref_mut_method(&mut self, _: &Scope) -> &mut Self {
         self
+    }
+}
+
+impl<T: CubePrimitive + IntoExpand<Expand = NativeExpand<T>> + Debug, const N: usize> IntoExpand
+    for [T; N]
+{
+    type Expand = NativeExpand<[T; N]>;
+
+    fn into_expand(self, scope: &Scope) -> Self::Expand {
+        let values = self
+            .into_iter()
+            .map(|it| it.into_expand(scope))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        NativeExpand::__expand_construct(scope, values)
+    }
+}
+
+impl<T: CubePrimitive + IntoRuntime + Debug, const N: usize> IntoRuntime for [T; N] {
+    fn __expand_runtime_method(self, scope: &Scope) -> Self::ExpandType {
+        self.into_expand(scope)
     }
 }
 
