@@ -101,24 +101,75 @@ pub struct Assembled {
     pub log: String,
 }
 
-/// What the assembler's verbose `log` reports of the spills of the functions it assembled, from
-/// each `N bytes stack frame, N bytes spill stores, N bytes spill loads` line: the spill stores
-/// summed over the functions, and the largest stack frame. `None` when no line reports spill
-/// stores.
-fn report_in_assembler_log(log: &str) -> Option<SpillReport> {
+/// The most registers a unit addresses on every architecture.
+const MOST_UNIT_REGISTERS: u64 = 255;
+/// The registers a block may take, on every architecture since `sm_50` but the Tegra `sm_53` and
+/// `sm_62`, whose smaller file makes a spill there go unreported rather than invented.
+const BLOCK_REGISTERS: u64 = 64 * 1024;
+/// The registers a unit is given at a time: a warp's 256.
+const UNIT_REGISTER_STEP: u64 = 8;
+/// The units of a warp, which registers are given to whole.
+const WARP_UNITS: u64 = 32;
+
+/// What the assembler's verbose `log` reports of the spills of the functions it assembled, for
+/// `ptx`: the spill stores summed over the functions, and the largest stack frame. `None` when no
+/// line reports a function's spills or stack.
+///
+/// ptxas writes `N bytes stack frame, N bytes spill stores, N bytes spill loads`. The driver's
+/// own assembler writes `used N registers, used N barriers, N stack, ...`, which does not tell
+/// spills from local arrays: its stack counts as spill stores where the registers reach the most
+/// the launch bound allows, since only then does the assembler spill.
+fn report_in_assembler_log(log: &str, ptx: &str) -> Option<SpillReport> {
+    let cap = register_cap(ptx);
     log.lines()
-        .filter_map(|line| {
-            Some(SpillReport {
-                spill_store_bytes: bytes_before(line, "bytes spill stores")?,
-                scratch_bytes: bytes_before(line, "bytes stack frame").unwrap_or(0),
-            })
-        })
+        .filter_map(|line| ptxas_report(line).or_else(|| driver_report(line, cap)))
         .reduce(|total, function| SpillReport {
             spill_store_bytes: total
                 .spill_store_bytes
                 .saturating_add(function.spill_store_bytes),
             scratch_bytes: total.scratch_bytes.max(function.scratch_bytes),
         })
+}
+
+/// One function's report in ptxas's format.
+fn ptxas_report(line: &str) -> Option<SpillReport> {
+    Some(SpillReport {
+        spill_store_bytes: bytes_before(line, "bytes spill stores")?,
+        scratch_bytes: bytes_before(line, "bytes stack frame").unwrap_or(0),
+    })
+}
+
+/// One function's report in the driver's format, its registers capped at `cap`.
+fn driver_report(line: &str, cap: u64) -> Option<SpillReport> {
+    let registers = bytes_before(line, "registers,")?;
+    let stack = line
+        .split(',')
+        .find_map(|field| field.trim().strip_suffix(" stack")?.parse().ok())?;
+    let capped = registers + UNIT_REGISTER_STEP > cap;
+    Some(SpillReport {
+        spill_store_bytes: if capped { stack } else { 0 },
+        scratch_bytes: stack,
+    })
+}
+
+/// The most registers a unit of `ptx`'s kernel may use: what its launch bound, `.maxntid`, leaves
+/// each unit of the block's registers, given a step at a time.
+fn register_cap(ptx: &str) -> u64 {
+    let units = ptx.lines().find_map(|line| {
+        let dims = line.trim().strip_prefix(".maxntid")?;
+        dims.split(',')
+            .map(|dim| dim.trim().parse::<u64>().ok())
+            .product::<Option<u64>>()
+    });
+    units
+        .filter(|&units| units > 0)
+        .map_or(MOST_UNIT_REGISTERS, unit_share_of_block)
+}
+
+/// The registers each of `units` units is given of the block's, a step at a time.
+fn unit_share_of_block(units: u64) -> u64 {
+    let per_unit = BLOCK_REGISTERS / units.next_multiple_of(WARP_UNITS);
+    (per_unit - per_unit % UNIT_REGISTER_STEP).min(MOST_UNIT_REGISTERS)
 }
 
 /// Warns, once a process, that the assembler's `log` reports no spill, when the configuration
@@ -131,7 +182,10 @@ fn warn_on_unreported_spills(log: &str) {
     let compilation = &CubeClRuntimeConfig::get().compilation;
     let refusing =
         compilation.refuse_register_spills || compilation.refuse_register_spills_in_races;
-    if refusing && report_in_assembler_log(log).is_none() && !WARNED.swap(true, Ordering::Relaxed) {
+    if refusing
+        && report_in_assembler_log(log, "").is_none()
+        && !WARNED.swap(true, Ordering::Relaxed)
+    {
         log::warn!(
             "The CUDA assembler's log reports no register spill, so no kernel it assembled is \
              refused for spilling:\n{log}"
@@ -250,7 +304,8 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     /// What the assembler's verbose log, kept with the artifact, reports. Both backends' PTX is
     /// assembled by the driver, so both report.
     fn spill_report(artifact: &CudaArtifact) -> Option<SpillReport> {
-        report_in_assembler_log(&artifact.assembler_log)
+        let ptx: Vec<u8> = artifact.ptx.iter().map(|&c| c as u8).collect();
+        report_in_assembler_log(&artifact.assembler_log, &String::from_utf8_lossy(&ptx))
     }
 }
 
@@ -480,7 +535,7 @@ mod tests {
     #[test]
     fn spill_stores_are_read_from_the_log() {
         assert_eq!(
-            report_in_assembler_log(SPILLING_LOG),
+            report_in_assembler_log(SPILLING_LOG, ""),
             Some(SpillReport {
                 spill_store_bytes: 1188,
                 scratch_bytes: 1224,
@@ -494,7 +549,7 @@ mod tests {
         let log = "ptxas info    : Function properties for kernel\n    \
                    1024 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
 
-        let report = report_in_assembler_log(log).expect("the log reports spills");
+        let report = report_in_assembler_log(log, "").expect("the log reports spills");
 
         assert_eq!(report.scratch_bytes, 1024);
         assert!(!report.spills());
@@ -508,7 +563,7 @@ mod tests {
                    64 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads";
 
         assert_eq!(
-            report_in_assembler_log(log),
+            report_in_assembler_log(log, ""),
             Some(SpillReport {
                 spill_store_bytes: 24,
                 scratch_bytes: 64,
@@ -516,10 +571,57 @@ mod tests {
         );
     }
 
+    /// A verbose log in the format the driver writes, for a kernel past its registers.
+    const DRIVER_SPILLING_LOG: &str = "info    : 0 bytes gmem\n\
+        info    : Function properties for 'kernel':\n\
+        info    : used 255 registers, used 7 barriers, 360 stack, 0 bytes smem, \
+        376 bytes cmem[0], 0 bytes lmem";
+
+    #[test]
+    fn a_driver_log_at_the_register_cap_counts_its_stack_as_spill_stores() {
+        assert_eq!(
+            report_in_assembler_log(DRIVER_SPILLING_LOG, ""),
+            Some(SpillReport {
+                spill_store_bytes: 360,
+                scratch_bytes: 360,
+            })
+        );
+    }
+
+    /// A local array in local memory makes a stack with registers to spare.
+    #[test]
+    fn a_driver_log_below_the_register_cap_does_not_spill() {
+        let log = "info    : used 40 registers, used 1 barriers, 64 stack, 0 bytes smem, \
+                   368 bytes cmem[0], 0 bytes lmem";
+
+        let report = report_in_assembler_log(log, "").expect("the log reports the stack");
+
+        assert_eq!(report.scratch_bytes, 64);
+        assert!(!report.spills());
+    }
+
+    #[test]
+    fn the_launch_bound_lowers_the_register_cap() {
+        let ptx = ".visible .entry kernel()\n.maxntid 512, 1, 1\n{";
+        let log = "info    : used 128 registers, used 1 barriers, 32 stack, 0 bytes smem, \
+                   368 bytes cmem[0], 0 bytes lmem";
+
+        assert_eq!(register_cap(ptx), 128);
+        assert!(report_in_assembler_log(log, ptx).is_some_and(|report| report.spills()));
+    }
+
+    #[test]
+    fn a_kernel_without_a_launch_bound_takes_every_register() {
+        assert_eq!(
+            register_cap(".visible .entry kernel()\n{"),
+            MOST_UNIT_REGISTERS
+        );
+    }
+
     #[test]
     fn a_log_without_function_properties_reports_nothing() {
         assert_eq!(
-            report_in_assembler_log("ptxas info    : Used 32 registers"),
+            report_in_assembler_log("ptxas info    : Used 32 registers", ""),
             None
         );
     }
