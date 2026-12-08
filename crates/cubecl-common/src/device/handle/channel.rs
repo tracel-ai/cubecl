@@ -525,17 +525,20 @@ impl ChannelDeviceState {
             ))
         })?;
 
-        let service = service.map_err(|failure| failure.into_creation_error::<S>())?;
-
-        let channel = Self {
-            client: device_client,
-            service,
-        };
-
-        channels.insert(key, channel.clone());
-        // Released before asking for the exit close, which may close the service right away and
-        // wait on its runner, whose queued work may need a handle of its own.
+        let channel = service.map(|service| {
+            let channel = Self {
+                client: device_client,
+                service,
+            };
+            channels.insert(key, channel.clone());
+            channel
+        });
+        // Released before `into_creation_error` drops any captured panic payload, and before
+        // asking for the exit close, which may close the service right away and wait on its
+        // runner, whose queued work may need a handle of its own.
         drop(guard_channel);
+
+        let channel = channel.map_err(StartFailure::into_creation_error::<S>)?;
 
         // Asked here, once per service, rather than by each handle: started, the service has
         // loaded its runtime's libraries, so the close runs ahead of their exit teardown.
@@ -2447,5 +2450,87 @@ mod tests {
         for (index, count) in runs.iter().enumerate() {
             assert_eq!(count.load(Ordering::SeqCst), 1, "task {index}");
         }
+    }
+
+    #[test]
+    fn test_start_failure_non_string_panic_uses_fallback_message() {
+        let error = StartFailure::Panicked(CallError::from_panic(Box::new(42u32)))
+            .into_creation_error::<MockService>();
+        let debug = std::format!("{error:?}");
+        assert!(
+            debug.contains("a payload that is not a string"),
+            "unexpected creation error: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_insert_utilities_panic_returns_error_and_leaves_other_services_serving() {
+        struct PanickingUtilitiesService;
+
+        impl DeviceService for PanickingUtilitiesService {
+            fn init(_device_id: DeviceId) -> Self {
+                Self
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                panic!("utilities failed");
+            }
+        }
+
+        let handle = mock_fixture();
+        let error = DeviceHandle::<PanickingUtilitiesService, ChannelDeviceHandle>::insert(
+            handle.device_id(),
+            PanickingUtilitiesService,
+        )
+        .err()
+        .expect("inserting a service whose utilities panics should fail");
+
+        let debug = std::format!("{error:?}");
+        assert!(
+            debug.contains("utilities failed"),
+            "unexpected creation error: {debug}"
+        );
+        assert_eq!(handle.submit_blocking(|state| state.counter).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_start_panic_payload_drops_after_channels_lock_is_released() {
+        struct ReenteringDropPayload(DeviceId);
+
+        impl Drop for ReenteringDropPayload {
+            fn drop(&mut self) {
+                let _ = DeviceHandle::<MockService, ChannelDeviceHandle>::new(self.0);
+            }
+        }
+
+        struct ReenteringStartPanicService;
+
+        impl DeviceService for ReenteringStartPanicService {
+            fn init(device_id: DeviceId) -> Self {
+                std::panic::panic_any(ReenteringDropPayload(device_id));
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                Arc::new(())
+            }
+        }
+
+        let handle = mock_fixture();
+        let device_id = handle.device_id();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = ChannelDeviceState::init::<ReenteringStartPanicService>(device_id, None);
+            let _ = done.send(result.err().map(|error| std::format!("{error:?}")));
+        });
+
+        let debug = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping a start panic payload should not deadlock on CHANNELS")
+            .expect("starting a panicking service should return an error");
+        assert!(
+            debug.contains("a payload that is not a string"),
+            "unexpected creation error: {debug}"
+        );
+        assert_eq!(handle.submit_blocking(|state| state.counter).unwrap(), 0);
     }
 }

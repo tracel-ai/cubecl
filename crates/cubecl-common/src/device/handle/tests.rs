@@ -73,12 +73,27 @@ fn test_a_service_failing_to_start_leaves_the_other_services_of_its_device_servi
         DeviceHandle::<TestDeviceState<1>>::shutdown,
     );
     let device_id = context.device_id();
+    // Touch the sibling first so lazy transports have it initialized before the failure.
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
 
     let started = std::panic::catch_unwind(move || {
-        DeviceHandle::<FailingToStart>::new(device_id).submit_blocking(|_state| {})
+        DeviceHandle::<UnavailableService>::new(device_id).submit_blocking(|_state| {})
     });
 
-    assert!(started.is_err());
+    let payload = started.expect_err("starting an unavailable service should panic");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| {
+            payload
+                .downcast_ref::<std::string::String>()
+                .map(|message| message.as_str())
+        })
+        .expect("the start panic should carry a string message");
+    assert!(
+        message.contains("the device this service starts on is unavailable"),
+        "unexpected panic message: {message}"
+    );
     assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
 }
 
@@ -119,9 +134,9 @@ impl<const T: usize> DeviceService for TestDeviceState<T> {
     }
 }
 
-pub struct FailingToStart;
+struct UnavailableService;
 
-impl DeviceService for FailingToStart {
+impl DeviceService for UnavailableService {
     fn init(_device_id: DeviceId) -> Self {
         panic!("the device this service starts on is unavailable");
     }
