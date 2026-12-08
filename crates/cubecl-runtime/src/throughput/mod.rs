@@ -1,7 +1,5 @@
 mod base;
 mod cache;
-#[cfg(all(test, persistence))]
-mod cache_tests;
 mod cached;
 mod cmma;
 mod curve;

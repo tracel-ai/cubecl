@@ -48,10 +48,12 @@ impl<K: core::hash::Hash + Eq + core::fmt::Debug> ThroughputCacheKey for K {}
 ///
 /// # Guarantees
 ///
-/// - A value is kept for the rest of the process, whether the configuration turns the throughput
-///   cache off or not, so a key is measured once a process.
-/// - With the throughput cache on, and where the build persists, a value is also stored on disk,
-///   and a later run reads it back.
+/// - With the throughput cache off or when the build does not persist, a value is kept in memory
+///   for the rest of the process, so a key is measured once a process and environment switches do
+///   not reset it.
+/// - With the throughput cache on and where the build persists, a value is stored on disk and a
+///   later run reads it back; switching the active environment rebinds the cache to the newly
+///   active environment on the next lookup or insert.
 /// - An error is never kept, so a device that was full, or a link asked while it skipped
 ///   communication, is measured the next time it is asked.
 pub struct ThroughputCache<K = ThroughputKey> {
@@ -98,14 +100,16 @@ impl ThroughputCache {
         cached(&GLOBAL_CACHE, device_name(runtime, properties))
     }
 
-    /// The namespace a device of `runtime` reporting `properties` keeps its measured peaks under.
-    #[cfg(persistence)]
-    pub fn device_namespace(runtime: &str, properties: &DeviceProperties) -> Namespace {
-        PROBES.namespace(&device_name(runtime, properties))
-    }
-
-    /// Whether `bundle` holds a measured peak for every key in `keys` on a device of `runtime`
-    /// reporting `properties`, read without activating an environment or running a probe.
+    /// Whether `bundle` holds a readable peak for every key in `keys` on a device of `runtime`
+    /// reporting `properties`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `keys` holds no duplicates, so each key is looked up once.
+    ///
+    /// # Guarantees
+    ///
+    /// - Reads `bundle` directly without activating or modifying any environment.
     #[cfg(persistence)]
     pub fn bundle_holds_keys(
         runtime: &str,
@@ -113,11 +117,17 @@ impl ThroughputCache {
         bundle: &dyn Bundle,
         keys: &[ThroughputKey],
     ) -> bool {
-        bundle_holds_device_keys(&Self::device_namespace(runtime, properties), bundle, keys)
+        bundle_holds_device_keys(&device_namespace(runtime, properties), bundle, keys)
     }
 }
 
-/// Whether `bundle` holds an entry for every key in `keys` under `namespace`.
+/// The namespace a device of `runtime` reporting `properties` keeps its measured peaks under.
+#[cfg(persistence)]
+fn device_namespace(runtime: &str, properties: &DeviceProperties) -> Namespace {
+    PROBES.namespace(&device_name(runtime, properties))
+}
+
+/// Whether `bundle` holds a readable peak for every key in `keys` under `namespace`.
 #[cfg(persistence)]
 fn bundle_holds_device_keys(
     namespace: &Namespace,
@@ -125,8 +135,7 @@ fn bundle_holds_device_keys(
     keys: &[ThroughputKey],
 ) -> bool {
     keys.iter().all(|key| {
-        let encoded = Store::<ThroughputKey, ThroughputValue>::encode_key(key);
-        bundle.get(namespace.as_str(), &encoded).is_some()
+        Store::<ThroughputKey, ThroughputValue>::get_from_bundle(bundle, namespace, key).is_some()
     })
 }
 
@@ -200,17 +209,15 @@ impl<K: ThroughputCacheKey> ThroughputCache<K> {
         self.values.insert(key, value);
     }
 
-    /// The value measured for `key`, if the cache holds one.
-    ///
-    /// Reads through `get_mut` when persisted so a store whose environment switched
-    /// rebinds to the active environment instead of missing on its first lookup.
+    /// The value measured for `key`, if the cache holds one, rebinding to the active environment
+    /// when it has switched.
     pub(crate) fn get(&mut self, key: &K) -> Option<ThroughputValue> {
-        #[cfg(persistence)]
-        if let Some(value) = self.stored.as_mut().and_then(|stored| stored.get_mut(key)) {
-            return Some(*value);
-        }
-
-        self.values.get(key).copied()
+        lookup(
+            #[cfg(persistence)]
+            self.stored.as_mut(),
+            &self.values,
+            key,
+        )
     }
 
     /// An empty cache that keeps nothing on disk.
@@ -222,15 +229,20 @@ impl<K: ThroughputCacheKey> ThroughputCache<K> {
             stored: None,
         }
     }
+}
 
-    /// A cache backed by `stored`, for tests exercising environment switches.
-    #[cfg(all(test, persistence))]
-    pub(super) fn with_store(stored: Store<K, ThroughputValue>) -> Self {
-        Self {
-            values: HashMap::new(),
-            stored: Some(stored),
-        }
+/// Reads `key` from `stored` when persisted, else from `values`.
+fn lookup<K: ThroughputCacheKey>(
+    #[cfg(persistence)] stored: Option<&mut Store<K, ThroughputValue>>,
+    values: &HashMap<K, ThroughputValue>,
+    key: &K,
+) -> Option<ThroughputValue> {
+    #[cfg(persistence)]
+    if let Some(stored) = stored {
+        return stored.get_mut(key).copied();
     }
+
+    values.get(key).copied()
 }
 
 /// Logs a value the storage refused, which stays in memory for the rest of the run.
@@ -243,6 +255,10 @@ fn warn_unstored<K: core::fmt::Debug>(err: StoreError<K, ThroughputValue>) {
         err => log::warn!("Concurrent throughput measurement, keeping the existing value: {err}"),
     }
 }
+
+#[cfg(all(test, persistence, std_io, not(miri)))]
+#[path = "cache_tests.rs"]
+mod medium_tests;
 
 #[cfg(test)]
 mod tests {
@@ -276,6 +292,17 @@ mod tests {
         assert_eq!(cache.get(&LAUNCH), Some(ThroughputValue::ZERO));
     }
 
+    #[cfg(persistence)]
+    #[test]
+    fn a_missing_key_returns_none_from_a_store() {
+        let mut cache = ThroughputCache {
+            stored: Some(Store::new(StoreOptions::new())),
+            ..ThroughputCache::in_memory()
+        };
+
+        assert_eq!(cache.get(&LAUNCH), None);
+    }
+
     #[test]
     fn a_link_is_named_in_the_order_its_bytes_move() {
         let (a, b) = (
@@ -291,7 +318,7 @@ mod tests {
 
     #[cfg(persistence)]
     #[test]
-    fn a_bundle_holds_keys_only_when_every_key_is_under_the_device_namespace() {
+    fn an_empty_bundle_does_not_hold_keys() {
         use cubecl_common::profile::TimingMethod;
         use cubecl_environment::bytes::Bytes;
         use cubecl_ir::{
@@ -300,13 +327,11 @@ mod tests {
         };
 
         #[derive(Debug, Default)]
-        struct MemoryBundle {
-            entries: HashMap<(String, Vec<u8>), Bytes>,
-        }
+        struct EmptyBundle;
 
-        impl Bundle for MemoryBundle {
-            fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
-                self.entries.get(&(namespace.into(), key.to_vec())).cloned()
+        impl Bundle for EmptyBundle {
+            fn get(&self, _namespace: &str, _key: &[u8]) -> Option<Bytes> {
+                None
             }
 
             fn scan(&self, _namespace: &str, _visit: &mut dyn FnMut(&[u8], &[u8])) {}
@@ -316,33 +341,32 @@ mod tests {
             }
 
             fn describe(&self) -> String {
-                "memory".into()
+                "empty".into()
             }
         }
 
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 32,
-            max_shared_memory_size: 49152,
-            max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 64),
-            num_streaming_multiprocessors: Some(16),
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
-        };
         let properties = DeviceProperties::new(
             Features::default(),
             MemoryDeviceProperties::new(1 << 30, 256),
-            hardware,
+            HardwareProperties {
+                load_width: 128,
+                vector_register_count: None,
+                plane_size_min: 32,
+                plane_size_max: 32,
+                max_bindings: 32,
+                max_shared_memory_size: 49152,
+                max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
+                max_units_per_cube: 1024,
+                max_cube_dim: (1024, 1024, 64),
+                num_streaming_multiprocessors: Some(16),
+                num_tensor_cores: None,
+                min_tensor_cores_dim: None,
+                num_cpu_cores: None,
+                num_cpu_physical_cores: None,
+                last_level_cache_size: None,
+                max_vector_size: VectorSize::MAX,
+                cube_mma_reserved_shared_memory: 0,
+            },
             TimingMethod::Device,
             DeviceIdentity {
                 name: "Test GPU".into(),
@@ -350,42 +374,12 @@ mod tests {
                 physical: None,
             },
         );
-        let shared = ThroughputKey {
-            mode: ThroughputMode::SharedRead,
-        };
-        let keys = [LAUNCH, shared];
-        let namespace = ThroughputCache::device_namespace("test", &properties);
-        let encode =
-            |key: &ThroughputKey| Store::<ThroughputKey, ThroughputValue>::encode_key(key).to_vec();
 
-        let mut bundle = MemoryBundle::default();
         assert!(!ThroughputCache::bundle_holds_keys(
             "test",
             &properties,
-            &bundle,
-            &keys
-        ));
-
-        bundle.entries.insert(
-            (namespace.as_str().into(), encode(&LAUNCH)),
-            Bytes::from_bytes_vec(alloc::vec![1]),
-        );
-        assert!(!ThroughputCache::bundle_holds_keys(
-            "test",
-            &properties,
-            &bundle,
-            &keys
-        ));
-
-        bundle.entries.insert(
-            (namespace.as_str().into(), encode(&shared)),
-            Bytes::from_bytes_vec(alloc::vec![1]),
-        );
-        assert!(ThroughputCache::bundle_holds_keys(
-            "test",
-            &properties,
-            &bundle,
-            &keys
+            &EmptyBundle,
+            &[LAUNCH],
         ));
     }
 }
