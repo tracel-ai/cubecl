@@ -16,6 +16,10 @@ use crate::server::{BufferBinding, ServerError};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+/// The most write sets the pool keeps: one per scope open at once, and scopes nest no deeper
+/// than a launch inside a host write's settlement.
+const WRITE_SET_COUNT_MAX: usize = 4;
+
 /// What a launch's read-set check found: the failure claiming an input, the input it claims,
 /// and the error, which the skip reports to its caller.
 pub struct ReadFailure {
@@ -48,8 +52,6 @@ pub struct PoolTainter<F: StreamCreator<Stream: Tainter>> {
     /// The write sets scopes stage, lent and handed back so a launch allocates nothing for
     /// one. Arrival usage: a set lent is popped, a set handed back is pushed, emptied.
     write_sets: Vec<Vec<BufferBinding>>,
-    /// How many write sets are lent out and not handed back yet: the most the pool keeps.
-    lent_count: usize,
     logger: Arc<ServerLogger>,
 }
 
@@ -60,7 +62,6 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
             pool,
             graph: ErrorGraph::default(),
             write_sets: Vec::new(),
-            lent_count: 0,
             logger,
         }
     }
@@ -192,18 +193,16 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// An empty write set, lent from the pool [`return_write_set`](Self::return_write_set)
     /// refills: the caller owns the vector until it gives it back.
     pub fn write_set(&mut self) -> Vec<BufferBinding> {
-        self.lent_count += 1;
         self.write_sets.pop().unwrap_or_default()
     }
 
-    /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied. A
-    /// vector the pool did not lend is dropped: keeping it would grow the pool by one on every
-    /// such return.
+    /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied. The
+    /// pool keeps at most [`WRITE_SET_COUNT_MAX`] sets and drops any other: a vector it did not
+    /// lend, as a failed peer write hands back, would otherwise grow it on every such return.
     pub fn return_write_set(&mut self, mut written: Vec<BufferBinding>) {
-        let Some(lent_count) = self.lent_count.checked_sub(1) else {
+        if self.write_sets.len() >= WRITE_SET_COUNT_MAX {
             return;
-        };
-        self.lent_count = lent_count;
+        }
         written.clear();
         self.write_sets.push(written);
     }
@@ -340,6 +339,7 @@ enum BytesClaim {
 #[cfg(test)]
 mod tests {
     use super::super::test_harness::{Harness, error, reason};
+    use super::WRITE_SET_COUNT_MAX;
     use crate::memory_management::MemoryConfiguration;
     use crate::server::{BufferBinding, Handle};
     use crate::stream::ExecuteScope;
@@ -530,19 +530,17 @@ mod tests {
         assert_eq!(harness.device.tainter.parts().0.streams().count(), 0);
     }
 
-    /// The pool keeps no more write sets than it lent: work handed a vector of its own, as a
-    /// failed peer write is, does not grow it.
+    /// The pool keeps a bounded number of write sets: work handed a vector of its own, as a
+    /// failed peer write is, does not grow it past the bound.
     #[test]
-    fn a_write_set_the_pool_did_not_lend_is_not_kept() {
+    fn the_write_set_pool_stays_bounded() {
         let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
         let tainter = &mut harness.device.tainter;
-        let lent = tainter.write_set();
+        for _ in 0..WRITE_SET_COUNT_MAX + 2 {
+            tainter.return_write_set(Vec::with_capacity(4));
+        }
 
-        tainter.return_write_set(Vec::with_capacity(4));
-        tainter.return_write_set(lent);
-        tainter.return_write_set(Vec::with_capacity(4));
-
-        assert_eq!(tainter.write_sets.len(), 1);
+        assert_eq!(tainter.write_sets.len(), WRITE_SET_COUNT_MAX);
     }
 
     #[test]
