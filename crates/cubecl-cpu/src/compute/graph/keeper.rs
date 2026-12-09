@@ -15,12 +15,12 @@ pub struct GraphStatus {
     pub last_stream: Option<StreamId>,
 }
 
-/// One kept graph and the stream that last replayed it, so a replay or destroy on another stream
-/// waits for the previous stream before touching its shared scratch or guards.
+/// One kept graph paired with the stream that last replayed it, so a replay or destroy on another
+/// stream waits for the previous stream before touching its shared scratch or guards.
 #[derive(Debug)]
 struct KeptGraph {
-    graph: CpuGraph,
-    last_stream: Option<StreamId>,
+    pub graph: CpuGraph,
+    pub last_stream: Option<StreamId>,
 }
 
 /// Keeps live [`CpuGraph`] values keyed by [`GraphId`] for replay, destroy, and server drop.
@@ -28,13 +28,6 @@ struct KeptGraph {
 /// # Assumptions
 ///
 /// Accessed exclusively from the owning server's actor thread.
-///
-/// # Guarantees
-///
-/// - [`keep`](Self::keep) stores a graph reachable by its [`GraphId`] until [`take`](Self::take)
-///   or [`clear`](Self::clear).
-/// - [`take`](Self::take) removes and returns the graph and its last replay stream without
-///   dropping the graph, so the caller can wait on in-flight work before dropping its pins.
 #[derive(Debug, Default)]
 pub struct GraphKeeper {
     /// Live graphs owned by the server. Keyed Usage: looked up on replay and removed on destroy.
@@ -42,12 +35,11 @@ pub struct GraphKeeper {
 }
 
 impl GraphKeeper {
-    /// Creates an empty keeper.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Stores `graph` under `id`.
+    /// Registers `graph` under `id` with no prior replay stream.
     pub fn keep(&mut self, id: GraphId, graph: CpuGraph) {
         self.graphs.insert(
             id,
@@ -73,26 +65,27 @@ impl GraphKeeper {
         }
     }
 
-    /// Records `stream_id` as the latest stream to replay `id`.
+    /// Records `stream_id` as the latest stream to replay `id`, doing nothing for an unknown id.
     pub fn mark_replayed(&mut self, id: GraphId, stream_id: StreamId) {
         if let Some(entry) = self.graphs.get_mut(&id) {
             entry.last_stream = Some(stream_id);
         }
     }
 
-    /// Mutably borrows the [`CpuGraph`] for `id`, if present.
+    /// Mutably borrows the [`CpuGraph`] for `id`, or `None` when `id` is unknown.
     pub fn get_mut(&mut self, id: GraphId) -> Option<&mut CpuGraph> {
         self.graphs.get_mut(&id).map(|entry| &mut entry.graph)
     }
 
-    /// Removes and returns the graph and its last replay stream for `id`, if present.
+    /// Removes `id` and hands back its graph and last replay stream so the caller can wait on
+    /// in-flight work before dropping the graph's pins.
     pub fn take(&mut self, id: GraphId) -> Option<(CpuGraph, Option<StreamId>)> {
         self.graphs
             .remove(&id)
             .map(|entry| (entry.graph, entry.last_stream))
     }
 
-    /// Drops every stored graph in place.
+    /// Removes every kept graph in place.
     pub fn clear(&mut self) {
         self.graphs.clear();
     }
@@ -115,15 +108,25 @@ mod tests {
     }
 
     #[test]
-    fn keep_mark_get_mut_and_take_track_graph_and_last_stream() {
+    fn unknown_graph_returns_none_and_ignores_mark_replayed() {
+        let mut keeper = GraphKeeper::new();
+        let unknown = GraphId::new();
+
+        keeper.mark_replayed(unknown, StreamId { value: 1 });
+        assert_eq!(keeper.status(unknown), None);
+        assert!(keeper.get_mut(unknown).is_none());
+        assert!(keeper.take(unknown).is_none());
+    }
+
+    #[test]
+    fn keep_and_mark_replayed_track_last_stream() {
         let mut keeper = GraphKeeper::new();
         let id = GraphId::new();
         let stream = StreamId { value: 42 };
 
-        assert_eq!(keeper.status(id), None);
-
         keeper.keep(id, empty_graph(Vec::new()));
         assert_eq!(keeper.status(id), Some(GraphStatus { last_stream: None }));
+
         keeper.mark_replayed(id, stream);
         assert_eq!(
             keeper.status(id),
@@ -132,18 +135,25 @@ mod tests {
             })
         );
         assert!(keeper.get_mut(id).is_some());
+    }
+
+    #[test]
+    fn take_removes_graph_and_returns_last_stream() {
+        let mut keeper = GraphKeeper::new();
+        let id = GraphId::new();
+        let stream = StreamId { value: 7 };
+        keeper.keep(id, empty_graph(Vec::new()));
+        keeper.mark_replayed(id, stream);
 
         let (_, last) = keeper.take(id).expect("kept graph should be removable");
         assert_eq!(last, Some(stream));
         assert_eq!(keeper.status(id), None);
-        assert!(keeper.take(id).is_none());
     }
 
     #[test]
-    fn extend_written_appends_known_and_ignores_unknown() {
+    fn extend_written_appends_for_known_graph() {
         let mut keeper = GraphKeeper::new();
         let id = GraphId::new();
-        let unknown = GraphId::new();
         let handle = Handle::new(
             ServiceId::of::<()>(DeviceId::new(0, 0)),
             StreamId { value: 1 },
@@ -152,11 +162,16 @@ mod tests {
         keeper.keep(id, empty_graph(vec![handle.to_binding()]));
 
         let mut written = Vec::new();
-        keeper.extend_written(unknown, &mut written);
-        assert!(written.is_empty());
-
         keeper.extend_written(id, &mut written);
         assert_eq!(written.len(), 1);
+    }
+
+    #[test]
+    fn extend_written_ignores_unknown_graph() {
+        let keeper = GraphKeeper::new();
+        let mut written = Vec::new();
+        keeper.extend_written(GraphId::new(), &mut written);
+        assert!(written.is_empty());
     }
 
     #[test]

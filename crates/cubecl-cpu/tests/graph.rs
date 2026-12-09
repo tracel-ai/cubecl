@@ -57,6 +57,13 @@ fn write_dynamic_count(flag: &[u32], count: &mut [u32]) {
     }
 }
 
+#[cube(launch)]
+fn add_const(input: &[f32], output: &mut [f32], #[comptime] delta: u32) {
+    if ABSOLUTE_POS < output.len() {
+        output[ABSOLUTE_POS] = input[ABSOLUTE_POS] + f32::cast_from(delta);
+    }
+}
+
 fn launch_add_one(client: &Client, input: &Handle, output: &Handle, n: usize) {
     add_one::launch(
         client,
@@ -65,6 +72,29 @@ fn launch_add_one(client: &Client, input: &Handle, output: &Handle, n: usize) {
         unsafe { BufferArg::from_raw_parts(input.clone(), n) },
         unsafe { BufferArg::from_raw_parts(output.clone(), n) },
     );
+}
+
+fn capture_add_then_mul(
+    client: &Client,
+    input: &Handle,
+    output: &Handle,
+    n: usize,
+) -> cubecl_core::client::Graph {
+    let bytes = n * core::mem::size_of::<f32>();
+    let (graph, ()) = client
+        .capture(|| {
+            let tmp = client.empty(bytes);
+            launch_add_one(client, input, &tmp, n);
+            mul_two::launch(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new(client, n),
+                unsafe { BufferArg::from_raw_parts(tmp.clone(), n) },
+                unsafe { BufferArg::from_raw_parts(output.clone(), n) },
+            );
+        })
+        .expect("capture should succeed");
+    graph
 }
 
 #[test]
@@ -122,19 +152,7 @@ fn cpu_graph_intermediate_recycling() {
     let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
     let output = client.empty(bytes);
 
-    let (graph, ()) = client
-        .capture(|| {
-            let tmp = client.empty(bytes);
-            launch_add_one(&client, &input, &tmp, n);
-            mul_two::launch(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new(&client, n),
-                unsafe { BufferArg::from_raw_parts(tmp.clone(), n) },
-                unsafe { BufferArg::from_raw_parts(output.clone(), n) },
-            );
-        })
-        .expect("capture should succeed");
+    let graph = capture_add_then_mul(&client, &input, &output, n);
 
     let sentinels: Vec<Handle> = (0..8)
         .map(|_| client.create_from_slice(f32::as_bytes(&[999.0; 4])))
@@ -351,6 +369,94 @@ fn cpu_graph_many_launches_dynamic_metadata() {
 }
 
 #[test]
+fn cpu_graph_recorded_self_write_detaches_zero_copy_bytes() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = CpuRuntime::client(&Default::default());
+    let n = 4usize;
+    let buf = client.create_from_slice(f32::as_bytes(&[3.0, 4.0, 5.0, 6.0]));
+    let output = client.empty(n * core::mem::size_of::<f32>());
+
+    // `read_one` returns zero-copy `Bytes` backed by live CPU storage; recording a write with it
+    // must detach the payload so self-write does not alias and later overwrites do not mutate it.
+    let snapshot = client.read_one(buf.clone()).unwrap();
+    assert!(snapshot.may_alias_mutable_storage());
+
+    client
+        .graph_prepare()
+        .expect("graph_prepare should succeed");
+    launch_add_one(&client, &buf, &output, n);
+    client
+        .graph_end_run()
+        .expect("graph_end_run should succeed");
+    client
+        .start_capture()
+        .expect("start_capture should succeed");
+    client.write(&buf, snapshot);
+    launch_add_one(&client, &buf, &output, n);
+    let graph = client
+        .stop_capture()
+        .expect("capture with zero-copy self-write should succeed");
+
+    client.write(
+        &buf,
+        Bytes::from_bytes_vec(f32::as_bytes(&[99.0; 4]).to_vec()),
+    );
+    unsafe { graph.replay() }.expect("replay should enqueue");
+    assert_eq!(
+        f32::from_bytes(&client.read_one(output).unwrap()),
+        &[4.0, 5.0, 6.0, 7.0]
+    );
+}
+
+#[test]
+fn cpu_graph_replay_resolves_prior_deferred_launch_before_tainting_outputs() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = CpuRuntime::client(&Default::default());
+    let n = 4usize;
+    let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
+    let output = client.empty(n * core::mem::size_of::<f32>());
+    let observed = client.empty(n * core::mem::size_of::<f32>());
+
+    let (graph, ()) = client
+        .capture(|| launch_add_one(&client, &input, &output, n))
+        .expect("capture should succeed");
+
+    unsafe { graph.replay() }.expect("first replay should enqueue");
+    // Ensure `output` holds `[2, 3, 4, 5]` and update `input` for the second replay.
+    let _ = client.read_one(output.clone()).unwrap();
+    client.write(
+        &input,
+        Bytes::from_bytes_vec(f32::as_bytes(&[10.0, 20.0, 30.0, 40.0]).to_vec()),
+    );
+
+    // Launch a never-compiled kernel reading `output` so `CpuServer` defers it, then immediately
+    // replay the graph that overwrites `output`. The deferred launch must run before replay's
+    // write scope provisionally taints `output`.
+    add_const::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new(&client, n),
+        unsafe { BufferArg::from_raw_parts(output.clone(), n) },
+        unsafe { BufferArg::from_raw_parts(observed.clone(), n) },
+        10,
+    );
+    unsafe { graph.replay() }.expect("second replay should enqueue");
+
+    assert_eq!(
+        f32::from_bytes(
+            &client
+                .read_one(observed)
+                .expect("deferred launch should succeed")
+        ),
+        &[12.0, 13.0, 14.0, 15.0]
+    );
+    assert_eq!(
+        f32::from_bytes(&client.read_one(output).unwrap()),
+        &[11.0, 21.0, 31.0, 41.0]
+    );
+}
+
+#[test]
 fn cpu_graph_destroy_waits_for_in_flight_replay() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let client = CpuRuntime::client(&Default::default());
@@ -359,19 +465,7 @@ fn cpu_graph_destroy_waits_for_in_flight_replay() {
     let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
     let output = client.empty(bytes);
 
-    let (graph, ()) = client
-        .capture(|| {
-            let tmp = client.empty(bytes);
-            launch_add_one(&client, &input, &tmp, n);
-            mul_two::launch(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new(&client, n),
-                unsafe { BufferArg::from_raw_parts(tmp.clone(), n) },
-                unsafe { BufferArg::from_raw_parts(output.clone(), n) },
-            );
-        })
-        .expect("capture should succeed");
+    let graph = capture_add_then_mul(&client, &input, &output, n);
 
     unsafe { graph.replay() }.expect("replay should enqueue");
     drop(graph);

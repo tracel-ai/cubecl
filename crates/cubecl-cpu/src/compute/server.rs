@@ -37,8 +37,8 @@ use cubecl_server::{
     kernel::CubeKernel,
     logging::ServerLogger,
     memory_management::{
-        AllocationKind, ManagedMemoryHandle, MemoryAllocationMode, PageGuard, PageUpdate,
-        SharedMemoryBindings,
+        AllocationKind, ManagedMemoryBinding, ManagedMemoryHandle, MemoryAllocationMode, PageGuard,
+        PageUpdate, SharedMemoryBindings,
     },
     storage::{BytesStorage, ManagedResource, StorageAllocator},
     stream::scheduler::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
@@ -103,13 +103,20 @@ pub struct CpuServer {
     device_id: DeviceId,
     /// Captured software graphs owned by this server.
     graphs: GraphKeeper,
-    /// Scratch Usage: stream ids collected for alignment or pause without allocating.
+    /// Scratch Usage, Membership Usage: stream ids collected for alignment or pause without
+    /// allocating, deduplicated by containment over the small active-stream count.
     streams_pool: Vec<StreamId>,
     /// Scratch Usage: cross-stream written buffers collected per launch without allocating.
     written_pool: Vec<BufferBinding>,
     /// Scratch Usage: cross-stream input bindings collected per recorded operation and handed to
     /// [`StreamCapture::retain_shared`].
     shared_pool: SharedMemoryBindings,
+    /// Scratch Usage: kept planning-run bindings moved apart before capture begins.
+    kept_pool: Vec<ManagedMemoryBinding>,
+    /// Scratch Usage: planned output sizes reserved apart before capture begins.
+    outputs_pool: Vec<u64>,
+    /// Scratch Usage: handles held together while reserving room apart for planned outputs.
+    reserved_pool: Vec<ManagedMemoryHandle>,
 }
 
 impl Drop for CpuServer {
@@ -190,9 +197,14 @@ impl CpuServer {
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
             shared_pool: SharedMemoryBindings::default(),
+            kept_pool: Vec::new(),
+            outputs_pool: Vec::new(),
+            reserved_pool: Vec::new(),
         }
     }
+}
 
+impl CpuServer {
     fn prepare_bindings(&mut self, bindings: KernelArguments) -> Result<BindingsResource, IoError> {
         let mut resources = Vec::with_capacity(bindings.resources.len());
         for binding in bindings.resources {
@@ -230,14 +242,13 @@ impl CpuServer {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
-        let capturing = self.scheduler.stream(&stream_id).is_capturing();
-        if !capturing {
-            self.deferrer.note_launch(stream_id);
+        if self.scheduler.stream(&stream_id).is_capturing() {
+            return self.run_eagerly(kernel.as_ref(), id, count, bindings, stream_id);
         }
+        self.deferrer.note_launch(stream_id);
         if deferrable(
             LaunchPurpose::running(),
             StatisticsRecorder::current().is_some(),
-            capturing,
         ) {
             self.run_or_defer(kernel, id, count, bindings, stream_id)
         } else {
@@ -478,7 +489,7 @@ impl CpuServer {
             .stream(&stream_id)
             .reject_neighbour_while_recording("launch", stream_id)?;
         bindings.check_arguments()?;
-        if self.scheduler.stream(&stream_id).capturing.is_recording() {
+        if self.scheduler.stream(&stream_id).is_recording() {
             return self.record_launch(loaded, count, bindings, stream_id);
         }
         let io = loaded.mlir.io.as_deref();
@@ -501,13 +512,17 @@ impl CpuServer {
                 .filter(|b| b.stream != stream_id)
                 .cloned(),
         );
-        let bindings = self.prepare_bindings(bindings).map_err(ServerError::Io)?;
-        let task = ScheduleTask::execute(loaded, cube_count, bindings, stream_id);
-        self.scheduler
-            .register(stream_id, task, &self.streams_pool, &written);
+        let result = self
+            .prepare_bindings(bindings)
+            .map_err(ServerError::Io)
+            .map(|bindings| {
+                let task = ScheduleTask::execute(loaded, cube_count, bindings, stream_id);
+                self.scheduler
+                    .register(stream_id, task, &self.streams_pool, &written);
+            });
         written.clear();
         self.written_pool = written;
-        Ok(())
+        result
     }
 
     /// Records a launch into `stream_id`'s open graph recording without holding same-stream
@@ -523,21 +538,21 @@ impl CpuServer {
         self.flush_foreign_streams_for_launch(&bindings, &count, stream_id);
         let buffer_ptrs = self.resolve_recorded_buffers(bindings.resources, stream_id)?;
         let recorded_count = self.resolve_recorded_count(count, stream_id)?;
-        let pliron_engine = loaded
-            .mlir
-            .repr
-            .clone()
-            .expect("the compiler should refuse a kernel without a representation")
-            .expect_jit();
+        let pliron_engine = loaded.pliron_engine();
         let stream = self.scheduler.stream(&stream_id);
-        stream.capturing.retain_shared(&mut self.shared_pool);
-        stream.record_execute(PendingRecordedKernel {
-            pliron_engine,
-            buffer_ptrs,
-            metadata: bindings.info.data,
-            cube_dim: loaded.mlir.cube_dim,
-            count: recorded_count,
-        });
+        stream.capturing().retain_shared(&mut self.shared_pool);
+        // SAFETY: `resolve_recorded_buffers` and `resolve_recorded_count` touched every buffer's
+        // page and staged cross-stream bindings; relocation is refused while recording, so every
+        // resolved pointer stays fixed until `end_capture` attaches its `PageGuard`s.
+        unsafe {
+            stream.record_execute(PendingRecordedKernel {
+                pliron_engine,
+                buffer_ptrs,
+                metadata: bindings.info.data,
+                cube_dim: loaded.mlir.cube_dim,
+                count: recorded_count,
+            });
+        }
         Ok(())
     }
 
@@ -603,7 +618,7 @@ impl CpuServer {
     fn touch_and_stage_shared(&mut self, binding: &BufferBinding, stream_id: StreamId) {
         self.scheduler
             .stream(&stream_id)
-            .capturing
+            .capturing()
             .touch(binding.stream, binding.memory.descriptor().location());
         if binding.stream != stream_id {
             self.shared_pool.push(binding.memory.clone());
@@ -688,7 +703,7 @@ impl CpuServer {
         size: u64,
         kind: AllocationKind,
     ) -> Result<ManagedMemoryHandle, IoError> {
-        let update = self.scheduler.stream(&stream_id).capturing.page_update();
+        let update = self.scheduler.stream(&stream_id).capturing().page_update();
         if update == PageUpdate::Allow {
             self.scheduler.relocating(stream_id).relocate_when_wanted();
         }
@@ -709,8 +724,8 @@ impl CpuServer {
         err: IoError,
     ) -> Result<ManagedMemoryHandle, IoError> {
         let stream = self.scheduler.stream(&stream_id);
-        if stream.capturing.is_owned_by(stream_id) {
-            stream.capturing.fail(err.clone().into());
+        if stream.capturing().is_owned_by(stream_id) {
+            stream.capturing().fail(err.clone().into());
         }
         Err(err)
     }
@@ -738,21 +753,97 @@ impl CpuServer {
                 .relocating(stream_id)
                 .relocate(RelocationReason::ArenaFull),
             (IoError::PageSizesExhausted { .. }, AllocationKind::GraphOutput) => {}
-            _ => {
-                let _ = self.scheduler.relocating(stream_id).reclaim();
-            }
+            _ => drop(self.scheduler.relocating(stream_id).reclaim()),
         }
     }
 
     /// Reserves room in the separate graph-output arena for every size in `sizes` at once, then
     /// releases those handles so the recording finds the room free without growing pages.
     fn reserve_room_apart(&mut self, stream_id: StreamId, sizes: &[u64]) -> Result<(), IoError> {
-        let reserved = sizes
-            .iter()
-            .map(|&size| self.reserve_with_retry(stream_id, size, AllocationKind::GraphOutput))
-            .collect::<Result<Vec<_>, _>>()?;
-        core::mem::drop(reserved);
-        Ok(())
+        let mut reserved = core::mem::take(&mut self.reserved_pool);
+        let result = sizes.iter().try_for_each(|&size| {
+            let handle = self.reserve_with_retry(stream_id, size, AllocationKind::GraphOutput)?;
+            reserved.push(handle);
+            Ok(())
+        });
+        reserved.clear();
+        self.reserved_pool = reserved;
+        result
+    }
+
+    /// Prepares the room apart for planned kept buffers and outputs before opening a capture,
+    /// aborting the prepared capture if either step fails.
+    fn prepare_capture_room(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.move_planned_kept_apart(stream_id)
+            .and_then(|()| self.reserve_planned_outputs(stream_id))
+            .inspect_err(|_| self.abort_capture(stream_id))
+    }
+
+    fn move_planned_kept_apart(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut kept = core::mem::take(&mut self.kept_pool);
+        kept.extend(
+            self.scheduler
+                .stream(&stream_id)
+                .capturing()
+                .drain_planned_kept(),
+        );
+        let result = self.scheduler.relocating(stream_id).move_apart(&kept);
+        kept.clear();
+        self.kept_pool = kept;
+        result
+    }
+
+    fn reserve_planned_outputs(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut outputs = core::mem::take(&mut self.outputs_pool);
+        outputs.extend(
+            self.scheduler
+                .stream(&stream_id)
+                .capturing()
+                .planned_output_sizes(),
+        );
+        let result = self
+            .reserve_room_apart(stream_id, &outputs)
+            .map_err(ServerError::from);
+        outputs.clear();
+        self.outputs_pool = outputs;
+        result
+    }
+
+    fn abort_capture(&mut self, stream_id: StreamId) {
+        let stream = self.scheduler.stream(&stream_id);
+        stream.discard_recording();
+        stream.capturing().abort();
+    }
+
+    fn fail_initialize_memory(
+        &mut self,
+        stream_id: StreamId,
+        memory: &ManagedMemoryHandle,
+        err: IoError,
+    ) -> ServerError {
+        let err = ServerError::from(err);
+        let (_, failures) = self.scheduler.stream_and_failures(&stream_id);
+        failures.fail_unallocated(&memory.to_binding(), err.clone());
+        err
+    }
+
+    fn fail_end_capture(&mut self, stream_id: StreamId, error: ServerError) -> ServerError {
+        let stream = self.scheduler.stream(&stream_id);
+        let written = stream.capturing().take_recorded();
+        stream.discard_recording();
+        if stream.capturing().is_active() {
+            stream.capturing().abort();
+        }
+        self.scheduler.taint(error.clone(), written.iter());
+        error
+    }
+
+    fn wait_previous_replay(&mut self, last_stream: Option<StreamId>, stream_id: StreamId) {
+        if let Some(prev) = last_stream
+            && prev != stream_id
+        {
+            self.scheduler.stream(&prev).submit();
+        }
     }
 
     /// Guards every page named in `touched` on the stream that owns it.
@@ -776,6 +867,13 @@ impl CpuServer {
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
         validate_write(&desc, &data)?;
+        // A zero-copy read from CPU storage aliases live device memory, which would alias `target`
+        // (self-copy UB) or observe later writes instead of the bytes handed to `write`.
+        let data = if data.may_alias_mutable_storage() {
+            Bytes::from_bytes_vec(data.to_vec())
+        } else {
+            data
+        };
         self.shared_pool.clear();
         self.flush_foreign_streams_for_binding(&desc.handle, stream_id);
         self.touch_and_stage_shared(&desc.handle, stream_id);
@@ -784,8 +882,10 @@ impl CpuServer {
             .get_resource(desc.handle)
             .map_err(ServerError::Io)?;
         let stream = self.scheduler.stream(&stream_id);
-        stream.capturing.retain_shared(&mut self.shared_pool);
-        stream.record_write(data, resource);
+        stream.capturing().retain_shared(&mut self.shared_pool);
+        // SAFETY: `touch_and_stage_shared` recorded `target`'s page while relocation is refused,
+        // and `data` was detached above if it could alias mutable storage.
+        unsafe { stream.record_write(data, resource) };
         Ok(())
     }
 
@@ -982,10 +1082,10 @@ impl Server for CpuServer {
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
         let stream = self.scheduler.stream(&stream_id);
-        let placement = stream.capturing.place(stream_id, size);
+        let placement = stream.capturing().place(stream_id, size);
         let kind = match placement {
             Placement::Output => AllocationKind::GraphOutput,
-            Placement::Pools => stream.capturing.allocation_kind(stream_id),
+            Placement::Pools => stream.capturing().allocation_kind(stream_id),
         };
         let reserved = match self.reserve_with_retry(stream_id, size, kind) {
             Ok(reserved) => reserved,
@@ -993,26 +1093,20 @@ impl Server for CpuServer {
                 if self
                     .scheduler
                     .stream(&stream_id)
-                    .capturing
+                    .capturing()
                     .is_owned_by(stream_id) =>
             {
                 // The recording already failed on it, and `end_capture` reports that: the handle
                 // stays unbound, and whatever uses it belongs to a recording that will not seal.
                 return Ok(());
             }
-            Err(err) => {
-                // Nothing to allocate: the buffer carries the error instead.
-                let err = ServerError::from(err);
-                let (_, failures) = self.scheduler.stream_and_failures(&stream_id);
-                failures.fail_unallocated(&memory.to_binding(), err.clone());
-                return Err(err);
-            }
+            Err(err) => return Err(self.fail_initialize_memory(stream_id, &memory, err)),
         };
         let binding = memory.to_binding();
         let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
         stream.bind(reserved, memory, failures);
         stream
-            .capturing
+            .capturing()
             .allocated(stream_id, size, binding, placement);
         Ok(())
     }
@@ -1045,7 +1139,7 @@ impl Server for CpuServer {
                 .taint(err, descriptors.iter().map(|(desc, _)| &desc.handle));
             return;
         }
-        let recording = self.scheduler.stream(&stream_id).capturing.is_recording();
+        let recording = self.scheduler.stream(&stream_id).is_recording();
         // No health gate, as on every other backend: a failure is the
         // caller's to surface at its next flush, and refusing the write here
         // would leave the buffer unwritten for a caller whose flush has already
@@ -1207,7 +1301,7 @@ impl Server for CpuServer {
         self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
-        stream.capturing.prepare(stream_id)?;
+        stream.capturing().prepare(stream_id)?;
         stream.discard_recording();
         self.scheduler
             .relocating(stream_id)
@@ -1219,7 +1313,7 @@ impl Server for CpuServer {
         self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
-        if !stream.capturing.prepare_retry(stream_id)? {
+        if !stream.capturing().prepare_retry(stream_id)? {
             return Ok(false);
         }
         stream.discard_recording();
@@ -1233,31 +1327,32 @@ impl Server for CpuServer {
         // Refused before resolving or syncing, as on every other backend.
         self.scheduler
             .stream(&stream_id)
-            .capturing
+            .capturing()
             .ensure_planned_by(stream_id)?;
         self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         // Wait for any threadpool work so keepalive bindings drop before checking live outputs.
         stream.submit();
-        stream.capturing.end_run(stream_id)
+        stream.capturing().end_run(stream_id)
     }
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.resolve_pending();
         self.scheduler
             .stream(&stream_id)
-            .capturing
+            .capturing()
             .start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        if self.scheduler.stream(&stream_id).capturing.is_recording() {
-            return Err(ServerError::graph_state(
-                "begin_capture: a graph capture is already recording on this stream",
-            ));
-        }
-        if !self.scheduler.stream(&stream_id).capturing.has_plan() {
+        // Reject before any side effects when no capture is prepared by `stream_id` (including an
+        // already-recording stream, an idle stream with a stale plan, or a pooled neighbour).
+        self.scheduler
+            .stream(&stream_id)
+            .capturing()
+            .ensure_planned_by(stream_id)?;
+        if !self.scheduler.stream(&stream_id).capturing().has_plan() {
             return Err(ServerError::graph_state(
                 "a capture records only after its work was planned: run it once or more \
                  after `graph_prepare`, each run ended by `graph_end_run`",
@@ -1265,22 +1360,9 @@ impl Server for CpuServer {
         }
         self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
-        let kept: Vec<_> = self
-            .scheduler
-            .stream(&stream_id)
-            .capturing
-            .drain_planned_kept()
-            .collect();
-        self.scheduler.relocating(stream_id).move_apart(&kept)?;
-        let outputs: Vec<u64> = self
-            .scheduler
-            .stream(&stream_id)
-            .capturing
-            .planned_output_sizes()
-            .collect();
-        self.reserve_room_apart(stream_id, &outputs)?;
+        self.prepare_capture_room(stream_id)?;
         let stream = self.scheduler.stream(&stream_id);
-        stream.capturing.begin()?;
+        stream.capturing().begin()?;
         stream.discard_recording();
         stream.submit();
         Ok(())
@@ -1289,38 +1371,27 @@ impl Server for CpuServer {
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
         self.shared_pool.clear();
         self.scheduler.execute_streams(vec![stream_id]);
-        let outcome = match self.scheduler.stream(&stream_id).capturing.end(stream_id) {
+        let outcome = match self.scheduler.stream(&stream_id).capturing().end(stream_id) {
             Ok(outcome) => outcome,
-            Err(error) => {
-                let stream = self.scheduler.stream(&stream_id);
-                let written = stream.capturing.take_recorded();
-                stream.discard_recording();
-                if stream.capturing.is_active() {
-                    stream.capturing.abort();
-                }
-                if !written.is_empty() {
-                    self.scheduler.taint(error.clone(), written.iter());
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(self.fail_end_capture(stream_id, error)),
         };
         let stream = self.scheduler.stream(&stream_id);
-        let doomed = stream.capturing.take_failure().map(|reason| {
+        let doomed = stream.capturing().take_failure().map(|reason| {
             ServerError::graph_state(format!(
                 "an operation inside the capture window failed or was skipped, so the \
                  recording is missing an operation and cannot seal: {reason}"
             ))
         });
-        let touched = stream.capturing.take_touched();
-        let retained_shared = stream.capturing.take_retained_shared();
-        let retained_outputs: Vec<_> = stream.capturing.drain_retained_outputs().collect();
-        let diverged = stream.capturing.finish_recording().map(|divergence| {
+        let touched = stream.capturing().take_touched();
+        let retained_shared = stream.capturing().take_retained_shared();
+        let retained_outputs: Vec<_> = stream.capturing().drain_retained_outputs().collect();
+        let diverged = stream.capturing().finish_recording().map(|divergence| {
             ServerError::graph_state(format!(
                 "the recorded run kept a buffer its planning run did not, so the graph cannot \
                  seal: {divergence}"
             ))
         });
-        let written = stream.capturing.take_recorded();
+        let written = stream.capturing().take_recorded();
         let discarded = match (outcome.is_abandoned(), diverged) {
             (true, _) => Some(outcome.abandoned_error(stream_id, doomed)),
             (false, Some(diverged)) => Some(doomed.unwrap_or(diverged)),
@@ -1332,18 +1403,11 @@ impl Server for CpuServer {
             return Err(error);
         }
         let guards = self.guard_touched_pages(&touched);
-        let graph = match self.scheduler.stream(&stream_id).seal_recording(
-            guards,
-            retained_shared,
-            retained_outputs,
-            written.clone(),
-        ) {
-            Ok(graph) => graph,
-            Err(error) => {
-                self.scheduler.taint(error.clone(), written.iter());
-                return Err(error);
-            }
-        };
+        let graph = self
+            .scheduler
+            .stream(&stream_id)
+            .seal_recording(guards, retained_shared, retained_outputs, written.clone())
+            .inspect_err(|error| self.scheduler.taint(error.clone(), written.iter()))?;
         let id = GraphId::new();
         self.graphs.keep(id, graph);
         Ok(id)
@@ -1355,6 +1419,13 @@ impl Server for CpuServer {
                 "replay was given an unknown or already-destroyed graph",
             ));
         };
+        if !self.scheduler.stream(&stream_id).is_recording() {
+            // Resolve deferred launches and flush earlier queued work before `ExecuteScope::over`
+            // puts a provisional taint on the graph's outputs, so an earlier launch or parked
+            // waiter that reads those outputs runs untainted.
+            self.resolve_pending();
+            self.scheduler.execute_streams(vec![stream_id]);
+        }
         let mut written = self.write_set();
         self.graphs.extend_written(graph, &mut written);
         ExecuteScope::over(self, stream_id, written)
@@ -1363,20 +1434,17 @@ impl Server for CpuServer {
                     .scheduler
                     .stream(&stream_id)
                     .reject_while_recording("replay")?;
-                server.resolve_pending();
-                server.scheduler.execute_streams(vec![stream_id]);
-                if let Some(prev) = status.last_stream
-                    && prev != stream_id
-                {
-                    server.scheduler.stream(&prev).submit();
-                }
+                server.wait_previous_replay(status.last_stream, stream_id);
                 server.graphs.mark_replayed(graph, stream_id);
                 let cpu_graph = server
                     .graphs
                     .get_mut(graph)
                     .expect("the graph should remain kept while replaying");
                 let stream = server.scheduler.stream(&stream_id);
-                stream.replay_graph(cpu_graph);
+                // SAFETY: caller upholds `Graph::replay` liveness for all captured handles,
+                // `wait_previous_replay` drained any prior cross-stream replay, and `CpuGraph`
+                // holds page guards for every touched address.
+                unsafe { stream.replay_graph(cpu_graph) };
                 Ok(())
             })
             .into_result()
@@ -1389,11 +1457,7 @@ impl Server for CpuServer {
         self.resolve_pending();
         self.scheduler.execute_streams(vec![stream_id]);
         self.scheduler.stream(&stream_id).submit();
-        if let Some(prev) = last_stream
-            && prev != stream_id
-        {
-            self.scheduler.stream(&prev).submit();
-        }
+        self.wait_previous_replay(last_stream, stream_id);
         drop(cpu_graph);
     }
 }
@@ -1423,12 +1487,11 @@ fn validate_write(desc: &CopyDescriptor, data: &Bytes) -> Result<(), ServerError
     Ok(())
 }
 
-/// Whether a launch may wait for its kernel: one issued for the work, under no override, and on a
-/// stream with no active graph capture. A race's or a provisional run's launch, or one under an
-/// open override, counts to the context it was issued in, which only a launch running on arrival
-/// still has, and a capture window must not defer launches into the batch.
-fn deferrable(purpose: LaunchPurpose, override_open: bool, capturing: bool) -> bool {
-    purpose == LaunchPurpose::Work && !override_open && !capturing
+/// Whether a launch may wait for its kernel: one issued for the work, under no override. A
+/// race's or a provisional run's launch, or one under an open override, counts to the context it
+/// was issued in, which only a launch running on arrival still has.
+fn deferrable(purpose: LaunchPurpose, override_open: bool) -> bool {
+    purpose == LaunchPurpose::Work && !override_open
 }
 
 /// The answer of a parked call: whatever the server sends, asking the device to resolve each
@@ -1535,22 +1598,17 @@ mod deferrable_tests {
 
     #[test]
     fn deferrable_takes_a_plain_work_launch() {
-        assert!(deferrable(LaunchPurpose::Work, false, false));
+        assert!(deferrable(LaunchPurpose::Work, false));
     }
 
     #[test]
     fn deferrable_refuses_a_race_or_provisional_launch() {
-        assert!(!deferrable(LaunchPurpose::Race, false, false));
-        assert!(!deferrable(LaunchPurpose::Provisional, false, false));
+        assert!(!deferrable(LaunchPurpose::Race, false));
+        assert!(!deferrable(LaunchPurpose::Provisional, false));
     }
 
     #[test]
     fn deferrable_refuses_under_an_open_override() {
-        assert!(!deferrable(LaunchPurpose::Work, true, false));
-    }
-
-    #[test]
-    fn deferrable_refuses_while_capturing() {
-        assert!(!deferrable(LaunchPurpose::Work, false, true));
+        assert!(!deferrable(LaunchPurpose::Work, true));
     }
 }

@@ -30,19 +30,6 @@ impl RecordedCount {
     pub fn is_empty_static(&self) -> bool {
         matches!(self, Self::Static([x, y, z]) if *x == 0 || *y == 0 || *z == 0)
     }
-
-    /// Reads the static dimensions directly or decodes the dynamic dimensions from the resource.
-    ///
-    /// # Assumptions
-    ///
-    /// A [`RecordedCount::Dynamic`] resource spans at least [`CUBE_COUNT_BYTES`] readable bytes.
-    pub fn read_dimensions(&self) -> [u32; 3] {
-        match self {
-            Self::Static(dims) => *dims,
-            Self::Dynamic(resource) => decode_cube_count(resource.read())
-                .expect("a recorded dynamic cube count should span at least 12 bytes"),
-        }
-    }
 }
 
 /// Decodes three native-endian `u32` cube-count dimensions from the start of `bytes`.
@@ -112,9 +99,9 @@ impl SharedScratchLayout {
 pub struct PendingRecordedKernel {
     /// Compiled JIT kernel to execute.
     pub pliron_engine: PlironEngine,
-    /// Resolved raw pointers to each buffer binding (before shared-memory slots are filled).
+    /// Position Usage: raw pointers indexed by buffer slot before shared-memory slots are filled.
     pub buffer_ptrs: Vec<*mut c_void>,
-    /// Metadata words passed to the kernel.
+    /// Position Usage: metadata words handed verbatim to the kernel ABI.
     pub metadata: Vec<u64>,
     /// Unit dimensions per cube.
     pub cube_dim: CubeDim,
@@ -143,7 +130,7 @@ pub enum PendingRecordedTask {
     Execute(PendingRecordedKernel),
     /// A recorded host-to-device copy.
     Write {
-        /// Bytes copied on every replay.
+        /// Detached bytes copied on every replay.
         data: Bytes,
         /// Guarded target resource written on every replay.
         target: BytesResource,
@@ -152,13 +139,13 @@ pub enum PendingRecordedTask {
 
 /// One pre-resolved kernel dispatch ready for replay.
 pub struct ReplayKernel {
-    /// Compiled JIT kernel to execute.
+    /// Compiled JIT kernel loaded at capture time.
     pub pliron_engine: PlironEngine,
-    /// Pre-built kernel arguments with shared-memory pointers and `SharedScratch` keepalive wired.
+    /// Pre-built kernel arguments with shared-memory pointers and scratch keepalive wired.
     pub data: PlironData,
-    /// Unit dimensions per cube.
+    /// Per-cube unit layout fixed at capture time.
     pub cube_dim: CubeDim,
-    /// Grid dimensions for the dispatch.
+    /// Static or indirect dispatch count resolved on replay.
     pub count: RecordedCount,
 }
 
@@ -178,7 +165,7 @@ pub enum ReplayTask {
     Execute(ReplayKernel),
     /// A host-to-device copy replayed in order.
     Write {
-        /// Bytes copied into `target`.
+        /// Detached bytes copied into `target`.
         data: Bytes,
         /// Guarded destination buffer.
         target: BytesResource,
@@ -187,15 +174,16 @@ pub enum ReplayTask {
 
 /// A sealed CPU software graph and every resource pinned for its lifetime.
 ///
-/// # Assumptions
-///
-/// Replayed only while caller-owned input and output handles remain live, and dropped only once
-/// every in-flight replay on the threadpool has completed.
-///
 /// # Guarantees
 ///
 /// Keeps every guarded page, cross-stream binding, and graph output allocation alive until drop,
 /// and lists every buffer binding written by the recorded operations in `written`.
+///
+/// # Safety
+///
+/// Replaying a `CpuGraph` requires every caller-owned input and output handle to remain live for
+/// the replay, and dropping a `CpuGraph` requires every in-flight replay on the threadpool to have
+/// completed first.
 #[derive(Debug)]
 pub struct CpuGraph {
     /// Operations to replay in recording order. Arrival Usage.
@@ -226,15 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_count_reads_static_dimensions() {
-        assert_eq!(
-            RecordedCount::Static([2, 3, 4]).read_dimensions(),
-            [2, 3, 4]
-        );
-    }
-
-    #[test]
-    fn recorded_count_reads_dynamic_dimensions_from_bytes_resource() {
+    fn decode_cube_count_decodes_three_dimensions_from_bytes_resource() {
         let mut storage = BytesStorage::default();
         let handle = storage.allocate_bytes(CUBE_COUNT_BYTES as u64).unwrap();
         let mut resource = storage.get(&handle);
@@ -245,7 +225,10 @@ mod tests {
 
         let count = RecordedCount::Dynamic(resource);
         assert!(!count.is_empty_static());
-        assert_eq!(count.read_dimensions(), dims);
+        let RecordedCount::Dynamic(resource) = count else {
+            unreachable!("dynamic count should match Dynamic");
+        };
+        assert_eq!(decode_cube_count(resource.read()).unwrap(), dims);
 
         storage.deallocate(handle.id);
     }

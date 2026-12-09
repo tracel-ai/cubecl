@@ -9,16 +9,17 @@ use cubecl_server::{server::ServerError, storage::BytesStorage};
 /// Owned aligned, zero-initialized host buffer shared sequentially by every kernel of one
 /// [`CpuGraph`](super::CpuGraph).
 ///
-/// # Assumptions
-///
-/// Concurrent mutable accesses to overlapping byte ranges are serialized by the caller's stream
-/// execution order.
-///
 /// # Guarantees
 ///
-/// - [`as_ptr`](Self::as_ptr) stays at a fixed address aligned to at least the requested alignment
-///   until this value drops.
+/// - [`as_ptr`](Self::as_ptr) stays at a fixed address aligned to at least
+///   `align_bytes.max(BytesStorage::ALIGNMENT)` until this value drops.
 /// - Every byte in the allocation starts zero-initialized.
+///
+/// # Safety
+///
+/// Concurrent mutable accesses to overlapping byte ranges must be serialized by the caller's
+/// stream execution order, and no raw pointer derived from [`as_ptr`](Self::as_ptr) may be
+/// dereferenced after this value drops.
 #[derive(Debug)]
 pub struct SharedScratch {
     ptr: *mut u8,
@@ -32,20 +33,19 @@ unsafe impl Send for SharedScratch {}
 unsafe impl Sync for SharedScratch {}
 
 impl SharedScratch {
-    /// Allocates a zero-initialized buffer of `size_bytes` aligned to at least `align_bytes` (and
-    /// at least [`BytesStorage::ALIGNMENT`]). Returns `Ok(None)` when `size_bytes == 0`.
-    ///
-    /// # Assumptions
-    ///
-    /// `align_bytes` is a power of two when `size_bytes > 0`.
+    /// Allocates a non-empty zero-initialized buffer of `size_bytes` aligned to at least
+    /// `align_bytes` (and at least [`BytesStorage::ALIGNMENT`]).
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError::Generic`] when the layout overflows or the host allocator returns
-    /// null.
-    pub fn allocate(size_bytes: usize, align_bytes: usize) -> Result<Option<Self>, ServerError> {
+    /// Returns [`ServerError::Generic`] when `size_bytes == 0`, when `align_bytes` is not a power
+    /// of two or the layout overflows, or when the host allocator returns null.
+    pub fn allocate(size_bytes: usize, align_bytes: usize) -> Result<Self, ServerError> {
         if size_bytes == 0 {
-            return Ok(None);
+            return Err(ServerError::Generic {
+                reason: "shared-memory scratch allocation requires a non-zero size".into(),
+                backtrace: BackTrace::capture(),
+            });
         }
         let align = align_bytes.max(BytesStorage::ALIGNMENT);
         let layout =
@@ -65,10 +65,10 @@ impl SharedScratch {
                 backtrace: BackTrace::capture(),
             });
         }
-        Ok(Some(Self { ptr, layout }))
+        Ok(Self { ptr, layout })
     }
 
-    /// The base pointer of the scratch allocation.
+    /// Raw pointer to the first byte of the owned allocation, kept fixed until drop.
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr
     }
@@ -82,13 +82,13 @@ impl Drop for SharedScratch {
 }
 
 /// Writes aligned shared-memory block pointers from `scratch_base` into `buffer_ptrs`, starting at
-/// `base_slot`, padding `buffer_ptrs` with null pointers when needed.
+/// `base_slot`, padding `buffer_ptrs` with null pointers when shorter than `base_slot + blocks.len()`.
 ///
 /// # Assumptions
 ///
-/// `scratch_base` is aligned to at least the maximum block alignment and points to a buffer at
-/// least as large as [`SharedScratchLayout::for_blocks`](super::SharedScratchLayout::for_blocks)
-/// reports for `blocks`.
+/// `scratch_base` is aligned to at least the maximum block alignment and spans at least
+/// [`SharedScratchLayout::for_blocks`](super::SharedScratchLayout::for_blocks) bytes when any
+/// block has a non-zero size.
 pub fn fill_shared_memory_ptrs(
     blocks: &[SharedMemoryBlock],
     base_slot: usize,
@@ -114,18 +114,16 @@ mod tests {
     use crate::compute::graph::SharedScratchLayout;
 
     #[test]
-    fn allocate_zero_bytes_returns_none() {
-        let scratch = SharedScratch::allocate(0, 64).expect("zero-size allocation should succeed");
-        assert!(scratch.is_none());
+    fn allocate_rejects_zero_size() {
+        assert!(SharedScratch::allocate(0, 64).is_err());
     }
 
     #[test]
     fn allocate_aligns_pointer_and_zeroes_bytes() {
         const SIZE_BYTES: usize = 256;
         const ALIGN_BYTES: usize = 128;
-        let scratch = SharedScratch::allocate(SIZE_BYTES, ALIGN_BYTES)
-            .expect("aligned allocation should succeed")
-            .expect("non-zero allocation should return Some");
+        let scratch =
+            SharedScratch::allocate(SIZE_BYTES, ALIGN_BYTES).expect("allocation should succeed");
         assert_eq!(scratch.as_ptr() as usize % ALIGN_BYTES, 0);
         // SAFETY: `scratch` owns `SIZE_BYTES` zero-initialized bytes.
         let bytes = unsafe { core::slice::from_raw_parts(scratch.as_ptr(), SIZE_BYTES) };
@@ -134,8 +132,7 @@ mod tests {
 
     #[test]
     fn allocate_rejects_non_power_of_two_alignment() {
-        let result = SharedScratch::allocate(64, 96);
-        assert!(result.is_err());
+        assert!(SharedScratch::allocate(64, 96).is_err());
     }
 
     #[test]
@@ -152,8 +149,7 @@ mod tests {
         ];
         let layout = SharedScratchLayout::for_blocks(&blocks);
         let scratch = SharedScratch::allocate(layout.size_bytes, layout.align_bytes)
-            .expect("scratch allocation should succeed")
-            .expect("non-empty blocks should allocate scratch");
+            .expect("scratch allocation should succeed");
         let base = scratch.as_ptr() as usize;
 
         let mut table = Vec::new();
@@ -165,5 +161,20 @@ mod tests {
         assert_eq!(table[2] as usize, base);
         assert_eq!(table[3] as usize, base + 128);
         assert!(base + 128 + 32 <= base + layout.size_bytes);
+    }
+
+    #[test]
+    fn fill_shared_memory_ptrs_overwrites_existing_slots_without_truncating() {
+        let blocks = [SharedMemoryBlock { size: 8, align: 16 }];
+        let scratch = SharedScratch::allocate(64, 64).expect("scratch allocation should succeed");
+        let sentinel = core::ptr::without_provenance_mut::<c_void>(0x100);
+        let mut table = vec![sentinel; 3];
+
+        fill_shared_memory_ptrs(&blocks, 1, scratch.as_ptr(), &mut table);
+
+        assert_eq!(table.len(), 3);
+        assert_eq!(table[0], sentinel);
+        assert_eq!(table[1], scratch.as_ptr() as *mut c_void);
+        assert_eq!(table[2], sentinel);
     }
 }

@@ -1,22 +1,65 @@
 //! Failure, refusal, and lifecycle-error tests for CPU graph capture.
 //!
-//! Serialized through `CAPTURE_LOCK` because the cached CPU client shares a stream pool across
-//! test threads and two concurrent captures mapping onto the same pooled stream would interfere.
+//! Runs on a dedicated test-only [`GraphTestDevice`] / [`GraphTestRuntime`] so capture windows in
+//! `--lib` never share a `CpuServer` or stream pool with parallel `testgen_all!` tests on
+//! [`CpuDevice`](crate::CpuDevice). Serialized internally through `CAPTURE_LOCK`.
 
 use std::sync::Mutex;
 
 use cubecl_common::bytes::Bytes;
+use cubecl_common::device::{Device, DeviceId};
 use cubecl_core as cubecl;
+use cubecl_core::ir::TargetProperties;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::{capture_status, graph_sharing};
 use cubecl_core::server::Handle;
+use cubecl_core::zspace::{Shape, Strides};
 use cubecl_environment::stream::StreamId;
 use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 use cubecl_server::runtime::Runtime;
 
-use crate::CpuRuntime;
+use crate::{CpuRuntime, compute::server::CpuServer};
+
+/// Dedicated device id keeping `--lib` graph-capture tests isolated from `CpuDevice` (`0, 0`).
+#[derive(Clone, PartialEq, Eq, Default, Hash, Debug)]
+struct GraphTestDevice;
+
+impl Device for GraphTestDevice {
+    fn from_id(_device_id: DeviceId) -> Self {
+        Self
+    }
+
+    fn to_id(&self) -> DeviceId {
+        DeviceId::new(0x4752, 0)
+    }
+}
+
+/// Test-only runtime backed by [`CpuServer`] on [`GraphTestDevice`].
+#[derive(Debug, Clone)]
+struct GraphTestRuntime;
+
+impl Runtime for GraphTestRuntime {
+    type Server = CpuServer;
+    type Device = GraphTestDevice;
+
+    fn can_read_tensor(shape: &Shape, strides: &Strides) -> bool {
+        CpuRuntime::can_read_tensor(shape, strides)
+    }
+
+    fn target_properties() -> TargetProperties {
+        CpuRuntime::target_properties()
+    }
+
+    fn enumerate_devices(_: u16) -> Vec<DeviceId> {
+        vec![GraphTestDevice.to_id()]
+    }
+}
 
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+fn graph_client() -> Client {
+    GraphTestRuntime::client(&GraphTestDevice)
+}
 
 /// Two logical streams that fold onto one pooled stream (`id % max_stream_count`).
 fn sharing_one_pooled_stream(seed: u64) -> (StreamId, StreamId) {
@@ -61,19 +104,63 @@ fn input_and_output(client: &Client) -> (Handle, Handle) {
     )
 }
 
-#[test]
-fn lifecycle_state_errors() {
+fn begin_recorded_add_one(client: &Client, input: &Handle, output: &Handle) {
+    client
+        .graph_prepare()
+        .expect("graph_prepare should succeed");
+    launch_add_one(client, input, output);
+    client
+        .graph_end_run()
+        .expect("graph_end_run should succeed");
+    client
+        .start_capture()
+        .expect("start_capture should succeed");
+    launch_add_one(client, input, output);
+}
+
+fn assert_refused_while_recording_without_dooming(
+    action: impl FnOnce(&Client, &Handle) -> bool,
+    description: &str,
+) {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
+    let (input, output) = input_and_output(&client);
+
+    begin_recorded_add_one(&client, &input, &output);
+    assert!(action(&client, &output), "{description}");
+
+    let graph = client.stop_capture().expect("stop_capture should succeed");
+    unsafe { graph.replay() }.expect("replay should enqueue");
+    let out = client.read_one(output).unwrap();
+    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}
+
+#[test]
+fn start_capture_without_prepare_is_rejected() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
 
     assert!(
         client.start_capture().is_err(),
         "start_capture without graph_prepare should be rejected"
     );
+}
+
+#[test]
+fn stop_capture_without_recording_is_rejected() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
+
     assert!(
         client.stop_capture().is_err(),
         "stop_capture without a recording capture should be rejected"
     );
+}
+
+#[test]
+fn second_graph_prepare_while_prepared_is_rejected() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
 
     client
         .graph_prepare()
@@ -82,6 +169,18 @@ fn lifecycle_state_errors() {
         client.graph_prepare().is_err(),
         "a second graph_prepare on a prepared stream should be rejected"
     );
+    // Clean up the prepared capture so later tests start idle.
+    let _ = client.stop_capture();
+}
+
+#[test]
+fn start_capture_without_end_run_is_rejected_and_leaves_stream_usable() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
+
+    client
+        .graph_prepare()
+        .expect("graph_prepare should succeed");
     assert!(
         client.start_capture().is_err(),
         "start_capture without graph_end_run should be rejected"
@@ -89,17 +188,7 @@ fn lifecycle_state_errors() {
 
     // The refused start_capture abandoned the prepared capture, leaving the stream usable again.
     let (input, output) = input_and_output(&client);
-    client
-        .graph_prepare()
-        .expect("graph_prepare after abandon should succeed");
-    launch_add_one(&client, &input, &output);
-    client
-        .graph_end_run()
-        .expect("graph_end_run should succeed");
-    client
-        .start_capture()
-        .expect("start_capture should succeed");
-    launch_add_one(&client, &input, &output);
+    begin_recorded_add_one(&client, &input, &output);
     let graph = client.stop_capture().expect("stop_capture should succeed");
     unsafe { graph.replay() }.expect("replay should enqueue");
     let out = client.read_one(output).unwrap();
@@ -107,22 +196,67 @@ fn lifecycle_state_errors() {
 }
 
 #[test]
-fn mid_capture_allocation_is_rejected() {
+fn start_capture_after_sealed_capture_is_rejected() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let (input, output) = input_and_output(&client);
 
-    client
-        .graph_prepare()
-        .expect("graph_prepare should succeed");
-    launch_add_one(&client, &input, &output);
-    client
-        .graph_end_run()
-        .expect("graph_end_run should succeed");
-    client
-        .start_capture()
-        .expect("start_capture should succeed");
-    launch_add_one(&client, &input, &output);
+    let (_graph, ()) = client
+        .capture(|| launch_add_one(&client, &input, &output))
+        .expect("initial capture should succeed");
+
+    // A sealed capture retains its plan for retries, yet `start_capture` without a fresh
+    // `graph_prepare` must be refused without touching state.
+    assert!(
+        client.start_capture().is_err(),
+        "start_capture from idle after a sealed capture should be rejected"
+    );
+}
+
+#[test]
+fn neighbour_start_capture_is_rejected_without_hijacking_owner() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
+    let (owner, neighbour) = sharing_one_pooled_stream(5_050_001);
+    let (input, output) = owner.executes(|| input_and_output(&client));
+
+    owner.executes(|| {
+        client
+            .graph_prepare()
+            .expect("graph_prepare should succeed");
+        launch_add_one(&client, &input, &output);
+        client
+            .graph_end_run()
+            .expect("graph_end_run should succeed");
+    });
+
+    assert!(
+        neighbour.executes(|| client.start_capture()).is_err(),
+        "a neighbour stream should not open a capture prepared by the owner"
+    );
+
+    // The owner's prepared capture was not hijacked or aborted; it still records and replays.
+    let graph = owner.executes(|| {
+        client
+            .start_capture()
+            .expect("owner start_capture should succeed after neighbour refusal");
+        launch_add_one(&client, &input, &output);
+        client.stop_capture().expect("stop_capture should succeed")
+    });
+    owner.executes(|| {
+        unsafe { graph.replay() }.expect("replay should enqueue");
+        let out = client.read_one(output).unwrap();
+        assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+    });
+}
+
+#[test]
+fn mid_capture_allocation_is_rejected() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
+    let (input, output) = input_and_output(&client);
+
+    begin_recorded_add_one(&client, &input, &output);
 
     // An odd size never allocated before forces a page update that is forbidden while recording.
     const UNPOOLED_BYTES: usize = 3_145_733;
@@ -145,67 +279,32 @@ fn mid_capture_allocation_is_rejected() {
 
 #[test]
 fn read_is_refused_while_recording() {
-    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
-    let (input, output) = input_and_output(&client);
-
-    client
-        .graph_prepare()
-        .expect("graph_prepare should succeed");
-    launch_add_one(&client, &input, &output);
-    client
-        .graph_end_run()
-        .expect("graph_end_run should succeed");
-    client
-        .start_capture()
-        .expect("start_capture should succeed");
-    launch_add_one(&client, &input, &output);
-
-    assert!(
-        client.read_one(output.clone()).is_err(),
-        "read inside a capture window should be refused"
+    assert_refused_while_recording_without_dooming(
+        |client, output| client.read_one(output.clone()).is_err(),
+        "read inside a capture window should be refused",
     );
-
-    // Refusal did not poison the capture: it seals and replays.
-    let graph = client.stop_capture().expect("stop_capture should succeed");
-    unsafe { graph.replay() }.expect("replay should enqueue");
-    let out = client.read_one(output).unwrap();
-    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }
 
 #[test]
 fn sync_is_refused_while_recording() {
-    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
-    let (input, output) = input_and_output(&client);
-
-    client
-        .graph_prepare()
-        .expect("graph_prepare should succeed");
-    launch_add_one(&client, &input, &output);
-    client
-        .graph_end_run()
-        .expect("graph_end_run should succeed");
-    client
-        .start_capture()
-        .expect("start_capture should succeed");
-    launch_add_one(&client, &input, &output);
-
-    assert!(
-        cubecl_environment::future::block_on(client.sync()).is_err(),
-        "sync inside a capture window should be refused"
+    assert_refused_while_recording_without_dooming(
+        |client, _| cubecl_environment::future::block_on(client.sync()).is_err(),
+        "sync inside a capture window should be refused",
     );
-
-    let graph = client.stop_capture().expect("stop_capture should succeed");
-    unsafe { graph.replay() }.expect("replay should enqueue");
-    let out = client.read_one(output).unwrap();
-    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }
 
 #[test]
 fn profile_is_refused_while_recording() {
+    assert_refused_while_recording_without_dooming(
+        |client, _| client.profile(|| (), "while-recording").is_err(),
+        "profile inside a capture window should be refused",
+    );
+}
+
+#[test]
+fn end_profile_is_refused_while_recording() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let (input, output) = input_and_output(&client);
 
     client
@@ -215,16 +314,21 @@ fn profile_is_refused_while_recording() {
     client
         .graph_end_run()
         .expect("graph_end_run should succeed");
-    client
-        .start_capture()
-        .expect("start_capture should succeed");
 
+    let profiled = client.profile(
+        || {
+            client
+                .start_capture()
+                .expect("start_capture should succeed");
+            launch_add_one(&client, &input, &output);
+        },
+        "end-while-recording",
+    );
     assert!(
-        client.profile(|| (), "while-recording").is_err(),
-        "profile inside a capture window should be refused"
+        profiled.is_err(),
+        "end_profile inside a capture window should be refused"
     );
 
-    launch_add_one(&client, &input, &output);
     let graph = client.stop_capture().expect("stop_capture should succeed");
     unsafe { graph.replay() }.expect("replay should enqueue");
     let out = client.read_one(output).unwrap();
@@ -233,37 +337,16 @@ fn profile_is_refused_while_recording() {
 
 #[test]
 fn memory_cleanup_is_refused_while_recording() {
-    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
-    let (input, output) = input_and_output(&client);
-
-    client
-        .graph_prepare()
-        .expect("graph_prepare should succeed");
-    launch_add_one(&client, &input, &output);
-    client
-        .graph_end_run()
-        .expect("graph_end_run should succeed");
-    client
-        .start_capture()
-        .expect("start_capture should succeed");
-    launch_add_one(&client, &input, &output);
-
-    assert!(
-        client.memory_cleanup().is_err(),
-        "memory_cleanup while a stream records should be refused"
+    assert_refused_while_recording_without_dooming(
+        |client, _| client.memory_cleanup().is_err(),
+        "memory_cleanup while a stream records should be refused",
     );
-
-    let graph = client.stop_capture().expect("stop_capture should succeed");
-    unsafe { graph.replay() }.expect("replay should enqueue");
-    let out = client.read_one(output).unwrap();
-    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }
 
 #[test]
 fn tainted_input_dooms_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let (input, output) = input_and_output(&client);
 
     unsafe {
@@ -301,7 +384,7 @@ fn tainted_input_dooms_capture() {
 #[test]
 fn launch_failing_compilation_in_window_dooms_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let output = client.empty(4 * core::mem::size_of::<f32>());
 
     client
@@ -333,13 +416,13 @@ fn launch_failing_compilation_in_window_dooms_capture() {
     );
     client
         .read_one(output)
-        .expect_err("nothing wrote the failed output");
+        .expect_err("reading an output a failed launch left unwritten should fail");
 }
 
 #[test]
 fn refused_capture_taints_recorded_outputs() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let capturing = StreamId { value: 5_000_001 };
     let reader = StreamId { value: 5_000_002 };
 
@@ -349,17 +432,7 @@ fn refused_capture_taints_recorded_outputs() {
     });
 
     capturing.executes(|| {
-        client
-            .graph_prepare()
-            .expect("graph_prepare should succeed");
-        launch_add_one(&client, &input, &output);
-        client
-            .graph_end_run()
-            .expect("graph_end_run should succeed");
-        client
-            .start_capture()
-            .expect("start_capture should succeed");
-        launch_add_one(&client, &input, &output);
+        begin_recorded_add_one(&client, &input, &output);
         // Oversized write fails inside the window, dooming the capture.
         client.write(&bad_target, Bytes::from_bytes_vec(vec![0u8; 64]));
     });
@@ -386,23 +459,11 @@ fn refused_capture_taints_recorded_outputs() {
 #[test]
 fn capture_is_sealed_only_by_owning_logical_stream() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let (owner, neighbour) = sharing_one_pooled_stream(5_100_001);
     let (input, output) = owner.executes(|| input_and_output(&client));
 
-    owner.executes(|| {
-        client
-            .graph_prepare()
-            .expect("graph_prepare should succeed");
-        launch_add_one(&client, &input, &output);
-        client
-            .graph_end_run()
-            .expect("graph_end_run should succeed");
-        client
-            .start_capture()
-            .expect("start_capture should succeed");
-        launch_add_one(&client, &input, &output);
-    });
+    owner.executes(|| begin_recorded_add_one(&client, &input, &output));
 
     let refused = neighbour
         .executes(|| client.stop_capture())
@@ -426,42 +487,53 @@ fn capture_is_sealed_only_by_owning_logical_stream() {
 }
 
 #[test]
-fn neighbour_write_and_launch_are_refused_without_dooming_owner() {
+fn neighbour_write_is_refused_without_dooming_owner() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let (owner, neighbour) = sharing_one_pooled_stream(5_200_001);
     let reader = StreamId { value: 5_200_999 };
 
     let (owner_in, owner_out) = owner.executes(|| input_and_output(&client));
-    let (nbr_in, nbr_out) = reader.executes(|| input_and_output(&client));
+    let (nbr_in, _) = reader.executes(|| input_and_output(&client));
 
-    owner.executes(|| {
-        client
-            .graph_prepare()
-            .expect("graph_prepare should succeed");
-        launch_add_one(&client, &owner_in, &owner_out);
-        client
-            .graph_end_run()
-            .expect("graph_end_run should succeed");
-        client
-            .start_capture()
-            .expect("start_capture should succeed");
-        launch_add_one(&client, &owner_in, &owner_out);
-    });
+    owner.executes(|| begin_recorded_add_one(&client, &owner_in, &owner_out));
 
-    // Neighbour sharing the pooled stream is refused for both write and launch.
     neighbour.executes(|| {
         client.write(
             &nbr_in,
             Bytes::from_bytes_vec(f32::as_bytes(&[9.0, 9.0, 9.0, 9.0]).to_vec()),
         );
-        launch_add_one(&client, &owner_in, &nbr_out);
     });
 
     assert!(
         reader.executes(|| client.read_one(nbr_in.clone())).is_err(),
         "neighbour's refused write should taint its destination"
     );
+
+    let graph = owner
+        .executes(|| client.stop_capture())
+        .expect("neighbour write refusal should not doom the owner's capture");
+    owner.executes(|| {
+        unsafe { graph.replay() }.expect("replay should enqueue");
+        let out = client.read_one(owner_out.clone()).unwrap();
+        assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+    });
+}
+
+#[test]
+fn neighbour_launch_is_refused_without_dooming_owner() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = graph_client();
+    let (owner, neighbour) = sharing_one_pooled_stream(5_250_001);
+    let reader = StreamId { value: 5_250_999 };
+
+    let (owner_in, owner_out) = owner.executes(|| input_and_output(&client));
+    let (_, nbr_out) = reader.executes(|| input_and_output(&client));
+
+    owner.executes(|| begin_recorded_add_one(&client, &owner_in, &owner_out));
+
+    neighbour.executes(|| launch_add_one(&client, &owner_in, &nbr_out));
+
     assert!(
         reader
             .executes(|| client.read_one(nbr_out.clone()))
@@ -469,10 +541,9 @@ fn neighbour_write_and_launch_are_refused_without_dooming_owner() {
         "neighbour's refused launch should taint its output"
     );
 
-    // Owner's capture was not doomed and seals and replays cleanly.
     let graph = owner
         .executes(|| client.stop_capture())
-        .expect("neighbour refusals should not doom the owner's capture");
+        .expect("neighbour launch refusal should not doom the owner's capture");
     owner.executes(|| {
         unsafe { graph.replay() }.expect("replay should enqueue");
         let out = client.read_one(owner_out.clone()).unwrap();
@@ -483,7 +554,7 @@ fn neighbour_write_and_launch_are_refused_without_dooming_owner() {
 #[test]
 fn replay_while_recording_fails_taints_and_recovers() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CpuRuntime::client(&Default::default());
+    let client = graph_client();
     let (input, output) = input_and_output(&client);
 
     let (graph, ()) = client
@@ -516,17 +587,17 @@ fn replay_while_recording_fails_taints_and_recovers() {
 #[test]
 fn recording_keeping_planned_temporary_does_not_seal() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    graph_sharing::a_recording_that_keeps_a_planned_temporary_does_not_seal::<CpuRuntime>();
+    graph_sharing::a_recording_that_keeps_a_planned_temporary_does_not_seal::<GraphTestRuntime>();
 }
 
 #[test]
 fn prepared_capture_ends_at_stop_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    capture_status::a_prepared_capture_ends_at_stop_capture::<CpuRuntime>();
+    capture_status::a_prepared_capture_ends_at_stop_capture::<GraphTestRuntime>();
 }
 
 #[test]
 fn work_that_panics_leaves_no_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    capture_status::a_work_that_panics_leaves_no_capture::<CpuRuntime>();
+    capture_status::a_work_that_panics_leaves_no_capture::<GraphTestRuntime>();
 }

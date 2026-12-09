@@ -1,6 +1,7 @@
 use crate::compute::{
     graph::{
         CpuGraph, GraphRecorder, PendingRecordedKernel, RecordedCount, ReplayKernel, ReplayTask,
+        decode_cube_count,
     },
     memory_provider::CpuMemoryProvider,
     relocation_copier::CpuRelocationCopier,
@@ -45,7 +46,7 @@ pub struct CpuStream {
     /// slice to shared memory, aliasing an input and corrupting it in place.
     pub(crate) shared_memory_management: MemoryManagement<BytesStorage>,
     pub(crate) timestamps: TimestampProfiler,
-    pub(crate) capturing: StreamCapture,
+    capturing: StreamCapture,
     recorder: GraphRecorder,
     threadpool: &'static spin::Mutex<Threadpool>,
     progress: LaunchProgress,
@@ -161,6 +162,16 @@ impl CpuStream {
         self.capturing.is_active()
     }
 
+    /// Whether this pooled stream is actively recording a graph.
+    pub fn is_recording(&self) -> bool {
+        self.capturing.is_recording()
+    }
+
+    /// Capture state of this pooled stream.
+    pub fn capturing(&mut self) -> &mut StreamCapture {
+        &mut self.capturing
+    }
+
     /// Capture state when `stream_id` owns the capture on this pooled stream, or `None` when
     /// another logical stream owns it (so a neighbour cannot record into or doom it).
     pub fn capturing_for(&mut self, stream_id: StreamId) -> Option<&mut StreamCapture> {
@@ -204,13 +215,25 @@ impl CpuStream {
     }
 
     /// Records a resolved kernel launch into the open graph recording.
-    pub fn record_execute(&mut self, kernel: PendingRecordedKernel) {
-        self.recorder.record_execute(kernel);
+    ///
+    /// # Safety
+    ///
+    /// Every pointer in `kernel.buffer_ptrs` and any dynamic count resource must remain at a fixed
+    /// address until [`seal_recording`](Self::seal_recording) guards its page.
+    pub unsafe fn record_execute(&mut self, kernel: PendingRecordedKernel) {
+        // SAFETY: forwarded to `GraphRecorder::record_execute` under the same address invariant.
+        unsafe { self.recorder.record_execute(kernel) };
     }
 
     /// Records a host-to-device write into the open graph recording.
-    pub fn record_write(&mut self, data: Bytes, target: BytesResource) {
-        self.recorder.record_write(data, target);
+    ///
+    /// # Safety
+    ///
+    /// `target` must remain at a fixed address until [`seal_recording`](Self::seal_recording)
+    /// guards its page, and `data` must not alias mutable storage backing `target`.
+    pub unsafe fn record_write(&mut self, data: Bytes, target: BytesResource) {
+        // SAFETY: forwarded to `GraphRecorder::record_write` under the same invariants.
+        unsafe { self.recorder.record_write(data, target) };
     }
 
     /// Discards any recorded operations in place.
@@ -235,10 +258,16 @@ impl CpuStream {
     }
 
     /// Replays every task of `graph` on this stream in recording order.
-    pub fn replay_graph(&mut self, graph: &mut CpuGraph) {
+    ///
+    /// # Safety
+    ///
+    /// Every caller-owned input and output handle referenced by `graph` must remain live for the
+    /// replay, and no prior replay of `graph` may still be in flight on another stream.
+    pub unsafe fn replay_graph(&mut self, graph: &mut CpuGraph) {
         for task in &mut graph.tasks {
             match task {
-                ReplayTask::Execute(kernel) => self.replay_kernel(kernel),
+                // SAFETY: caller guarantees handles remain live and no concurrent replay runs.
+                ReplayTask::Execute(kernel) => unsafe { self.replay_kernel(kernel) },
                 ReplayTask::Write { data, target } => self.replay_write(data, target),
             }
         }
@@ -396,27 +425,117 @@ impl CpuStream {
 }
 
 impl CpuStream {
-    fn replay_kernel(&mut self, kernel: &mut ReplayKernel) {
-        if let RecordedCount::Dynamic(_) = &kernel.count {
-            self.submit();
-            let dims = kernel.count.read_dimensions();
-            if dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
-                return;
-            }
-            kernel.data.builtins[0] = dims[0];
-            kernel.data.builtins[1] = dims[1];
-            kernel.data.builtins[2] = dims[2];
+    /// # Safety
+    ///
+    /// Every buffer and shared-memory pointer inside `kernel.data` must remain valid for the
+    /// lifetime of the dispatched work on the threadpool.
+    unsafe fn replay_kernel(&mut self, kernel: &mut ReplayKernel) {
+        if !self.refresh_dynamic_count(kernel) {
+            return;
         }
-        self.threadpool.lock().dispatch(
-            &kernel.pliron_engine,
-            &kernel.data,
-            kernel.cube_dim,
-            &mut self.progress,
-        );
+        // SAFETY: caller guarantees every pointer in `kernel.data` remains valid while the
+        // threadpool executes this kernel.
+        unsafe {
+            self.threadpool.lock().dispatch(
+                &kernel.pliron_engine,
+                &kernel.data,
+                kernel.cube_dim,
+                &mut self.progress,
+            );
+        }
+    }
+
+    /// Refreshes `kernel.data.builtins` from a dynamic count buffer, returning `false` when the
+    /// grid is empty and the dispatch should be skipped.
+    fn refresh_dynamic_count(&mut self, kernel: &mut ReplayKernel) -> bool {
+        let RecordedCount::Dynamic(resource) = &kernel.count else {
+            return true;
+        };
+        self.submit();
+        let dims = decode_cube_count(resource.read())
+            .expect("a recorded dynamic cube count should span at least 12 bytes");
+        kernel.data.builtins[0] = dims[0];
+        kernel.data.builtins[1] = dims[1];
+        kernel.data.builtins[2] = dims[2];
+        dims[0] != 0 && dims[1] != 0 && dims[2] != 0
     }
 
     fn replay_write(&mut self, data: &Bytes, target: &mut BytesResource) {
         self.submit();
         target.write()[..data.len()].copy_from_slice(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_stream() -> CpuStream {
+        CpuStream::new(
+            MemoryDeviceProperties::new(1 << 20, BytesStorage::ALIGNMENT as u64),
+            MemoryConfiguration::default(),
+            Arc::new(ServerLogger::default()),
+            &DeviceCaptures::default(),
+        )
+    }
+
+    fn start_recording(stream: &mut CpuStream, owner: StreamId) {
+        stream
+            .capturing()
+            .prepare(owner)
+            .expect("prepare should succeed");
+        stream
+            .capturing()
+            .end_run(owner)
+            .expect("end_run should succeed");
+        stream.capturing().begin().expect("begin should succeed");
+    }
+
+    #[test]
+    fn reject_while_recording_allows_idle_stream() {
+        let stream = test_stream();
+        assert!(stream.reject_while_recording("read").is_ok());
+    }
+
+    #[test]
+    fn reject_while_recording_refuses_recording_stream() {
+        let mut stream = test_stream();
+        start_recording(&mut stream, StreamId { value: 1 });
+        let err = stream
+            .reject_while_recording("read")
+            .expect_err("read should be refused while recording");
+        assert!(err.to_string().contains("read"));
+    }
+
+    #[test]
+    fn reject_neighbour_while_recording_allows_idle_stream() {
+        let stream = test_stream();
+        assert!(
+            stream
+                .reject_neighbour_while_recording("launch", StreamId { value: 2 })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reject_neighbour_while_recording_allows_capture_owner() {
+        let mut stream = test_stream();
+        let owner = StreamId { value: 1 };
+        start_recording(&mut stream, owner);
+        assert!(
+            stream
+                .reject_neighbour_while_recording("launch", owner)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reject_neighbour_while_recording_refuses_other_logical_stream() {
+        let mut stream = test_stream();
+        start_recording(&mut stream, StreamId { value: 1 });
+        let err = stream
+            .reject_neighbour_while_recording("launch", StreamId { value: 2 })
+            .expect_err("a neighbour should be refused while another stream records");
+        assert!(err.to_string().contains("launch"));
     }
 }
