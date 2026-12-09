@@ -624,18 +624,18 @@ fn units_owning_keys_take_the_softmax_gradient_keys_first() {
 /// probabilities back from.
 #[test]
 fn an_online_softmax_leaves_its_logsumexp() {
-    leaves_its_logsumexp(0);
+    check_logsumexp_at_probability_scale_exponent(0);
 }
 
 /// Under a probability scale the logsumexp is the plain softmax's: the max kept below the scores'
 /// and the sum's scale cancel.
 #[test]
 fn the_logsumexp_under_a_probability_scale_is_the_unscaled_one() {
-    leaves_its_logsumexp(15);
+    check_logsumexp_at_probability_scale_exponent(15);
 }
 
 /// [`logsumexp_of`] at `probability_scale_exponent`, checked against the host's logsumexp.
-fn leaves_its_logsumexp(probability_scale_exponent: u32) {
+fn check_logsumexp_at_probability_scale_exponent(probability_scale_exponent: u32) {
     let client: Client = cubecl::test_device().client();
     let case = CASE;
     let (reference, [query, key, _, _]) = case.reference(&client);

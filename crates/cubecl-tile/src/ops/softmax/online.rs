@@ -110,6 +110,11 @@ impl<E: Float> OnlineSoftmax<E> {
     /// - [`normalizer`](Self::normalizer), [`recip_l`](Self::recip_l) applied to a sum taken
     ///   against the probabilities, and [`store_logsumexp`](Self::store_logsumexp) give the plain
     ///   softmax's results, to rounding.
+    /// - What [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out is each slice's
+    ///   kept max and its sum `2^exponent` times the plain one: a pair that merges with another
+    ///   kept under the same exponent as two plain pairs do.
+    /// - A slice that has seen nothing live keeps the element's minimum as its max and 0 as its
+    ///   sum, so its probabilities are 0.
     pub fn with_probability_scale(self, #[comptime] exponent: u32) -> OnlineSoftmax<E> {
         OnlineSoftmax::<E> {
             running: self.running,

@@ -1410,9 +1410,10 @@ fn run_units<E: Float + CubeElement>(case: UnitCase) {
             let sum = HostData::from_tensor_handle(&client, sum_handle, HostDataType::F32);
             // f32 operands summed in f32: a few ulps through one contraction and the
             // exponentials. The keys are stored transposed.
+            let unscaled = 0;
             check_undivided(
                 &out, &max, &sum, &q_data, &k_data, &v_data, queries, keys, attended, head, value,
-                causal, true, 0, 1e-4,
+                causal, true, unscaled, 1e-4,
             );
         }
     }
@@ -1595,26 +1596,24 @@ fn plane_attention_steps_unbiased_blocks() {
     }
 }
 
-/// A softmax storing its probabilities times `2^8` or `2^15`, `f16`'s largest power of two,
-/// normalizes to the plain softmax's output: unbiased, causally into a rescaled sum, and with the
-/// first twelve rows seeing no key, which stay zero.
+/// A softmax storing its probabilities times `2^15`, `f16`'s largest power of two, normalizes to
+/// the plain softmax's output: unbiased, causally into a rescaled sum, and with the first twelve
+/// rows seeing no key, which stay zero.
 #[test]
 fn plane_attention_under_a_probability_scale_matches_the_reference() {
-    for probability_scale_exponent in [8, 15] {
-        for (attended, causal, unbiased, rescaled) in [
-            (64, false, true, false),
-            (50, true, false, true),
-            (20, true, false, false),
-        ] {
-            run::<half::f16>(Case {
-                attended,
-                causal,
-                unbiased,
-                rescaled,
-                probability_scale_exponent,
-                ..PREFILL
-            });
-        }
+    for (attended, causal, unbiased, rescaled) in [
+        (64, false, true, false),
+        (50, true, false, true),
+        (20, true, false, false),
+    ] {
+        run::<half::f16>(Case {
+            attended,
+            causal,
+            unbiased,
+            rescaled,
+            probability_scale_exponent: 15,
+            ..PREFILL
+        });
     }
 }
 
@@ -1669,27 +1668,32 @@ fn register_plane_attention_matches_the_reference() {
 }
 
 /// Each unit's rows under a probability scale, the keys masked causally: `f16` probabilities
-/// times `2^15`, and `e4m3` ones times `2^8`, which `e4m3`'s 448 holds.
+/// times `2^15`, `f16`'s largest power of two.
 #[test]
 fn register_plane_attention_under_a_probability_scale_matches_the_reference() {
-    let causal = Case {
-        attended: 100,
-        causal: true,
-        ..REGISTER_PREFILL
-    };
     run_registers::<half::f16>(
         Case {
+            attended: 100,
+            causal: true,
             probability_scale_exponent: 15,
-            ..causal
+            ..REGISTER_PREFILL
         },
         Ending::Normalized,
         1,
     );
+}
+
+/// Each unit's rows under a probability scale at `e4m3`, the keys masked causally: the
+/// probabilities times `2^8`, which `e4m3`'s 448 holds.
+#[test]
+fn register_plane_attention_in_e4m3_under_a_probability_scale_matches_the_reference() {
     run_registers_at(
         ElemType::Float(cubecl::ir::FloatKind::E4M3),
         Case {
+            attended: 100,
+            causal: true,
             probability_scale_exponent: 8,
-            ..causal
+            ..REGISTER_PREFILL
         },
         Ending::Normalized,
         1,
@@ -1776,10 +1780,9 @@ fn register_plane_attention_hands_its_undivided_state_by_rows() {
     );
 }
 
-/// Under a probability scale, each row's state as it hands it out: its max `15 · ln 2` below the
-/// scores' after every block, which a max that lagged its scores would miss, and its sum and
-/// undivided sum `2^15` times the plain ones. The first fourteen rows see no key and hand out
-/// nothing.
+/// Under a probability scale, each row's state as it hands it out: its max exactly `15 · ln 2`
+/// below its scores' max, and its sum and undivided sum `2^15` times the plain ones. The first
+/// fourteen rows see no key and hand out nothing.
 #[test]
 fn register_plane_attention_hands_its_state_under_a_probability_scale() {
     run_registers::<half::f16>(

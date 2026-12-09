@@ -71,8 +71,14 @@ impl FloatKind {
         }
     }
 
-    /// The largest finite value an element of this kind holds, exact: a packed `e2m1x2`'s is one
-    /// `e2m1`'s, and `flex32`'s and `tf32`'s are `f32`'s, the range each is stored in.
+    /// The largest finite value an element of this kind holds, the range a caller scales values
+    /// into before it casts them to the kind.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is exact: every kind's largest finite value is an `f64`.
+    /// - A packed `e2m1x2`'s is one `e2m1`'s, and `flex32`'s and `tf32`'s are `f32`'s, the range
+    ///   each is stored in.
     pub fn largest_finite(&self) -> f64 {
         match self {
             FloatKind::E2M1 | FloatKind::E2M1x2 => e2m1::MAX.to_f64(),
@@ -920,12 +926,22 @@ mod tests {
     }
 
     #[test]
-    fn every_float_kind_reports_its_largest_finite_value() {
-        assert_eq!(FloatKind::E4M3.largest_finite(), 448.0);
-        assert_eq!(FloatKind::E5M2.largest_finite(), 57344.0);
-        assert_eq!(FloatKind::F16.largest_finite(), 65504.0);
-        assert_eq!(FloatKind::BF16.largest_finite(), half::bf16::MAX.to_f64());
-        assert_eq!(FloatKind::TF32.largest_finite(), f32::MAX as f64);
+    fn a_float_kind_reports_its_largest_finite_value() {
+        let f32_max = 3.402_823_466_385_288_6e38;
+        for (kind, largest) in [
+            (FloatKind::E2M1, 6.0),
+            (FloatKind::E2M1x2, 6.0),
+            (FloatKind::E4M3, 448.0),
+            (FloatKind::E5M2, 57344.0),
+            (FloatKind::UE8M0, 1.701_411_834_604_692_3e38),
+            (FloatKind::F16, 65504.0),
+            (FloatKind::BF16, 3.389_531_389_251_535_5e38),
+            (FloatKind::Flex32, f32_max),
+            (FloatKind::TF32, f32_max),
+            (FloatKind::F32, f32_max),
+        ] {
+            assert_eq!(kind.largest_finite(), largest, "{kind:?}");
+        }
     }
 
     #[test]
