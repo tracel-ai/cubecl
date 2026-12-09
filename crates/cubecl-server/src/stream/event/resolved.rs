@@ -105,8 +105,7 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
 
 impl<B: EventStreamSyncer> Drop for ResolvedStreams<'_, B> {
     fn drop(&mut self) {
-        // A hand-off: the collector owns what stays pinned from here.
-        let pinned = core::mem::take(&mut self.pinned);
-        self.gc.collect_pinned(self.tainter, &self.current, pinned);
+        self.gc
+            .collect_pinned(self.tainter, &self.current, &mut self.pinned);
     }
 }

@@ -8,7 +8,7 @@ use core::convert::Infallible;
 /// A backend stream and the tasks queued on it that the scheduler has not run yet.
 #[derive(Debug)]
 pub struct ScheduledStream<B: TaskEnqueuer> {
-    /// The tasks queued on this stream. Arrival usage: pushed per task, handed off whole when
+    /// The tasks queued on this stream. Arrival usage: pushed per task, moved out whole when
     /// the stream executes.
     tasks: Vec<B::Task>,
     stream: B::Stream,
@@ -31,11 +31,9 @@ impl<B: TaskEnqueuer> ScheduledStream<B> {
         self.tasks.len()
     }
 
-    /// Every queued task, in order, leaving none queued. A hand-off: the schedule that runs
-    /// them owns them from here, and the queue keeps a vector of the same capacity.
-    pub fn take_tasks(&mut self) -> Vec<B::Task> {
-        let capacity = self.tasks.capacity();
-        core::mem::replace(&mut self.tasks, Vec::with_capacity(capacity))
+    /// Move every queued task, in order, onto the end of `tasks`, leaving none queued.
+    pub fn move_tasks(&mut self, tasks: &mut Vec<B::Task>) {
+        tasks.append(&mut self.tasks);
     }
 }
 

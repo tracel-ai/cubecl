@@ -3,7 +3,7 @@ use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::{ErrorGraph, ManagedMemoryId};
 use crate::server::BufferBinding;
 use crate::stream::{PoolTainter, StreamPool};
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, vec::Vec};
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
 
@@ -18,10 +18,8 @@ pub struct ForeignWrite {
 
 /// One stream's tasks, as the scheduler runs them.
 pub struct Schedule<B: TaskEnqueuer> {
-    /// The tasks, in order.
-    pub tasks: vec::IntoIter<B::Task>,
-    /// How many tasks there are.
-    pub task_count: usize,
+    /// The tasks. Arrival usage: drained in order, or reversed and popped in order.
+    pub tasks: Vec<B::Task>,
     /// The slot of the stream that queued them.
     pub slot: usize,
 }
@@ -49,6 +47,9 @@ pub struct Scheduler<B: TaskEnqueuer> {
     /// The schedule of each slot about to execute. Scratch usage: filled and drained within
     /// one execution.
     schedules: Vec<Schedule<B>>,
+    /// Emptied task lists, kept to take the next execution's tasks. Arrival usage: popped per
+    /// schedule, pushed back once it ran.
+    spare_tasks: Vec<Vec<B::Task>>,
 }
 
 impl<B: TaskEnqueuer> core::fmt::Debug for Scheduler<B> {
@@ -71,6 +72,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
             foreign_writes: HashMap::default(),
             slots: Vec::new(),
             schedules: Vec::new(),
+            spare_tasks: Vec::new(),
         }
     }
 
@@ -207,17 +209,16 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         for &slot in &self.slots {
             let stream = pool.get_or_insert(&StreamId { value: slot as u64 });
             isolation |= B::requires_isolation(stream.stream());
-            let tasks = stream.take_tasks();
-            self.schedules.push(Schedule {
-                task_count: tasks.len(),
-                tasks: tasks.into_iter(),
-                slot,
-            });
+            let mut tasks = self.spare_tasks.pop().unwrap_or_default();
+            stream.move_tasks(&mut tasks);
+            self.schedules.push(Schedule { tasks, slot });
         }
         match (&self.strategy, isolation) {
             (SchedulerStrategy::Interleave, false) => self.interleave(pool, graph),
             _ => self.sequence(pool, graph),
         }
+        let emptied = self.schedules.drain(..).map(|schedule| schedule.tasks);
+        self.spare_tasks.extend(emptied);
     }
 
     /// Run each schedule on its own stream, in turn.
@@ -226,12 +227,12 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         pool: &mut StreamPool<ScheduledStreamCreator<B>>,
         graph: &mut ErrorGraph,
     ) {
-        for schedule in self.schedules.drain(..) {
+        for schedule in self.schedules.iter_mut() {
             let stream = pool
                 .get_mut_index(schedule.slot)
                 .expect("a scheduled stream should be created")
                 .stream_mut();
-            for task in schedule.tasks {
+            for task in schedule.tasks.drain(..) {
                 B::enqueue(task, stream, graph);
             }
             // Makes sure the tasks are ordered on the compute queue.
@@ -260,21 +261,24 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         let task_count_max = self
             .schedules
             .iter()
-            .map(|schedule| schedule.task_count)
+            .map(|schedule| schedule.tasks.len())
             .max()
             .unwrap_or(0);
+        // Reversed, so popping takes each schedule's tasks in order.
+        for schedule in self.schedules.iter_mut() {
+            schedule.tasks.reverse();
+        }
         for _ in 0..task_count_max {
             for task in self
                 .schedules
                 .iter_mut()
-                .filter_map(|schedule| schedule.tasks.next())
+                .filter_map(|schedule| schedule.tasks.pop())
             {
                 B::enqueue(task, stream, graph);
             }
         }
         // Making sure all tasks are registered to the queue.
         B::flush(stream);
-        self.schedules.clear();
     }
 }
 

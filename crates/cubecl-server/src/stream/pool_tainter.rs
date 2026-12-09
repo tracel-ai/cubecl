@@ -45,9 +45,9 @@ pub struct ReadFailure {
 pub struct PoolTainter<F: StreamCreator<Stream: Tainter>> {
     pool: StreamPool<F>,
     graph: ErrorGraph,
-    /// The write set a scope stages, lent and handed back so a launch allocates nothing for
-    /// it. Scratch usage: emptied each time it is handed back.
-    write_set: Vec<BufferBinding>,
+    /// The write sets scopes stage, lent and handed back so a launch allocates nothing for
+    /// one. Arrival usage: a set lent is popped, a set handed back is pushed, emptied.
+    write_sets: Vec<Vec<BufferBinding>>,
     logger: Arc<ServerLogger>,
 }
 
@@ -57,7 +57,7 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
         Self {
             pool,
             graph: ErrorGraph::default(),
-            write_set: Vec::new(),
+            write_sets: Vec::new(),
             logger,
         }
     }
@@ -191,15 +191,15 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     }
 
     /// An empty write set, lent from the pool [`return_write_set`](Self::return_write_set)
-    /// refills. A hand-off: the caller owns the vector until it gives it back.
+    /// refills: the caller owns the vector until it gives it back.
     pub fn write_set(&mut self) -> Vec<BufferBinding> {
-        core::mem::take(&mut self.write_set)
+        self.write_sets.pop().unwrap_or_default()
     }
 
     /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied.
     pub fn return_write_set(&mut self, mut written: Vec<BufferBinding>) {
         written.clear();
-        self.write_set = written;
+        self.write_sets.push(written);
     }
 
     /// Taint every buffer of `written` with a provisional failure, minted for the scope: the

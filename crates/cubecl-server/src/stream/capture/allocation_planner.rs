@@ -106,7 +106,7 @@ pub struct AllocationPlanner {
     /// there does not match, rebuilt whenever `last` changes.
     next_outputs: Vec<usize>,
     /// The run that just ended, before it becomes `last`. Scratch usage: filled as a run ends,
-    /// compared with `last`, then swapped with it.
+    /// compared with `last`, then moved into it.
     ended: Vec<PlannedAllocation>,
     /// What the planning runs left alive when they ended, unheld: the outputs the caller let go
     /// of since, and whatever the work kept, a cache's buffer say, which no later run allocates
@@ -306,7 +306,8 @@ impl AllocationPlanner {
 
     /// Make the run that just ended the plan, taken from `origin`.
     fn adopt_ended(&mut self, origin: PlanOrigin) {
-        core::mem::swap(&mut self.last, &mut self.ended);
+        self.last.clear();
+        self.last.append(&mut self.ended);
         self.origin = origin;
         let mut next = self.last.len();
         self.next_outputs.clear();

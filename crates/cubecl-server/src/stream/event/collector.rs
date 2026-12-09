@@ -45,9 +45,9 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
     }
 
     /// Release `pinned`, the memory of other streams the work just enqueued on `current` reads,
-    /// once that work is done: on a recording stream its capture holds it for the graph's life,
-    /// otherwise the release stream waits on `current`'s work and the thread releases it once
-    /// the release stream's event is reached.
+    /// once that work is done, leaving `pinned` empty: on a recording stream its capture holds
+    /// it for the graph's life, otherwise the release stream waits on `current`'s work and the
+    /// thread releases it once the release stream's event is reached.
     ///
     /// # Panics
     ///
@@ -56,7 +56,7 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         &self,
         tainter: &mut PoolTainter<EventStreamCreator<B>>,
         current: &StreamId,
-        mut pinned: SharedMemoryBindings,
+        pinned: &mut SharedMemoryBindings,
     ) {
         if pinned.is_empty() {
             return;
@@ -68,8 +68,10 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
             .stream_mut();
         let capture = B::capturing(stream);
         if capture.is_recording() {
-            return capture.retain_shared(&mut pinned);
+            return capture.retain_shared(pinned);
         }
+        let mut held = SharedMemoryBindings::default();
+        held.append(pinned);
         let consumed = B::flush(stream);
         let release = pool
             .special_mut(0)
@@ -78,10 +80,13 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         // Without the dependency, the release stream's event could be reached while the
         // current stream still reads the pinned memory.
         if let Err(err) = B::sync_device(release, consumed) {
-            return release_or_leak(pinned, &err);
+            return release_or_leak(held, &err);
         }
         let event = B::flush(release);
-        self.collect(GcTask { pinned, event });
+        self.collect(GcTask {
+            pinned: held,
+            event,
+        });
     }
 }
 
