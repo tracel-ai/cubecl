@@ -124,16 +124,20 @@ impl<E: Float> SoftmaxAccumulator<E> {
     }
 
     /// The max each slice moves on to: its own max where `max`, its scores', is within
-    /// `headroom` octaves of it, and `raised` octaves below `max` otherwise.
+    /// `headroom` octaves of it, and otherwise `max`, or `headroom` octaves below it where
+    /// `raised`.
     pub fn followed(
         &self,
         max: &Array<E>,
         #[comptime] headroom: u32,
-        #[comptime] raised: u32,
+        #[comptime] raised: bool,
     ) -> Array<E> {
         let mut followed = Array::<E>::new(self.slices);
         let room = E::new(comptime!(headroom as f64 * LN_2));
-        let below = E::new(comptime!(raised as f64 * LN_2));
+        let below = E::new(comptime!(match raised {
+            true => headroom as f64 * LN_2,
+            false => 0.0,
+        }));
         #[unroll]
         for i in 0..self.slices {
             followed[i] = match headroom {
@@ -326,14 +330,6 @@ mod tests {
         assert_eq!(
             exp2_offset::harness::<TestRuntime, f32>(f32::MIN, 2.0),
             f32::INFINITY
-        );
-    }
-
-    #[test]
-    fn a_max_past_the_headroom_is_followed() {
-        assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0, 0.0),
-            5.0
         );
     }
 

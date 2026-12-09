@@ -78,7 +78,7 @@ fn plane_attention<E: Float>(
     #[comptime] over_run: bool,
     #[comptime] rescaled: bool,
     #[comptime] headroom: u32,
-    #[comptime] raised: u32,
+    #[comptime] raised: bool,
     #[define(E)] _dtype: ElemType,
 ) {
     let q = q.tile(&space);
@@ -131,9 +131,12 @@ fn plane_attention<E: Float>(
                     .accumulator::<f32>(&p, &v_p, Semiring::SumProd)
                     .with_scratch(Scratch::OneTile),
             };
-            let mut softmax = OnlineSoftmax::<f32>::along(&score, S)
-                .with_headroom(headroom)
-                .with_raised_probabilities(raised);
+            let softmax = OnlineSoftmax::<f32>::along(&score, S).with_headroom(headroom);
+            let mut softmax = if comptime!(raised) {
+                softmax.with_raised_probabilities()
+            } else {
+                softmax
+            };
             // The query spans no key: staged once, before the walk, where the keys are staged.
             let mut q_s = q_p.stage_for(&walk, StageStorage::STRIDED, None);
             q_s.copy_from(&q_p);
@@ -720,9 +723,9 @@ struct Case {
     /// Octaves the softmax keeps before its max follows a row's scores
     /// ([`OnlineSoftmax::with_headroom`]).
     headroom: u32,
-    /// Octaves the softmax raises its probabilities by, within the headroom
+    /// Whether the softmax raises its probabilities by its whole headroom
     /// ([`OnlineSoftmax::with_raised_probabilities`]) ([`plane_attention`] alone).
-    raised: u32,
+    raised: bool,
     /// The query held in the plane's registers across the walk ([`Tile::held_for`]) rather than
     /// staged ([`register_plane_attention`] alone).
     held: bool,
@@ -1502,7 +1505,7 @@ const PREFILL: Case = Case {
     over_run: false,
     rescaled: false,
     headroom: 0,
-    raised: 0,
+    raised: false,
     held: false,
 };
 
@@ -1601,19 +1604,20 @@ fn plane_attention_rescales_past_a_headroom() {
     }
 }
 
-/// A softmax that raises its probabilities computes what one that does not does: the sum against
-/// the values and the sum of the probabilities carry the same factor, which the normalization
-/// takes out. At the whole headroom, where the max follows every rise, and within it.
+/// A softmax that raises its probabilities by its headroom computes what one that does not does:
+/// the sum against the values and the sum of the probabilities carry the same factor, which the
+/// normalization takes out. At 1 octave, and at 14, where the largest probabilities near `f16`'s
+/// largest value, with a bias and without one.
 #[test]
-fn plane_attention_raises_its_probabilities_within_the_headroom() {
-    for (headroom, raised) in [(1, 1), (14, 8), (14, 14)] {
+fn plane_attention_raises_its_probabilities_by_the_headroom() {
+    for headroom in [1, 14] {
         for (attended, unbiased, rescaled) in [(64, true, false), (50, false, true)] {
             run::<half::f16>(Case {
                 attended,
                 unbiased,
                 rescaled,
                 headroom,
-                raised,
+                raised: true,
                 ..PREFILL
             });
         }
@@ -1662,7 +1666,7 @@ const REGISTER_PREFILL: Case = Case {
     over_run: false,
     rescaled: false,
     headroom: 0,
-    raised: 0,
+    raised: false,
     held: false,
 };
 
@@ -1941,7 +1945,7 @@ fn a_plane_stating_its_tile_holds_a_score_the_tile_cuts() {
         over_run: false,
         rescaled: false,
         headroom: 0,
-        raised: 0,
+        raised: false,
         held: false,
     };
     run_cut::<half::f16>(case);

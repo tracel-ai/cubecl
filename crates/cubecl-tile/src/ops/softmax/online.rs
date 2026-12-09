@@ -39,10 +39,10 @@ pub struct OnlineSoftmax<E: Float> {
     /// ([`with_headroom`](Self::with_headroom)).
     #[cube(comptime)]
     headroom: u32,
-    /// Octaves below a slice's new max its `m` is placed at as it follows it
+    /// Whether a slice's `m` is placed the whole headroom below its new max as it follows it
     /// ([`with_raised_probabilities`](Self::with_raised_probabilities)).
     #[cube(comptime)]
-    raised: u32,
+    raised: bool,
 }
 
 /// Which slice slot `i` of an [`OnlineSoftmax`]'s state keeps.
@@ -107,28 +107,25 @@ impl<E: Float> OnlineSoftmax<E> {
         }
     }
 
-    /// This state with every probability it leaves multiplied by `2^octaves`: where `max` follows
-    /// a slice's scores it is placed `octaves` below their max, so the probabilities of a block
-    /// reach `2^octaves` and its smallest ones keep that many more octaves in an element whose
-    /// range ends near zero. The result is the same to rounding, as under a headroom.
+    /// This state with its probabilities raised by the whole headroom
+    /// ([`with_headroom`](Self::with_headroom)): where `max` follows a slice's scores it is placed
+    /// the headroom below their max, so the largest probabilities of a block reach `2^headroom`
+    /// and its smallest keep that many more octaves, in an element whose range ends near zero.
+    /// `max` then follows every rise of a slice's scores. Without a headroom nothing changes.
     ///
-    /// # Panics
+    /// # Guarantees
     ///
-    /// When `octaves` exceeds the headroom ([`with_headroom`](Self::with_headroom)), which bounds
-    /// every probability: call that first.
-    pub fn with_raised_probabilities(self, #[comptime] octaves: u32) -> OnlineSoftmax<E> {
-        comptime!(assert!(
-            octaves <= self.headroom,
-            "OnlineSoftmax::with_raised_probabilities: {octaves} octaves past a headroom of {}",
-            self.headroom
-        ));
+    /// Every probability is at most `2^headroom`, as under the headroom alone, and the normalized
+    /// output and the logsumexp are the same to rounding: `max` and every sum stand under one
+    /// factor either way.
+    pub fn with_raised_probabilities(self) -> OnlineSoftmax<E> {
         OnlineSoftmax::<E> {
             running: self.running,
             slices: self.slices,
             dimension: self.dimension,
             slots: self.slots,
             headroom: self.headroom,
-            raised: octaves,
+            raised: true,
         }
     }
 
@@ -300,7 +297,7 @@ impl<E: Float> OnlineSoftmax<E> {
     }
 
     /// The max each slice moves on to, `max` its scores': `m` where `max` is within the headroom
-    /// of it.
+    /// of it, and otherwise `max`, or the headroom below it where the probabilities are raised.
     fn followed(&self, max: &Array<E>) -> Array<E> {
         self.running.followed(max, self.headroom, self.raised)
     }
@@ -335,7 +332,7 @@ impl<E: Float> OnlineSoftmax<E> {
             dimension,
             slots,
             headroom: 0u32,
-            raised: 0u32,
+            raised: false,
         }
     }
 
