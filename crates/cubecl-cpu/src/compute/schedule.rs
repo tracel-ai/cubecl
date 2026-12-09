@@ -1,7 +1,9 @@
 use crate::compute::{cpu_kernel::CpuCompiledKernel, stream::CpuStream};
 use cubecl_common::bytes::Bytes;
 use cubecl_core::{
-    CubeDim, MemoryConfiguration, ir::MemoryDeviceProperties, server::MetadataBindingInfo,
+    CubeDim, MemoryConfiguration,
+    ir::MemoryDeviceProperties,
+    server::{DeviceCaptures, MetadataBindingInfo},
 };
 use cubecl_environment::stream::StreamId;
 use cubecl_llvm::PlironEngine;
@@ -101,6 +103,7 @@ pub struct CpuStreamFactory {
     memory_properties: MemoryDeviceProperties,
     memory_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
+    captures: DeviceCaptures,
 }
 
 impl StreamFactory for CpuStreamFactory {
@@ -111,6 +114,7 @@ impl StreamFactory for CpuStreamFactory {
             self.memory_properties.clone(),
             self.memory_config.clone(),
             self.logger.clone(),
+            &self.captures,
         ))
     }
 }
@@ -121,12 +125,14 @@ impl ScheduledCpuBackend {
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
         logger: Arc<ServerLogger>,
+        captures: DeviceCaptures,
     ) -> Self {
         Self {
             factory: CpuStreamFactory {
                 memory_properties,
                 memory_config,
                 logger,
+                captures,
             },
         }
     }
@@ -147,5 +153,12 @@ impl SchedulerStreamBackend for ScheduledCpuBackend {
 
     fn factory(&mut self) -> &mut Self::Factory {
         &mut self.factory
+    }
+
+    fn requires_isolation(stream: &Self::Stream) -> bool {
+        // For the whole prepare → record window: planning runs must prime this
+        // stream's own pools, and recording must keep tasks isolated to this
+        // stream without interleaving.
+        stream.is_capturing()
     }
 }

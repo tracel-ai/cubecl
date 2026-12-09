@@ -5,7 +5,7 @@ use crate::memory_management::relocation::{
 use crate::{
     config::streaming::StreamingLogLevel,
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId, ManagedMemoryId},
+    memory_management::{ErrorGraph, FailureId, ManagedMemoryBinding, ManagedMemoryId},
     server::{BufferBinding, ServerError},
     stream::{FailureStore, Failures, StreamFactory, StreamMemory, StreamPool},
 };
@@ -211,6 +211,26 @@ where
     B: SchedulerStreamBackend,
     B::Stream: StreamRelocator,
 {
+    /// Move every allocation of `kept` that sits on a graph-guarded page on this stream off the
+    /// shared room, after flushing every stream's queued work.
+    ///
+    /// # Errors
+    ///
+    /// Refused while any stream records, and returns any failure reported while allocating or
+    /// copying a kept allocation.
+    pub fn move_apart(&mut self, kept: &[ManagedMemoryBinding]) -> Result<(), ServerError> {
+        if kept.is_empty() {
+            return Ok(());
+        }
+        self.refuse_while_recording()?;
+        self.scheduler.flush_all();
+        // SAFETY: `flush_all` just ran every stream's queued tasks and flushed each stream with
+        // the backend; nothing is issued while the scheduler stays borrowed below.
+        let submitted = unsafe { StreamsSubmitted::new() };
+        let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
+        stream.move_apart(kept, &submitted, failures)
+    }
+
     /// The relocating stream's need, resolved against the bytes every
     /// stream's memory holds.
     fn stream_need(&mut self) -> RelocationNeed {

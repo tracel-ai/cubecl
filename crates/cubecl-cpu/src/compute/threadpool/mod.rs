@@ -81,9 +81,30 @@ impl Threadpool {
             .collect();
         let base_data = PlironData::new(buffer_ptrs, info.data, cube_count, keepalive);
 
+        self.dispatch(&pliron_engine, &base_data, cube_dim, progress);
+    }
+
+    /// Dispatches a pre-built launch across `cube_dim` units ordered on `progress`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every pointer in `base_data.shared.buffer_ptrs` stays valid until `progress` completes all
+    /// units issued by this call.
+    ///
+    /// # Guarantees
+    ///
+    /// Ensures at least `cube_dim.num_elems()` worker threads when `pliron_engine` requires
+    /// cube-wide parallelism, and orders all dispatched units after prior work on `progress`.
+    pub fn dispatch(
+        &mut self,
+        pliron_engine: &PlironEngine,
+        base_data: &PlironData,
+        cube_dim: CubeDim,
+        progress: &mut LaunchProgress,
+    ) {
         // A cube barrier only completes if every unit of the cube is running, so such a kernel
         // needs as many workers as the cube has units.
-        if requirements.needs_parallelism {
+        if pliron_engine.requirements().needs_parallelism {
             self.scheduler.ensure_workers(cube_dim.num_elems() as usize);
         }
 
