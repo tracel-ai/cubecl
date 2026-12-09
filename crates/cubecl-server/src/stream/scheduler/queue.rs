@@ -112,7 +112,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         self.slots.clear();
         for id in stream_ids {
-            let slot = tainter.pool().stream_index(id);
+            let slot = tainter.pool().slot_of(id);
             push_once(&mut self.slots, slot);
         }
         self.execute_slots(tainter);
@@ -123,7 +123,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     pub fn flush_all(&mut self, tainter: &mut PoolTainter<ScheduledStreamCreator<B>>) {
         self.slots.clear();
         let pool = tainter.pool();
-        let slots = pool.stream_ids().map(|id| pool.stream_index(&id));
+        let slots = pool.stream_ids().map(|id| pool.slot_of(&id));
         self.slots.extend(slots);
         self.execute_slots(tainter);
         for stream in tainter.pool_mut().streams_mut() {
@@ -142,11 +142,11 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         args_streams: &[StreamId],
     ) {
         let (pool, _, logger) = tainter.parts_mut();
-        let current = pool.stream_index(&stream_id);
+        let current = pool.slot_of(&stream_id);
         self.slots.clear();
         let foreign = args_streams
             .iter()
-            .map(|arg_stream| (arg_stream, pool.stream_index(arg_stream)))
+            .map(|arg_stream| (arg_stream, pool.slot_of(arg_stream)))
             .filter(|(_, slot)| *slot != current);
         for (arg_stream, slot) in foreign {
             logger.log_streaming(
@@ -184,7 +184,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         if binding.stream == writer {
             return;
         }
-        let writer_slot = pool.stream_index(&writer);
+        let writer_slot = pool.slot_of(&writer);
         self.foreign_writes.insert(
             key,
             ForeignWrite {
@@ -229,7 +229,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         for schedule in self.schedules.iter_mut() {
             let stream = pool
-                .get_mut_index(schedule.slot)
+                .get_mut_slot(schedule.slot)
                 .expect("a scheduled stream should be created")
                 .stream_mut();
             for task in schedule.tasks.drain(..) {
@@ -249,13 +249,13 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         for schedule in self.schedules.iter().skip(1) {
             let stream = pool
-                .get_mut_index(schedule.slot)
+                .get_mut_slot(schedule.slot)
                 .expect("a scheduled stream should be created");
             B::flush(stream.stream_mut());
         }
         let execution = self.schedules[0].slot;
         let stream = pool
-            .get_mut_index(execution)
+            .get_mut_slot(execution)
             .expect("a scheduled stream should be created")
             .stream_mut();
         let task_count_max = self
@@ -291,7 +291,7 @@ fn push_once(slots: &mut Vec<usize>, slot: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{MAX_TASK_COUNT, MockBackend, scheduler, scheduler_with};
+    use super::super::test_backend::{MAX_TASK_COUNT, MockTaskEnqueuer, scheduler, scheduler_with};
     use super::*;
     use crate::server::Handle;
     use crate::stream::SchedulerMultiStream;
@@ -305,7 +305,10 @@ mod tests {
         Handle::new(service, stream, 8).binding()
     }
 
-    fn enqueued(scheduler: &mut SchedulerMultiStream<MockBackend>, stream: StreamId) -> Vec<u32> {
+    fn enqueued(
+        scheduler: &mut SchedulerMultiStream<MockTaskEnqueuer>,
+        stream: StreamId,
+    ) -> Vec<u32> {
         scheduler.get_or_create(&stream).enqueued.clone()
     }
 
@@ -366,7 +369,7 @@ mod tests {
     }
 
     /// Run the tasks queued as 1 and 2 on [`STREAM`] and 3 on [`OTHER`] together.
-    fn run_two_streams(scheduler: &mut SchedulerMultiStream<MockBackend>) {
+    fn run_two_streams(scheduler: &mut SchedulerMultiStream<MockTaskEnqueuer>) {
         scheduler.register(STREAM, 1, &[], &[]);
         scheduler.register(STREAM, 2, &[], &[]);
         scheduler.register(OTHER, 3, &[], &[]);

@@ -11,7 +11,7 @@ use crate::compute::{
         CUBE_COUNT_BYTES, GraphKeeper, PendingRecordedKernel, RecordedCount, decode_cube_count,
     },
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
-    schedule::{BindingsResource, ScheduleTask, ScheduledCpuBackend},
+    schedule::{BindingsResource, CpuTaskEnqueuer, ScheduleTask},
     shared_kernel::SharedKernel,
 };
 use cubecl_common::device::DeviceId;
@@ -81,7 +81,7 @@ use std::time::Instant;
 ///   and `graph_destroy` and drop wait for in-flight threadpool work before releasing graph pins.
 #[derive(Debug)]
 pub struct CpuServer {
-    scheduler: SchedulerMultiStream<ScheduledCpuBackend>,
+    scheduler: SchedulerMultiStream<CpuTaskEnqueuer>,
     utilities: Arc<ServerUtilities>,
     /// The kernels compiled so far, and how to compile another.
     kernels: KernelLoader<CpuKernelCompiler>,
@@ -126,7 +126,7 @@ impl Drop for CpuServer {
 }
 
 impl ScopedWriter for CpuServer {
-    type Streams = SchedulerMultiStream<ScheduledCpuBackend>;
+    type Streams = SchedulerMultiStream<CpuTaskEnqueuer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.scheduler
@@ -155,7 +155,7 @@ impl CpuServer {
             crate::compute::cache::CpuCacheEntry,
         >,
     ) -> Self {
-        let backend = ScheduledCpuBackend::new(
+        let backend = CpuTaskEnqueuer::new(
             memory_properties,
             memory_config,
             utilities.logger.clone(),

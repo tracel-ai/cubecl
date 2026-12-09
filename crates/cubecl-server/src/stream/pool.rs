@@ -64,7 +64,7 @@ impl<F: StreamCreator> StreamPool<F> {
     }
 
     /// The slot `id` folds onto.
-    pub fn stream_index(&self, id: &StreamId) -> usize {
+    pub fn slot_of(&self, id: &StreamId) -> usize {
         id.value as usize % self.max_stream_count
     }
 
@@ -73,12 +73,12 @@ impl<F: StreamCreator> StreamPool<F> {
     /// A lookup must not create one: on CUDA and HIP a stream binds to whichever context is
     /// current, and a buffer's slot was created by its allocation.
     pub fn get(&self, id: &StreamId) -> Option<&F::Stream> {
-        self.streams[self.stream_index(id)].as_ref()
+        self.streams[self.slot_of(id)].as_ref()
     }
 
     /// The stream on `id`'s slot, mutably, when it was created.
     pub fn get_mut(&mut self, id: &StreamId) -> Option<&mut F::Stream> {
-        let index = self.stream_index(id);
+        let index = self.slot_of(id);
         self.streams[index].as_mut()
     }
 
@@ -87,7 +87,7 @@ impl<F: StreamCreator> StreamPool<F> {
     /// # Panics
     ///
     /// When `slot` is past the special streams.
-    pub fn get_mut_index(&mut self, slot: usize) -> Option<&mut F::Stream> {
+    pub fn get_mut_slot(&mut self, slot: usize) -> Option<&mut F::Stream> {
         self.streams[slot].as_mut()
     }
 
@@ -106,7 +106,7 @@ impl<F: StreamCreator> StreamPool<F> {
     ///
     /// The factory's error when the stream has to be created and cannot be.
     pub fn get_or_create(&mut self, id: &StreamId) -> Result<&mut F::Stream, F::Error> {
-        let index = self.stream_index(id);
+        let index = self.slot_of(id);
         self.get_or_create_index(index)
     }
 

@@ -9,7 +9,7 @@ use crate::compute::modules::HipCompiledKernel;
 use crate::compute::status::checked;
 use crate::compute::storage::cpu::PinnedMemoryStorage;
 use crate::compute::storage::gpu::GpuStorage;
-use crate::compute::stream::{HipStreamBackend, Stream};
+use crate::compute::stream::{HipStreamSyncer, Stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_hip_sys::{
     hipMemcpyKind_hipMemcpyDeviceToHost, hipMemcpyKind_hipMemcpyHostToDevice, ihipStream_t,
@@ -74,7 +74,7 @@ impl DeviceStream for Stream {
 pub struct Hip;
 
 impl Driver for Hip {
-    type Backend = HipStreamBackend;
+    type Backend = HipStreamSyncer;
     type Stream = Stream;
     type Context = HipContext;
     type LaunchArgs = [GpuResource];

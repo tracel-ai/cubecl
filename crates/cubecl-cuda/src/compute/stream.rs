@@ -58,7 +58,7 @@ impl Tainter for Stream {
 }
 
 #[derive(new, Debug)]
-pub struct CudaStreamBackend {
+pub struct CudaStreamSyncer {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
@@ -130,7 +130,7 @@ pub(crate) fn create_cuda_stream(
     }
 }
 
-impl EventStreamSyncer for CudaStreamBackend {
+impl EventStreamSyncer for CudaStreamSyncer {
     type Stream = Stream;
     type Event = Fence;
 

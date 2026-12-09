@@ -1,6 +1,7 @@
 mod aligner;
 mod collector;
 mod event_stream;
+mod event_stream_creator;
 mod multi_stream;
 mod resolved;
 mod syncer;
@@ -14,4 +15,5 @@ pub use syncer::EventStreamSyncer;
 
 use aligner::Aligner;
 use collector::GarbageCollector;
-use event_stream::EventStreamCreator;
+use event_stream::EventStream;
+use event_stream_creator::EventStreamCreator;

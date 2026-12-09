@@ -3,6 +3,7 @@ mod multi_stream;
 mod queue;
 mod relocation;
 mod scheduled_stream;
+mod scheduled_stream_creator;
 
 #[cfg(test)]
 mod test_backend;
@@ -12,4 +13,5 @@ pub use multi_stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, Schedu
 pub use relocation::SchedulerRelocation;
 
 use queue::Scheduler;
-use scheduled_stream::ScheduledStreamCreator;
+use scheduled_stream::ScheduledStream;
+use scheduled_stream_creator::ScheduledStreamCreator;

@@ -85,7 +85,7 @@ pub struct BindingsResource {
 
 /// Represents a cpu backend for scheduling tasks on streams.
 #[derive(Debug)]
-pub struct ScheduledCpuBackend {
+pub struct CpuTaskEnqueuer {
     /// Factory for creating cpu streams.
     factory: CpuStreamCreator,
 }
@@ -111,8 +111,8 @@ impl CpuStreamCreator {
     }
 }
 
-impl ScheduledCpuBackend {
-    /// Creates a new [`ScheduledCpuBackend`] with the given configurations.
+impl CpuTaskEnqueuer {
+    /// Creates a new [`CpuTaskEnqueuer`] with the given configurations.
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
@@ -130,7 +130,7 @@ impl ScheduledCpuBackend {
     }
 }
 
-impl TaskEnqueuer for ScheduledCpuBackend {
+impl TaskEnqueuer for CpuTaskEnqueuer {
     type Task = ScheduleTask;
     type Stream = CpuStream;
 

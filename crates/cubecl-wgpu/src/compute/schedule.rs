@@ -75,7 +75,7 @@ pub struct BindingsResource {
 
 /// Represents a WGPU backend for scheduling tasks on streams.
 #[derive(Debug)]
-pub struct ScheduledWgpuBackend {
+pub struct WgpuTaskEnqueuer {
     /// Factory for creating WGPU streams.
     factory: WgpuStreamCreator,
 }
@@ -128,8 +128,8 @@ impl WgpuStreamCreator {
     }
 }
 
-impl ScheduledWgpuBackend {
-    /// Creates a new `ScheduledWgpuBackend` with the given WGPU device, queue, and configurations.
+impl WgpuTaskEnqueuer {
+    /// Creates a new `WgpuTaskEnqueuer` with the given WGPU device, queue, and configurations.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: wgpu::Device,
@@ -217,7 +217,7 @@ impl BindingsResource {
     }
 }
 
-impl TaskEnqueuer for ScheduledWgpuBackend {
+impl TaskEnqueuer for WgpuTaskEnqueuer {
     type Task = ScheduleTask;
     type Stream = WgpuStream;
 

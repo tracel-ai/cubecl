@@ -80,6 +80,7 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     }
 
     /// What the failure ids carried by the device's allocations mean.
+    #[cfg(test)]
     pub fn graph(&self) -> &ErrorGraph {
         &self.graph
     }

@@ -50,13 +50,13 @@ impl Tainter for TestStream {
 }
 
 #[derive(Debug)]
-pub struct Factory {
+pub struct TestStreamCreator {
     config: MemoryConfiguration,
     properties: MemoryDeviceProperties,
     logger: Arc<ServerLogger>,
 }
 
-impl StreamCreator for Factory {
+impl StreamCreator for TestStreamCreator {
     type Stream = TestStream;
     type Error = ServerError;
 
@@ -75,15 +75,15 @@ impl StreamCreator for Factory {
 
 /// A server reduced to its streams, its failures and one capture window.
 pub struct Device {
-    pub tainter: PoolTainter<Factory>,
+    pub tainter: PoolTainter<TestStreamCreator>,
     /// One capture window for the whole device, so the tests can check what a scope tells it.
     pub capture: StreamCapture,
 }
 
 impl TainterLender for Device {
-    type Factory = Factory;
+    type Creator = TestStreamCreator;
 
-    fn lend_tainter(&mut self) -> &mut PoolTainter<Factory> {
+    fn lend_tainter(&mut self) -> &mut PoolTainter<TestStreamCreator> {
         &mut self.tainter
     }
 }
@@ -172,7 +172,7 @@ impl Harness {
     pub fn new(config: MemoryConfiguration, seed: u64) -> Self {
         let properties = MemoryDeviceProperties::new(128 * 1024, 32);
         let logger = Arc::new(ServerLogger::default());
-        let factory = Factory {
+        let factory = TestStreamCreator {
             config,
             properties,
             logger: logger.clone(),

@@ -129,16 +129,16 @@ impl<B: EventStreamSyncer> MultiStream<B> {
 }
 
 impl<B: EventStreamSyncer> TainterLender for MultiStream<B> {
-    type Factory = EventStreamCreator<B>;
+    type Creator = EventStreamCreator<B>;
 
-    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Factory> {
+    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Creator> {
         &mut self.tainter
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{GatedBackend, MAX_STREAM_COUNT, service};
+    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT, service};
     use super::*;
     use crate::memory_management::ManagedMemoryHandle;
     use crate::server::Handle;
@@ -147,8 +147,8 @@ mod tests {
     const PRODUCER: StreamId = StreamId { value: 1 };
     const CONSUMER: StreamId = StreamId { value: 2 };
 
-    fn multi_stream(gate: &Arc<AtomicBool>) -> MultiStream<GatedBackend> {
-        let backend = GatedBackend::new(gate.clone());
+    fn multi_stream(gate: &Arc<AtomicBool>) -> MultiStream<GatedStreamSyncer> {
+        let backend = GatedStreamSyncer::new(gate.clone());
         let mut streams = MultiStream::new(Arc::default(), backend, MAX_STREAM_COUNT);
         streams.resolve(PRODUCER, [].into_iter()).unwrap();
         streams.resolve(CONSUMER, [].into_iter()).unwrap();

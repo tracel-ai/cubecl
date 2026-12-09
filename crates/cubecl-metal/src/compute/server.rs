@@ -10,7 +10,7 @@ use crate::compute::driver::MetalBindings;
 use crate::compute::{Captures, Command, Window};
 use crate::{
     compute::context::MetalContext, compute::pipelines::MetalCompiledKernel,
-    compute::stream::MetalStreamBackend, memory::MetalStorage,
+    compute::stream::MetalStreamSyncer, memory::MetalStorage,
 };
 use cubecl_common::{
     bytes::Bytes,
@@ -49,7 +49,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct MetalServer {
     context: MetalContext,
-    streams: MultiStream<MetalStreamBackend>,
+    streams: MultiStream<MetalStreamSyncer>,
     pub(crate) utilities: Arc<ServerUtilities>,
     timestamps: TimestampProfiler,
     /// The graphs this server has captured — see [`Captures`].
@@ -76,7 +76,7 @@ impl MetalServer {
         );
 
         let backend =
-            MetalStreamBackend::new(device, mem_props, mem_config, logger.clone(), captures);
+            MetalStreamSyncer::new(device, mem_props, mem_config, logger.clone(), captures);
 
         let config = {
             use cubecl_server::config::RuntimeConfig;
@@ -243,7 +243,7 @@ impl MetalServer {
 impl ServerCommunication for MetalServer {}
 
 impl ScopedWriter for MetalServer {
-    type Streams = MultiStream<MetalStreamBackend>;
+    type Streams = MultiStream<MetalStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams

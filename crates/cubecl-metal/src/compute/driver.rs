@@ -9,7 +9,7 @@
 use crate::compute::capture::RecordedDispatch;
 use crate::compute::context::MetalContext;
 use crate::compute::pipelines::MetalCompiledKernel;
-use crate::compute::stream::{MetalEvent, MetalStream, MetalStreamBackend, QueueRef};
+use crate::compute::stream::{MetalEvent, MetalStream, MetalStreamSyncer, QueueRef};
 use crate::memory::{MetalResource, MetalStorage};
 use cubecl_common::bytes::Bytes;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
@@ -85,7 +85,7 @@ pub struct MetalBindings {
 pub(crate) struct Metal;
 
 impl Driver for Metal {
-    type Backend = MetalStreamBackend;
+    type Backend = MetalStreamSyncer;
     type Stream = MetalStream;
     type Context = MetalContext;
     type LaunchArgs = MetalBindings;

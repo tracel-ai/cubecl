@@ -100,7 +100,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
         self.shared.clear();
         let mut analysis = SharedBindingAnalysis::default();
         let (pool, _, logger) = tainter.parts_mut();
-        let current = pool.stream_index(&stream_id);
+        let current = pool.slot_of(&stream_id);
         for handle in handles {
             self.note_foreign(pool, current, handle, &mut analysis.pinned)?;
         }
@@ -147,7 +147,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
         self.events.clear();
         for &origin in &analysis.origins {
             let stream = pool
-                .get_mut_index(origin)
+                .get_mut_slot(origin)
                 .expect("an origin stream should be created by the analysis");
             let event = B::flush(stream.stream_mut());
             self.events.push((origin, stream.cursor(), event));
@@ -180,7 +180,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
         handle: &BufferBinding,
         pinned: &mut SharedMemoryBindings,
     ) -> Result<(), ServerError> {
-        let slot = pool.stream_index(&handle.stream);
+        let slot = pool.slot_of(&handle.stream);
         if slot == current {
             return Ok(());
         }
@@ -200,13 +200,13 @@ impl<B: EventStreamSyncer> core::fmt::Debug for Aligner<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{GatedBackend, binding_on, tainter};
+    use super::super::test_backend::{GatedStreamSyncer, binding_on, tainter};
     use super::*;
 
     const STREAM: StreamId = StreamId { value: 1 };
     const OTHER: StreamId = StreamId { value: 2 };
 
-    fn created(stream_ids: &[StreamId]) -> PoolTainter<EventStreamCreator<GatedBackend>> {
+    fn created(stream_ids: &[StreamId]) -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
         let mut tainter = tainter();
         for id in stream_ids {
             tainter.pool_mut().get_or_create(id).unwrap();
@@ -223,7 +223,7 @@ mod tests {
             .update_shared_bindings(&mut tainter, STREAM, bindings.iter())
             .unwrap();
 
-        let slot = tainter.pool().stream_index(&OTHER);
+        let slot = tainter.pool().slot_of(&OTHER);
         assert_eq!(analysis.origins, BTreeSet::from([slot]));
         assert!(
             !analysis.pinned.is_empty(),
@@ -272,15 +272,12 @@ mod tests {
             .align(&mut tainter, STREAM, [binding_on(OTHER)].iter())
             .unwrap();
 
-        let slot = tainter.pool().stream_index(&OTHER);
+        let slot = tainter.pool().slot_of(&OTHER);
         let stream = tainter.pool().get(&STREAM).unwrap();
         assert_eq!(stream.last_synced(slot), Some(1));
         assert_eq!(cursor, 1);
         let other = tainter.pool().get(&OTHER).unwrap();
-        assert_eq!(
-            other.last_synced(tainter.pool().stream_index(&STREAM)),
-            None
-        );
+        assert_eq!(other.last_synced(tainter.pool().slot_of(&STREAM)), None);
     }
 
     #[test_log::test]

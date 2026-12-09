@@ -21,7 +21,7 @@ use cubecl_server::{
     },
     stream::{MultiStream, ScopedWriter, StreamCapture},
 };
-use fake::{Fake, FakeBackend};
+use fake::{Fake, FakeStreamSyncer};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -297,7 +297,7 @@ struct FakeServer {
     service: ServiceId,
     ctx: (),
     collectives: Collectives<Fake, FakeEvents>,
-    streams: MultiStream<FakeBackend>,
+    streams: MultiStream<FakeStreamSyncer>,
     profiler: EventProfiler<FakeEvents>,
 }
 
@@ -317,7 +317,7 @@ impl CollectiveServer for FakeServer {
         &mut self.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<FakeBackend> {
+    fn streams(&mut self) -> &mut MultiStream<FakeStreamSyncer> {
         &mut self.streams
     }
 
@@ -340,7 +340,7 @@ impl CollectiveServer for FakeServer {
 }
 
 impl ScopedWriter for FakeServer {
-    type Streams = MultiStream<FakeBackend>;
+    type Streams = MultiStream<FakeStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -360,7 +360,11 @@ impl FakeServer {
             service: ServiceId::of::<Self>(device),
             ctx: (),
             collectives: Collectives::new(device),
-            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend::default(), 4),
+            streams: MultiStream::new(
+                Arc::new(ServerLogger::default()),
+                FakeStreamSyncer::default(),
+                4,
+            ),
             profiler: EventProfiler::default(),
         }
     }

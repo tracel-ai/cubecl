@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 pub const MAX_STREAM_COUNT: u8 = 4;
 
-pub struct GatedBackend {
+pub struct GatedStreamSyncer {
     pub gate: Arc<AtomicBool>,
     pub captures: DeviceCaptures,
 }
 
-impl GatedBackend {
+impl GatedStreamSyncer {
     /// A backend whose events are reached once `gate` opens.
     pub fn new(gate: Arc<AtomicBool>) -> Self {
         Self {
@@ -55,7 +55,7 @@ impl Tainter for GatedStream {
     fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
 }
 
-impl EventStreamSyncer for GatedBackend {
+impl EventStreamSyncer for GatedStreamSyncer {
     type Stream = GatedStream;
     type Event = GatedEvent;
 
@@ -92,10 +92,10 @@ impl EventStreamSyncer for GatedBackend {
     }
 }
 
-/// The streams and failures of an open [`GatedBackend`].
-pub fn tainter() -> PoolTainter<EventStreamCreator<GatedBackend>> {
+/// The streams and failures of an open [`GatedStreamSyncer`].
+pub fn tainter() -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
     let pool = StreamPool::new(
-        EventStreamCreator::new(GatedBackend::open()),
+        EventStreamCreator::new(GatedStreamSyncer::open()),
         MAX_STREAM_COUNT,
         1,
     );

@@ -152,7 +152,7 @@ fn relocate<B>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{MockBackend, scheduler};
+    use super::super::test_backend::{MockTaskEnqueuer, scheduler};
     use super::*;
     use crate::memory_management::ManagedMemoryHandle;
     use crate::stream::SchedulerMultiStream;
@@ -160,7 +160,7 @@ mod tests {
     const STREAM: StreamId = StreamId { value: 1 };
     const OTHER: StreamId = StreamId { value: 2 };
 
-    fn created(stream_ids: &[StreamId]) -> SchedulerMultiStream<MockBackend> {
+    fn created(stream_ids: &[StreamId]) -> SchedulerMultiStream<MockTaskEnqueuer> {
         let mut scheduler = scheduler();
         for id in stream_ids {
             scheduler.get_or_create(id);

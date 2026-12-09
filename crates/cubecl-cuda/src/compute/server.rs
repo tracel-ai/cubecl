@@ -1,7 +1,7 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
 use crate::compute::modules::CudaCompiledKernel;
-use crate::compute::{Captures, Command, Window, context::CudaContext, stream::CudaStreamBackend};
+use crate::compute::{Captures, Command, Window, context::CudaContext, stream::CudaStreamSyncer};
 use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
@@ -45,7 +45,7 @@ use std::{ffi::c_void, sync::Arc};
 pub struct CudaServer {
     ctx: CudaContext,
     device_id: DeviceId,
-    streams: MultiStream<CudaStreamBackend>,
+    streams: MultiStream<CudaStreamSyncer>,
     utilities: Arc<ServerUtilities>,
     /// The groups this device has joined — see [`Collectives`].
     collectives: Collectives<Cuda, crate::compute::events::Cuda>,
@@ -690,7 +690,7 @@ impl CollectiveServer for CudaServer {
         &mut self.ctx.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<CudaStreamBackend> {
+    fn streams(&mut self) -> &mut MultiStream<CudaStreamSyncer> {
         &mut self.streams
     }
 
@@ -716,7 +716,7 @@ impl CollectiveServer for CudaServer {
 }
 
 impl ScopedWriter for CudaServer {
-    type Streams = MultiStream<CudaStreamBackend>;
+    type Streams = MultiStream<CudaStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -753,7 +753,7 @@ impl CudaServer {
             device_id,
             streams: MultiStream::new(
                 utilities.logger.clone(),
-                CudaStreamBackend::new(
+                CudaStreamSyncer::new(
                     mem_props,
                     mem_config,
                     utilities.logger.clone(),

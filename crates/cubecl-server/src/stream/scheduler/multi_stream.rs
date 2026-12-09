@@ -169,9 +169,9 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
 }
 
 impl<B: TaskEnqueuer> TainterLender for SchedulerMultiStream<B> {
-    type Factory = ScheduledStreamCreator<B>;
+    type Creator = ScheduledStreamCreator<B>;
 
-    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Factory> {
+    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Creator> {
         &mut self.tainter
     }
 }

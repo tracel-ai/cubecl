@@ -63,7 +63,7 @@ impl Tainter for Stream {
 }
 
 #[derive(new, Debug)]
-pub struct HipStreamBackend {
+pub struct HipStreamSyncer {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
     is_integrated: bool,
@@ -72,7 +72,7 @@ pub struct HipStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl EventStreamSyncer for HipStreamBackend {
+impl EventStreamSyncer for HipStreamSyncer {
     type Stream = Stream;
     type Event = Fence;
 

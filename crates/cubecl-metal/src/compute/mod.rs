@@ -9,7 +9,7 @@ pub mod stream;
 pub use context::MetalContext;
 pub use pipelines::MetalCompiledKernel;
 pub use server::MetalServer;
-pub use stream::{MetalEvent, MetalStream, MetalStreamBackend};
+pub use stream::{MetalEvent, MetalStream, MetalStreamSyncer};
 
 /// One unit of work against the device — the shared
 /// [`Command`](cubecl_server::command::Command), driven by [`driver::Metal`].

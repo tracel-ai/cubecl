@@ -672,7 +672,7 @@ impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
 
 /// Backend for creating Metal streams
 #[derive(Debug)]
-pub struct MetalStreamBackend {
+pub struct MetalStreamSyncer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
@@ -681,7 +681,7 @@ pub struct MetalStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl MetalStreamBackend {
+impl MetalStreamSyncer {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         mem_props: MemoryDeviceProperties,
@@ -699,7 +699,7 @@ impl MetalStreamBackend {
     }
 }
 
-impl EventStreamSyncer for MetalStreamBackend {
+impl EventStreamSyncer for MetalStreamSyncer {
     type Stream = MetalStream;
     type Event = MetalEvent;
 

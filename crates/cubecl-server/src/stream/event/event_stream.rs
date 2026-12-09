@@ -1,7 +1,7 @@
 use super::EventStreamSyncer;
 use crate::memory_management::{ErrorGraph, FailureId};
-use crate::server::{BufferBinding, ServerError};
-use crate::stream::{StreamCreator, Tainter};
+use crate::server::BufferBinding;
+use crate::stream::Tainter;
 use cubecl_environment::collections::HashMap;
 
 /// A backend stream with the order the multi-stream keeps beside it: how far its own work went,
@@ -16,6 +16,15 @@ pub struct EventStream<B: EventStreamSyncer> {
 }
 
 impl<B: EventStreamSyncer> EventStream<B> {
+    /// `stream`, resolved never and waiting on nothing yet.
+    pub fn new(stream: B::Stream) -> Self {
+        Self {
+            stream,
+            cursor: 0,
+            last_synced: HashMap::default(),
+        }
+    }
+
     /// The backend stream.
     pub fn stream(&self) -> &B::Stream {
         &self.stream
@@ -69,31 +78,5 @@ impl<B: EventStreamSyncer> core::fmt::Debug for EventStream<B> {
             .field("cursor", &self.cursor)
             .field("last_synced", &self.last_synced)
             .finish()
-    }
-}
-
-/// Creates the [`EventStream`]s of a multi-stream's pool from its backend.
-#[derive(Debug)]
-pub struct EventStreamCreator<B: EventStreamSyncer> {
-    backend: B,
-}
-
-impl<B: EventStreamSyncer> EventStreamCreator<B> {
-    /// The creator of `backend`'s streams.
-    pub fn new(backend: B) -> Self {
-        Self { backend }
-    }
-}
-
-impl<B: EventStreamSyncer> StreamCreator for EventStreamCreator<B> {
-    type Stream = EventStream<B>;
-    type Error = ServerError;
-
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
-        Ok(EventStream {
-            stream: self.backend.create_stream()?,
-            cursor: 0,
-            last_synced: HashMap::default(),
-        })
     }
 }

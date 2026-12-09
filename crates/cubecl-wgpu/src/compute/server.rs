@@ -8,7 +8,7 @@ use super::storage::{WgpuResource, WgpuStorage};
 use crate::WgpuCompiler;
 use crate::compute::artifact::WgpuArtifactCompiler;
 use crate::compute::pipelines::{MetadataLayout, WgpuPipelines};
-use crate::schedule::{BindingsResource, ScheduleTask, ScheduledWgpuBackend};
+use crate::schedule::{BindingsResource, ScheduleTask, WgpuTaskEnqueuer};
 use alloc::sync::Arc;
 use cubecl_common::pool::LeasePool;
 use cubecl_common::{
@@ -87,7 +87,7 @@ pub struct WgpuServer<C: WgpuCompiler> {
     written_pool: Vec<BufferBinding>,
     /// The pipelines built so far, and how to build another.
     pipelines: KernelLoader<WgpuPipelines<C>>,
-    scheduler: SchedulerMultiStream<ScheduledWgpuBackend>,
+    scheduler: SchedulerMultiStream<WgpuTaskEnqueuer>,
     pub(crate) utilities: Arc<ServerUtilities>,
     /// Reusable buffers for the cross-stream input bindings of each launch.
     shared_bindings_pool: LeasePool<SharedMemoryBindings>,
@@ -101,7 +101,7 @@ pub struct WgpuServer<C: WgpuCompiler> {
 impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {}
 
 impl<C: WgpuCompiler> ScopedWriter for WgpuServer<C> {
-    type Streams = SchedulerMultiStream<ScheduledWgpuBackend>;
+    type Streams = SchedulerMultiStream<WgpuTaskEnqueuer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.scheduler
@@ -135,7 +135,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
     ) -> Self {
         #[cfg(feature = "spirv")]
         let adapter_info = device.adapter_info();
-        let backend_scheduler = ScheduledWgpuBackend::new(
+        let backend_scheduler = WgpuTaskEnqueuer::new(
             device.clone(),
             queue.clone(),
             memory_properties,

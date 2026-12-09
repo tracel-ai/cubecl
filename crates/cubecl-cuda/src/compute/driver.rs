@@ -7,7 +7,7 @@ use crate::compute::events::{Fence, driver_error, poisons_device};
 use crate::compute::modules::CudaCompiledKernel;
 use crate::compute::storage::cpu::PinnedMemoryStorage;
 use crate::compute::storage::gpu::{GpuResource, GpuStorage};
-use crate::compute::stream::{CudaStreamBackend, Stream};
+use crate::compute::stream::{CudaStreamSyncer, Stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
@@ -72,7 +72,7 @@ impl DeviceStream for Stream {
 pub struct Cuda;
 
 impl Driver for Cuda {
-    type Backend = CudaStreamBackend;
+    type Backend = CudaStreamSyncer;
     type Stream = Stream;
     type Context = CudaContext;
     /// The driver takes an array of pointers to the arguments, so a tensor-map

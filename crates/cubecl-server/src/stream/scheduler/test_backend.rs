@@ -76,9 +76,9 @@ impl StreamRelocator for MockStream {
 }
 
 #[derive(Debug, Default)]
-pub struct MockBackend;
+pub struct MockTaskEnqueuer;
 
-impl TaskEnqueuer for MockBackend {
+impl TaskEnqueuer for MockTaskEnqueuer {
     type Task = u32;
     type Stream = MockStream;
 
@@ -99,16 +99,16 @@ impl TaskEnqueuer for MockBackend {
     }
 }
 
-/// A sequential scheduler of [`MockBackend`] streams.
-pub fn scheduler() -> SchedulerMultiStream<MockBackend> {
+/// A sequential scheduler of [`MockTaskEnqueuer`] streams.
+pub fn scheduler() -> SchedulerMultiStream<MockTaskEnqueuer> {
     scheduler_with(SchedulerStrategy::Sequential)
 }
 
-/// A scheduler of [`MockBackend`] streams running by `strategy`.
-pub fn scheduler_with(strategy: SchedulerStrategy) -> SchedulerMultiStream<MockBackend> {
+/// A scheduler of [`MockTaskEnqueuer`] streams running by `strategy`.
+pub fn scheduler_with(strategy: SchedulerStrategy) -> SchedulerMultiStream<MockTaskEnqueuer> {
     SchedulerMultiStream::new(
         Arc::default(),
-        MockBackend::default(),
+        MockTaskEnqueuer::default(),
         SchedulerMultiStreamOptions {
             max_stream_count: MAX_STREAM_COUNT,
             max_task_count: MAX_TASK_COUNT,

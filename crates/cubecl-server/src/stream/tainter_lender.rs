@@ -4,8 +4,8 @@ use super::{PoolTainter, StreamCreator, Tainter};
 /// two multi-streams only: it cannot be named outside the crate.
 pub trait TainterLender {
     /// The creator of the multi-stream's streams.
-    type Factory: StreamCreator<Stream: Tainter>;
+    type Creator: StreamCreator<Stream: Tainter>;
 
     /// The multi-stream's streams and failures.
-    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Factory>;
+    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Creator>;
 }
