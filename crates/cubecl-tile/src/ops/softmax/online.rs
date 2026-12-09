@@ -100,6 +100,8 @@ impl<E: Float> OnlineSoftmax<E> {
     /// - Every state this one merges with, through [`normalizer`](Self::normalizer) or through what
     ///   [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out, has the same
     ///   exponent.
+    /// - Where `exponent` is above 0, `E` holds a score and the kept max to at least `f32`'s
+    ///   precision: a narrower `E`'s rounding of them could carry a probability past `2^exponent`.
     ///
     /// # Guarantees
     ///
@@ -107,7 +109,7 @@ impl<E: Float> OnlineSoftmax<E> {
     ///   exponential's rounding.
     /// - After every block, each slice with a live cell keeps its scores' max so far less
     ///   `exponent · ln 2`: the max follows every rise.
-    /// - [`normalizer`](Self::normalizer), [`recip_l`](Self::recip_l) applied to a sum taken
+    /// - [`normalizer`](Self::normalizer) and [`recip_l`](Self::recip_l), applied to a sum taken
     ///   against the probabilities, and [`store_logsumexp`](Self::store_logsumexp) give the plain
     ///   softmax's results, to rounding.
     /// - What [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out is each slice's

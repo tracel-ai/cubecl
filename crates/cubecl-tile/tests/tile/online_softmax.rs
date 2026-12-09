@@ -1780,9 +1780,9 @@ fn register_plane_attention_hands_its_undivided_state_by_rows() {
     );
 }
 
-/// Under a probability scale, each row's state as it hands it out: its max exactly `15 · ln 2`
-/// below its scores' max, and its sum and undivided sum `2^15` times the plain ones. The first
-/// fourteen rows see no key and hand out nothing.
+/// Under a probability scale, each row's state as it hands it out: its max `15 · ln 2` below its
+/// scores' max, to the check's tolerance, and its sum and undivided sum `2^15` times the plain
+/// ones. The first fourteen rows see no key and hand out nothing.
 #[test]
 fn register_plane_attention_hands_its_state_under_a_probability_scale() {
     run_registers::<half::f16>(
