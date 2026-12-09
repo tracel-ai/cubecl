@@ -3,7 +3,6 @@
 use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::tile::packing::view::values_at;
 use cubecl::prelude::*;
-use cubecl_std::tensor::layout::Coords2d;
 
 use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
@@ -285,12 +284,7 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
-    let RegisterBlock {
-        mr,
-        nr,
-        contracted_per_step,
-        unroll,
-    } = block;
+    let contracted_per_step = block.contracted_per_step;
     let cell = V::value();
     comptime!(assert!(
         cell == contracted_per_step || cell == 1,
@@ -298,32 +292,83 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     ));
     let summed = comptime!(cell == 1);
     let scale_sum = comptime!(summed && semiring == Semiring::SumProd);
-    let mut a = Array::<Vector<E, L>>::new(mr);
+    if comptime!(!lhs_scales.scaled) {
+        rank1_update_along_k_raw::<E, EL, L, ER, V, RL>(
+            lhs, rhs, rhs_scales, c, k_line, columns, block, summed, scale_sum, semiring,
+        );
+    } else {
+        rank1_update_along_k_scaled::<E, EL, L, ER, V, RL>(
+            lhs, lhs_scales, rhs, rhs_scales, c, k_line, columns, block, summed, scale_sum,
+            semiring,
+        );
+    }
+}
+
+/// [`rank1_update_along_k`] when the lhs carries no scales: issue rhs value loads, rhs scale
+/// loads, and native-width lhs loads before widening narrow lhs elements (such as `bf16`) to `E`
+/// one element at a time, overlapping memory loads without inflating register pressure.
+#[cube]
+fn rank1_update_along_k_raw<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    k_line: u32,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] summed: bool,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
+    let groups = nr / columns;
+    let rhs_scaled = comptime!(rhs_scales.scaled);
+
+    let mut rhs_held = Array::<Vector<ER, RL>>::new(groups);
+    #[unroll(unroll)]
+    for g in 0..groups {
+        rhs_held[g] = rhs.read((g as u32, k_line));
+    }
+    let mut rhs_scale_vals = Array::<f32>::new(nr);
+    if rhs_scaled {
+        #[unroll(unroll)]
+        for n in 0..nr {
+            rhs_scale_vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
+        }
+    }
+    let mut a_raw = Array::<Vector<EL, L>>::new(mr);
     #[unroll(unroll)]
     for i in 0..mr {
-        let pos = (i as u32, k_line);
-        a[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+        a_raw[i] = lhs.read((i as u32, k_line));
     }
     #[unroll(unroll)]
-    for g in 0..(nr / columns) {
-        let held = rhs.read((g as u32, k_line));
+    for g in 0..groups {
+        let held = rhs_held[g];
         #[unroll]
         for j in 0..columns {
             let n = g * columns + j;
-            let pos = (n as u32, k_line);
-            // In `E`, so an integer operand doesn't round the scale or wrap.
+            let rhs_scale = if rhs_scaled {
+                rhs_scale_vals[n]
+            } else {
+                1.0f32.runtime()
+            };
             let values =
                 values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
-            let values = scaled_where::<E, L>(values, rhs_scales, pos, !scale_sum);
+            let values = scaled_value_where::<E, L>(values, rhs_scales, rhs_scale, !scale_sum);
             #[unroll(unroll)]
             for i in 0..mr {
                 let at = block_cell(i, n, nr);
-                c[at] = run_step::<E, L, V>(
+                c[at] = run_step_raw::<E, EL, L, V>(
                     c[at],
-                    a[i],
+                    a_raw[i],
                     values,
                     rhs_scales,
-                    pos,
+                    rhs_scale,
                     contracted_per_step,
                     summed,
                     scale_sum,
@@ -334,42 +379,119 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     }
 }
 
-/// `values` under `scales` at `pos` where `scaled`, as they are otherwise.
+/// [`rank1_update_along_k`] when the lhs carries scales.
 #[cube]
-fn scaled_where<E: Numeric, W: Size>(
+fn rank1_update_along_k_scaled<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    k_line: u32,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] summed: bool,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
+    let groups = nr / columns;
+    let rhs_scaled = comptime!(rhs_scales.scaled);
+
+    let mut rhs_held = Array::<Vector<ER, RL>>::new(groups);
+    #[unroll(unroll)]
+    for g in 0..groups {
+        rhs_held[g] = rhs.read((g as u32, k_line));
+    }
+    let mut rhs_scale_vals = Array::<f32>::new(nr);
+    if rhs_scaled {
+        #[unroll(unroll)]
+        for n in 0..nr {
+            rhs_scale_vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
+        }
+    }
+    let mut a_wide = Array::<Vector<E, L>>::new(mr);
+    #[unroll(unroll)]
+    for i in 0..mr {
+        let pos = (i as u32, k_line);
+        a_wide[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+    }
+    #[unroll(unroll)]
+    for g in 0..groups {
+        let held = rhs_held[g];
+        #[unroll]
+        for j in 0..columns {
+            let n = g * columns + j;
+            let rhs_scale = if rhs_scaled {
+                rhs_scale_vals[n]
+            } else {
+                1.0f32.runtime()
+            };
+            let values =
+                values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
+            let values = scaled_value_where::<E, L>(values, rhs_scales, rhs_scale, !scale_sum);
+            #[unroll(unroll)]
+            for i in 0..mr {
+                let at = block_cell(i, n, nr);
+                c[at] = run_step_raw::<E, E, L, V>(
+                    c[at],
+                    a_wide[i],
+                    values,
+                    rhs_scales,
+                    rhs_scale,
+                    contracted_per_step,
+                    summed,
+                    scale_sum,
+                    semiring,
+                );
+            }
+        }
+    }
+}
+
+/// `values` under preloaded `scale` where `scaled`, as they are otherwise.
+#[cube]
+fn scaled_value_where<E: Numeric, W: Size>(
     values: Vector<E, W>,
     scales: &FactorReader,
-    pos: Coords2d,
+    scale: f32,
     #[comptime] scaled: bool,
 ) -> Vector<E, W> {
     if scaled {
-        scales.apply::<E, W>(values, pos)
+        scales.apply_scale::<E, W>(values, scale)
     } else {
         values
     }
 }
 
-/// `cell` after one step of the run `a · values`: their sum combined in, under the rhs's scale
-/// where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
+/// `cell` after one step of the run `a · values`: their sum combined in, under the preloaded rhs
+/// `scale` where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
+/// Keeps `a` in its native element `EA` until each element is consumed so narrow operands do not
+/// widen all `mr` rows at once.
 #[cube]
-fn run_step<E: Numeric, L: Size, V: Size>(
+fn run_step_raw<E: Numeric, EA: Numeric, L: Size, V: Size>(
     cell: Vector<E, V>,
-    a: Vector<E, L>,
+    a: Vector<EA, L>,
     values: Vector<E, L>,
     rhs_scales: &FactorReader,
-    pos: Coords2d,
+    scale: f32,
     #[comptime] contracted_per_step: usize,
     #[comptime] summed: bool,
     #[comptime] scale_sum: bool,
     #[comptime] semiring: Semiring,
 ) -> Vector<E, V> {
     if summed {
-        summed_run_step::<E, L, V>(
+        summed_run_step_raw::<E, EA, L, V>(
             cell,
             a,
             values,
             rhs_scales,
-            pos,
+            scale,
             contracted_per_step,
             scale_sum,
             semiring,
@@ -383,14 +505,14 @@ fn run_step<E: Numeric, L: Size, V: Size>(
     }
 }
 
-/// [`run_step`] into a cell that takes the run's sum.
+/// [`run_step_raw`] into a cell that takes the run's sum.
 #[cube]
-fn summed_run_step<E: Numeric, L: Size, V: Size>(
+fn summed_run_step_raw<E: Numeric, EA: Numeric, L: Size, V: Size>(
     cell: Vector<E, V>,
-    a: Vector<E, L>,
+    a: Vector<EA, L>,
     values: Vector<E, L>,
     rhs_scales: &FactorReader,
-    pos: Coords2d,
+    scale: f32,
     #[comptime] contracted_per_step: usize,
     #[comptime] scale_sum: bool,
     #[comptime] semiring: Semiring,
@@ -404,7 +526,7 @@ fn summed_run_step<E: Numeric, L: Size, V: Size>(
             sum,
         );
     }
-    let sum = scaled_where::<E, V>(sum, rhs_scales, pos, scale_sum);
+    let sum = scaled_value_where::<E, V>(sum, rhs_scales, scale, scale_sum);
     semiring.add().combine::<Vector<E, V>>(cell, sum)
 }
 

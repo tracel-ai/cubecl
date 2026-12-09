@@ -2,9 +2,11 @@
 
 use crate::tile::kind::memory::base::Guard;
 use cubecl::e2m1;
+use cubecl::ir::features::{EmulatedInstruction, Plane};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::quant::scheme::QuantValue;
+use half::bf16;
 
 use crate::kind::Field;
 
@@ -137,7 +139,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let mem = this.mem("Tile::dequantize_from");
     let start = load.start(line, &space);
     let held = stored.read(load.index(&start, &space));
-    let through_products = reads_products::<O>(
+    let product_table = reads_products::<O>(
         comptime!(LoadDecode {
             stored_as,
             loaded: sw,
@@ -160,7 +162,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         let decode = ScaledDecode::under::<O>(
             this.carried_scales()
                 .at_coords(&first, space.clone(), comptime!(Guard::Checked)),
-            through_products,
+            product_table,
         );
         decode.write_lines::<S, O, I, WP, VW>(
             held,
@@ -219,43 +221,76 @@ impl LoadDecode {
     }
 }
 
-/// Whether a load decodes into `O`, 8 bits a value, by looking each of its codes up in their
-/// products with its scale ([`ScaledDecode`]): the codes index no table of their own.
+/// Whether a load decodes into `O` by looking each of its `e2m1` codes up in their products with
+/// its scale ([`ScaledDecode`]): 8-bit floats always, and `bf16` when the device emulates `bf16`
+/// conversion in software and has a native byte permute instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum ProductTable {
+    None,
+    Fp8,
+    Bf16,
+}
+
 #[cube]
-fn reads_products<O: Numeric>(#[comptime] load: LoadDecode, mem: &Memory) -> comptime_type!(bool) {
+fn reads_products<O: Numeric>(
+    #[comptime] load: LoadDecode,
+    mem: &Memory,
+) -> comptime_type!(ProductTable) {
     let into_fp8 = is_fp8::<O>();
-    comptime!(into_fp8 && load.holds_e2m1_words() && !mem.codebook().present())
+    let into_bf16 = is_bf16::<O>();
+    let bf16_table = bf16_product_table_eligible();
+    comptime!(if !load.holds_e2m1_words() || mem.codebook().present() {
+        ProductTable::None
+    } else if into_fp8 {
+        ProductTable::Fp8
+    } else if into_bf16 && bf16_table {
+        ProductTable::Bf16
+    } else {
+        ProductTable::None
+    })
 }
 
 /// The values under one scale as their codes decode: the scale, and, for `e2m1` codes decoded into
-/// an 8-bit float, the product of every magnitude a code holds with it, which a code's value is
-/// looked up in rather than multiplied. Every value is the same whichever way it is made: its
-/// product in `f32`, rounded once.
+/// an 8-bit float or emulated `bf16`, the product of every magnitude a code holds with it, which a
+/// code's value is looked up in rather than multiplied. Every value is the same whichever way it
+/// is made: its product in `f32`, rounded once.
 #[derive(CubeType, Clone)]
 struct ScaledDecode {
     pub scale: f32,
-    /// The products of the magnitudes of codes 0 to 3, a byte each; zero where the values are
-    /// multiplied.
+    /// For FP8: products of codes 0..4 (low) and 4..8 (high), a byte each.
+    /// For BF16: low bytes of codes 0..4 (`products_low`) and 4..8 (`products_high`), and high
+    /// bytes of codes 0..4 (`products_hi_low`) and 4..8 (`products_hi_high`).
     pub products_low: u32,
-    /// Those of codes 4 to 7.
     pub products_high: u32,
+    pub products_hi_low: u32,
+    pub products_hi_high: u32,
     #[cube(comptime)]
-    pub through_products: bool,
+    pub table: ProductTable,
 }
 
 #[cube]
 impl ScaledDecode {
-    fn under<O: Numeric>(scale: f32, #[comptime] through_products: bool) -> ScaledDecode {
-        let (products_low, products_high) = if through_products {
-            e2m1_products_scaled_by::<O>(scale)
-        } else {
-            (0u32.runtime(), 0u32.runtime())
+    fn under<O: Numeric>(scale: f32, #[comptime] table: ProductTable) -> ScaledDecode {
+        let (products_low, products_high, products_hi_low, products_hi_high) = match table {
+            ProductTable::Fp8 => {
+                let (low, high) = e2m1_products_scaled_by::<O>(scale);
+                (low, high, 0u32.runtime(), 0u32.runtime())
+            }
+            ProductTable::Bf16 => e2m1_bf16_products_scaled_by(scale),
+            ProductTable::None => (
+                0u32.runtime(),
+                0u32.runtime(),
+                0u32.runtime(),
+                0u32.runtime(),
+            ),
         };
         ScaledDecode {
             scale,
             products_low,
             products_high,
-            through_products,
+            products_hi_low,
+            products_hi_high,
+            table,
         }
     }
 
@@ -296,15 +331,17 @@ impl ScaledDecode {
         mem: &Memory,
         #[comptime] stored_as: Packing,
     ) -> Vector<O, VW> {
-        if comptime!(self.through_products) {
-            self.looked_up::<O, I, WP, VW>(held, offset)
-        } else {
-            decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
+        match comptime!(self.table) {
+            ProductTable::Fp8 => self.looked_up_fp8::<O, I, WP, VW>(held, offset),
+            ProductTable::Bf16 => self.looked_up_bf16::<O, I, WP, VW>(held, offset),
+            ProductTable::None => {
+                decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
+            }
         }
     }
 
-    /// The `VW` values of `e2m1` codes of `held` from `offset` on, eight a word.
-    fn looked_up<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    /// The `VW` values of `e2m1` codes of `held` from `offset` on, eight a word, as 8-bit floats.
+    fn looked_up_fp8<O: Numeric, I: Numeric, WP: Size, VW: Size>(
         &self,
         held: Vector<I, WP>,
         #[comptime] offset: usize,
@@ -320,6 +357,33 @@ impl ScaledDecode {
             bytes.insert(2 * w + 1, high);
         }
         Vector::<O, VW>::reinterpret(bytes)
+    }
+
+    /// The `VW` values of `e2m1` codes of `held` from `offset` on, eight a word, as `bf16`.
+    fn looked_up_bf16<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+        &self,
+        held: Vector<I, WP>,
+        #[comptime] offset: usize,
+    ) -> Vector<O, VW> {
+        let width = VW::value();
+        let size!(VB) = comptime!(width / BF16_PER_WORD);
+        let mut words = Vector::<u32, VB>::empty();
+        #[unroll]
+        for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
+            let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
+            let (w0, w1, w2, w3) = e2m1_word_looked_up_bf16(
+                word,
+                self.products_low,
+                self.products_high,
+                self.products_hi_low,
+                self.products_hi_high,
+            );
+            words.insert(4 * w, w0);
+            words.insert(4 * w + 1, w1);
+            words.insert(4 * w + 2, w2);
+            words.insert(4 * w + 3, w3);
+        }
+        Vector::<O, VW>::reinterpret(words)
     }
 }
 
@@ -512,7 +576,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
     let lines = Walk::copy(&fill, comptime!(loads).runtime());
     let mem = src.mem("Tile::store_decoded");
-    let through_products = reads_products::<O>(
+    let product_table = reads_products::<O>(
         comptime!(LoadDecode {
             stored_as,
             loaded: sw,
@@ -538,7 +602,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
                 &inner,
                 &lines,
                 coarse,
-                through_products,
+                product_table,
                 mem,
                 t,
                 &landed,
@@ -559,7 +623,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     inner: &Tile,
     lines: &Walk,
     coarse: f32,
-    #[comptime] through_products: bool,
+    #[comptime] product_table: ProductTable,
     mem: &Memory,
     #[comptime] t: usize,
     #[comptime] landed: &DecodedLanding,
@@ -577,7 +641,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &landed.space,
         );
         let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
-        let decode = ScaledDecode::under::<O>(block * coarse, through_products);
+        let decode = ScaledDecode::under::<O>(block * coarse, product_table);
         decode.write_lines::<S, O, I, WP, VW>(
             held,
             out,
@@ -683,6 +747,8 @@ fn decode_line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 const E2M1_CODES_PER_WORD: usize = 8;
 /// Values of an 8-bit float a word holds.
 const FP8_PER_WORD: usize = 4;
+/// Values of a 16-bit float a word holds.
+const BF16_PER_WORD: usize = 2;
 /// The magnitude of each `e2m1` code of a word, its sign, and the codes a byte apart they lie in.
 const CODE_MAGNITUDES: u32 = 0x0707_0707;
 const CODE_SIGNS: u32 = 0x0808_0808;
@@ -690,6 +756,12 @@ const CODE_BITS: u32 = 4;
 /// Which of two words' bytes make the first and the second half of them interleaved.
 const INTERLEAVED_LOW: u32 = 0x0501_0400;
 const INTERLEAVED_HIGH: u32 = 0x0703_0602;
+/// Select the low bytes or high bytes of four 16-bit values held in two `u32` words.
+const LOW_BYTES_OF_HALVES: u32 = 0x0604_0200;
+const HIGH_BYTES_OF_HALVES: u32 = 0x0705_0301;
+/// Interleave 16-bit halves from two `u32` words (`[a.lo, b.lo]` and `[a.hi, b.hi]`).
+const INTERLEAVED_HALVES_LOW: u32 = 0x0504_0100;
+const INTERLEAVED_HALVES_HIGH: u32 = 0x0706_0302;
 
 /// The products of the eight magnitudes of an `e2m1` code with `scale`, as `O`, 8 bits each: those
 /// of codes 0 to 3 in the first word, 4 to 7 in the second.
@@ -733,6 +805,100 @@ fn e2m1_word_looked_up(word: u32, products_low: u32, products_high: u32) -> (u32
     )
 }
 
+/// Pack two `f32` values rounded to `bf16` into one `u32` (first in low 16 bits, second in high).
+#[cube]
+fn bf16_pair_bits(a: f32, b: f32) -> u32 {
+    let mut pair = Vector::<f32, Const<2>>::empty();
+    pair.insert(0usize, a);
+    pair.insert(1usize, b);
+    let bf = Vector::<bf16, Const<2>>::cast_from(pair);
+    Vector::<u32, Const<1>>::reinterpret(bf).extract(0usize)
+}
+
+/// The products of the eight magnitudes of an `e2m1` code with `scale`, as `bf16`, split into
+/// four byte-lookup words: `(lo_03, lo_47, hi_03, hi_47)`, where `lo_*` hold each `bf16`'s low
+/// byte and `hi_*` hold each `bf16`'s high byte.
+///
+/// For any zero or normal `scale` whose products stay normal (`exp in [3, 250]`), only `1.0 * scale`
+/// and `1.5 * scale` are converted from `f32` to `bf16`; the remaining power-of-two multiples
+/// (`0.5`, `2.0`, `3.0`, `4.0`, `6.0`) shift the `bf16` exponent directly, which is bit-exact with
+/// round-to-nearest-even because scaling by a power of two leaves all mantissa and rounding bits
+/// unchanged. Extreme exponents, subnormals, infinities and NaNs fall back to direct conversion.
+#[cube(harness)]
+fn e2m1_bf16_products_scaled_by(scale: f32) -> (u32, u32, u32, u32) {
+    let bits = u32::reinterpret(scale);
+    let exp = bits & 0x7f80_0000u32;
+    let is_zero = (bits & 0x7fff_ffffu32) == 0u32;
+    let exp_in_bounds_low = exp >= 0x0180_0000u32;
+    let exp_in_bounds_high = exp <= 0x7d00_0000u32;
+    let is_safe_normal = exp_in_bounds_low && exp_in_bounds_high;
+
+    // Use a wave-uniform branch so LLVM does not if-convert the 8-element fallback into the
+    // hot path (which would execute all 8 software bf16 conversions unconditionally).
+    let (p01, p23, p45, p67) = if plane_all(is_zero || is_safe_normal) {
+        let b1_15 = bf16_pair_bits(scale, scale * 1.5f32);
+        let b1 = b1_15 & 0xffffu32;
+        let step = select(is_zero, 0u32.runtime(), 0x0080u32.runtime());
+        let step_pair = step | (step << 16u32);
+        let m0 = b1 & 0x8000u32;
+        let m1 = b1 - step;
+        (
+            m0 | (m1 << 16u32),
+            b1_15,
+            b1_15 + step_pair,
+            b1_15 + (step_pair << 1u32),
+        )
+    } else {
+        (
+            bf16_pair_bits(0.0f32 * scale, 0.5f32 * scale),
+            bf16_pair_bits(1.0f32 * scale, 1.5f32 * scale),
+            bf16_pair_bits(2.0f32 * scale, 3.0f32 * scale),
+            bf16_pair_bits(4.0f32 * scale, 6.0f32 * scale),
+        )
+    };
+
+    let lo_03 = byte_permute(p01, p23, LOW_BYTES_OF_HALVES.runtime());
+    let hi_03 = byte_permute(p01, p23, HIGH_BYTES_OF_HALVES.runtime());
+    let lo_47 = byte_permute(p45, p67, LOW_BYTES_OF_HALVES.runtime());
+    let hi_47 = byte_permute(p45, p67, HIGH_BYTES_OF_HALVES.runtime());
+    (lo_03, lo_47, hi_03, hi_47)
+}
+
+/// The eight `e2m1` codes of `word`, low nibble first, looked up as eight `bf16` values packed
+/// into four `u32` words (`[c0,c1]`, `[c2,c3]`, `[c4,c5]`, `[c6,c7]`) from the byte tables
+/// produced by [`e2m1_bf16_products_scaled_by`], with each code's sign bit flipped.
+#[cube(harness)]
+fn e2m1_word_looked_up_bf16(
+    word: u32,
+    lo_03: u32,
+    lo_47: u32,
+    hi_03: u32,
+    hi_47: u32,
+) -> (u32, u32, u32, u32) {
+    let odd = word >> CODE_BITS;
+    let even_mag = word & CODE_MAGNITUDES;
+    let odd_mag = odd & CODE_MAGNITUDES;
+    let even_sign = (word & CODE_SIGNS) << CODE_BITS;
+    let odd_sign = (odd & CODE_SIGNS) << CODE_BITS;
+
+    let e_lo = byte_permute(lo_03, lo_47, even_mag);
+    let e_hi = byte_permute(hi_03, hi_47, even_mag) ^ even_sign;
+    let o_lo = byte_permute(lo_03, lo_47, odd_mag);
+    let o_hi = byte_permute(hi_03, hi_47, odd_mag) ^ odd_sign;
+
+    let e02 = byte_permute(e_lo, e_hi, INTERLEAVED_LOW.runtime());
+    let e46 = byte_permute(e_lo, e_hi, INTERLEAVED_HIGH.runtime());
+    let o13 = byte_permute(o_lo, o_hi, INTERLEAVED_LOW.runtime());
+    let o57 = byte_permute(o_lo, o_hi, INTERLEAVED_HIGH.runtime());
+
+    (
+        byte_permute(e02, o13, INTERLEAVED_HALVES_LOW.runtime()),
+        byte_permute(e02, o13, INTERLEAVED_HALVES_HIGH.runtime()),
+        byte_permute(e46, o57, INTERLEAVED_HALVES_LOW.runtime()),
+        byte_permute(e46, o57, INTERLEAVED_HALVES_HIGH.runtime()),
+    )
+}
+
 /// Whether `O` is an 8-bit float.
 #[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
 #[cube]
@@ -741,6 +907,32 @@ fn is_fp8<O: Numeric>() -> comptime_type!(bool) {
         O::elem_type(scope),
         ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2)
     ))
+}
+
+/// Whether `O` is `bf16`.
+#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
+#[cube]
+fn is_bf16<O: Numeric>() -> comptime_type!(bool) {
+    intrinsic!(|scope| matches!(O::elem_type(scope), ElemType::Float(FloatKind::BF16)))
+}
+
+/// Whether the device emulates `bf16` conversion in software and executes `byte_permute` natively,
+/// making the `bf16` product-table decode faster than per-element `f32 -> bf16` conversion.
+#[cube]
+fn bf16_product_table_eligible() -> comptime_type!(bool) {
+    intrinsic!(|scope| scope
+        .state()
+        .device_properties
+        .as_ref()
+        .is_some_and(|device| {
+            device
+                .features
+                .conversion_is_emulated(ElemType::Float(FloatKind::BF16))
+                && !device
+                    .features
+                    .instruction_is_emulated(EmulatedInstruction::BytePermute)
+                && device.features.plane.contains(Plane::NonUniformControlFlow)
+        }))
 }
 
 #[cfg(test)]
@@ -814,5 +1006,63 @@ mod tests {
             bytes(neg_lo, neg_hi),
             (0u8..8).map(|code| 0x10 + code).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn e2m1_bf16_product_table_matches_f32_rounding_for_every_code_and_scale() {
+        use cubecl_ir::features::TypeUsage;
+        let client = cubecl_runtime::test_client();
+        if !client
+            .properties()
+            .features
+            .type_usage(ElemType::Float(FloatKind::BF16))
+            .contains(TypeUsage::Conversion)
+        {
+            return;
+        }
+        let scales = [
+            0.0f32,
+            -0.0f32,
+            1.0f32,
+            -1.0f32,
+            0.12345679f32,
+            -core::f32::consts::PI,
+            1e-30f32,
+            1e30f32,
+            1e-38f32,
+            1e38f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for scale in scales {
+            let (lo_03, lo_47, hi_03, hi_47) =
+                e2m1_bf16_products_scaled_by::harness::<TestRuntime>(scale);
+            for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
+                let (w0, w1, w2, w3) = e2m1_word_looked_up_bf16::harness::<TestRuntime>(
+                    word, lo_03, lo_47, hi_03, hi_47,
+                );
+                let got_bits: Vec<u16> = [w0, w1, w2, w3]
+                    .into_iter()
+                    .flat_map(|v| [(v & 0xffff) as u16, (v >> 16) as u16])
+                    .collect();
+                for (lane, &bits) in got_bits.iter().enumerate() {
+                    let code = ((w * 8) + lane) as u8;
+                    let want = bf16::from_f32(e2m1::from_bits(code).to_f32() * scale);
+                    let got = bf16::from_bits(bits);
+                    if want.is_nan() {
+                        assert!(got.is_nan(), "scale={scale} code={code}: got {got:?}");
+                    } else {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "scale={scale} code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
+                            got.to_bits(),
+                            want.to_bits(),
+                        );
+                    }
+                }
+            }
+        }
     }
 }

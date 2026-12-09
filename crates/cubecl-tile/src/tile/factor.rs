@@ -788,6 +788,44 @@ impl FactorReader {
         }
     }
 
+    /// The scale covering the line at `pos` of the values' matrix (innermost scale times `coarse`),
+    /// or `1.0` when unscaled.
+    pub fn scale_at_pos(&self, pos: Coords2d) -> f32 {
+        if comptime!(self.scaled) {
+            let (row, col) = pos;
+            let coords = TileMatrix::value_coords(
+                row,
+                col,
+                self.matrix,
+                comptime!(&self.values),
+                comptime!(self.dimensions),
+                comptime!(self.vector_size),
+            );
+            let scale = self.inner.at_coords(
+                &coords,
+                comptime!(self.values.clone()),
+                comptime!(Guard::Checked),
+            );
+            scale * self.coarse
+        } else {
+            1.0f32.runtime()
+        }
+    }
+
+    /// `value` multiplied by a preloaded `scale` from [`scale_at_pos`](Self::scale_at_pos).
+    pub fn apply_scale<E: Numeric, V: Size>(
+        &self,
+        value: Vector<E, V>,
+        scale: f32,
+    ) -> Vector<E, V> {
+        if comptime!(self.scaled) {
+            let decoder = Decoder::new(comptime!(Packing::Plain), comptime!(DecodeSite::Registers));
+            decoder.scaled::<E, E, V>(value, scale)
+        } else {
+            value
+        }
+    }
+
     /// `value`, the line whose first value lies at `coords`, under the scale covering it.
     pub fn apply_at<E: Numeric, V: Size>(
         &self,
