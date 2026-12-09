@@ -112,12 +112,13 @@ impl<K: AutotuneKey> Tuner<K> {
             Err(answer) => return check_then_answer(answer, checks),
         };
 
-        log::info!("Tuning {key}");
         // A `CompileOnly` override queues the kernels of the top of the plan and measures
         // nothing; the key stays untuned for the pass that profiles it.
         let Some((unmarker, gathered)) = opened else {
+            log::debug!("Gathering {key}");
             return check_then_answer(self.compile_plan(key, inputs, tunables, client), checks);
         };
+        log::info!("Tuning {key}");
         if CubeClRuntimeConfig::get().autotune.disable_races {
             return check_then_answer(
                 self.elect_first_winner(key, inputs, tunables, client, unmarker),
