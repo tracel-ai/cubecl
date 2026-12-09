@@ -1255,7 +1255,8 @@ fn check_undivided(
 ) {
     let close =
         |actual: f64, expected: f64| (actual - expected).abs() <= tolerance * (1. + expected.abs());
-    // Under a probability scale the max is kept below the scores' and the sums carry the scale.
+    // Under a probability scale the max is kept below the scores' and the sums carry the scale:
+    // each is checked with the scale taken out, at the tolerance of the plain softmax's state.
     let scale = 2f64.powi(probability_scale_exponent as i32);
     let below = probability_scale_exponent as f64 * core::f64::consts::LN_2;
     for i in 0..queries {
@@ -1272,8 +1273,8 @@ fn check_undivided(
             causal,
             transposed_keys,
         );
-        let (row_max, row_sum) = (row_max - below, row_sum * scale);
-        let (held_max, held_sum) = (max.get_f32(&[i]) as f64, sum.get_f32(&[i]) as f64);
+        let held_max = max.get_f32(&[i]) as f64 + below;
+        let held_sum = sum.get_f32(&[i]) as f64 / scale;
         assert!(
             close(held_sum, row_sum),
             "sum[{i}] = {held_sum}, expected {row_sum}"
@@ -1285,7 +1286,7 @@ fn check_undivided(
             );
         }
         for (c, &normalized) in row.iter().enumerate() {
-            let (actual, expected) = (out.get_f32(&[i, c]) as f64, normalized * row_sum);
+            let (actual, expected) = (out.get_f32(&[i, c]) as f64 / scale, normalized * row_sum);
             assert!(
                 close(actual, expected),
                 "out[{i}, {c}] = {actual}, expected {expected}"
