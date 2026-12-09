@@ -77,12 +77,12 @@ pub struct BindingsResource {
 #[derive(Debug)]
 pub struct ScheduledWgpuBackend {
     /// Factory for creating WGPU streams.
-    factory: WgpuStreamFactory,
+    factory: WgpuStreamCreator,
 }
 
-/// Factory for creating WGPU streams with specific configurations.
+/// Creates WGPU streams with the device's configuration. Never fails.
 #[derive(Debug)]
-pub struct WgpuStreamFactory {
+pub struct WgpuStreamCreator {
     device: wgpu::Device,
     queue: wgpu::Queue,
     memory_properties: MemoryDeviceProperties,
@@ -104,7 +104,7 @@ pub struct WgpuStreamFactory {
     pending_write_count: Option<Arc<AtomicUsize>>,
 }
 
-impl StreamCreator for WgpuStreamFactory {
+impl StreamCreator for WgpuStreamCreator {
     type Stream = WgpuStream;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
@@ -159,7 +159,7 @@ impl ScheduledWgpuBackend {
             .then(Arc::default);
 
         Self {
-            factory: WgpuStreamFactory {
+            factory: WgpuStreamCreator {
                 device,
                 queue,
                 memory_properties,
@@ -221,7 +221,7 @@ impl BindingsResource {
 impl TaskEnqueuer for ScheduledWgpuBackend {
     type Task = ScheduleTask;
     type Stream = WgpuStream;
-    type Factory = WgpuStreamFactory;
+    type Factory = WgpuStreamCreator;
 
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, failures: &mut ErrorGraph) {
         stream.enqueue_task(task, failures);

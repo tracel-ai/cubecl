@@ -88,19 +88,19 @@ pub struct BindingsResource {
 #[derive(Debug)]
 pub struct ScheduledCpuBackend {
     /// Factory for creating cpu streams.
-    factory: CpuStreamFactory,
+    factory: CpuStreamCreator,
 }
 
-/// Factory for creating cpu streams with specific configurations.
+/// Creates CPU streams with the device's configuration. Never fails.
 #[derive(Debug)]
-pub struct CpuStreamFactory {
+pub struct CpuStreamCreator {
     memory_properties: MemoryDeviceProperties,
     memory_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
     captures: DeviceCaptures,
 }
 
-impl StreamCreator for CpuStreamFactory {
+impl StreamCreator for CpuStreamCreator {
     type Stream = CpuStream;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
@@ -122,7 +122,7 @@ impl ScheduledCpuBackend {
         captures: DeviceCaptures,
     ) -> Self {
         Self {
-            factory: CpuStreamFactory {
+            factory: CpuStreamCreator {
                 memory_properties,
                 memory_config,
                 logger,
@@ -135,7 +135,7 @@ impl ScheduledCpuBackend {
 impl TaskEnqueuer for ScheduledCpuBackend {
     type Task = ScheduleTask;
     type Stream = CpuStream;
-    type Factory = CpuStreamFactory;
+    type Factory = CpuStreamCreator;
 
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, failures: &mut ErrorGraph) {
         stream.enqueue_task(task, failures);
