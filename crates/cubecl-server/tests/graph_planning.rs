@@ -463,7 +463,10 @@ fn refuse_an_extra_kept_buffer(server: &mut FakeServer, size_bytes: u64) -> Grap
         server.work_of(OWNER, size_bytes),
         server.work_of(OWNER, size_bytes),
     );
-    assert!(server.seal(OWNER).is_err(), "a buffer kept on the shared room");
+    assert!(
+        server.seal(OWNER).is_err(),
+        "a buffer kept on the shared room"
+    );
     drop(kept);
     other
 }

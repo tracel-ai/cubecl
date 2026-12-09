@@ -216,9 +216,21 @@ impl StreamCapture {
     ///
     /// # Errors
     ///
-    /// As [`ensure_planned_by`](Self::ensure_planned_by), and when no planning run is under
-    /// way: the plan the last one settled would be replaced by an empty run.
+    /// As [`ensure_run_ends_by`](Self::ensure_run_ends_by): with no planning run under way, the
+    /// plan the last one settled would be replaced by an empty run.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
+        self.ensure_run_ends_by(caller)?;
+        Ok(self.planner.finish_run())
+    }
+
+    /// Check that the logical `caller` may end the planning run under way, before anything is
+    /// done to end it: a refused end reclaims nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`ensure_planned_by`](Self::ensure_planned_by), and when no planning run is under
+    /// way.
+    pub fn ensure_run_ends_by(&self, caller: StreamId) -> Result<(), ServerError> {
         self.ensure_planned_by(caller)?;
         if !self.planner.plan().running {
             return Err(ServerError::graph_state(
@@ -226,7 +238,7 @@ impl StreamCapture {
                  first, `graph_start_run` each next one",
             ));
         }
-        Ok(self.planner.finish_run())
+        Ok(())
     }
 
     /// Check that the logical `caller` prepared the capture, and that its window is not open,
@@ -736,6 +748,19 @@ mod tests {
             capture.ensure_planned_by(OWNER).is_err(),
             "the window is open"
         );
+    }
+
+    /// The check a backend makes before it reclaims a run's deferred frees refuses an end with no
+    /// run under way, so a refused end reclaims nothing, and allows one during a run.
+    #[test]
+    fn an_end_of_run_is_checked_before_anything_is_reclaimed() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.prepare(OWNER).unwrap();
+        capture.ensure_run_ends_by(OWNER).unwrap();
+        capture.end_run(OWNER).unwrap();
+
+        assert!(capture.ensure_run_ends_by(OWNER).is_err());
+        capture.ensure_planned_by(OWNER).unwrap();
     }
 
     /// A planning run ends once: ending it again would replace the plan it settled with an

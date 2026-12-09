@@ -1336,7 +1336,7 @@ impl Server for CpuServer {
         self.scheduler
             .get_or_insert(&stream_id)
             .capturing()
-            .ensure_planned_by(stream_id)?;
+            .ensure_run_ends_by(stream_id)?;
         self.resolve_pending();
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);

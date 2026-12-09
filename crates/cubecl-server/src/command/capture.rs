@@ -290,7 +290,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         let stream = self.stream();
         // Refused before the drain: its fence, on a stream that records, would
         // abort the live capture, and a refused call has no run to reclaim.
-        stream.capturing().ensure_planned_by(caller)?;
+        stream.capturing().ensure_run_ends_by(caller)?;
         let signal = stream.signal();
         stream.drop_queue().drain(|| D::Stream::fence(signal));
         stream.capturing_mut().end_run(caller)
