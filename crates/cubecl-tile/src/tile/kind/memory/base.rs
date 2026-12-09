@@ -12,6 +12,7 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, CoordsDyn},
 };
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
 use crate::algebra::unit_share::UnitShare;
@@ -172,6 +173,9 @@ pub struct Store {
     /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
     #[cube(comptime)]
     stored_tiles: Vec<(Dimension, usize)>,
+    /// Line offset of the backing slice from the start of its allocation, where known at expansion.
+    #[cube(comptime)]
+    first_line: Option<usize>,
 }
 
 #[cube]
@@ -706,6 +710,19 @@ impl Memory {
         access::restricted::<H>(self, dimension, index)
     }
 
+    /// This shared-memory window re-viewed at `width` values per line, without copying.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`Tile::revectored`](crate::Tile::revectored)'s.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where any Assumption is broken.
+    pub fn revectored<H: Numeric>(&self, #[comptime] width: usize) -> Memory {
+        access::revectored::<H>(self, width)
+    }
+
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
     // The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
     #[allow(clippy::needless_range_loop)]
@@ -1227,7 +1244,13 @@ impl Store {
             vector_size,
             packing,
             stored_tiles,
+            first_line: comptime!(Some(0)),
         }
+    }
+
+    /// Line offset of the backing slice from the start of its allocation, where known at expansion.
+    pub fn first_line(&self) -> comptime_type!(Option<usize>) {
+        comptime!(self.first_line)
     }
 
     /// A store whose buffer is laid down in rows, stored in no tiles: every stage.
@@ -1390,6 +1413,7 @@ impl Store {
     /// As the kernel expands, where the first Assumption is broken: a call has no address to
     /// move.
     pub fn starting_at_line<H: Numeric>(&self, start: usize) -> Store {
+        let delta = start.constant();
         let backing = match &self.backing {
             Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
             Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
@@ -1398,12 +1422,36 @@ impl Store {
                  address to move; restrict the buffer the call writes or reads instead"
             ),
         };
-        Store::new(
+        Store {
             backing,
-            comptime!(self.vector_size),
-            comptime!(self.packing),
-            comptime!(self.stored_tiles.clone()),
-        )
+            vector_size: comptime!(self.vector_size),
+            packing: comptime!(self.packing),
+            stored_tiles: comptime!(self.stored_tiles.clone()),
+            first_line: comptime!(match (self.first_line, delta) {
+                (Some(base), Some(offset)) => Some(base + offset as usize),
+                _ => None,
+            }),
+        }
+    }
+
+    /// This store's buffer re-viewed at `W` values per line, `ratio` times wider than its current
+    /// line width.
+    pub fn revectored<H: Numeric, W: Size>(&self, #[comptime] ratio: usize) -> Store {
+        let backing = match &self.backing {
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_revectored::<H, W>(buffer)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_revectored::<H, W>(buffer)),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
+                "Store::revectored: this tile's backing is reached through a call, which has no \
+                 buffer to revector"
+            ),
+        };
+        Store {
+            backing,
+            vector_size: comptime!(self.vector_size * ratio),
+            packing: comptime!(self.packing),
+            stored_tiles: comptime!(self.stored_tiles.clone()),
+            first_line: comptime!(self.first_line.map(|line| line / ratio)),
+        }
     }
 }
 
@@ -1412,6 +1460,13 @@ impl Store {
 fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
     let all = buffer.at::<H>();
     Raw::<Slice>::of::<H>(unsafe { all.slice(start, all.len()).as_boxed_unchecked() })
+}
+
+/// `buffer`, holding `H`, re-viewed at `W` values per line.
+#[cube]
+fn raw_revectored<H: Numeric, W: Size>(buffer: &Raw<Slice>) -> Raw<Slice> {
+    let widened = buffer.at::<H>().as_vectorized().with_vector_size::<W>();
+    Raw::<Slice>::of::<H>(unsafe { widened.downcast_unchecked::<H>().as_boxed_unchecked() })
 }
 
 impl StoreExpand {
