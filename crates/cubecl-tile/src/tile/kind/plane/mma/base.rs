@@ -12,8 +12,8 @@ use cubecl::{
 };
 
 use super::block_scaled::*;
-use super::drain;
-use super::slices;
+use super::drain::MmaDrainer;
+use super::slices::MmaSlicer;
 use super::widths::*;
 use crate::algebra::monoid::Monoid;
 use crate::operand::boundary::Boundary;
@@ -204,14 +204,14 @@ impl MmaData {
         }
     }
 
-    /// This (accumulator) fragment, whose first cell lies at `origin` of the sum's window, with
-    /// each cell under its `scales`, in the register that holds it.
+    /// [`MmaDrainer::scale`] on this accumulator fragment.
     pub fn scale<T: Numeric>(
         &mut self,
         scales: &mut CellScales,
         #[comptime] origin: (usize, usize),
     ) {
-        drain::scale::<T>(self, scales, origin)
+        let mut drainer = self.drainer();
+        drainer.scale::<T>(scales, origin)
     }
 
     /// Fill this fragment from `src`'s window by the role's transport, a fragment deeper than its
@@ -346,22 +346,21 @@ impl MmaData {
         self.store_cast_window::<T, T>(mem, space)
     }
 
-    /// Drain this (accumulator) fragment into `mem`'s window, casting down to the sink element.
+    /// [`MmaDrainer::drain_cast_window`] on this accumulator fragment.
     pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
     ) {
-        drain::store_cast_window::<T, Out>(self, mem, space)
+        self.drainer().drain_cast_window::<T, Out>(mem, space)
     }
 
-    /// Rows of this accumulator one unit holds cells of, one per register vector.
+    /// [`MmaSlicer::slice_rows`] on this accumulator fragment.
     pub fn rows_per_unit<E: Numeric>(&self) -> comptime_type!(usize) {
-        slices::rows_per_unit::<E>(self)
+        self.slicer().slice_rows::<E>()
     }
 
-    /// `self[r, c] = self[r, c] · scale + bias[r, c]`, `bias` read at the cell's coordinates in
-    /// the window over `space`, this fragment's first cell at `origin` of it.
+    /// [`MmaSlicer::scale_add_along`] on this accumulator fragment.
     pub fn scale_add_along<E: Numeric>(
         &mut self,
         scale: E,
@@ -369,23 +368,22 @@ impl MmaData {
         #[comptime] space: &Space,
         #[comptime] origin: (usize, usize),
     ) {
-        slices::scale_add_along::<E>(self, scale, bias, space, origin)
+        let mut slicer = self.slicer();
+        slicer.scale_add_along::<E>(scale, bias, space, origin)
     }
 
-    /// `self[r, c] = self[r, c] · exp(bias[r, c])` over this fragment, which lies at `origin` of a
-    /// tile over `space` ([`DimensionSlices::mul_exp`](crate::DimensionSlices::mul_exp)).
+    /// [`MmaSlicer::mul_exp_along`] on this accumulator fragment.
     pub fn mul_exp_along<E: Float>(
         &mut self,
         bias: &Procedural,
         #[comptime] space: &Space,
         #[comptime] origin: (usize, usize),
     ) {
-        slices::mul_exp_along::<E>(self, bias, space, origin)
+        let mut slicer = self.slicer();
+        slicer.mul_exp_along::<E>(bias, space, origin)
     }
 
-    /// `self[r, c] = exp(self[r, c] · scale + bias[r, c] − logsumexp[r, c])` over this fragment,
-    /// which lies at `origin` of a tile over `space`
-    /// ([`DimensionSlices::probabilities`](crate::DimensionSlices::probabilities)).
+    /// [`MmaSlicer::probabilities_along`] on this accumulator fragment.
     pub fn probabilities_along<E: Float>(
         &mut self,
         scale: E,
@@ -395,12 +393,11 @@ impl MmaData {
         #[comptime] broadcast: Broadcast,
         #[comptime] origin: (usize, usize),
     ) {
-        slices::probabilities_along::<E>(self, scale, bias, logsumexp, space, broadcast, origin)
+        let mut slicer = self.slicer();
+        slicer.probabilities_along::<E>(scale, bias, logsumexp, space, broadcast, origin)
     }
 
-    /// `self[r, c] = probabilities[r, c] · (self[r, c] − delta[r, c])` over this fragment and
-    /// `probabilities`
-    /// ([`DimensionSlices::softmax_gradient`](crate::DimensionSlices::softmax_gradient)).
+    /// [`MmaSlicer::softmax_gradient_along`] on this accumulator fragment and `probabilities`.
     pub fn softmax_gradient_along<E: Float>(
         &mut self,
         probabilities: &MmaData,
@@ -408,11 +405,11 @@ impl MmaData {
         #[comptime] broadcast: Broadcast,
         #[comptime] origin: (usize, usize),
     ) {
-        slices::softmax_gradient_along::<E>(self, probabilities, delta, broadcast, origin)
+        let (mut slicer, probabilities) = self.slicer_pair(probabilities);
+        slicer.softmax_gradient_along::<E>(&probabilities, delta, broadcast, origin)
     }
 
-    /// `values[first + r]` written at cell `origin + r` of `window` for every row `r` this unit
-    /// holds cells of, by the one unit holding the row's first column.
+    /// [`MmaSlicer::store_along`] on this accumulator fragment.
     pub fn store_along<E: Float>(
         &self,
         values: &Array<E>,
@@ -420,51 +417,72 @@ impl MmaData {
         #[comptime] first: usize,
         #[comptime] origin: usize,
     ) {
-        slices::store_along::<E>(self, values, window, first, origin)
+        self.slicer()
+            .store_along::<E>(values, window, first, origin)
     }
 
-    /// `self[r, :] *= factors[first + r]` for every row `r` this unit holds cells of.
+    /// [`MmaSlicer::mul_along`] on this accumulator fragment.
     pub fn mul_along<E: Numeric>(&mut self, factors: &Array<E>, #[comptime] first: usize) {
-        slices::mul_along::<E>(self, factors, first)
+        let mut slicer = self.slicer();
+        slicer.mul_along::<E>(factors, first)
     }
 
-    /// `factors[first + r]` for each row `r` this unit holds cells of, in the order
-    /// [`mul_along`](Self::mul_along) reads them.
+    /// [`MmaSlicer::held_rows`] on this accumulator fragment.
     pub fn held_rows<E: Numeric>(&self, factors: &Array<E>, #[comptime] first: usize) -> Array<E> {
-        slices::held_rows::<E>(self, factors, first)
+        self.slicer().held_rows::<E>(factors, first)
     }
 
-    /// `slots[first + i]` combined under `monoid` with this unit's cells on the row of its vector
-    /// `i`.
+    /// [`MmaSlicer::reduce_own_cells`] on this accumulator fragment.
     pub fn reduce_own_cells<E: Numeric>(
         &self,
         slots: &mut Array<E>,
         #[comptime] first: usize,
         #[comptime] monoid: Monoid,
     ) {
-        slices::reduce_own_cells::<E>(self, slots, first, monoid)
+        self.slicer().reduce_own_cells::<E>(slots, first, monoid)
     }
 
-    /// Each row's slot, from `first` on, combined under `monoid` over the units that share the
-    /// row.
+    /// [`MmaSlicer::reduce_across_units`] on this accumulator fragment.
     pub fn reduce_across_units<E: Numeric>(
         &self,
         slots: &mut Array<E>,
         #[comptime] first: usize,
         #[comptime] monoid: Monoid,
     ) {
-        slices::reduce_across_units::<E>(self, slots, first, monoid)
+        self.slicer().reduce_across_units::<E>(slots, first, monoid)
     }
 
-    /// Whether the `A` a contraction rereads this accumulator's cells of `E` as holds them in
-    /// another order than they lie here ([`drain::accumulators_as_a`]).
+    /// [`MmaDrainer::reorders_as_a`] on this accumulator fragment.
     pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
-        drain::reorders_as_a::<E>(self)
+        self.drainer().reorders_as_a::<E>()
     }
 
-    /// This accumulator with each cell cast to `E` in the register that holds it.
+    /// [`MmaDrainer::cast`] on this accumulator fragment, preserving its spec.
     pub fn cast<A: Numeric, E: Numeric>(&self) -> MmaData {
-        drain::cast::<A, E>(self)
+        MmaData {
+            fragment: MmaFragment::new_Acc(self.drainer().cast::<A, E>()),
+            spec: comptime!(self.spec),
+        }
+    }
+
+    /// Regroup a run of accumulators along `k` as the row-major `A` operand of an `m × n × k`
+    /// contraction ([`MmaDrainer::reread_as_a`]).
+    pub fn from_accumulators_as_a<L: Numeric>(
+        accs: &Sequence<MmaData>,
+        #[comptime] spec: MmaFragmentSpec,
+    ) -> MmaData {
+        let mut drainers = Sequence::<MmaDrainer>::new();
+        #[unroll]
+        for j in 0..comptime!(accs.len()) {
+            drainers.push(accs.index(j).drainer());
+        }
+        MmaData {
+            fragment: MmaFragment::new_Lhs(MmaDrainer::reread_as_a::<L>(&drainers, spec)),
+            spec: comptime!(MmaFragmentSpec {
+                layout: MatrixLayout::RowMajor,
+                ..spec
+            }),
+        }
     }
 
     /// Fill this fragment, an `A`, from `src`'s window of values of `R`, each cast as it is read: a
@@ -519,62 +537,25 @@ impl MmaData {
         }
     }
 
-    /// Each row's max, starting from `seed`'s, over the units that share it.
+    /// [`MmaSlicer::maxima_along`] on this accumulator fragment.
     pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
-        slices::maxima_along::<E>(self, seed)
+        self.slicer().maxima_along::<E>(seed)
     }
 
-    /// Each row's sum over the units that share it.
+    /// [`MmaSlicer::sums_along`] on this accumulator fragment.
     pub fn sums_along<E: Float>(&self) -> Array<E> {
-        slices::sums_along::<E>(self)
+        self.slicer().sums_along::<E>()
     }
 
-    /// `self[r, c] = 2^(self[r, c] · scale − offsets[first + r])`
-    /// ([`DimensionSlices::exp2_scaled_minus_cell`](crate::DimensionSlices::exp2_scaled_minus_cell)).
+    /// [`MmaSlicer::exp2_scaled_minus_along`] on this accumulator fragment.
     pub fn exp2_scaled_minus_along<E: Float>(
         &mut self,
         scale: E,
         offsets: &Array<E>,
         #[comptime] first: usize,
     ) {
-        slices::exp2_scaled_minus_along::<E>(self, scale, offsets, first)
-    }
-
-    /// Assemble an `MmaData` from its fragment registers and spec.
-    pub fn from_parts(fragment: MmaFragment, #[comptime] spec: MmaFragmentSpec) -> MmaData {
-        MmaData { fragment, spec }
-    }
-
-    /// The instruction this fragment's `m × n × k` names, at `E` in every role.
-    pub fn definition<E: Numeric>(&self) -> MmaDefinition<E, E, E> {
-        MmaDefinition::<E, E, E>::new(self.spec.shape.m, self.spec.shape.n, self.spec.shape.k)
-    }
-
-    /// The registers of an accumulator fragment, panicking on an operand fragment.
-    pub fn acc_registers<E: Numeric>(&self) -> &Array<Vector<E, NA>> {
-        match &self.fragment {
-            MmaFragment::Acc(f) => f.at::<E>(),
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData: an operand fragment's cells are contracted, not read by rows")
-            }
-        }
-    }
-
-    /// Mutable access to the registers of an accumulator fragment, panicking on an operand
-    /// fragment.
-    pub fn acc_registers_mut<E: Numeric>(&mut self) -> &mut Array<Vector<E, NA>> {
-        match &mut self.fragment {
-            MmaFragment::Acc(f) => f.at_mut::<E>(),
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData: an operand fragment's cells are contracted, not read by rows")
-            }
-        }
+        let mut slicer = self.slicer();
+        slicer.exp2_scaled_minus_along::<E>(scale, offsets, first)
     }
 }
 
@@ -664,12 +645,37 @@ impl MmaData {
             }
         }
     }
-}
 
-/// The plane width the manual-mma layouts are stated for, read off the target at expansion.
-#[cube]
-pub fn mma_plane_width() -> comptime_type!(u32) {
-    intrinsic!(|scope| scope.state().target_properties.mma.const_plane_lane_count)
+    /// An accumulator fragment's register handle, panicking on an operand fragment.
+    fn acc_registers_handle(&self) -> Raw<Registers<NA>> {
+        match &self.fragment {
+            MmaFragment::Acc(registers) => registers.clone(),
+            MmaFragment::Lhs(_)
+            | MmaFragment::Rhs(_)
+            | MmaFragment::LhsBlockScaled(..)
+            | MmaFragment::RhsBlockScaled(..) => {
+                panic!(
+                    "MmaData: only an accumulator fragment supports drain, cast, reread, or slice \
+                     operations"
+                )
+            }
+        }
+    }
+
+    /// The drainer operating on this accumulator fragment's registers.
+    fn drainer(&self) -> MmaDrainer {
+        MmaDrainer::new(self.acc_registers_handle(), self.spec)
+    }
+
+    /// The slicer operating on this accumulator fragment's registers.
+    fn slicer(&self) -> MmaSlicer {
+        MmaSlicer::new(self.acc_registers_handle(), self.spec)
+    }
+
+    /// Slicers for both this accumulator fragment and `other`.
+    fn slicer_pair(&self, other: &MmaData) -> (MmaSlicer, MmaSlicer) {
+        (self.slicer(), other.slicer())
+    }
 }
 
 #[cube]
@@ -1106,7 +1112,7 @@ fn strided_cell(row: u32, col: u32, stride: u32, #[comptime] transposed: bool) -
 }
 
 /// The row a `B` fragment reads for its cell at `row` under `keys`: the row itself, or, where its
-/// `A` is a run of 8-bit accumulators ([`drain::accumulators_as_a`]), the accumulator column the `A` holds
+/// `A` is a run of 8-bit accumulators ([`MmaData::from_accumulators_as_a`]), the accumulator column the `A` holds
 /// at that `k`. Each `A` vector there holds two accumulators' vectors side by side, so `k` within a
 /// 16-wide half reads as `(unit's group) · 4 + (accumulator parity) · 2 + cell`, and the column is
 /// `accumulator · 8 + group · 2 + cell`.

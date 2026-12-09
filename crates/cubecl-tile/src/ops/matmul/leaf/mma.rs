@@ -3,7 +3,6 @@
 
 use crate::tile::kind::base::TileKindExpand;
 use crate::tile::kind::plane::base::PlaneTileExpand;
-use crate::tile::kind::plane::mma::accumulators_as_a;
 use crate::tile::kind::plane::mma::base::{
     MmaFragmentExpand, load_fragment, mma_execute, register_lhs_size, register_rhs_size,
 };
@@ -401,7 +400,7 @@ fn accumulator_as_a<T: Numeric>(
     ));
     let mut run = Sequence::<MmaData>::new();
     run.push(data.clone());
-    accumulators_as_a::<T>(&run, spec)
+    MmaData::from_accumulators_as_a::<T>(&run, spec)
 }
 
 /// The grid of accumulators `partition`, one along `m`, reread as the `A` operand of one
@@ -419,7 +418,7 @@ fn grid_as_a<T: Numeric>(
         "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
          along the contraction, read as the A operand of one instruction"
     ));
-    accumulators_as_a::<T>(partition.mma_fragments(), spec)
+    MmaData::from_accumulators_as_a::<T>(partition.mma_fragments(), spec)
 }
 
 /// A new `ident` fragment loaded from the memory window `this` is.

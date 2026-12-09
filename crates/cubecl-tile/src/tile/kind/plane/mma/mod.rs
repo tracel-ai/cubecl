@@ -13,4 +13,3 @@ pub(crate) mod steps;
 pub(crate) mod widths;
 
 pub(crate) use base::*;
-pub(crate) use drain::accumulators_as_a;

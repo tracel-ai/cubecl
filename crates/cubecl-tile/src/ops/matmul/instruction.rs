@@ -646,7 +646,7 @@ struct Offered {
 /// tile walks. `None` where the device offers none; where the held cells are the fragment API's,
 /// whose cells no call rereads; where a held cell does not lie where an `A` does: on a target
 /// laying a fragment's `A` otherwise than its accumulator, or for values wider than 16 bits,
-/// whose `A` lays its cells otherwise (`accumulators_as_a`); and for 8-bit values other than
+/// whose `A` lays its cells otherwise (`MmaData::from_accumulators_as_a`); and for 8-bit values other than
 /// `e4m3`. The held cells are cast to the values' element, and `e5m2`'s two bits of mantissa are
 /// too coarse for an attention's probabilities. An `A` is a run of them where the target's
 /// registers lay the two alike ([`rereads`]).
