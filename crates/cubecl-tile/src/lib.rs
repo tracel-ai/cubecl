@@ -9,7 +9,7 @@
 //! [`Portion`](space::Portion)s and [`Coords`](space::Coords) its loops hand out.
 //!
 //! A launch: the [`Launcher`], an [`Arg`](launch::Arg) building each operand into a
-//! [`Bound`](launch::Bound) under its [`TileSpec`] and [`Vectorization`](launch::Vectorization),
+//! [`Bound`] under its [`TileSpec`] and [`Vectorization`],
 //! the [`TileTensorLaunch`] it binds, and the [`TileTensor`] a kernel reads it through. A kernel
 //! hands its sums to a [`Destination`](launch::Destination) launched as a
 //! [`DestinationLaunch`](launch::DestinationLaunch), reads its operands as a
@@ -19,7 +19,7 @@
 //!
 //! How an operand is laid out: its [`Projection`] and [`PhysicalAxisMap`](layout::PhysicalAxisMap)s,
 //! built by an [`AxesBuilder`](layout::AxesBuilder); its buffer's [`Geometry`] and
-//! [`RuntimeGeometry`](layout::RuntimeGeometry), [`ElemAlignment`](layout::ElemAlignment),
+//! [`RuntimeGeometry`](layout::RuntimeGeometry), [`ElemAlignment`],
 //! [`StoragePartitioning`](layout::StoragePartitioning) and
 //! [`StorageLevels`](layout::StorageLevels), [`Stagger`](layout::Stagger) and
 //! [`Compaction`](layout::Compaction); the [`VectorTile`](layout::VectorTile) a unit moves, the
@@ -61,7 +61,7 @@ extern crate cubecl_core as cubecl;
 
 pub(crate) mod algebra;
 mod comptime_only;
-pub mod dialect;
+pub(crate) mod dialect;
 pub mod launch;
 pub mod layout;
 mod nested;
@@ -81,8 +81,6 @@ pub mod kind {
     pub use crate::operand::storage::{Schedule, Storage, Write};
     pub use crate::tile::accumulator::planes_output::PlanesOutput;
     pub use crate::tile::accumulator::smem_accumulation::SmemAccumulation;
-    #[doc(hidden)]
-    pub use crate::tile::accumulator::smem_cyclic::SmemCyclicAccumulation;
     pub use crate::tile::accumulator::smem_slots::SmemSlotsAccumulation;
     pub use crate::tile::kind::memory::global::GlobalOperand;
     pub use crate::tile::kind::memory::view::decoded::Decoded;
@@ -112,11 +110,13 @@ pub use algebra::semiring::Semiring;
 pub use algebra::top_k::{TOP_K_UNROLL_BUDGET, TopK};
 pub use algebra::top_values::TopValues;
 pub use launch::arg::tensor::{TileTensor, TileTensorLaunch};
-pub use launch::base::Launcher;
+pub use launch::base::{Grid, Launcher};
+pub use launch::binding::{Bound, Unbound};
 pub use layout::projection::Projection;
 pub use layout::reads::{MicroTile, OperandReads};
 pub use layout::row_arrangement::StageOrder;
-pub use layout::storage::Geometry;
+pub use layout::storage::{ElemAlignment, Geometry};
+pub use operand::decline::Decline;
 pub use ops::matmul::instruction::{
     BlockScaledOperands, FragmentSource, Instruction, MmaOperands, ShapedInstruction,
 };
@@ -136,6 +136,7 @@ pub use space::vector_region::VectorRegion;
 pub use space::walk::base::Walk;
 pub use spec::base::TileSpec;
 pub use spec::indexing::Indexing;
+pub use spec::vectorization::{VectorRequirement, Vectorization};
 pub use stage::base::{FactorStage, StageSource, StageStorage};
 pub use stage::pipeline::base::Stages;
 pub use tile::accumulator::base::Scratch;

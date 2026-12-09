@@ -15,9 +15,6 @@ use pliron::{
 /// Its region computes them from the instance's position in the launch, as tracing wrote it, and
 /// yields the ones known only at runtime; its results stand for them. Its lowering inlines the
 /// region; a backend that runs the level's instances another way lowers it its own way.
-///
-/// With the test-only `sequential-levels` feature, it lowers instead to a loop over the level's
-/// instances, run by the first.
 #[pliron_op(
     name = "tile.level",
     format = "`: ` types(CharSpace(`,`)) ` ` region($0)",
@@ -82,8 +79,6 @@ impl LevelOp {
 #[op_interface_impl]
 impl LowerInterface for LevelOp {
     fn lower(&self, ctx: &mut Context, rewriter: &mut MatchRewriter) -> Result<()> {
-        #[cfg(feature = "sequential-levels")]
-        super::sequential::run_on_first_instance(ctx, rewriter, self)?;
         self.inline(ctx, rewriter);
         Ok(())
     }

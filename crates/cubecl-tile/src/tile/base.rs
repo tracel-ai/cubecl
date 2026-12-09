@@ -355,18 +355,6 @@ impl Tile {
         accumulator::register_accumulator::<EA>(self, lhs, rhs, config, semiring)
     }
 
-    /// A register block over this tile's grid for a reduction over `input` under `monoid`, at
-    /// the element `EA`, opened at its identity.
-    #[doc(hidden)] // Public for its regression test only.
-    pub fn block_reducer<EA: Numeric>(
-        &self,
-        input: &Tile,
-        #[comptime] config: SoftwareMatmul,
-        #[comptime] monoid: Monoid,
-    ) -> Tile {
-        accumulator::block_reducer::<EA>(self, input, config, monoid)
-    }
-
     /// This accumulator opened with a per-plane shared-memory scratch for bouncing drains, or
     /// as it is for [`Scratch::None`]. [`drained_into`](Tile::drained_into) opens the smallest
     /// one itself where it needs one; stating it chooses how much of the grid it holds, or serves
@@ -460,18 +448,6 @@ impl Tile {
     /// synchronized on both sides of the zeroing.
     pub fn smem_accumulation<A: Numeric>(&self) -> SmemAccumulation {
         smem_accumulation::smem_accumulation::<A>(self)
-    }
-
-    /// A shared-memory accumulator over this tile's box, summing in `A`, that `writers` writers
-    /// reach exclusively, one chunk each a round. Nothing is zeroed: every cell's first writer
-    /// replaces it. It is served in lines as wide as this tile's, so a partial drains into it and
-    /// its sum lands in this tile line for line.
-    #[doc(hidden)] // Public for its test only; `PlanesOutput` opens it.
-    pub fn smem_cyclic_accumulation<A: Numeric>(
-        &self,
-        #[comptime] writers: usize,
-    ) -> SmemCyclicAccumulation<A> {
-        smem_cyclic::smem_cyclic_accumulation::<A>(self, writers)
     }
 
     /// A shared-memory accumulator over this tile's box, summing in `A`, with a slot for each of
@@ -952,6 +928,17 @@ impl Tile {
     /// The scales these values carry, innermost first.
     pub(crate) fn carried_scales(&self) -> &Factor {
         &self.factor
+    }
+
+    /// A shared-memory accumulator over this tile's box, summing in `A`, that `writers` writers
+    /// reach exclusively, one chunk each a round. Nothing is zeroed: every cell's first writer
+    /// replaces it. It is served in lines as wide as this tile's, so a partial drains into it and
+    /// its sum lands in this tile line for line.
+    pub(crate) fn smem_cyclic_accumulation<A: Numeric>(
+        &self,
+        #[comptime] writers: usize,
+    ) -> SmemCyclicAccumulation<A> {
+        smem_cyclic::smem_cyclic_accumulation::<A>(self, writers)
     }
 
     /// Where this tile sits in its partitioning.
@@ -1806,6 +1793,21 @@ impl Tile {
     /// carries that span it. Its window is not moved; the fill of each region places it.
     pub(crate) fn shaped_for(&self, #[comptime] level: Level) -> Tile {
         index::shaped_for(self, level)
+    }
+}
+
+#[cfg(test)]
+#[cube]
+impl Tile {
+    /// A register block over this tile's grid for a reduction over `input` under `monoid`, at
+    /// the element `EA`, opened at its identity.
+    pub(crate) fn block_reducer<EA: Numeric>(
+        &self,
+        input: &Tile,
+        #[comptime] config: SoftwareMatmul,
+        #[comptime] monoid: Monoid,
+    ) -> Tile {
+        accumulator::block_reducer::<EA>(self, input, config, monoid)
     }
 }
 

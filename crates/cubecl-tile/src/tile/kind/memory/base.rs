@@ -1523,7 +1523,7 @@ impl AccumulationDrain {
                  would write the same line at once and lose each other's partial. \
                  Drain into an atomic destination (bind it as an `AccumulateArg`), or combine \
                  the planes' partials in the cube before its turn at the relay, atomically or in \
-                 cyclic rounds (`smem_cyclic_accumulation`)."
+                 cyclic rounds (`planes_output`)."
             ),
             (SplitShare::PartialAcrossCubes | SplitShare::PartialAcrossPlanes, Write::Replace) => {
                 panic!(

@@ -2,6 +2,7 @@
 
 use crate::space::base::SpaceLaunch;
 use crate::space::partition::base::PartitioningLaunch;
+use core::fmt;
 use std::sync::Arc;
 
 use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
@@ -282,6 +283,20 @@ impl Launcher {
     }
 }
 
+impl fmt::Debug for Launcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Launcher")
+            .field("client", &self.client.name())
+            .field("partitioning", &self.partitioning)
+            .field("concrete", &self.concrete)
+            .field("cube_count", &self.cube_count)
+            .field("cube_dim", &self.cube_dim)
+            .field("overhanging", &self.overhanging)
+            .field("leaf", &self.leaf)
+            .finish()
+    }
+}
+
 /// Whether the device has the barriers `fillers` filler planes wait on: none is needed where
 /// there are none. Checked on the host: a panic at expansion is unseen and the launch returns
 /// zeros.
@@ -296,4 +311,31 @@ fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
         return Err(Decline::FillersWithoutBarriers { fillers });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate cubecl as test_cubecl;
+
+    use crate::launch::test_launches::{Form, M, N, implied};
+    use crate::{Levels, Partitioning, Space};
+
+    #[test]
+    fn launcher_debug_names_its_fields() {
+        let client = test_cubecl::test_device().client();
+        let launcher = implied(
+            &client,
+            Partitioning::new(
+                Space::new(&[(M, 16), (N, 16)]),
+                Levels::leaf(&[(M, 8), (N, 8)]).cubes(&[M, N]).build(),
+            ),
+            Form::Static,
+        );
+        let formatted = format!("{launcher:?}");
+        assert!(formatted.starts_with("Launcher {"), "got: {formatted}");
+        assert!(formatted.contains("client:"), "got: {formatted}");
+        assert!(formatted.contains("partitioning:"), "got: {formatted}");
+        assert!(formatted.contains("cube_count:"), "got: {formatted}");
+        assert!(formatted.contains("cube_dim:"), "got: {formatted}");
+    }
 }

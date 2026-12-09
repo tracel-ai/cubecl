@@ -218,9 +218,6 @@ pub enum Decline {
     /// A copy engine, or the barrier what it moves lands on, that the device does not have
     /// ([`CopyEngine::runs_on`](crate::launch::CopyEngine::runs_on)).
     DeliveryNotOnDevice(CopyEngine),
-    /// An operand whose edge reads a monoid's identity ([`Boundary::Identity`](crate::kind::Boundary::Identity)),
-    /// moved by a copy engine that moves memory to memory and fills past the edge with zero.
-    IdentityEdgePastDelivery(CopyEngine),
     /// An operand with masking modes of two different monoids
     /// ([`Boundary::Zero`](crate::kind::Boundary::Zero) counting as the sum's identity): a masked read fills
     /// every position past an edge with one value.
@@ -485,11 +482,6 @@ impl Display for Decline {
                 f,
                 "CopyEngine: this device has no engine for {engine:?}, or no barrier for what it \
                  moves to land on"
-            ),
-            Decline::IdentityEdgePastDelivery(engine) => write!(
-                f,
-                "CopyEngine: this operand reads a monoid's identity past its edge, and {engine:?} \
-                 moves memory to memory, filling past the edge with zero"
             ),
             Decline::MixedEdgeFills => write!(
                 f,

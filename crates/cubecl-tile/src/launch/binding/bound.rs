@@ -104,10 +104,8 @@ impl Bound {
     /// [`Decline::UncheckableVectorEdge`] where it adds a check on the innermost dimension of an
     /// operand served wider than one value a line, or turns a masking check there into a clamp;
     /// [`Decline::MixedEdgeFills`] where its masking modes are then of two different monoids;
-    /// and
-    /// [`Decline::IdentityEdgePastDelivery`], [`Decline::IdentityEdgeOfPackedValues`] or
-    /// [`Decline::CheckedInsideStorageTile`] where the edges read through its delivery, packing
-    /// or storage tiles as no launch can serve.
+    /// and [`Decline::IdentityEdgeOfPackedValues`] or [`Decline::CheckedInsideStorageTile`] where
+    /// the edges read through its packing or storage tiles as no launch can serve.
     ///
     /// # Panics
     ///

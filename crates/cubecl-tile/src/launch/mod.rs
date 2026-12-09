@@ -8,7 +8,7 @@ pub(crate) mod binding;
 pub(crate) mod device_limits;
 pub(crate) mod lined_operands;
 #[cfg(test)]
-mod test_launches;
+pub(crate) mod test_launches;
 
 pub use crate::operand::boundary::BoundaryPolicy;
 pub use crate::operand::copy_engine::{
