@@ -783,23 +783,18 @@ impl CpuServer {
     }
 
     fn move_planned_kept_apart(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut kept = core::mem::take(&mut self.kept_pool);
-        kept.extend(
-            self.scheduler
-                .get_or_insert(&stream_id)
-                .capturing()
-                .planned_kept(),
-        );
-        let result = self.scheduler.relocating(stream_id).move_apart(&kept);
-        if result.is_ok() {
-            self.scheduler
-                .get_or_insert(&stream_id)
-                .capturing()
-                .forget_planned_kept();
-        }
-        kept.clear();
-        self.kept_pool = kept;
-        result
+        self.kept_pool.clear();
+        let capture = self.scheduler.get_or_insert(&stream_id).capturing();
+        self.kept_pool.extend(capture.planned_kept());
+        self.scheduler
+            .relocating(stream_id)
+            .move_apart(&self.kept_pool)?;
+        // Moved, so forgotten: a refusal above leaves it for the next window.
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .capturing()
+            .forget_planned_kept();
+        Ok(())
     }
 
     fn reserve_planned_outputs(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

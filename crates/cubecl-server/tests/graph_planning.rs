@@ -376,11 +376,50 @@ fn a_buffer_a_planning_run_kept_moves_apart_after_a_refused_window() {
         server.prepare(OTHER);
         server.plan(OTHER);
         server.begin(OTHER);
-        // Refused: nothing moves while a stream records.
-        let _refused = Window::on(&mut server.command(OWNER)).begin();
+        let refused = Window::on(&mut server.command(OWNER)).begin();
+        assert!(refused.is_err(), "nothing moves while a stream records");
         let output = server.work(OTHER).unwrap();
         (server.seal(OTHER).unwrap(), output)
     };
+    server.begin(OWNER);
+
+    assert_ne!(
+        location(&kept),
+        replayed,
+        "the kept buffer still sits where the first graph's replays write"
+    );
+    let _second = server.seal(OWNER).unwrap();
+}
+
+/// A capture given up after its window was refused, as the client gives it up, still leaves the
+/// buffer its planning kept to be moved apart: the next capture finds the cache built, so none
+/// of its runs allocates the buffer again, and its window moves it.
+#[test]
+fn a_buffer_a_planning_run_kept_moves_apart_after_its_capture_was_given_up() {
+    const OTHER: StreamId = StreamId { value: 2 };
+    let mut server = FakeServer::new();
+    let (_first, replayed) = record_temporary(&mut server, OWNER);
+
+    server.prepare(OWNER);
+    let kept = server.work(OWNER).unwrap();
+    assert_eq!(location(&kept), replayed);
+    assert!(!server.end_run(OWNER).unwrap(), "a first run");
+
+    let (_other, _output) = {
+        server.prepare(OTHER);
+        server.plan(OTHER);
+        server.begin(OTHER);
+        let refused = Window::on(&mut server.command(OWNER)).begin();
+        assert!(refused.is_err(), "nothing moves while a stream records");
+        let _given_up = server.seal(OWNER);
+        let output = server.work(OTHER).unwrap();
+        (server.seal(OTHER).unwrap(), output)
+    };
+
+    server.prepare(OWNER);
+    assert!(!server.end_run(OWNER).unwrap(), "a first run");
+    server.start_run(OWNER).unwrap();
+    assert!(server.end_run(OWNER).unwrap(), "two runs allocated alike");
     server.begin(OWNER);
 
     assert_ne!(
@@ -424,7 +463,7 @@ fn refuse_an_extra_kept_buffer(server: &mut FakeServer, size_bytes: u64) -> Grap
         server.work_of(OWNER, size_bytes),
         server.work_of(OWNER, size_bytes),
     );
-    let _refused = server.seal(OWNER);
+    assert!(server.seal(OWNER).is_err(), "a buffer kept on the shared room");
     drop(kept);
     other
 }
