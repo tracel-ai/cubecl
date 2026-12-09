@@ -294,7 +294,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         }
 
         // Buffers another stream wrote are only as good as the work that wrote
-        // them; see `StreamPool::ensure_written`. The reader's own errors are
+        // them; see `SchedulerMultiStream::ensure_written`. The reader's own errors are
         // surfaced by `read_resources`' flush further down.
         if let Err(err) = self
             .scheduler

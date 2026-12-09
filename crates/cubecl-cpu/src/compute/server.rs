@@ -936,7 +936,7 @@ impl CpuServer {
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         // Buffers another stream wrote are only as good as the work that wrote
-        // them; see `StreamPool::ensure_written`.
+        // them; see `SchedulerMultiStream::ensure_written`.
         if let Err(err) = self
             .scheduler
             .ensure_written(descriptors.iter().map(|d| &d.handle))

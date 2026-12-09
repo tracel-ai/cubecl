@@ -1,14 +1,14 @@
 use crate::server::ServerError;
 
-/// Trait for creating streams, used by the stream pool to generate streams as needed.
+/// Creates the streams of a multi-stream's pool, each on its first use.
 pub trait StreamCreator {
-    /// The type of stream produced by this factory.
+    /// The stream created.
     type Stream;
-    /// Creates a new stream instance.
+
+    /// A new stream.
     ///
     /// # Errors
     ///
-    /// Returns a [`ServerError`] when the backend cannot create a stream, e.g. on a device that
-    /// is poisoned.
+    /// When the backend cannot create a stream, e.g. on a device that is poisoned.
     fn create(&mut self) -> Result<Self::Stream, ServerError>;
 }

@@ -80,6 +80,19 @@ enum PlanOrigin {
 ///
 /// Built and cleared with the capture's lifecycle by
 /// [`StreamCapture`](super::StreamCapture), which is its only owner.
+///
+/// # Assumptions
+///
+/// - Every allocation of a run is noted with [`allocated`](Self::allocated), in order, placed as
+///   [`place_bytes`](Self::place_bytes) answered.
+/// - A run ends only once its deferred frees are reclaimed, so what it left alive is what
+///   something still holds.
+///
+/// # Guarantees
+///
+/// - An allocation is placed as an output only when the plan matched it to one.
+/// - A recording diverges exactly when it keeps a buffer it placed in the pools.
+/// - The plan never keeps an allocation alive.
 #[derive(Debug, Default)]
 pub struct AllocationPlanner {
     /// The current run's allocations, in order. Arrival usage: pushed per allocation, drained

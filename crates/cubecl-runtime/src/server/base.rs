@@ -911,7 +911,7 @@ pub trait Server:
     /// write one of these buffers failed, whichever stream it ran on — copying
     /// bytes out would hand back whatever was in memory before. Every
     /// implementation asks
-    /// `FailureStore::ensure_written` (in `cubecl-server`) before it copies
+    /// `MultiStream::ensure_written` (in `cubecl-server`) before it copies
     /// anything.
     fn read(
         &mut self,
@@ -1282,7 +1282,7 @@ pub struct Reduction {
 /// the same two answers the rest of the server gives: ask whether the source
 /// carries a failure on the way in (as [`read`](Server::read) does
 /// through
-/// `FailureStore::ensure_written` in `cubecl-server`),
+/// `MultiStream::ensure_written` in `cubecl-server`),
 /// and taint the destination on the way out when the operation fails (as a
 /// failed [`launch`](Server::launch) does). Skipping either lets a
 /// collective reduce stale bytes across every device in the group, or leave a
