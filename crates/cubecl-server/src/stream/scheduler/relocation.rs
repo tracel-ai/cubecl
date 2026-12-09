@@ -1,19 +1,35 @@
-use super::{SchedulerMultiStream, SchedulerStreamBackend};
+use super::queue::CREATOR_NEVER_FAILS;
+use super::{ScheduledStreamCreator, Scheduler, SchedulerStreamBackend};
 use crate::memory_management::ManagedMemoryBinding;
 use crate::memory_management::relocation::{
     DeviceRelocator, RelocationNeed, RelocationReason, RelocationScope, StreamRelocator,
     StreamsSubmitted,
 };
 use crate::server::ServerError;
-use alloc::vec::Vec;
+use crate::stream::{PoolTainter, StreamPool};
 use cubecl_environment::stream::StreamId;
 
-/// A scheduler's streams, relocating one stream's memory: every stream's
-/// queued tasks run and are flushed first, since a queued task holds the
-/// addresses its buffers resolved to.
+/// A scheduler's streams, relocating one stream's memory: every stream's queued tasks run and
+/// are flushed first, since a queued task holds the addresses its buffers resolved to.
 pub struct SchedulerRelocation<'a, B: SchedulerStreamBackend> {
-    pub(super) scheduler: &'a mut SchedulerMultiStream<B>,
-    pub(super) stream_id: StreamId,
+    tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
+    scheduler: &'a mut Scheduler<B>,
+    stream_id: StreamId,
+}
+
+impl<'a, B: SchedulerStreamBackend> SchedulerRelocation<'a, B> {
+    /// The streams of `tainter`, run by `scheduler`, relocating `stream_id`'s memory.
+    pub(crate) fn new(
+        tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
+        scheduler: &'a mut Scheduler<B>,
+        stream_id: StreamId,
+    ) -> Self {
+        Self {
+            tainter,
+            scheduler,
+            stream_id,
+        }
+    }
 }
 
 impl<B> DeviceRelocator for SchedulerRelocation<'_, B>
@@ -22,39 +38,27 @@ where
     B::Stream: StreamRelocator,
 {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
-        match scope {
-            RelocationScope::Stream => self.stream_need(),
-            RelocationScope::Device => RelocationNeed::of_device(
-                self.scheduler
-                    .streams()
-                    .map(|stream| stream.relocation_state().need),
-            ),
-        }
+        need_of(self.tainter.pool_mut(), self.stream_id, scope)
     }
 
     fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
         if self.relocation_need(RelocationScope::Device) == RelocationNeed::Recording {
             return;
         }
-        let stream_ids: Vec<_> = match scope {
-            RelocationScope::Stream => alloc::vec![self.stream_id],
-            RelocationScope::Device => self.scheduler.stream_ids().collect(),
-        };
-        self.scheduler.flush_all();
-        // SAFETY: `flush_all` just ran every stream's queued tasks and flushed
-        // each stream with the backend, which submits what it queued (and on
-        // the CPU, runs it); nothing is issued until the loop below returns,
-        // since the scheduler stays borrowed for the whole call.
+        self.scheduler.flush_all(self.tainter);
+        // SAFETY: `flush_all` just ran every stream's queued tasks and flushed each stream with
+        // the backend, which submits what it queued (and on the CPU, runs it); nothing is
+        // issued until the relocation returns, since the scheduler stays borrowed for the call.
         let submitted = unsafe { StreamsSubmitted::new() };
-        for stream_id in stream_ids {
-            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
-            stream.relocate(reason, &submitted, failures);
-        }
+        relocate(self.tainter, self.stream_id, scope, reason, &submitted);
     }
 
     fn cleanup_memory(&mut self) {
-        let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
-        stream.cleanup_memory(failures);
+        let (pool, graph, _) = self.tainter.parts_mut();
+        let stream = pool
+            .get_or_create(&self.stream_id)
+            .expect(CREATOR_NEVER_FAILS);
+        stream.stream_mut().cleanup_memory(graph);
     }
 }
 
@@ -75,205 +79,143 @@ where
             return Ok(());
         }
         self.refuse_while_recording()?;
-        self.scheduler.flush_all();
+        self.scheduler.flush_all(self.tainter);
         // SAFETY: `flush_all` just ran every stream's queued tasks and flushed each stream with
         // the backend; nothing is issued while the scheduler stays borrowed below.
         let submitted = unsafe { StreamsSubmitted::new() };
-        let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
-        stream.move_apart(kept, &submitted, failures)
+        let (pool, graph, _) = self.tainter.parts_mut();
+        let stream = pool
+            .get_or_create(&self.stream_id)
+            .expect(CREATOR_NEVER_FAILS);
+        stream.stream_mut().move_apart(kept, &submitted, graph)
     }
 }
 
-impl<B> SchedulerRelocation<'_, B>
+/// What relocating `scope` needs: for the stream `stream_id`, its own need resolved against the
+/// bytes every stream's memory holds; for the device, every stream's need joined.
+fn need_of<B>(
+    pool: &mut StreamPool<ScheduledStreamCreator<B>>,
+    stream_id: StreamId,
+    scope: RelocationScope,
+) -> RelocationNeed
 where
     B: SchedulerStreamBackend,
     B::Stream: StreamRelocator,
 {
-    /// The relocating stream's need, resolved against the bytes every
-    /// stream's memory holds.
-    fn stream_need(&mut self) -> RelocationNeed {
-        let need = self
-            .scheduler
-            .stream(&self.stream_id)
-            .relocation_state()
-            .need;
-        need.resolve(|| {
-            self.scheduler
-                .streams()
-                .map(|stream| stream.relocation_state().allocated_bytes)
-                .sum()
-        })
+    match scope {
+        RelocationScope::Stream => stream_need(pool, stream_id),
+        RelocationScope::Device => RelocationNeed::of_device(
+            pool.streams()
+                .map(|stream| stream.stream().relocation_state().need),
+        ),
+    }
+}
+
+/// The need of `stream_id`'s memory, resolved against the bytes every stream's memory holds.
+fn stream_need<B>(
+    pool: &mut StreamPool<ScheduledStreamCreator<B>>,
+    stream_id: StreamId,
+) -> RelocationNeed
+where
+    B: SchedulerStreamBackend,
+    B::Stream: StreamRelocator,
+{
+    let need = pool
+        .get_or_create(&stream_id)
+        .expect(CREATOR_NEVER_FAILS)
+        .stream()
+        .relocation_state()
+        .need;
+    need.resolve(|| {
+        pool.streams()
+            .map(|stream| stream.stream().relocation_state().allocated_bytes)
+            .sum()
+    })
+}
+
+/// Move what `scope`'s memory holds on outdated pages, once every stream was flushed.
+fn relocate<B>(
+    tainter: &mut PoolTainter<ScheduledStreamCreator<B>>,
+    stream_id: StreamId,
+    scope: RelocationScope,
+    reason: RelocationReason,
+    submitted: &StreamsSubmitted,
+) where
+    B: SchedulerStreamBackend,
+    B::Stream: StreamRelocator,
+{
+    let (pool, graph, _) = tainter.parts_mut();
+    match scope {
+        RelocationScope::Stream => pool
+            .get_or_create(&stream_id)
+            .expect(CREATOR_NEVER_FAILS)
+            .stream_mut()
+            .relocate(reason, submitted, graph),
+        RelocationScope::Device => pool
+            .streams_mut()
+            .for_each(|stream| stream.stream_mut().relocate(reason, submitted, graph)),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_backend::{MockBackend, scheduler};
     use super::*;
-    use crate::logging::ServerLogger;
     use crate::memory_management::ManagedMemoryHandle;
-    use crate::memory_management::relocation::StreamRelocationState;
-    use crate::memory_management::{ErrorGraph, FailureId};
-    use crate::server::BufferBinding;
-    use crate::stream::{
-        SchedulerMultiStreamOptions, SchedulerStrategy, StreamFactory, StreamMemory,
-    };
-    use alloc::sync::Arc;
-    use alloc::vec;
+    use crate::stream::SchedulerMultiStream;
 
-    #[derive(Debug)]
-    struct MockStream {
-        need: RelocationNeed,
-        flushes: usize,
-        moved_counts: Vec<usize>,
-    }
+    const STREAM: StreamId = StreamId { value: 1 };
+    const OTHER: StreamId = StreamId { value: 2 };
 
-    impl Default for MockStream {
-        fn default() -> Self {
-            Self {
-                need: RelocationNeed::Nothing,
-                flushes: 0,
-                moved_counts: Vec::new(),
-            }
+    fn created(stream_ids: &[StreamId]) -> SchedulerMultiStream<MockBackend> {
+        let mut scheduler = scheduler();
+        for id in stream_ids {
+            scheduler.stream(id);
         }
-    }
-
-    impl StreamMemory for MockStream {
-        fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
-            None
-        }
-
-        fn taint(
-            &mut self,
-            _binding: &BufferBinding,
-            _failure: FailureId,
-            _failures: &mut ErrorGraph,
-        ) {
-        }
-
-        fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
-    }
-
-    impl StreamRelocator for MockStream {
-        fn relocation_state(&self) -> StreamRelocationState {
-            StreamRelocationState {
-                need: self.need,
-                allocated_bytes: 0,
-            }
-        }
-
-        fn relocate(
-            &mut self,
-            _reason: RelocationReason,
-            _submitted: &StreamsSubmitted,
-            _failures: &mut ErrorGraph,
-        ) {
-        }
-
-        fn cleanup_memory(&mut self, _failures: &mut ErrorGraph) {}
-
-        fn move_apart(
-            &mut self,
-            kept: &[ManagedMemoryBinding],
-            _submitted: &StreamsSubmitted,
-            _failures: &mut ErrorGraph,
-        ) -> Result<(), ServerError> {
-            self.moved_counts.push(kept.len());
-            Ok(())
-        }
-    }
-
-    #[derive(Debug, Default)]
-    struct MockFactory;
-
-    impl StreamFactory for MockFactory {
-        type Stream = MockStream;
-
-        fn create(&mut self) -> Result<Self::Stream, ServerError> {
-            Ok(MockStream::default())
-        }
-    }
-
-    #[derive(Debug, Default)]
-    struct MockBackend {
-        factory: MockFactory,
-    }
-
-    impl SchedulerStreamBackend for MockBackend {
-        type Task = ();
-        type Stream = MockStream;
-        type Factory = MockFactory;
-
-        fn enqueue(_task: Self::Task, _stream: &mut Self::Stream, _failures: &mut ErrorGraph) {}
-
-        fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
-            stream.flushes += 1;
-        }
-
-        fn factory(&mut self) -> &mut Self::Factory {
-            &mut self.factory
-        }
-    }
-
-    fn scheduler() -> SchedulerMultiStream<MockBackend> {
-        SchedulerMultiStream::new(
-            Arc::new(ServerLogger::default()),
-            MockBackend::default(),
-            SchedulerMultiStreamOptions {
-                max_stream_count: 4,
-                max_tasks: 8,
-                strategy: SchedulerStrategy::Sequential,
-            },
-        )
+        scheduler
     }
 
     #[test]
-    fn move_apart_skips_flush_when_kept_is_empty() {
-        let mut scheduler = scheduler();
-        let stream_id = StreamId { value: 1 };
-        let _ = scheduler.stream(&stream_id);
+    fn moving_nothing_apart_flushes_nothing() {
+        let mut scheduler = created(&[STREAM]);
 
         scheduler
-            .relocating(stream_id)
+            .relocating(STREAM)
             .move_apart(&[])
-            .expect("empty move_apart should succeed");
+            .expect("moving nothing apart should succeed");
 
-        let stream = scheduler.stream(&stream_id);
+        let stream = scheduler.stream(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
     }
 
     #[test]
-    fn move_apart_refuses_while_recording() {
-        let mut scheduler = scheduler();
-        let stream_id = StreamId { value: 1 };
-        scheduler.stream(&stream_id).need = RelocationNeed::Recording;
+    fn moving_apart_is_refused_while_recording() {
+        let mut scheduler = created(&[STREAM]);
+        scheduler.stream(&STREAM).need = RelocationNeed::Recording;
         let kept = [ManagedMemoryHandle::new().to_binding()];
 
-        let result = scheduler.relocating(stream_id).move_apart(&kept);
+        let result = scheduler.relocating(STREAM).move_apart(&kept);
 
         assert!(result.is_err());
-        let stream = scheduler.stream(&stream_id);
+        let stream = scheduler.stream(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
     }
 
     #[test]
-    fn move_apart_flushes_streams_before_moving_kept() {
-        let mut scheduler = scheduler();
-        let stream_id = StreamId { value: 1 };
-        let other_id = StreamId { value: 2 };
-        let _ = scheduler.stream(&stream_id);
-        let _ = scheduler.stream(&other_id);
+    fn moving_apart_flushes_every_stream_first() {
+        let mut scheduler = created(&[STREAM, OTHER]);
         let kept = [ManagedMemoryHandle::new().to_binding()];
 
         scheduler
-            .relocating(stream_id)
+            .relocating(STREAM)
             .move_apart(&kept)
-            .expect("move_apart should succeed");
+            .expect("moving apart should succeed");
 
-        assert!(scheduler.stream(&other_id).flushes >= 1);
-        let stream = scheduler.stream(&stream_id);
+        assert!(scheduler.stream(&OTHER).flushes >= 1);
+        let stream = scheduler.stream(&STREAM);
         assert!(stream.flushes >= 1);
-        assert_eq!(stream.moved_counts, vec![1]);
+        assert_eq!(stream.moved_counts, [1]);
     }
 }

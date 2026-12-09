@@ -1,529 +1,161 @@
-use super::{EventStreamBackend, EventStreamBackendWrapper, GcTask, GcThread, ResolvedStreams};
-use crate::{
-    config::streaming::StreamingLogLevel,
-    logging::ServerLogger,
-    memory_management::{ManagedMemoryId, SharedMemoryBindings},
-    server::{BufferBinding, ServerError},
-    stream::{FailureStore, Failures, StreamPool},
-};
-use cubecl_environment::collections::HashMap;
+use super::{Aligner, EventStreamBackend, EventStreamCreator, GarbageCollector, ResolvedStreams};
+use crate::logging::ServerLogger;
+use crate::memory_management::ManagedMemoryBinding;
+use crate::server::{BufferBinding, ServerError};
+use crate::stream::{PoolTainter, StreamPool, TainterLender};
 use cubecl_environment::stream::StreamId;
-use std::{format, sync::Arc, vec::Vec};
+use std::sync::Arc;
 
-/// Manages multiple streams with synchronization logic based on shared bindings.
+/// A device's streams, each ordered after the work of the others through the backend's events,
+/// and the failures their memory carries.
 ///
-/// This struct handles the creation and alignment of streams to ensure proper synchronization
-/// when bindings (e.g., buffers) are shared across different streams.
+/// Logical streams fold onto a pool of backend streams, `id % max_stream_count`, created on
+/// first use. Resolving a stream for a task orders it after the other streams' work that the
+/// task's bindings need.
+///
+/// # Assumptions
+///
+/// - A buffer is written only by work on the stream that allocated it, or on a stream that
+///   resolved with it bound.
+///
+/// # Guarantees
+///
+/// - Work resolved with a binding of another stream runs after the work of that stream which
+///   the binding's cursor names.
+/// - The memory of another stream a task binds stays allocated until the task's work is done.
+///
+/// Not guaranteed: work on the owner of a buffer is not ordered after a write into that buffer
+/// by another stream (read after a foreign write), nor is a write ordered after another
+/// stream's earlier read (write after read). While a stream records, its alignment flushes and
+/// waits on other streams' events like any other.
 #[derive(Debug)]
 pub struct MultiStream<B: EventStreamBackend> {
     /// Declared first, so it drops first: its thread is joined while the streams whose events
     /// it waits on, and whose pinned memory it releases, still exist.
-    gc: GcThread<B>,
-    /// The map of stream IDs to their corresponding stream wrappers.
-    streams: StreamPool<EventStreamBackendWrapper<B>>,
-    /// Every failure the device is still holding, and the write scope's
-    /// scratch — see [`Failures`].
-    failures: Failures,
-    /// The logger used by the server.
-    pub logger: Arc<ServerLogger>,
-    max_stream_count: usize,
-    shared_bindings_pool: Vec<(ManagedMemoryId, StreamId, u64)>,
-}
-
-fn stream_index(stream_id: &StreamId, max_stream_count: usize) -> usize {
-    stream_id.value as usize % max_stream_count
+    gc: GarbageCollector<B>,
+    tainter: PoolTainter<EventStreamCreator<B>>,
+    aligner: Aligner<B>,
 }
 
 impl<B: EventStreamBackend> MultiStream<B> {
-    /// Mutable access to the stream-creation backend, e.g. to change the
-    /// configuration new streams are created with. Already-created streams are
-    /// unaffected.
-    pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.streams.factory_mut().backend
-    }
-
-    /// Creates an empty multi-stream.
+    /// A multi-stream of `backend`'s streams, `max_stream_count` of them plus the stream that
+    /// releases memory shared between them.
+    ///
+    /// # Panics
+    ///
+    /// When `max_stream_count` is zero.
     pub fn new(logger: Arc<ServerLogger>, backend: B, max_stream_count: u8) -> Self {
-        let wrapper = EventStreamBackendWrapper { backend };
+        let pool = StreamPool::new(EventStreamCreator::new(backend), max_stream_count, 1);
         Self {
-            gc: GcThread::new(),
-            streams: StreamPool::new(wrapper, max_stream_count, 1),
-            failures: Failures::new(logger.clone()),
-            logger,
-            max_stream_count: max_stream_count as usize,
-            shared_bindings_pool: Vec::new(),
+            gc: GarbageCollector::new(),
+            tainter: PoolTainter::new(pool, logger),
+            aligner: Aligner::new(),
         }
     }
 
-    /// Synthetic [`StreamId`]s, one per initialized stream (see [`StreamPool::stream_ids`]).
+    /// The server's logger.
+    pub fn logger(&self) -> &Arc<ServerLogger> {
+        self.tainter.logger()
+    }
+
+    /// One id per created stream, each of which folds back onto its stream.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.streams.stream_ids()
+        self.tainter.pool().stream_ids()
     }
 
-    /// Enqueue a task to be cleaned.
-    pub fn gc(&mut self, gc: GcTask<B>) {
-        self.gc.register(gc);
-    }
-
-    /// The backend stream on `stream_id`'s slot when that slot was ever
-    /// initialized, mutably — a lookup that must not create a stream (see
-    /// [`StreamPool::try_get_mut`]).
+    /// The backend stream on `stream_id`'s slot, when it was created. Never creates one: on
+    /// CUDA and HIP a stream binds to whichever context is current.
     pub fn try_stream_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
-        self.streams
-            .try_get_mut(stream_id)
-            .map(|wrapper| &mut wrapper.stream)
+        Some(self.tainter.pool_mut().get_mut(stream_id)?.stream_mut())
     }
 
-    /// Resolves and returns a mutable reference to the stream for the given ID, performing any necessary
-    /// alignment based on the provided bindings.
-    ///
-    /// This method ensures that the stream is synchronized with any shared bindings from other streams
-    /// before returning the stream reference.
+    /// The streams, with `stream_id`'s ordered after the other streams' work its `handles` need.
     ///
     /// # Errors
     ///
-    /// Returns a [`ServerError`] when the stream, or the stream that releases memory shared
-    /// between streams, has to be created and cannot be, e.g. on a poisoned device.
+    /// When a stream, or the stream that releases memory shared between streams, has to be
+    /// created and cannot be, e.g. on a poisoned device; or when a wait cannot be honoured,
+    /// because the work its event marks failed.
     pub fn resolve<'a>(
         &mut self,
         stream_id: StreamId,
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<ResolvedStreams<'_, B>, ServerError> {
-        self.streams.get_or_create(&stream_id)?;
-        let analysis = self.align_streams(stream_id, handles)?;
-        if !analysis.pinned.is_empty() {
-            // The release of pinned memory goes through this stream when the resolved
-            // streams are dropped, where a failure could not be returned.
-            self.streams.get_or_create_special(0)?;
-        }
-
-        let stream = self.streams.get_mut(&stream_id);
-        stream.cursor += 1;
-
-        Ok(ResolvedStreams {
-            cursor: stream.cursor,
-            streams: &mut self.streams,
-            failures: self.failures.graph_mut(),
-            current: stream_id,
-            analysis,
-            gc: &self.gc,
-        })
+        let (pinned, cursor) = self.aligner.align(&mut self.tainter, stream_id, handles)?;
+        Ok(ResolvedStreams::new(
+            &mut self.tainter,
+            &self.gc,
+            stream_id,
+            cursor,
+            pinned,
+        ))
     }
 
-    /// Aligns the target stream with other streams based on shared bindings.
+    /// Fails when the bytes `handles` name carry a failure: a read of them would hand back
+    /// whatever was in memory before the work that failed to write them.
     ///
-    /// This initializes the stream if it doesn't exist, analyzes which originating streams need flushing
-    /// for synchronization, flushes them, and waits on the events in the target stream.
-    fn align_streams<'a>(
-        &mut self,
-        stream_id: StreamId,
+    /// # Errors
+    ///
+    /// [`ServerError::Several`] naming every failure the buffers carry, each once however many
+    /// buffers carry it, and every buffer that was never allocated.
+    pub fn ensure_written<'a>(
+        &self,
         handles: impl Iterator<Item = &'a BufferBinding>,
-    ) -> Result<SharedBindingAnalysis, ServerError> {
-        let analysis = self.update_shared_bindings(stream_id, handles)?;
-
-        self.apply_analysis(stream_id, analysis)
+    ) -> Result<(), ServerError> {
+        self.tainter.ensure_written(handles)
     }
 
-    /// Updates and analyzes the bindings to determine which streams need alignment (flushing and waiting).
-    ///
-    /// This checks for shared bindings from other streams and determines if synchronization is needed
-    /// based on cursor positions.
-    pub(crate) fn update_shared_bindings<'a>(
+    /// Taint the bytes every binding in `written` names with `error`: the work that was going
+    /// to write them did not run.
+    pub fn taint<'a>(
         &mut self,
-        stream_id: StreamId,
-        handles: impl Iterator<Item = &'a BufferBinding>,
-    ) -> Result<SharedBindingAnalysis, ServerError> {
-        // We reset the memory pool for the info.
-        self.shared_bindings_pool.clear();
-
-        let mut analysis = SharedBindingAnalysis::default();
-
-        // Only handles of another pooled stream: logical streams folded onto the current
-        // stream's slot are ordered by that stream already.
-        let current = stream_index(&stream_id, self.max_stream_count);
-        for handle in handles {
-            let index = stream_index(&handle.stream, self.max_stream_count);
-            if index == current {
-                continue;
-            }
-            let stream = self.streams.get_or_create_index(index)?;
-            let cursor_handle = B::handle_cursor(&stream.stream, handle);
-
-            self.shared_bindings_pool.push((
-                handle.memory.descriptor().id(),
-                handle.stream,
-                cursor_handle,
-            ));
-            // Pinned unconditionally, even when the cursor check below decides
-            // no new wait is needed: the reverse-direction hazard (the origin
-            // stream freeing/reusing the memory under the in-flight consumer)
-            // exists either way.
-            analysis.pinned.push(handle.memory.clone());
-        }
-
-        let current = self.streams.get_mut(&stream_id);
-
-        for (handle_id, stream, cursor) in self.shared_bindings_pool.iter() {
-            let index = stream_index(stream, self.max_stream_count);
-
-            if let Some(last_synced) = current.last_synced.get(&index) {
-                if last_synced < cursor {
-                    self.logger.log_streaming(
-                        |level| matches!(level, StreamingLogLevel::Full),
-                        || {
-                            format!(
-                                "Binding on {} is shared on {} since it's not sync {} < {}",
-                                stream, stream_id, last_synced, cursor
-                            )
-                        },
-                    );
-                    analysis.shared(*handle_id, index);
-                }
-            } else {
-                self.logger.log_streaming(
-                    |level| matches!(level, StreamingLogLevel::Full),
-                    || {
-                        format!(
-                            "Binding on {} is shared on {} since it was never synced.",
-                            stream, stream_id,
-                        )
-                    },
-                );
-                analysis.shared(*handle_id, index);
-            }
-        }
-
-        Ok(analysis)
+        error: ServerError,
+        written: impl Iterator<Item = &'a BufferBinding>,
+    ) {
+        self.tainter.taint(error, written);
     }
 
-    pub(crate) fn apply_analysis(
-        &mut self,
-        stream_id: StreamId,
-        analysis: SharedBindingAnalysis,
-    ) -> Result<SharedBindingAnalysis, ServerError> {
-        if analysis.slices.is_empty() {
-            return Ok(analysis);
-        }
+    /// Release every failure on the bytes the bindings in `written` name: work that writes them
+    /// has been enqueued.
+    pub fn written<'a>(&mut self, written: impl Iterator<Item = &'a BufferBinding>) {
+        self.tainter.written(written);
+    }
 
-        let mut events = Vec::with_capacity(analysis.slices.len());
-
-        for origin in analysis.slices.keys() {
-            let stream = self.streams.get_mut_index(*origin);
-            let event = B::flush(&mut stream.stream, self.failures.graph_mut());
-
-            events.push(((origin, stream.cursor), event));
-        }
-
-        let stream = self.streams.get_mut(&stream_id);
-
-        for ((stream_origin, cursor_origin), event) in events {
-            self.logger.log_streaming(
-                |level| !matches!(level, StreamingLogLevel::Disabled),
-                || format!("Waiting on {stream_origin} from {stream_id}",),
-            );
-
-            B::wait_event(&mut stream.stream, event)?;
-            // Only once the wait is in place: a stream that did not wait has not synced.
-            stream.last_synced.insert(*stream_origin, cursor_origin);
-        }
-
-        Ok(analysis)
+    /// Record `error` as the reason `memory` was never allocated, so a read of it reports that
+    /// error.
+    pub fn fail_unallocated(&mut self, memory: &ManagedMemoryBinding, error: ServerError) {
+        self.tainter.fail_unallocated(memory, error);
     }
 }
 
-impl<B: EventStreamBackend> FailureStore for MultiStream<B> {
-    type Factory = EventStreamBackendWrapper<B>;
+impl<B: EventStreamBackend> TainterLender for MultiStream<B> {
+    type Factory = EventStreamCreator<B>;
 
-    fn split(&mut self) -> (&mut StreamPool<Self::Factory>, &mut Failures) {
-        (&mut self.streams, &mut self.failures)
-    }
-
-    fn parts(&self) -> (&StreamPool<Self::Factory>, &Failures) {
-        (&self.streams, &self.failures)
-    }
-}
-
-#[derive(Default, Debug)]
-pub(crate) struct SharedBindingAnalysis {
-    pub(super) slices: HashMap<usize, Vec<ManagedMemoryId>>,
-    /// Every cross-stream binding of the task, kept alive until the consumer
-    /// stream's work completes (released by the GC thread after its event), or, on a
-    /// recording stream, for the life of the graph it seals into.
-    ///
-    /// The origin stream's pools consider a slice free once no handle/binding
-    /// references its descriptor, but the consumer's kernel may still be
-    /// running on the GPU after the CPU-side bindings were dropped at enqueue
-    /// time. Pinning the bindings here is what keeps the slice non-free until
-    /// the GC event fires, so `cleanup`/`try_reserve` on the origin stream
-    /// cannot dealloc or reuse memory that is still read by another stream.
-    pub(super) pinned: SharedMemoryBindings,
-}
-
-/// Equality covers the sync analysis only; `pinned` is a lifetime mechanism,
-/// not part of the analysis result.
-impl PartialEq for SharedBindingAnalysis {
-    fn eq(&self, other: &Self) -> bool {
-        self.slices == other.slices
-    }
-}
-
-impl Eq for SharedBindingAnalysis {}
-
-impl SharedBindingAnalysis {
-    fn shared(&mut self, id: ManagedMemoryId, index: usize) {
-        match self.slices.get_mut(&index) {
-            Some(bindings) => bindings.push(id),
-            None => {
-                self.slices.insert(index, alloc::vec![id]);
-            }
-        }
+    fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Factory> {
+        &mut self.tainter
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_backend::{GatedBackend, MAX_STREAM_COUNT, service};
+    use super::*;
+    use crate::memory_management::ManagedMemoryHandle;
     use crate::server::Handle;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use cubecl_runtime::server::DeviceCaptures;
 
-    use super::*;
-    use crate::memory_management::{ErrorGraph, FailureId, release_or_leak};
-    use crate::stream::{StreamCapture, StreamMemory};
+    const PRODUCER: StreamId = StreamId { value: 1 };
+    const CONSUMER: StreamId = StreamId { value: 2 };
 
-    /// A service for handles that never reach a device.
-    fn service() -> cubecl_common::device::ServiceId {
-        cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0))
+    fn multi_stream(gate: &Arc<AtomicBool>) -> MultiStream<GatedBackend> {
+        let backend = GatedBackend::new(gate.clone());
+        let mut streams = MultiStream::new(Arc::default(), backend, MAX_STREAM_COUNT);
+        streams.resolve(PRODUCER, [].into_iter()).unwrap();
+        streams.resolve(CONSUMER, [].into_iter()).unwrap();
+        streams
     }
 
-    const MAX_STREAMS: u8 = 4;
-
-    #[test_log::test]
-    fn test_analysis_shared_bindings_1() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let binding_1 = handle(stream_1);
-        let binding_2 = handle(stream_2);
-
-        let mut ms = MultiStream::new(logger, TestBackend, MAX_STREAMS);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-
-        let analysis = ms
-            .update_shared_bindings(stream_1, [&binding_1, &binding_2].into_iter())
-            .unwrap();
-
-        let mut expected = SharedBindingAnalysis::default();
-        expected.shared(
-            binding_2.memory.descriptor().id(),
-            ms.streams.stream_index(&binding_2.stream),
-        );
-
-        assert_eq!(analysis, expected);
-    }
-
-    #[test_log::test]
-    fn test_analysis_shared_bindings_2() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let binding_1 = handle(stream_1);
-        let binding_2 = handle(stream_2);
-        let binding_3 = handle(stream_1);
-
-        let mut ms = MultiStream::new(logger, TestBackend, 4);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-
-        let analysis = ms
-            .update_shared_bindings(stream_1, [&binding_1, &binding_2, &binding_3].into_iter())
-            .unwrap();
-
-        let mut expected = SharedBindingAnalysis::default();
-        expected.shared(
-            binding_2.memory.descriptor().id(),
-            ms.streams.stream_index(&binding_2.stream),
-        );
-
-        assert_eq!(analysis, expected);
-    }
-
-    #[test_log::test]
-    fn test_analysis_no_shared() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let binding_1 = handle(stream_1);
-        let binding_2 = handle(stream_1);
-        let binding_3 = handle(stream_1);
-
-        let mut ms = MultiStream::new(logger, TestBackend, MAX_STREAMS);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-
-        let analysis = ms
-            .update_shared_bindings(stream_1, [&binding_1, &binding_2, &binding_3].into_iter())
-            .unwrap();
-
-        let expected = SharedBindingAnalysis::default();
-
-        assert_eq!(analysis, expected);
-    }
-
-    #[test_log::test]
-    fn a_binding_of_a_stream_folded_onto_the_same_slot_is_not_shared() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream = StreamId { value: 1 };
-        let folded = StreamId {
-            value: 1 + MAX_STREAMS as u64,
-        };
-        let binding = handle(folded);
-
-        let mut ms = MultiStream::new(logger, TestBackend, MAX_STREAMS);
-        ms.resolve(stream, [].into_iter()).unwrap();
-
-        let analysis = ms
-            .update_shared_bindings(stream, [&binding].into_iter())
-            .unwrap();
-
-        assert_eq!(analysis, SharedBindingAnalysis::default());
-        assert!(
-            analysis.pinned.is_empty(),
-            "nothing is pinned for the graph"
-        );
-    }
-
-    #[test_log::test]
-    fn test_state() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let binding_1 = handle(stream_1);
-        let binding_2 = handle(stream_2);
-        let binding_3 = handle(stream_1);
-
-        let mut ms = MultiStream::new(logger, TestBackend, MAX_STREAMS);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-
-        ms.resolve(stream_1, [&binding_1, &binding_2, &binding_3].into_iter())
-            .unwrap();
-
-        let stream1 = ms.streams.get_mut(&stream_1);
-        let index_2 = stream_index(&stream_2, MAX_STREAMS as usize);
-        assert_eq!(stream1.last_synced.get(&index_2), Some(&1));
-        assert_eq!(stream1.cursor, 2);
-
-        let stream2 = ms.streams.get_mut(&stream_2);
-        assert!(stream2.last_synced.is_empty());
-        assert_eq!(stream2.cursor, 1);
-    }
-
-    #[test_log::test]
-    fn test_cross_stream_binding_pinned_until_gc_event() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let gate = Arc::new(AtomicBool::new(false));
-        let mut ms = MultiStream::new(logger, GatedBackend { gate: gate.clone() }, MAX_STREAMS);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-
-        let handle = Handle::new(service(), stream_1, 10);
-        let observer = handle.memory.clone();
-        let binding = handle.binding();
-
-        drop(ms.resolve(stream_2, [&binding].into_iter()).unwrap());
-        drop(binding);
-
-        // The GC thread is blocked on the (gated) consumer event, so the pinned
-        // binding must keep the memory non-free even though every user-side
-        // handle/binding is gone.
-        assert!(
-            !observer.is_free(),
-            "cross-stream binding must stay pinned while the consumer event is pending"
-        );
-
-        gate.store(true, Ordering::Release);
-        wait_until_free(&observer);
-    }
-
-    #[test_log::test]
-    fn test_already_synced_cross_stream_binding_still_pinned() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let gate = Arc::new(AtomicBool::new(true));
-        let mut ms = MultiStream::new(logger, GatedBackend { gate: gate.clone() }, MAX_STREAMS);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-
-        // First resolve records stream_1 as synced on stream_2.
-        let handle_1 = Handle::new(service(), stream_1, 10);
-        let binding_1 = handle_1.binding();
-        drop(ms.resolve(stream_2, [&binding_1].into_iter()).unwrap());
-        drop(binding_1);
-
-        // Close the gate for the second round.
-        gate.store(false, Ordering::Release);
-
-        let handle_2 = Handle::new(service(), stream_1, 10);
-        let observer = handle_2.memory.clone();
-        let binding_2 = handle_2.binding();
-
-        // stream_2 already synced past this binding's cursor, so the sync
-        // analysis is empty — but the binding must still be pinned: the origin
-        // stream could otherwise free/reuse the memory under the in-flight
-        // consumer.
-        let resolved = ms.resolve(stream_2, [&binding_2].into_iter()).unwrap();
-        assert!(resolved.analysis.slices.is_empty());
-        drop(resolved);
-        drop(binding_2);
-
-        assert!(
-            !observer.is_free(),
-            "already-synced cross-stream binding must still be pinned"
-        );
-
-        gate.store(true, Ordering::Release);
-        wait_until_free(&observer);
-    }
-
-    #[test_log::test]
-    fn recording_stream_hands_cross_stream_binding_to_its_capture() {
-        let logger = Arc::new(ServerLogger::default());
-        let stream_1 = StreamId { value: 1 };
-        let stream_2 = StreamId { value: 2 };
-
-        let gate = Arc::new(AtomicBool::new(true));
-        let mut ms = MultiStream::new(logger, GatedBackend { gate }, MAX_STREAMS);
-        ms.resolve(stream_1, [].into_iter()).unwrap();
-        ms.resolve(stream_2, [].into_iter()).unwrap();
-        let capture = &mut ms.streams.get_mut(&stream_2).stream.capturing;
-        capture.prepare(stream_2).unwrap();
-        capture.begin().unwrap();
-
-        let handle = Handle::new(service(), stream_1, 10);
-        let observer = handle.memory.clone();
-        let binding = handle.binding();
-        drop(ms.resolve(stream_2, [&binding].into_iter()).unwrap());
-        drop(binding);
-
-        let capture = &mut ms.streams.get_mut(&stream_2).stream.capturing;
-        capture.end(stream_2).unwrap();
-        let retained = capture.take_retained_shared();
-        assert!(!retained.is_empty(), "the capture holds the binding");
-        drop(retained);
-        assert!(observer.is_free(), "the GC thread held nothing of it");
-    }
-
-    fn wait_until_free(observer: &crate::memory_management::ManagedMemoryHandle) {
+    fn wait_until_free(observer: &ManagedMemoryHandle) {
         let start = std::time::Instant::now();
         while !observer.is_free() {
             assert!(
@@ -534,151 +166,73 @@ mod tests {
         }
     }
 
-    fn handle(stream: StreamId) -> BufferBinding {
-        Handle::new(service(), stream, 10).binding()
+    #[test_log::test]
+    fn a_foreign_binding_stays_pinned_until_the_release_event() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut streams = multi_stream(&gate);
+        let handle = Handle::new(service(), PRODUCER, 10);
+        let observer = handle.memory.clone();
+        let binding = handle.binding();
+
+        drop(streams.resolve(CONSUMER, [&binding].into_iter()).unwrap());
+        drop(binding);
+
+        assert!(
+            !observer.is_free(),
+            "a foreign binding should stay pinned while the consumer's event is pending"
+        );
+        gate.store(true, Ordering::Release);
+        wait_until_free(&observer);
     }
 
-    struct TestBackend;
+    #[test_log::test]
+    fn an_already_synced_foreign_binding_is_still_pinned() {
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut streams = multi_stream(&gate);
+        let first = Handle::new(service(), PRODUCER, 10).binding();
+        drop(streams.resolve(CONSUMER, [&first].into_iter()).unwrap());
+        drop(first);
+        gate.store(false, Ordering::Release);
 
-    #[derive(Debug)]
-    struct TestStream {
-        capturing: StreamCapture,
+        let handle = Handle::new(service(), PRODUCER, 10);
+        let observer = handle.memory.clone();
+        let binding = handle.binding();
+        let analysis = streams
+            .aligner
+            .update_shared_bindings(&mut streams.tainter, CONSUMER, [&binding].into_iter())
+            .unwrap();
+        assert!(analysis.origins.is_empty(), "the consumer already synced");
+        drop(analysis);
+        drop(streams.resolve(CONSUMER, [&binding].into_iter()).unwrap());
+        drop(binding);
+
+        assert!(
+            !observer.is_free(),
+            "an already-synced foreign binding should still be pinned"
+        );
+        gate.store(true, Ordering::Release);
+        wait_until_free(&observer);
     }
 
-    #[derive(Debug)]
-    struct TestEvent {}
+    #[test_log::test]
+    fn a_recording_stream_hands_a_foreign_binding_to_its_capture() {
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut streams = multi_stream(&gate);
+        let capture = &mut streams.try_stream_mut(&CONSUMER).unwrap().capturing;
+        capture.prepare(CONSUMER).unwrap();
+        capture.begin().unwrap();
 
-    /// A backend whose events complete only once the shared `gate` opens,
-    /// emulating GPU work still in flight on the consumer stream.
-    struct GatedBackend {
-        gate: Arc<AtomicBool>,
-    }
+        let handle = Handle::new(service(), PRODUCER, 10);
+        let observer = handle.memory.clone();
+        let binding = handle.binding();
+        drop(streams.resolve(CONSUMER, [&binding].into_iter()).unwrap());
+        drop(binding);
 
-    #[derive(Debug)]
-    struct GatedStream {
-        gate: Arc<AtomicBool>,
-        capturing: StreamCapture,
-    }
-
-    #[derive(Debug)]
-    struct GatedEvent {
-        gate: Arc<AtomicBool>,
-    }
-
-    /// The test streams manage no memory, so nothing carries a failure.
-    impl StreamMemory for GatedStream {
-        fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
-            None
-        }
-
-        fn taint(
-            &mut self,
-            _binding: &BufferBinding,
-            _failure: FailureId,
-            _failures: &mut ErrorGraph,
-        ) {
-        }
-
-        fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
-    }
-
-    impl StreamMemory for TestStream {
-        fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
-            None
-        }
-
-        fn taint(
-            &mut self,
-            _binding: &BufferBinding,
-            _failure: FailureId,
-            _failures: &mut ErrorGraph,
-        ) {
-        }
-
-        fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
-    }
-
-    impl EventStreamBackend for GatedBackend {
-        type Stream = GatedStream;
-        type Event = GatedEvent;
-
-        fn create_stream(&self) -> Result<Self::Stream, ServerError> {
-            Ok(GatedStream {
-                gate: self.gate.clone(),
-                capturing: StreamCapture::new(&DeviceCaptures::default()),
-            })
-        }
-
-        fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
-            GatedEvent {
-                gate: stream.gate.clone(),
-            }
-        }
-
-        fn wait_event(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
-            while !event.gate.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            Ok(())
-        }
-
-        fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
-            &mut stream.capturing
-        }
-
-        fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {
-            0
-        }
-    }
-
-    impl EventStreamBackend for TestBackend {
-        type Stream = TestStream;
-        type Event = TestEvent;
-
-        fn create_stream(&self) -> Result<Self::Stream, ServerError> {
-            Ok(TestStream {
-                capturing: StreamCapture::new(&DeviceCaptures::default()),
-            })
-        }
-
-        fn flush(_stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
-            TestEvent {}
-        }
-
-        fn wait_event(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        fn wait_event_sync(_event: Self::Event) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
-            &mut stream.capturing
-        }
-
-        fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {
-            0
-        }
-    }
-
-    #[test]
-    fn memory_is_released_only_when_the_device_runs_nothing_anymore() {
-        let memory = Arc::new(());
-
-        let other = ServerError::Generic {
-            reason: "the wait failed".into(),
-            backtrace: Default::default(),
-        };
-        release_or_leak(memory.clone(), &other);
-        assert_eq!(Arc::strong_count(&memory), 2, "leaked, not released");
-
-        let poisoned: ServerError = crate::driver::DevicePoison::new("status 700").into();
-        release_or_leak(memory.clone(), &poisoned);
-        assert_eq!(Arc::strong_count(&memory), 2, "released, not leaked");
+        let capture = &mut streams.try_stream_mut(&CONSUMER).unwrap().capturing;
+        capture.end(CONSUMER).unwrap();
+        let retained = capture.take_retained_shared();
+        assert!(!retained.is_empty(), "the capture holds the binding");
+        drop(retained);
+        assert!(observer.is_free(), "the collector held nothing of it");
     }
 }

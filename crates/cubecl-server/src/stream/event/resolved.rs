@@ -1,112 +1,101 @@
-use super::{
-    EventStreamBackend, EventStreamBackendWrapper, GcTask, GcThread, SharedBindingAnalysis,
-};
-use crate::memory_management::{ErrorGraph, release_or_leak};
-use crate::server::{BufferBinding, ServerError};
-use crate::stream::{StreamPool, pool};
+use super::{EventStreamBackend, EventStreamCreator, GarbageCollector};
+use crate::memory_management::{ErrorGraph, SharedMemoryBindings};
+use crate::stream::PoolTainter;
 use cubecl_environment::stream::StreamId;
-use std::vec::Vec;
 
-/// Streams that are synchronized correctly after a [`MultiStream::resolve`] is called.
+/// A [`MultiStream`](super::MultiStream)'s streams, with the current one ordered after the work
+/// of other streams that wrote what it binds.
+///
+/// # Guarantees
+///
+/// - Every lookup but [`get_or_create`](Self::get_or_create) creates no stream.
+/// - Once dropped, the memory of other streams the current stream's work binds stays alive until
+///   that work is done: until a release event the current stream's work precedes, or, while it
+///   records, for the life of the graph it seals into.
 pub struct ResolvedStreams<'a, B: EventStreamBackend> {
-    /// The cursor on the current stream.
-    ///
-    /// This cursor should be use for new allocations happening on the current stream.
-    pub cursor: u64,
-    pub(super) streams: &'a mut StreamPool<EventStreamBackendWrapper<B>>,
-    pub(super) failures: &'a mut ErrorGraph,
-    pub(super) analysis: SharedBindingAnalysis,
-    pub(super) gc: &'a GcThread<B>,
-    /// The current stream where new tasks can be sent safely.
-    pub current: StreamId,
+    tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
+    gc: &'a GarbageCollector<B>,
+    current: StreamId,
+    cursor: u64,
+    pinned: SharedMemoryBindings,
 }
 
 impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
-    /// Get the stream associated to the given [`stream_id`](StreamId).
-    pub fn get(&mut self, stream_id: &StreamId) -> &mut B::Stream {
-        let stream = self.streams.get_mut(stream_id);
-        &mut stream.stream
+    /// The streams of `tainter` with `current` resolved at `cursor`, pinning `pinned` until its
+    /// work is done.
+    pub(crate) fn new(
+        tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
+        gc: &'a GarbageCollector<B>,
+        current: StreamId,
+        cursor: u64,
+        pinned: SharedMemoryBindings,
+    ) -> Self {
+        Self {
+            tainter,
+            gc,
+            current,
+            cursor,
+            pinned,
+        }
     }
 
-    /// The id of every initialized stream, each of which [`get`](Self::get)
-    /// resolves back to it.
-    pub fn stream_ids(&self) -> Vec<StreamId> {
-        self.streams.stream_ids().collect()
+    /// The logical stream new work is issued on.
+    pub fn current_id(&self) -> StreamId {
+        self.current
     }
 
-    /// Every initialized stream; unlike [`get`](Self::get), never creates one.
-    pub fn all(&mut self) -> impl Iterator<Item = &mut B::Stream> {
-        self.streams.streams_mut().map(|stream| &mut stream.stream)
+    /// The current stream's cursor, which new allocations on it are tagged with.
+    pub fn cursor(&self) -> u64 {
+        self.cursor
     }
 
-    /// Get the stream associated to the [current `stream_id`](StreamId).
+    /// The current stream.
     pub fn current(&mut self) -> &mut B::Stream {
-        let stream = self.streams.get_mut(&self.current);
-        &mut stream.stream
+        self.current_and_failures().0
     }
 
-    /// The current stream and the device's failure store together, for the
-    /// paths that hand the store to the stream's memory manager — every
-    /// reserve, bind and cleanup, since those are where slices shed the
+    /// The current stream and the device's failure graph together, for the paths that hand the
+    /// graph to the stream's memory: every reserve, bind and cleanup, where slices shed the
     /// failures they carry.
     pub fn current_and_failures(&mut self) -> (&mut B::Stream, &mut ErrorGraph) {
-        let stream = self.streams.get_mut(&self.current);
-        (&mut stream.stream, self.failures)
+        let current = self.current;
+        self.get_and_failures(&current)
+            .expect("the current stream should be created by resolving it")
     }
 
-    /// [`current_and_failures`](Self::current_and_failures) for the stream at
-    /// `stream_id`.
-    pub fn get_and_failures(&mut self, stream_id: &StreamId) -> (&mut B::Stream, &mut ErrorGraph) {
-        let stream = self.streams.get_mut(stream_id);
-        (&mut stream.stream, self.failures)
+    /// The stream on `stream_id`'s slot, when it was created.
+    pub fn get_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
+        Some(self.get_and_failures(stream_id)?.0)
     }
 
-    /// Taint every allocation in `written` with `error` — see
-    /// [`base::taint`].
-    pub fn taint<'b>(
+    /// [`current_and_failures`](Self::current_and_failures) for the stream on `stream_id`'s
+    /// slot, when it was created.
+    pub fn get_and_failures(
         &mut self,
-        error: ServerError,
-        written: impl Iterator<Item = &'b BufferBinding>,
-    ) {
-        pool::taint(self.streams, error, written, self.failures);
+        stream_id: &StreamId,
+    ) -> Option<(&mut B::Stream, &mut ErrorGraph)> {
+        let (pool, graph, _) = self.tainter.parts_mut();
+        Some((pool.get_mut(stream_id)?.stream_mut(), graph))
     }
 
-    /// Release the failure on every allocation in `written` — see
-    /// [`base::written`].
-    pub fn written<'b>(&mut self, written: impl Iterator<Item = &'b BufferBinding>) {
-        pool::written(self.streams, written, self.failures);
+    /// One id per created stream, each of which folds back onto its stream.
+    pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
+        self.tainter.pool().stream_ids()
     }
 
-    /// Enqueue a task to be cleaned.
-    pub fn gc(&mut self, gc: GcTask<B>) {
-        self.gc.register(gc);
+    /// Every created stream; never creates one.
+    pub fn all(&mut self) -> impl Iterator<Item = &mut B::Stream> {
+        self.tainter
+            .pool_mut()
+            .streams_mut()
+            .map(|stream| stream.stream_mut())
     }
 }
 
-impl<'a, B: EventStreamBackend> Drop for ResolvedStreams<'a, B> {
+impl<B: EventStreamBackend> Drop for ResolvedStreams<'_, B> {
     fn drop(&mut self) {
-        if self.analysis.pinned.is_empty() {
-            return;
-        }
-
-        let stream = self.streams.get_mut(&self.current);
-        let capture = B::capturing(&mut stream.stream);
-        if capture.is_recording() {
-            capture.retain_shared(&mut self.analysis.pinned);
-            return;
-        }
-        let event_origin = B::flush(&mut stream.stream, self.failures);
-
-        let stream_gc = &mut self.streams.get_special(0).stream;
-        let pinned = core::mem::take(&mut self.analysis.pinned);
-        // Without the dependency, the release stream's fence could be reached while this
-        // stream still reads the pinned memory.
-        if let Err(err) = B::wait_event(stream_gc, event_origin) {
-            release_or_leak(pinned, &err);
-            return;
-        }
-        let event = B::flush(stream_gc, self.failures);
-
-        self.gc.register(GcTask::new(pinned, event));
+        // A hand-off: the collector owns what stays pinned from here.
+        let pinned = core::mem::take(&mut self.pinned);
+        self.gc.collect_pinned(self.tainter, &self.current, pinned);
     }
 }

@@ -1,0 +1,300 @@
+use super::{ScheduledStreamCreator, SchedulerStrategy, SchedulerStreamBackend};
+use crate::config::streaming::StreamingLogLevel;
+use crate::memory_management::{ErrorGraph, ManagedMemoryId};
+use crate::server::BufferBinding;
+use crate::stream::{PoolTainter, StreamPool};
+use alloc::{format, vec, vec::Vec};
+use cubecl_environment::collections::HashMap;
+use cubecl_environment::stream::StreamId;
+
+/// The Expect Message of a scheduler stream's creation, which never fails.
+pub const CREATOR_NEVER_FAILS: &str = "a scheduler's stream creator should never fail";
+
+/// A queued write into a buffer another stream owns.
+#[derive(Debug)]
+pub struct ForeignWrite {
+    /// The stream that queued the write.
+    pub writer: StreamId,
+    /// The slot the writer folds onto.
+    pub writer_slot: usize,
+}
+
+/// One stream's tasks, as the scheduler runs them.
+pub struct Schedule<B: SchedulerStreamBackend> {
+    /// The tasks, in order.
+    pub tasks: vec::IntoIter<B::Task>,
+    /// How many tasks there are.
+    pub task_count: usize,
+    /// The slot of the stream that queued them.
+    pub slot: usize,
+}
+
+/// Queues tasks per stream and runs them, in order across the streams whose buffers they share.
+///
+/// # Assumptions
+///
+/// - The backend's stream creator never fails.
+///
+/// # Guarantees
+///
+/// - A task runs after every task queued earlier on the stream of a buffer it binds, and after
+///   every task queued earlier on another stream that writes that buffer.
+/// - A stream runs its queued tasks once it holds `max_task_count` of them.
+/// - While a stream requires isolation, its tasks run on it alone, and no other stream's on it.
+///
+/// Not guaranteed: a write is not ordered after another stream's earlier read of the same
+/// buffer.
+pub struct Scheduler<B: SchedulerStreamBackend> {
+    strategy: SchedulerStrategy,
+    max_task_count: usize,
+    /// The writer of each queued write into a buffer another stream owns. Keyed usage, by owner
+    /// and memory.
+    foreign_writes: HashMap<(StreamId, ManagedMemoryId), ForeignWrite>,
+    /// The slots about to execute. Scratch usage: filled and read within one execution, with
+    /// a membership test over a handful of slots.
+    slots: Vec<usize>,
+    /// The schedule of each slot about to execute. Scratch usage: filled and drained within
+    /// one execution.
+    schedules: Vec<Schedule<B>>,
+}
+
+impl<B: SchedulerStreamBackend> core::fmt::Debug for Scheduler<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Scheduler")
+            .field("strategy", &self.strategy)
+            .field("max_task_count", &self.max_task_count)
+            .field("foreign_writes", &self.foreign_writes)
+            .finish()
+    }
+}
+
+impl<B: SchedulerStreamBackend> Scheduler<B> {
+    /// A scheduler running tasks by `strategy`, a stream at a time once it holds
+    /// `max_task_count` of them.
+    pub fn new(strategy: SchedulerStrategy, max_task_count: usize) -> Self {
+        Self {
+            strategy,
+            max_task_count,
+            foreign_writes: HashMap::default(),
+            slots: Vec::new(),
+            schedules: Vec::new(),
+        }
+    }
+
+    /// Queue `task` on `stream_id`, after running the tasks of every other stream in
+    /// `args_streams`, and note that it writes `written`.
+    pub fn schedule(
+        &mut self,
+        tainter: &mut PoolTainter<ScheduledStreamCreator<B>>,
+        stream_id: StreamId,
+        task: B::Task,
+        args_streams: &[StreamId],
+        written: &[BufferBinding],
+    ) {
+        self.align(tainter, stream_id, args_streams);
+        for binding in written {
+            self.record_write(tainter.pool(), stream_id, binding);
+        }
+        let queued = tainter
+            .pool_mut()
+            .get_or_create(&stream_id)
+            .expect(CREATOR_NEVER_FAILS)
+            .push(task);
+        if queued >= self.max_task_count {
+            self.execute(tainter, &[stream_id]);
+        }
+    }
+
+    /// The streams a task using `binding` must follow: the one that owns it, and the one with a
+    /// queued write into it when that is another.
+    pub fn streams_to_align(&self, binding: &BufferBinding) -> impl Iterator<Item = StreamId> {
+        let key = (binding.stream, binding.memory.descriptor().id());
+        let writer = self.foreign_writes.get(&key).map(|write| write.writer);
+        core::iter::once(binding.stream).chain(writer)
+    }
+
+    /// Run the queued tasks of `stream_ids`.
+    pub fn execute(
+        &mut self,
+        tainter: &mut PoolTainter<ScheduledStreamCreator<B>>,
+        stream_ids: &[StreamId],
+    ) {
+        self.slots.clear();
+        for id in stream_ids {
+            let slot = tainter.pool().stream_index(id);
+            push_once(&mut self.slots, slot);
+        }
+        self.execute_slots(tainter);
+    }
+
+    /// Run every stream's queued tasks, then flush each stream with the backend: what a caller
+    /// about to touch memory any stream may use waits on first.
+    pub fn flush_all(&mut self, tainter: &mut PoolTainter<ScheduledStreamCreator<B>>) {
+        self.slots.clear();
+        let pool = tainter.pool();
+        let slots = pool.stream_ids().map(|id| pool.stream_index(&id));
+        self.slots.extend(slots);
+        self.execute_slots(tainter);
+        let (pool, graph, _) = tainter.parts_mut();
+        for stream in pool.streams_mut() {
+            B::flush(stream.stream_mut(), graph);
+        }
+    }
+}
+
+impl<B: SchedulerStreamBackend> Scheduler<B> {
+    /// Run the queued tasks of every other stream in `args_streams` before `stream_id` queues
+    /// more.
+    fn align(
+        &mut self,
+        tainter: &mut PoolTainter<ScheduledStreamCreator<B>>,
+        stream_id: StreamId,
+        args_streams: &[StreamId],
+    ) {
+        let (pool, _, logger) = tainter.parts_mut();
+        let current = pool.stream_index(&stream_id);
+        self.slots.clear();
+        for arg_stream in args_streams {
+            let slot = pool.stream_index(arg_stream);
+            if slot == current {
+                continue;
+            }
+            logger.log_streaming(
+                |level| matches!(level, StreamingLogLevel::Full),
+                || format!("Binding on {arg_stream} is shared on {stream_id}"),
+            );
+            push_once(&mut self.slots, slot);
+        }
+        if self.slots.is_empty() {
+            return;
+        }
+        logger.log_streaming(
+            |level| !matches!(level, StreamingLogLevel::Disabled),
+            || {
+                format!(
+                    "Flushing slots {:?} before registering more tasks on {stream_id}",
+                    self.slots
+                )
+            },
+        );
+        self.execute_slots(tainter);
+    }
+
+    /// Note that a task queued on `writer` writes `binding`, which a later user of the binding
+    /// then aligns with until `writer` executes. A write by the owner replaces any foreign
+    /// write: it already aligned with it.
+    fn record_write(
+        &mut self,
+        pool: &StreamPool<ScheduledStreamCreator<B>>,
+        writer: StreamId,
+        binding: &BufferBinding,
+    ) {
+        let key = (binding.stream, binding.memory.descriptor().id());
+        self.foreign_writes.remove(&key);
+        if binding.stream == writer {
+            return;
+        }
+        let writer_slot = pool.stream_index(&writer);
+        self.foreign_writes.insert(
+            key,
+            ForeignWrite {
+                writer,
+                writer_slot,
+            },
+        );
+    }
+
+    /// Run the queued tasks of every slot in `slots`, by the strategy, unless one of their
+    /// streams requires isolation.
+    fn execute_slots(&mut self, tainter: &mut PoolTainter<ScheduledStreamCreator<B>>) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let slots = &self.slots;
+        self.foreign_writes
+            .retain(|_, write| !slots.contains(&write.writer_slot));
+        let (pool, graph, _) = tainter.parts_mut();
+        self.schedules.clear();
+        let mut isolation = false;
+        for &slot in &self.slots {
+            let stream = pool
+                .get_or_create(&StreamId { value: slot as u64 })
+                .expect(CREATOR_NEVER_FAILS);
+            isolation |= B::requires_isolation(stream.stream());
+            let tasks = stream.take_tasks();
+            self.schedules.push(Schedule {
+                task_count: tasks.len(),
+                tasks: tasks.into_iter(),
+                slot,
+            });
+        }
+        match (&self.strategy, isolation) {
+            (SchedulerStrategy::Interleave, false) => self.interleave(pool, graph),
+            _ => self.sequence(pool, graph),
+        }
+    }
+
+    /// Run each schedule on its own stream, in turn.
+    fn sequence(
+        &mut self,
+        pool: &mut StreamPool<ScheduledStreamCreator<B>>,
+        graph: &mut ErrorGraph,
+    ) {
+        for schedule in self.schedules.drain(..) {
+            let stream = pool
+                .get_mut_index(schedule.slot)
+                .expect("a scheduled stream should be created")
+                .stream_mut();
+            for task in schedule.tasks {
+                B::enqueue(task, stream, graph);
+            }
+            // Makes sure the tasks are ordered on the compute queue.
+            B::flush(stream, graph);
+        }
+    }
+
+    /// Run every schedule on the first one's stream, alternating tasks from each, after flushing
+    /// every other stream: most tasks then interleave on the compute queue all streams share.
+    fn interleave(
+        &mut self,
+        pool: &mut StreamPool<ScheduledStreamCreator<B>>,
+        graph: &mut ErrorGraph,
+    ) {
+        for schedule in self.schedules.iter().skip(1) {
+            let stream = pool
+                .get_mut_index(schedule.slot)
+                .expect("a scheduled stream should be created");
+            B::flush(stream.stream_mut(), graph);
+        }
+        let execution = self.schedules[0].slot;
+        let stream = pool
+            .get_mut_index(execution)
+            .expect("a scheduled stream should be created")
+            .stream_mut();
+        let task_count_max = self
+            .schedules
+            .iter()
+            .map(|schedule| schedule.task_count)
+            .max()
+            .unwrap_or(0);
+        for _ in 0..task_count_max {
+            for task in self
+                .schedules
+                .iter_mut()
+                .filter_map(|schedule| schedule.tasks.next())
+            {
+                B::enqueue(task, stream, graph);
+            }
+        }
+        // Making sure all tasks are registered to the queue.
+        B::flush(stream, graph);
+        self.schedules.clear();
+    }
+}
+
+/// Push `slot` onto `slots` unless it is there already.
+fn push_once(slots: &mut Vec<usize>, slot: usize) {
+    if !slots.contains(&slot) {
+        slots.push(slot);
+    }
+}

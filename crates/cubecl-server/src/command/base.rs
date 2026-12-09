@@ -88,8 +88,7 @@ impl<'a, D: Driver> Command<'a, D> {
             .current()
             .capturing()
             .touch(binding.stream, binding.memory.descriptor().location());
-        self.streams
-            .get(&binding.stream)
+        self.owner_of(&binding.stream)?
             .device_memory()
             .get_resource(binding.memory, binding.offset_start, binding.offset_end)
     }
@@ -108,8 +107,7 @@ impl<'a, D: Driver> Command<'a, D> {
         &mut self,
         binding: BufferBinding,
     ) -> Result<ManagedResource<DeviceResource<D>>, IoError> {
-        self.streams
-            .get(&binding.stream)
+        self.owner_of(&binding.stream)?
             .device_memory()
             .managed_resource(binding.memory, binding.offset_start, binding.offset_end)
     }
@@ -121,7 +119,7 @@ impl<'a, D: Driver> Command<'a, D> {
             .iter()
             .filter_map(|page| {
                 self.streams
-                    .get(&page.stream)
+                    .get_mut(&page.stream)?
                     .device_memory()
                     .guard(page.location)
             })
@@ -131,7 +129,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// Everything the current stream's device memory holds, pool by pool.
     pub fn memory_report(&mut self) -> StreamMemoryReport {
         StreamMemoryReport {
-            stream: self.streams.current,
+            stream: self.streams.current_id(),
             pools: self.streams.current().device_memory().memory_report(),
             auxiliary: vec![self.streams.current().info_memory().report()],
         }
@@ -190,7 +188,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// [`IoError::BufferTooBig`] when no device could ever fit it, and
     /// whatever the allocator reports when a reclaim-and-retry still cannot.
     fn reserve(&mut self, size: u64) -> Result<ManagedMemoryHandle, IoError> {
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         let kind = self.streams.current().capturing().allocation_kind(current);
         self.reserve_as(size, kind)
     }
@@ -300,7 +298,7 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// Whatever the reservation or the bind reports. `memory` is dropped then.
     pub fn allocate(&mut self, size: u64, memory: ManagedMemoryHandle) -> Result<(), IoError> {
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         let placement = self.streams.current().capturing().place(current, size);
         self.allocate_at(size, memory, placement)
     }
@@ -319,7 +317,7 @@ impl<'a, D: Driver> Command<'a, D> {
         // command: the graph it seals into writes the buffer on every replay, in stream order.
         let binding = memory.to_binding();
         self.bind(reserved, memory);
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         self.streams
             .current()
             .capturing()
@@ -362,7 +360,7 @@ impl<'a, D: Driver> Command<'a, D> {
                 backtrace: BackTrace::capture(),
             });
         }
-        let handle = Handle::new(self.service, self.streams.current, host.len());
+        let handle = Handle::new(self.service, self.streams.current_id(), host.len());
         let (stream, failures) = self.streams.current_and_failures();
         let device_memory = stream.device_memory();
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
@@ -375,7 +373,7 @@ impl<'a, D: Driver> Command<'a, D> {
 
     /// The current stream's cursor.
     pub fn cursor(&self) -> u64 {
-        self.streams.cursor
+        self.streams.cursor()
     }
 
     /// Allocate `size` bytes of device memory and a handle naming it.
@@ -384,7 +382,7 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// Whatever the allocation or the bind reports.
     pub fn empty(&mut self, size: u64) -> Result<Handle, IoError> {
-        let handle = Handle::new(self.service, self.streams.current, size);
+        let handle = Handle::new(self.service, self.streams.current_id(), size);
         self.allocate(size, handle.memory.clone())?;
 
         Ok(handle)
@@ -417,7 +415,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// serve it.
     fn reserve_pinned(&mut self, size: usize, origin: Option<StreamId>) -> Option<Bytes> {
         let (stream, failures) = match origin {
-            Some(id) => self.streams.get_and_failures(&id),
+            Some(id) => self.streams.get_and_failures(&id)?,
             None => self.streams.current_and_failures(),
         };
         // A stream recording a graph stages from what the pool holds, and
@@ -546,7 +544,7 @@ impl<'a, D: Driver> Command<'a, D> {
         let layout = CopyLayout::of(&shape, &strides, elem_size)?;
         let resource = self.resource(binding)?;
         let stream = match stream_id {
-            Some(id) => self.streams.get(&id),
+            Some(id) => self.owner_of(&id)?,
             None => self.streams.current(),
         };
 
@@ -659,7 +657,7 @@ impl<'a, D: Driver> Command<'a, D> {
         staging.copy_from_slice(data);
 
         let size = staging.len() as u64;
-        let handle = Handle::new(self.service, self.streams.current, size);
+        let handle = Handle::new(self.service, self.streams.current_id(), size);
         self.allocate(size, handle.memory.clone())?;
 
         self.write_to_gpu(
@@ -825,8 +823,8 @@ impl<D: Driver> DeviceRelocator for Command<'_, D> {
             return;
         }
         let stream_ids: Vec<_> = match scope {
-            RelocationScope::Stream => alloc::vec![self.streams.current],
-            RelocationScope::Device => self.streams.stream_ids(),
+            RelocationScope::Stream => alloc::vec![self.streams.current_id()],
+            RelocationScope::Device => self.streams.stream_ids().collect(),
         };
         for stream_id in stream_ids {
             self.relocate_stream(stream_id, reason);
@@ -871,7 +869,7 @@ impl<D: Driver> Command<'_, D> {
             return Ok(());
         }
         self.refuse_while_recording()?;
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, current, self.ctx);
         let (stream, failures) = self.streams.current_and_failures();
         stream
@@ -895,10 +893,22 @@ impl<D: Driver> Command<'_, D> {
     /// queued on that stream.
     fn relocate_stream(&mut self, stream_id: StreamId, reason: RelocationReason) {
         let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, stream_id, self.ctx);
-        let (stream, failures) = self.streams.get_and_failures(&stream_id);
+        let Some((stream, failures)) = self.streams.get_and_failures(&stream_id) else {
+            return;
+        };
         stream
             .device_memory()
             .relocate(&mut copier, reason, failures);
+    }
+
+    /// The stream whose memory holds what `stream` allocated: created by that allocation.
+    fn owner_of(&mut self, stream: &StreamId) -> Result<&mut D::Stream, IoError> {
+        self.streams
+            .get_mut(stream)
+            .ok_or_else(|| IoError::NotFound {
+                backtrace: BackTrace::capture(),
+                reason: "the binding's stream was never created on this device".into(),
+            })
     }
 }
 

@@ -41,10 +41,7 @@ use cubecl_server::{
         PageUpdate, SharedMemoryBindings,
     },
     storage::{BytesStorage, ManagedResource, StorageAllocator},
-    stream::{
-        ExecuteScope, FailureStore, Placement, StreamCapture, TouchedPage, WriteScoped,
-        failed_writing,
-    },
+    stream::{ExecuteScope, Placement, StreamCapture, TouchedPage, WriteScoped},
     stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
 use std::collections::HashSet;
@@ -344,7 +341,7 @@ impl CpuServer {
             return;
         }
         self.pause_when_compiling();
-        self.kernels.compile_queued(&self.scheduler.logger);
+        self.kernels.compile_queued(&self.scheduler.logger());
         let mut resolving = core::mem::take(&mut self.resolving);
         let mut answering = core::mem::take(&mut self.answering);
         self.deferrer
@@ -411,7 +408,7 @@ impl CpuServer {
         id: &ArtifactId<BufferAlignment>,
     ) -> Result<CpuCompiledKernel, LaunchError> {
         self.kernels
-            .load(kernel, id, &self.scheduler.logger)
+            .load(kernel, id, &self.scheduler.logger())
             .inspect(|_| {
                 self.loaded.insert(id.clone());
             })
@@ -425,7 +422,7 @@ impl CpuServer {
         self.scheduler.stream(&stream_id).profile_failure(&error);
         let mut written = self.write_set();
         written.extend(bindings.buffers_written(None).cloned());
-        failed_writing(self, stream_id, written, error);
+        ExecuteScope::fail_writing(self, stream_id, written, error);
     }
 
     /// Compiles the kernel of a discarded launch. It stages nothing: it was never going to
@@ -669,7 +666,7 @@ impl CpuServer {
         }
         let foreign = self.streams_pool.clone();
         self.streams_pool.clear();
-        self.scheduler.execute_streams(foreign);
+        self.scheduler.execute_streams(&foreign);
     }
 
     fn cube_count(&mut self, count: CubeCount) -> Result<[u32; 3], ServerError> {
@@ -682,8 +679,8 @@ impl CpuServer {
     /// Reads a dynamic count once the work that writes it ran: the streams it aligns with
     /// execute, then the owning stream's running kernels complete.
     fn read_cube_count(&mut self, binding: BufferBinding) -> Result<[u32; 3], IoError> {
-        let streams = self.scheduler.streams_to_align(&binding).collect();
-        self.scheduler.execute_streams(streams);
+        let streams: Vec<_> = self.scheduler.streams_to_align(&binding).collect();
+        self.scheduler.execute_streams(&streams);
         let stream = self.scheduler.stream(&binding.stream);
         let resource = stream.memory_management.get_resource(
             binding.memory,
@@ -954,7 +951,7 @@ impl CpuServer {
             results.push(result);
         }
 
-        self.scheduler.execute_streams(streams);
+        self.scheduler.execute_streams(&streams);
 
         // The reader's own errors, on the way out: a launch that failed here
         // never wrote the buffers either, so the bytes below are stale.
@@ -980,7 +977,7 @@ impl CpuServer {
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> DynFut<Result<(), ServerError>> {
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         let mut result = stream.flush(stream_id);
         // The claim check a read would have made, without the read.
@@ -1058,7 +1055,7 @@ impl CpuServer {
 
 impl Server for CpuServer {
     fn logger(&self) -> Arc<ServerLogger> {
-        self.scheduler.logger.clone()
+        self.scheduler.logger().clone()
     }
 
     fn staging(
@@ -1190,7 +1187,7 @@ impl Server for CpuServer {
             .relocating(stream_id)
             .refuse_while_recording()?;
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         self.scheduler.relocating(stream_id).reclaim()
     }
 
@@ -1228,12 +1225,12 @@ impl Server for CpuServer {
     }
 
     fn compile_queued(&mut self) {
-        self.kernels.compile_queued(&self.scheduler.logger);
+        self.kernels.compile_queued(&self.scheduler.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         // Nothing beyond that is the flush's to report: a launch failure
         // lives on the buffers it left unwritten.
@@ -1263,7 +1260,7 @@ impl Server for CpuServer {
             .stream(&stream_id)
             .reject_while_recording("start_profile")?;
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         stream.start_profile(stream_id)
     }
@@ -1282,7 +1279,7 @@ impl Server for CpuServer {
             return Err(ProfileError::Server(Box::new(err)));
         }
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         stream.end_profile(token, stream_id)
     }
@@ -1300,7 +1297,7 @@ impl Server for CpuServer {
 
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         stream.capturing().prepare(stream_id)?;
         stream.discard_recording();
@@ -1312,7 +1309,7 @@ impl Server for CpuServer {
 
     fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         if !stream.capturing().prepare_retry(stream_id)? {
             return Ok(false);
@@ -1331,7 +1328,7 @@ impl Server for CpuServer {
             .capturing()
             .ensure_planned_by(stream_id)?;
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.stream(&stream_id);
         // Wait for any threadpool work so keepalive bindings drop before checking live outputs.
         stream.submit();
@@ -1360,7 +1357,7 @@ impl Server for CpuServer {
             ));
         }
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         self.prepare_capture_room(stream_id)?;
         let stream = self.scheduler.stream(&stream_id);
         stream.capturing().begin()?;
@@ -1371,7 +1368,7 @@ impl Server for CpuServer {
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
         self.shared_pool.clear();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         let outcome = match self.scheduler.stream(&stream_id).capturing().end(stream_id) {
             Ok(outcome) => outcome,
             Err(error) => return Err(self.fail_end_capture(stream_id, error)),
@@ -1425,7 +1422,7 @@ impl Server for CpuServer {
             // puts a provisional taint on the graph's outputs, so an earlier launch or parked
             // waiter that reads those outputs runs untainted.
             self.resolve_pending();
-            self.scheduler.execute_streams(vec![stream_id]);
+            self.scheduler.execute_streams(&[stream_id]);
         }
         let mut written = self.write_set();
         self.graphs.extend_written(graph, &mut written);
@@ -1456,7 +1453,7 @@ impl Server for CpuServer {
             return;
         };
         self.resolve_pending();
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         self.scheduler.stream(&stream_id).submit();
         self.wait_previous_replay(last_stream, stream_id);
         drop(cpu_graph);
@@ -1550,7 +1547,7 @@ impl ServerStorage for CpuServer {
         self.scheduler.ensure_written([&binding].into_iter())?;
         let mut streams = vec![stream_id];
         streams.extend(self.scheduler.streams_to_align(&binding));
-        self.scheduler.execute_streams(streams);
+        self.scheduler.execute_streams(&streams);
 
         let stream = self.scheduler.stream(&binding.stream);
         Ok(stream.memory_management.managed_resource(

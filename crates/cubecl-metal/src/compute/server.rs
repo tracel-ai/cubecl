@@ -37,7 +37,7 @@ use cubecl_server::{
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
     storage::{ManagedResource, StorageAllocator},
-    stream::{ExecuteScope, FailureStore, MultiStream, StreamCapture, WriteScoped, failed_writing},
+    stream::{ExecuteScope, MultiStream, StreamCapture, WriteScoped},
     timestamp_profiler::TimestampProfiler,
 };
 use objc2::rc::Retained;
@@ -151,7 +151,7 @@ impl MetalServer {
         if !launch_mode.discards_launch() {
             let mut written = self.write_set();
             written.extend(bindings.buffers_written(None).cloned());
-            failed_writing(self, stream_id, written, ServerError::Launch(err));
+            ExecuteScope::fail_writing(self, stream_id, written, ServerError::Launch(err));
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
@@ -311,7 +311,7 @@ impl Server for MetalServer {
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         // Buffers another stream wrote are only as good as the work that wrote
-        // them; see `FailureStore::ensure_written`.
+        // them; see `MultiStream::ensure_written`.
         if let Err(err) = self
             .streams
             .ensure_written(descriptors.iter().map(|d| &d.handle))
@@ -383,7 +383,7 @@ impl Server for MetalServer {
                 // count buffer travels to everything downstream of it.
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io.as_deref()).cloned());
-                failed_writing(self, stream_id, written, err);
+                ExecuteScope::fail_writing(self, stream_id, written, err);
                 return;
             }
         };
@@ -527,7 +527,7 @@ impl Server for MetalServer {
         let stream = self.streams.try_stream_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
-            failed_writing(self, stream_id, written, err);
+            ExecuteScope::fail_writing(self, stream_id, written, err);
         }
     }
 

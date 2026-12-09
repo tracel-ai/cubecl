@@ -1,5 +1,5 @@
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{FailureStore, StreamCapture};
+use crate::stream::{StreamCapture, TainterLender};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
 
@@ -11,8 +11,10 @@ use cubecl_environment::stream::StreamId;
 /// for it, which is the only way its launch and host-copy paths should touch
 /// the failure bookkeeping.
 pub trait WriteScoped: Sized {
-    /// The multi-stream driver the server keeps.
-    type Streams: FailureStore;
+    /// The multi-stream the server keeps: a
+    /// [`MultiStream`](crate::stream::MultiStream) or a
+    /// [`SchedulerMultiStream`](crate::stream::SchedulerMultiStream).
+    type Streams: TainterLender;
 
     /// The driver, split-borrowed from the server so the scope can claim on
     /// the way in and settle on the way out while `body` holds the rest.
@@ -57,6 +59,6 @@ pub trait WriteScoped: Sized {
     /// the body take the arguments the set was read from by value. A set left
     /// empty claims nothing, which is what a discarded launch wants.
     fn write_set(&mut self) -> Vec<BufferBinding> {
-        self.write_streams().write_set()
+        self.write_streams().lend_tainter().write_set()
     }
 }

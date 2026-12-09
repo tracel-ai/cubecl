@@ -40,10 +40,7 @@ use cubecl_server::{
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
     storage::{HostRange, ManagedResource},
-    stream::{
-        ExecuteScope, FailureStore, MultiStream, ScopedOutcome, StreamCapture, WriteScoped,
-        failed_writing,
-    },
+    stream::{ExecuteScope, MultiStream, ScopedOutcome, StreamCapture, WriteScoped},
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -100,7 +97,7 @@ unsafe impl Send for HipServer {}
 
 impl Server for HipServer {
     fn logger(&self) -> Arc<ServerLogger> {
-        self.streams.logger.clone()
+        self.streams.logger().clone()
     }
 
     fn utilities(&self) -> Arc<ServerUtilities> {
@@ -255,7 +252,7 @@ impl Server for HipServer {
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io).cloned());
                 peers.failed(&err);
-                failed_writing(self, stream_id, written, err);
+                ExecuteScope::fail_writing(self, stream_id, written, err);
                 return;
             }
         };
@@ -281,7 +278,7 @@ impl Server for HipServer {
         // input of this device would: nothing runs on its stale bytes.
         if let Some(error) = peers.input_failure() {
             peers.failed(&error);
-            failed_writing(self, stream_id, written, error);
+            ExecuteScope::fail_writing(self, stream_id, written, error);
             return;
         }
         let outcome = ExecuteScope::launching(
@@ -309,7 +306,7 @@ impl Server for HipServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(&self.streams.logger);
+        self.ctx.compile_queued(&self.streams.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -415,7 +412,7 @@ impl Server for HipServer {
             // and goes unclaimed. That is deliberate: whatever else was
             // enqueued reports through its own read, and widening this to the
             // stream is exactly the contamination the claim exists to avoid.
-            failed_writing(self, stream_id, written, err);
+            ExecuteScope::fail_writing(self, stream_id, written, err);
         }
     }
 
@@ -621,7 +618,7 @@ impl ServerCommunication for HipServer {
             return;
         };
         match error {
-            Some(error) => failed_writing(self, stream, written, error),
+            Some(error) => ExecuteScope::fail_writing(self, stream, written, error),
             None => self.streams.written(written.iter()),
         }
     }
@@ -784,7 +781,7 @@ impl HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<HipCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger) {
+        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };
@@ -798,7 +795,7 @@ impl HipServer {
             written.extend(bindings.buffers_written(None).cloned());
             let err = ServerError::Launch(err);
             PeerLaunch::new(bindings, None).failed(&err);
-            failed_writing(self, stream_id, written, err);
+            ExecuteScope::fail_writing(self, stream_id, written, err);
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }

@@ -1,11 +1,15 @@
 mod backend;
 mod multi_stream;
-mod pool_marker;
+mod queue;
 mod relocation;
-mod stream;
+mod scheduled_stream;
+
+#[cfg(test)]
+mod test_backend;
 
 pub use backend::SchedulerStreamBackend;
 pub use multi_stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy};
-pub use pool_marker::SchedulerPoolMarker;
 pub use relocation::SchedulerRelocation;
-pub use stream::Stream;
+
+use queue::Scheduler;
+use scheduled_stream::ScheduledStreamCreator;

@@ -19,7 +19,7 @@ use cubecl_server::{
         BufferBinding, CommunicationId, CommunicationTiming, ComputeWait, CopyDescriptor, Handle,
         ReduceOperation, Reduction, SendOutcome, ServerError,
     },
-    stream::{FailureStore, MultiStream, StreamCapture, WriteScoped},
+    stream::{MultiStream, StreamCapture, WriteScoped},
 };
 use fake::{Fake, FakeBackend};
 use std::cell::Cell;

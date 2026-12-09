@@ -14,7 +14,7 @@ use crate::server::{
     BufferBinding, CollectiveBuffer, CommunicationId, CommunicationTiming, ComputeWait,
     CopyDescriptor, Handle, ReduceOperation, Reduction, SendOutcome, SendReport, ServerError,
 };
-use crate::stream::{ExecuteScope, FailureStore, MultiStream, WriteScoped};
+use crate::stream::{ExecuteScope, MultiStream, WriteScoped};
 use alloc::{format, vec, vec::Vec};
 use core::convert::Infallible;
 use cubecl_common::device::DeviceId;
