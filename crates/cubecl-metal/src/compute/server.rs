@@ -151,7 +151,7 @@ impl MetalServer {
         if !launch_mode.discards_launch() {
             let mut written = self.write_set();
             written.extend(bindings.buffers_written(None).cloned());
-            ExecuteScope::fail_writing(self, stream_id, written, ServerError::Launch(err));
+            self.fail_writing(stream_id, written, ServerError::Launch(err));
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
@@ -383,7 +383,7 @@ impl Server for MetalServer {
                 // count buffer travels to everything downstream of it.
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io.as_deref()).cloned());
-                ExecuteScope::fail_writing(self, stream_id, written, err);
+                self.fail_writing(stream_id, written, err);
                 return;
             }
         };
@@ -527,7 +527,7 @@ impl Server for MetalServer {
         let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
-            ExecuteScope::fail_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         }
     }
 

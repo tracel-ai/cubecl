@@ -34,7 +34,6 @@ use crate::server::{BufferBinding, ServerError};
 use crate::stream::TainterLender;
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
-use cubecl_runtime::execution::LaunchPurpose;
 
 /// What a scope's work did.
 #[derive(Debug)]
@@ -158,24 +157,24 @@ impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
             Opened::Skipped(error) => ScopedOutcome::Skipped(error),
         }
     }
+}
 
-    /// Settle `written` for work on `stream` that never started, failing with `error`: a read
-    /// of one of its buffers fails on that error.
-    ///
-    /// A race's launch refused before it ran claims nothing: its destinations keep the claims
-    /// they carried, and the race's next candidate writes them again. Claiming them would make
-    /// every later candidate that reads one skip and report this refusal as its own. A
-    /// measurement in flight and a recording window still hear of it.
-    pub fn fail_writing(
+impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
+    /// Tell the measurement in flight on `stream` and its recording window that a race's launch
+    /// was refused with `error`, leave every buffer's claims as they were, and hand `written`
+    /// back to the pool (see [`ScopedWriter::fail_writing`]).
+    pub(crate) fn refuse(
         server: &'a mut S,
         stream: StreamId,
         written: Vec<BufferBinding>,
-        error: ServerError,
+        error: &ServerError,
     ) {
-        if error.is_refusal() && LaunchPurpose::running().is_race() {
-            return refuse_to_race(server, stream, written, &error);
-        }
-        let _ = Self::over(server, stream, written).execute(|_| Err::<(), _>(error));
+        doom_window(server, stream, error);
+        server.on_failure(stream, error);
+        server
+            .write_streams()
+            .lend_tainter()
+            .return_write_set(written);
     }
 }
 
@@ -247,22 +246,6 @@ fn doom_window<S: ScopedWriter>(server: &mut S, stream: StreamId, error: &Server
     }
 }
 
-/// Tell the measurement in flight on `stream` and its recording window that a race's launch was
-/// refused with `error`, leave every buffer's claims as they were, and hand `written` back.
-fn refuse_to_race<S: ScopedWriter>(
-    server: &mut S,
-    stream: StreamId,
-    written: Vec<BufferBinding>,
-    error: &ServerError,
-) {
-    doom_window(server, stream, error);
-    server.on_failure(stream, error);
-    server
-        .write_streams()
-        .lend_tainter()
-        .return_write_set(written);
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::super::test_harness::{Harness, error, reason};
@@ -271,7 +254,7 @@ mod tests {
     use crate::memory_management::MemoryConfiguration;
     use crate::server::LaunchError;
     use alloc::vec;
-    use cubecl_runtime::execution::IssuedLaunch;
+    use cubecl_runtime::execution::{IssuedLaunch, LaunchPurpose};
 
     fn harness() -> Harness {
         Harness::new(MemoryConfiguration::ExclusivePages, 7)
@@ -439,7 +422,9 @@ mod tests {
                 backtrace: Default::default(),
             }));
         IssuedLaunch::new(LaunchPurpose::Race).run(|| {
-            ExecuteScope::fail_writing(&mut harness.device, StreamId::current(), refused, refusal)
+            harness
+                .device
+                .fail_writing(StreamId::current(), refused, refusal)
         });
 
         harness
@@ -458,8 +443,7 @@ mod tests {
         let mut harness = harness();
         let output = harness.alloc();
 
-        ExecuteScope::fail_writing(
-            &mut harness.device,
+        harness.device.fail_writing(
             StreamId::current(),
             vec![output.clone()],
             error("never started"),

@@ -236,7 +236,7 @@ impl Server for CudaServer {
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io).cloned());
                 peers.failed(&err);
-                ExecuteScope::fail_writing(self, stream_id, written, err);
+                self.fail_writing(stream_id, written, err);
                 return;
             }
         };
@@ -262,7 +262,7 @@ impl Server for CudaServer {
         // input of this device would: nothing runs on its stale bytes.
         if let Some(error) = peers.input_failure() {
             peers.failed(&error);
-            ExecuteScope::fail_writing(self, stream_id, written, error);
+            self.fail_writing(stream_id, written, error);
             return;
         }
         let outcome = ExecuteScope::launching(
@@ -396,7 +396,7 @@ impl Server for CudaServer {
             // and goes unclaimed. That is deliberate: whatever else was
             // enqueued reports through its own read, and widening this to the
             // stream is exactly the contamination the claim exists to avoid.
-            ExecuteScope::fail_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         }
     }
 
@@ -612,7 +612,7 @@ impl ServerCommunication for CudaServer {
             return;
         };
         match error {
-            Some(error) => ExecuteScope::fail_writing(self, stream, written, error),
+            Some(error) => self.fail_writing(stream, written, error),
             None => self.streams.written(written.iter()),
         }
     }
@@ -827,7 +827,7 @@ impl CudaServer {
             written.extend(bindings.buffers_written(None).cloned());
             let err = ServerError::Launch(err);
             PeerLaunch::new(bindings, None).failed(&err);
-            ExecuteScope::fail_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }

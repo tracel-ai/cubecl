@@ -10,7 +10,7 @@
 use crate::kernel::BufferIOAttr;
 use crate::memory_management::WriteFailureRecord;
 use crate::server::{BufferBinding, IoError, KernelArguments, ServerError};
-use crate::stream::{ExecuteScope, ScopedWriter};
+use crate::stream::ScopedWriter;
 use alloc::vec::Vec;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::stream::StreamId;
@@ -83,7 +83,7 @@ impl PeerLaunch {
             backtrace: BackTrace::capture(),
         });
         self.failed(&error);
-        ExecuteScope::fail_writing(server, stream, written, error);
+        server.fail_writing(stream, written, error);
         None
     }
 

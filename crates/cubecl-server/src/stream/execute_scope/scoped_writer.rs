@@ -1,7 +1,9 @@
+use super::ExecuteScope;
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{StreamCapture, TainterLender};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
+use cubecl_runtime::execution::LaunchPurpose;
 
 /// A server whose device work runs inside an [`ExecuteScope`](super::ExecuteScope), which writes
 /// through the scope.
@@ -48,4 +50,23 @@ pub trait ScopedWriter: Sized {
     fn write_set(&mut self) -> Vec<BufferBinding> {
         self.write_streams().lend_tainter().write_set()
     }
+
+    /// Settle `written` for work on `stream` that never started, failing with `error`: a read
+    /// of one of its buffers fails on that error.
+    ///
+    /// A race's launch refused before it ran claims nothing: its destinations keep the claims
+    /// they carried, and the race's next candidate writes them again. Claiming them would make
+    /// every later candidate that reads one skip and report this refusal as its own. A
+    /// measurement in flight and a recording window still hear of it.
+    fn fail_writing(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
+        if refused_by_race(&error) {
+            return ExecuteScope::refuse(self, stream, written, &error);
+        }
+        let _ = ExecuteScope::over(self, stream, written).execute(|_| Err::<(), _>(error));
+    }
+}
+
+/// Whether `error` refused a race's launch before it ran.
+fn refused_by_race(error: &ServerError) -> bool {
+    error.is_refusal() && LaunchPurpose::running().is_race()
 }

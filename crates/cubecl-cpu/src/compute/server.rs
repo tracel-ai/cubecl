@@ -424,7 +424,7 @@ impl CpuServer {
             .profile_failure(&error);
         let mut written = self.write_set();
         written.extend(bindings.buffers_written(None).cloned());
-        ExecuteScope::fail_writing(self, stream_id, written, error);
+        self.fail_writing(stream_id, written, error);
     }
 
     /// Compiles the kernel of a discarded launch. It stages nothing: it was never going to

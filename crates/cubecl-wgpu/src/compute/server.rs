@@ -466,7 +466,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 if !launch_mode.discards_launch() {
                     let mut written = self.write_set();
                     written.extend(args.buffers_written(None).cloned());
-                    ExecuteScope::fail_writing(self, stream_id, written, error);
+                    self.fail_writing(stream_id, written, error);
                 }
                 return;
             }
