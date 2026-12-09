@@ -344,9 +344,10 @@ pub fn fill_transposed<T: Numeric, SW: Size>(
     let size!(R) = comptime!(blocks.run);
     let d = this.lines_storage_mut::<T, R>();
     let budget = crate::stage::transport::register_budget();
+    let spills_reported = crate::space::walk::base::reports_register_spills();
     let held = comptime!(blocks.fetched_lines(&fill).filter(|&lines| {
         blocks.balanced(&fill)
-            && Walk::copy_turns_written(&fill, Some(blocks.count))
+            && Walk::copy_turns_written(&fill, Some(blocks.count), spills_reported)
             && crate::stage::transport::fits_registers(
                 crate::stage::transport::straight_registers(lines, sw, bits),
                 budget,

@@ -209,6 +209,7 @@ impl DeviceService for HipServer {
             .plane
             .insert(Plane::NonUniformControlFlow);
         device_props.features.host_memory_import = probe.host_memory_import;
+        device_props.features.reports_register_spills = true;
 
         register_wmma_features(supported_wmma_combinations, &mut device_props);
         register_mma_features(supported_mma_combinations, &mut device_props);

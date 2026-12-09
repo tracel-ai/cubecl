@@ -50,6 +50,10 @@ pub struct Features {
     /// device buffers.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_memory_import: bool,
+    /// Whether the runtime reports the registers a compiled kernel spills, which a launch refusing
+    /// spills, an autotune race by default, reads to refuse it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reports_register_spills: bool,
     /// Instructions the compiler lowers to a sequence of other instructions, where the device
     /// has none of its own. The instruction still works, but a caller choosing between ways to
     /// compute the same values can prefer one that does not reach for it.

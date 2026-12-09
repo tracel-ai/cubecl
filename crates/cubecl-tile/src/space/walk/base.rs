@@ -298,6 +298,7 @@ impl Walk {
     /// each unit takes a known few of them, the last guarded where it can run past the lines; a
     /// stride from the unit's place otherwise.
     pub(crate) fn copy(#[comptime] level: &Level, lines: usize) -> Walk {
+        let spills_reported = reports_register_spills();
         let known = lines.constant();
         let extent = comptime!(match known {
             Some(lines) => Extent::Static(lines as usize),
@@ -311,7 +312,8 @@ impl Walk {
         let walk = Region::rooted(&space, comptime!(vec![level.clone()]), 0usize).walk();
         let written = comptime!(Walk::copy_turns_written(
             level,
-            known.map(|lines| lines as usize)
+            known.map(|lines| lines as usize),
+            spills_reported
         ));
         if written { walk.unrolled() } else { walk }
     }
@@ -646,18 +648,50 @@ impl Iterable for WalkExpand {
     }
 }
 
+/// Whether the device `scope` expands for reports the registers its kernels spill: false where
+/// the scope names no device.
+pub fn reports_register_spills_of(scope: &Scope) -> bool {
+    (scope.state().device_properties.as_ref())
+        .is_some_and(|device| device.features.reports_register_spills)
+}
+
+/// [`reports_register_spills_of`] read off the device the kernel expands for.
+#[cube]
+pub fn reports_register_spills() -> comptime_type!(bool) {
+    intrinsic!(|scope| reports_register_spills_of(scope))
+}
+
 impl Walk {
     /// The most turns a copy's walk writes out one after another ([`copy`](Walk::copy)): past
     /// it, a loop strides by the units. A runtime stride stalls each store on Metal's in-order
     /// pipe; a long run written out bloats the kernel.
     const MOST_WRITTEN_TURN_COUNT: usize = 8;
 
+    /// [`MOST_WRITTEN_TURN_COUNT`](Self::MOST_WRITTEN_TURN_COUNT) on a device that reports
+    /// spills: an autotune race measures a candidate whose long run spills after the ones that
+    /// fit. A launch outside a race runs it with its spills.
+    const MOST_WRITTEN_TURN_COUNT_WHERE_SPILLS_REPORTED: usize = 32;
+
+    /// The most turns a copy's walk writes out on a device that reports spills where
+    /// `spills_reported`.
+    const fn most_written_turn_count(spills_reported: bool) -> usize {
+        match spills_reported {
+            true => Walk::MOST_WRITTEN_TURN_COUNT_WHERE_SPILLS_REPORTED,
+            false => Walk::MOST_WRITTEN_TURN_COUNT,
+        }
+    }
+
     /// Whether a copy of `lines` lines that `level` deals writes its turns out: where each unit
-    /// takes a known few of them, a known count of lines dealt to a known count of units.
-    pub(crate) fn copy_turns_written(level: &Level, lines: Option<usize>) -> bool {
+    /// takes a known few of them, a known count of lines dealt to a known count of units, more
+    /// where the device reports spills (`spills_reported`).
+    pub(crate) fn copy_turns_written(
+        level: &Level,
+        lines: Option<usize>,
+        spills_reported: bool,
+    ) -> bool {
         lines
             .and_then(|lines| level.copy_turns(lines))
-            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURN_COUNT)
+            .is_some_and(|turns| turns <= Walk::most_written_turn_count(spills_reported))
     }
 
     /// The position of the one dimension `level`'s units take in turns ([`Count::InTurns`]): such a
@@ -1017,11 +1051,41 @@ mod tests {
     #[test]
     fn a_copy_of_a_few_known_turns_writes_them_out() {
         let level = Level::copied_by(ComputeScope::Cube, Some(64));
-        assert!(Walk::copy_turns_written(&level, Some(256)));
+        assert!(Walk::copy_turns_written(&level, Some(256), false));
         assert!(Walk::copy_turns_written(
             &level,
-            Some(64 * Walk::MOST_WRITTEN_TURN_COUNT)
+            Some(64 * Walk::MOST_WRITTEN_TURN_COUNT),
+            false
         ));
+    }
+
+    /// A device that reports spills has a copy write out more turns, as many as a race refuses
+    /// where they spill.
+    #[test]
+    fn a_device_reporting_spills_writes_out_more_turns() {
+        let level = Level::copied_by(ComputeScope::Cube, Some(64));
+        let longer = 64 * (Walk::MOST_WRITTEN_TURN_COUNT + 1);
+        let longest = 64 * Walk::MOST_WRITTEN_TURN_COUNT_WHERE_SPILLS_REPORTED;
+        assert!(Walk::copy_turns_written(&level, Some(longer), true));
+        assert!(Walk::copy_turns_written(&level, Some(longest), true));
+        assert!(!Walk::copy_turns_written(&level, Some(longest + 64), true));
+    }
+
+    /// A scope with no device, or a device that states nothing, reports no spills; one whose
+    /// features state it does.
+    #[test]
+    fn a_device_reports_spills_where_its_features_state_it() {
+        use std::sync::Arc;
+        let scope = crate::test_scope::test_scope();
+        assert!(!reports_register_spills_of(&scope));
+
+        scope.state_mut().device_properties = Some(Arc::new(crate::test_scope::bare_device()));
+        assert!(!reports_register_spills_of(&scope));
+
+        let mut reporting = crate::test_scope::bare_device();
+        reporting.features.reports_register_spills = true;
+        scope.state_mut().device_properties = Some(Arc::new(reporting));
+        assert!(reports_register_spills_of(&scope));
     }
 
     /// A copy of many turns, of an unknown count of lines, or dealt to an unknown count of units
@@ -1031,9 +1095,9 @@ mod tests {
         let known = Level::copied_by(ComputeScope::Cube, Some(64));
         let unknown = Level::copied_by(ComputeScope::Cube, None);
         let many = 64 * (Walk::MOST_WRITTEN_TURN_COUNT + 1);
-        assert!(!Walk::copy_turns_written(&known, Some(many)));
-        assert!(!Walk::copy_turns_written(&known, None));
-        assert!(!Walk::copy_turns_written(&unknown, Some(256)));
+        assert!(!Walk::copy_turns_written(&known, Some(many), false));
+        assert!(!Walk::copy_turns_written(&known, None, true));
+        assert!(!Walk::copy_turns_written(&unknown, Some(256), true));
     }
 
     /// A step's coordinate is its quotient by the finer steps, wrapped by its own count.

@@ -237,6 +237,7 @@ impl DeviceService for CudaServer {
             },
         );
         register_supported_types(&mut device_props);
+        device_props.features.reports_register_spills = true;
         // SAFETY: as above, read-only queries of a valid device.
         device_props.features.host_memory_import = unsafe {
             use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
