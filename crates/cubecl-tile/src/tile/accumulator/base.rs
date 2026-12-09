@@ -36,8 +36,8 @@ use crate::tile::kind::plane::base::{
     AccumulatorSpec, PlanePartition, PlaneTile, RegisterCellShape,
 };
 use crate::tile::kind::plane::matrix_grid::partition_shape;
+use crate::tile::kind::plane::mma::base::MmaFragmentSpec;
 use crate::tile::kind::plane::registers::Accumulation;
-use crate::tile::kind::raw::{Raw, SharedSlice};
 use crate::tile::placement::Placement;
 
 /// The shape a plane-resident accumulator is opened at: `tiles` per plane, each the `m × n` of
@@ -116,7 +116,7 @@ impl Scratch {
 
 impl Scratch {
     /// The slot tile `i` of a grid of `tiles` spills into.
-    fn slot_of(self, i: usize, _tiles: usize) -> usize {
+    pub(crate) fn slot_of(self, i: usize, _tiles: usize) -> usize {
         match self {
             Scratch::WholeGrid => i,
             Scratch::None | Scratch::OneTile => 0,
@@ -266,7 +266,7 @@ fn partition_with_scratch<Served: Numeric>(
     p: &PlanePartition,
     #[comptime] scratch: Scratch,
 ) -> Tile {
-    let (m, n) = p.at(0usize, 0usize).shape();
+    let (m, n) = p.cmma_shape();
     let cells = comptime!(m * n);
     let tiles = comptime!(p.tiles().0 * p.tiles().1);
     let slots = scratch.slots(tiles);
@@ -278,20 +278,8 @@ fn partition_with_scratch<Served: Numeric>(
     ));
     let plane = plane_span(PLANE_POS, cells * slots, cells);
     let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
-    // Each fragment carries its own slot, so drain order doesn't matter.
-    let mut frags = Sequence::<PlaneTile>::new();
-    #[unroll]
-    for i in 0..tiles {
-        let start = plane.start + (cells * scratch.slot_of(i, tiles));
-        let slot = shared.clone().map(|s| &s[start..start + cells]);
-        frags.push(p.fragments().index(i).clone().with_scratch(slot));
-    }
     Tile::from_parts(
-        TileKind::new_PlanePartition(p.with_scratch(
-            frags,
-            Raw::<SharedSlice>::of::<Served>(shared.clone().map(|s| &s[plane.start..plane.end])),
-            scratch,
-        )),
+        TileKind::new_PlanePartition(p.with_scratch::<Served>(shared, plane.start, cells, scratch)),
         this.carried_scales().clone(),
         comptime!(this.placement().clone()),
         comptime!(this.element()),
@@ -696,29 +684,34 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
     ));
     let edges = comptime!(MatrixDimensions::edges(&leaf));
     let (rows, k) = comptime!((edges.rows(&leaf), edges.cols(&leaf)));
-    comptime!(assert!(
-        matches!(instruction, Instruction::Mma { .. })
-            && rows == m
-            && leaf
-                .shape()
-                .contracted_extent(sum.placement().space.shape())
-                == k,
-        "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
-         contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
-    ));
-    let (m_tiles, n_tiles) = tiles;
-    let mut frags = Sequence::<PlaneTile>::new();
-    #[unroll]
-    for _i in 0..(m_tiles * n_tiles) {
-        frags.push(PlaneTile::operand::<E>(
-            instruction,
-            comptime!(MatrixIdent::A),
-            comptime!(MmaShape::new(m, n, k)),
-            comptime!(MatrixLayout::RowMajor),
-        ));
-    }
+    let (io, operands) = comptime!(match instruction {
+        Instruction::Mma { io, operands }
+            if rows == m
+                && leaf
+                    .shape()
+                    .contracted_extent(sum.placement().space.shape())
+                    == k =>
+        {
+            (io, operands)
+        }
+        _ => panic!(
+            "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
+             contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
+        ),
+    });
+    let spec = comptime!(MmaFragmentSpec {
+        shape: MmaShape::new(m, n, k),
+        layout: MatrixLayout::RowMajor,
+        io,
+        operands,
+    });
     Tile::from_parts(
-        TileKind::new_PlanePartition(PlanePartition::new(frags, tiles, comptime!((m, k)))),
+        TileKind::new_PlanePartition(PlanePartition::mma_operands::<E>(
+            comptime!(MatrixIdent::A),
+            spec,
+            tiles,
+            comptime!((m, k)),
+        )),
         Factor::none(),
         place,
         elem_type_of::<E>(),

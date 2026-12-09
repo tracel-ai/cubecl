@@ -368,7 +368,7 @@ pub fn mma_operand<T: Numeric>(
         TileKind::PlaneTile(tile) => match tile {
             PlaneTile::Mma(data) => match data.fragment() {
                 // A left factor held as an accumulator, a run of one.
-                MmaFragment::Acc(_) => accumulator_as_a::<T>(tile, ident, spec),
+                MmaFragment::Acc(_) => accumulator_as_a::<T>(data, ident, spec),
                 MmaFragment::Lhs(_)
                 | MmaFragment::Rhs(_)
                 | MmaFragment::LhsBlockScaled(..)
@@ -388,10 +388,10 @@ pub fn mma_operand<T: Numeric>(
     }
 }
 
-/// The one accumulator `tile`, reread as a run of one as the `A` operand.
+/// The one accumulator `data`, reread as a run of one as the `A` operand.
 #[cube]
 fn accumulator_as_a<T: Numeric>(
-    tile: &PlaneTile,
+    data: &MmaData,
     #[comptime] ident: MatrixIdent,
     #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
@@ -399,8 +399,8 @@ fn accumulator_as_a<T: Numeric>(
         ident == MatrixIdent::A,
         "Tile::mma_operand: an accumulator is reread as the A operand alone"
     ));
-    let mut run = Sequence::<PlaneTile>::new();
-    run.push(tile.clone());
+    let mut run = Sequence::<MmaData>::new();
+    run.push(data.clone());
     accumulators_as_a::<T>(&run, spec)
 }
 
@@ -419,7 +419,7 @@ fn grid_as_a<T: Numeric>(
         "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
          along the contraction, read as the A operand of one instruction"
     ));
-    accumulators_as_a::<T>(partition.fragments(), spec)
+    accumulators_as_a::<T>(partition.mma_fragments(), spec)
 }
 
 /// A new `ident` fragment loaded from the memory window `this` is.
