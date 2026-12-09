@@ -189,18 +189,22 @@ impl CaptureRecorder {
     ///
     /// # Errors
     ///
-    /// As [`ensure_planned_by`](Self::ensure_planned_by).
+    /// As [`ensure_planned_by`](Self::ensure_planned_by), and when no planning run is under way.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
         self.ensure_planned_by(caller)?;
+        if !self.planner.is_running() {
+            return Err(ServerError::graph_state(
+                "a planning run ends only once it was started with `graph_start_run`",
+            ));
+        }
         Ok(self.planner.finish_run())
     }
 
-    /// Check that the logical `caller` may end a planning run.
+    /// Check that the logical `caller` prepared the capture, and that its window is not open.
     ///
     /// # Errors
     ///
-    /// When the stream is not planning, `caller` did not prepare the capture, or no planning
-    /// run is under way.
+    /// When the stream is not planning, or `caller` did not prepare the capture.
     pub fn ensure_planned_by(&self, caller: StreamId) -> Result<(), ServerError> {
         if !self.is_preparing() {
             return Err(ServerError::graph_state(
@@ -210,11 +214,6 @@ impl CaptureRecorder {
         if self.owner() != Some(caller) {
             return Err(ServerError::graph_state(
                 "a planning run ends only on the logical stream that prepared the capture",
-            ));
-        }
-        if !self.planner.is_running() {
-            return Err(ServerError::graph_state(
-                "a planning run ends only once it was started with `graph_start_run`",
             ));
         }
         Ok(())

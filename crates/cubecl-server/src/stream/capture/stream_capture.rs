@@ -165,7 +165,8 @@ impl StreamCapture {
     ///
     /// # Errors
     ///
-    /// As [`ensure_planned_by`](Self::ensure_planned_by).
+    /// As [`ensure_planned_by`](Self::ensure_planned_by), and when no planning run is under
+    /// way: the plan the last one settled would be replaced by an empty run.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
         self.recorder.end_run(caller)
     }
@@ -176,10 +177,9 @@ impl StreamCapture {
     ///
     /// # Errors
     ///
-    /// When the stream is not planning: no capture is prepared, or its window is open. When
+    /// When the stream is not planning: no capture is prepared, or its window is open. And when
     /// `caller` is not the one that prepared it: another logical stream folded onto the same
-    /// backend stream would cut the owner's run log short. And when no planning run is under
-    /// way: the plan the last one settled would be replaced by an empty run.
+    /// backend stream would cut the owner's run log short.
     pub fn ensure_planned_by(&self, caller: StreamId) -> Result<(), ServerError> {
         self.recorder.ensure_planned_by(caller)
     }
