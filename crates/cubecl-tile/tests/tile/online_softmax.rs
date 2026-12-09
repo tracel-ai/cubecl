@@ -21,8 +21,9 @@ use cubecl::{client::Client, prelude::*, zspace::Shape};
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
-    Dimension, FragmentSource, Instruction, Levels, Partitioning, Projection, Scratch, Semiring,
-    SoftwareMatmul, Space, StageStorage, Stages, Tile, TileSpec, TileTensor, TileTensorLaunch,
+    Dimension, FragmentSource, Instruction, Levels, Partitioning, Projection, Region, Scratch,
+    Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile, TileSpec, TileTensor,
+    TileTensorLaunch,
     ops::softmax::OnlineSoftmax,
     procedural::{Procedural, Reads, Recipe, RecipeCoords, RecipeExpand},
 };
@@ -68,16 +69,20 @@ fn plane_attention<E: Float>(
     k: &TileTensor<'_>,
     v: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
+    sinks: &Tensor<f32>,
+    lse: &mut Tensor<f32>,
     keys: u32,
     queries: u32,
     scale: f32,
     space: Partitioning,
     #[comptime] causal: bool,
     #[comptime] block_keys: usize,
+    #[comptime] plane_rows: usize,
     #[comptime] unbiased: bool,
     #[comptime] over_run: bool,
     #[comptime] rescaled: bool,
     #[comptime] probability_scale_exponent: u32,
+    #[comptime] sunk: bool,
     #[define(E)] _dtype: ElemType,
 ) {
     let q = q.tile(&space);
@@ -174,7 +179,18 @@ fn plane_attention<E: Float>(
                     }
                 });
             });
-            let normalizer = softmax.normalizer(&plane);
+            let normalizer = match sunk {
+                true => sunk_normalizer(
+                    &mut softmax,
+                    &plane,
+                    &score,
+                    sinks,
+                    lse,
+                    queries,
+                    plane_rows,
+                ),
+                false => softmax.normalizer(&plane),
+            };
             match rescaled {
                 true => acc.along(V).mul_every_slice(&normalizer),
                 false => acc.along(V).mul(&normalizer),
@@ -182,6 +198,115 @@ fn plane_attention<E: Float>(
             out_cube.drain(&acc, &plane);
         }
         out_cube.write();
+    }
+}
+
+/// [`OnlineSoftmax::normalizer_with_sinks`] with each of the plane's `plane_rows` rows' logit read
+/// from `sinks`, the rows' logsumexp then written into `lse` ([`write_logsumexp`]).
+#[cube]
+fn sunk_normalizer(
+    softmax: &mut OnlineSoftmax<f32>,
+    plane: &Region,
+    score: &Tile,
+    sinks: &Tensor<f32>,
+    lse: &mut Tensor<f32>,
+    queries: u32,
+    #[comptime] plane_rows: usize,
+) -> Array<f32> {
+    let window = sinks_window(plane, sinks, queries, plane_rows);
+    let normalizer = softmax.normalizer_with_sinks(plane, score, &window);
+    write_logsumexp(softmax, plane, score, lse, queries, plane_rows);
+    normalizer
+}
+
+/// [`OnlineSoftmax::recip_l_with_sinks`] with each of the plane's `plane_rows` rows' logit read
+/// from `sinks`, the rows' logsumexp then written into `lse` ([`write_logsumexp`]).
+#[cube]
+fn sunk_recip_l(
+    softmax: &mut OnlineSoftmax<f32>,
+    plane: &Region,
+    score: &Tile,
+    sinks: &Tensor<f32>,
+    lse: &mut Tensor<f32>,
+    queries: u32,
+    #[comptime] plane_rows: usize,
+) -> Array<f32> {
+    let window = sinks_window(plane, sinks, queries, plane_rows);
+    let recip = softmax.recip_l_with_sinks(score, &window);
+    write_logsumexp(softmax, plane, score, lse, queries, plane_rows);
+    recip
+}
+
+/// A window of the plane's `plane_rows` rows, one cell a row, holding each row's logit read from
+/// `sinks`, every unit of the plane reading it whole.
+#[cube]
+fn sinks_window(
+    plane: &Region,
+    sinks: &Tensor<f32>,
+    queries: u32,
+    #[comptime] plane_rows: usize,
+) -> Tile {
+    let mut window = Tile::scratch::<f32>(&plane.walk(), comptime!(vec![Q]), StageStorage::STRIDED);
+    fill_rows(&mut window, sinks, plane.origin(Q), queries, plane_rows);
+    sync_plane();
+    window
+}
+
+/// Each of the plane's `plane_rows` rows' logsumexp, the state's as it stands, written into `lse`.
+/// Planes splitting the keys hold the same merged rows: the first along the keys writes them.
+#[cube]
+fn write_logsumexp(
+    softmax: &OnlineSoftmax<f32>,
+    plane: &Region,
+    score: &Tile,
+    lse: &mut Tensor<f32>,
+    queries: u32,
+    #[comptime] plane_rows: usize,
+) {
+    let mut window = Tile::scratch::<f32>(&plane.walk(), comptime!(vec![Q]), StageStorage::STRIDED);
+    softmax.store_logsumexp(score, &mut window);
+    sync_plane();
+    if plane.origin(S) == 0 {
+        copy_rows(&window, lse, plane.origin(Q), queries, plane_rows);
+    }
+}
+
+/// Each of a plane's `plane_rows` rows from `first` read from `values` into `window`, one cell a
+/// row, the plane's units taking the rows in turns. A row past `queries` reads the last.
+#[cube]
+fn fill_rows(
+    window: &mut Tile,
+    values: &Tensor<f32>,
+    first: usize,
+    queries: u32,
+    #[comptime] plane_rows: usize,
+) {
+    let mut cells = window.flat_mut::<f32, Const<1>>();
+    let last = queries as usize - 1;
+    let mut r = UNIT_POS_PLANE as usize;
+    while r < plane_rows {
+        cells.write(r, Vector::cast_from(values[(first + r).min(last)]));
+        r += PLANE_DIM as usize;
+    }
+}
+
+/// Each of a plane's `plane_rows` rows from `first` copied from `window`, one cell a row, into
+/// `values`, the plane's units taking the rows in turns. A row past `queries` is not written.
+#[cube]
+fn copy_rows(
+    window: &Tile,
+    values: &mut Tensor<f32>,
+    first: usize,
+    queries: u32,
+    #[comptime] plane_rows: usize,
+) {
+    let cells = window.flat::<f32, Const<1>>();
+    let mut r = UNIT_POS_PLANE as usize;
+    while r < plane_rows {
+        if first + r < queries as usize {
+            values[first + r] = cells.read(r).extract(0usize);
+        }
+        r += PLANE_DIM as usize;
     }
 }
 
@@ -198,6 +323,8 @@ fn register_plane_attention<E: Float>(
     out: &mut TileTensor<'_>,
     max: &mut Tensor<f32>,
     sum: &mut Tensor<f32>,
+    sinks: &Tensor<f32>,
+    lse: &mut Tensor<f32>,
     keys: u32,
     queries: u32,
     scale: f32,
@@ -209,6 +336,7 @@ fn register_plane_attention<E: Float>(
     #[comptime] unbiased: bool,
     #[comptime] probability_scale_exponent: u32,
     #[comptime] held: bool,
+    #[comptime] sunk: bool,
     #[define(E)] _dtype: ElemType,
 ) {
     let q = q.tile(&space);
@@ -296,7 +424,18 @@ fn register_plane_attention<E: Float>(
                 });
             });
             match ending {
-                Ending::Normalized => acc.along(V).mul(&softmax.recip_l()),
+                Ending::Normalized => match sunk {
+                    true => acc.along(V).mul(&sunk_recip_l(
+                        &mut softmax,
+                        &plane,
+                        &logits,
+                        sinks,
+                        lse,
+                        queries,
+                        plane_rows,
+                    )),
+                    false => acc.along(V).mul(&softmax.recip_l()),
+                },
                 Ending::Undivided => {
                     // Each unit holds its own rows' state: written out row by row, then read by
                     // any unit.
@@ -722,6 +861,36 @@ struct Case {
     /// The query held in the plane's registers across the walk ([`Tile::held_for`]) rather than
     /// staged ([`register_plane_attention`] alone).
     held: bool,
+    /// The logit folded into each row as its softmax ends ([`plane_attention`] and a normalized
+    /// [`register_plane_attention`]).
+    sink: Sink,
+}
+
+/// The logit with no value each row's softmax takes in as it ends
+/// ([`OnlineSoftmax::normalizer_with_sinks`]), or none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sink {
+    /// Nothing folded in: the softmax ends as [`OnlineSoftmax::normalizer`] ends it.
+    Absent,
+    /// Each row's logit within half a unit of this one, varying from row to row.
+    Around(f32),
+}
+
+impl Sink {
+    /// Each of `queries` rows' logit, zero where absent: what the kernel reads.
+    fn logits(&self, queries: usize) -> Vec<f32> {
+        match self {
+            Sink::Absent => vec![0.; queries],
+            Sink::Around(center) => (0..queries)
+                .map(|i| center + (i % 5) as f32 * 0.25 - 0.5)
+                .collect(),
+        }
+    }
+
+    /// Whether the kernel folds a logit in.
+    fn sunk(&self) -> bool {
+        *self != Sink::Absent
+    }
 }
 
 impl Case {
@@ -793,6 +962,7 @@ fn run<E: Float + CubeElement>(case: Case) {
         .dtype(f32_ty)
         .zeros()
         .generate_without_host_data();
+    let (sinks_handle, lse_handle) = row_handles(&client, case.sink, queries);
     let scale = 1. / (head as f32).sqrt();
 
     let (q_tensor, k_tensor, v_tensor, out_tensor) = (
@@ -809,22 +979,52 @@ fn run<E: Float + CubeElement>(case: Case) {
         TileTensorLaunch::new(k_tensor, e_ty, 1, TileSpec::direct(&[S, D])),
         TileTensorLaunch::new(v_tensor, e_ty, 1, TileSpec::direct(&[S, V])),
         TileTensorLaunch::new(out_tensor, f32_ty, 1, TileSpec::direct(&[Q, V])),
+        sinks_handle.binding().into_tensor_arg(),
+        lse_handle.clone().binding().into_tensor_arg(),
         attended as u32,
         queries as u32,
         scale,
         launcher.partitioning_arg(),
         causal,
         edge * block,
+        edge * rows,
         case.unbiased(),
         case.over_run,
         case.rescaled,
         case.probability_scale_exponent,
+        case.sink.sunk(),
         e_ty,
     );
     let out = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
-    check(
-        &out, &q_data, &k_data, &v_data, queries, keys, attended, head, value, causal, false,
-    );
+    if case.sink.sunk() {
+        let lse = HostData::from_tensor_handle(&client, lse_handle, HostDataType::F32);
+        check_sunk(&out, &lse, &q_data, &k_data, &v_data, &case, SUNK_TOLERANCE);
+    } else {
+        check(
+            &out, &q_data, &k_data, &v_data, queries, keys, attended, head, value, causal, false,
+        );
+    }
+}
+
+/// The handles of each row's logit, as `sink` gives them, and of each row's logsumexp, zeroed.
+fn row_handles(
+    client: &Client,
+    sink: Sink,
+    queries: usize,
+) -> (
+    cubecl::std::tensor::TensorHandle,
+    cubecl::std::tensor::TensorHandle,
+) {
+    let f32_ty = f32::elem_type_native();
+    let (sinks, _) = TestInput::builder(client.clone(), Shape::new([queries]))
+        .dtype(f32_ty)
+        .custom(sink.logits(queries))
+        .generate_with_f32_host_data();
+    let lse = TestInput::builder(client.clone(), Shape::new([queries]))
+        .dtype(f32_ty)
+        .zeros()
+        .generate_without_host_data();
+    (sinks, lse)
 }
 
 /// A case through [`register_plane_attention`]: the leaf one `16 × n` instruction along the
@@ -929,6 +1129,11 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
             .generate_without_host_data()
     };
     let (max_handle, sum_handle) = (state(), state());
+    assert!(
+        ending == Ending::Normalized || !case.sink.sunk(),
+        "a logit is folded into a normalized ending"
+    );
+    let (sinks_handle, lse_handle) = row_handles(&client, case.sink, queries);
     let scale = 1. / (head as f32).sqrt();
     register_plane_attention::launch(
         &client,
@@ -960,6 +1165,8 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
         ),
         max_handle.clone().binding().into_tensor_arg(),
         sum_handle.clone().binding().into_tensor_arg(),
+        sinks_handle.binding().into_tensor_arg(),
+        lse_handle.clone().binding().into_tensor_arg(),
         attended as u32,
         queries as u32,
         scale,
@@ -971,9 +1178,15 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
         case.unbiased(),
         case.probability_scale_exponent,
         case.held,
+        case.sink.sunk(),
         e_ty,
     );
     let out = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+    if case.sink.sunk() {
+        let lse = HostData::from_tensor_handle(&client, lse_handle, HostDataType::F32);
+        check_sunk(&out, &lse, &q_data, &k_data, &v_data, &case, SUNK_TOLERANCE);
+        return;
+    }
     match ending {
         // Operands and probabilities of `e_ty`: a few of its ulps through two contractions, three
         // bits of mantissa an 8-bit float's.
@@ -1225,6 +1438,57 @@ fn check_within(
             let actual = out.get_f32(&[i, c]) as f64;
             assert!(
                 (actual - expected).abs() <= tolerance * (1. + expected.abs()),
+                "out[{i}, {c}] = {actual}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// `out` and `lse` against the attention computed on the host ([`reference_row`]) with each row's
+/// logit of `case`'s sink taken in as one more score with no value: a row that saw no key holds a zero
+/// output and its logit as its logsumexp. Each within `tolerance` of the host's relative to one
+/// plus its size.
+fn check_sunk(
+    out: &HostData,
+    lse: &HostData,
+    q_data: &HostData,
+    k_data: &HostData,
+    v_data: &HostData,
+    case: &Case,
+    tolerance: f64,
+) {
+    let Case {
+        queries,
+        keys,
+        attended,
+        head,
+        value,
+        causal,
+        sink,
+        ..
+    } = *case;
+    let close =
+        |actual: f64, expected: f64| (actual - expected).abs() <= tolerance * (1. + expected.abs());
+    for (i, sink) in sink.logits(queries).into_iter().enumerate() {
+        let (row_max, row_sum, row) = reference_row(
+            i, q_data, k_data, v_data, queries, keys, attended, head, value, causal, false,
+        );
+        let sink = sink as f64;
+        let max = row_max.max(sink);
+        let kept = (row_max - max).exp();
+        let sum = row_sum * kept + (sink - max).exp();
+        let (held_lse, expected_lse) = (lse.get_f32(&[i]) as f64, max + sum.ln());
+        assert!(
+            close(held_lse, expected_lse),
+            "lse[{i}] = {held_lse}, expected {expected_lse}"
+        );
+        for (c, &normalized) in row.iter().enumerate() {
+            let (actual, expected) = (
+                out.get_f32(&[i, c]) as f64,
+                normalized * row_sum * kept / sum,
+            );
+            assert!(
+                close(actual, expected),
                 "out[{i}, {c}] = {actual}, expected {expected}"
             );
         }
@@ -1518,6 +1782,7 @@ const PREFILL: Case = Case {
     rescaled: false,
     probability_scale_exponent: 0,
     held: false,
+    sink: Sink::Absent,
 };
 
 #[test]
@@ -1661,6 +1926,7 @@ const REGISTER_PREFILL: Case = Case {
     rescaled: false,
     probability_scale_exponent: 0,
     held: false,
+    sink: Sink::Absent,
 };
 
 #[test]
@@ -1910,6 +2176,84 @@ fn plane_attention_split_keys_masks_causally_from_the_bottom_right() {
     });
 }
 
+/// What a sunk case's outputs and logsumexp are held to: [`check`]'s, `f16` operands and
+/// probabilities through two contractions.
+const SUNK_TOLERANCE: f64 = 2e-2;
+
+/// A logit far below every score: the normalizer it gives is the one without it.
+const SUNK_LOW: Sink = Sink::Around(-1e4);
+
+/// A logit far above every score: it takes the whole softmax, every output zero.
+const SUNK_HIGH: Sink = Sink::Around(1e4);
+
+/// A logit among the scores, sharing the softmax with them.
+const SUNK_AMONG: Sink = Sink::Around(0.5);
+
+#[test]
+fn plane_attention_folds_a_valueless_logit_into_one_plane() {
+    for sink in [SUNK_AMONG, SUNK_LOW, SUNK_HIGH] {
+        run::<half::f16>(Case { sink, ..PREFILL });
+    }
+}
+
+/// Planes splitting the keys merge first and fold each row's logit once into the merged state.
+#[test]
+fn plane_attention_folds_a_valueless_logit_once_across_planes() {
+    for planes in [2, 4] {
+        for sink in [SUNK_AMONG, SUNK_LOW, SUNK_HIGH] {
+            run::<half::f16>(Case {
+                planes,
+                sink,
+                ..SPLIT_KEYS
+            });
+        }
+    }
+}
+
+/// A row that sees no key, its every cell masked causally, gives zero and its logit as its
+/// logsumexp; on planes splitting the keys, one plane's share past the attended keys too.
+#[test]
+fn plane_attention_folds_a_valueless_logit_into_a_row_that_saw_no_key() {
+    run::<half::f16>(Case {
+        attended: 20,
+        causal: true,
+        sink: SUNK_AMONG,
+        ..PREFILL
+    });
+    run::<half::f16>(Case {
+        attended: 8,
+        causal: true,
+        planes: 4,
+        sink: SUNK_AMONG,
+        ..SPLIT_KEYS
+    });
+}
+
+/// Each unit of a manual-mma grid folds in the logits of the rows it holds cells of.
+#[test]
+fn register_plane_attention_folds_a_valueless_logit_into_its_held_rows() {
+    for sink in [SUNK_AMONG, SUNK_LOW, SUNK_HIGH] {
+        run_registers::<half::f16>(
+            Case {
+                sink,
+                ..REGISTER_PREFILL
+            },
+            Ending::Normalized,
+            1,
+        );
+    }
+    run_registers::<half::f16>(
+        Case {
+            attended: 40,
+            causal: true,
+            sink: SUNK_AMONG,
+            ..REGISTER_PREFILL
+        },
+        Ending::Normalized,
+        1,
+    );
+}
+
 const UNIT: UnitCase = UnitCase {
     queries: 24,
     keys: 40,
@@ -1984,6 +2328,7 @@ fn a_plane_stating_its_tile_holds_a_score_the_tile_cuts() {
         rescaled: false,
         probability_scale_exponent: 0,
         held: false,
+        sink: Sink::Absent,
     };
     run_cut::<half::f16>(case);
     run_cut::<half::f16>(Case {
