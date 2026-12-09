@@ -21,7 +21,7 @@ use cubecl_server::{
     },
     stream::{MultiStream, ScopedWriter, StreamCapture},
 };
-use fake::{Fake, FakeStreamSyncer};
+use fake::{Fake, FakeEventStreamSyncer};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -297,7 +297,7 @@ struct FakeServer {
     service: ServiceId,
     ctx: (),
     collectives: Collectives<Fake, FakeEvents>,
-    streams: MultiStream<FakeStreamSyncer>,
+    streams: MultiStream<FakeEventStreamSyncer>,
     profiler: EventProfiler<FakeEvents>,
 }
 
@@ -317,7 +317,7 @@ impl CollectiveServer for FakeServer {
         &mut self.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<FakeStreamSyncer> {
+    fn streams(&mut self) -> &mut MultiStream<FakeEventStreamSyncer> {
         &mut self.streams
     }
 
@@ -340,7 +340,7 @@ impl CollectiveServer for FakeServer {
 }
 
 impl ScopedWriter for FakeServer {
-    type Streams = MultiStream<FakeStreamSyncer>;
+    type Streams = MultiStream<FakeEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -362,7 +362,7 @@ impl FakeServer {
             collectives: Collectives::new(device),
             streams: MultiStream::new(
                 Arc::new(ServerLogger::default()),
-                FakeStreamSyncer::default(),
+                FakeEventStreamSyncer::default(),
                 4,
             ),
             profiler: EventProfiler::default(),
@@ -817,7 +817,7 @@ fn recording(server: &mut FakeServer, stream: StreamId) {
         .capturing_mut(stream)
         .expect("the stream should exist before recording");
     capture.prepare(stream).unwrap();
-    capture.begin().unwrap();
+    capture.begin(stream).unwrap();
 }
 
 fn reduction() -> Reduction {

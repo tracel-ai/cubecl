@@ -139,7 +139,7 @@ impl ScopedWriter for CpuServer {
     }
 
     fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
-        self.scheduler.get_or_insert(&stream).capturing_for(stream)
+        Some(self.scheduler.get_or_insert(&stream).capturing())
     }
 }
 
@@ -786,9 +786,13 @@ impl CpuServer {
         self.kept_pool.clear();
         let capture = self.scheduler.get_or_insert(&stream_id).capturing();
         self.kept_pool.extend(capture.planned_kept());
-        self.scheduler
+        let result = self
+            .scheduler
             .relocating(stream_id)
-            .move_apart(&self.kept_pool)?;
+            .move_apart(&self.kept_pool);
+        // Always drop the strong bindings so kept buffers are never pinned here on `Ok` or `Err`.
+        self.kept_pool.clear();
+        result?;
         // Moved, so forgotten: a refusal above leaves it for the next window.
         self.scheduler
             .get_or_insert(&stream_id)
@@ -821,13 +825,13 @@ impl CpuServer {
 
     fn fail_initialize_memory(
         &mut self,
-        stream_id: StreamId,
+        _stream_id: StreamId,
         memory: &ManagedMemoryHandle,
         err: IoError,
     ) -> ServerError {
         let err = ServerError::from(err);
-        let (_, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
-        failures.fail_unallocated(&memory.to_binding(), err.clone());
+        self.scheduler
+            .fail_unallocated(&memory.to_binding(), err.clone());
         err
     }
 
@@ -1375,7 +1379,7 @@ impl Server for CpuServer {
         self.scheduler.execute_streams(&[stream_id]);
         self.prepare_capture_room(stream_id)?;
         let stream = self.scheduler.get_or_insert(&stream_id);
-        stream.capturing().begin()?;
+        stream.capturing().begin(stream_id)?;
         stream.discard_recording();
         stream.submit();
         Ok(())

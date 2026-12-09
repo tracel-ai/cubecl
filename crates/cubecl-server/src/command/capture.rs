@@ -262,8 +262,8 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     ///
     /// As [`prepare`](Self::prepare).
     pub fn prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        let info_refused = self.stream().info_memory_mut().take_refusal();
         let planner_retries = self.stream().capturing_mut().prepare_retry(stream_id)?;
+        let info_refused = self.stream().info_memory_mut().take_refusal();
         if !planner_retries && !info_refused {
             return Ok(false);
         }
@@ -317,13 +317,11 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     /// found — capture state back to none — so the whole prepare-then-open
     /// sequence can be retried.
     pub fn begin(&mut self) -> Result<(), ServerError> {
-        // Refused before anything is reserved: a reservation the open window cannot serve
-        // would fail its live recording.
-        if self.stream().capturing().is_recording() {
-            return Err(ServerError::graph_state(
-                "begin_capture: a graph capture is already recording on this stream",
-            ));
-        }
+        let caller = self.command.stream_id();
+        // Refused before anything is moved or reserved: an idle stream with a stale plan, a
+        // recording stream, or a folded neighbour must not trigger room changes or fail a live
+        // recording.
+        self.stream().capturing().ensure_planned_by(caller)?;
         // A recording with no plan could put an output on room another graph's
         // replay writes.
         if !self.stream().capturing().has_plan() {
@@ -351,7 +349,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // Rejected before the reclaim below runs: a drop-queue flush issued on
         // a stream that is already recording would abort its live capture.
         // Opening releases the staging the planning run primed.
-        self.stream().capturing_mut().begin()?;
+        self.stream().capturing_mut().begin(caller)?;
         // Reclaim deferred frees before the window opens: the planning run's pinned
         // staging buffers (and any other drop-queued slices) sit in the drop
         // queue until drained, so without this the recorded run finds no free

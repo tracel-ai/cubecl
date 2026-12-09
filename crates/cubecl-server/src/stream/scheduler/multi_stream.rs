@@ -2,7 +2,7 @@ use super::{ScheduledStreamCreator, Scheduler, SchedulerRelocation, TaskEnqueuer
 use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, ManagedMemoryBinding};
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{PoolPartsMut, PoolTainter, StreamPool, TainterLender};
+use crate::stream::{PoolTainter, StreamPool, TainterLender};
 use alloc::sync::Arc;
 use cubecl_environment::stream::StreamId;
 
@@ -15,13 +15,19 @@ use cubecl_environment::stream::StreamId;
 /// # Assumptions
 ///
 /// - `max_stream_count` is nonzero.
-/// - A task registered with the streams of every buffer it binds, as
+/// - A task is registered with the streams of every buffer it binds, as
 ///   [`streams_to_align`](Self::streams_to_align) names them, and every buffer it writes.
+/// - Every allocated binding handed to tainting methods was bound by a stream of this pool, or
+///   its slot was never created.
 ///
 /// # Guarantees
 ///
 /// - A task runs after every task registered earlier on the stream of a buffer it binds, and
 ///   after every task registered earlier on another stream that writes that buffer.
+/// - A stream runs its queued tasks once it holds `max_task_count` of them, and runs on itself
+///   alone while [`TaskEnqueuer::requires_isolation`] holds.
+/// - Slice lookups and taints on an unshared allocated binding whose slot was never created are
+///   skipped, and shared peer memory carries settled failures in its write failure record.
 ///
 /// Not guaranteed: a write is not ordered after another stream's earlier read of the same
 /// buffer.
@@ -87,18 +93,9 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         &mut self,
         stream_id: &StreamId,
     ) -> (&mut B::Stream, &mut ErrorGraph) {
-        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
+        let (pool, graph, _) = self.tainter.parts_mut();
         let stream = pool.get_or_insert(stream_id);
         (stream.stream_mut(), graph)
-    }
-
-    /// Every created backend stream.
-    pub fn streams(&self) -> impl Iterator<Item = &B::Stream> {
-        self.tainter
-            .parts()
-            .pool
-            .streams()
-            .map(|stream| stream.stream())
     }
 
     /// One id per created stream, each of which folds back onto its stream.
@@ -158,12 +155,6 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         written: impl Iterator<Item = &'a BufferBinding>,
     ) {
         self.tainter.taint(error, written);
-    }
-
-    /// Release every failure on the bytes the bindings in `written` name: work that writes them
-    /// has been enqueued.
-    pub fn written<'a>(&mut self, written: impl Iterator<Item = &'a BufferBinding>) {
-        self.tainter.written(written);
     }
 
     /// Record `error` as the reason `memory` was never allocated, so a read of it reports that

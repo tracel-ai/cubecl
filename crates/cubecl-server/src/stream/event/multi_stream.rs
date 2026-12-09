@@ -18,12 +18,16 @@ use std::sync::Arc;
 /// - `max_stream_count` is nonzero.
 /// - Every write to a buffer is enqueued on its owner no later than the resolution its bind
 ///   cursor names.
+/// - Every allocated binding handed to tainting methods was bound by a stream of this pool, or
+///   its slot was never created.
 ///
 /// # Guarantees
 ///
 /// - Work resolved with a binding of another stream runs after the work of that stream which
 ///   the binding's cursor names.
 /// - The memory of another stream a task binds stays allocated until the task's work is done.
+/// - Slice lookups and taints on an unshared allocated binding whose slot was never created are
+///   skipped, and shared peer memory carries settled failures in its write failure record.
 ///
 /// Not guaranteed: work on the owner of a buffer is not ordered after a write into that buffer
 /// by another stream (read after a foreign write), nor is a write ordered after another
@@ -199,12 +203,16 @@ mod tests {
         let handle = Handle::new(service(), PRODUCER, 10);
         let observer = handle.memory.clone();
         let binding = handle.binding();
-        let analysis = streams
-            .aligner
-            .update_shared_bindings(&mut streams.tainter, CONSUMER, [&binding].into_iter())
-            .unwrap();
-        assert!(analysis.origins.is_empty(), "the consumer already synced");
-        drop(analysis);
+        let _pinned = streams.aligner.update_shared_bindings(
+            &mut streams.tainter,
+            CONSUMER,
+            [&binding].into_iter(),
+        );
+        assert!(
+            streams.aligner.origins().is_empty(),
+            "the consumer already synced"
+        );
+        drop(_pinned);
         drop(streams.resolve(CONSUMER, [&binding].into_iter()).unwrap());
         drop(binding);
 
@@ -222,7 +230,7 @@ mod tests {
         let mut streams = multi_stream(&gate);
         let capture = &mut streams.get_mut(&CONSUMER).unwrap().capturing;
         capture.prepare(CONSUMER).unwrap();
-        capture.begin().unwrap();
+        capture.begin(CONSUMER).unwrap();
 
         let handle = Handle::new(service(), PRODUCER, 10);
         let observer = handle.memory.clone();

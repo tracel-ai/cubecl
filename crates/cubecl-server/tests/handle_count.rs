@@ -8,7 +8,7 @@ mod fake;
 use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_environment::stream::StreamId;
 use cubecl_server::{command::Command, logging::ServerLogger, server::Handle, stream::MultiStream};
-use fake::{Fake, FakeStreamSyncer};
+use fake::{Fake, FakeEventStreamSyncer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -22,7 +22,7 @@ const ROUNDS: usize = 20_000;
 struct FakeServer {
     ctx: (),
     service: ServiceId,
-    streams: MultiStream<FakeStreamSyncer>,
+    streams: MultiStream<FakeEventStreamSyncer>,
 }
 
 impl FakeServer {
@@ -32,7 +32,7 @@ impl FakeServer {
             service: ServiceId::of::<Self>(DeviceId::new(0, 0)),
             streams: MultiStream::new(
                 Arc::new(ServerLogger::default()),
-                FakeStreamSyncer::default(),
+                FakeEventStreamSyncer::default(),
                 4,
             ),
         }

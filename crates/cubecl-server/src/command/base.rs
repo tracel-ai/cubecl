@@ -64,6 +64,11 @@ impl<'a, D: Driver> Command<'a, D> {
         }
     }
 
+    /// The logical stream this command is issued on.
+    pub fn stream_id(&self) -> StreamId {
+        self.streams.current_id()
+    }
+
     /// The stream this command is issued on.
     ///
     /// The one part of the resolution a backend reaches for directly: the

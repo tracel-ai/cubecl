@@ -18,26 +18,16 @@ use alloc::vec::Vec;
 
 /// The most write sets the pool keeps: one per scope open at once, and scopes nest no deeper
 /// than a launch inside a host write's settlement.
-const WRITE_SET_COUNT_MAX: usize = 4;
+const MAX_WRITE_SET_COUNT: usize = 4;
 
-/// A [`PoolTainter`]'s streams and logger, borrowed together.
+/// A [`PoolTainter`]'s streams, failure graph and logger, borrowed together.
 pub struct PoolParts<'a, P> {
     /// The streams.
     pub pool: &'a P,
+    /// The device's failures.
+    pub graph: &'a ErrorGraph,
     /// The server's logger.
     pub logger: &'a Arc<ServerLogger>,
-}
-
-/// A [`PoolTainter`]'s streams and failure graph, borrowed mutably together with its logger, for
-/// the paths that hand the graph to a stream's memory: every reserve, bind and cleanup, where
-/// slices shed their failures.
-pub struct PoolPartsMut<'a, P> {
-    /// The streams.
-    pub pool: &'a mut P,
-    /// The device's failures.
-    pub graph: &'a mut ErrorGraph,
-    /// The server's logger.
-    pub logger: &'a ServerLogger,
 }
 
 /// What a launch's read-set check found: the failure claiming an input, the input it claims,
@@ -59,11 +49,15 @@ pub struct ReadFailure {
 ///
 /// # Assumptions
 ///
-/// - Every binding handed in was bound by a stream of this pool, or its slot was never created.
+/// - Every allocated binding handed in was bound by a stream of this pool, or its slot was never
+///   created.
+/// - Every `Some(found)` returned by [`read_failure`](Self::read_failure) is followed by
+///   [`propagate`](Self::propagate) so a failure minted for shared memory is pruned if unused.
 ///
 /// # Guarantees
 ///
-/// - A binding whose slot was never created is skipped: it is not this pool's to answer for.
+/// - Slice lookups and taints on an unshared allocated binding whose slot was never created are
+///   skipped: it is not this pool's to answer for.
 /// - Memory shared with peers carries a settled failure in its write failure record, never in
 ///   its slice.
 pub struct PoolTainter<F: StreamCreator<Stream: Tainter>> {
@@ -86,10 +80,11 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
         }
     }
 
-    /// The streams and the server's logger.
+    /// The streams, the failure graph and the server's logger.
     pub fn parts(&self) -> PoolParts<'_, StreamPool<F>> {
         PoolParts {
             pool: &self.pool,
+            graph: &self.graph,
             logger: &self.logger,
         }
     }
@@ -102,18 +97,8 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// The streams, the failure graph and the logger, split-borrowed for the paths that hand the
     /// graph to a stream's memory: every reserve, bind and cleanup, where slices shed their
     /// failures.
-    pub fn parts_mut(&mut self) -> PoolPartsMut<'_, StreamPool<F>> {
-        PoolPartsMut {
-            pool: &mut self.pool,
-            graph: &mut self.graph,
-            logger: &self.logger,
-        }
-    }
-
-    /// What the failure ids carried by the device's allocations mean.
-    #[cfg(test)]
-    pub fn graph(&self) -> &ErrorGraph {
-        &self.graph
+    pub fn parts_mut(&mut self) -> (&mut StreamPool<F>, &mut ErrorGraph, &ServerLogger) {
+        (&mut self.pool, &mut self.graph, &self.logger)
     }
 
     /// Fails when the bytes `handles` name carry a failure: a read of them would hand back
@@ -224,10 +209,11 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     }
 
     /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied. The
-    /// pool keeps at most [`WRITE_SET_COUNT_MAX`] sets and drops any other: a vector it did not
-    /// lend, as a failed peer write hands back, would otherwise grow it on every such return.
+    /// pool keeps at most [`MAX_WRITE_SET_COUNT`] non-empty-capacity sets and drops any other: a
+    /// vector it did not lend, as a failed peer write hands back, would otherwise grow it on every
+    /// such return, and zero-capacity vectors would evict pre-allocated buffers.
     pub fn return_write_set(&mut self, mut written: Vec<BufferBinding>) {
-        if self.write_sets.len() >= WRITE_SET_COUNT_MAX {
+        if written.capacity() == 0 || self.write_sets.len() >= MAX_WRITE_SET_COUNT {
             return;
         }
         written.clear();
@@ -335,14 +321,12 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// Memory shared with peers among `written` drops the scope's provisional failure from its
     /// slice and takes `error` in its record, the one place its peers see it.
     fn fail_shared(&mut self, written: &[BufferBinding], error: &ServerError) {
-        let shared = written
-            .iter()
-            .filter(|binding| binding.write_failures().is_some());
-        if shared.clone().next().is_none() {
-            return;
+        for binding in written {
+            if let Some(record) = binding.write_failures() {
+                self.release_slice(binding);
+                record.fail(binding.range(), error.clone());
+            }
         }
-        self.written(shared.clone());
-        self.taint(error.clone(), shared);
     }
 }
 
@@ -366,10 +350,10 @@ enum BytesClaim {
     Shared(ServerError),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-bytes"))]
 mod tests {
     use super::super::test_harness::{Harness, error, reason, service};
-    use super::WRITE_SET_COUNT_MAX;
+    use super::MAX_WRITE_SET_COUNT;
     use crate::memory_management::MemoryConfiguration;
     use crate::server::{BufferBinding, Handle};
     use crate::stream::ExecuteScope;
@@ -377,7 +361,7 @@ mod tests {
     use alloc::vec::Vec;
     use cubecl_environment::stream::StreamId;
 
-    const OPS_PER_RUN: usize = 300;
+    const RUN_OP_COUNT: usize = 300;
     const SEED_COUNT: u64 = 40;
 
     /// A launch on a random stream, writing random slices of up to three live buffers and
@@ -455,7 +439,7 @@ mod tests {
     /// swept, the graph is empty.
     fn run(config: MemoryConfiguration, seed: u64) {
         let mut harness = Harness::new(config, seed);
-        for _ in 0..OPS_PER_RUN {
+        for _ in 0..RUN_OP_COUNT {
             match harness.rng.below(100) {
                 0..=19 => drop(harness.alloc()),
                 20..=39 => launch(&mut harness, true),
@@ -595,11 +579,22 @@ mod tests {
     fn the_write_set_pool_stays_bounded() {
         let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
         let tainter = &mut harness.device.tainter;
-        for _ in 0..WRITE_SET_COUNT_MAX + 2 {
+        for _ in 0..MAX_WRITE_SET_COUNT + 2 {
             tainter.return_write_set(Vec::with_capacity(4));
         }
 
-        assert_eq!(tainter.write_sets.len(), WRITE_SET_COUNT_MAX);
+        assert_eq!(tainter.write_sets.len(), MAX_WRITE_SET_COUNT);
+    }
+
+    #[test]
+    fn zero_capacity_write_sets_are_not_pooled() {
+        let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
+        let tainter = &mut harness.device.tainter;
+        for _ in 0..MAX_WRITE_SET_COUNT {
+            tainter.return_write_set(Vec::new());
+        }
+
+        assert!(tainter.write_sets.is_empty());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use cubecl_server::{
     server::{Handle, IoError, ServerError},
     stream::MultiStream,
 };
-use fake::{Fake, FakeStreamSyncer, REFUSALS};
+use fake::{Fake, FakeEventStreamSyncer, REFUSALS};
 use std::sync::Arc;
 
 const MIB: u64 = 1024 * 1024;
@@ -27,7 +27,7 @@ const OWNER: StreamId = StreamId { value: 1 };
 struct FakeServer {
     ctx: (),
     service: ServiceId,
-    streams: MultiStream<FakeStreamSyncer>,
+    streams: MultiStream<FakeEventStreamSyncer>,
 }
 
 impl FakeServer {
@@ -37,7 +37,7 @@ impl FakeServer {
             service: ServiceId::of::<Self>(DeviceId::new(0, 0)),
             streams: MultiStream::new(
                 Arc::new(ServerLogger::default()),
-                FakeStreamSyncer::default(),
+                FakeEventStreamSyncer::default(),
                 STREAM_COUNT,
             ),
         }

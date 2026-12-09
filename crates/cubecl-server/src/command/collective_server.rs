@@ -642,7 +642,7 @@ trait Receiver: CollectiveServer {
         let comm = *self.collectives().transfers_with(device_id_src)?;
         let devices = pair(self.device_id(), device_id_src);
         let peer = self.collectives().peer_rank(&devices)?;
-        let size = handle.size_in_used();
+        let size_bytes = handle.size_in_used();
         let marks = CommunicationMarks::new(self, timing);
 
         // A command on the destination server reserves the memory the incoming data lands in. The
@@ -656,7 +656,7 @@ trait Receiver: CollectiveServer {
         Ok(Landing {
             comm,
             peer,
-            size,
+            size_bytes,
             resource,
             marks,
             stream,
@@ -672,7 +672,7 @@ trait Receiver: CollectiveServer {
         let Landing {
             comm,
             peer,
-            size,
+            size_bytes,
             resource,
             mut marks,
             stream,
@@ -685,7 +685,7 @@ trait Receiver: CollectiveServer {
         // queued after it reads what arrives.
         let transfers = self.transfer_stream();
         marks.hand_over(transfers, stream)?;
-        let bytes = Self::Driver::elements(BYTES, size)?;
+        let bytes = Self::Driver::elements(BYTES, size_bytes)?;
         Self::Driver::recv(&comm, &resource, bytes, peer, transfers)?;
         marks.ended(transfers, stream, ComputeWait::Now)
     }
@@ -700,7 +700,7 @@ struct Landing<Comm, Resource, Marks, Signal> {
     /// The sender's rank in the pair.
     pub peer: usize,
     /// How many bytes arrive.
-    pub size: u64,
+    pub size_bytes: u64,
     /// The memory they land in.
     pub resource: Resource,
     /// What times the receive.

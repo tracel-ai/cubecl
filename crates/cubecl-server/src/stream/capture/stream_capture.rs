@@ -28,10 +28,6 @@ use cubecl_runtime::server::{CaptureEnd, CaptureStatus, DeviceCaptures, StreamCa
 /// [`begin`](Self::begin) opens the recording window and [`end`](Self::end) closes it, and
 /// [`abort`](Self::abort) gives up a capture.
 ///
-/// # Assumptions
-///
-/// - The `retain_*` functions are called only while the stream records.
-///
 /// # Guarantees
 ///
 /// - Launches are remembered only while the stream records, and a new capture starts from an
@@ -155,6 +151,11 @@ impl StreamCapture {
     /// `stream`, placed as `placement` says. The planning runs list theirs to learn which are
     /// outputs, and the recorded run lists its own to check it kept no buffer it placed as a
     /// temporary, and holds what it placed as an output for the graph.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every allocation of a run is reported in order, placed as [`place`](Self::place)
+    ///   answered.
     pub fn allocated(
         &mut self,
         stream: StreamId,
@@ -214,6 +215,10 @@ impl StreamCapture {
     /// the buffers the run before it kept, the same sizes in the same order: what the
     /// recording's seal depends on has settled.
     ///
+    /// # Assumptions
+    ///
+    /// - The run's deferred frees have been reclaimed before this call.
+    ///
     /// # Errors
     ///
     /// As [`ensure_run_ends_by`](Self::ensure_run_ends_by): with no planning run under way, the
@@ -242,23 +247,24 @@ impl StreamCapture {
     }
 
     /// Check that the logical `caller` prepared the capture, and that its window is not open,
-    /// before anything is done to end a planning run: a backend reclaims the run's deferred
-    /// frees first, and the fence that takes would abort a recording.
+    /// before anything is done to advance or open it: a backend reclaims a planning run's deferred
+    /// frees or prepares capture room first, and those side effects would abort a live recording or
+    /// mutate an idle stream.
     ///
     /// # Errors
     ///
     /// When the stream is not planning: no capture is prepared, or its window is open. And when
     /// `caller` is not the one that prepared it: another logical stream folded onto the same
-    /// backend stream would cut the owner's run log short.
+    /// backend stream must not cut the owner's run short or open its window.
     pub fn ensure_planned_by(&self, caller: StreamId) -> Result<(), ServerError> {
         if !self.state.is_preparing() {
             return Err(ServerError::graph_state(
-                "a planning run ends only while a capture is prepared and its window not open",
+                "only while a capture is prepared and its window is not open",
             ));
         }
         if !self.is_owned_by(caller) {
             return Err(ServerError::graph_state(
-                "a planning run ends only on the logical stream that prepared the capture",
+                "only on the logical stream that prepared the capture",
             ));
         }
         Ok(())
@@ -292,6 +298,10 @@ impl StreamCapture {
 
     /// End the recorded run, once its deferred frees are reclaimed: the first buffer it keeps
     /// on room the plan left to temporaries, if it does, which means the graph must not seal.
+    ///
+    /// # Assumptions
+    ///
+    /// - The recorded run's deferred frees have been reclaimed before this call.
     pub fn finish_recording(&mut self) -> Option<Divergence> {
         self.planner.finish_recording()
     }
@@ -327,6 +337,14 @@ impl StreamCapture {
 
     /// Keep `bytes` alive for the graph this recording seals into: a recorded copy holds their
     /// raw pointer and re-reads them on every replay.
+    ///
+    /// # Assumptions
+    ///
+    /// - The stream is recording.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds when the stream is not recording, against the Assumption above.
     pub fn retain_host(&mut self, bytes: Bytes) {
         debug_assert!(
             self.state.is_recording(),
@@ -343,6 +361,14 @@ impl StreamCapture {
 
     /// Hold `binding`, memory of another device a recorded launch binds, for as long as the
     /// graph the window seals into lives.
+    ///
+    /// # Assumptions
+    ///
+    /// - The stream is recording.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds when the stream is not recording, against the Assumption above.
     pub fn retain_peer(&mut self, binding: BufferBinding) {
         debug_assert!(
             self.state.is_recording(),
@@ -358,6 +384,14 @@ impl StreamCapture {
 
     /// Hold `bindings`, memory of the device's other streams a recorded launch binds, for as
     /// long as the graph the window seals into lives, leaving `bindings` empty.
+    ///
+    /// # Assumptions
+    ///
+    /// - The stream is recording.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds when the stream is not recording, against the Assumption above.
     pub fn retain_shared(&mut self, bindings: &mut SharedMemoryBindings) {
         debug_assert!(
             self.state.is_recording(),
@@ -437,6 +471,9 @@ impl StreamCapture {
     ///
     /// As [`prepare`](Self::prepare).
     pub fn prepare_retry(&mut self, owner: StreamId) -> Result<bool, ServerError> {
+        if self.state.is_active() {
+            return self.state.prepare(owner).map(|()| false);
+        }
         if self.planner.plan().origin != PlanOrigin::RefusedRecording {
             return Ok(false);
         }
@@ -447,14 +484,16 @@ impl StreamCapture {
         Ok(true)
     }
 
-    /// Open the window: launches from here until [`end`](Self::end) are recorded rather than
-    /// executed, and allocations follow the plan. The staging the planning run primed goes back
-    /// to the pool, for the recorded run to reuse.
+    /// Open the window for the logical `caller`: launches from here until [`end`](Self::end) are
+    /// recorded rather than executed, and allocations follow the plan. The staging the planning
+    /// run primed goes back to the pool, for the recorded run to reuse.
     ///
     /// # Errors
     ///
-    /// When no capture is prepared, or one is already recording.
-    pub fn begin(&mut self) -> Result<(), ServerError> {
+    /// When no capture is prepared, one is already recording, or `caller` is not the logical
+    /// stream that prepared it.
+    pub fn begin(&mut self, caller: StreamId) -> Result<(), ServerError> {
+        self.ensure_planned_by(caller)?;
         self.state.begin()?;
         self.primed.clear();
         self.planner.start_recording();
@@ -577,7 +616,7 @@ mod tests {
     fn recording() -> StreamCapture {
         let mut capture = StreamCapture::new(&DeviceCaptures::default());
         capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         capture
     }
 
@@ -636,7 +675,7 @@ mod tests {
         capture.record([before]);
         capture.prepare(OWNER).unwrap();
         capture.record([warmup]);
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         capture.record([recorded.clone()]);
         capture.end(OWNER).unwrap();
 
@@ -686,7 +725,7 @@ mod tests {
         assert_eq!(ids(&capture.take_recorded()), ids(&[abandoned]));
 
         capture.prepare(NEIGHBOUR).unwrap();
-        capture.begin().unwrap();
+        capture.begin(NEIGHBOUR).unwrap();
         assert!(capture.take_recorded().is_empty());
     }
 
@@ -698,7 +737,7 @@ mod tests {
         assert_eq!(capture.cache_mode(), CacheMode::Normal);
         capture.prepare(OWNER).unwrap();
         assert_eq!(capture.cache_mode(), CacheMode::Capture);
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         assert_eq!(capture.cache_mode(), CacheMode::Capture);
         capture.end(OWNER).unwrap();
         assert_eq!(capture.cache_mode(), CacheMode::Normal);
@@ -718,7 +757,7 @@ mod tests {
             PageUpdate::Allow,
             "planning records nothing"
         );
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         assert_eq!(capture.page_update(), PageUpdate::Forbidden);
         assert_eq!(other.page_update(), PageUpdate::AddOnly);
         capture.end(OWNER).unwrap();
@@ -791,7 +830,7 @@ mod tests {
         capture.prepare(OWNER).unwrap();
         capture.prime(&staging);
         assert_eq!(capture.primed.len(), 1);
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
 
         assert!(capture.primed.is_empty(), "opening the window releases it");
     }
@@ -811,7 +850,7 @@ mod tests {
     #[test]
     fn a_recorded_output_is_held_for_the_graph() {
         let (mut capture, _kept) = planned(8);
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         let placement = capture.place(OWNER, 8);
         assert_eq!(placement, Placement::Output);
         capture.allocated(OWNER, 8, ManagedMemoryHandle::new().to_binding(), placement);
@@ -856,13 +895,11 @@ mod tests {
     /// a temporary, and plans before it records.
     #[test]
     fn a_retry_is_prepared_only_after_a_refused_recording() {
-        let (mut capture, _kept) = planned(8);
-        assert!(
-            !capture.prepare_retry(OWNER).unwrap(),
-            "nothing was refused"
-        );
+        let mut idle = StreamCapture::new(&DeviceCaptures::default());
+        assert!(!idle.prepare_retry(OWNER).unwrap(), "nothing was refused");
 
-        capture.begin().unwrap();
+        let (mut capture, _kept) = planned(8);
+        capture.begin(OWNER).unwrap();
         let pool = ManagedMemoryHandle::new();
         let kept = pool.clone();
         let placement = capture.place(OWNER, 16);
@@ -884,7 +921,7 @@ mod tests {
         let mut capture = StreamCapture::new(&DeviceCaptures::default());
         capture.fail(ServerError::TornDown);
         capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         capture.fail(ServerError::Skipped);
         capture.fail(ServerError::TornDown);
         capture.end(OWNER).unwrap();
@@ -904,7 +941,7 @@ mod tests {
         let mut capture = StreamCapture::new(&DeviceCaptures::default());
         capture.touch(OWNER, page(0));
         capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
+        capture.begin(OWNER).unwrap();
         capture.touch(OWNER, page(2));
         capture.touch(OWNER, page(1));
         capture.touch(OWNER, page(2));
@@ -915,5 +952,29 @@ mod tests {
             .map(|page| page.location.page)
             .collect();
         assert_eq!(touched, [1, 2]);
+    }
+
+    #[test]
+    fn a_neighbour_cannot_open_the_owners_capture() {
+        let (mut capture, _kept) = planned(8);
+
+        assert!(capture.begin(NEIGHBOUR).is_err());
+        assert!(!capture.is_recording());
+    }
+
+    #[test]
+    fn begin_is_refused_when_idle_even_with_a_prior_plan() {
+        let (mut capture, _kept) = planned(8);
+        capture.begin(OWNER).unwrap();
+        capture.end(OWNER).unwrap();
+
+        assert!(capture.begin(OWNER).is_err());
+    }
+
+    #[test]
+    fn prepare_retry_is_refused_while_a_capture_is_active() {
+        let (mut capture, _kept) = planned(8);
+
+        assert!(capture.prepare_retry(OWNER).is_err());
     }
 }

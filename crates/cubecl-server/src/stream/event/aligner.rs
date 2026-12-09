@@ -2,35 +2,10 @@ use super::{EventStreamCreator, EventStreamSyncer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::SharedMemoryBindings;
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{PoolPartsMut, PoolTainter, StreamPool};
+use crate::stream::{PoolTainter, StreamPool};
 use alloc::collections::BTreeSet;
 use cubecl_environment::stream::StreamId;
 use std::{format, vec::Vec};
-
-/// Which other slots a task must wait on, and the memory of other slots it binds.
-#[derive(Default, Debug)]
-pub struct SharedBindingAnalysis {
-    /// The slots whose work the task follows. Membership usage, then Ordered usage: each is
-    /// flushed and waited on in slot order.
-    pub origins: BTreeSet<usize>,
-    /// Every binding of another slot the task binds, kept alive until the task's work is done.
-    /// Arrival usage: pushed per binding, handed off whole.
-    ///
-    /// The origin stream's pools consider a slice free once no handle references it, but the
-    /// task may still run on the device after the bindings were dropped at enqueue time.
-    /// Pinning keeps the slice from being reused under it.
-    pub pinned: SharedMemoryBindings,
-}
-
-/// Equality covers the slots waited on only; what is pinned is a lifetime, not part of the
-/// analysis.
-impl PartialEq for SharedBindingAnalysis {
-    fn eq(&self, other: &Self) -> bool {
-        self.origins == other.origins
-    }
-}
-
-impl Eq for SharedBindingAnalysis {}
 
 /// Orders a stream after the work of other slots that wrote the buffers it binds.
 ///
@@ -38,10 +13,15 @@ impl Eq for SharedBindingAnalysis {}
 ///
 /// - Every write to a buffer is enqueued on its owner no later than the resolution its cursor,
 ///   as the backend reports it, names: the resolution that allocated it.
+/// - Every allocated foreign binding's slot was created when that buffer was allocated; an
+///   uncreated slot has no prior device work to wait on.
 pub struct Aligner<B: EventStreamSyncer> {
     /// Each foreign binding of the task being aligned: its stream, its slot and its cursor.
     /// Scratch usage: filled and read within one alignment.
     shared: Vec<(StreamId, usize, u64)>,
+    /// The slots whose work the current alignment follows. Scratch usage: filled during analysis
+    /// and read in ascending slot order when flushing origins.
+    origins: BTreeSet<usize>,
     /// The event flushed on each origin slot, with that slot's cursor. Scratch usage: filled and
     /// drained within one alignment.
     events: Vec<(usize, u64, B::Event)>,
@@ -52,8 +32,16 @@ impl<B: EventStreamSyncer> Aligner<B> {
     pub fn new() -> Self {
         Self {
             shared: Vec::new(),
+            origins: BTreeSet::new(),
             events: Vec::new(),
         }
+    }
+
+    /// The origin slots recorded by the most recent
+    /// [`update_shared_bindings`](Self::update_shared_bindings).
+    #[cfg(test)]
+    pub fn origins(&self) -> &BTreeSet<usize> {
+        &self.origins
     }
 
     /// Create `stream_id`'s stream, have it wait on every other slot's work its `handles` need,
@@ -70,11 +58,20 @@ impl<B: EventStreamSyncer> Aligner<B> {
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<(SharedMemoryBindings, u64), ServerError> {
         tainter.pool_mut().get_or_create(&stream_id)?;
-        let analysis = self.update_shared_bindings(tainter, stream_id, handles)?;
-        let pinned = self.apply_analysis(tainter, stream_id, analysis)?;
+        let pinned = self.update_shared_bindings(tainter, stream_id, handles);
+        self.apply_origins(tainter, stream_id)?;
+        let recording = B::capturing_mut(
+            tainter
+                .pool_mut()
+                .get_mut(&stream_id)
+                .expect("the stream should have just been created")
+                .stream_mut(),
+        )
+        .is_recording();
         // The release of pinned memory goes through this stream when the resolved streams are
-        // dropped, where a failure could not be returned.
-        if !pinned.is_empty() {
+        // dropped, where a failure could not be returned. A recording stream retains pinned
+        // memory on its capture instead and never uses the release stream.
+        if !pinned.is_empty() && !recording {
             tainter.pool_mut().get_or_create_special(0)?;
         }
         let cursor = tainter
@@ -85,35 +82,32 @@ impl<B: EventStreamSyncer> Aligner<B> {
         Ok((pinned, cursor))
     }
 
-    /// Which other slots `stream_id` must wait on for `handles`: those whose binding it bound
-    /// was written past what it last waited on.
-    ///
-    /// # Errors
-    ///
-    /// When a binding's stream has to be created and cannot be.
+    /// Find which other slots `stream_id` must wait on for `handles` (stored in `origins`), and
+    /// return the foreign bindings that must stay pinned until the task's work is done.
     pub fn update_shared_bindings<'a>(
         &mut self,
         tainter: &mut PoolTainter<EventStreamCreator<B>>,
         stream_id: StreamId,
         handles: impl Iterator<Item = &'a BufferBinding>,
-    ) -> Result<SharedBindingAnalysis, ServerError> {
+    ) -> SharedMemoryBindings {
         self.shared.clear();
-        let mut analysis = SharedBindingAnalysis::default();
-        let PoolPartsMut { pool, logger, .. } = tainter.parts_mut();
+        self.origins.clear();
+        let mut pinned = SharedMemoryBindings::default();
+        let (pool, _, logger) = tainter.parts_mut();
         let current = pool.slot_of(&stream_id);
         for handle in handles {
-            self.note_foreign(pool, current, handle, &mut analysis.pinned)?;
+            self.note_foreign(pool, current, handle, &mut pinned);
         }
         let current = pool
             .get_mut(&stream_id)
             .expect("the stream should be created before it is aligned");
         let unsynced = self.shared.iter().filter(|(_, slot, cursor)| {
             current
-                .last_synced(*slot)
+                .last_synced_slot(*slot)
                 .is_none_or(|synced| synced < *cursor)
         });
         for &(stream, slot, cursor) in unsynced {
-            let synced = current.last_synced(slot);
+            let synced = current.last_synced_slot(slot);
             logger.log_streaming(
                 |level| matches!(level, StreamingLogLevel::Full),
                 || {
@@ -123,32 +117,30 @@ impl<B: EventStreamSyncer> Aligner<B> {
                     )
                 },
             );
-            analysis.origins.insert(slot);
+            self.origins.insert(slot);
         }
-        Ok(analysis)
+        pinned
     }
 
-    /// Flush every origin slot of `analysis` and have `stream_id` wait on it, then answer what
-    /// it pins.
+    /// Flush every origin slot recorded in `origins` and have `stream_id` wait on it.
     ///
     /// # Errors
     ///
     /// When a wait cannot be honoured, because the work its event marks failed.
-    pub fn apply_analysis(
+    pub fn apply_origins(
         &mut self,
         tainter: &mut PoolTainter<EventStreamCreator<B>>,
         stream_id: StreamId,
-        analysis: SharedBindingAnalysis,
-    ) -> Result<SharedMemoryBindings, ServerError> {
-        if analysis.origins.is_empty() {
-            return Ok(analysis.pinned);
+    ) -> Result<(), ServerError> {
+        if self.origins.is_empty() {
+            return Ok(());
         }
-        let PoolPartsMut { pool, logger, .. } = tainter.parts_mut();
+        let (pool, _, logger) = tainter.parts_mut();
         self.events.clear();
-        for &origin in &analysis.origins {
+        for &origin in &self.origins {
             let stream = pool
                 .get_mut_slot(origin)
-                .expect("an origin stream should be created by the analysis");
+                .expect("an origin stream should already exist when analysed");
             let event = B::flush(stream.stream_mut());
             self.events.push((origin, stream.cursor(), event));
         }
@@ -164,31 +156,32 @@ impl<B: EventStreamSyncer> Aligner<B> {
             // Only once the wait is in place: a stream that did not wait has not synced.
             current.synced(origin, cursor);
         }
-        Ok(analysis.pinned)
+        Ok(())
     }
 }
 
 impl<B: EventStreamSyncer> Aligner<B> {
-    /// Note `handle` as a binding of another slot than `current`, with its cursor, and pin its
-    /// memory: the origin stream could otherwise free and reuse it under the work in flight,
-    /// even when no wait is needed. Logical streams folded onto the current slot are ordered by
-    /// that stream already.
+    /// Note `handle` as a binding of another created slot than `current`, with its cursor, and
+    /// pin its memory: the origin stream could otherwise free and reuse it under the work in
+    /// flight, even when no wait is needed. Logical streams folded onto the current slot are
+    /// ordered by that stream already, and an uncreated slot has no prior work.
     fn note_foreign(
         &mut self,
-        pool: &mut StreamPool<EventStreamCreator<B>>,
+        pool: &StreamPool<EventStreamCreator<B>>,
         current: usize,
         handle: &BufferBinding,
         pinned: &mut SharedMemoryBindings,
-    ) -> Result<(), ServerError> {
+    ) {
         let slot = pool.slot_of(&handle.stream);
         if slot == current {
-            return Ok(());
+            return;
         }
-        let stream = pool.get_or_create(&handle.stream)?;
+        let Some(stream) = pool.get(&handle.stream) else {
+            return;
+        };
         let cursor = B::handle_cursor(stream.stream(), handle);
         self.shared.push((handle.stream, slot, cursor));
         pinned.push(handle.memory.clone());
-        Ok(())
     }
 }
 
@@ -200,9 +193,12 @@ impl<B: EventStreamSyncer> core::fmt::Debug for Aligner<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{GatedStreamSyncer, tainter};
+    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT, tainter};
     use super::*;
+    use crate::logging::ServerLogger;
     use crate::stream::test_harness::binding_on;
+    use core::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     const STREAM: StreamId = StreamId { value: 1 };
     const OTHER: StreamId = StreamId { value: 2 };
@@ -219,35 +215,41 @@ mod tests {
     fn a_binding_of_another_slot_is_waited_on_once() {
         let mut tainter = created(&[STREAM, OTHER]);
         let bindings = [binding_on(STREAM), binding_on(OTHER), binding_on(OTHER)];
+        let mut aligner = Aligner::new();
 
-        let analysis = Aligner::new()
-            .update_shared_bindings(&mut tainter, STREAM, bindings.iter())
-            .unwrap();
+        let pinned = aligner.update_shared_bindings(&mut tainter, STREAM, bindings.iter());
 
         let slot = tainter.parts().pool.slot_of(&OTHER);
-        assert_eq!(analysis.origins, BTreeSet::from([slot]));
-        assert!(
-            !analysis.pinned.is_empty(),
-            "the foreign bindings are pinned"
-        );
+        assert_eq!(aligner.origins(), &BTreeSet::from([slot]));
+        assert!(!pinned.is_empty(), "the foreign bindings are pinned");
     }
 
     #[test_log::test]
     fn a_binding_of_a_stream_folded_onto_the_same_slot_is_not_shared() {
         let mut tainter = created(&[STREAM]);
         let folded = StreamId {
-            value: STREAM.value + super::super::test_backend::MAX_STREAM_COUNT as u64,
+            value: STREAM.value + MAX_STREAM_COUNT as u64,
         };
+        let mut aligner = Aligner::new();
 
-        let analysis = Aligner::new()
-            .update_shared_bindings(&mut tainter, STREAM, [binding_on(folded)].iter())
-            .unwrap();
+        let pinned =
+            aligner.update_shared_bindings(&mut tainter, STREAM, [binding_on(folded)].iter());
 
-        assert_eq!(analysis, SharedBindingAnalysis::default());
-        assert!(
-            analysis.pinned.is_empty(),
-            "nothing is pinned for the graph"
-        );
+        assert!(aligner.origins().is_empty());
+        assert!(pinned.is_empty(), "nothing is pinned for the graph");
+    }
+
+    #[test_log::test]
+    fn a_binding_of_an_uncreated_slot_creates_no_stream() {
+        let mut tainter = created(&[STREAM]);
+        let mut aligner = Aligner::new();
+
+        let pinned =
+            aligner.update_shared_bindings(&mut tainter, STREAM, [binding_on(OTHER)].iter());
+
+        assert!(aligner.origins().is_empty());
+        assert!(pinned.is_empty());
+        assert!(tainter.parts().pool.get(&OTHER).is_none());
     }
 
     #[test_log::test]
@@ -262,11 +264,36 @@ mod tests {
 
         let slot = tainter.parts().pool.slot_of(&OTHER);
         let stream = tainter.parts().pool.get(&STREAM).unwrap();
-        assert_eq!(stream.last_synced(slot), Some(1));
+        assert_eq!(stream.last_synced_slot(slot), Some(1));
         assert_eq!(cursor, 1);
         let other = tainter.parts().pool.get(&OTHER).unwrap();
         assert_eq!(
-            other.last_synced(tainter.parts().pool.slot_of(&STREAM)),
+            other.last_synced_slot(tainter.parts().pool.slot_of(&STREAM)),
+            None
+        );
+    }
+
+    #[test_log::test]
+    fn a_failed_device_wait_leaves_last_synced_unchanged() {
+        let mut backend = GatedStreamSyncer::new(Arc::new(AtomicBool::new(true)));
+        backend.poisoned = true;
+        let pool = StreamPool::new(EventStreamCreator::new(backend), MAX_STREAM_COUNT, 1);
+        let mut tainter = PoolTainter::new(pool, Arc::new(ServerLogger::default()));
+        tainter.pool_mut().get_or_create(&STREAM).unwrap();
+        tainter.pool_mut().get_or_create(&OTHER).unwrap();
+        let mut aligner = Aligner::new();
+
+        let result = aligner.align(&mut tainter, STREAM, [binding_on(OTHER)].iter());
+
+        assert!(result.is_err());
+        let slot = tainter.parts().pool.slot_of(&OTHER);
+        assert_eq!(
+            tainter
+                .parts()
+                .pool
+                .get(&STREAM)
+                .unwrap()
+                .last_synced_slot(slot),
             None
         );
     }

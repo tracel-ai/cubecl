@@ -91,11 +91,17 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
 
 impl<B: EventStreamSyncer> GarbageCollector<B> {
     fn collect(&self, task: GcTask<B::Event>) {
-        self.sender
+        // Runs from `ResolvedStreams::drop`; if the collector thread panicked, leaking `pinned`
+        // avoids a double-panic abort and prevents releasing memory whose event never completed.
+        if let Err(err) = self
+            .sender
             .as_ref()
             .expect("the sender should live until the collector is dropped")
             .send(task)
-            .expect("the collector's thread should live until the collector is dropped");
+        {
+            log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
+            core::mem::forget(err.0.pinned);
+        }
     }
 }
 

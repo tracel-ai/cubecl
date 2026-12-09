@@ -74,7 +74,7 @@ pub struct Fake;
 
 /// The fake's streams, which share one record of the device's captures, as a real backend's do.
 #[derive(Debug, Default)]
-pub struct FakeStreamSyncer {
+pub struct FakeEventStreamSyncer {
     captures: DeviceCaptures,
 }
 
@@ -180,7 +180,7 @@ fn memory<S: StorageAllocator + Default>(name: &'static str) -> MemoryManagement
     )
 }
 
-impl EventStreamSyncer for FakeStreamSyncer {
+impl EventStreamSyncer for FakeEventStreamSyncer {
     type Stream = FakeStream;
     type Event = ();
 
@@ -218,7 +218,7 @@ impl EventStreamSyncer for FakeStreamSyncer {
 }
 
 impl Driver for Fake {
-    type Backend = FakeStreamSyncer;
+    type Backend = FakeEventStreamSyncer;
     type Stream = FakeStream;
     type Context = ();
     type LaunchArgs = ();

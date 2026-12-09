@@ -82,7 +82,7 @@ pub struct WgpuTaskEnqueuer {
 
 /// Creates WGPU streams with the device's configuration. Never fails.
 #[derive(Debug)]
-pub struct WgpuStreamCreator {
+struct WgpuStreamCreator {
     device: wgpu::Device,
     queue: wgpu::Queue,
     memory_properties: MemoryDeviceProperties,
@@ -106,7 +106,7 @@ pub struct WgpuStreamCreator {
 
 impl WgpuStreamCreator {
     /// A new stream.
-    pub fn create(&mut self) -> WgpuStream {
+    fn create(&mut self) -> WgpuStream {
         self.count += 1;
 
         let gpu_config = self.memory_config.clone();

@@ -11,7 +11,7 @@ use cubecl_runtime::execution::LaunchPurpose;
 /// A server supplies the three things a scope cannot know: where its multi-stream lives, what a
 /// failure means to a measurement in flight, and whether the stream is recording a graph.
 ///
-/// # Assumptions
+/// # Guarantees
 ///
 /// - [`write_streams`](Self::write_streams) answers the same multi-stream on every call.
 /// - [`capturing_mut`](Self::capturing_mut) answers the capture of the pooled stream `stream` folds
@@ -47,6 +47,10 @@ pub trait ScopedWriter: Sized {
     /// An empty write set, lent from the multi-stream's pool, for the caller to fill with what
     /// the work it is about to run writes. A scope hands it back however it ends, and a set left
     /// empty claims nothing, which is what a discarded launch wants.
+    ///
+    /// # Guarantees
+    ///
+    /// - The returned vector is empty.
     fn write_set(&mut self) -> Vec<BufferBinding> {
         self.write_streams().lend_tainter().write_set()
     }
@@ -58,6 +62,10 @@ pub trait ScopedWriter: Sized {
     /// they carried, and the race's next candidate writes them again. Claiming them would make
     /// every later candidate that reads one skip and report this refusal as its own. A
     /// measurement in flight and a recording window still hear of it.
+    ///
+    /// # Guarantees
+    ///
+    /// - `written` is returned to the pool.
     fn fail_writing(&mut self, stream: StreamId, written: Vec<BufferBinding>, error: ServerError) {
         if refused_by_race(&error) {
             return ExecuteScope::refuse(self, stream, written, &error);

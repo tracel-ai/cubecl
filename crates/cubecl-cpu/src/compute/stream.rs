@@ -172,14 +172,6 @@ impl CpuStream {
         &mut self.capturing
     }
 
-    /// Capture state when `stream_id` owns the capture on this pooled stream, or `None` when
-    /// another logical stream owns it (so a neighbour cannot record into or doom it).
-    pub fn capturing_for(&mut self, stream_id: StreamId) -> Option<&mut StreamCapture> {
-        self.capturing
-            .is_owned_by(stream_id)
-            .then_some(&mut self.capturing)
-    }
-
     /// Refuses `operation` while this pooled stream is recording a graph.
     ///
     /// # Errors
@@ -488,7 +480,10 @@ mod tests {
             .capturing()
             .end_run(owner)
             .expect("end_run should succeed");
-        stream.capturing().begin().expect("begin should succeed");
+        stream
+            .capturing()
+            .begin(owner)
+            .expect("begin should succeed");
     }
 
     #[test]

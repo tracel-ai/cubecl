@@ -1,6 +1,6 @@
 use super::{EventStreamCreator, EventStreamSyncer, GarbageCollector};
 use crate::memory_management::{ErrorGraph, SharedMemoryBindings};
-use crate::stream::{PoolPartsMut, PoolTainter};
+use crate::stream::PoolTainter;
 use cubecl_environment::stream::StreamId;
 
 /// A [`MultiStream`](super::MultiStream)'s streams, with the current one ordered after the work
@@ -71,7 +71,7 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
         &mut self,
         stream_id: &StreamId,
     ) -> Option<(&mut B::Stream, &mut ErrorGraph)> {
-        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
+        let (pool, graph, _) = self.tainter.parts_mut();
         Some((pool.get_mut(stream_id)?.stream_mut(), graph))
     }
 
@@ -87,14 +87,6 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
             .pool
             .streams()
             .map(|stream| stream.stream())
-    }
-
-    /// Every created stream, mutably; never creates one.
-    pub fn all_mut(&mut self) -> impl Iterator<Item = &mut B::Stream> {
-        self.tainter
-            .pool_mut()
-            .streams_mut()
-            .map(|stream| stream.stream_mut())
     }
 }
 

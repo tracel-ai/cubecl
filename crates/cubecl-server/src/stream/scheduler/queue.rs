@@ -2,7 +2,7 @@ use super::{ScheduledStreamCreator, SchedulerStrategy, TaskEnqueuer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::{ErrorGraph, ManagedMemoryId};
 use crate::server::BufferBinding;
-use crate::stream::{PoolPartsMut, PoolTainter, StreamPool};
+use crate::stream::{PoolTainter, StreamPool};
 use alloc::{format, vec::Vec};
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
@@ -141,7 +141,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         stream_id: StreamId,
         args_streams: &[StreamId],
     ) {
-        let PoolPartsMut { pool, logger, .. } = tainter.parts_mut();
+        let (pool, _, logger) = tainter.parts_mut();
         let current = pool.slot_of(&stream_id);
         self.slots.clear();
         let foreign = args_streams
@@ -181,10 +181,10 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         let key = (binding.stream, binding.memory.descriptor().id());
         self.foreign_writes.remove(&key);
-        if binding.stream == writer {
+        let writer_slot = pool.slot_of(&writer);
+        if pool.slot_of(&binding.stream) == writer_slot {
             return;
         }
-        let writer_slot = pool.slot_of(&writer);
         self.foreign_writes.insert(
             key,
             ForeignWrite {
@@ -203,7 +203,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         let slots = &self.slots;
         self.foreign_writes
             .retain(|_, write| !slots.contains(&write.writer_slot));
-        let PoolPartsMut { pool, graph, .. } = tainter.parts_mut();
+        let (pool, graph, _) = tainter.parts_mut();
         self.schedules.clear();
         let mut isolation = false;
         for &slot in &self.slots {
@@ -403,5 +403,19 @@ mod tests {
 
         assert_eq!(enqueued(&mut scheduler, STREAM), [1, 2]);
         assert_eq!(enqueued(&mut scheduler, OTHER), [3]);
+    }
+
+    #[test]
+    fn a_write_from_a_stream_folded_onto_the_same_slot_is_not_foreign() {
+        let mut scheduler = scheduler();
+        let owned = binding_on(STREAM);
+        let folded = StreamId {
+            value: STREAM.value + super::super::test_backend::MAX_STREAM_COUNT as u64,
+        };
+
+        scheduler.register(folded, 1, &[STREAM], core::slice::from_ref(&owned));
+
+        let streams: Vec<_> = scheduler.streams_to_align(&owned).collect();
+        assert_eq!(streams, [STREAM]);
     }
 }

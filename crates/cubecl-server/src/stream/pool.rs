@@ -62,7 +62,7 @@ impl<F: StreamCreator> StreamPool<F> {
 
     /// The slot `id` folds onto.
     pub fn slot_of(&self, id: &StreamId) -> usize {
-        id.value as usize % self.max_stream_count
+        (id.value % self.max_stream_count as u64) as usize
     }
 
     /// The stream on `id`'s slot, when it was created.
@@ -219,5 +219,24 @@ mod tests {
             pool.stream_ids().collect::<Vec<_>>(),
             [StreamId { value: 1 }]
         );
+    }
+
+    #[test]
+    fn a_failed_create_leaves_the_slot_empty() {
+        struct Failing;
+        impl StreamCreator for Failing {
+            type Stream = usize;
+            type Error = &'static str;
+
+            fn create(&mut self) -> Result<usize, Self::Error> {
+                Err("poisoned")
+            }
+        }
+
+        let mut pool = StreamPool::new(Failing, 4, 0);
+        let id = StreamId { value: 1 };
+
+        assert_eq!(pool.get_or_create(&id), Err("poisoned"));
+        assert!(pool.get(&id).is_none());
     }
 }

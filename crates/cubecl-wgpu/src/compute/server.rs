@@ -710,12 +710,16 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .ensure_planned_by(stream_id)?;
         // Materialize the planning run's work queued in the scheduler before the
         // recording window opens.
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
 
-        stream.capturing.begin()?;
+        stream.capturing.begin(stream_id)?;
 
         // Submit the planning run's work and surface its failure now, so a planning run
         // failure is reported here — where the diagnostic points at the cause

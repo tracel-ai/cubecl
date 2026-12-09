@@ -92,7 +92,7 @@ pub struct CpuTaskEnqueuer {
 
 /// Creates CPU streams with the device's configuration. Never fails.
 #[derive(Debug)]
-pub struct CpuStreamCreator {
+struct CpuStreamCreator {
     memory_properties: MemoryDeviceProperties,
     memory_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
@@ -101,7 +101,7 @@ pub struct CpuStreamCreator {
 
 impl CpuStreamCreator {
     /// A new stream.
-    pub fn create(&mut self) -> CpuStream {
+    fn create(&mut self) -> CpuStream {
         CpuStream::new(
             self.memory_properties.clone(),
             self.memory_config.clone(),

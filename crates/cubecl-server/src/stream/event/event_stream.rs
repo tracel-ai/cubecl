@@ -47,7 +47,7 @@ impl<B: EventStreamSyncer> EventStream<B> {
     }
 
     /// The cursor of `slot` this stream last waited on, if it ever did.
-    pub fn last_synced(&self, slot: usize) -> Option<u64> {
+    pub fn last_synced_slot(&self, slot: usize) -> Option<u64> {
         self.last_synced.get(&slot).copied()
     }
 

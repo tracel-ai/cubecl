@@ -26,5 +26,5 @@ pub use event::{EventStreamSyncer, MultiStream, ResolvedStreams};
 
 use creator::StreamCreator;
 use pool::StreamPool;
-use pool_tainter::{PoolPartsMut, PoolTainter};
+use pool_tainter::PoolTainter;
 use tainter_lender::TainterLender;

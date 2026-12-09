@@ -5,7 +5,7 @@ use crate::memory_management::relocation::{
     StreamsSubmitted,
 };
 use crate::server::ServerError;
-use crate::stream::{PoolPartsMut, PoolTainter, StreamPool};
+use crate::stream::{PoolTainter, StreamPool};
 use cubecl_environment::stream::StreamId;
 
 /// A scheduler's streams, relocating one stream's memory: every stream's queued tasks run and
@@ -45,9 +45,10 @@ where
     }
 
     fn cleanup_memory(&mut self) {
-        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
-        let stream = pool.get_or_insert(&self.stream_id);
-        stream.stream_mut().cleanup_memory(graph);
+        let (pool, graph, _) = self.tainter.parts_mut();
+        if let Some(stream) = pool.get_mut(&self.stream_id) {
+            stream.stream_mut().cleanup_memory(graph);
+        }
     }
 }
 
@@ -72,7 +73,7 @@ where
         // SAFETY: `flush_all` just ran every stream's queued tasks and flushed each stream with
         // the backend; nothing is issued while the scheduler stays borrowed below.
         let submitted = unsafe { StreamsSubmitted::new() };
-        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
+        let (pool, graph, _) = self.tainter.parts_mut();
         let stream = pool.get_or_insert(&self.stream_id);
         stream.stream_mut().move_apart(kept, &submitted, graph)
     }
@@ -149,12 +150,13 @@ where
         reason: RelocationReason,
         submitted: &StreamsSubmitted,
     ) {
-        let PoolPartsMut { pool, graph, .. } = tainter.parts_mut();
+        let (pool, graph, _) = tainter.parts_mut();
         match scope {
-            RelocationScope::Stream => pool
-                .get_or_insert(&stream_id)
-                .stream_mut()
-                .relocate(reason, submitted, graph),
+            RelocationScope::Stream => {
+                if let Some(stream) = pool.get_mut(&stream_id) {
+                    stream.stream_mut().relocate(reason, submitted, graph);
+                }
+            }
             RelocationScope::Device => pool
                 .streams_mut()
                 .for_each(|stream| stream.stream_mut().relocate(reason, submitted, graph)),
@@ -273,5 +275,33 @@ mod tests {
         let stream = scheduler.get_or_insert(&STREAM);
         assert!(stream.flushes >= 1);
         assert_eq!(stream.moved_counts, [1]);
+    }
+
+    #[test]
+    fn relocating_or_cleaning_an_uncreated_stream_creates_nothing() {
+        let mut scheduler = created(&[]);
+
+        scheduler
+            .relocating(STREAM)
+            .relocate_memory(RelocationScope::Stream, RelocationReason::Explicit);
+        scheduler.relocating(STREAM).cleanup_memory();
+
+        assert_eq!(scheduler.stream_ids().count(), 0);
+    }
+
+    #[test]
+    fn relocating_the_device_flushes_all_created_streams() {
+        let mut scheduler = created(&[STREAM, OTHER]);
+        scheduler.register(STREAM, 1, &[], &[]);
+        scheduler.register(OTHER, 2, &[], &[]);
+
+        scheduler
+            .relocating(STREAM)
+            .relocate_memory(RelocationScope::Device, RelocationReason::Explicit);
+
+        assert_eq!(scheduler.get_or_insert(&STREAM).enqueued, [1]);
+        assert_eq!(scheduler.get_or_insert(&OTHER).enqueued, [2]);
+        assert!(scheduler.get_or_insert(&STREAM).flushes >= 1);
+        assert!(scheduler.get_or_insert(&OTHER).flushes >= 1);
     }
 }

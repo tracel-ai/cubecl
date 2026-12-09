@@ -242,7 +242,8 @@ coarse by necessity.
   cube count on the host, including that two workflows interleaved on one stream do
   not contaminate each other, that a read reports the root cause two hops down,
   and that a rewrite makes a stale buffer readable again.
-- `crates/cubecl-server/tests/taint_property.rs` — a randomised model check
+- `crates/cubecl-server/src/stream/pool_tainter.rs` and
+  `crates/cubecl-server/src/stream/execute_scope/scope.rs` — a randomised model check
   that a read returns bytes if and only if their last writer succeeded, plus
   the scope's own properties: a mid-launch panic leaves the set claimed, a
   partial host write releases only the bytes it covers, a skip mints no

@@ -96,6 +96,7 @@ enum Opened {
 ///   the write set, a failure or a skip dooms the window.
 /// - The write set goes back to the server's pool however the scope ends, a panic in the body
 ///   aside.
+#[must_use = "an ExecuteScope must be run with `execute`, or its write set stays tainted"]
 pub struct ExecuteScope<'a, S: ScopedWriter> {
     server: &'a mut S,
     /// The stream this work is for, which is what a failure has to name.
@@ -195,12 +196,11 @@ impl<S: ScopedWriter> ExecuteScope<'_, S> {
                 written,
             };
         };
+        // Propagate first so `written` is claimed and any shared-memory node minted by
+        // `read_failure` is pruned even if `on_failure` or `doom_window` unwinds.
+        tainter.propagate(&found, kernel, written);
         server.on_failure(stream, &found.error);
         Self::doom_window(server, stream, &found.error);
-        server
-            .write_streams()
-            .lend_tainter()
-            .propagate(&found, kernel, written);
         Opened::Skipped(found.error)
     }
 
@@ -233,23 +233,29 @@ impl<S: ScopedWriter> ExecuteScope<'_, S> {
         )
     }
 
-    /// Hand a recording window on `stream` the write set of work that exited clean.
+    /// Hand a recording window on `stream` the write set of work that exited clean, when
+    /// `stream` owns that window.
     fn record_in_window(server: &mut S, stream: StreamId, written: &[BufferBinding]) {
-        if let Some(capture) = server.capturing_mut(stream) {
+        if let Some(capture) = server.capturing_mut(stream)
+            && capture.is_owned_by(stream)
+        {
             capture.record(written.iter().cloned());
         }
     }
 
     /// Doom a recording window on `stream`: work inside it failed with `error` or was skipped, so
-    /// the recording is missing an operation and must not seal.
+    /// the recording is missing an operation and must not seal. Another logical stream folded onto
+    /// the same pooled slot cannot doom the owner's window.
     fn doom_window(server: &mut S, stream: StreamId, error: &ServerError) {
-        if let Some(capture) = server.capturing_mut(stream) {
+        if let Some(capture) = server.capturing_mut(stream)
+            && capture.is_owned_by(stream)
+        {
             capture.fail(error.clone());
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-bytes"))]
 mod tests {
     use super::super::super::test_harness::{Harness, error, reason};
     use super::*;
@@ -272,6 +278,7 @@ mod tests {
 
     /// A body that panics never reaches the exit, and the write set is left carrying the
     /// failure the scope entered with.
+    #[cfg(feature = "std")]
     #[test]
     fn a_mid_launch_panic_leaves_the_write_set_tainted() {
         let mut harness = harness();
@@ -425,7 +432,7 @@ mod tests {
         let mut harness = harness();
         let binding = harness.alloc();
         harness.device.capture.prepare(StreamId::current()).unwrap();
-        harness.device.capture.begin().unwrap();
+        harness.device.capture.begin(StreamId::current()).unwrap();
 
         harness.write(binding, Err(error("failed mid-window")));
 
@@ -447,7 +454,7 @@ mod tests {
         let input = stale(&mut harness, "the writer that never wrote");
         let output = harness.alloc();
         harness.device.capture.prepare(StreamId::current()).unwrap();
-        harness.device.capture.begin().unwrap();
+        harness.device.capture.begin(StreamId::current()).unwrap();
 
         let outcome = ExecuteScope::launching(
             &mut harness.device,
@@ -476,7 +483,7 @@ mod tests {
         let recorded = harness.alloc();
         let failed = harness.alloc();
         harness.device.capture.prepare(StreamId::current()).unwrap();
-        harness.device.capture.begin().unwrap();
+        harness.device.capture.begin(StreamId::current()).unwrap();
 
         harness.write(recorded.clone(), Ok(()));
         harness.write(failed, Err(error("enqueued nothing")));
@@ -485,5 +492,60 @@ mod tests {
         let written = harness.device.capture.take_recorded();
         assert_eq!(written.len(), 1, "the window holds what clean scopes wrote");
         assert_eq!(written[0].claim_key(), recorded.claim_key());
+    }
+
+    /// A folded neighbour on the same pooled stream cannot doom or record into the owner's
+    /// capture window.
+    #[test]
+    fn a_folded_neighbour_cannot_doom_or_record_into_the_owners_window() {
+        const OWNER: StreamId = StreamId { value: 1 };
+        const NEIGHBOUR: StreamId = StreamId { value: 5 };
+        let mut harness = harness();
+        let binding = harness.alloc();
+        harness.device.capture.prepare(OWNER).unwrap();
+        harness.device.capture.begin(OWNER).unwrap();
+
+        let _ = ExecuteScope::over(&mut harness.device, NEIGHBOUR, vec![binding.clone()])
+            .execute(|_| Ok::<(), ServerError>(()));
+        let _ = ExecuteScope::over(&mut harness.device, NEIGHBOUR, vec![binding])
+            .execute(|_| Err::<(), ServerError>(error("neighbour failed")));
+
+        harness.device.capture.end(OWNER).unwrap();
+        assert!(harness.device.capture.take_failure().is_none());
+        assert!(harness.device.capture.take_recorded().is_empty());
+    }
+
+    #[test]
+    fn launching_with_clean_inputs_runs_its_body() {
+        let mut harness = harness();
+        let input = harness.alloc();
+        let output = harness.alloc();
+
+        let outcome = ExecuteScope::launching(
+            &mut harness.device,
+            KernelId::new::<()>(),
+            StreamId::current(),
+            [&input].into_iter(),
+            vec![output.clone()],
+        )
+        .execute(|_| Ok::<u32, ServerError>(42));
+
+        assert_eq!(outcome.into_result().unwrap(), 42);
+        harness
+            .read(&output)
+            .expect("the clean launch's output should read");
+    }
+
+    #[test]
+    fn scoped_outcome_maps_each_variant_to_a_result() {
+        assert_eq!(ScopedOutcome::Executed(7u32).into_result().unwrap(), 7);
+        assert!(matches!(
+            ScopedOutcome::<u32>::Skipped(error("root")).into_result(),
+            Err(ServerError::Skipped)
+        ));
+        let failed = ScopedOutcome::<u32>::Failed(error("boom"))
+            .into_result()
+            .unwrap_err();
+        assert!(reason(&failed).contains("boom"));
     }
 }
