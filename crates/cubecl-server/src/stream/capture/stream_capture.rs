@@ -248,9 +248,10 @@ impl StreamCapture {
     ///
     /// # Errors
     ///
-    /// When the stream is not planning: no capture is prepared, or its window is open. And when
+    /// When the stream is not planning: no capture is prepared, or its window is open. When
     /// the logical `caller` is not the one that prepared it: another logical stream folded onto
-    /// the same backend stream would cut the owner's run log short.
+    /// the same backend stream would cut the owner's run log short. And when no planning run is
+    /// under way: the plan the last one settled would be replaced by an empty run.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
         self.ensure_planned_by(caller)?;
         Ok(self.planner.finish_run())
@@ -272,6 +273,11 @@ impl StreamCapture {
         if !self.is_owned_by(caller) {
             return Err(ServerError::graph_state(
                 "a planning run ends only on the logical stream that prepared the capture",
+            ));
+        }
+        if !self.planner.is_running() {
+            return Err(ServerError::graph_state(
+                "a planning run ends only once it was started with `graph_start_run`",
             ));
         }
         Ok(())
@@ -699,6 +705,18 @@ mod tests {
             capture.take_retained_host().is_empty(),
             "an aborted window keeps nothing alive"
         );
+    }
+
+    /// A planning run ends once: ending it again would replace the plan it settled with an
+    /// empty run.
+    #[test]
+    fn a_planning_run_ends_once() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.prepare(OWNER).unwrap();
+        capture.end_run(OWNER).unwrap();
+
+        assert!(capture.end_run(OWNER).is_err());
+        assert!(capture.has_plan(), "the settled plan is kept");
     }
 
     /// A window that never sealed leaves nothing behind for the next one.
