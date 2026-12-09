@@ -3,8 +3,8 @@
 //! sliced and dropped as a server does.
 
 use super::{
-    ExecuteScope, PoolTainter, ScopedWriter, StreamCapture, StreamCreator, StreamPool, Tainter,
-    TainterLender,
+    ExecuteScope, PoolPartsMut, PoolTainter, ScopedWriter, StreamCapture, StreamCreator,
+    StreamPool, Tainter, TainterLender,
 };
 use crate::logging::ServerLogger;
 use crate::memory_management::{
@@ -95,7 +95,7 @@ impl ScopedWriter for Device {
         self
     }
 
-    fn capturing(&mut self, _stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, _stream: StreamId) -> Option<&mut StreamCapture> {
         Some(&mut self.capture)
     }
 }
@@ -215,7 +215,7 @@ impl Harness {
         let size = 32 * (1 + self.rng.below(64)) as u64;
         let handle = Handle::new(service(), id, size);
 
-        let (pool, graph, _) = self.device.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.device.tainter.parts_mut();
         let stream = pool.get_or_create(&id).unwrap();
         let reserved = match stream.memory.reserve(size, PageUpdate::Allow, graph) {
             Ok(reserved) => reserved,
@@ -245,14 +245,14 @@ impl Harness {
         start..end
     }
 
-    /// Clean up a random stream's memory up.
+    /// Clean up a random stream's memory.
     pub fn cleanup(&mut self) {
         let id = self.stream_id();
         let cleanup = match self.rng.chance(50) {
             true => Cleanup::Explicit,
             false => Cleanup::Periodic,
         };
-        let (pool, graph, _) = self.device.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.device.tainter.parts_mut();
         if let Some(stream) = pool.get_mut(&id) {
             stream.memory.cleanup(cleanup, graph);
         }
@@ -260,7 +260,7 @@ impl Harness {
 
     /// Clean up every stream's memory.
     pub fn sweep(&mut self) {
-        let (pool, graph, _) = self.device.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.device.tainter.parts_mut();
         for stream in pool.streams_mut() {
             stream.memory.cleanup(Cleanup::Explicit, graph);
         }

@@ -76,8 +76,8 @@ pub struct BindingsResource {
 /// Represents a WGPU backend for scheduling tasks on streams.
 #[derive(Debug)]
 pub struct WgpuTaskEnqueuer {
-    /// Factory for creating WGPU streams.
-    factory: WgpuStreamCreator,
+    /// Creates the backend's streams.
+    creator: WgpuStreamCreator,
 }
 
 /// Creates WGPU streams with the device's configuration. Never fails.
@@ -97,9 +97,9 @@ pub struct WgpuStreamCreator {
     use_vulkan_compiler: bool,
     /// The device's captures, which every stream this creates takes its capture state from.
     captures: DeviceCaptures,
-    /// Whether the device is poisoned, shared by every stream the factory creates.
+    /// Whether the device is poisoned, shared by every stream it creates.
     poison: PoisonWatch,
-    /// The queue's writes waiting on a submit, shared by every stream the factory creates where
+    /// The queue's writes waiting on a submit, shared by every stream it creates where
     /// buffers are mapped. Elsewhere each stream counts its own.
     pending_write_count: Option<Arc<AtomicUsize>>,
 }
@@ -158,7 +158,7 @@ impl WgpuTaskEnqueuer {
             .then(Arc::default);
 
         Self {
-            factory: WgpuStreamCreator {
+            creator: WgpuStreamCreator {
                 device,
                 queue,
                 memory_properties,
@@ -230,7 +230,7 @@ impl TaskEnqueuer for WgpuTaskEnqueuer {
     }
 
     fn create_stream(&mut self) -> Self::Stream {
-        self.factory.create()
+        self.creator.create()
     }
 
     fn requires_isolation(stream: &Self::Stream) -> bool {

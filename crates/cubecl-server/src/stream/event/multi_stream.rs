@@ -56,12 +56,12 @@ impl<B: EventStreamSyncer> MultiStream<B> {
 
     /// The server's logger.
     pub fn logger(&self) -> &Arc<ServerLogger> {
-        self.tainter.parts().1
+        self.tainter.parts().logger
     }
 
     /// One id per created stream, each of which folds back onto its stream.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.tainter.parts().0.stream_ids()
+        self.tainter.parts().pool.stream_ids()
     }
 
     /// The backend stream on `stream_id`'s slot, when it was created. Never creates one: on

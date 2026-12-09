@@ -235,7 +235,7 @@ impl<S: ScopedWriter> ExecuteScope<'_, S> {
 
     /// Hand a recording window on `stream` the write set of work that exited clean.
     fn record_in_window(server: &mut S, stream: StreamId, written: &[BufferBinding]) {
-        if let Some(capture) = server.capturing(stream) {
+        if let Some(capture) = server.capturing_mut(stream) {
             capture.record(written.iter().cloned());
         }
     }
@@ -243,7 +243,7 @@ impl<S: ScopedWriter> ExecuteScope<'_, S> {
     /// Doom a recording window on `stream`: work inside it failed with `error` or was skipped, so
     /// the recording is missing an operation and must not seal.
     fn doom_window(server: &mut S, stream: StreamId, error: &ServerError) {
-        if let Some(capture) = server.capturing(stream) {
+        if let Some(capture) = server.capturing_mut(stream) {
             capture.fail(error.clone());
         }
     }

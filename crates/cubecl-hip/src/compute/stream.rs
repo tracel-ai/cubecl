@@ -63,7 +63,7 @@ impl Tainter for Stream {
 }
 
 #[derive(new, Debug)]
-pub struct HipStreamSyncer {
+pub struct HipEventStreamSyncer {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
     is_integrated: bool,
@@ -72,7 +72,7 @@ pub struct HipStreamSyncer {
     captures: DeviceCaptures,
 }
 
-impl EventStreamSyncer for HipStreamSyncer {
+impl EventStreamSyncer for HipEventStreamSyncer {
     type Stream = Stream;
     type Event = Fence;
 
@@ -163,7 +163,7 @@ impl EventStreamSyncer for HipStreamSyncer {
         event.sync_host()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 

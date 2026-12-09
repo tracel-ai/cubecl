@@ -672,7 +672,7 @@ impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
 
 /// Backend for creating Metal streams
 #[derive(Debug)]
-pub struct MetalStreamSyncer {
+pub struct MetalEventStreamSyncer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
@@ -681,7 +681,7 @@ pub struct MetalStreamSyncer {
     captures: DeviceCaptures,
 }
 
-impl MetalStreamSyncer {
+impl MetalEventStreamSyncer {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         mem_props: MemoryDeviceProperties,
@@ -699,7 +699,7 @@ impl MetalStreamSyncer {
     }
 }
 
-impl EventStreamSyncer for MetalStreamSyncer {
+impl EventStreamSyncer for MetalEventStreamSyncer {
     type Stream = MetalStream;
     type Event = MetalEvent;
 
@@ -794,7 +794,7 @@ impl EventStreamSyncer for MetalStreamSyncer {
         event.sync_host()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 }

@@ -65,7 +65,7 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
             .get_mut(current)
             .expect("the current stream should be created by resolving it")
             .stream_mut();
-        let capture = B::capturing(stream);
+        let capture = B::capturing_mut(stream);
         if capture.is_recording() {
             return capture.retain_shared(pinned);
         }
@@ -144,7 +144,7 @@ mod tests {
             &mut SharedMemoryBindings::default(),
         );
 
-        assert_eq!(tainter.parts().0.streams().count(), 0);
+        assert_eq!(tainter.parts().pool.streams().count(), 0);
     }
 
     /// A release stream that cannot wait on the work releases the memory only once the device

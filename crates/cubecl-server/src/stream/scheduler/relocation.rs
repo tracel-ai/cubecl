@@ -5,7 +5,7 @@ use crate::memory_management::relocation::{
     StreamsSubmitted,
 };
 use crate::server::ServerError;
-use crate::stream::{PoolTainter, StreamPool};
+use crate::stream::{PoolPartsMut, PoolTainter, StreamPool};
 use cubecl_environment::stream::StreamId;
 
 /// A scheduler's streams, relocating one stream's memory: every stream's queued tasks run and
@@ -29,7 +29,7 @@ where
     B::Stream: StreamRelocator,
 {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
-        Self::need_of(self.tainter.parts().0, self.stream_id, scope)
+        Self::need_of(self.tainter.parts().pool, self.stream_id, scope)
     }
 
     fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
@@ -45,7 +45,7 @@ where
     }
 
     fn cleanup_memory(&mut self) {
-        let (pool, graph, _) = self.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
         let stream = pool.get_or_insert(&self.stream_id);
         stream.stream_mut().cleanup_memory(graph);
     }
@@ -72,7 +72,7 @@ where
         // SAFETY: `flush_all` just ran every stream's queued tasks and flushed each stream with
         // the backend; nothing is issued while the scheduler stays borrowed below.
         let submitted = unsafe { StreamsSubmitted::new() };
-        let (pool, graph, _) = self.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
         let stream = pool.get_or_insert(&self.stream_id);
         stream.stream_mut().move_apart(kept, &submitted, graph)
     }
@@ -149,7 +149,7 @@ where
         reason: RelocationReason,
         submitted: &StreamsSubmitted,
     ) {
-        let (pool, graph, _) = tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = tainter.parts_mut();
         match scope {
             RelocationScope::Stream => pool
                 .get_or_insert(&stream_id)

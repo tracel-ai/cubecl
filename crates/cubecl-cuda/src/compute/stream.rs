@@ -58,7 +58,7 @@ impl Tainter for Stream {
 }
 
 #[derive(new, Debug)]
-pub struct CudaStreamSyncer {
+pub struct CudaEventStreamSyncer {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
@@ -130,7 +130,7 @@ pub(crate) fn create_cuda_stream(
     }
 }
 
-impl EventStreamSyncer for CudaStreamSyncer {
+impl EventStreamSyncer for CudaEventStreamSyncer {
     type Stream = Stream;
     type Event = Fence;
 
@@ -189,7 +189,7 @@ impl EventStreamSyncer for CudaStreamSyncer {
         event.sync_host()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 

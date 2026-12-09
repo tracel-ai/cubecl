@@ -2,7 +2,7 @@ use super::{ScheduledStreamCreator, Scheduler, SchedulerRelocation, TaskEnqueuer
 use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, ManagedMemoryBinding};
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{PoolTainter, StreamPool, TainterLender};
+use crate::stream::{PoolPartsMut, PoolTainter, StreamPool, TainterLender};
 use alloc::sync::Arc;
 use cubecl_environment::stream::StreamId;
 
@@ -72,22 +72,22 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
 
     /// The server's logger.
     pub fn logger(&self) -> &Arc<ServerLogger> {
-        self.tainter.parts().1
+        self.tainter.parts().logger
     }
 
     /// The backend stream on `stream_id`'s slot, created if it does not exist yet.
     pub fn get_or_insert(&mut self, stream_id: &StreamId) -> &mut B::Stream {
-        self.get_or_create_and_failures(stream_id).0
+        self.get_or_insert_and_failures(stream_id).0
     }
 
     /// The backend stream on `stream_id`'s slot, created if it does not exist yet, and the
     /// device's failure graph together, for the paths that hand the graph to the stream's
     /// memory: every reserve, bind and cleanup, where slices shed the failures they carry.
-    pub fn get_or_create_and_failures(
+    pub fn get_or_insert_and_failures(
         &mut self,
         stream_id: &StreamId,
     ) -> (&mut B::Stream, &mut ErrorGraph) {
-        let (pool, graph, _) = self.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
         let stream = pool.get_or_insert(stream_id);
         (stream.stream_mut(), graph)
     }
@@ -96,14 +96,14 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
     pub fn streams(&self) -> impl Iterator<Item = &B::Stream> {
         self.tainter
             .parts()
-            .0
+            .pool
             .streams()
             .map(|stream| stream.stream())
     }
 
     /// One id per created stream, each of which folds back onto its stream.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.tainter.parts().0.stream_ids()
+        self.tainter.parts().pool.stream_ids()
     }
 
     /// The streams, as relocating `stream_id`'s memory needs them.

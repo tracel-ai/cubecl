@@ -30,9 +30,9 @@ impl<'a, D: Driver> StreamRelocationCopier<'a, D> {
     ) -> Self {
         // Rare enough to gather the signals as it goes: it waits on the whole
         // device anyway.
-        let signals = streams.all_mut().map(|stream| stream.signal()).collect();
+        let signals = streams.all().map(|stream| stream.signal()).collect();
         let queue = streams
-            .get_mut(&queue)
+            .get(&queue)
             .expect("the relocating stream should be created")
             .signal();
         Self {

@@ -1,6 +1,6 @@
 use super::{EventStreamCreator, EventStreamSyncer, GarbageCollector};
 use crate::memory_management::{ErrorGraph, SharedMemoryBindings};
-use crate::stream::PoolTainter;
+use crate::stream::{PoolPartsMut, PoolTainter};
 use cubecl_environment::stream::StreamId;
 
 /// A [`MultiStream`](super::MultiStream)'s streams, with the current one ordered after the work
@@ -35,7 +35,7 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     pub fn current(&self) -> &B::Stream {
         self.tainter
             .parts()
-            .0
+            .pool
             .get(&self.current)
             .expect("the current stream should be created by resolving it")
             .stream()
@@ -56,6 +56,11 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     }
 
     /// The stream on `stream_id`'s slot, when it was created.
+    pub fn get(&self, stream_id: &StreamId) -> Option<&B::Stream> {
+        Some(self.tainter.parts().pool.get(stream_id)?.stream())
+    }
+
+    /// The stream on `stream_id`'s slot, mutably, when it was created.
     pub fn get_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
         Some(self.get_and_failures(stream_id)?.0)
     }
@@ -66,16 +71,25 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
         &mut self,
         stream_id: &StreamId,
     ) -> Option<(&mut B::Stream, &mut ErrorGraph)> {
-        let (pool, graph, _) = self.tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = self.tainter.parts_mut();
         Some((pool.get_mut(stream_id)?.stream_mut(), graph))
     }
 
     /// One id per created stream, each of which folds back onto its stream.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.tainter.parts().0.stream_ids()
+        self.tainter.parts().pool.stream_ids()
     }
 
     /// Every created stream; never creates one.
+    pub fn all(&self) -> impl Iterator<Item = &B::Stream> {
+        self.tainter
+            .parts()
+            .pool
+            .streams()
+            .map(|stream| stream.stream())
+    }
+
+    /// Every created stream, mutably; never creates one.
     pub fn all_mut(&mut self) -> impl Iterator<Item = &mut B::Stream> {
         self.tainter
             .pool_mut()

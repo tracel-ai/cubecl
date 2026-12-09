@@ -91,7 +91,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
         Ok(())
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 

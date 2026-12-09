@@ -169,7 +169,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// without the guard.
     pub fn flush_drops(&mut self) {
         let stream = self.streams.current_mut();
-        if stream.capturing_mut().is_recording() {
+        if stream.capturing().is_recording() {
             return;
         }
         let signal = stream.signal();
@@ -426,7 +426,7 @@ impl<'a, D: Driver> Command<'a, D> {
         };
         // A stream recording a graph stages from what the pool holds, and
         // falls back to the heap rather than allocate.
-        let update = stream.capturing_mut().page_update();
+        let update = stream.capturing().page_update();
         let handle = stream
             .host_memory()
             .reserve(size as u64, update, failures)
@@ -629,7 +629,7 @@ impl<'a, D: Driver> Command<'a, D> {
         // rather than freeing them under the copy.
         unsafe { D::copy_to_device(resource, layout, &data, current)? };
 
-        if current.capturing_mut().is_recording() {
+        if current.capturing().is_recording() {
             // A copy recorded into a graph is not executed now but re-read on
             // every replay: the node keeps the raw host pointer, so the bytes
             // ride the window onto the graph rather than the drop queue —
@@ -695,8 +695,8 @@ impl<'a, D: Driver> Command<'a, D> {
     /// which also fails the recording; whatever the storage or the copy refuses.
     pub fn info_resource(&mut self, words: Vec<u64>) -> Result<DeviceResource<D>, IoError> {
         let stream = self.streams.current_mut();
-        let mode = stream.capturing_mut().cache_mode();
-        let update = stream.capturing_mut().page_update();
+        let mode = stream.capturing().cache_mode();
+        let update = stream.capturing().page_update();
         let staged = match stream.info_memory_mut().stage(&words, mode, update) {
             Ok(staged) => staged,
             Err(err @ IoError::PageUpdateForbidden { .. }) => {
@@ -749,7 +749,7 @@ impl<'a, D: Driver> Command<'a, D> {
         // may be running, releases it rather than leave it pinned while the
         // stream idles.
         let stream = self.streams.current_mut();
-        if !stream.capturing_mut().is_recording() && stream.drop_queue().holds_peers() {
+        if !stream.capturing().is_recording() && stream.drop_queue().holds_peers() {
             let signal = stream.signal();
             stream.drop_queue().drain(|| D::Stream::fence(signal));
         }
@@ -765,7 +765,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// graph, the graph holds them instead, for as long as it can be replayed.
     pub fn hold_peers(&mut self, peers: impl IntoIterator<Item = PeerBinding>) {
         let stream = self.streams.current_mut();
-        let recording = stream.capturing_mut().is_recording();
+        let recording = stream.capturing().is_recording();
         for peer in peers {
             match recording {
                 true => stream.capturing_mut().retain_peer(peer.into_binding()),
@@ -795,7 +795,7 @@ impl<'a, D: Driver> Command<'a, D> {
 
         // A fenced flush during capture would abort it; defer until the capture
         // ends, when the deferred staging buffers are reclaimed.
-        if !stream.capturing_mut().is_recording() && stream.drop_queue().should_flush() {
+        if !stream.capturing().is_recording() && stream.drop_queue().should_flush() {
             let signal = stream.signal();
             stream.drop_queue().flush(|| D::Stream::fence(signal));
         }
@@ -813,8 +813,8 @@ impl<D: Driver> DeviceRelocator for Command<'_, D> {
             RelocationScope::Stream => self.stream_need(),
             RelocationScope::Device => RelocationNeed::of_device(
                 self.streams
-                    .all_mut()
-                    .map(|stream| stream.device_memory_mut().relocation_need()),
+                    .all()
+                    .map(|stream| stream.device_memory().relocation_need()),
             ),
         }
     }
@@ -891,8 +891,8 @@ impl<D: Driver> Command<'_, D> {
         let need = self.streams.current().device_memory().relocation_need();
         need.resolve(|| {
             self.streams
-                .all_mut()
-                .map(|stream| stream.device_memory_mut().bytes_allocated())
+                .all()
+                .map(|stream| stream.device_memory().bytes_allocated())
                 .sum()
         })
     }
@@ -901,7 +901,7 @@ impl<D: Driver> Command<'_, D> {
     /// queued on that stream.
     fn relocate_stream(&mut self, stream_id: StreamId, reason: RelocationReason) {
         // A stream never created holds nothing to move.
-        if self.streams.get_mut(&stream_id).is_none() {
+        if self.streams.get(&stream_id).is_none() {
             return;
         }
         let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, stream_id, self.ctx);

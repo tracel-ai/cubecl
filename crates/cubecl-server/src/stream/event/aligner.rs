@@ -2,7 +2,7 @@ use super::{EventStreamCreator, EventStreamSyncer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::SharedMemoryBindings;
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{PoolTainter, StreamPool};
+use crate::stream::{PoolPartsMut, PoolTainter, StreamPool};
 use alloc::collections::BTreeSet;
 use cubecl_environment::stream::StreamId;
 use std::{format, vec::Vec};
@@ -99,7 +99,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
     ) -> Result<SharedBindingAnalysis, ServerError> {
         self.shared.clear();
         let mut analysis = SharedBindingAnalysis::default();
-        let (pool, _, logger) = tainter.parts_mut();
+        let PoolPartsMut { pool, logger, .. } = tainter.parts_mut();
         let current = pool.slot_of(&stream_id);
         for handle in handles {
             self.note_foreign(pool, current, handle, &mut analysis.pinned)?;
@@ -143,7 +143,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
         if analysis.origins.is_empty() {
             return Ok(analysis.pinned);
         }
-        let (pool, _, logger) = tainter.parts_mut();
+        let PoolPartsMut { pool, logger, .. } = tainter.parts_mut();
         self.events.clear();
         for &origin in &analysis.origins {
             let stream = pool
@@ -223,7 +223,7 @@ mod tests {
             .update_shared_bindings(&mut tainter, STREAM, bindings.iter())
             .unwrap();
 
-        let slot = tainter.parts().0.slot_of(&OTHER);
+        let slot = tainter.parts().pool.slot_of(&OTHER);
         assert_eq!(analysis.origins, BTreeSet::from([slot]));
         assert!(
             !analysis.pinned.is_empty(),
@@ -272,12 +272,15 @@ mod tests {
             .align(&mut tainter, STREAM, [binding_on(OTHER)].iter())
             .unwrap();
 
-        let slot = tainter.parts().0.slot_of(&OTHER);
-        let stream = tainter.parts().0.get(&STREAM).unwrap();
+        let slot = tainter.parts().pool.slot_of(&OTHER);
+        let stream = tainter.parts().pool.get(&STREAM).unwrap();
         assert_eq!(stream.last_synced(slot), Some(1));
         assert_eq!(cursor, 1);
-        let other = tainter.parts().0.get(&OTHER).unwrap();
-        assert_eq!(other.last_synced(tainter.parts().0.slot_of(&STREAM)), None);
+        let other = tainter.parts().pool.get(&OTHER).unwrap();
+        assert_eq!(
+            other.last_synced(tainter.parts().pool.slot_of(&STREAM)),
+            None
+        );
     }
 
     #[test_log::test]

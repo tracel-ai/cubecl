@@ -138,7 +138,7 @@ impl ScopedWriter for CpuServer {
         self.scheduler.get_or_insert(&stream).profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.scheduler.get_or_insert(&stream).capturing_for(stream)
     }
 }
@@ -710,7 +710,7 @@ impl CpuServer {
         if update == PageUpdate::Allow {
             self.scheduler.relocating(stream_id).relocate_when_wanted();
         }
-        let (stream, failures) = self.scheduler.get_or_create_and_failures(&stream_id);
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         match stream.reserve_as(size, update, kind, failures) {
             Ok(handle) => Ok(handle),
             Err(err @ IoError::PageUpdateForbidden { .. }) => {
@@ -742,7 +742,7 @@ impl CpuServer {
     ) -> Result<ManagedMemoryHandle, IoError> {
         log::warn!("CPU allocation of {size} B failed ({err}); reclaiming and retrying");
         self.make_room(stream_id, &err, kind);
-        let (stream, failures) = self.scheduler.get_or_create_and_failures(&stream_id);
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         stream.reserve_as(size, PageUpdate::Allow, kind, failures)
     }
 
@@ -826,7 +826,7 @@ impl CpuServer {
         err: IoError,
     ) -> ServerError {
         let err = ServerError::from(err);
-        let (_, failures) = self.scheduler.get_or_create_and_failures(&stream_id);
+        let (_, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         failures.fail_unallocated(&memory.to_binding(), err.clone());
         err
     }
@@ -1107,7 +1107,7 @@ impl Server for CpuServer {
             Err(err) => return Err(self.fail_initialize_memory(stream_id, &memory, err)),
         };
         let binding = memory.to_binding();
-        let (stream, failures) = self.scheduler.get_or_create_and_failures(&stream_id);
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         stream.bind(reserved, memory, failures);
         stream
             .capturing()

@@ -40,7 +40,7 @@ pub trait ScopedWriter: Sized {
     /// work was issued on, which the server cannot work out for itself: it runs on its own
     /// thread.
     #[allow(unused_variables)]
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         None
     }
 

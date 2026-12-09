@@ -2,7 +2,7 @@ use super::{ScheduledStreamCreator, SchedulerStrategy, TaskEnqueuer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::{ErrorGraph, ManagedMemoryId};
 use crate::server::BufferBinding;
-use crate::stream::{PoolTainter, StreamPool};
+use crate::stream::{PoolPartsMut, PoolTainter, StreamPool};
 use alloc::{format, vec::Vec};
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
@@ -88,7 +88,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         self.align(tainter, stream_id, args_streams);
         for binding in written {
-            self.record_write(tainter.parts().0, stream_id, binding);
+            self.record_write(tainter.parts().pool, stream_id, binding);
         }
         let queued = tainter.pool_mut().get_or_insert(&stream_id).push(task);
         if queued >= self.max_task_count {
@@ -112,7 +112,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         self.slots.clear();
         for id in stream_ids {
-            let slot = tainter.parts().0.slot_of(id);
+            let slot = tainter.parts().pool.slot_of(id);
             push_once(&mut self.slots, slot);
         }
         self.execute_slots(tainter);
@@ -122,7 +122,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     /// about to touch memory any stream may use waits on first.
     pub fn flush_all(&mut self, tainter: &mut PoolTainter<ScheduledStreamCreator<B>>) {
         self.slots.clear();
-        let pool = tainter.parts().0;
+        let pool = tainter.parts().pool;
         let slots = pool.stream_ids().map(|id| pool.slot_of(&id));
         self.slots.extend(slots);
         self.execute_slots(tainter);
@@ -141,7 +141,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         stream_id: StreamId,
         args_streams: &[StreamId],
     ) {
-        let (pool, _, logger) = tainter.parts_mut();
+        let PoolPartsMut { pool, logger, .. } = tainter.parts_mut();
         let current = pool.slot_of(&stream_id);
         self.slots.clear();
         let foreign = args_streams
@@ -203,7 +203,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         let slots = &self.slots;
         self.foreign_writes
             .retain(|_, write| !slots.contains(&write.writer_slot));
-        let (pool, graph, _) = tainter.parts_mut();
+        let PoolPartsMut { pool, graph, .. } = tainter.parts_mut();
         self.schedules.clear();
         let mut isolation = false;
         for &slot in &self.slots {

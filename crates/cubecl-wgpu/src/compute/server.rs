@@ -113,7 +113,7 @@ impl<C: WgpuCompiler> ScopedWriter for WgpuServer<C> {
         self.scheduler.get_or_insert(&stream).profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         Some(&mut self.scheduler.get_or_insert(&stream).capturing)
     }
 }
@@ -254,7 +254,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     ) -> Result<(), ServerError> {
         let mut relocating = self.scheduler.relocating(stream_id);
         relocating.relocate_when_wanted();
-        let (stream, failures) = self.scheduler.get_or_create_and_failures(&stream_id);
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         let update = stream.capturing.page_update();
         let reserved = match stream.memory.reserve(size, update, failures) {
             Ok(reserved) => reserved,

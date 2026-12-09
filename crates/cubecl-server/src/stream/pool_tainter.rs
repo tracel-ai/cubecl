@@ -20,6 +20,26 @@ use alloc::vec::Vec;
 /// than a launch inside a host write's settlement.
 const WRITE_SET_COUNT_MAX: usize = 4;
 
+/// A [`PoolTainter`]'s streams and logger, borrowed together.
+pub struct PoolParts<'a, F: StreamCreator<Stream: Tainter>> {
+    /// The streams.
+    pub pool: &'a StreamPool<F>,
+    /// The server's logger.
+    pub logger: &'a Arc<ServerLogger>,
+}
+
+/// A [`PoolTainter`]'s streams and failure graph, borrowed mutably together with its logger, for
+/// the paths that hand the graph to a stream's memory: every reserve, bind and cleanup, where
+/// slices shed their failures.
+pub struct PoolPartsMut<'a, F: StreamCreator<Stream: Tainter>> {
+    /// The streams.
+    pub pool: &'a mut StreamPool<F>,
+    /// The device's failures.
+    pub graph: &'a mut ErrorGraph,
+    /// The server's logger.
+    pub logger: &'a ServerLogger,
+}
+
 /// What a launch's read-set check found: the failure claiming an input, the input it claims,
 /// and the error, which the skip reports to its caller.
 pub struct ReadFailure {
@@ -67,8 +87,11 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     }
 
     /// The streams and the server's logger.
-    pub fn parts(&self) -> (&StreamPool<F>, &Arc<ServerLogger>) {
-        (&self.pool, &self.logger)
+    pub fn parts(&self) -> PoolParts<'_, F> {
+        PoolParts {
+            pool: &self.pool,
+            logger: &self.logger,
+        }
     }
 
     /// The streams, mutably.
@@ -79,8 +102,12 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// The streams, the failure graph and the logger, split-borrowed for the paths that hand the
     /// graph to a stream's memory: every reserve, bind and cleanup, where slices shed their
     /// failures.
-    pub fn parts_mut(&mut self) -> (&mut StreamPool<F>, &mut ErrorGraph, &ServerLogger) {
-        (&mut self.pool, &mut self.graph, &self.logger)
+    pub fn parts_mut(&mut self) -> PoolPartsMut<'_, F> {
+        PoolPartsMut {
+            pool: &mut self.pool,
+            graph: &mut self.graph,
+            logger: &self.logger,
+        }
     }
 
     /// What the failure ids carried by the device's allocations mean.
@@ -311,6 +338,9 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
         let shared = written
             .iter()
             .filter(|binding| binding.write_failures().is_some());
+        if shared.clone().next().is_none() {
+            return;
+        }
         self.written(shared.clone());
         self.taint(error.clone(), shared);
     }
@@ -527,7 +557,7 @@ mod tests {
         tainter.written([&foreign].into_iter());
 
         assert!(harness.graph().is_empty());
-        assert_eq!(harness.device.tainter.parts().0.streams().count(), 0);
+        assert_eq!(harness.device.tainter.parts().pool.streams().count(), 0);
     }
 
     /// The pool keeps a bounded number of write sets: work handed a vector of its own, as a

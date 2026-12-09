@@ -86,8 +86,8 @@ pub struct BindingsResource {
 /// Represents a cpu backend for scheduling tasks on streams.
 #[derive(Debug)]
 pub struct CpuTaskEnqueuer {
-    /// Factory for creating cpu streams.
-    factory: CpuStreamCreator,
+    /// Creates the backend's streams.
+    creator: CpuStreamCreator,
 }
 
 /// Creates CPU streams with the device's configuration. Never fails.
@@ -120,7 +120,7 @@ impl CpuTaskEnqueuer {
         captures: DeviceCaptures,
     ) -> Self {
         Self {
-            factory: CpuStreamCreator {
+            creator: CpuStreamCreator {
                 memory_properties,
                 memory_config,
                 logger,
@@ -143,7 +143,7 @@ impl TaskEnqueuer for CpuTaskEnqueuer {
     }
 
     fn create_stream(&mut self) -> Self::Stream {
-        self.factory.create()
+        self.creator.create()
     }
 
     fn requires_isolation(stream: &Self::Stream) -> bool {

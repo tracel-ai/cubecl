@@ -9,7 +9,7 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::modules::HipCompiledKernel;
 use crate::compute::{Captures, Window};
-use crate::compute::{Command, context::HipContext, driver::Hip, stream::HipStreamSyncer};
+use crate::compute::{Command, context::HipContext, driver::Hip, stream::HipEventStreamSyncer};
 use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
@@ -55,7 +55,7 @@ pub struct HipServer {
     /// enabled once per pair, the first time a kernel binds that device's
     /// memory.
     peers: HashSet<DeviceId>,
-    streams: MultiStream<HipStreamSyncer>,
+    streams: MultiStream<HipEventStreamSyncer>,
     utilities: Arc<ServerUtilities>,
     collectives: Collectives<Hip, crate::compute::events::Hip>,
     /// The graphs this server has captured — see [`Captures`].
@@ -666,7 +666,7 @@ impl CollectiveServer for HipServer {
         &mut self.ctx.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<HipStreamSyncer> {
+    fn streams(&mut self) -> &mut MultiStream<HipEventStreamSyncer> {
         &mut self.streams
     }
 
@@ -692,7 +692,7 @@ impl CollectiveServer for HipServer {
 }
 
 impl ScopedWriter for HipServer {
-    type Streams = MultiStream<HipStreamSyncer>;
+    type Streams = MultiStream<HipEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -702,7 +702,7 @@ impl ScopedWriter for HipServer {
         self.profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
             .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
@@ -730,7 +730,7 @@ impl HipServer {
             peers: HashSet::new(),
             streams: MultiStream::new(
                 utilities.logger.clone(),
-                HipStreamSyncer::new(
+                HipEventStreamSyncer::new(
                     mem_props,
                     mem_config,
                     is_integrated,

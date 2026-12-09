@@ -346,7 +346,7 @@ impl ScopedWriter for FakeServer {
         &mut self.streams
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
             .get_mut(&stream)
             .map(DeviceStream::capturing_mut)
@@ -814,7 +814,7 @@ fn a_timing_left_untaken_fails_the_next_one() {
 /// Opens a recording window on `stream`, as `begin_capture` does once the work is planned.
 fn recording(server: &mut FakeServer, stream: StreamId) {
     let capture = server
-        .capturing(stream)
+        .capturing_mut(stream)
         .expect("the stream should exist before recording");
     capture.prepare(stream).unwrap();
     capture.begin().unwrap();
@@ -844,7 +844,7 @@ fn a_collective_recorded_in_a_graph_is_in_its_write_set() {
         )
         .unwrap();
 
-    let capture = server.capturing(STREAM).unwrap();
+    let capture = server.capturing_mut(STREAM).unwrap();
     capture.end(STREAM).unwrap();
     let written: Vec<_> = capture
         .take_recorded()
@@ -875,7 +875,7 @@ fn a_collective_refused_in_a_graph_dooms_it() {
         )
         .unwrap_err();
 
-    let capture = server.capturing(STREAM).unwrap();
+    let capture = server.capturing_mut(STREAM).unwrap();
     capture.end(STREAM).unwrap();
     assert!(capture.take_failure().is_some());
 }
@@ -900,7 +900,7 @@ fn a_recv_recorded_in_a_graph_is_in_its_write_set() {
                 destination
                     .recv(received.clone(), STREAM, src, outcome)
                     .unwrap();
-                let capture = destination.capturing(STREAM).unwrap();
+                let capture = destination.capturing_mut(STREAM).unwrap();
                 capture.end(STREAM).unwrap();
                 let written: Vec<_> = capture
                     .take_recorded()
@@ -933,7 +933,7 @@ fn a_recv_refused_in_a_graph_dooms_it() {
         .recv(received, STREAM, src, outcome)
         .unwrap_err();
 
-    let capture = destination.capturing(STREAM).unwrap();
+    let capture = destination.capturing_mut(STREAM).unwrap();
     capture.end(STREAM).unwrap();
     assert!(capture.take_failure().is_some());
 }

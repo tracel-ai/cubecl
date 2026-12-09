@@ -47,5 +47,5 @@ pub trait EventStreamSyncer: 'static {
     fn sync_host(event: Self::Event) -> Result<(), ServerError>;
 
     /// Where `stream` is in the graph-capture lifecycle, and the memory its recording holds.
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture;
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture;
 }
