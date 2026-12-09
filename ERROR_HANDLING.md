@@ -36,8 +36,8 @@ a host copy — reads normally from then on, because it has a writer again.
 |---|---|
 | [`Taint`](crates/cubecl-server/src/memory_management/taint.rs) | which byte ranges of one allocation are flagged, and by which failure |
 | [`ErrorGraph`](crates/cubecl-server/src/memory_management/error_graph.rs) | the errors themselves, refcounted by the allocations carrying them, plus the skip records that make a report a path |
-| [`Failures`](crates/cubecl-server/src/stream/failures.rs) | one store per device: the graph, and a pooled vector the scopes stage write sets in |
-| [`ExecuteScope`](crates/cubecl-server/src/stream/execute_scope.rs) | the only way a backend touches any of it |
+| [`PoolTainter`](crates/cubecl-server/src/stream/pool_tainter.rs) | one per device, inside its multi-stream: the streams, the graph, and the pooled vectors the scopes stage write sets in |
+| [`ExecuteScope`](crates/cubecl-server/src/stream/execute_scope/scope.rs) | the only way a backend touches any of it |
 
 `Taint` holds ranges rather than a whole-allocation bit because the grain
 matters: a host write covering one row of a tensor must not clear the flag on
@@ -116,7 +116,7 @@ scope inside it wrote, recorded in one place so the two cannot disagree. A
 failed or skipped exit dooms the window: the recording is missing an
 operation, `end_capture` refuses to seal it, and the buffers the recorded
 launches were given are claimed instead. A backend exposes its capture state
-through one `WriteScoped::capturing` accessor and gets all of this without
+through one `ScopedWriter::capturing_mut` accessor and gets all of this without
 wiring any of it; a server that captures nothing returns `None` and the
 reports are no-ops.
 

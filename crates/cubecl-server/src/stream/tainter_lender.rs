@@ -1,7 +1,7 @@
 use super::{PoolTainter, StreamCreator, Tainter};
 
 /// A multi-stream that lends the write scope its [`PoolTainter`]. Implemented by the crate's
-/// two multi-streams only: it cannot be named outside the crate.
+/// two multi-streams and its test harness only: it cannot be named outside the crate.
 pub trait TainterLender {
     /// The creator of the multi-stream's streams.
     type Creator: StreamCreator<Stream: Tainter>;

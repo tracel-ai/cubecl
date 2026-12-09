@@ -19,12 +19,12 @@
 //!
 //! # Streams
 //!
-//! A device's streams are a [`stream::MultiStream`], ordered through the
+//! A device's streams are a `stream::MultiStream`, ordered through the
 //! backend's events, or a [`stream::SchedulerMultiStream`], whose tasks a
 //! scheduler queues and runs in order. Either holds the failures the streams'
 //! memory carries, and every unit of device work runs inside a
 //! [`stream::ExecuteScope`]. A task on a `MultiStream` runs on the streams it
-//! resolves, a [`stream::ResolvedStreams`], and a `SchedulerMultiStream`
+//! resolves, a `stream::ResolvedStreams`, and a `SchedulerMultiStream`
 //! moves a stream's memory through a [`stream::SchedulerRelocation`]. Each
 //! pooled stream's graph capture is a [`stream::StreamCapture`].
 //!

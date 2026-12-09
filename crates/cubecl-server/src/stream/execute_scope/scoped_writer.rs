@@ -18,7 +18,7 @@ use cubecl_runtime::execution::LaunchPurpose;
 ///   onto, or `None` for a server that records no captures.
 pub trait ScopedWriter: Sized {
     /// The multi-stream the server keeps: a
-    /// [`MultiStream`](crate::stream::MultiStream) or a
+    /// `MultiStream` or a
     /// [`SchedulerMultiStream`](crate::stream::SchedulerMultiStream).
     type Streams: TainterLender;
 

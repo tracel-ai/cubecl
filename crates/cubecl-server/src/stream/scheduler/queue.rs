@@ -194,8 +194,8 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         );
     }
 
-    /// Run the queued tasks of every slot in `slots`, by the strategy, unless one of their
-    /// streams requires isolation.
+    /// Run the queued tasks of every slot in `slots`: by the strategy, or each on its own
+    /// stream in sequence while one of those streams requires isolation.
     fn execute_slots(&mut self, tainter: &mut PoolTainter<ScheduledStreamCreator<B>>) {
         if self.slots.is_empty() {
             return;

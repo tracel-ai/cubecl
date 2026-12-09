@@ -1,6 +1,6 @@
 //! The device's failures and the streams whose memory carries them.
 //!
-//! Both multi-streams, the event-ordered [`MultiStream`](super::MultiStream) and the
+//! Both multi-streams, the event-ordered `MultiStream` and the
 //! [`SchedulerMultiStream`](super::SchedulerMultiStream), hold one of these and delegate every
 //! taint rule to it, so the two cannot drift apart. Whether a buffer can be trusted lives on its
 //! allocation, so every operation here is the same two steps: resolve each binding to the stream
