@@ -772,8 +772,27 @@ pub struct FactorReader {
 impl FactorReader {
     /// `value`, the line at `pos` of the values' matrix, under the scale covering it.
     pub fn apply<E: Numeric, V: Size>(&self, value: Vector<E, V>, pos: Coords2d) -> Vector<E, V> {
+        self.apply_scale::<E, V>(value, self.scale_at_pos(pos))
+    }
+
+    /// The scale covering the line at `pos` of the values' matrix (innermost scale times `coarse`),
+    /// or `1.0` when unscaled.
+    pub fn scale_at_pos(&self, pos: Coords2d) -> f32 {
         if comptime!(self.scaled) {
-            self.scaled_at_pos::<E, V>(value, pos)
+            self.scaled_factor_at_pos(pos)
+        } else {
+            1.0f32.runtime()
+        }
+    }
+
+    /// `value` multiplied by a preloaded `scale` from [`scale_at_pos`](Self::scale_at_pos).
+    pub fn apply_scale<E: Numeric, V: Size>(
+        &self,
+        value: Vector<E, V>,
+        scale: f32,
+    ) -> Vector<E, V> {
+        if comptime!(self.scaled) {
+            self.scale_value::<E, V>(value, scale)
         } else {
             value
         }
@@ -795,12 +814,8 @@ impl FactorReader {
 
 #[cube]
 impl FactorReader {
-    /// [`apply`](Self::apply) of a scaled factor.
-    fn scaled_at_pos<E: Numeric, V: Size>(
-        &self,
-        value: Vector<E, V>,
-        pos: Coords2d,
-    ) -> Vector<E, V> {
+    /// [`scale_at_pos`](Self::scale_at_pos) of a scaled factor.
+    fn scaled_factor_at_pos(&self, pos: Coords2d) -> f32 {
         let (row, col) = pos;
         let coords = TileMatrix::value_coords(
             row,
@@ -810,7 +825,25 @@ impl FactorReader {
             comptime!(self.dimensions),
             comptime!(self.vector_size),
         );
-        self.apply_at::<E, V>(value, &coords)
+        self.scale_at(&coords)
+    }
+
+    /// The scale covering the line at `coords` (innermost scale times `coarse`).
+    fn scale_at(&self, coords: &Coords<u32>) -> f32 {
+        let scale = self.inner.at_coords(
+            coords,
+            comptime!(self.values.clone()),
+            comptime!(Guard::Checked),
+        );
+        scale * self.coarse
+    }
+
+    /// Multiply `value` by `scale` in registers.
+    fn scale_value<E: Numeric, V: Size>(&self, value: Vector<E, V>, scale: f32) -> Vector<E, V> {
+        // A placed value's lift is already in `coarse` ([`Tile::reader`]), so the decoder adds
+        // none: its values are taken as they are served.
+        Decoder::new(comptime!(Packing::Plain), comptime!(DecodeSite::Registers))
+            .scaled::<E, E, V>(value, scale)
     }
 
     /// [`apply_at`](Self::apply_at) of a scaled factor.
@@ -819,15 +852,7 @@ impl FactorReader {
         value: Vector<E, V>,
         coords: &Coords<u32>,
     ) -> Vector<E, V> {
-        let scale = self.inner.at_coords(
-            coords,
-            comptime!(self.values.clone()),
-            comptime!(Guard::Checked),
-        );
-        // A placed value's lift is already in `coarse` ([`Tile::reader`]), so the decoder adds
-        // none: its values are taken as they are served.
-        let decoder = Decoder::new(comptime!(Packing::Plain), comptime!(DecodeSite::Registers));
-        decoder.scaled::<E, E, V>(value, scale * self.coarse)
+        self.scale_value::<E, V>(value, self.scale_at(coords))
     }
 }
 
