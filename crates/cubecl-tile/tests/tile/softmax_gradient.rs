@@ -298,6 +298,7 @@ fn logsumexp_of(
     space: Partitioning,
     #[comptime] rows: usize,
     #[comptime] block: usize,
+    #[comptime] probability_scale_exponent: u32,
 ) {
     let (query, key, logsumexp) = (
         query.tile(&space),
@@ -313,7 +314,8 @@ fn logsumexp_of(
     for cube in space {
         for unit in cube {
             let (query_u, key_u, bias_u) = (query.at(&unit), key.at(&unit), bias.at(&unit));
-            let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S);
+            let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S)
+                .with_probability_scale(probability_scale_exponent);
             for step in unit.walk() {
                 let bias_s = bias_u.at(&step);
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
@@ -622,6 +624,18 @@ fn units_owning_keys_take_the_softmax_gradient_keys_first() {
 /// probabilities back from.
 #[test]
 fn an_online_softmax_leaves_its_logsumexp() {
+    leaves_its_logsumexp(0);
+}
+
+/// Under a probability scale the logsumexp is the plain softmax's: the max kept below the scores'
+/// and the sum's scale cancel.
+#[test]
+fn the_logsumexp_under_a_probability_scale_is_the_unscaled_one() {
+    leaves_its_logsumexp(15);
+}
+
+/// [`logsumexp_of`] at `probability_scale_exponent`, checked against the host's logsumexp.
+fn leaves_its_logsumexp(probability_scale_exponent: u32) {
     let client: Client = cubecl::test_device().client();
     let case = CASE;
     let (reference, [query, key, _, _]) = case.reference(&client);
@@ -652,6 +666,7 @@ fn an_online_softmax_leaves_its_logsumexp() {
         launcher.partitioning_arg(),
         case.rows,
         case.block,
+        probability_scale_exponent,
     );
     let logsumexp = HostData::from_tensor_handle(&client, logsumexp, HostDataType::F32);
     assert_close(
