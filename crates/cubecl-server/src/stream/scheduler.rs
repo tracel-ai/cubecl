@@ -5,7 +5,7 @@ use crate::memory_management::relocation::{
 use crate::{
     config::streaming::StreamingLogLevel,
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId, ManagedMemoryId},
+    memory_management::{ErrorGraph, FailureId, ManagedMemoryBinding, ManagedMemoryId},
     server::{BufferBinding, ServerError},
     stream::{FailureStore, Failures, StreamFactory, StreamMemory, StreamPool},
 };
@@ -203,6 +203,32 @@ where
     fn cleanup_memory(&mut self) {
         let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
         stream.cleanup_memory(failures);
+    }
+}
+
+impl<B> SchedulerRelocation<'_, B>
+where
+    B: SchedulerStreamBackend,
+    B::Stream: StreamRelocator,
+{
+    /// Move every allocation of `kept` that sits on a graph-guarded page on this stream off the
+    /// shared room, after flushing every stream's queued work.
+    ///
+    /// # Errors
+    ///
+    /// Refused while any stream records, and returns any failure reported while allocating or
+    /// copying a kept allocation.
+    pub fn move_apart(&mut self, kept: &[ManagedMemoryBinding]) -> Result<(), ServerError> {
+        if kept.is_empty() {
+            return Ok(());
+        }
+        self.refuse_while_recording()?;
+        self.scheduler.flush_all();
+        // SAFETY: `flush_all` just ran every stream's queued tasks and flushed each stream with
+        // the backend; nothing is issued while the scheduler stays borrowed below.
+        let submitted = unsafe { StreamsSubmitted::new() };
+        let (stream, failures) = self.scheduler.stream_and_failures(&self.stream_id);
+        stream.move_apart(kept, &submitted, failures)
     }
 }
 
@@ -501,4 +527,168 @@ struct Schedule<B: SchedulerStreamBackend> {
     num_tasks: usize,
     // Index of the stream in the pool.
     stream_index: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_management::ManagedMemoryHandle;
+    use crate::memory_management::relocation::StreamRelocationState;
+
+    #[derive(Debug)]
+    struct MockStream {
+        need: RelocationNeed,
+        flushes: usize,
+        moved_counts: Vec<usize>,
+    }
+
+    impl Default for MockStream {
+        fn default() -> Self {
+            Self {
+                need: RelocationNeed::Nothing,
+                flushes: 0,
+                moved_counts: Vec::new(),
+            }
+        }
+    }
+
+    impl StreamMemory for MockStream {
+        fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
+            None
+        }
+
+        fn taint(
+            &mut self,
+            _binding: &BufferBinding,
+            _failure: FailureId,
+            _failures: &mut ErrorGraph,
+        ) {
+        }
+
+        fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
+    }
+
+    impl StreamRelocator for MockStream {
+        fn relocation_state(&self) -> StreamRelocationState {
+            StreamRelocationState {
+                need: self.need,
+                allocated_bytes: 0,
+            }
+        }
+
+        fn relocate(
+            &mut self,
+            _reason: RelocationReason,
+            _submitted: &StreamsSubmitted,
+            _failures: &mut ErrorGraph,
+        ) {
+        }
+
+        fn cleanup_memory(&mut self, _failures: &mut ErrorGraph) {}
+
+        fn move_apart(
+            &mut self,
+            kept: &[ManagedMemoryBinding],
+            _submitted: &StreamsSubmitted,
+            _failures: &mut ErrorGraph,
+        ) -> Result<(), ServerError> {
+            self.moved_counts.push(kept.len());
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockFactory;
+
+    impl StreamFactory for MockFactory {
+        type Stream = MockStream;
+
+        fn create(&mut self) -> Result<Self::Stream, ServerError> {
+            Ok(MockStream::default())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockBackend {
+        factory: MockFactory,
+    }
+
+    impl SchedulerStreamBackend for MockBackend {
+        type Task = ();
+        type Stream = MockStream;
+        type Factory = MockFactory;
+
+        fn enqueue(_task: Self::Task, _stream: &mut Self::Stream, _failures: &mut ErrorGraph) {}
+
+        fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
+            stream.flushes += 1;
+        }
+
+        fn factory(&mut self) -> &mut Self::Factory {
+            &mut self.factory
+        }
+    }
+
+    fn scheduler() -> SchedulerMultiStream<MockBackend> {
+        SchedulerMultiStream::new(
+            Arc::new(ServerLogger::default()),
+            MockBackend::default(),
+            SchedulerMultiStreamOptions {
+                max_stream_count: 4,
+                max_tasks: 8,
+                strategy: SchedulerStrategy::Sequential,
+            },
+        )
+    }
+
+    #[test]
+    fn move_apart_skips_flush_when_kept_is_empty() {
+        let mut scheduler = scheduler();
+        let stream_id = StreamId { value: 1 };
+        let _ = scheduler.stream(&stream_id);
+
+        scheduler
+            .relocating(stream_id)
+            .move_apart(&[])
+            .expect("empty move_apart should succeed");
+
+        let stream = scheduler.stream(&stream_id);
+        assert_eq!(stream.flushes, 0);
+        assert!(stream.moved_counts.is_empty());
+    }
+
+    #[test]
+    fn move_apart_refuses_while_recording() {
+        let mut scheduler = scheduler();
+        let stream_id = StreamId { value: 1 };
+        scheduler.stream(&stream_id).need = RelocationNeed::Recording;
+        let kept = [ManagedMemoryHandle::new().to_binding()];
+
+        let result = scheduler.relocating(stream_id).move_apart(&kept);
+
+        assert!(result.is_err());
+        let stream = scheduler.stream(&stream_id);
+        assert_eq!(stream.flushes, 0);
+        assert!(stream.moved_counts.is_empty());
+    }
+
+    #[test]
+    fn move_apart_flushes_streams_before_moving_kept() {
+        let mut scheduler = scheduler();
+        let stream_id = StreamId { value: 1 };
+        let other_id = StreamId { value: 2 };
+        let _ = scheduler.stream(&stream_id);
+        let _ = scheduler.stream(&other_id);
+        let kept = [ManagedMemoryHandle::new().to_binding()];
+
+        scheduler
+            .relocating(stream_id)
+            .move_apart(&kept)
+            .expect("move_apart should succeed");
+
+        assert!(scheduler.stream(&other_id).flushes >= 1);
+        let stream = scheduler.stream(&stream_id);
+        assert!(stream.flushes >= 1);
+        assert_eq!(stream.moved_counts, vec![1]);
+    }
 }

@@ -36,12 +36,6 @@ pub struct Threadpool {
 }
 
 impl Threadpool {
-    fn init() -> Self {
-        let scheduler = Scheduler::new(SchedulerVariant::Dispatcher);
-
-        Self { scheduler }
-    }
-
     /// Resolves the global execution queue instance.
     pub fn get() -> &'static spin::Mutex<Self> {
         INSTANCE.get_or_init(|| spin::Mutex::new(Self::init()))
@@ -81,9 +75,40 @@ impl Threadpool {
             .collect();
         let base_data = PlironData::new(buffer_ptrs, info.data, cube_count, keepalive);
 
+        // SAFETY: `keepalive` owns every `ManagedResource` referenced by `buffer_ptrs`, and
+        // shared-memory launches drained the stream before reserving from `memory`.
+        unsafe { self.dispatch(&pliron_engine, &base_data, cube_dim, progress) };
+    }
+}
+
+impl Threadpool {
+    fn init() -> Self {
+        let scheduler = Scheduler::new(SchedulerVariant::Dispatcher);
+
+        Self { scheduler }
+    }
+
+    /// Dispatches a pre-built launch across `cube_dim` units ordered on `progress`.
+    ///
+    /// # Guarantees
+    ///
+    /// Ensures at least `cube_dim.num_elems()` worker threads when `pliron_engine` requires
+    /// cube-wide parallelism, and orders all dispatched units after prior work on `progress`.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer in `base_data.shared.buffer_ptrs` must remain valid and free of unsynchronized
+    /// aliasing until `progress` completes all units issued by this call.
+    pub(crate) unsafe fn dispatch(
+        &mut self,
+        pliron_engine: &PlironEngine,
+        base_data: &PlironData,
+        cube_dim: CubeDim,
+        progress: &mut LaunchProgress,
+    ) {
         // A cube barrier only completes if every unit of the cube is running, so such a kernel
         // needs as many workers as the cube has units.
-        if requirements.needs_parallelism {
+        if pliron_engine.requirements().needs_parallelism {
             self.scheduler.ensure_workers(cube_dim.num_elems() as usize);
         }
 
@@ -99,7 +124,7 @@ impl Threadpool {
                     let completion = Arc::clone(progress.counter());
                     let compute_task = ComputeTask {
                         pliron_engine,
-                        pliron_data,
+                        pliron_data: Some(pliron_data),
                         next_counter_step,
                         completion,
                     };
