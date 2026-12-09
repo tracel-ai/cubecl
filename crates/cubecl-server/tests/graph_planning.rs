@@ -503,6 +503,19 @@ fn a_retry_grows_the_room_its_refused_recording_kept() {
     drop(kept);
 }
 
+/// A retry's window does not open on the refused recording alone: it plans first.
+#[test]
+fn a_retry_records_only_after_a_planning_run() {
+    let mut server = FakeServer::new();
+    let _other = refuse_an_extra_kept_buffer(&mut server, MIB);
+
+    assert!(
+        server.prepare_retry(OWNER).unwrap(),
+        "a recording was refused"
+    );
+    assert!(Window::on(&mut server.command(OWNER)).begin().is_err());
+}
+
 /// A relocation asked for while a stream records moves nothing, though something is outdated:
 /// the pages a recording touches keep their addresses until it seals.
 #[test]
