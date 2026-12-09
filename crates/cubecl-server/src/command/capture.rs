@@ -421,16 +421,19 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // Guard every page the window touched, on whichever stream owns it, so
         // nothing on them moves or is reused for the graph's lifetime. On
         // failure the guards drop with the refusal.
-        let touched = self.stream().capturing().take_touched();
+        let touched: Vec<_> = self.stream().capturing().drain_touched().collect();
         let guards = self.command.guard_pages(&touched);
         let stream = self.stream();
         // The host bytes the recorded copies read from, whatever their kind —
         // a pool slice, a user buffer, a heap fallback. The nodes keep their
         // raw pointers, so they live with the graph; on a window that seals
         // no graph they drop here, since its copies never ran and never will.
-        let retained_host = stream.capturing().take_retained_host();
-        let retained_peers = stream.capturing().take_retained_peers();
-        let retained_shared = stream.capturing().take_retained_shared();
+        let retained_host: Vec<_> = stream.capturing().drain_retained_host().collect();
+        let retained_peers: Vec<_> = stream.capturing().drain_retained_peers().collect();
+        let mut retained_shared = SharedMemoryBindings::default();
+        stream
+            .capturing()
+            .move_retained_shared(&mut retained_shared);
         let retained_outputs: Vec<_> = stream.capturing().drain_retained_outputs().collect();
         // Reclaim the buffers dropped while the window was open, whose fenced
         // flushes were deferred for as long as it was.

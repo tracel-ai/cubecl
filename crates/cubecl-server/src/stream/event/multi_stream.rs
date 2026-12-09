@@ -230,7 +230,8 @@ mod tests {
 
         let capture = &mut streams.get_mut(&CONSUMER).unwrap().capturing;
         capture.end(CONSUMER).unwrap();
-        let retained = capture.take_retained_shared();
+        let mut retained = crate::memory_management::SharedMemoryBindings::default();
+        capture.move_retained_shared(&mut retained);
         assert!(!retained.is_empty(), "the capture holds the binding");
         drop(retained);
         assert!(observer.is_free(), "the collector held nothing of it");

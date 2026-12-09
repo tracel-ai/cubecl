@@ -764,7 +764,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // for it on a failed replay; one that does not is answered for here,
         // since those launches never ran and now never will.
         let written = stream.capturing.take_recorded();
-        let touched = stream.capturing.take_touched();
+        let touched: Vec<_> = stream.capturing.drain_touched().collect();
 
         // A failure raised during the window — a rejected write, a failed or
         // skipped launch — means the recording is missing an operation:

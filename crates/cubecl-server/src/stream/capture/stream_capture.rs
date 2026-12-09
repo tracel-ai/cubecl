@@ -2,17 +2,16 @@
 //! recorded launches were given. Shared by every backend with graph support (see
 //! [`Server::graph_prepare`](crate::server::Server::graph_prepare)).
 
-use super::allocation_planner::{Divergence, Placement};
-use super::recorder::CaptureRecorder;
+use super::allocation_planner::{AllocationPlanner, Divergence, Placement, PlanOrigin};
 use crate::memory_management::{
     AllocationKind, ManagedMemoryBinding, MemoryLocation, PageUpdate, SharedMemoryBindings,
 };
 use crate::metadata_cache::CacheMode;
-use crate::server::{BufferBinding, ServerError};
+use crate::server::{BufferBinding, ServerError, WeakBufferBinding};
 use alloc::vec::Vec;
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::stream::StreamId;
-use cubecl_runtime::server::{CaptureEnd, CaptureStatus, DeviceCaptures};
+use cubecl_runtime::server::{CaptureEnd, CaptureStatus, DeviceCaptures, StreamCaptureState};
 
 /// The graph capture of one pooled backend stream: where it sits in the lifecycle, the memory
 /// its recorded launches were given, and what the graph it seals into must keep alive.
@@ -25,7 +24,7 @@ use cubecl_runtime::server::{CaptureEnd, CaptureStatus, DeviceCaptures};
 /// The lifecycle: [`prepare`](Self::prepare) starts the first planning run, each run ends with
 /// [`end_run`](Self::end_run) and the next starts with [`start_run`](Self::start_run);
 /// [`begin`](Self::begin) opens the recording window and [`end`](Self::end) closes it, and
-/// [`abort`](Self::abort) gives up a capture whose window never opened.
+/// [`abort`](Self::abort) gives up a capture.
 ///
 /// # Assumptions
 ///
@@ -40,25 +39,43 @@ use cubecl_runtime::server::{CaptureEnd, CaptureStatus, DeviceCaptures};
 /// - The first failure inside a recording window is the one it is doomed with.
 #[derive(Debug)]
 pub struct StreamCapture {
-    recorder: CaptureRecorder,
+    /// Where the stream is in the capture lifecycle, published to the device's captures.
+    state: StreamCaptureState,
+    /// What the recorded launches write, kept without holding their memory: a held binding keeps
+    /// its slice from being reused, and the recording has to reuse memory exactly as the
+    /// planning run did. Arrival usage: pushed per recorded launch, drained as the window
+    /// closes.
+    recorded: Vec<WeakBufferBinding>,
+    /// The pages the recorded launches were given memory on. Arrival usage: pushed per touch,
+    /// drained as the window closes.
+    touched: Vec<TouchedPage>,
+    /// What planning the work found, and the plan the recorded run follows.
+    planner: AllocationPlanner,
+    /// The memory the recorded run placed as outputs, held for the graph it seals into: every
+    /// replay writes it whether or not the work kept it, so a slice the work let go must not go
+    /// back to the room other graphs' outputs are carved from. Arrival usage: pushed per output
+    /// as the recording allocates it, drained as the window closes.
+    retained_outputs: Vec<ManagedMemoryBinding>,
+    /// The failure that doomed the window, if one did: the recording is missing an operation.
+    failed: Option<ServerError>,
     /// The pinned staging the planning run reserved, held until the window opens. A recorded
     /// copy keeps its staging for the graph's life, so the recorded run needs one slice per
     /// copy where the planning run could reuse one; holding them makes the pool that big before
     /// the window opens, where nothing may be allocated. Arrival usage: pushed per staging,
     /// cleared as the window opens.
     primed: Vec<ManagedMemoryBinding>,
-    /// The host memory the recorded copies read from, handed to the graph it seals into: a
-    /// recorded memcpy node keeps the raw host pointer. Arrival usage: pushed per copy, handed
-    /// off as the window closes.
+    /// The host memory the recorded copies read from, for the graph it seals into: a recorded
+    /// memcpy node keeps the raw host pointer. Arrival usage: pushed per copy, drained as the
+    /// window closes.
     retained_host: Vec<Bytes>,
-    /// The memory of other devices the recorded launches bind, handed to the graph it seals
-    /// into: a replay dereferences the same addresses. Arrival usage: pushed per binding,
-    /// handed off as the window closes.
+    /// The memory of other devices the recorded launches bind, for the graph it seals into: a
+    /// replay dereferences the same addresses. Arrival usage: pushed per binding, drained as
+    /// the window closes.
     retained_peers: Vec<BufferBinding>,
-    /// The memory of this device's other streams the recorded launches bind, handed to the graph
-    /// it seals into: every replay reads it again, and an event recorded inside the window
-    /// cannot tell its owner when the reads are done. Arrival usage: appended per launch, handed
-    /// off as the window closes.
+    /// The memory of this device's other streams the recorded launches bind, for the graph it
+    /// seals into: every replay reads it again, and an event recorded inside the window cannot
+    /// tell its owner when the reads are done. Arrival usage: appended per launch, moved out
+    /// whole as the window closes.
     retained_shared: SharedMemoryBindings,
 }
 
@@ -66,7 +83,12 @@ impl StreamCapture {
     /// The capture of one more stream of the device whose captures `device` records.
     pub fn new(device: &DeviceCaptures) -> Self {
         Self {
-            recorder: CaptureRecorder::new(device),
+            state: device.stream(),
+            recorded: Vec::new(),
+            touched: Vec::new(),
+            planner: AllocationPlanner::default(),
+            retained_outputs: Vec::new(),
+            failed: None,
             primed: Vec::new(),
             retained_host: Vec::new(),
             retained_peers: Vec::new(),
@@ -76,25 +98,34 @@ impl StreamCapture {
 
     /// The captures of the whole device this stream belongs to, this one included.
     pub fn device(&self) -> &CaptureStatus {
-        self.recorder.device()
+        self.state.device()
     }
 
     /// Remember the memory a launch was given, when the stream is recording: outside a window,
     /// a launch that fails taints its own buffers on the spot.
     pub fn record(&mut self, buffers: impl IntoIterator<Item = BufferBinding>) {
-        self.recorder.record(buffers);
+        if !self.state.is_recording() {
+            return;
+        }
+        self.recorded
+            .extend(buffers.into_iter().map(|binding| binding.downgrade()));
     }
 
     /// Remember that a launch was given the memory at `location`, owned by `stream`, when the
     /// stream is recording: the graph replays against that page, so it has to stay where it is
     /// for the graph's life.
     pub fn touch(&mut self, stream: StreamId, location: MemoryLocation) {
-        self.recorder.touch(stream, location);
+        if !self.state.is_recording() {
+            return;
+        }
+        self.touched.push(TouchedPage { stream, location });
     }
 
-    /// The pages the recording touched, each named once, taken as the window closes.
-    pub fn take_touched(&mut self) -> Vec<TouchedPage> {
-        self.recorder.take_touched()
+    /// The pages the recording touched, each named once, drained as the window closes.
+    pub fn drain_touched(&mut self) -> impl Iterator<Item = TouchedPage> + '_ {
+        self.touched.sort_unstable();
+        self.touched.dedup();
+        self.touched.drain(..)
     }
 
     /// What this stream's reservations may do to the pages held.
@@ -103,7 +134,7 @@ impl StreamCapture {
     /// recording. While any stream of the device records, no page is released or renumbered,
     /// so the pages a recording touched are still the ones it guards when it seals.
     pub fn page_update(&self) -> PageUpdate {
-        self.recorder.page_update()
+        page_update_of(self.state.is_recording(), self.device().any_recording())
     }
 
     /// What the logical `stream`'s reservations are, which decides whether they may carve the
@@ -115,7 +146,7 @@ impl StreamCapture {
     /// replay, which would write over it. Nor may another logical stream folded onto the same
     /// backend stream: it runs its work for real.
     pub fn allocation_kind(&self, stream: StreamId) -> AllocationKind {
-        match self.recorder.runs_work_of(stream) {
+        match self.runs_work_of(stream) {
             true => AllocationKind::GraphIntermediate,
             false => AllocationKind::Eager,
         }
@@ -132,20 +163,28 @@ impl StreamCapture {
         binding: ManagedMemoryBinding,
         placement: Placement,
     ) {
-        self.recorder
-            .allocated(stream, size_bytes, binding, placement);
+        if !self.runs_work_of(stream) {
+            return;
+        }
+        self.planner.allocated(size_bytes, &binding, placement);
+        if retains_output(placement, self.state.is_recording()) {
+            self.retained_outputs.push(binding);
+        }
     }
 
     /// Where the logical `stream`'s next allocation of `size_bytes` goes: one the plan matches
     /// to an output is placed off the shared room, in the planning runs as in the recording, so
     /// the recording lands where the last planning did.
     pub fn place(&mut self, stream: StreamId, size_bytes: u64) -> Placement {
-        self.recorder.place(stream, size_bytes)
+        match self.runs_work_of(stream) {
+            true => self.planner.place_bytes(size_bytes),
+            false => Placement::Pools,
+        }
     }
 
     /// Whether the logical `stream` is the one that prepared the capture under way.
     pub fn is_owned_by(&self, stream: StreamId) -> bool {
-        self.recorder.owner() == Some(stream)
+        self.state.owner() == Some(stream)
     }
 
     /// Start the next planning run, after the last one ended. The first run starts as the
@@ -156,7 +195,19 @@ impl StreamCapture {
     /// When the stream is not planning, a run is already under way, or the logical `caller` is
     /// not the one that prepared the capture.
     pub fn start_run(&mut self, caller: StreamId) -> Result<(), ServerError> {
-        self.recorder.start_run(caller)
+        if !self.state.is_preparing() || !self.is_owned_by(caller) {
+            return Err(ServerError::graph_state(
+                "a planning run starts only on the logical stream that prepared the capture, \
+                 before its window opens",
+            ));
+        }
+        if self.planner.is_running() {
+            return Err(ServerError::graph_state(
+                "a planning run starts only once the last one ended with `graph_end_run`",
+            ));
+        }
+        self.planner.start_run();
+        Ok(())
     }
 
     /// End a planning run, once its deferred frees are reclaimed, and answer whether it kept
@@ -168,12 +219,19 @@ impl StreamCapture {
     /// As [`ensure_planned_by`](Self::ensure_planned_by), and when no planning run is under
     /// way: the plan the last one settled would be replaced by an empty run.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
-        self.recorder.end_run(caller)
+        self.ensure_planned_by(caller)?;
+        if !self.planner.is_running() {
+            return Err(ServerError::graph_state(
+                "a planning run ends only while one is under way: `graph_prepare` starts the \
+                 first, `graph_start_run` each next one",
+            ));
+        }
+        Ok(self.planner.finish_run())
     }
 
-    /// Check that the logical `caller` may end a planning run, before anything is done to end
-    /// it: a backend reclaims the run's deferred frees first, and the fence that takes would
-    /// abort a recording.
+    /// Check that the logical `caller` prepared the capture, and that its window is not open,
+    /// before anything is done to end a planning run: a backend reclaims the run's deferred
+    /// frees first, and the fence that takes would abort a recording.
     ///
     /// # Errors
     ///
@@ -181,7 +239,17 @@ impl StreamCapture {
     /// `caller` is not the one that prepared it: another logical stream folded onto the same
     /// backend stream would cut the owner's run log short.
     pub fn ensure_planned_by(&self, caller: StreamId) -> Result<(), ServerError> {
-        self.recorder.ensure_planned_by(caller)
+        if !self.state.is_preparing() {
+            return Err(ServerError::graph_state(
+                "a planning run ends only while a capture is prepared and its window not open",
+            ));
+        }
+        if !self.is_owned_by(caller) {
+            return Err(ServerError::graph_state(
+                "a planning run ends only on the logical stream that prepared the capture",
+            ));
+        }
+        Ok(())
     }
 
     /// What the planning runs left alive that still is, until
@@ -189,38 +257,38 @@ impl StreamCapture {
     /// planning run may sit on room another graph's replay writes, since planning carves that
     /// room as the recording does.
     pub fn planned_kept(&self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.recorder.planned_kept()
+        self.planner.kept()
     }
 
     /// Forget what the planning runs left alive, once it moved apart: a window refused before
     /// then still finds it.
     pub fn forget_planned_kept(&mut self) {
-        self.recorder.forget_planned_kept();
+        self.planner.forget_kept();
     }
 
     /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
     /// places apart.
     pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.recorder.planned_output_sizes()
+        self.planner.planned_output_sizes()
     }
 
     /// Whether the window may open: a recording with no plan could put an output on room
     /// another graph's replay writes.
     pub fn has_plan(&self) -> bool {
-        self.recorder.has_plan()
+        self.planner.origin() == PlanOrigin::PlanningRun
     }
 
     /// End the recorded run, once its deferred frees are reclaimed: the first buffer it keeps
     /// on room the plan left to temporaries, if it does, which means the graph must not seal.
     pub fn finish_recording(&mut self) -> Option<Divergence> {
-        self.recorder.finish_recording()
+        self.planner.finish_recording()
     }
 
     /// Hold `staging` until the window opens, when the stream is preparing a capture: a
     /// recorded copy keeps its staging for the graph's life, so the recorded run needs a slice
     /// per copy where the planning run could reuse one.
     pub fn prime(&mut self, staging: &ManagedMemoryBinding) {
-        if !self.recorder.is_preparing() {
+        if !self.state.is_preparing() {
             return;
         }
         self.primed.push(staging.clone());
@@ -233,98 +301,100 @@ impl StreamCapture {
     /// is range-exact: two tensors carved from one batched allocation are two claims. A buffer
     /// whose memory is gone by then is left out: nothing will read it again.
     pub fn take_recorded(&mut self) -> Vec<BufferBinding> {
-        self.recorder.take_recorded()
+        deduplicated_claims(self.recorded.drain(..))
     }
 
     /// Doom the recording: work inside the window failed or was skipped. The first failure
     /// wins, and a stream that is not recording has no window to doom.
     pub fn fail(&mut self, error: ServerError) {
-        self.recorder.fail(error);
+        if !self.state.is_recording() {
+            return;
+        }
+        self.failed.get_or_insert(error);
     }
 
     /// Keep `bytes` alive for the graph this recording seals into: a recorded copy holds their
     /// raw pointer and re-reads them on every replay.
     pub fn retain_host(&mut self, bytes: Bytes) {
         debug_assert!(
-            self.recorder.is_recording(),
+            self.state.is_recording(),
             "host bytes should be retained only while the window records"
         );
         self.retained_host.push(bytes);
     }
 
-    /// The host memory the window's recorded copies read from, taken as it closes: onto the
-    /// graph when it seals, or dropped when it does not. A hand-off: the graph owns the list.
-    pub fn take_retained_host(&mut self) -> Vec<Bytes> {
-        core::mem::take(&mut self.retained_host)
+    /// The host memory the window's recorded copies read from, drained as it closes: onto the
+    /// graph when it seals, or dropped when it does not.
+    pub fn drain_retained_host(&mut self) -> impl Iterator<Item = Bytes> + '_ {
+        self.retained_host.drain(..)
     }
 
     /// Hold `binding`, memory of another device a recorded launch binds, for as long as the
     /// graph the window seals into lives.
     pub fn retain_peer(&mut self, binding: BufferBinding) {
         debug_assert!(
-            self.recorder.is_recording(),
+            self.state.is_recording(),
             "peer memory should be retained only while the window records"
         );
         self.retained_peers.push(binding);
     }
 
-    /// The memory of other devices the recorded launches bind, taken as the window closes. A
-    /// hand-off: the graph owns the list.
-    pub fn take_retained_peers(&mut self) -> Vec<BufferBinding> {
-        core::mem::take(&mut self.retained_peers)
+    /// The memory of other devices the recorded launches bind, drained as the window closes.
+    pub fn drain_retained_peers(&mut self) -> impl Iterator<Item = BufferBinding> + '_ {
+        self.retained_peers.drain(..)
     }
 
     /// Hold `bindings`, memory of the device's other streams a recorded launch binds, for as
     /// long as the graph the window seals into lives, leaving `bindings` empty.
     pub fn retain_shared(&mut self, bindings: &mut SharedMemoryBindings) {
         debug_assert!(
-            self.recorder.is_recording(),
+            self.state.is_recording(),
             "shared memory should be retained only while the window records"
         );
         self.retained_shared.append(bindings);
     }
 
-    /// The memory of the device's other streams the recorded launches bind, taken as the
-    /// window closes. A hand-off: the graph owns the list.
-    pub fn take_retained_shared(&mut self) -> SharedMemoryBindings {
-        core::mem::take(&mut self.retained_shared)
+    /// Move the memory of the device's other streams the recorded launches bind into
+    /// `bindings`, as the window closes.
+    pub fn move_retained_shared(&mut self, bindings: &mut SharedMemoryBindings) {
+        bindings.append(&mut self.retained_shared);
     }
 
     /// The memory the recorded run placed as outputs, drained as the window closes, onto the
     /// graph when it seals, or dropped when it does not.
     pub fn drain_retained_outputs(&mut self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.recorder.drain_retained_outputs()
+        self.retained_outputs.drain(..)
     }
 
     /// The failure that doomed this window, taken as it closes. `Some` means the recording is
     /// missing at least one operation and must not seal.
     pub fn take_failure(&mut self) -> Option<ServerError> {
-        self.recorder.take_failure()
+        self.failed.take()
     }
 
     /// Whether launches on the stream are being recorded into a graph right now: the window
     /// during which a host sync would abort the capture, and a neighbour sharing the pooled
     /// stream is refused.
     pub fn is_recording(&self) -> bool {
-        self.recorder.is_recording()
+        self.state.is_recording()
     }
 
     /// Whether a capture is prepared or recording: the span over which the pooled stream is
     /// committed to one logical stream's window.
     pub fn is_active(&self) -> bool {
-        self.recorder.is_active()
+        self.state.is_active()
     }
 
     /// The logical stream that prepared the capture, while one is prepared or recording.
     pub fn owner(&self) -> Option<StreamId> {
-        self.recorder.owner()
+        self.state.owner()
     }
 
     /// The [`CacheMode`] the metadata info cache runs in: [`CacheMode::Capture`] while a
     /// capture is prepared or recording, so the recorded launches find every info buffer the
     /// planning run built and none is dropped from under them.
     pub fn cache_mode(&self) -> CacheMode {
-        match self.recorder.is_active() {
+        match self.state.is_active() {
             true => CacheMode::Capture,
             false => CacheMode::Normal,
         }
@@ -339,8 +409,10 @@ impl StreamCapture {
     /// When a capture is already prepared or recording, leaving both the state and the
     /// recording untouched.
     pub fn prepare(&mut self, owner: StreamId) -> Result<(), ServerError> {
-        self.recorder.prepare(owner)?;
-        self.clear_retained();
+        self.state.prepare(owner)?;
+        self.clear_window();
+        self.planner.clear();
+        self.planner.start_run();
         Ok(())
     }
 
@@ -353,11 +425,14 @@ impl StreamCapture {
     ///
     /// As [`prepare`](Self::prepare).
     pub fn prepare_retry(&mut self, owner: StreamId) -> Result<bool, ServerError> {
-        let retried = self.recorder.prepare_retry(owner)?;
-        if retried {
-            self.clear_retained();
+        if self.planner.origin() != PlanOrigin::RefusedRecording {
+            return Ok(false);
         }
-        Ok(retried)
+        self.state.prepare(owner)?;
+        self.clear_window();
+        self.planner.retry();
+        self.planner.start_run();
+        Ok(true)
     }
 
     /// Open the window: launches from here until [`end`](Self::end) are recorded rather than
@@ -368,8 +443,9 @@ impl StreamCapture {
     ///
     /// When no capture is prepared, or one is already recording.
     pub fn begin(&mut self) -> Result<(), ServerError> {
-        self.recorder.begin()?;
+        self.state.begin()?;
         self.primed.clear();
+        self.planner.start_recording();
         Ok(())
     }
 
@@ -380,25 +456,67 @@ impl StreamCapture {
     ///
     /// When no capture is recording, leaving the state untouched.
     pub fn end(&mut self, caller: StreamId) -> Result<CaptureEnd, ServerError> {
-        self.recorder.end(caller)
+        self.state.end(caller)
     }
 
     /// Give up a capture, restoring the stream to no capture. Whatever it had recorded or
     /// retained goes with it.
     pub fn abort(&mut self) {
-        self.recorder.abort();
-        self.clear_retained();
+        self.state.abort();
+        self.clear_window();
+        self.planner.clear();
     }
 }
 
 impl StreamCapture {
-    /// Forget everything a window holds alive for its graph.
-    fn clear_retained(&mut self) {
+    /// Whether what the logical `stream` allocates now is the captured work's: it owns the
+    /// capture, and a run of the work is under way.
+    fn runs_work_of(&self, stream: StreamId) -> bool {
+        runs_work(self.is_owned_by(stream), self.planner.is_running())
+    }
+
+    /// Forget everything a window recorded or holds alive, and keep the plan.
+    fn clear_window(&mut self) {
+        self.recorded.clear();
+        self.touched.clear();
+        self.retained_outputs.clear();
+        self.failed = None;
         self.primed.clear();
         self.retained_host.clear();
         self.retained_peers.clear();
         self.retained_shared.clear();
     }
+}
+
+/// What a stream's reservations may do to the pages held, while it is `recording` and while
+/// any stream of its device is.
+fn page_update_of(recording: bool, device_recording: bool) -> PageUpdate {
+    match (recording, device_recording) {
+        (true, _) => PageUpdate::Forbidden,
+        (false, true) => PageUpdate::AddOnly,
+        (false, false) => PageUpdate::Allow,
+    }
+}
+
+/// Whether an allocation is the captured work's: its logical stream `owns` the capture and a
+/// run is `running`. Between two planning runs, what the owner allocates, a fresh input say,
+/// is not the work's, and outlives every replay.
+fn runs_work(owns: bool, running: bool) -> bool {
+    owns && running
+}
+
+/// Whether an allocation placed as `placement` is held for the graph: an output of the
+/// recorded run.
+fn retains_output(placement: Placement, recording: bool) -> bool {
+    placement == Placement::Output && recording
+}
+
+/// The live bindings of `recorded`, each claim once.
+fn deduplicated_claims(recorded: impl Iterator<Item = WeakBufferBinding>) -> Vec<BufferBinding> {
+    let mut claims: Vec<BufferBinding> = recorded.filter_map(|binding| binding.upgrade()).collect();
+    claims.sort_unstable_by_key(|binding| binding.claim_key());
+    claims.dedup_by_key(|binding| binding.claim_key());
+    claims
 }
 
 /// A page a recorded launch was given memory on.
@@ -520,8 +638,12 @@ mod tests {
         capture.retain_host(Bytes::from_bytes_vec(vec![7u8; 4]));
         capture.end(OWNER).unwrap();
 
-        assert_eq!(capture.take_retained_host().len(), 1);
-        assert!(capture.take_retained_host().is_empty(), "taken means moved");
+        assert_eq!(capture.drain_retained_host().count(), 1);
+        assert_eq!(
+            capture.drain_retained_host().count(),
+            0,
+            "drained means moved"
+        );
     }
 
     /// An aborted window leaves nothing for the next capture: what it recorded and what it held
@@ -537,7 +659,7 @@ mod tests {
         capture.prepare(OWNER).unwrap();
 
         assert!(capture.take_recorded().is_empty());
-        assert!(capture.take_retained_host().is_empty());
+        assert_eq!(capture.drain_retained_host().count(), 0);
         assert!(capture.take_failure().is_none());
     }
 
@@ -711,8 +833,7 @@ mod tests {
         capture.end(OWNER).unwrap();
 
         let touched: Vec<_> = capture
-            .take_touched()
-            .iter()
+            .drain_touched()
             .map(|page| page.location.page)
             .collect();
         assert_eq!(touched, [1, 2]);

@@ -65,7 +65,7 @@ pub struct RunAllocation {
 
 /// The run a plan was taken from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PlanOrigin {
+pub enum PlanOrigin {
     /// No run: every allocation goes to the pools.
     #[default]
     Nothing,
@@ -166,21 +166,16 @@ impl AllocationPlanner {
         stable
     }
 
-    /// Whether a recording has a plan to follow: a planning run of this capture finished.
-    pub fn has_plan(&self) -> bool {
-        self.origin == PlanOrigin::PlanningRun
+    /// The run the plan was taken from: a recording follows only a planning run of its
+    /// capture, and a retry only a refused recording.
+    pub fn origin(&self) -> PlanOrigin {
+        self.origin
     }
 
     /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
     /// places apart.
     pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
         output_sizes(&self.last)
-    }
-
-    /// Whether the last recording was refused, and its allocations wait for a retry
-    /// ([`retry`](Self::retry)).
-    pub fn has_refused_recording(&self) -> bool {
-        self.origin == PlanOrigin::RefusedRecording
     }
 
     /// Start a planning run: what the work allocates from here is logged, and placed by the
@@ -269,10 +264,10 @@ impl AllocationPlanner {
     ///
     /// # Panics
     ///
-    /// When no recording was refused ([`has_refused_recording`](Self::has_refused_recording)).
+    /// When the plan was not taken from a refused recording.
     pub fn retry(&mut self) {
         assert!(
-            self.has_refused_recording(),
+            self.origin == PlanOrigin::RefusedRecording,
             "a retry follows a refused recording"
         );
         self.forget_runs();
@@ -425,7 +420,7 @@ mod tests {
         );
         assert!(!run(&mut planner, &[8, 16], &[false, true]).0);
         assert!(run(&mut planner, &[8, 16], &[false, true]).0);
-        assert!(planner.has_plan());
+        assert_eq!(planner.origin(), PlanOrigin::PlanningRun);
     }
 
     /// Runs that keep the same buffers settle whatever temporaries they allocate around them.
@@ -448,7 +443,7 @@ mod tests {
         assert_eq!(placements, [Pools, Output, Output]);
         assert_eq!(divergence, None);
         assert!(
-            !planner.has_refused_recording(),
+            planner.origin() != PlanOrigin::RefusedRecording,
             "a sealed recording waits for no retry"
         );
     }
@@ -576,7 +571,7 @@ mod tests {
         let _refused = record(&mut planner, &[8, 8], &[true, true]);
 
         planner.retry();
-        assert!(!planner.has_plan());
+        assert_ne!(planner.origin(), PlanOrigin::PlanningRun);
     }
 
     /// A capture prepared afresh forgets a refused recording: nothing places its first run.
@@ -587,7 +582,7 @@ mod tests {
         let _refused = record(&mut planner, &[8, 8], &[true, true]);
 
         planner.clear();
-        assert!(!planner.has_refused_recording());
+        assert_ne!(planner.origin(), PlanOrigin::RefusedRecording);
         assert_eq!(planner.place_bytes(8), Pools);
     }
 

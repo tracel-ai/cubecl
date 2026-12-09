@@ -1405,8 +1405,11 @@ impl Server for CpuServer {
                  recording is missing an operation and cannot seal: {reason}"
             ))
         });
-        let touched = stream.capturing().take_touched();
-        let retained_shared = stream.capturing().take_retained_shared();
+        let touched: Vec<_> = stream.capturing().drain_touched().collect();
+        let mut retained_shared = SharedMemoryBindings::default();
+        stream
+            .capturing()
+            .move_retained_shared(&mut retained_shared);
         let retained_outputs: Vec<_> = stream.capturing().drain_retained_outputs().collect();
         let diverged = stream.capturing().finish_recording().map(|divergence| {
             ServerError::graph_state(format!(
