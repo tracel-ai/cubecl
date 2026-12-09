@@ -107,7 +107,8 @@ where
 }
 
 /// The need of `stream_id`'s memory, resolved against the bytes every stream's memory holds. A
-/// stream never created holds nothing, so it needs nothing.
+/// stream never created holds nothing to move: it needs nothing, unless a stream of the device
+/// records.
 fn stream_need<B>(
     pool: &StreamPool<ScheduledStreamCreator<B>>,
     stream_id: StreamId,
@@ -117,7 +118,7 @@ where
     B::Stream: StreamRelocator,
 {
     let Some(stream) = pool.get(&stream_id) else {
-        return RelocationNeed::Nothing;
+        return uncreated_need(pool);
     };
     let need = stream.stream().relocation_state().need;
     need.resolve(|| {
@@ -125,6 +126,19 @@ where
             .map(|stream| stream.stream().relocation_state().allocated_bytes)
             .sum()
     })
+}
+
+/// The need of a stream never created: [`Recording`](RelocationNeed::Recording) while a stream of
+/// the device records, since nothing may move then, and nothing otherwise.
+fn uncreated_need<B>(pool: &StreamPool<ScheduledStreamCreator<B>>) -> RelocationNeed
+where
+    B: TaskEnqueuer,
+    B::Stream: StreamRelocator,
+{
+    let recording = pool
+        .streams()
+        .any(|stream| stream.stream().relocation_state().need == RelocationNeed::Recording);
+    RelocationNeed::Nothing.while_recording(recording)
 }
 
 /// Move what `scope`'s memory holds on outdated pages, once every stream was flushed.
@@ -192,6 +206,18 @@ mod tests {
 
         assert_eq!(need, RelocationNeed::Nothing);
         assert_eq!(scheduler.stream_ids().count(), 0);
+    }
+
+    #[test]
+    fn a_stream_never_created_needs_recording_while_another_records() {
+        let mut scheduler = created(&[STREAM]);
+        scheduler.get_or_create(&STREAM).need = RelocationNeed::Recording;
+
+        let need = scheduler
+            .relocating(OTHER)
+            .relocation_need(RelocationScope::Stream);
+
+        assert_eq!(need, RelocationNeed::Recording);
     }
 
     #[test]
