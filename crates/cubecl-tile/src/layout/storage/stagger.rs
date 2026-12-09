@@ -1,8 +1,9 @@
-//! [`Stagger`]: how far apart a buffer's coarsest pieces start.
+//! [`Stagger`]: how far apart a buffer's padded pieces start.
 
-/// The rule a [`StoragePartitioning`](super::StoragePartitioning) lays its coarsest pieces down
-/// by: each starts a whole and odd number of memory transactions after the one before it, the run
-/// of what is finer padded up to that.
+/// The rule a [`StoragePartitioning`](super::StoragePartitioning) lays its padded pieces down by,
+/// the coarsest of more than one, of the dimension it is laid along where it names one: each
+/// starts a whole and odd number of memory transactions after the one before it, the run of what
+/// is finer padded up to that.
 ///
 /// A memory system that picks its channel from low address bits sends pieces a power of two bytes
 /// apart to one channel, and a read walking every piece at the same offset then waits on that one

@@ -10,6 +10,7 @@ pub(crate) mod in_kernel;
 pub(crate) mod piece_split;
 pub(crate) mod runtime_map;
 pub(crate) mod walk_units;
+mod without;
 pub(crate) mod witness;
 
 pub(crate) use witness::Witness;

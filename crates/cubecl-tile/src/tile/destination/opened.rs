@@ -27,8 +27,9 @@ pub trait OpenedDestination: CubeType {
     /// `sum` is a register sum, which may carry scales ([`Tile::scaled`]) that a draining reader
     /// applies and any other reader must, or a memory tile holding a finished total that
     /// partials were merged into. A total's units copy its lines together, so the call may
-    /// synchronize the owner (a bulk store does), and it does not read the total back: another
-    /// unit may have written those lines. A destination that sends waits for
+    /// synchronize the owner (a bulk store does), and it reads the total back only after
+    /// synchronizing its owner: another unit may have written those lines. A destination that
+    /// sends waits for
     /// [`close`](Self::close) or [`finish`](super::ServedDestination::finish).
     fn consume(&mut self, at: &Region, sum: &Tile);
 
