@@ -521,7 +521,7 @@ fn cmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
 /// The depth one call of the manual-mma fragment `d` contracts against the left factor `lhs`
 /// into `out`: a left factor held as a run of accumulators along the contraction is as deep as
 /// the run, one instruction a call
-/// ([`accumulators_as_a`](crate::tile::kind::plane::mma::accumulators_as_a)); every other
+/// ([`MmaData::from_accumulators_as_a`](crate::tile::kind::plane::mma::MmaData::from_accumulators_as_a)); every other
 /// factor contracts at the leaf the accumulator was opened at.
 #[cube]
 fn manual_mma_depth(d: &MmaData, lhs: &Tile, #[comptime] out: &Space) -> comptime_type!(usize) {
