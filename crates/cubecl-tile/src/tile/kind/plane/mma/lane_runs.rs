@@ -140,27 +140,50 @@ impl TryFrom<&TargetProperties> for LaneMap {
     /// A target with unstated element positions or whose 16-bit instruction lays out its registers
     /// otherwise, which lane runs do not read.
     fn try_from(target: &TargetProperties) -> Result<Self, Self::Error> {
-        let mma = &target.mma;
-        let refused = "the target states no 16-bit manual-mma element layout that lane runs read";
-        if mma.const_plane_lane_count as usize != Self::PLANE_UNITS
-            || mma.register_size_bits != 32
-            || mma.register_layout_a != MatrixLayout::RowMajor
-            || mma.register_layout_b != MatrixLayout::ColMajor
-            || mma.register_copy_count_a != mma.register_copy_count_b
-        {
-            return Err(refused);
-        }
-        for (m, n) in [(16, 8), (16, 16)] {
-            if let Some(base) = lane_map_for_shape(mma, m, n, 16) {
-                let depths: &'static [usize] = match lane_map_for_shape(mma, m, n, 32) {
-                    Some(deep) if deep == base => &[16, 32],
-                    _ => &[16],
-                };
-                return Ok(LaneMap { depths, ..base });
-            }
-        }
-        Err(refused)
+        cached_lane_map(target)
     }
+}
+
+/// Cached [`LaneMap`] per target: a target's lane map depends only on its static MMA properties,
+/// while kernel planning reads it for every candidate.
+fn cached_lane_map(target: &TargetProperties) -> Result<LaneMap, &'static str> {
+    const MAX_CACHED_TARGET_COUNT: usize = 64;
+    static CACHE: cubecl::environment::sync::RwLock<
+        Vec<(TargetProperties, Result<LaneMap, &'static str>)>,
+    > = cubecl::environment::sync::RwLock::new(Vec::new());
+
+    if let Some((_, map)) = CACHE.read().iter().find(|(kept, _)| kept == target) {
+        return *map;
+    }
+    let map = derive_lane_map(target);
+    let mut cache = CACHE.write();
+    if cache.len() < MAX_CACHED_TARGET_COUNT && !cache.iter().any(|(kept, _)| kept == target) {
+        cache.push((target.clone(), map));
+    }
+    map
+}
+
+fn derive_lane_map(target: &TargetProperties) -> Result<LaneMap, &'static str> {
+    let mma = &target.mma;
+    let refused = "the target states no 16-bit manual-mma element layout that lane runs read";
+    if mma.const_plane_lane_count as usize != LaneMap::PLANE_UNITS
+        || mma.register_size_bits != 32
+        || mma.register_layout_a != MatrixLayout::RowMajor
+        || mma.register_layout_b != MatrixLayout::ColMajor
+        || mma.register_copy_count_a != mma.register_copy_count_b
+    {
+        return Err(refused);
+    }
+    for (m, n) in [(16, 8), (16, 16)] {
+        if let Some(base) = lane_map_for_shape(mma, m, n, 16) {
+            let depths: &'static [usize] = match lane_map_for_shape(mma, m, n, 32) {
+                Some(deep) if deep == base => &[16, 32],
+                _ => &[16],
+            };
+            return Ok(LaneMap { depths, ..base });
+        }
+    }
+    Err(refused)
 }
 
 /// Derives and verifies a [`LaneMap`] for `mma`'s 16-bit `(m, n, k)` instruction directly from its
