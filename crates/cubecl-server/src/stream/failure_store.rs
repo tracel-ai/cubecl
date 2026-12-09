@@ -161,12 +161,7 @@ pub trait FailureStore {
     /// other way a scope ends: a loop carrying a tainted buffer forward skips
     /// on every iteration — the most frequent event in this whole design — and
     /// a set the skip path dropped would allocate a fresh one every time.
-    fn propagate(
-        &mut self,
-        found: &ReadFailure,
-        kernel: KernelId,
-        mut written: Vec<BufferBinding>,
-    ) {
+    fn propagate(&mut self, found: &ReadFailure, kernel: KernelId, written: Vec<BufferBinding>) {
         let (pool, failures) = self.split();
         failures.graph.skipped(
             found.failure,
@@ -179,8 +174,7 @@ pub trait FailureStore {
         pool::taint_with(pool, found.failure, written.iter(), &mut failures.graph);
         // A failure of shared memory was minted for this launch alone.
         failures.graph.prune(found.failure);
-        written.clear();
-        failures.scratch = written;
+        self.return_write_set(written);
     }
 
     /// An empty write set, pooled here so a launch allocates nothing for it.
@@ -225,7 +219,7 @@ pub trait FailureStore {
     fn exit_write(
         &mut self,
         provisional: Option<FailureId>,
-        mut written: Vec<BufferBinding>,
+        written: Vec<BufferBinding>,
         error: Option<&ServerError>,
     ) {
         match error {
@@ -245,7 +239,13 @@ pub trait FailureStore {
         if let Some(provisional) = provisional {
             failures.graph.prune(provisional);
         }
+        self.return_write_set(written);
+    }
+
+    /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied.
+    fn return_write_set(&mut self, mut written: Vec<BufferBinding>) {
         written.clear();
+        let (_, failures) = self.split();
         failures.scratch = written;
     }
 }

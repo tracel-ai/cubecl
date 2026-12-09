@@ -218,16 +218,23 @@ pub fn failed_writing<S: WriteScoped>(
     error: ServerError,
 ) {
     if error.is_refusal() && LaunchPurpose::running().is_race() {
-        return refused_to_race(server, stream, &error);
+        return refused_to_race(server, stream, written, &error);
     }
     let _ = ExecuteScope::over(server, stream, written).execute(|_| Err::<(), _>(error));
 }
 
 /// Tell the measurement in flight on `stream` and its recording window of a
-/// race's launch `error` refused, leaving every buffer's claims as they were.
-fn refused_to_race<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerError) {
+/// race's launch `error` refused, leaving every buffer's claims as they were,
+/// and hand `written` back to the write-set pool.
+fn refused_to_race<S: WriteScoped>(
+    server: &mut S,
+    stream: StreamId,
+    written: Vec<BufferBinding>,
+    error: &ServerError,
+) {
     if let Some(capture) = server.capturing(stream) {
         capture.fail(error.clone());
     }
     server.on_failure(stream, error);
+    server.write_streams().return_write_set(written);
 }

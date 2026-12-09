@@ -28,17 +28,19 @@
 
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
+use cubecl_server::execution::{IssuedLaunch, LaunchPurpose};
 use cubecl_server::id::KernelId;
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::memory_management::{Cleanup, PageUpdate};
 use cubecl_server::memory_management::{
     ErrorGraph, FailureId, MemoryConfiguration, MemoryManagement, MemoryManagementOptions,
 };
+use cubecl_server::server::LaunchError;
 use cubecl_server::server::{BufferBinding, Handle, ServerError};
 use cubecl_server::storage::BytesStorage;
 use cubecl_server::stream::{
     ExecuteScope, FailureStore, Failures, ScopedOutcome, StreamCapture, StreamFactory,
-    StreamMemory, StreamPool, WriteScoped,
+    StreamMemory, StreamPool, WriteScoped, failed_writing,
 };
 use std::sync::Arc;
 
@@ -617,6 +619,38 @@ fn a_skip_returns_the_pooled_write_set() {
         returned.as_ptr(),
         pooled,
         "the skip path must hand the write set back, not drop it and allocate a new one"
+    );
+}
+
+/// A race's launch refused before it ran hands its write set back to the pool too.
+#[test]
+fn a_refused_race_launch_returns_the_pooled_write_set() {
+    let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 29);
+    harness.alloc();
+    let output = harness.buffers[0].binding.clone();
+
+    let mut primed = FailureStore::write_set(&mut harness.device);
+    primed.push(output.clone());
+    let pooled = primed.as_ptr();
+    ExecuteScope::over(&mut harness.device, StreamId::current(), primed)
+        .execute(|_| Ok::<(), ServerError>(()));
+
+    let mut refused = FailureStore::write_set(&mut harness.device);
+    refused.push(output);
+    let refusal = ServerError::Launch(LaunchError::CompilationError(
+        cubecl_server::compiler::CompilationError::Generic {
+            reason: "refused".into(),
+            backtrace: Default::default(),
+        },
+    ));
+    IssuedLaunch::new(LaunchPurpose::Race)
+        .run(|| failed_writing(&mut harness.device, StreamId::current(), refused, refusal));
+
+    let returned = FailureStore::write_set(&mut harness.device);
+    assert_eq!(
+        returned.as_ptr(),
+        pooled,
+        "the refusal handed the write set back"
     );
 }
 
