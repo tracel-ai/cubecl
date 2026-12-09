@@ -503,12 +503,21 @@ impl Instruction {
             opened_by == OpenedBy::RescaledAccumulator && calls[1].is_some() && calls[0] == calls[1]
         };
         // Each transport's calls in the order it is preferred; within them, one call that fills
-        // the leaf first.
+        // the leaf first. A sum contracted again stays in this crate's transport wherever the
+        // target rereads its accumulators as `A` and offers a manual-mma call, even where the
+        // fragment API fills the leaf in one call: a fragment-API sum cannot be reread as `A`.
         let pick = |calls: [Option<Call>; 2]| {
             let [cmma_call, mma_call] = calls;
+            let reread_in_mma = opened_by == OpenedBy::StageAccumulator
+                && accumulator_is_a(target)
+                && mma_call.is_some();
             let picks = [
                 cmma_call
-                    .filter(|_| !cells_scaled && opened_by != OpenedBy::HeldFactorAccumulator)
+                    .filter(|_| {
+                        !cells_scaled
+                            && opened_by != OpenedBy::HeldFactorAccumulator
+                            && !reread_in_mma
+                    })
                     .map(|call| call.picked(Instruction::Cmma)),
                 mma_call.map(|call| call.picked(mma)),
             ];
@@ -1336,15 +1345,25 @@ pub(crate) mod tests {
 
     /// A sum contracted again goes through the crate's transport where it is the next `A`, whether
     /// or not the fragment API offers the same calls: `sm_80`'s `16 × 8 × 16`, which only the
-    /// transport offers, and Metal's `8 × 8 × 8`, which both do.
+    /// transport offers, `16 × 16 × 16`, where the fragment API would fill the leaf in one call
+    /// that cannot be reread as `A`, and Metal's `8 × 8 × 8`, which both do.
     #[test]
     fn a_stage_accumulators_sum_goes_through_mma_where_it_is_the_next_a() {
         let pick = |device, shape| {
             Instruction::for_stage_accumulator(&device, &sum_is_next_a(), HALF, HALF, F32, shape)
-                .map(|pick| pick.instruction)
         };
-        assert_eq!(pick(cuda(), [16, 8, 16]), Some(mma()));
-        assert_eq!(pick(metal(), [8, 8, 8]), Some(mma()));
+        assert_eq!(
+            pick(cuda(), [16, 8, 16]).map(|p| p.instruction),
+            Some(mma())
+        );
+        assert_eq!(
+            pick(cuda(), [16, 16, 16]),
+            Some(ShapedInstruction {
+                instruction: mma(),
+                shape: [16, 8, 16],
+            })
+        );
+        assert_eq!(pick(metal(), [8, 8, 8]).map(|p| p.instruction), Some(mma()));
     }
 
     /// A sum of a factor held in registers goes through the crate's transport where the fragment
