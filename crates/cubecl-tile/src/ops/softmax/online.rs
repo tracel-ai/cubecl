@@ -39,6 +39,10 @@ pub struct OnlineSoftmax<E: Float> {
     /// ([`with_headroom`](Self::with_headroom)).
     #[cube(comptime)]
     headroom: u32,
+    /// Octaves below a slice's new max its `m` is placed at as it follows it
+    /// ([`with_raised_probabilities`](Self::with_raised_probabilities)).
+    #[cube(comptime)]
+    raised: u32,
 }
 
 /// Which slice slot `i` of an [`OnlineSoftmax`]'s state keeps.
@@ -99,6 +103,32 @@ impl<E: Float> OnlineSoftmax<E> {
             dimension: self.dimension,
             slots: self.slots,
             headroom: octaves,
+            raised: self.raised,
+        }
+    }
+
+    /// This state with every probability it leaves multiplied by `2^octaves`: where `max` follows
+    /// a slice's scores it is placed `octaves` below their max, so the probabilities of a block
+    /// reach `2^octaves` and its smallest ones keep that many more octaves in an element whose
+    /// range ends near zero. The result is the same to rounding, as under a headroom.
+    ///
+    /// # Panics
+    ///
+    /// When `octaves` exceeds the headroom ([`with_headroom`](Self::with_headroom)), which bounds
+    /// every probability: call that first.
+    pub fn with_raised_probabilities(self, #[comptime] octaves: u32) -> OnlineSoftmax<E> {
+        comptime!(assert!(
+            octaves <= self.headroom,
+            "OnlineSoftmax::with_raised_probabilities: {octaves} octaves past a headroom of {}",
+            self.headroom
+        ));
+        OnlineSoftmax::<E> {
+            running: self.running,
+            slices: self.slices,
+            dimension: self.dimension,
+            slots: self.slots,
+            headroom: self.headroom,
+            raised: octaves,
         }
     }
 
@@ -272,7 +302,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// The max each slice moves on to, `max` its scores': `m` where `max` is within the headroom
     /// of it.
     fn followed(&self, max: &Array<E>) -> Array<E> {
-        self.running.followed(max, self.headroom)
+        self.running.followed(max, self.headroom, self.raised)
     }
 
     /// Move the slices' sum and max on past a block whose probabilities `slices` holds, under the
@@ -305,6 +335,7 @@ impl<E: Float> OnlineSoftmax<E> {
             dimension,
             slots,
             headroom: 0u32,
+            raised: 0u32,
         }
     }
 
