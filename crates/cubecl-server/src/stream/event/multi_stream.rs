@@ -15,8 +15,8 @@ use std::sync::Arc;
 ///
 /// # Assumptions
 ///
-/// - A buffer is written only by work on the stream that allocated it, or on a stream that
-///   resolved with it bound.
+/// - Every write to a buffer is enqueued on its owner no later than the resolution its bind
+///   cursor names.
 ///
 /// # Guarantees
 ///

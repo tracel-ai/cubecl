@@ -36,8 +36,8 @@ impl Eq for SharedBindingAnalysis {}
 ///
 /// # Assumptions
 ///
-/// - A binding's cursor, as the backend reports it, is the cursor of its owner's resolution that
-///   last wrote it.
+/// - Every write to a buffer is enqueued on its owner no later than the resolution its cursor,
+///   as the backend reports it, names: the resolution that allocated it.
 pub struct Aligner<B: EventStreamSyncer> {
     /// Each foreign binding of the task being aligned: its stream, its slot and its cursor.
     /// Scratch usage: filled and read within one alignment.

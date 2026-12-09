@@ -284,8 +284,8 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     ///
     /// # Errors
     ///
-    /// When the stream has no prepared capture whose window is still closed, or `caller` is not
-    /// the logical stream that prepared it.
+    /// When the stream has no prepared capture whose window is still closed, `caller` is not
+    /// the logical stream that prepared it, or no planning run is under way.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
         let stream = self.stream();
         // Refused before the drain: its fence, on a stream that records, would

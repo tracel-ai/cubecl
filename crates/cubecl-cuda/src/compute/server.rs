@@ -975,9 +975,6 @@ impl CudaServer {
         // refine this to minimize allocations.
         let mut tensor_maps = Vec::new();
 
-        // Resolving is also where a discarded launch's deferred allocations get their
-        // device backing, so this can fail on a device the measured plan does
-        // not fit — reported, not panicked.
         for resource in bindings.resources.into_iter() {
             match resource {
                 KernelResource::Buffer(binding) => {

@@ -900,10 +900,15 @@ impl<D: Driver> Command<'_, D> {
     /// Move what `stream_id`'s memory holds on outdated pages, with the copies
     /// queued on that stream.
     fn relocate_stream(&mut self, stream_id: StreamId, reason: RelocationReason) {
-        let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, stream_id, self.ctx);
-        let Some((stream, failures)) = self.streams.get_and_failures(&stream_id) else {
+        // A stream never created holds nothing to move.
+        if self.streams.get_mut(&stream_id).is_none() {
             return;
-        };
+        }
+        let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, stream_id, self.ctx);
+        let (stream, failures) = self
+            .streams
+            .get_and_failures(&stream_id)
+            .expect("the relocating stream should be created");
         stream
             .device_memory_mut()
             .relocate(&mut copier, reason, failures);

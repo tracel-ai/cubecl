@@ -25,7 +25,7 @@ pub trait EventStreamSyncer: 'static {
     /// When the driver cannot create the stream, e.g. on a device that is poisoned.
     fn create_stream(&self) -> Result<Self::Stream, ServerError>;
 
-    /// The cursor of the resolution of `stream` that last wrote the memory `handle` binds, or
+    /// The cursor of the resolution of `stream` that allocated the memory `handle` binds, or
     /// `u64::MAX` when `stream` never placed it, which makes a reader always wait.
     fn handle_cursor(stream: &Self::Stream, handle: &BufferBinding) -> u64;
 
