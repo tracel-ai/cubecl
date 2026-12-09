@@ -434,6 +434,23 @@ fn a_refused_send_posts_nothing_and_fails_the_read_of_its_recv() {
 }
 
 #[test_log::test]
+fn a_recv_that_cannot_join_tells_its_read_why() {
+    let (src, dst) = devices(70);
+    // The pair's ranks follow the devices, so the destination joins as rank 1.
+    Wire::between(src, dst)
+        .refused_rank
+        .store(1, Ordering::Relaxed);
+    let mut destination = FakeServer::new(dst);
+    let received = destination.unallocated();
+    let (_report, outcome) = SendOutcome::channel();
+
+    let _refused = destination.recv(received.clone(), STREAM, src, outcome);
+
+    let failure = destination.read_failure(&received);
+    assert!(failure.contains("the source could not join"), "{failure}");
+}
+
+#[test_log::test]
 fn a_send_that_cannot_set_up_tells_its_recv_why() {
     let (src, dst) = devices(20);
     Wire::between(src, dst)

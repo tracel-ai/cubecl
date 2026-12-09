@@ -430,10 +430,7 @@ pub trait CollectiveServer: ScopedWriter {
         // it has to fail on that rather than take those bytes for a result.
         let landing = match land(self, handle, stream_id, device_id_src, timing) {
             Ok(landing) => landing,
-            Err(error) => {
-                self.fail_writing(stream_id, written, error.clone());
-                return Err(error);
-            }
+            Err(error) => return Err(fail_landing(self, stream_id, written, error)),
         };
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| receive(server, landing, outcome))
@@ -606,6 +603,27 @@ fn post_send<S: CollectiveServer>(
     marks.ended(transfers, stream, ComputeWait::Now)?;
     drop(command);
     Ok(())
+}
+
+/// Settle `written`, the destination of a receive that failed with `error` before it landed, and
+/// answer `error`. A destination the receive never reserved has no slice to carry the failure, so
+/// the failure is recorded as the reason it was never allocated.
+fn fail_landing<S: CollectiveServer>(
+    server: &mut S,
+    stream_id: StreamId,
+    written: Vec<BufferBinding>,
+    error: ServerError,
+) -> ServerError {
+    let unallocated = written
+        .iter()
+        .filter(|binding| !binding.memory.descriptor().is_allocated());
+    for binding in unallocated {
+        server
+            .streams()
+            .fail_unallocated(&binding.memory, error.clone());
+    }
+    server.fail_writing(stream_id, written, error.clone());
+    error
 }
 
 /// Where a receive from `device_id_src` lands: the pair's transfers joined, and the memory of
