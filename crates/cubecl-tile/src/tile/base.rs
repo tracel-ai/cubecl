@@ -560,6 +560,24 @@ impl Tile {
         navigation::restricted_parts(self, dimension, index)
     }
 
+    /// Re-view this dense, unswizzled shared-memory tile at `width` values per line without
+    /// copying.
+    ///
+    /// # Assumptions
+    ///
+    /// - This tile is a plain, untiled, unswizzled shared-memory window in source order with
+    ///   `Overhang::Never` and no scales.
+    /// - `width` is a positive multiple of the tile's current vector size, and the innermost
+    ///   physical shape, outer strides, window bounds, and buffer offset are divisible by the
+    ///   widening factor.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where any Assumption is broken.
+    pub fn revectored(&self, #[comptime] width: usize) -> Tile {
+        navigation::revectored_parts(self, width)
+    }
+
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
     /// table unless an entry handed to this tile already named it. It is [`PageEntry::unlisted`]
     /// for a tile not read through a page table.
