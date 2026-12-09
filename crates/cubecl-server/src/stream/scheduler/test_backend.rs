@@ -108,7 +108,7 @@ pub fn scheduler() -> SchedulerMultiStream<MockTaskEnqueuer> {
 pub fn scheduler_with(strategy: SchedulerStrategy) -> SchedulerMultiStream<MockTaskEnqueuer> {
     SchedulerMultiStream::new(
         Arc::default(),
-        MockTaskEnqueuer::default(),
+        MockTaskEnqueuer,
         SchedulerMultiStreamOptions {
             max_stream_count: MAX_STREAM_COUNT,
             max_task_count: MAX_TASK_COUNT,
