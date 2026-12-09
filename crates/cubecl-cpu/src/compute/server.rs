@@ -341,7 +341,7 @@ impl CpuServer {
             return;
         }
         self.pause_when_compiling();
-        self.kernels.compile_queued(&self.scheduler.logger());
+        self.kernels.compile_queued(self.scheduler.logger());
         let mut resolving = core::mem::take(&mut self.resolving);
         let mut answering = core::mem::take(&mut self.answering);
         self.deferrer
@@ -408,7 +408,7 @@ impl CpuServer {
         id: &ArtifactId<BufferAlignment>,
     ) -> Result<CpuCompiledKernel, LaunchError> {
         self.kernels
-            .load(kernel, id, &self.scheduler.logger())
+            .load(kernel, id, self.scheduler.logger())
             .inspect(|_| {
                 self.loaded.insert(id.clone());
             })
@@ -1236,7 +1236,7 @@ impl Server for CpuServer {
     }
 
     fn compile_queued(&mut self) {
-        self.kernels.compile_queued(&self.scheduler.logger());
+        self.kernels.compile_queued(self.scheduler.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

@@ -352,7 +352,7 @@ mod tests {
     fn a_later_user_of_a_buffer_follows_its_foreign_writer_until_it_runs() {
         let mut scheduler = scheduler();
         let owned = binding_on(STREAM);
-        scheduler.register(OTHER, 1, &[STREAM], &[owned.clone()]);
+        scheduler.register(OTHER, 1, &[STREAM], core::slice::from_ref(&owned));
         let streams: Vec<_> = scheduler.streams_to_align(&owned).collect();
         assert_eq!(streams, [STREAM, OTHER]);
 
@@ -366,9 +366,9 @@ mod tests {
     fn a_write_by_the_owner_replaces_a_foreign_write() {
         let mut scheduler = scheduler();
         let owned = binding_on(STREAM);
-        scheduler.register(OTHER, 1, &[STREAM], &[owned.clone()]);
+        scheduler.register(OTHER, 1, &[STREAM], core::slice::from_ref(&owned));
 
-        scheduler.register(STREAM, 2, &[STREAM, OTHER], &[owned.clone()]);
+        scheduler.register(STREAM, 2, &[STREAM, OTHER], core::slice::from_ref(&owned));
 
         let streams: Vec<_> = scheduler.streams_to_align(&owned).collect();
         assert_eq!(streams, [STREAM]);

@@ -290,7 +290,7 @@ impl Server for CudaServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(&self.streams.logger());
+        self.ctx.compile_queued(self.streams.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -813,7 +813,7 @@ impl CudaServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<CudaCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger()) {
+        let err = match self.ctx.load_kernel(&*kernel, id, self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };

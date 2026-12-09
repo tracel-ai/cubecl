@@ -451,7 +451,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             kernel: kernel.id(),
             variant: layout,
         };
-        let loaded = self.pipelines.load(&*kernel, &id, &self.scheduler.logger());
+        let loaded = self.pipelines.load(&*kernel, &id, self.scheduler.logger());
         let WgpuCompiledKernel {
             pipeline,
             compiler_info,
@@ -564,7 +564,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn compile_queued(&mut self) {
-        self.pipelines.compile_queued(&self.scheduler.logger());
+        self.pipelines.compile_queued(self.scheduler.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

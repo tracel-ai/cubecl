@@ -21,7 +21,7 @@ pub struct CaptureRecorder {
     /// closes.
     recorded: Vec<WeakBufferBinding>,
     /// The pages the recorded launches were given memory on. Arrival usage: pushed per touch,
-    /// drained as the window closes.
+    /// handed off as the window closes.
     touched: Vec<TouchedPage>,
     /// What planning the work found, and the plan the recorded run follows.
     planner: AllocationPlanner,
@@ -99,9 +99,9 @@ impl CaptureRecorder {
         self.touched.push(TouchedPage { stream, location });
     }
 
-    /// The pages the recording touched, each once.
+    /// The pages the recording touched, each once. A hand-off: the graph owns the list.
     pub fn take_touched(&mut self) -> Vec<TouchedPage> {
-        let mut touched: Vec<_> = self.touched.drain(..).collect();
+        let mut touched = core::mem::take(&mut self.touched);
         touched.sort_unstable();
         touched.dedup();
         touched

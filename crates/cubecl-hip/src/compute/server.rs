@@ -306,7 +306,7 @@ impl Server for HipServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(&self.streams.logger());
+        self.ctx.compile_queued(self.streams.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -781,7 +781,7 @@ impl HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<HipCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger()) {
+        let err = match self.ctx.load_kernel(&*kernel, id, self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };
