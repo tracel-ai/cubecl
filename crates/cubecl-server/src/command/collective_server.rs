@@ -722,7 +722,7 @@ impl<S: CollectiveServer> CommunicationMarks<S> {
 
     /// These marks, unless `stream` is capturing a graph, whose recording takes no timing event.
     fn unless_capturing(self, stream: &mut impl DeviceStream) -> Self {
-        match stream.capturing().is_recording() {
+        match stream.capturing_mut().is_recording() {
             true => Self::untimed(),
             false => self,
         }

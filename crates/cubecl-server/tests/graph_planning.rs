@@ -121,7 +121,7 @@ impl FakeServer {
         let location = location(handle);
         self.command(stream)
             .stream()
-            .capturing()
+            .capturing_mut()
             .touch(stream, location);
     }
 
@@ -129,7 +129,7 @@ impl FakeServer {
     fn bytes(&mut self, stream: StreamId, handle: &Handle) -> &'static mut [u8] {
         self.command(stream)
             .stream()
-            .device_memory()
+            .device_memory_mut()
             .get_resource(handle.memory.clone().binding(), None, None)
             .unwrap()
             .write()

@@ -347,7 +347,9 @@ impl ScopedWriter for FakeServer {
     }
 
     fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
-        self.streams.get_mut(&stream).map(DeviceStream::capturing)
+        self.streams
+            .get_mut(&stream)
+            .map(DeviceStream::capturing_mut)
     }
 }
 

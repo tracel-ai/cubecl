@@ -32,6 +32,15 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     }
 
     /// The current stream.
+    pub fn current(&self) -> &B::Stream {
+        self.tainter
+            .pool()
+            .get(&self.current)
+            .expect("the current stream should be created by resolving it")
+            .stream()
+    }
+
+    /// The current stream, mutably.
     pub fn current_mut(&mut self) -> &mut B::Stream {
         self.current_and_failures().0
     }

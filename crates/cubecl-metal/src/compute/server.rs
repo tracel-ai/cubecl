@@ -627,7 +627,7 @@ impl Server for MetalServer {
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
         if let Ok(mut command) = self.command_no_inputs(stream_id) {
-            command.stream().device_memory().mode(mode);
+            command.stream().device_memory_mut().mode(mode);
         }
     }
 }

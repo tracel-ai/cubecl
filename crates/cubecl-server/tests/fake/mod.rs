@@ -127,7 +127,11 @@ impl DeviceStream for FakeStream {
     type HostStorage = BytesStorage;
     type Signal = ();
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<Self::DeviceStorage> {
+    fn device_memory(&self) -> &MemoryManagement<Self::DeviceStorage> {
+        &self.device_memory
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<Self::DeviceStorage> {
         &mut self.device_memory
     }
 
@@ -139,11 +143,19 @@ impl DeviceStream for FakeStream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_memory(&mut self) -> &mut InfoMemory<FlakyStorage> {
+    fn info_memory(&self) -> &InfoMemory<FlakyStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<FlakyStorage> {
         &mut self.info_memory
     }
 
