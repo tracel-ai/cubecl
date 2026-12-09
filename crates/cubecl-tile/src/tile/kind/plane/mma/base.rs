@@ -2,19 +2,18 @@
 
 use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::tile::kind::base::TileKindExpand;
-use crate::tile::kind::plane::cells::laid_out;
-use crate::tile::kind::plane::cells::store_cells;
 use crate::tile::kind::plane::mma::lane_runs::{
     instruction_depth, lane_run_steps, load_lane_runs, loads_one_deep_run, mma_execute_lane_runs,
 };
 use crate::tile::kind::plane::mma::steps::load_in_steps;
 use cubecl::{
     cmma::{LdMatrixForm, MatrixIdent, MatrixLayout, MmaDefinition},
-    ir::{AccumulatorAsA, ElementPositions},
     prelude::*,
 };
 
 use super::block_scaled::*;
+use super::drain;
+use super::slices;
 use super::widths::*;
 use crate::algebra::monoid::Monoid;
 use crate::operand::boundary::Boundary;
@@ -22,12 +21,11 @@ use crate::operand::copy_engine::{CopyEngine, MemoryKind, MoveDestination, MoveF
 use crate::operand::packing::Packing;
 use crate::ops::matmul::instruction::{Instruction, MmaOperands, MmaShape};
 use crate::ops::matmul::leaf::mma as mma_leaf;
-use crate::ops::matmul::mma_io::LaneVectors;
 use crate::ops::matmul::mma_io::{KeyOrder, LoadMethod, MmaIo};
 use crate::space::base::Space;
 use crate::stage::pipeline::pipelining::FragmentLoads;
 use crate::tile::base::Tile;
-use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::cell_scales::CellScales;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::view::matrix::MatrixView;
@@ -37,7 +35,7 @@ use crate::tile::kind::plane::load_matrix::{
 };
 use crate::tile::kind::procedural::kind::Procedural;
 use crate::tile::kind::raw::{Raw, Registers};
-use crate::tile::slices::{Broadcast, DimensionSlices};
+use crate::tile::slices::Broadcast;
 
 /// One manual-mma fragment: a role's registers plus the shape and transport it dispatches on.
 /// `Clone` duplicates the handle, not the registers.
@@ -213,38 +211,7 @@ impl MmaData {
         scales: &mut CellScales,
         #[comptime] origin: (usize, usize),
     ) {
-        let MmaShape { m, n, k } = comptime!(self.spec.shape);
-        let def = MmaDefinition::<T, T, T>::new(m, n, k);
-        let layout = comptime!(self.spec.layout);
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let positions = def.element_positions(MatrixIdent::Accumulator);
-        let positions = comptime!(
-            positions.expect("a device with a manual mma should state its lanes' positions")
-        );
-        let acc = self.acc_registers_mut::<T>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let mut cells = Sequence::<HeldCell>::new();
-            #[unroll]
-            for e in 0..vector_size {
-                let nth = comptime!(i * vector_size + e);
-                let (row, col) =
-                    def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::Accumulator);
-                let (row, col) = laid_out(row, col, layout);
-                cells.push(HeldCell {
-                    row: row + comptime!(origin.0 as u32),
-                    col: col + comptime!(origin.1 as u32),
-                    first_unit: comptime!({
-                        let (row, col) = match (positions.of_nth(0, nth), layout) {
-                            ((row, col), MatrixLayout::RowMajor) => (row, col),
-                            ((row, col), _) => (col, row),
-                        };
-                        Some((row + origin.0, col + origin.1))
-                    }),
-                });
-            }
-            acc[i] = scales.applied::<T, NA>(acc[i], &cells);
-        }
+        drain::scale::<T>(self, scales, origin)
     }
 
     /// Fill this fragment from `src`'s window by the role's transport, a fragment deeper than its
@@ -385,33 +352,12 @@ impl MmaData {
         mem: &mut Memory,
         #[comptime] space: &Space,
     ) {
-        let MmaShape { m, n, k } = comptime!(self.spec.shape);
-        let layout = comptime!(self.spec.layout);
-        let def = MmaDefinition::<T, T, T>::new(m, n, k);
-        match &self.fragment {
-            MmaFragment::Acc(f) => {
-                store_cells::<T, Out, T, T, T>(mem, f.at::<T>(), &def, layout, space)
-            }
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData::store: only an accumulator fragment drains to memory")
-            }
-        }
+        drain::store_cast_window::<T, Out>(self, mem, space)
     }
-}
 
-/// An accumulator read where its units hold it: each register vector runs along one row of the
-/// fragment, and a row's cells lie across the units [`MmaDefinition::position_of_nth`] says share
-/// it. Slot `first + i` of the arrays these take or return is the row of the unit's register
-/// vector `i`, so each unit keeps the state of its own rows and no others.
-#[cube]
-impl MmaData {
     /// Rows of this accumulator one unit holds cells of, one per register vector.
     pub fn rows_per_unit<E: Numeric>(&self) -> comptime_type!(usize) {
-        let def = self.definition::<E>();
-        def.vectors_per_lane(MatrixIdent::Accumulator)
+        slices::rows_per_unit::<E>(self)
     }
 
     /// `self[r, c] = self[r, c] · scale + bias[r, c]`, `bias` read at the cell's coordinates in
@@ -423,52 +369,23 @@ impl MmaData {
         #[comptime] space: &Space,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let acc = self.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let mut vector = acc[i];
-            #[unroll]
-            for e in 0..vector_size {
-                let (row, col) = held_cell(&def, comptime!(i * vector_size + e), origin);
-                let cell = bias.value_at::<E>(row, col, space);
-                vector.insert(e, vector.extract(e) * scale + cell);
-            }
-            acc[i] = vector;
-        }
+        slices::scale_add_along::<E>(self, scale, bias, space, origin)
     }
 
     /// `self[r, c] = self[r, c] · exp(bias[r, c])` over this fragment, which lies at `origin` of a
-    /// tile over `space` ([`DimensionSlices::mul_exp`]).
+    /// tile over `space` ([`DimensionSlices::mul_exp`](crate::DimensionSlices::mul_exp)).
     pub fn mul_exp_along<E: Float>(
         &mut self,
         bias: &Procedural,
         #[comptime] space: &Space,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let acc = self.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let mut vector = acc[i];
-            #[unroll]
-            for e in 0..vector_size {
-                let (row, col) = held_cell(&def, comptime!(i * vector_size + e), origin);
-                let cell = bias.value_at::<E>(row, col, space);
-                vector.insert(
-                    e,
-                    DimensionSlices::mul_exp_cell::<E>(vector.extract(e), cell),
-                );
-            }
-            acc[i] = vector;
-        }
+        slices::mul_exp_along::<E>(self, bias, space, origin)
     }
 
     /// `self[r, c] = exp(self[r, c] · scale + bias[r, c] − logsumexp[r, c])` over this fragment,
-    /// which lies at `origin` of a tile over `space`: each cell reads `logsumexp` where `broadcast`
-    /// puts it, a row's value or a column's ([`DimensionSlices::probabilities`]).
+    /// which lies at `origin` of a tile over `space`
+    /// ([`DimensionSlices::probabilities`](crate::DimensionSlices::probabilities)).
     pub fn probabilities_along<E: Float>(
         &mut self,
         scale: E,
@@ -478,30 +395,12 @@ impl MmaData {
         #[comptime] broadcast: Broadcast,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let (first, per_row, per_col) = broadcast.strides();
-        let size!(W) = 1usize;
-        let read = logsumexp.flat::<E, W>();
-        let acc = self.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let mut vector = acc[i];
-            #[unroll]
-            for e in 0..vector_size {
-                let (row, col) = held_cell(&def, comptime!(i * vector_size + e), origin);
-                let score = vector.extract(e) * scale + bias.value_at::<E>(row, col, space);
-                let at = first + row as usize * per_row + col as usize * per_col;
-                let held = read.read(at).extract(0usize);
-                vector.insert(e, DimensionSlices::exp_minus_cell::<E>(score, held));
-            }
-            acc[i] = vector;
-        }
+        slices::probabilities_along::<E>(self, scale, bias, logsumexp, space, broadcast, origin)
     }
 
     /// `self[r, c] = probabilities[r, c] · (self[r, c] − delta[r, c])` over this fragment and
-    /// `probabilities`, a fragment laid as this one is, at `origin` of a tile over `space`: each
-    /// cell reads `delta` where `broadcast` puts it ([`DimensionSlices::softmax_gradient`]).
+    /// `probabilities`
+    /// ([`DimensionSlices::softmax_gradient`](crate::DimensionSlices::softmax_gradient)).
     pub fn softmax_gradient_along<E: Float>(
         &mut self,
         probabilities: &MmaData,
@@ -509,31 +408,11 @@ impl MmaData {
         #[comptime] broadcast: Broadcast,
         #[comptime] origin: (usize, usize),
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let (first, per_row, per_col) = broadcast.strides();
-        let size!(W) = 1usize;
-        let read = delta.flat::<E, W>();
-        let held = probabilities.acc_registers::<E>();
-        let acc = self.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let mut vector = acc[i];
-            let probability = held[i];
-            #[unroll]
-            for e in 0..vector_size {
-                let (row, col) = held_cell(&def, comptime!(i * vector_size + e), origin);
-                let at = first + row as usize * per_row + col as usize * per_col;
-                let gradient = vector.extract(e) - read.read(at).extract(0usize);
-                vector.insert(e, probability.extract(e) * gradient);
-            }
-            acc[i] = vector;
-        }
+        slices::softmax_gradient_along::<E>(self, probabilities, delta, broadcast, origin)
     }
 
     /// `values[first + r]` written at cell `origin + r` of `window` for every row `r` this unit
-    /// holds cells of, by the one unit holding the row's first column: each of the fragment's
-    /// rows written once.
+    /// holds cells of, by the one unit holding the row's first column.
     pub fn store_along<E: Float>(
         &self,
         values: &Array<E>,
@@ -541,174 +420,53 @@ impl MmaData {
         #[comptime] first: usize,
         #[comptime] origin: usize,
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let size!(W) = 1usize;
-        let mut view = window.flat_mut::<E, W>();
-        #[unroll]
-        for i in 0..self.rows_per_unit::<E>() {
-            let (row, column) = def.position_of_nth(
-                UNIT_POS_PLANE,
-                comptime!((i * vector_size) as u32),
-                MatrixIdent::Accumulator,
-            );
-            if column == 0 {
-                view.write(
-                    comptime!(origin) + row as usize,
-                    Vector::cast_from(values[first + i]),
-                );
-            }
-        }
+        slices::store_along::<E>(self, values, window, first, origin)
     }
 
     /// `self[r, :] *= factors[first + r]` for every row `r` this unit holds cells of.
     pub fn mul_along<E: Numeric>(&mut self, factors: &Array<E>, #[comptime] first: usize) {
-        let acc = self.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            acc[i] *= Vector::cast_from(factors[first + i]);
-        }
+        slices::mul_along::<E>(self, factors, first)
     }
 
     /// `factors[first + r]` for each row `r` this unit holds cells of, in the order
-    /// [`mul_along`](Self::mul_along) reads them, from `factors` holding every row of the
-    /// fragment. Each row is picked by select among the rows its element can sit in on any lane,
-    /// rather than read at an index the unit computes, so `factors` stays in registers.
-    #[allow(clippy::needless_range_loop)] // `#[unroll]` requires a range loop.
+    /// [`mul_along`](Self::mul_along) reads them.
     pub fn held_rows<E: Numeric>(&self, factors: &Array<E>, #[comptime] first: usize) -> Array<E> {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let elems = def.num_elems(MatrixIdent::Accumulator);
-        let elems_per_lane = def.elems_per_lane(MatrixIdent::Accumulator);
-        let positions = def.element_positions(MatrixIdent::Accumulator);
-        let positions = comptime!(
-            positions.expect("a device with a manual mma should state its lanes' positions")
-        );
-        let rows = self.rows_per_unit::<E>();
-        let mut held = Array::<E>::new(rows);
-        #[unroll]
-        for i in 0..rows {
-            let nth = comptime!(i * vector_size);
-            let (row, _) =
-                def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::Accumulator);
-            // The rows any lane's element can sit in, a few of the fragment's rows: the factor is
-            // picked among them with selects, kept in registers with no branch.
-            let candidates = comptime!(rows_of_nth(&positions, elems / elems_per_lane, nth));
-            let mut factor = factors[comptime!(first + candidates[0])];
-            #[unroll]
-            for c in 1..candidates.len() {
-                let candidate = comptime!(candidates[c]);
-                factor = select(
-                    row == comptime!(candidate as u32),
-                    factors[first + candidate],
-                    factor,
-                );
-            }
-            held[i] = factor;
-        }
-        held
+        slices::held_rows::<E>(self, factors, first)
     }
 
     /// `slots[first + i]` combined under `monoid` with this unit's cells on the row of its vector
-    /// `i`: the unit's own part of each row, which
-    /// [`reduce_across_units`](Self::reduce_across_units) completes. A unit may hold one row in
-    /// several vectors (RDNA4 holds a row a cell a vector), so each vector's slot takes every
-    /// vector on its row.
-    ///
-    /// Whether two vectors share a row is read at lane 0, where both positions are constants the
-    /// compiler evaluates, as in `reduce_across_units`.
+    /// `i`.
     pub fn reduce_own_cells<E: Numeric>(
         &self,
         slots: &mut Array<E>,
         #[comptime] first: usize,
         #[comptime] monoid: Monoid,
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let acc = self.acc_registers::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let nth = comptime!((i * vector_size) as u32);
-            let (row, _) = def.position_of_nth(0u32, nth, MatrixIdent::Accumulator);
-            let mut slot = slots[first + i];
-            #[unroll]
-            for j in 0..acc.len() {
-                let other = comptime!((j * vector_size) as u32);
-                let (other_row, _) = def.position_of_nth(0u32, other, MatrixIdent::Accumulator);
-                if other_row == row {
-                    slot = combined_with::<E>(slot, acc[j], vector_size, monoid);
-                }
-            }
-            slots[first + i] = slot;
-        }
+        slices::reduce_own_cells::<E>(self, slots, first, monoid)
     }
 
     /// Each row's slot, from `first` on, combined under `monoid` over the units that share the
-    /// row: a butterfly over the lane bits that leave the row in place.
-    ///
-    /// Whether a lane bit moves a row is read at lane 0, where both positions are constants the
-    /// compiler evaluates, so a bit that moves it costs no shuffle. That holds for a layout whose
-    /// row is a function of some of the lane's bits, as the manual-mma layouts are; the register
-    /// attention's component test checks it on every lane.
+    /// row.
     pub fn reduce_across_units<E: Numeric>(
         &self,
         slots: &mut Array<E>,
         #[comptime] first: usize,
         #[comptime] monoid: Monoid,
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let rows = def.vectors_per_lane(MatrixIdent::Accumulator);
-        let width = mma_plane_width();
-        let lane_bits = comptime!(width.trailing_zeros() as usize);
-        #[unroll]
-        for i in 0..rows {
-            let nth = comptime!((i * vector_size) as u32);
-            let (row, _) = def.position_of_nth(0u32, nth, MatrixIdent::Accumulator);
-            let mut value = slots[first + i];
-            #[unroll]
-            for bit in 0..lane_bits {
-                let mask = 1u32 << bit;
-                let (other_row, _) = def.position_of_nth(mask, nth, MatrixIdent::Accumulator);
-                if other_row == row {
-                    value = monoid.combine::<E>(value, plane_shuffle_xor(value, mask));
-                }
-            }
-            slots[first + i] = value;
-        }
+        slices::reduce_across_units::<E>(self, slots, first, monoid)
     }
-}
 
-#[cube]
-impl MmaData {
-    /// Whether the `A` a contraction rereads this accumulator's cells of `E` as, holds them in
-    /// another order than they lie here: an 8-bit `A` vector two accumulator vectors long, whose
-    /// halves lie a row of vectors apart ([`accumulators_as_a`]). An `A` vector as long as the
-    /// accumulator's, as RDNA4's 8-bit one is, holds its columns as they lie.
+    /// Whether the `A` a contraction rereads this accumulator's cells of `E` as holds them in
+    /// another order than they lie here ([`drain::accumulators_as_a`]).
     pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
-        let def =
-            MmaDefinition::<E, E, E>::new(self.spec.shape.m, self.spec.shape.n, self.spec.shape.n);
-        let acc_width = def.vector_size(MatrixIdent::Accumulator);
-        let a_width = def.vector_size(MatrixIdent::A);
-        let bytes = E::size().comptime();
-        comptime!(bytes == 1 && a_width != acc_width)
+        drain::reorders_as_a::<E>(self)
     }
 
     /// This accumulator with each cell cast to `E` in the register that holds it.
     pub fn cast<A: Numeric, E: Numeric>(&self) -> MmaData {
-        let acc = self.acc_registers::<A>();
-        let mut cast = MmaData::acc::<E>(comptime!(self.spec));
-        let registers = cast.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            registers[i] = Vector::cast_from(acc[i]);
-        }
-        cast
+        drain::cast::<A, E>(self)
     }
-}
 
-#[cube]
-impl MmaData {
     /// Fill this fragment, an `A`, from `src`'s window of values of `R`, each cast as it is read: a
     /// unit's run of `k` a line at a time, or out of the line that holds it, read as the window guards its bounds, so the window may
     /// run past the problem's edge. A fragment deeper than its instruction fills a step at a time,
@@ -763,56 +521,59 @@ impl MmaData {
 
     /// Each row's max, starting from `seed`'s, over the units that share it.
     pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
-        let rows = self.rows_per_unit::<E>();
-        let mut maxima = Array::<E>::new(rows);
-        #[unroll]
-        for i in 0..rows {
-            maxima[i] = seed[i];
-        }
-        self.reduce_own_cells(&mut maxima, 0usize, Monoid::Max);
-        self.reduce_across_units(&mut maxima, 0usize, Monoid::Max);
-        maxima
+        slices::maxima_along::<E>(self, seed)
     }
 
     /// Each row's sum over the units that share it.
     pub fn sums_along<E: Float>(&self) -> Array<E> {
-        let rows = self.rows_per_unit::<E>();
-        let mut sums = Array::<E>::new(rows);
-        #[unroll]
-        for i in 0..rows {
-            sums[i] = E::from_int(0);
-        }
-        self.reduce_own_cells(&mut sums, 0usize, Monoid::Sum);
-        self.reduce_across_units(&mut sums, 0usize, Monoid::Sum);
-        sums
+        slices::sums_along::<E>(self)
     }
 
     /// `self[r, c] = 2^(self[r, c] · scale − offsets[first + r])`
-    /// ([`DimensionSlices::exp2_scaled_minus_cell`]).
+    /// ([`DimensionSlices::exp2_scaled_minus_cell`](crate::DimensionSlices::exp2_scaled_minus_cell)).
     pub fn exp2_scaled_minus_along<E: Float>(
         &mut self,
         scale: E,
         offsets: &Array<E>,
         #[comptime] first: usize,
     ) {
-        let def = self.definition::<E>();
-        let vector_size = def.vector_size(MatrixIdent::Accumulator);
-        let acc = self.acc_registers_mut::<E>();
-        #[unroll]
-        for i in 0..acc.len() {
-            let mut vector = acc[i];
-            #[unroll]
-            for e in 0..vector_size {
-                vector.insert(
-                    e,
-                    DimensionSlices::exp2_scaled_minus_cell::<E>(
-                        vector.extract(e),
-                        scale,
-                        offsets[first + i],
-                    ),
-                );
+        slices::exp2_scaled_minus_along::<E>(self, scale, offsets, first)
+    }
+
+    /// Assemble an `MmaData` from its fragment registers and spec.
+    pub fn from_parts(fragment: MmaFragment, #[comptime] spec: MmaFragmentSpec) -> MmaData {
+        MmaData { fragment, spec }
+    }
+
+    /// The instruction this fragment's `m × n × k` names, at `E` in every role.
+    pub fn definition<E: Numeric>(&self) -> MmaDefinition<E, E, E> {
+        MmaDefinition::<E, E, E>::new(self.spec.shape.m, self.spec.shape.n, self.spec.shape.k)
+    }
+
+    /// The registers of an accumulator fragment, panicking on an operand fragment.
+    pub fn acc_registers<E: Numeric>(&self) -> &Array<Vector<E, NA>> {
+        match &self.fragment {
+            MmaFragment::Acc(f) => f.at::<E>(),
+            MmaFragment::Lhs(_)
+            | MmaFragment::Rhs(_)
+            | MmaFragment::LhsBlockScaled(..)
+            | MmaFragment::RhsBlockScaled(..) => {
+                panic!("MmaData: an operand fragment's cells are contracted, not read by rows")
             }
-            acc[i] = vector;
+        }
+    }
+
+    /// Mutable access to the registers of an accumulator fragment, panicking on an operand
+    /// fragment.
+    pub fn acc_registers_mut<E: Numeric>(&mut self) -> &mut Array<Vector<E, NA>> {
+        match &mut self.fragment {
+            MmaFragment::Acc(f) => f.at_mut::<E>(),
+            MmaFragment::Lhs(_)
+            | MmaFragment::Rhs(_)
+            | MmaFragment::LhsBlockScaled(..)
+            | MmaFragment::RhsBlockScaled(..) => {
+                panic!("MmaData: an operand fragment's cells are contracted, not read by rows")
+            }
         }
     }
 }
@@ -878,11 +639,6 @@ impl MmaData {
         MmaData { fragment, spec }
     }
 
-    /// The instruction this fragment's `m × n × k` names, at `E` in every role.
-    fn definition<E: Numeric>(&self) -> MmaDefinition<E, E, E> {
-        MmaDefinition::<E, E, E>::new(self.spec.shape.m, self.spec.shape.n, self.spec.shape.k)
-    }
-
     /// A `B` fragment's registers, which only a `B` holds.
     fn rhs_registers_mut<T: Numeric>(&mut self) -> &mut Array<Vector<T, NR>> {
         match &mut self.fragment {
@@ -892,30 +648,6 @@ impl MmaData {
             | MmaFragment::LhsBlockScaled(..)
             | MmaFragment::RhsBlockScaled(..) => {
                 panic!("MmaData::load_pair_window: only a `B` loads in pairs, beside a `B`")
-            }
-        }
-    }
-
-    fn acc_registers<E: Numeric>(&self) -> &Array<Vector<E, NA>> {
-        match &self.fragment {
-            MmaFragment::Acc(f) => f.at::<E>(),
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData: an operand fragment's cells are contracted, not read by rows")
-            }
-        }
-    }
-
-    fn acc_registers_mut<E: Numeric>(&mut self) -> &mut Array<Vector<E, NA>> {
-        match &mut self.fragment {
-            MmaFragment::Acc(f) => f.at_mut::<E>(),
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData: an operand fragment's cells are contracted, not read by rows")
             }
         }
     }
@@ -936,7 +668,7 @@ impl MmaData {
 
 /// The plane width the manual-mma layouts are stated for, read off the target at expansion.
 #[cube]
-fn mma_plane_width() -> comptime_type!(u32) {
+pub fn mma_plane_width() -> comptime_type!(u32) {
     intrinsic!(|scope| scope.state().target_properties.mma.const_plane_lane_count)
 }
 
@@ -1374,7 +1106,7 @@ fn strided_cell(row: u32, col: u32, stride: u32, #[comptime] transposed: bool) -
 }
 
 /// The row a `B` fragment reads for its cell at `row` under `keys`: the row itself, or, where its
-/// `A` is a run of 8-bit accumulators ([`accumulators_as_a`]), the accumulator column the `A` holds
+/// `A` is a run of 8-bit accumulators ([`drain::accumulators_as_a`]), the accumulator column the `A` holds
 /// at that `k`. Each `A` vector there holds two accumulators' vectors side by side, so `k` within a
 /// 16-wide half reads as `(unit's group) · 4 + (accumulator parity) · 2 + cell`, and the column is
 /// `accumulator · 8 + group · 2 + cell`.
@@ -1722,239 +1454,6 @@ fn covered_edges(space: &Space, ident: MatrixIdent, edges: (usize, usize)) -> (u
     }
 }
 
-/// Where the `nth` cell of an accumulator this unit holds lies, in the tile the accumulator is at
-/// `origin` of.
-#[cube]
-fn held_cell<A: Numeric, B: Numeric, CD: Numeric>(
-    def: &MmaDefinition<A, B, CD>,
-    #[comptime] nth: usize,
-    #[comptime] origin: (usize, usize),
-) -> (u32, u32) {
-    let (row, col) = def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::Accumulator);
-    (
-        row + comptime!(origin.0 as u32),
-        col + comptime!(origin.1 as u32),
-    )
-}
-
-/// A run of accumulators along `k`, `accs`, regrouped as the `A` operand of an `m × n × k`
-/// contraction, each of them `m` high and an equal share of `k` wide: for 16-bit operands the
-/// manual-mma layouts put an accumulator's cell `e` where the operand's cell `e` of the same
-/// columns is, and the operand holds its columns' shares one after another, so a product
-/// contracting its own output reads it without moving a cell between units, whatever widths the
-/// two group their cells in (RDNA4 holds an accumulator's row a cell a vector, its `A` the same
-/// row in one vector). A run of one is an accumulator as deep as it is wide; a longer run is
-/// what lets the product contract on an instruction deeper than the accumulators are wide.
-///
-/// An 8-bit `A` holds twice an accumulator vector's cells in each of its vectors, along one row
-/// as the accumulator's are: each holds two accumulators' vectors of the same row side by side,
-/// so no cell moves between units, but the columns it holds at each `k` are not the instruction's.
-/// The `B` it is contracted with reads its rows in that order ([`KeyOrder::AccumulatorRun`]). A
-/// wider operand's `A` lays its cells otherwise (a `tf32` one along the columns first), and is
-/// refused.
-///
-/// Where each half of the plane holds a row's columns of one parity and the `A` the whole row in
-/// both ([`AccumulatorAsA::HalvesByParity`], RDNA3), each lane takes the other parity's cells from
-/// the lane half a plane away, one exchange a cell.
-///
-/// The `A` lies row-major, as the accumulators hold their rows, whatever layout `spec` states.
-///
-/// # Assumptions
-///
-/// - The target reads an accumulator as the next product's `A` in registers
-///   ([`MmaProperties::accumulator_as_a`](cubecl::ir::MmaProperties::accumulator_as_a) is
-///   `Some`).
-/// - Each accumulator is one instruction deep: `spec`'s `k` is its instruction's depth.
-#[cube]
-pub fn accumulators_as_a<L: Numeric>(
-    accs: &Sequence<MmaData>,
-    #[comptime] spec: MmaFragmentSpec,
-) -> MmaData {
-    let target = comptime::target_properties().comptime();
-    match target.mma.accumulator_as_a() {
-        Some(AccumulatorAsA::HalvesByParity) => {
-            accumulators_across_halves_as_a::<L>(accs, spec, target.mma.const_plane_lane_count)
-        }
-        Some(AccumulatorAsA::AsHeld) => accumulators_held_as_a::<L>(accs, spec),
-        None => panic!(
-            "accumulators_as_a: the target should read an accumulator as the A operand in registers"
-        ),
-    }
-}
-
-/// Accumulator `j` of `accs`, the registers [`accumulators_as_a`] rereads.
-#[cube]
-fn accumulator_at<L: Numeric>(
-    accs: &Sequence<MmaData>,
-    #[comptime] j: usize,
-) -> &Array<Vector<L, NA>> {
-    match &accs.index(j).fragment {
-        MmaFragment::Acc(acc) => acc.at::<L>(),
-        MmaFragment::Lhs(_)
-        | MmaFragment::Rhs(_)
-        | MmaFragment::LhsBlockScaled(..)
-        | MmaFragment::RhsBlockScaled(..) => {
-            panic!("accumulators_as_a: only an accumulator is reread as the A operand")
-        }
-    }
-}
-
-/// [`accumulators_as_a`] where a lane holds its accumulators' cells as it holds them of the `A`.
-#[cube]
-fn accumulators_held_as_a<L: Numeric>(
-    accs: &Sequence<MmaData>,
-    #[comptime] spec: MmaFragmentSpec,
-) -> MmaData {
-    let MmaShape { m, n, k } = spec.shape;
-    let depth = instruction_depth::<L>(spec.shape);
-    comptime!(assert!(
-        depth == k,
-        "accumulators_as_a: accumulators read as the A operand are one instruction deep; a \
-         {k}-deep contraction of them would hold `k` in lane runs, which their cells do not lie in"
-    ));
-    let count = comptime!(accs.len());
-    comptime!(assert!(
-        k.is_multiple_of(count),
-        "accumulators_as_a: {count} accumulators share the {k} columns of the A operand unevenly"
-    ));
-    let width = k / count;
-    let acc_def = MmaDefinition::<L, L, L>::new(m, width, width);
-    let a_def = MmaDefinition::<L, L, L>::new(m, n, k);
-    register_lhs_size::<L>(&a_def);
-    let acc_regs = acc_def.vectors_per_lane(MatrixIdent::Accumulator);
-    let acc_width = acc_def.vector_size(MatrixIdent::Accumulator);
-    let a_regs = a_def.vectors_per_lane(MatrixIdent::A);
-    let a_width = a_def.vector_size(MatrixIdent::A);
-    let bytes = L::size().comptime();
-    let order = comptime!(KeyOrder::rereading(
-        bytes,
-        LaneVectors {
-            width: acc_width,
-            count: acc_regs
-        },
-        LaneVectors {
-            width: a_width,
-            count: a_regs
-        },
-    ));
-    comptime!(assert!(
-        order.is_some(),
-        "accumulators_as_a: a {bytes}-byte A of {a_regs} vectors of {a_width} lays its cells \
-         otherwise than accumulators of {acc_regs} vectors of {acc_width}"
-    ));
-    // Accumulator vectors one `A` vector holds side by side, on the same row.
-    let side_by_side = comptime!(a_width / acc_width);
-    let acc_cells = comptime!(acc_regs * acc_width);
-    comptime!(assert!(
-        count * acc_cells == a_regs * a_width,
-        "accumulators_as_a: {count} accumulators of {m}x{width} hold {} cells a unit, and the A \
-         operand of an {m}x{n}x{k} contraction {}",
-        count * acc_cells,
-        a_regs * a_width
-    ));
-    let mut registers = Array::<Vector<L, NL>>::new(a_regs);
-    #[unroll]
-    for j in 0..count {
-        let acc = accumulator_at::<L>(accs, j);
-        #[unroll]
-        for i in 0..acc_regs {
-            #[unroll]
-            for e in 0..acc_width {
-                let (register, slot) = comptime!(match order {
-                    Some(KeyOrder::AsLaid) =>
-                        register_slot((j * acc_regs + i) * acc_width + e, a_width),
-                    _ => (
-                        i + acc_regs * (j / side_by_side),
-                        acc_width * (j % side_by_side) + e,
-                    ),
-                });
-                let mut vector = registers[register];
-                vector.insert(slot, acc[i].extract(e));
-                registers[register] = vector;
-            }
-        }
-    }
-    MmaData {
-        fragment: MmaFragment::new_Lhs(Raw::<Registers<NL>>::of::<L>(registers)),
-        spec: comptime!(MmaFragmentSpec {
-            layout: MatrixLayout::RowMajor,
-            ..spec
-        }),
-    }
-}
-
-/// [`accumulators_as_a`] across the halves of a plane of `lanes` lanes: the `n`th cell of
-/// accumulator `j` a lane holds is its row's column `2n` in the first half and `2n + 1` in the
-/// second, which is the `A`'s cell `j · width + 2n` or `+ 1`; each lane sends its cell to the lane
-/// half a plane away and keeps the one it gets for the other parity.
-#[cube]
-fn accumulators_across_halves_as_a<L: Numeric>(
-    accs: &Sequence<MmaData>,
-    #[comptime] spec: MmaFragmentSpec,
-    #[comptime] lanes: u32,
-) -> MmaData {
-    let MmaShape { m, n, k } = spec.shape;
-    let depth = instruction_depth::<L>(spec.shape);
-    comptime!(assert!(
-        depth == k,
-        "accumulators_as_a: accumulators read as the A operand are one instruction deep; a \
-         {k}-deep contraction of them would hold `k` in lane runs, which their cells do not lie in"
-    ));
-    let count = comptime!(accs.len());
-    comptime!(assert!(
-        k.is_multiple_of(count),
-        "accumulators_as_a: {count} accumulators share the {k} columns of the A operand unevenly"
-    ));
-    let width = k / count;
-    let acc_def = MmaDefinition::<L, L, L>::new(m, width, width);
-    let a_def = MmaDefinition::<L, L, L>::new(m, n, k);
-    register_lhs_size::<L>(&a_def);
-    let acc_regs = acc_def.vectors_per_lane(MatrixIdent::Accumulator);
-    let acc_width = acc_def.vector_size(MatrixIdent::Accumulator);
-    let a_regs = a_def.vectors_per_lane(MatrixIdent::A);
-    let a_width = a_def.vector_size(MatrixIdent::A);
-    let acc_cells = comptime!(acc_regs * acc_width);
-    comptime!(assert!(
-        2 * acc_cells == width && count * width == a_regs * a_width,
-        "accumulators_as_a: {count} accumulators of {m}x{width} hold {acc_cells} cells a lane, \
-         half of each row, and the A operand of an {m}x{n}x{k} contraction {}",
-        a_regs * a_width
-    ));
-    let half = lanes / 2;
-    let second_half = UNIT_POS_PLANE >= half;
-    let mut registers = Array::<Vector<L, NL>>::new(a_regs);
-    #[unroll]
-    for j in 0..count {
-        let acc = accumulator_at::<L>(accs, j);
-        #[unroll]
-        for i in 0..acc_regs {
-            #[unroll]
-            for e in 0..acc_width {
-                let held = acc[i].extract(e);
-                let sent = plane_shuffle_xor(held, half);
-                let even = select(second_half, sent, held);
-                let odd = select(second_half, held, sent);
-                let column = comptime!(even_column_across_halves(j, width, i * acc_width + e));
-                let (register, slot) = comptime!(register_slot(column, a_width));
-                let mut vector = registers[register];
-                vector.insert(slot, even);
-                registers[register] = vector;
-                let (register, slot) = comptime!(register_slot(column + 1, a_width));
-                let mut vector = registers[register];
-                vector.insert(slot, odd);
-                registers[register] = vector;
-            }
-        }
-    }
-    MmaData {
-        fragment: MmaFragment::new_Lhs(Raw::<Registers<NL>>::of::<L>(registers)),
-        spec: comptime!(MmaFragmentSpec {
-            layout: MatrixLayout::RowMajor,
-            ..spec
-        }),
-    }
-}
-
 /// `acc += lhs · rhs` over three role fragments via `MmaDefinition::execute`: one instruction,
 /// or, where the fragments are deeper than it, each of theirs in turn ([`lane_runs`]).
 #[cube]
@@ -2003,34 +1502,6 @@ fn mma_execute_once<L: Numeric, R: Numeric, A: Numeric>(
     for i in 0..num {
         acc[i] = out[i];
     }
-}
-
-/// The column of the `A` that the first half of the plane's `cell` of accumulator `accumulator`
-/// lands in, each accumulator `width` columns wide and each half holding every other column of a
-/// row: the second half's same cell lands a column after it.
-fn even_column_across_halves(accumulator: usize, width: usize, cell: usize) -> usize {
-    accumulator * width + 2 * cell
-}
-
-/// The register and slot of an `A` vector `a_width` long that the operand's `cell` lands in.
-fn register_slot(cell: usize, a_width: usize) -> (usize, usize) {
-    (cell / a_width, cell % a_width)
-}
-
-/// `slot` combined under `monoid` with each of the `vector_size` cells of `vector`.
-#[cube]
-fn combined_with<E: Numeric>(
-    slot: E,
-    vector: Vector<E, NA>,
-    #[comptime] vector_size: usize,
-    #[comptime] monoid: Monoid,
-) -> E {
-    let mut slot = slot;
-    #[unroll]
-    for e in 0..vector_size {
-        slot = monoid.combine::<E>(slot, vector.extract(e));
-    }
-    slot
 }
 
 /// [`MmaData::load_cast_window`]'s run of `vector_size` cells of `R` from `cell` of row `row` of
@@ -2116,153 +1587,11 @@ impl MmaDataExpand {
     }
 }
 
-/// The rows, ascending, that the `nth` element of any of `lanes` lanes sits in.
-fn rows_of_nth(positions: &ElementPositions, lanes: usize, nth: usize) -> Vec<usize> {
-    let mut rows: Vec<usize> = (0..lanes)
-        .map(|lane| positions.of_nth(lane, nth).0)
-        .collect();
-    rows.sort_unstable();
-    rows.dedup();
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::ir::{CoordinatePart, ElementIndex};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
-
-    /// The `16 × 16` cells of the reread test, a side of the accumulator and of its `A`.
-    const SIDE: usize = 16;
-
-    /// Each unit's cells of the `A` that an accumulator of `SIDE × SIDE` `f16` cells is reread as,
-    /// written as `(value, row, col)` triples, the accumulator's cell at `(row, col)` holding
-    /// `SIDE · row + col`.
-    #[cube(launch_unchecked)]
-    fn reread_cells(out: &mut [f32]) {
-        let spec = comptime!(MmaFragmentSpec {
-            shape: MmaShape {
-                m: SIDE,
-                n: SIDE,
-                k: SIDE,
-            },
-            layout: MatrixLayout::RowMajor,
-            io: MmaIo::default(),
-            operands: MmaOperands::Plain,
-        });
-        let def = MmaDefinition::<half::f16, half::f16, half::f16>::new(SIDE, SIDE, SIDE);
-        register_acc_size::<half::f16>(&def);
-        let acc_regs = def.vectors_per_lane(MatrixIdent::Accumulator);
-        let acc_width = def.vector_size(MatrixIdent::Accumulator);
-        let mut cells = Array::<Vector<half::f16, NA>>::new(acc_regs);
-        #[unroll]
-        for i in 0..acc_regs {
-            let mut vector = Vector::<half::f16, NA>::empty();
-            #[unroll]
-            for e in 0..acc_width {
-                let nth = comptime!((i * acc_width + e) as u32);
-                let (row, col) = def.position_of_nth(UNIT_POS_PLANE, nth, MatrixIdent::Accumulator);
-                vector.insert(e, half::f16::cast_from(row * comptime!(SIDE as u32) + col));
-            }
-            cells[i] = vector;
-        }
-        let mut run = Sequence::<MmaData>::new();
-        run.push(MmaData {
-            fragment: MmaFragment::new_Acc(Raw::<Registers<NA>>::of::<half::f16>(cells)),
-            spec,
-        });
-        let a = accumulators_as_a::<half::f16>(&run, spec);
-        let a_regs = def.vectors_per_lane(MatrixIdent::A);
-        let a_width = def.vector_size(MatrixIdent::A);
-        let a_cells = comptime!(a_regs * a_width);
-        match &a.fragment {
-            MmaFragment::Lhs(raw) => {
-                let registers = raw.at::<half::f16>();
-                #[unroll]
-                for i in 0..a_regs {
-                    #[unroll]
-                    for e in 0..a_width {
-                        let nth = comptime!(i * a_width + e);
-                        let (row, col) =
-                            def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::A);
-                        let at = (UNIT_POS_PLANE as usize * a_cells + nth) * 3;
-                        out[at] = f32::cast_from(registers[i].extract(e));
-                        out[at + 1] = f32::cast_from(row);
-                        out[at + 2] = f32::cast_from(col);
-                    }
-                }
-            }
-            MmaFragment::Acc(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("reread_cells: an accumulator should be reread as an A fragment")
-            }
-        }
-    }
-
-    /// Every cell of the `A` an accumulator is reread as holds the accumulator's cell at the same
-    /// row and column, on a device that contracts `16 × 16 × 16` `f16` sums in the manual mma and
-    /// reads its accumulator as the next `A` in registers: as it lies, or across the halves of
-    /// the plane on RDNA3. Elsewhere there is nothing to reread, and the test says so.
-    #[test]
-    fn an_accumulator_reread_as_a_holds_its_cells_where_a_does() {
-        use cubecl::ir::FloatKind;
-        use cubecl::ir::features::MmaConfig;
-
-        let client = cubecl_runtime::test_device().client();
-        let f16 = ElemType::Float(FloatKind::F16);
-        let offered = client.features().matmul.mma.contains(&MmaConfig {
-            a_type: f16,
-            b_type: f16,
-            cd_type: f16,
-            m: SIDE as u32,
-            n: SIDE as u32,
-            k: SIDE as u32,
-        });
-        let mma = &client.target_properties().mma;
-        if !offered || mma.accumulator_as_a().is_none() {
-            std::eprintln!(
-                "skipped: the device rereads no 16x16x16 f16 manual-mma accumulator as an A"
-            );
-            return;
-        }
-        let lanes = mma.const_plane_lane_count as usize;
-        let a_cells = mma.elems_per_lane(MatrixIdent::A, SIDE * SIDE);
-        let count = lanes * a_cells * 3;
-        let output = client.empty(count * size_of::<f32>());
-        unsafe {
-            reread_cells::launch_unchecked(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(lanes as u32),
-                BufferArg::from_raw_parts(output.clone(), count),
-            );
-        }
-        let got = f32::from_bytes(&client.read_one_unchecked(output)).to_vec();
-        for (lane, cells) in got.chunks(a_cells * 3).enumerate() {
-            for (nth, cell) in cells.chunks(3).enumerate() {
-                let (value, row, col) = (cell[0], cell[1], cell[2]);
-                assert_eq!(
-                    value,
-                    row * SIDE as f32 + col,
-                    "lane {lane}, A cell {nth} at ({row}, {col})"
-                );
-            }
-        }
-    }
-
-    /// Across the halves of a plane, an accumulator's cell `n` is its row's column `2n`, after the
-    /// columns of the accumulators before it.
-    #[test]
-    fn a_cell_across_halves_lands_at_twice_its_place_in_its_accumulator() {
-        let columns: Vec<usize> = (0..8)
-            .map(|cell| even_column_across_halves(0, 16, cell))
-            .collect();
-        assert_eq!(columns, [0, 2, 4, 6, 8, 10, 12, 14]);
-        assert_eq!(even_column_across_halves(1, 8, 3), 14);
-    }
 
     /// Read as laid, a `B` reads each row where it lies.
     #[test]
@@ -2303,21 +1632,5 @@ mod tests {
     #[test]
     fn a_transposed_strided_cell_steps_rows_by_its_column() {
         assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true), 50);
-    }
-
-    /// Two rows per lane group of 16, as RDNA3's accumulator: row `2 · nth + lane / 16`.
-    fn two_lane_groups() -> ElementPositions {
-        ElementPositions {
-            row: vec![
-                CoordinatePart::of(ElementIndex::Nth).spaced_by(2),
-                CoordinatePart::of(ElementIndex::Lane).in_runs_of(16),
-            ],
-            col: vec![CoordinatePart::of(ElementIndex::Lane).counted_over(16)],
-        }
-    }
-
-    #[test]
-    fn rows_of_nth_lists_each_row_once() {
-        assert_eq!(rows_of_nth(&two_lane_groups(), 32, 3), vec![6, 7]);
     }
 }

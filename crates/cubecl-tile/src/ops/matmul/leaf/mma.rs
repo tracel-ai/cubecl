@@ -3,9 +3,9 @@
 
 use crate::tile::kind::base::TileKindExpand;
 use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::mma::accumulators_as_a;
 use crate::tile::kind::plane::mma::base::{
-    MmaFragmentExpand, accumulators_as_a, load_fragment, mma_execute, register_lhs_size,
-    register_rhs_size,
+    MmaFragmentExpand, load_fragment, mma_execute, register_lhs_size, register_rhs_size,
 };
 use crate::tile::kind::plane::mma::block_scaled::mma_execute_block_scaled;
 use crate::tile::kind::plane::mma::lane_runs::instruction_depth;

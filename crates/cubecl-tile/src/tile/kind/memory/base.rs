@@ -92,27 +92,76 @@ pub struct Memory {
     /// How this store may be touched; decided at construction.
     #[cube(comptime)]
     access: Access,
+    /// What this window holds for accumulation and contraction.
+    #[cube(comptime)]
+    accumulation: AccumulationState,
+    /// Optional source metadata attached to this window (gathered source, codebook, index table).
+    decorations: SourceDecorations,
+}
+
+/// What a [`Memory`] window holds for accumulation and contraction: unit and instance sharing,
+/// initial fill, and any stated contraction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AccumulationState {
     /// What the plane's units are to these cells, stamped across [`at`](Tile::at)s.
-    #[cube(comptime)]
-    unit_share: UnitShare,
+    pub unit_share: UnitShare,
     /// What one instance holds of these cells; read by accumulators only.
-    #[cube(comptime)]
-    split_share: SplitShare,
+    pub split_share: SplitShare,
     /// What the accumulation being lowered starts from ([`InitFrom`]).
-    #[cube(comptime)]
-    init_from: InitFrom,
+    pub init_from: InitFrom,
     /// How a contraction into this window runs ([`Tile::accumulating`](crate::Tile::accumulating));
     /// `None` until stated.
-    #[cube(comptime)]
-    contraction: Option<WindowContraction>,
+    pub contraction: Option<WindowContraction>,
+}
+
+impl AccumulationState {
+    /// A fresh accumulation state held as `split_share` says, repeated across units, starting from
+    /// existing cells, with no stated contraction.
+    pub fn new(split_share: SplitShare) -> Self {
+        Self {
+            unit_share: UnitShare::Repeated,
+            split_share,
+            init_from: InitFrom::Cell,
+            contraction: None,
+        }
+    }
+
+    /// This state with updated `unit_share` and `split_share`, keeping `init_from` and
+    /// `contraction`.
+    pub fn with_shares(self, unit_share: UnitShare, split_share: SplitShare) -> Self {
+        Self {
+            unit_share,
+            split_share,
+            ..self
+        }
+    }
+}
+
+/// Optional source metadata attached to a [`Memory`] tile: where a gathered stage came from, any
+/// codebook its codes index, and any table placing its window.
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+pub struct SourceDecorations {
     /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a gathered
     /// stage.
-    source_window: ComptimeOption<SourceWindow>,
+    pub source_window: ComptimeOption<SourceWindow>,
     /// The table these values index ([`Tile::lookup`](crate::Tile::lookup)); empty when none.
-    codebook: Codebook,
-    /// The table that places this window ([`Indexing`]); `None` for an operand read where its
-    /// windows are cut.
-    index: ComptimeOption<IndexTable>,
+    pub codebook: Codebook,
+    /// The table that places this window ([`Indexing`](crate::Indexing)); `None` for an operand
+    /// read where its windows are cut.
+    pub index: ComptimeOption<IndexTable>,
+}
+
+#[cube]
+impl SourceDecorations {
+    /// Decorations carrying `source_window`, with no codebook or index table.
+    pub fn from_source_window(source_window: ComptimeOption<SourceWindow>) -> SourceDecorations {
+        SourceDecorations {
+            source_window,
+            codebook: Codebook::none(),
+            index: ComptimeOption::new_None(),
+        }
+    }
 }
 
 /// How a contraction into a memory window runs: the software matmul a unit's share is contracted
@@ -209,13 +258,8 @@ impl Memory {
             offsets,
             window_start: 0u32,
             access,
-            unit_share: comptime!(UnitShare::Repeated),
-            split_share,
-            init_from: comptime!(InitFrom::Cell),
-            contraction: comptime!(None),
-            source_window,
-            codebook: Codebook::none(),
-            index: ComptimeOption::new_None(),
+            accumulation: comptime!(AccumulationState::new(split_share)),
+            decorations: SourceDecorations::from_source_window(source_window),
         }
     }
 
@@ -302,56 +346,56 @@ impl Memory {
 
     /// What the plane's units are to these cells.
     pub fn unit_share(&self) -> comptime_type!(UnitShare) {
-        comptime!(self.unit_share)
+        comptime!(self.accumulation.unit_share)
     }
 
     /// What one instance holds of these cells.
     pub fn split_share(&self) -> comptime_type!(SplitShare) {
-        comptime!(self.split_share)
+        comptime!(self.accumulation.split_share)
     }
 
     /// What the accumulation being lowered starts from.
     pub fn init_from(&self) -> comptime_type!(InitFrom) {
-        comptime!(self.init_from)
+        comptime!(self.accumulation.init_from)
     }
 
     /// How a contraction into this window runs, where stated.
     pub fn contraction(&self) -> comptime_type!(Option<WindowContraction>) {
-        comptime!(self.contraction)
+        comptime!(self.accumulation.contraction)
     }
 
     /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a
     /// gathered stage.
     pub fn source_window(&self) -> &ComptimeOption<SourceWindow> {
-        &self.source_window
+        &self.decorations.source_window
     }
 
     /// Where this tile's cells sit in the buffer they were filled from, to move.
     pub fn source_window_mut(&mut self) -> &mut ComptimeOption<SourceWindow> {
-        &mut self.source_window
+        &mut self.decorations.source_window
     }
 
     /// The table these values index; empty when none.
     pub fn codebook(&self) -> &Codebook {
-        &self.codebook
+        &self.decorations.codebook
     }
 
     /// The table that places this window; `None` for an operand read where its windows are cut.
     pub fn index(&self) -> &ComptimeOption<IndexTable> {
-        &self.index
+        &self.decorations.index
     }
 
     /// State what the accumulation being lowered starts from.
     pub fn set_init_from(&mut self, #[comptime] init_from: InitFrom) {
         comptime!({
-            self.init_from = init_from;
+            self.accumulation.init_from = init_from;
         });
     }
 
     /// State how a contraction into this window runs.
     pub fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
         comptime!({
-            self.contraction = Some(contraction);
+            self.accumulation.contraction = Some(contraction);
         });
     }
 
@@ -391,7 +435,7 @@ impl Memory {
     /// How a contraction into this window runs, as stated with
     /// [`Tile::accumulating`](crate::Tile::accumulating). Refuses a window never stated.
     pub fn stated_contraction(&self) -> comptime_type!(WindowContraction) {
-        comptime!(self.contraction.unwrap_or_else(|| panic!(
+        comptime!(self.accumulation.contraction.unwrap_or_else(|| panic!(
             "Tile::mma: a memory window contracts under the register block and semiring it is \
              stated with; state them with Tile::accumulating(block, semiring)"
         )))
@@ -1103,18 +1147,18 @@ impl MemoryExpand {
     /// Where this tile's cells sit in the buffer they were filled from, readable as the kernel
     /// expands.
     pub fn source_window(&self) -> &ComptimeOptionExpand<SourceWindow> {
-        &self.source_window
+        &self.decorations.source_window
     }
 
     /// Where this tile's cells sit in the buffer they were filled from, to move as the kernel
     /// expands.
     pub fn source_window_mut(&mut self) -> &mut ComptimeOptionExpand<SourceWindow> {
-        &mut self.source_window
+        &mut self.decorations.source_window
     }
 
     /// The table that places this window, readable as the kernel expands.
     pub fn index(&self) -> &ComptimeOptionExpand<IndexTable> {
-        &self.index
+        &self.decorations.index
     }
 
     /// How the tile's dimensions address the buffer's physical ones, readable as the kernel
@@ -1135,37 +1179,37 @@ impl MemoryExpand {
 
     /// What the plane's units are to these cells, readable as the kernel expands.
     pub fn unit_share(&self) -> UnitShare {
-        self.unit_share
+        self.accumulation.unit_share
     }
 
     /// What one instance holds of these cells, readable as the kernel expands.
     pub fn split_share(&self) -> SplitShare {
-        self.split_share
+        self.accumulation.split_share
     }
 
     /// What the accumulation being lowered starts from, readable as the kernel expands.
     pub fn init_from(&self) -> InitFrom {
-        self.init_from
+        self.accumulation.init_from
     }
 
     /// How a contraction into this window runs, readable as the kernel expands.
     pub fn contraction(&self) -> Option<WindowContraction> {
-        self.contraction
+        self.accumulation.contraction
     }
 
     /// The table these values index, readable as the kernel expands.
     pub fn codebook(&self) -> &CodebookExpand {
-        &self.codebook
+        &self.decorations.codebook
     }
 
     /// Gives these values `codebook` to index.
     pub fn set_codebook(&mut self, codebook: CodebookExpand) {
-        self.codebook = codebook;
+        self.decorations.codebook = codebook;
     }
 
     /// Places this window through `index`.
     pub fn set_index(&mut self, index: ComptimeOptionExpand<IndexTable>) {
-        self.index = index;
+        self.decorations.index = index;
     }
 }
 
@@ -1197,13 +1241,8 @@ impl Memory {
             offsets: self.offsets.clone(),
             window_start,
             access,
-            unit_share,
-            split_share,
-            init_from: comptime!(self.init_from),
-            contraction: comptime!(self.contraction),
-            source_window: self.source_window.clone(),
-            codebook: self.codebook.clone(),
-            index: self.index.clone(),
+            accumulation: comptime!(self.accumulation.with_shares(unit_share, split_share)),
+            decorations: self.decorations.clone(),
         }
     }
 }
@@ -1737,5 +1776,33 @@ mod tests {
         for monoid in [Monoid::Sum, Monoid::Prod, Monoid::Max, Monoid::Min] {
             admit(Write::Replace, SplitShare::Whole, monoid);
         }
+    }
+
+    #[test]
+    fn accumulation_state_new_starts_repeated_from_cell_with_no_contraction() {
+        let state = AccumulationState::new(SplitShare::PartialAcrossPlanes);
+        assert_eq!(state.unit_share, UnitShare::Repeated);
+        assert_eq!(state.split_share, SplitShare::PartialAcrossPlanes);
+        assert_eq!(state.init_from, InitFrom::Cell);
+        assert_eq!(state.contraction, None);
+    }
+
+    #[test]
+    fn accumulation_state_with_shares_preserves_init_from_and_contraction() {
+        let contraction = WindowContraction {
+            matmul: SoftwareMatmul::with_register_budget(16),
+            semiring: Semiring::SumProd,
+        };
+        let state = AccumulationState {
+            unit_share: UnitShare::Repeated,
+            split_share: SplitShare::Whole,
+            init_from: InitFrom::Identity,
+            contraction: Some(contraction),
+        };
+        let updated = state.with_shares(UnitShare::Plane, SplitShare::PartialAcrossCubes);
+        assert_eq!(updated.unit_share, UnitShare::Plane);
+        assert_eq!(updated.split_share, SplitShare::PartialAcrossCubes);
+        assert_eq!(updated.init_from, InitFrom::Identity);
+        assert_eq!(updated.contraction, Some(contraction));
     }
 }
