@@ -78,7 +78,11 @@ impl Placement {
             others.len() < self.space.rank(),
             "Placement::restricted: {dimension:?} should be a dimension of this box"
         );
-        Placement::new(self.space.subspace(&others), self.depth, self.levels.clone())
+        Placement::new(
+            self.space.subspace(&others),
+            self.depth,
+            self.levels.clone(),
+        )
     }
 
     /// One level down, through `level`.

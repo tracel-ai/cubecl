@@ -47,7 +47,11 @@ fn whole(client: &Client) -> TensorHandle {
 
 /// A `[rows, columns]` buffer of a value no cell of `x` holds, so a cell left unwritten fails.
 fn unwritten(client: &Client) -> TensorHandle {
-    input(client, vec![-1.0; ROWS * COLUMNS], Shape::new([ROWS, COLUMNS]))
+    input(
+        client,
+        vec![-1.0; ROWS * COLUMNS],
+        Shape::new([ROWS, COLUMNS]),
+    )
 }
 
 /// `handle` bound `width` values a load, as `spec` says.
@@ -199,8 +203,16 @@ fn a_restriction_writes_only_its_index() {
         let got = HostData::from_tensor_handle(&client, x, HostDataType::F32);
         for a in 0..ROWS {
             for b in 0..COLUMNS {
-                assert_eq!(got.get_f32(&[a, 0, b]), value(a, 0, b), "index 0 at ({a}, {b})");
-                assert_eq!(got.get_f32(&[a, 1, b]), written(a, b), "index 1 at ({a}, {b})");
+                assert_eq!(
+                    got.get_f32(&[a, 0, b]),
+                    value(a, 0, b),
+                    "index 0 at ({a}, {b})"
+                );
+                assert_eq!(
+                    got.get_f32(&[a, 1, b]),
+                    written(a, b),
+                    "index 1 at ({a}, {b})"
+                );
             }
         }
     }
