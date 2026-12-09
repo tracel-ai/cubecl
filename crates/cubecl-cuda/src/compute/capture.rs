@@ -147,6 +147,9 @@ unsafe fn count_memory_nodes(graph: CUgraph) -> usize {
         log::warn!("{err} while counting the graph's nodes; skipping the memory-node check");
         return 0;
     }
+    if num_nodes == 0 {
+        return 0;
+    }
     let mut nodes: Vec<CUgraphNode> = vec![std::ptr::null_mut(); num_nodes];
     let mut num_read = num_nodes;
     // SAFETY: `graph` is valid per this function's contract, and `nodes` has
