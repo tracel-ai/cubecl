@@ -22,7 +22,7 @@ where
     B::Stream: StreamRelocator,
 {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
-        need_of(self.tainter.pool_mut(), self.stream_id, scope)
+        need_of(self.tainter.pool(), self.stream_id, scope)
     }
 
     fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
@@ -89,7 +89,7 @@ impl<'a, B: TaskEnqueuer> SchedulerRelocation<'a, B> {
 /// What relocating `scope` needs: for the stream `stream_id`, its own need resolved against the
 /// bytes every stream's memory holds; for the device, every stream's need joined.
 fn need_of<B>(
-    pool: &mut StreamPool<ScheduledStreamCreator<B>>,
+    pool: &StreamPool<ScheduledStreamCreator<B>>,
     stream_id: StreamId,
     scope: RelocationScope,
 ) -> RelocationNeed
@@ -106,20 +106,20 @@ where
     }
 }
 
-/// The need of `stream_id`'s memory, resolved against the bytes every stream's memory holds.
+/// The need of `stream_id`'s memory, resolved against the bytes every stream's memory holds. A
+/// stream never created holds nothing, so it needs nothing.
 fn stream_need<B>(
-    pool: &mut StreamPool<ScheduledStreamCreator<B>>,
+    pool: &StreamPool<ScheduledStreamCreator<B>>,
     stream_id: StreamId,
 ) -> RelocationNeed
 where
     B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
-    let need = pool
-        .get_or_insert(&stream_id)
-        .stream()
-        .relocation_state()
-        .need;
+    let Some(stream) = pool.get(&stream_id) else {
+        return RelocationNeed::Nothing;
+    };
+    let need = stream.stream().relocation_state().need;
     need.resolve(|| {
         pool.streams()
             .map(|stream| stream.stream().relocation_state().allocated_bytes)
@@ -180,6 +180,18 @@ mod tests {
         let stream = scheduler.get_or_create(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
+    }
+
+    #[test]
+    fn a_stream_never_created_needs_nothing_and_stays_uncreated() {
+        let mut scheduler = created(&[]);
+
+        let need = scheduler
+            .relocating(STREAM)
+            .relocation_need(RelocationScope::Stream);
+
+        assert_eq!(need, RelocationNeed::Nothing);
+        assert_eq!(scheduler.stream_ids().count(), 0);
     }
 
     #[test]
