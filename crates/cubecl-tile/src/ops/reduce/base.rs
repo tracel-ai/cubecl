@@ -1,10 +1,16 @@
 //! `c.reduce_dimension(input, monoid)` and its accumulating twin at a final tile.
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::prelude::*;
 
 use super::leaf as reduce;
+use crate::algebra::monoid::Monoid;
 use crate::dialect::ReduceOp;
-use crate::*;
+use crate::space::base::Space;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
 
 #[cube]
 pub fn reduce_dimension(this: &mut Tile, input: &Tile, #[comptime] monoid: Monoid) {

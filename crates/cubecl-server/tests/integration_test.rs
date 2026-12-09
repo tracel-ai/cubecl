@@ -2954,6 +2954,7 @@ fn autotune_patience_stops_measuring_the_group() {
     let patience = |min_measured| Patience {
         min_measured_count: min_measured,
         max_miss_count: 0,
+        wait_for_priority_drop: false,
     };
     let slow = match adaptive() {
         true => vec![0, 1, 2],
@@ -2999,6 +3000,7 @@ fn autotune_patience_counts_misses_in_a_row_and_not_failures() {
     let patience = Patience {
         min_measured_count: 1,
         max_miss_count: 2,
+        wait_for_priority_drop: false,
     };
     let candidates = vec![
         (Add, Ranked),
@@ -3039,6 +3041,7 @@ fn autotune_patience_measures_the_skipped_when_the_measured_fail() {
     let patience = Patience {
         min_measured_count: 1,
         max_miss_count: 0,
+        wait_for_priority_drop: false,
     };
     // A warmup and a sample in the first pass, then it fails in the first round.
     let candidates = vec![(FailsAfter(2), Ranked), (Add, Ranked)];
@@ -3525,6 +3528,7 @@ fn gather_ranked_key(
     let patience = Patience {
         min_measured_count: count,
         max_miss_count: count,
+        wait_for_priority_drop: false,
     };
 
     let client = test_client(&DummyDevice);

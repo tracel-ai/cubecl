@@ -3,7 +3,8 @@
 use cubecl::ir::Scope;
 use cubecl::prelude::*;
 
-use crate::{Coords, Dimension, Space};
+use crate::space::coords::Coords;
+use crate::{Dimension, Space};
 
 /// Coordinate dependence of a recipe, queried while a kernel is expanded.
 pub trait Reads {

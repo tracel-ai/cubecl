@@ -1,9 +1,11 @@
 //! Coordinate resolution shared by the general and separable gather schedules.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::space::coords::Coords;
+use crate::tile::kind::memory::view::masked::Masked;
 
 use super::base::{GatherProblem, LhsVectorDimension};
 use crate::ops::contraction::{AccCoords, resolve_nd_coords};

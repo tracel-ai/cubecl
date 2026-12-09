@@ -8,8 +8,9 @@ use cubecl::prelude::*;
 use cubecl::quant::scheme::ScaleDtype;
 use half::f16;
 
-use crate::tile::kind::plane::mma::lane_runs::E2M1_PER_WORD;
-use crate::{Field, Packing, values_at};
+use crate::operand::packing::E2M1_PER_WORD;
+use crate::operand::packing::{Field, Packing};
+use crate::tile::packing::view::values_at;
 
 /// Where decoded values land, which decides how a [`Decoder`] reads and scales them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -22,6 +23,12 @@ pub enum DecodeSite {
     Registers,
     /// An instruction's fragment: a float code read lifted to its value, or placed where the
     /// split is narrow, multiplied in the fragment's element.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every scale a value landing here is multiplied by, and every product, lies within the
+    ///   fragment's element's range: for UE8M0 scales into `f16`, about `2^-24..2^15`. Outside it
+    ///   the product overflows or underflows in the element.
     Fragment,
     /// An accumulator: values read as the tile serves them, multiplied in the accumulator's
     /// element.
@@ -373,6 +380,18 @@ mod tests {
             DecodeSite::Stage.reads(e2m1_placed(true), false),
             e2m1_placed(false)
         );
+    }
+
+    #[test]
+    fn a_fragment_multiplies_in_its_element_under_a_wide_split() {
+        let wide = nvfp4_split(F16, Some(F16), native());
+        assert!(wide.multiplies_in_element(DecodeSite::Fragment));
+    }
+
+    #[test]
+    fn registers_multiply_in_f32_under_a_wide_split() {
+        let wide = nvfp4_split(F16, Some(F16), native());
+        assert!(!wide.multiplies_in_element(DecodeSite::Registers));
     }
 
     #[test]

@@ -1,13 +1,26 @@
 //! The encoding copy: a float tile written packed, under the block scales it computes
 //! ([`Tile::quantize_from`]), the mirror of the decoding copy ([`Tile::dequantize_from`]).
 
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::packing::view::place_at;
 use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::quant::round::round_up_to_dtype;
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::scaled::check_scaled_copy;
-use crate::*;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::COPIED_LINE_DIMENSION;
+use crate::space::walk::base::Walk;
+use crate::space::walk::distribution::DimensionDistribution;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 
 #[cube]
 pub fn copy_quantized_from<F: Float>(this: &mut Tile, src: &Tile) {

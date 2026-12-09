@@ -142,6 +142,7 @@ fn walk_stages(
         storage,
         comptime!(crate::support::in_flight(depth)),
         None,
+        None,
     );
     stages.walk(walk, |slot, region| {
         let acc_o = acc.at(region);

@@ -1,14 +1,14 @@
 //! An operand's extents and strides on the host ([`Geometry`]); the kernel reads them as a
 //! [`RuntimeGeometry`](super::RuntimeGeometry).
 
-use crate::MAX_RANK;
 use cubecl::prelude::*;
-
-use core::fmt::{self, Display, Formatter};
 
 use cubecl::zspace::{SmallVec, Tiling};
 
-use crate::{Decline, Dimension, StoragePartitioning, TileMisfit};
+use super::partitioning::StoragePartitioning;
+use crate::operand::decline::{Decline, LineMisfit, TileMisfit};
+use crate::space::base::MAX_RANK;
+use crate::space::dimension::Dimension;
 
 /// One operand's physical `(extent, stride)` per axis, in scalars, and its storage tiling.
 ///
@@ -503,51 +503,6 @@ fn plain_line_axes(
     Ok(SmallVec::from_slice(&[axis]))
 }
 
-/// Why a [`Geometry`] cannot be read a tile at a time ([`Geometry::serves`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineMisfit {
-    /// The finest axis's own stride, when it is not 1: consecutive values are not one run.
-    InnermostStrided(usize),
-    /// An axis inside the tile that does not step by what is finer than it: a gap in the run.
-    Gap(usize),
-    /// The storage partitioning does not hold the tile: see [`TileMisfit`].
-    Tile(TileMisfit),
-    /// A stride outside the tile that is not a whole number of tiles.
-    StrideInsideLine(usize),
-    /// The buffer's order is no partitioning: a stated piece coarser than the rest of a dimension.
-    NotPartitioned,
-    /// No axes at all, so only a single value fits.
-    NoAxes,
-}
-
-impl Display for LineMisfit {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InnermostStrided(stride) => write!(
-                f,
-                "its finest axis steps by {stride} rather than 1, so consecutive values are not \
-                 one run"
-            ),
-            Self::Gap(stride) => write!(
-                f,
-                "an axis inside the tile steps by {stride}, leaving a gap in its run"
-            ),
-            Self::Tile(why) => write!(f, "its storage does not hold the tile: {why}"),
-            Self::StrideInsideLine(stride) => write!(
-                f,
-                "its stride {stride} is not a whole number of tiles, so a coarser step lands \
-                 inside one"
-            ),
-            Self::NotPartitioned => write!(
-                f,
-                "a stated piece sits coarser than the rest of a dimension, so its order is no \
-                 partitioning"
-            ),
-            Self::NoAxes => write!(f, "it has no axes, so only a single value fits"),
-        }
-    }
-}
-
 impl From<&TensorBinding> for Geometry {
     fn from(binding: &TensorBinding) -> Self {
         Self {
@@ -583,7 +538,7 @@ pub fn stride_order((extent, stride): (usize, usize)) -> (bool, core::cmp::Rever
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StorageLevels;
+    use crate::layout::storage::storage_levels::StorageLevels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

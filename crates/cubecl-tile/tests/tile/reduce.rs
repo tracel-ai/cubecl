@@ -1496,3 +1496,74 @@ fn resident_max_over_unit_group_k() {
         }
     }
 }
+
+/// Reversed level-vs-space dimension order (`units([(K, ...), (M, ...)])` over `[M, N, K]`):
+/// verifies `DimensionDistribution::inner` and `UnitShare::unit_bits` agree on `level.dimensions()`
+/// order.
+#[test]
+fn resident_max_over_unit_group_k_reversed_level_order() {
+    let client = cubecl::test_device().client();
+    let group_units = 8usize;
+    if skip_unless_plane_holds(&client, group_units as u32) {
+        return;
+    }
+    let plane_size = client.properties().hardware.plane_size_max as usize;
+    let (kr, n) = (2usize, 2usize);
+    let (groups, k) = (plane_size / group_units, group_units * kr);
+    let m = groups;
+
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(K, kr), (M, 1)])
+                .units(&[(K, group_units), (M, groups)])
+                .interleaved(K)
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    let values: Vec<f32> = (0..m * n * k).map(|i| -1.0 - ((i % 13) as f32)).collect();
+    let f32_ty = f32::elem_type_native();
+    let (in_handle, _) = TestInput::builder(client.clone(), shape![m, n, k])
+        .dtype(f32_ty)
+        .custom(values.clone())
+        .generate_with_f32_host_data();
+    let out_handle = TestInput::builder(client.clone(), shape![m, n])
+        .dtype(f32_ty)
+        .uniform(7, 1.0, 2.0)
+        .generate_without_host_data();
+
+    resident_reduce_kernel::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        TileTensorLaunch::new(
+            in_handle.binding().into_tensor_arg(),
+            f32_ty,
+            1,
+            TileSpec::direct(&[M, N, K]),
+        ),
+        TileTensorLaunch::new(
+            out_handle.clone().binding().into_tensor_arg(),
+            f32_ty,
+            1,
+            TileSpec::direct(&[M, N]),
+        ),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        Monoid::Max,
+        f32_ty,
+    );
+
+    let got = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+    for i in 0..m {
+        for j in 0..n {
+            let want = (0..k)
+                .map(|p| values[(i * n + j) * k + p])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(got.get_f32(&[i, j]), want, "max mismatch at ({i}, {j})");
+        }
+    }
+}

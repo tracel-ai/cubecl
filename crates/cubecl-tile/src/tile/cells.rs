@@ -1,8 +1,11 @@
 //! A [`Tile`]'s values read and written as one sequence of cells.
 
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
 
 #[cube]
 pub fn cells<E: Float>(this: &Tile, #[comptime] count: usize) -> Array<E> {

@@ -3,8 +3,10 @@
 
 use cubecl::prelude::*;
 
+use crate::space::dimension::Dimension;
+use crate::space::region::Region;
 use crate::tile::accumulator::smem_cyclic::SmemCyclicAccumulation;
-use crate::*;
+use crate::tile::base::Tile;
 
 /// The output of one cube, reached by its planes.
 ///

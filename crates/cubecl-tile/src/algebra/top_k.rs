@@ -4,9 +4,10 @@ use core::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::algebra::indexed::{nan_lanes, ordered_only, step_cursor, wins};
-use crate::space::UnitShare;
-use crate::{Carrier, Indexed, Monoid};
+use super::carrier::Carrier;
+use super::indexed::{Indexed, nan_lanes, ordered_only, step_cursor, wins};
+use super::monoid::Monoid;
+use super::unit_share::UnitShare;
 
 /// The most steps a `K`-by-`K` walk of a [`TopK`] is unrolled to, up to `k = 64`: within it the
 /// list stays in registers. Past it, as for the `k = 300` of an object-detection head, the walks

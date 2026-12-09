@@ -1,11 +1,30 @@
 //! The scales a [`Tile`] carries: multiplied in, read, staged and freed.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::ops::matmul::leaf::scale::{check_scales_omit_rather_than_divide, check_scales_ride};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 
+use crate::layout::projection::base::Projection;
+use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::base::decodes_codes_as_loaded;
 use crate::ops::matmul::instruction::FragmentSource;
+use crate::ops::matmul::leaf::scale::Side;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
-use crate::*;
+use crate::stage::rendezvous::base::Meeting;
+use crate::tile::base::{Tile, TileExpand};
+use crate::tile::factor::{FactorExpand, FactorReader, FactorReaderExpand};
+use crate::tile::kind::base::{TileKind, TileKindExpand};
+use crate::tile::kind::memory::base::MemoryExpand;
+use crate::tile::kind::memory::codebook::CodebookExpand;
+use crate::tile::kind::plane::base::{PlanePartitionExpand, PlaneTileExpand};
+use crate::tile::kind::procedural::erased::Identity;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::packing::decoder::{DecodeFacts, DecodeSite, Decoder, ScaleSplit};
 
 /// [`Tile::mul`].
 #[cube]
@@ -445,6 +464,18 @@ pub fn free_scales(this: &Tile) {
     })
 }
 
+/// [`Tile::staged_scales_bytes`].
+#[cube]
+pub fn staged_scales_bytes(this: &Tile) -> comptime_type!(usize) {
+    intrinsic!(|scope| {
+        if this.carried_scales().staged_beside(scope) {
+            this.carried_scales().staged_bytes(scope)
+        } else {
+            0
+        }
+    })
+}
+
 /// [`Tile::lookup`].
 #[cube]
 pub fn lookup(this: &Tile, table: &Tile) -> Tile {
@@ -752,7 +783,9 @@ fn packed_value_in_line<S: Numeric>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
+    use crate::tile::packing::decoder::SumPart;
     use cubecl::ir::Scope;
 
     const TAKEN: ScaleSplit = ScaleSplit {

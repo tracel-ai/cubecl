@@ -1,16 +1,17 @@
 //! One kernel launch: the [`Launcher`].
 
+use crate::space::base::SpaceLaunch;
+use crate::space::partition::base::PartitioningLaunch;
 use std::sync::Arc;
 
 use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
 use cubecl::prelude::*;
 
+use crate::launch::binding::base::{Arg, Unlabelled};
 use crate::launch::device_limits::DeviceLimits;
 use crate::launch::lined_operands::LinedOperands;
-use crate::{
-    Arg, Decline, Dimension, Geometry, Partitioning, PartitioningLaunch, Space, SpaceLaunch,
-    Unlabelled,
-};
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry, Partitioning, Space};
 
 /// How many cubes of how many units the launch runs: stated, or read off the levels.
 #[derive(Clone, Debug)]

@@ -1,12 +1,17 @@
 //! The scales of a sum's cells where its holder keeps them ([`CellScales`]).
 
+use crate::tile::kind::memory::base::Guard;
 use std::collections::HashMap;
 
 use cubecl::frontend::{AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand};
 use cubecl::ir::Scope;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::{Tile, TileExpand};
+use crate::tile::factor::FactorExpand;
+use crate::tile::kind::memory::view::matrix::TileMatrix;
 
 /// A cell of a sum's window.
 #[allow(dead_code)] // Read through its expand.
@@ -266,6 +271,8 @@ mod tests {
     use cubecl::ir::Scope;
 
     use super::*;
+    use crate::space::dimension::Dimension;
+    use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
 
     const ROW: Dimension = Dimension(0);

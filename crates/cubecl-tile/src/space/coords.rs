@@ -55,11 +55,6 @@ impl<C: Int> Coords<C> {
 
 #[cube]
 impl<C: Int> Coords<C> {
-    /// Re-view as boundary [`CoordsDyn`].
-    pub(crate) fn to_dyn(&self) -> CoordsDyn {
-        intrinsic!(|scope| self.as_sequence(scope))
-    }
-
     /// Product of the elements at comptime `picks` (empty picks give `1`).
     pub(crate) fn product(&self, #[comptime] picks: Vec<usize>) -> C {
         intrinsic!(|scope| self.folded(scope, &picks, 1, simplified_mul))
@@ -68,6 +63,19 @@ impl<C: Int> Coords<C> {
     /// Sum of the elements at comptime `picks` (empty picks give `0`).
     pub(crate) fn sum(&self, #[comptime] picks: Vec<usize>) -> C {
         intrinsic!(|scope| self.folded(scope, &picks, 0, simplified_add))
+    }
+
+    /// These coordinates without the one at comptime `position`, the others in order.
+    ///
+    /// # Assumptions
+    ///
+    /// `position` is below the list's length.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where its Assumption is broken.
+    pub(crate) fn without_at(&self, #[comptime] position: usize) -> Coords<C> {
+        intrinsic!(|_| self.removed(position))
     }
 
     /// Copy these coordinates into mutable kernel registers.
@@ -87,6 +95,11 @@ impl<C: Int> Coords<C> {
 
 #[cube]
 impl Coords<u32> {
+    /// Re-view as boundary [`CoordsDyn`].
+    pub(crate) fn to_dyn(&self) -> CoordsDyn {
+        intrinsic!(|scope| self.as_sequence(scope))
+    }
+
     /// Constant coordinates holding comptime `values`.
     // `#[unroll]` needs a range loop; an iterator has no expansion.
     #[allow(clippy::needless_range_loop)]
@@ -261,6 +274,18 @@ impl<C: Int> CoordsExpand<C> {
             .filter(|v| matches!(v.expand, ExpandValue::Value(_)))
     }
 
+    /// These entries without the one at `position`, each keeping its constness.
+    fn removed(&self, position: usize) -> Self {
+        assert!(
+            position < self.values.len(),
+            "Coords::without_at: position {position} should be below the length {}",
+            self.values.len()
+        );
+        let mut values = self.values.clone();
+        values.remove(position);
+        CoordsExpand { values }
+    }
+
     /// The entry at `i`, which the kernel knows as it compiles.
     fn entry_at(&self, i: NativeExpand<usize>) -> NativeExpand<C> {
         let i = i
@@ -269,15 +294,6 @@ impl<C: Int> CoordsExpand<C> {
             .expect("Coords::at: comptime index only")
             .as_i64() as usize;
         self.values[i]
-    }
-
-    /// These entries as a [`CoordsDyn`].
-    fn as_sequence(&self, scope: &Scope) -> SequenceExpand<u32> {
-        let mut out = Sequence::<u32>::__expand_new(scope);
-        for v in &self.values {
-            out.__expand_push_method(scope, unsafe { *v.as_type_ref_unchecked::<u32>() });
-        }
-        out
     }
 
     /// The entries at `picks` combined by `combine`, starting from the constant `identity`.
@@ -316,5 +332,16 @@ impl<C: Int> CoordsExpand<C> {
         for (dst, src) in self.values.iter_mut().zip(&src.values) {
             dst.__expand_assign_method(scope, *src);
         }
+    }
+}
+
+impl CoordsExpand<u32> {
+    /// These entries as a [`CoordsDyn`].
+    fn as_sequence(&self, scope: &Scope) -> SequenceExpand<u32> {
+        let mut out = Sequence::<u32>::__expand_new(scope);
+        for &v in &self.values {
+            out.__expand_push_method(scope, v);
+        }
+        out
     }
 }

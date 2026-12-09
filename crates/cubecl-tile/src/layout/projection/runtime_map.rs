@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::Coords;
+use crate::space::coords::Coords;
 
 /// The runtime half of a [`Projection`](crate::Projection): its dynamic coefficients and divisors,
 /// the window origin's phase under each divisor, where the tile starts along each dimension read

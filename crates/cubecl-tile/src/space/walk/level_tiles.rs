@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::Coords;
+use crate::space::coords::Coords;
 
 /// The tiles one instance takes at a level, along each dimension of its space: the first tile's
 /// index, how many it walks and how far apart they lie.

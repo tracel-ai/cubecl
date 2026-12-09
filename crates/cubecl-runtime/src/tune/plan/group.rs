@@ -99,7 +99,9 @@ pub enum BoundReach {
 /// [`min_measured_count`](Self::min_measured_count) of its members were measured and the last
 /// [`max_miss_count`](Self::max_miss_count) of them in a row missed, none faster than the group's
 /// leader by more than 2%. The leader is the first member measured, then each member that was
-/// faster than it by more than 2%.
+/// faster than it by more than 2%. When
+/// [`wait_for_priority_drop`](Self::wait_for_priority_drop) holds, the group finishes measuring
+/// candidates at the last measured priority before skipping candidates at a lower priority.
 ///
 /// The group is benchmarked best first, so a run of members that cannot beat its leader says the
 /// rest of the order is unlikely to either, and they are never measured: at most one window of
@@ -119,7 +121,9 @@ pub enum BoundReach {
 ///
 /// - One member is always measured, whatever the counts say.
 /// - A [`max_miss_count`](Self::max_miss_count) of zero stops the group at
-///   [`min_measured_count`](Self::min_measured_count), whatever its members measured.
+///   [`min_measured_count`](Self::min_measured_count) (once priority drops when
+///   [`wait_for_priority_drop`](Self::wait_for_priority_drop) holds), whatever its members
+///   measured.
 /// - The adaptive scheduler measures [`min_measured_count`](Self::min_measured_count)
 ///   candidates of the batch before the [bounds](crate::tune::Bounds)' time limit may end it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +132,8 @@ pub struct Patience {
     pub min_measured_count: usize,
     /// Members in a row that miss before the group stops.
     pub max_miss_count: usize,
+    /// Wait for the candidate priority to drop below the last measured member's before skipping.
+    pub wait_for_priority_drop: bool,
 }
 
 impl Patience {
@@ -152,6 +158,7 @@ impl Patience {
 const LEVEL_PATIENCE: Patience = Patience {
     min_measured_count: 10,
     max_miss_count: 20,
+    wait_for_priority_drop: true,
 };
 
 impl<K> TuneGroup<K> {

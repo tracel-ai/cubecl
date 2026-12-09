@@ -1,11 +1,23 @@
 //! A tile the plane holds in its units: loaded once, coalesced, and shared by shuffle.
 //! Unit `t` holds line `t`, so the box must not hold more lines than the plane has units.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::span::plane_span;
 use cubecl::{ir::ElemType, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::projection::base::Projection;
+use crate::operand::packing::{Field, Packing};
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::partition::level::Level;
+use crate::space::step::Step;
+use crate::stage::base::UnitRead;
+use crate::tile::base::Tile;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 // Words one line holds, bound where the tile is opened.
 define_size!(pub LW);
@@ -128,6 +140,8 @@ impl Lines {
 
     /// Load from `src`, the box's memory window: unit `t` reads line `t`.
     pub fn load<S: Numeric>(&mut self, src: &Tile) {
+        let words = comptime!(self.words);
+        register_line_words(words);
         let line = self.line();
         let lines = self.lines();
         let served = src.vector_size();
@@ -137,7 +151,6 @@ impl Lines {
              serves {served} a read"
         ));
         let reads = comptime!(line / served);
-        let words = comptime!(self.words);
         let per_read = words / reads;
         let size!(WR) = per_read;
         let unit = UNIT_POS_PLANE;
@@ -305,6 +318,7 @@ impl Lines {
     /// runtime, so every word is shuffled and one kept.
     fn shuffled_word(&self, line: u32, word: u32) -> u32 {
         let words = comptime!(self.words);
+        register_line_words(words);
         let mine = self.line[0usize];
         let mut got = Vector::<u32, LW>::empty();
         #[unroll]

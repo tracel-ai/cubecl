@@ -19,7 +19,7 @@ use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use cubecl_server::server::{IoError, LaunchError};
 use cubecl_server::storage::{
-    BytesResource, BytesStorage, PinnedMemoryAllocController, PinnedMemoryResource,
+    BytesResource, BytesStorage, PinnedMemoryProvider, PinnedMemoryResource,
 };
 use cubecl_server::stream::StreamCapture;
 use objc2_metal::MTLBlitCommandEncoder;
@@ -88,10 +88,11 @@ impl Driver for Metal {
         // are the host's own.
         let (ptr, len) = resource.get_write_ptr_and_length();
         let resource = PinnedMemoryResource { ptr, size: len };
-        let controller = Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(

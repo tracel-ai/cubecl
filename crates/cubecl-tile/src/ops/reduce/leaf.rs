@@ -1,11 +1,24 @@
 //! The register nest behind [`Tile::reduce_dimension`](crate::Tile::reduce_dimension): reduce an
 //! input's contracted dimensions into one accumulator cell at a time, under a [`Monoid`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
 use crate::ops::contraction::{AccCoords, coord_along, resolve_nd_coords};
-use crate::*;
+use crate::ops::line_position::LinePosition;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::plane::registers::RegisterData;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 #[cube]
 pub fn register_data<Acc: Numeric, In: Numeric>(

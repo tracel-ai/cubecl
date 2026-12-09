@@ -181,6 +181,7 @@ mod tests {
         let patience = |count| Patience {
             min_measured_count: count,
             max_miss_count: count,
+            wait_for_priority_drop: false,
         };
         let held = HashMap::from_iter([(GroupId(0), patience(1)), (GroupId(9), patience(2))]);
 
@@ -215,6 +216,7 @@ mod tests {
         let patience = |count| Patience {
             min_measured_count: count,
             max_miss_count: 1,
+            wait_for_priority_drop: false,
         };
         let held = HashMap::from_iter([(GroupId(0), patience(2)), (GroupId(1), patience(5))]);
 

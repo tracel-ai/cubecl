@@ -20,7 +20,7 @@ use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use cubecl_server::server::{IoError, LaunchError, ServerError};
-use cubecl_server::storage::PinnedMemoryAllocController;
+use cubecl_server::storage::PinnedMemoryProvider;
 use cubecl_server::stream::StreamCapture;
 
 impl DeviceStream for Stream {
@@ -73,11 +73,11 @@ impl Driver for Hip {
         resource: <PinnedMemoryStorage as cubecl_server::storage::StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let controller =
-            alloc::boxed::Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = alloc::boxed::Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(

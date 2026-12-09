@@ -99,7 +99,19 @@ fn for_expand_dyn<I: Iterable>(
     }
 }
 
+/// Expand an `if` without an `else`.
+///
+/// Like [`for_expand`], this is a shim: every `if` has a block of its own
+/// closure type, so it erases the block to a trait object and hands off to
+/// `if_expand_dyn`, which expands once. The block is `FnOnce`, so it rides in
+/// an `Option` taken by `call_once`.
 pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnce(&Scope)) {
+    let mut block = Some(block);
+    if_expand_dyn(scope, condition, &mut |scope| call_once(&mut block, scope));
+}
+
+/// Calls `block` at most once.
+fn if_expand_dyn(scope: &Scope, condition: NativeExpand<bool>, block: &mut dyn FnMut(&Scope)) {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
         Some(cond) => {
@@ -138,7 +150,16 @@ pub enum IfElseExpand {
 }
 
 impl IfElseExpand {
+    /// Expand the `else` block. A shim over `or_else_dyn`, as [`if_expand`] is.
     pub fn or_else(self, scope: &Scope, else_block: impl FnOnce(&Scope)) {
+        let mut else_block = Some(else_block);
+        self.or_else_dyn(scope, &mut |scope| call_once(&mut else_block, scope));
+    }
+}
+
+impl IfElseExpand {
+    /// Calls `else_block` at most once.
+    fn or_else_dyn(self, scope: &Scope, else_block: &mut dyn FnMut(&Scope)) {
         match self {
             Self::Runtime {
                 if_op, then_child, ..
@@ -157,10 +178,24 @@ impl IfElseExpand {
     }
 }
 
+/// Expand the `then` block of an `if` with an `else`. A shim over
+/// `if_else_expand_dyn`, as [`if_expand`] is.
 pub fn if_else_expand(
     scope: &Scope,
     condition: NativeExpand<bool>,
     then_block: impl FnOnce(&Scope),
+) -> IfElseExpand {
+    let mut then_block = Some(then_block);
+    if_else_expand_dyn(scope, condition, &mut |scope| {
+        call_once(&mut then_block, scope)
+    })
+}
+
+/// Calls `then_block` at most once.
+fn if_else_expand_dyn(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    then_block: &mut dyn FnMut(&Scope),
 ) -> IfElseExpand {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
@@ -184,6 +219,14 @@ pub fn if_else_expand(
             }
         }
     }
+}
+
+/// Runs the `FnOnce` block an erased `FnMut` holds.
+fn call_once(block: &mut Option<impl FnOnce(&Scope)>, scope: &Scope) {
+    let block = block
+        .take()
+        .expect("an expanded block should be called at most once");
+    block(scope)
 }
 
 #[allow(clippy::large_enum_variant)]

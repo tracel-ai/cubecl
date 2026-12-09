@@ -1,5 +1,6 @@
 //! The decoding copy through a table or scales ([`Tile::lookup`], [`Tile::mul`]).
 
+use crate::tile::kind::memory::base::Guard;
 use cubecl::e2m1;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
@@ -9,7 +10,18 @@ use crate::kind::Field;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::copy_engine::Route;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::partition::level::COPIED_LINE_DIMENSION;
+use crate::space::walk::base::Walk;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 /// Where the lines of a decoded load land: the `load` it reads over `space`, its values stored
 /// as `stored_as`, and the window over `dst` they are written into, in `lands`.
@@ -710,11 +722,11 @@ fn e2m1_products_from<O: Numeric>(scale: f32, #[comptime] first: usize) -> u32 {
 fn e2m1_word_looked_up(word: u32, products_low: u32, products_high: u32) -> (u32, u32) {
     let (low, high) = (products_low, products_high);
     let odd = word >> CODE_BITS;
-    // The even codes' bytes and the odd ones', each with its sign at the byte's top.
+    // The even codes' bytes and the odd ones', each with its sign flipped into the byte's top bit.
     let even_bytes =
-        byte_permute(low, high, word & CODE_MAGNITUDES) | (word & CODE_SIGNS) << CODE_BITS;
+        byte_permute(low, high, word & CODE_MAGNITUDES) ^ ((word & CODE_SIGNS) << CODE_BITS);
     let odd_bytes =
-        byte_permute(low, high, odd & CODE_MAGNITUDES) | (odd & CODE_SIGNS) << CODE_BITS;
+        byte_permute(low, high, odd & CODE_MAGNITUDES) ^ ((odd & CODE_SIGNS) << CODE_BITS);
     (
         byte_permute(even_bytes, odd_bytes, INTERLEAVED_LOW.runtime()),
         byte_permute(even_bytes, odd_bytes, INTERLEAVED_HIGH.runtime()),
@@ -782,5 +794,25 @@ mod tests {
             let want: Vec<u8> = (0..8).map(|code| (0x10 + code) | sign).collect();
             assert_eq!(got, want, "word {word:#010x}");
         }
+    }
+
+    #[test]
+    fn e2m1_lookup_flips_sign_for_negative_scale() {
+        // Products already carry the negative scale's sign bit (`0x80`): positive codes stay
+        // negative (`0x90..0x97`) and negative codes flip to positive (`0x10..0x17`).
+        let (low, high) = (0x9392_9190u32, 0x9796_9594u32);
+        let (pos_lo, pos_hi) = e2m1_word_looked_up::harness::<TestRuntime>(0x7654_3210, low, high);
+        let (neg_lo, neg_hi) = e2m1_word_looked_up::harness::<TestRuntime>(0xFEDC_BA98, low, high);
+        let bytes = |lo: u32, hi: u32| -> Vec<u8> {
+            [lo, hi].into_iter().flat_map(u32::to_le_bytes).collect()
+        };
+        assert_eq!(
+            bytes(pos_lo, pos_hi),
+            (0u8..8).map(|code| 0x90 + code).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bytes(neg_lo, neg_hi),
+            (0u8..8).map(|code| 0x10 + code).collect::<Vec<_>>()
+        );
     }
 }

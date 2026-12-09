@@ -1,9 +1,18 @@
 //! A partitioning's space and levels as data, and the queries on them ([`StatedPartitioning`]).
 
 use cubecl::prelude::*;
+use cubecl::zspace::Shape;
 
 use super::{LevelCutter, PlaneOrder, UnitCube};
-use crate::{ComputeScope, Count, Coverage, CubeAxis, Dimension, Level, Space};
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::partition::base::Partitioning;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::cube_axis::CubeAxis;
+use crate::space::partition::level::Level;
 
 /// A [`Partitioning`](crate::Partitioning)'s space and levels, outermost first, as data: what its
 /// queries read, as [`StatedLevels`](super::StatedLevels) is to [`Levels`](crate::Levels).
@@ -332,12 +341,76 @@ impl<'a> StatedPartitioning<'a> {
              level holds them"
         );
     }
+
+    /// The arrival counters a `LastArrival` under this partitioning counts its runs in through:
+    /// one `u32` a box of its shared cube level, holding zero.
+    pub fn arrival_counters(&self) -> usize {
+        let level = &self.levels[0];
+        self.space
+            .dimensions()
+            .map(|dimension| level.tiles(self.space, dimension))
+            .product()
+    }
+
+    /// The shape of a `LastArrival`'s slots for an output over `dimensions`, in that order: two
+    /// cube boxes a run of the shared cube level, stacked along the first of `dimensions`.
+    pub fn arrival_slots(&self, dimensions: &[Dimension]) -> Shape {
+        let boxes = self.arrival_slots_space(dimensions);
+        Shape::from(
+            dimensions
+                .iter()
+                .map(|&dimension| boxes.space().extent(dimension)),
+        )
+    }
+
+    /// The space the slots of a `LastArrival` for an output over `dimensions` are boxes of, cut
+    /// by these levels: one cube box, with the first of `dimensions` two boxes a run long. Every
+    /// dimension the cube level cuts, a batch one included, is one box long, so the slot boxes are
+    /// counted along that first dimension alone.
+    pub fn arrival_slots_space(&self, dimensions: &[Dimension]) -> Partitioning {
+        let level = &self.levels[0];
+        let runs = level.shared_by().expect(
+            "LastArrival: the cube level should distribute a grid as one index; say `shared_by`",
+        );
+        let stacked = dimensions[0];
+        assert!(
+            level.tile(stacked).is_some(),
+            "LastArrival: the cube level does not cut {stacked:?}, the output's first dimension, \
+             which the slots are counted along; put a dimension it cuts first"
+        );
+        let cube_box = level.child(self.space);
+        let Extent::Static(edge) = cube_box.shape().extent_raw(stacked) else {
+            panic!(
+                "LastArrival: the cube box's {stacked:?} extent is known only at launch; the slots \
+                 stack cube boxes along it, so the cube level cuts it by a stated tile"
+            )
+        };
+        let extents: Vec<(Dimension, Extent)> = cube_box
+            .dimensions()
+            .map(|dimension| {
+                if dimension == stacked {
+                    (dimension, Extent::Static(2 * runs * edge))
+                } else {
+                    (dimension, cube_box.shape().extent_raw(dimension))
+                }
+            })
+            .collect();
+        Partitioning::new(Space::from_extents(&extents), self.levels.to_vec())
+    }
+
+    /// The turn counters a `Relay` under this partitioning passes its boxes on through: one `u32`
+    /// a cube, holding zero.
+    pub fn relay_counters(&self) -> usize {
+        self.instances(Coverage::Distribute(ComputeScope::Cube)) as usize
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CubeOrder, Levels, Spread};
+    use crate::Levels;
+    use crate::space::partition::cube_order::CubeOrder;
+    use crate::space::partition::spread::Spread;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -419,5 +492,32 @@ mod tests {
             &[(M, 4, Count::All, Spread::Contiguous)],
         );
         assert_valid(&[plane_launch(), cubes]);
+    }
+
+    #[test]
+    fn stated_partitioning_arrival_and_relay_counts() {
+        let k = Dimension(2);
+        let shared = Space::new(&[(M, 32), (N, 32), (k, 64)]);
+        let shared_levels = Levels::leaf(&[(M, 16), (N, 16), (k, 32)])
+            .cubes(&[M, N, k])
+            .shared_by(3)
+            .build();
+        let stated_shared = StatedPartitioning {
+            space: &shared,
+            levels: &shared_levels,
+        };
+        assert_eq!(stated_shared.arrival_counters(), 8);
+        assert_eq!(stated_shared.arrival_slots(&[M, N]), Shape::from([96, 16]));
+
+        let relay_levels = Levels::leaf(&[(M, 16), (N, 16), (k, 16)])
+            .walk_every(&[k])
+            .cubes(&[M, N, k])
+            .across(k, 2)
+            .build();
+        let stated_relay = StatedPartitioning {
+            space: &shared,
+            levels: &relay_levels,
+        };
+        assert_eq!(stated_relay.relay_counters(), 8);
     }
 }

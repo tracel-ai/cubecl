@@ -1,6 +1,6 @@
 //! The [`Arg`] builder, which turns a launched tensor into an operand.
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use core::marker::PhantomData;
 use std::borrow::Cow;
 
@@ -10,11 +10,14 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 
 use super::{Bound, boundaries::Boundaries, derivation::Derivation, labels::Labels};
-use crate::BoundaryPolicy;
-use crate::{
-    Decline, Dimension, Extent, Field, Geometry, Launcher, LineMisfit, Packing, Projection,
-    Storage, StoragePartitioning, TileSpec, VectorTile,
-};
+use crate::layout::storage::partitioning::StoragePartitioning;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::BoundaryPolicy;
+use crate::operand::decline::{Decline, LineMisfit};
+use crate::operand::packing::{Field, Packing};
+use crate::operand::storage::Storage;
+use crate::space::extent::Extent;
+use crate::{Dimension, Geometry, Launcher, Projection, TileSpec};
 
 /// Typestate marker: the operand's dimensions are not yet stated.
 pub struct Unlabelled;
@@ -193,14 +196,9 @@ impl<'a> Arg<'a, Labelled> {
     /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address.
     fn realize(self) -> Result<(Bound, Geometry), Decline> {
         let packing = self.data.packing.read_on(self.data.launch.client());
-        let stored = self
-            .data
-            .binding
-            .as_ref()
-            .map(|(b, _)| b.tiling)
-            .unwrap_or_default();
-        let derived = Derivation::view(&self.data, packing, stored)
-            .derived(|| self.derive(packing, stored))?;
+        let stored = self.data.geometry.tiling();
+        let derived =
+            Derivation::view(&self.data, packing).derived(|| self.derive(packing, stored))?;
         let tensor = self.data.binding.map(|(mut binding, element)| {
             // Its tiling restated over the settled geometry's axes.
             binding.shape = derived.geometry.shape().into();

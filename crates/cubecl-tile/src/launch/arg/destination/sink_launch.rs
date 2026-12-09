@@ -10,7 +10,7 @@ use crate::launch::arg::destination::DestinationLaunch;
 /// # Assumptions
 ///
 /// The `sink` given to [`launch`](Self::launch) builds the operand from the
-/// [`Unbound`](crate::Unbound) it is handed, not from another spec.
+/// [`Unbound`](crate::launch::Unbound) it is handed, not from another spec.
 ///
 /// # Guarantees
 ///

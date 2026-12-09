@@ -5,17 +5,16 @@
 mod base;
 mod buffered;
 mod launch;
-mod opened;
-mod served;
 mod sink_launch;
 mod sink_launch_visitor;
 mod tma_stored;
 
+pub use crate::tile::destination::{
+    OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
+};
 pub use base::Destination;
 pub use buffered::Buffered;
 pub use launch::DestinationLaunch;
-pub use opened::{OpenedDestination, OpenedDestinationExpand};
-pub use served::{ServedDestination, ServedDestinationExpand};
 pub use sink_launch::SinkLaunch;
 pub use sink_launch_visitor::SinkLaunchVisitor;
 pub use tma_stored::TmaStored;

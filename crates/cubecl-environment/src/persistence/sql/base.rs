@@ -4,9 +4,9 @@ use core::ops::Deref;
 
 use super::Connection;
 
-/// A value bound to one parameter of a statement.
+/// A value bound to one parameter of a statement, borrowed for the call that binds it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Param<'a> {
+pub enum Param<'a> {
     Text(&'a str),
     Blob(&'a [u8]),
     Integer(i64),
@@ -45,7 +45,7 @@ impl From<i64> for Param<'_> {
 /// Why the engine refused a call, in the engine's words, named for what the
 /// persistence does about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SqlError {
+pub enum SqlError {
     /// Another connection held what the call needed past the busy timeout.
     Busy(String),
     /// The file is damaged.
@@ -89,7 +89,7 @@ impl From<SqlError> for String {
     browser_cache,
     expect(dead_code, reason = "the browser opens its files one way")
 )]
-pub(crate) enum Opening {
+pub enum Opening {
     /// Read and never written.
     ReadOnly,
     /// Read and written, by this process and any other sharing the file.
@@ -99,9 +99,9 @@ pub(crate) enum Opening {
     Staging,
 }
 
-/// How a transaction takes the writer.
+/// When a transaction takes the writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Behavior {
+pub enum TransactionStart {
     /// On its first write.
     #[cfg_attr(
         not(browser_cache),
@@ -116,8 +116,9 @@ pub(crate) enum Behavior {
     Immediate,
 }
 
-impl Behavior {
-    fn begin(self) -> &'static str {
+impl TransactionStart {
+    /// The statement that begins a transaction so.
+    fn as_begin_statement(self) -> &'static str {
         match self {
             Self::Deferred => "BEGIN DEFERRED",
             Self::Immediate => "BEGIN IMMEDIATE",
@@ -127,15 +128,19 @@ impl Behavior {
 
 /// A transaction on a connection, rolled back when dropped before it is
 /// committed.
-pub(crate) struct Transaction<'c> {
+pub struct Transaction<'c> {
     connection: &'c Connection,
     open: bool,
 }
 
 impl<'c> Transaction<'c> {
-    /// Begins a transaction on `connection`.
-    pub(crate) fn new(connection: &'c Connection, behavior: Behavior) -> Result<Self, SqlError> {
-        connection.execute(behavior.begin(), &[])?;
+    /// Begins a transaction on `connection`, taking the writer as `start` says.
+    ///
+    /// # Errors
+    ///
+    /// The engine refused to begin, in its words.
+    pub fn new(connection: &'c Connection, start: TransactionStart) -> Result<Self, SqlError> {
+        connection.execute(start.as_begin_statement(), &[])?;
         Ok(Self {
             connection,
             open: true,
@@ -143,7 +148,11 @@ impl<'c> Transaction<'c> {
     }
 
     /// Commits the transaction; one that fails to commit is rolled back.
-    pub(crate) fn commit(mut self) -> Result<(), SqlError> {
+    ///
+    /// # Errors
+    ///
+    /// The engine refused the commit, in its words.
+    pub fn commit(mut self) -> Result<(), SqlError> {
         self.connection.execute("COMMIT", &[])?;
         self.open = false;
         Ok(())
@@ -161,7 +170,7 @@ impl Deref for Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.open {
-            let _ = self.connection.execute("ROLLBACK", &[]);
+            self.connection.execute("ROLLBACK", &[]).ok();
         }
     }
 }

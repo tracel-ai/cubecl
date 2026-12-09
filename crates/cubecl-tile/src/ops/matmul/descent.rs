@@ -1,12 +1,22 @@
 //! Where a contraction runs, read off the tile it is called on ([`Descent`]), and the run there
 //! ([`Descent::contract`]).
 
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::leaf::{Side, deep_load, memory};
+use crate::ops::matmul::instruction::Instruction;
+use crate::space::base::Space;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::base::PlanePartition;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::tile::navigation::witnessed_space;
-use crate::*;
+use crate::tile::placement::Placement;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -180,7 +190,11 @@ impl Descent {
         #[comptime] grid: Option<Instruction>,
         #[comptime] fragment: Instruction,
     ) -> comptime_type!(Descent) {
-        let loads_deep = fragment_loads_deep(fragment, lhs.element());
+        let lhs_source = lhs.fragment_source();
+        let rhs_source = rhs.fragment_source();
+        let raw = lhs.element();
+        let element = comptime!(lhs_source.element(rhs_source).unwrap_or(raw));
+        let loads_deep = fragment_loads_deep(fragment, element);
         comptime!(Descent::of(
             grid,
             fragment,
@@ -209,6 +223,8 @@ impl Descent {
         boundary: PipelineBoundary,
     ) {
         let out = comptime!(acc.placement().space.clone());
+        let lhs_lands = super::leaf::cmma::needs_landing(lhs, instruction);
+        let rhs_lands = super::leaf::cmma::needs_landing(rhs, instruction);
         let lhs = lhs.landed_for::<Lhs>(comptime!(Side::Lhs), &out, instruction);
         let rhs = rhs.landed_for::<Rhs>(comptime!(Side::Rhs), &out, instruction);
         let operands = comptime!(Space::merge(&[
@@ -242,6 +258,9 @@ impl Descent {
                 fragments,
             );
             boundary.mark();
+        }
+        if comptime!(lhs_lands || rhs_lands) {
+            sync_plane();
         }
     }
 
@@ -346,6 +365,10 @@ impl Descent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::matmul::instruction::MmaOperands;
+    use crate::ops::matmul::mma_io::MmaIo;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::levels::Levels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

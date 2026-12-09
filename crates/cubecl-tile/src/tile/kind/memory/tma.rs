@@ -1,5 +1,6 @@
 //! The TMA backing store ([`TmaData`]): a tensor-map source bulk-copied into shared memory.
 
+use crate::tile::kind::memory::base::READ_ONLY;
 use cubecl::{prelude::barrier::Barrier, prelude::*};
 
 use cubecl_std::tensor::{
@@ -7,7 +8,13 @@ use cubecl_std::tensor::{
     layout::{CoordsDyn, VirtualLayout},
 };
 
-use crate::*;
+use crate::layout::projection::base::Projection;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::step::Step;
+use crate::spec::base::TileSpec;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::raw::{Raw, TiledMap};
 
 /// A TMA tensor-map source: the launch-built tensor map and where a position lands in it, the
 /// current box origin and the logical bound.

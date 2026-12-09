@@ -3,8 +3,21 @@
 
 use cubecl::prelude::*;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::algebra::unit_share::UnitShare;
 use crate::ops::matmul::leaf::promoted;
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::accumulator::drain::Drain;
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixViewMut;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, Registers};
+use crate::tile::slices::{Broadcast, DimensionSlices};
 
 // The block's line width, bound by `alloc` via `register_size`. Allocated at the vector
 // element: the CPU backend refuses a scalar array re-viewed as lines.
@@ -152,11 +165,13 @@ impl RegisterData {
 
     /// The block's `mr * nr` lines, at the element `T` it holds.
     pub fn lines<T: Numeric>(&self) -> &Array<Vector<T, RA>> {
+        register_line_width(self.vector_size);
         self.data.at::<T>()
     }
 
     /// The block's `mr * nr` lines, at the element `T` it holds, to write.
     pub fn lines_mut<T: Numeric>(&mut self) -> &mut Array<Vector<T, RA>> {
+        register_line_width(self.vector_size);
         self.data.at_mut::<T>()
     }
 
@@ -313,6 +328,7 @@ impl RegisterData {
         bias: &Procedural,
         #[comptime] space: &Space,
     ) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -334,6 +350,7 @@ impl RegisterData {
     /// `self[i, s] = self[i, s] · exp(bias[i, s])` at every cell, the bias read at the cell of a
     /// tile over `space` that the block holds ([`DimensionSlices::mul_exp`]).
     pub fn mul_exp_along<E: Float>(&mut self, bias: &Procedural, #[comptime] space: &Space) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -354,6 +371,7 @@ impl RegisterData {
 
     /// Each slice's max, starting from `seed`'s.
     pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+        register_line_width(self.vector_size);
         let data = self.data.at::<E>();
         let mut maxima = Array::<E>::new(self.mr);
         #[unroll]
@@ -375,6 +393,7 @@ impl RegisterData {
     /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])`
     /// ([`DimensionSlices::exp2_scaled_minus_cell`]).
     pub fn exp2_scaled_minus_along<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -409,6 +428,7 @@ impl RegisterData {
         #[comptime] space: &Space,
         #[comptime] broadcast: Broadcast,
     ) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
@@ -454,6 +474,7 @@ impl RegisterData {
             self.nr,
             self.vector_size
         ));
+        register_line_width(self.vector_size);
         let read = probabilities.data.at::<E>();
         let data = self.data.at_mut::<E>();
         #[unroll]
@@ -476,6 +497,7 @@ impl RegisterData {
 
     /// Each slice's sum.
     pub fn sums_along<E: Float>(&self) -> Array<E> {
+        register_line_width(self.vector_size);
         let data = self.data.at::<E>();
         let mut sums = Array::<E>::new(self.mr);
         #[unroll]
@@ -662,5 +684,59 @@ impl RegisterDataExpand {
     /// What the block accumulates, readable as the kernel expands.
     pub fn accumulation(&self) -> Accumulation {
         self.accumulation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::dimension::Dimension;
+    use crate::test_scope::test_scope;
+
+    /// A block of `2 × 4` cells in lines `vector_size` wide.
+    fn block(scope: &Scope, vector_size: usize) -> RegisterDataExpand {
+        let space = Space::new(&[(Dimension(0), 2), (Dimension(1), 4)]);
+        RegisterData::__expand_alloc::<f32>(
+            scope,
+            2,
+            4,
+            MatrixDimensions::trailing(&space),
+            vector_size,
+            1,
+            SoftwareMatmul::with_register_budget(16),
+            Accumulation::Contraction(Semiring::SumProd),
+        )
+    }
+
+    /// Two blocks of one kernel in lines of different widths: each access to one binds the width
+    /// `RA` its lines are named at to its own, whichever block was allocated or read last.
+    #[test]
+    fn each_access_binds_its_own_line_width() {
+        let scope = test_scope();
+        let mut narrow = block(&scope, 1);
+        let wide = block(&scope, 4);
+        let bound = || RA::__expand_value(&scope);
+        let seed = Array::<f32>::__expand_new(&scope, 2usize);
+
+        narrow.__expand_lines_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_lines_mut_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_maxima_along_method::<f32>(&scope, &seed);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_exp2_scaled_minus_along_method::<f32>(
+            &scope,
+            1.0f32.into_expand(&scope),
+            &seed,
+        );
+        assert_eq!(bound(), 1);
+        wide.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 4);
     }
 }

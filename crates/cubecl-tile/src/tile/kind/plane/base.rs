@@ -1,14 +1,47 @@
 //! The plane-level tile ([`PlaneTile`]) and the grid of them one plane owns
 //! ([`PlanePartition`]).
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::mma::base::MmaFragmentExpand;
+use crate::tile::kind::plane::mma::block_scaled::assert_block_scaled;
+use crate::tile::kind::plane::mma::lane_runs::{lane_run_steps, loads_one_deep_run};
+use crate::tile::kind::plane::registers::assert_whole_cells;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout},
     prelude::*,
 };
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::{BlockScaledOperands, Instruction, MmaShape};
+use crate::ops::matmul::leaf::scale::Side;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::level::Level;
+use crate::space::partition::levels::Levels;
+use crate::space::region::Region;
+use crate::space::step::Step;
+use crate::tile::accumulator::base::{GridShape, Scratch};
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::CellScales;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::cells::CellLines;
+use crate::tile::kind::plane::cmma::CmmaData;
 use crate::tile::kind::plane::load_matrix::PairAxis;
+use crate::tile::kind::plane::matrix_grid::MatrixGrid;
+use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData, MmaFragment, MmaFragmentSpec};
+use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
+use crate::tile::kind::plane::wgmma::WgmmaData;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, SharedSlice};
+use crate::tile::placement::Placement;
+use crate::tile::slices::Broadcast;
 use crate::tile::slices::DimensionSlicesKind;
-use crate::*;
 
 /// How a plane-resident accumulator holds its sum.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

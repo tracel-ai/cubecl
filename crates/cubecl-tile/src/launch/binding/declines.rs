@@ -10,8 +10,9 @@ use cubecl::zspace::Tiling;
 
 use crate::launch::test_launches::*;
 use crate::launch::{BoundaryPolicy, Decline, Grid};
+use crate::operand::boundary::Boundary;
 use crate::{
-    Boundary, Dimension, Geometry, Launcher, Levels, Monoid, Partitioning, Projection, Space,
+    Dimension, Geometry, Launcher, Levels, Monoid, Partitioning, Projection, Space,
     kind::Field,
     layout::{LineMisfit, PhysicalAxisMap, StorageLevels, TileMisfit},
 };
@@ -402,7 +403,7 @@ fn a_vector_across_the_pieces_is_declined() {
         declined,
         Some(Decline::WidthNotServed {
             width: 4,
-            why: LineMisfit::Tile(TileMisfit::RunsOut { wanted: K }),
+            why: LineMisfit::Tile(TileMisfit::RunsOut { wanted: K })
         })
     );
 }

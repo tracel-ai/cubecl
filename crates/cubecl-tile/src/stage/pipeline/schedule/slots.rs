@@ -1,11 +1,16 @@
 //! [`SlotWalker`]: every waiting stage in a slot of its own.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::stage::pipeline::slot::slot_before;
 use cubecl::prelude::*;
 
 use super::laps::{lap_count, run_laps, steady_laps};
 use super::slot_filler::{Reach, SlotFiller, SlotFillerExpand};
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::pipeline::base::Stages;
 use crate::stage::pipeline::payload::base::Payload;
-use crate::*;
+use crate::stage::pipeline::slot::{FIRST_SLOT, Slot};
 
 /// Walks stages whose every waiting stage sits in a slot of its own, each filled `in_flight - 1`
 /// regions ahead of the region that reads it: a prologue, laps prefetching one region ahead, and

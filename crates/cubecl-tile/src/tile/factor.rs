@@ -3,6 +3,8 @@
 //! tile itself. `((c, g), t)` is `c` under `[g, t]`, and `(c, (g, t))` is `c` under `[g]`, `g`
 //! itself under `[t]`.
 
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::packing::view::pack_line;
 use cubecl::frontend::{
     AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, PlaceExpand,
 };
@@ -11,8 +13,23 @@ use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::packing::{Field, Packing};
+use crate::ops::matmul::leaf::scale::Side;
+use crate::space::base::Space;
+use crate::space::coords::{Coords, CoordsExpand};
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::step::{Step, StepExpand};
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::payload::base::{StageOperand, StageRequest, StageSpec, stage_one};
-use crate::*;
+use crate::stage::rendezvous::base::MeetingExpand;
+use crate::tile::base::{Tile, TileExpand};
+use crate::tile::cell_scales::{CellScales, CellScalesExpand};
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::view::matrix::TileMatrix;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::packing::decoder::{DecodeSite, Decoder, ScaleLevel, ScaleSplit};
 
 /// The tiles a tile's stored values are multiplied by, in the order they were
 /// ([`Tile::mul`](crate::Tile::mul)), each a tile of its own.
@@ -424,6 +441,11 @@ impl FactorExpand {
     /// Free the shared memory this factor's stage holds.
     pub fn free_stage(&self, scope: &Scope) {
         self.beside().__expand_free_stage_method(scope);
+    }
+
+    /// Bytes of shared memory this factor's stage holds.
+    pub fn staged_bytes(&self, scope: &Scope) -> usize {
+        crate::stage::pipeline::payload::base::stage_bytes_of::expand(scope, &self.beside())
     }
 }
 

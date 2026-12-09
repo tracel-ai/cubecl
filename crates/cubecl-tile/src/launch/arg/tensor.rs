@@ -3,6 +3,7 @@
 //! values are read through: the table that places them, the table they index and the scales they
 //! are under, each a [`TileTensor`] of its own.
 
+use crate::tile::held::Held;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -19,10 +20,31 @@ use cubecl_std::tensor::{
 };
 
 use crate::launch::arg::last_arrival;
+use crate::launch::arg::last_arrival::LastArrival;
 use crate::launch::arg::relay;
+use crate::launch::arg::relay::Relay;
 use crate::launch::arg::tma;
-use crate::tile::packing::base::Packing;
-use crate::*;
+use crate::launch::arg::tma::{TmaBox, TmaCoordinates};
+use crate::layout::paging::base::Paging;
+use crate::layout::projection::base::Projection;
+use crate::operand::boundary::Boundary;
+use crate::operand::decline::Decline;
+use crate::operand::packing::Field;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::{Coords, CoordsExpand};
+use crate::space::dimension::Dimension;
+use crate::space::partition::base::{Partitioning, PartitioningExpand};
+use crate::space::walk::portion::Portion;
+use crate::spec::base::TileSpec;
+use crate::spec::indexing::Indexing;
+use crate::tile::base::{Tile, TileExpand};
+use crate::tile::index::IndexTable;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::global::GlobalOperand;
+use crate::tile::kind::memory::tma::TmaData;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::placement::Placement;
 
 /// An operand as a single launch argument: its values, a buffer or a TMA tensor map, its comptime
 /// [`TileSpec`], the element its buffer holds, and the scales they are read under.
@@ -99,7 +121,7 @@ impl<'a> TileTensor<'a> {
     }
 
     /// This operand as the slots of a [`LastArrival`] at the `i`-th box `portion` touches, under
-    /// `partitioning`, whose cube level shares its steps ([`shared_by`](Levels::shared_by)). The
+    /// `partitioning`, whose cube level shares its steps ([`shared_by`](crate::Levels::shared_by)). The
     /// operand is laid out as [`Partitioning::arrival_slots`] says for its dimensions.
     pub fn last_arrival<'t, V: Size>(
         &mut self,
@@ -112,7 +134,7 @@ impl<'a> TileTensor<'a> {
     }
 
     /// This operand as the carry of a [`Relay`]: the box the cubes splitting the contraction along
-    /// its [`across`](Levels::across) dimension take their turns at, under `partitioning`, whose
+    /// its [`across`](crate::Levels::across) dimension take their turns at, under `partitioning`, whose
     /// first level is the cube level. `turns` arrives holding zero and is left holding zero.
     pub fn relay<'t, V: Size>(
         &mut self,
@@ -858,7 +880,7 @@ impl TileTensorLaunch {
         position: Dimension,
         covering: bool,
     ) -> Result<TileSpec, Decline> {
-        let ValuesLaunch::Tensor { tensor, .. } = &self.values else {
+        let ValuesLaunch::Tensor { tensor, width } = &self.values else {
             return Err(Decline::PagingMovedByRuns);
         };
         let mut spec = TileSpec::clone(&self.spec);
@@ -870,7 +892,7 @@ impl TileTensorLaunch {
             spec.stored_tiles(),
         )?;
         if !covering {
-            check_paged_axes(&mut spec, &paging)?;
+            check_paged_axes(&mut spec, &paging, *width)?;
         }
         *spec.paging_mut() = Some(paging);
         spec.servable()?;
@@ -888,8 +910,6 @@ impl TileTensorLaunch {
     }
 }
 
-/// `spec` with the two dimensions `paging` resolves checked on every read, as its first checked
-/// edge reads or with [`Boundary::Zero`], their extents being the table's.
 /// The `[sequence, position]` keys of a table that reads a pool of pages: one keyed first by the
 /// coordinate `indexing` places, then by one more.
 fn pool_keys(indexing: &Indexing, keys: &[Dimension]) -> Option<(Dimension, Dimension)> {
@@ -902,17 +922,22 @@ fn pool_keys(indexing: &Indexing, keys: &[Dimension]) -> Option<(Dimension, Dime
     Some((first, position))
 }
 
-fn check_paged_axes(spec: &mut TileSpec, paging: &Paging) -> Result<(), Decline> {
-    let boundary = spec.boundary_modes().iter().flatten().next().copied();
-    if spec.boundary_modes().is_empty() {
-        *spec.boundary_modes_mut() = (0..spec.projection().coordinate_rank())
-            .map(|_| None)
-            .collect();
-    }
+/// `spec` with the two dimensions `paging` resolves checked on every read, as its first masking
+/// edge reads or with [`Boundary::Zero`], their extents being the table's.
+fn check_paged_axes(spec: &mut TileSpec, paging: &Paging, width: usize) -> Result<(), Decline> {
+    let boundary = spec
+        .boundary_modes()
+        .iter()
+        .flatten()
+        .find(|boundary| boundary.masks())
+        .copied()
+        .unwrap_or(Boundary::Zero);
     let (sequence_axis, position_axis) = paging.axes(spec.projection())?;
-    for axis in [sequence_axis, position_axis] {
-        spec.boundary_modes_mut()[axis] = Some(boundary.unwrap_or(Boundary::Zero));
-    }
+    let mut stated = vec![None; spec.projection().coordinate_rank()];
+    stated[sequence_axis] = Some(boundary);
+    stated[position_axis] = Some(boundary);
+    let merged = spec.edges().with_stated(&stated, width)?;
+    *spec.boundary_modes_mut() = merged.into();
     Ok(())
 }
 
@@ -1185,6 +1210,7 @@ mod tests {
     use cubecl::zspace;
 
     use super::*;
+    use crate::space::partition::level::Level;
 
     /// Queries packed end to end viewed once per sequence repeat their buffer at stride zero, so
     /// the view's shape counts `2^33` values a `u32` launch cannot hold, though its buffer holds
@@ -1325,5 +1351,37 @@ mod tests {
         let mut builder = KernelBuilder::new(builder_settings());
         let arg = expanded_f32_buffer(&mut builder);
         arg.__expand_lines_method::<f32, Const<1>>(&builder.scope);
+    }
+
+    const S: Dimension = Dimension(0);
+    const P: Dimension = Dimension(1);
+
+    /// A pool keyed `[S, P]` over a spec whose only stated mode clamps `S`.
+    fn clamped_pool() -> (TileSpec, Paging) {
+        let spec = TileSpec::direct(&[S, P]).with_modes(&[Some(Boundary::Clamp), None]);
+        let paging = Paging::of_pool(S, P, &[4, 8], spec.projection(), spec.stored_tiles())
+            .expect("pool paging should build");
+        (spec, paging)
+    }
+
+    /// The position axis is innermost, so a vectorized read could not check it.
+    #[test]
+    fn check_paged_axes_declines_a_vectorized_innermost_axis() {
+        let (mut spec, paging) = clamped_pool();
+        assert_eq!(
+            check_paged_axes(&mut spec, &paging, 4),
+            Err(Decline::UncheckableVectorEdge)
+        );
+    }
+
+    /// A clamp masks nothing, so the paged axes read zeros past the table instead.
+    #[test]
+    fn check_paged_axes_checks_with_zeros_past_a_clamp() {
+        let (mut spec, paging) = clamped_pool();
+        check_paged_axes(&mut spec, &paging, 1).expect("scalar paged axes should be accepted");
+        assert_eq!(
+            spec.boundary_modes(),
+            &[Some(Boundary::Zero), Some(Boundary::Zero)]
+        );
     }
 }

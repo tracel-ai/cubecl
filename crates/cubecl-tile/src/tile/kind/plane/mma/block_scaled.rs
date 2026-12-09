@@ -3,6 +3,12 @@
 //! `e2m1` under `e4m3` scales of sixteen, MXFP4's and MXFP8's under `ue8m0` scales of
 //! thirty-two, or any other the device takes.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::plane::mma::base::{
+    engine_under_io, fragment_move_engine, memory_of_window,
+};
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
     ir::{ElemType, FloatKind},
@@ -12,9 +18,20 @@ use cubecl::{
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::widths::*;
+use crate::operand::copy_engine::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
+use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::instruction::code_of;
+use crate::ops::matmul::instruction::{BlockScaledOperands, MmaShape};
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::matrix::TileMatrix;
 use crate::tile::kind::plane::load_matrix::{LDMATRIX_ROW_BYTES, ldmatrix_lane, window_cell};
-use crate::*;
+use crate::tile::kind::plane::mma::base::MmaFragmentSpec;
+use crate::tile::kind::raw::{Raw, Registers};
 
 /// Words one `ldmatrix` row holds.
 const LDMATRIX_ROW_WORDS: usize = LDMATRIX_ROW_BYTES / size_of::<u32>();

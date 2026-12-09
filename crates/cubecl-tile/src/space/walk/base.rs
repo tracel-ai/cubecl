@@ -1,21 +1,36 @@
 //! The [`Walk`]: the regions one [`Level`] of a [`Space`] hands the instance running the code.
 
+use cubecl::ir::ExpandValue;
 use cubecl::prelude::*;
 
+use crate::algebra::{Integer, IntegerExpand};
 use crate::dialect::LevelOp;
-use crate::{
-    ComputeScope, Coords, Dimension, Extent, Integer, IntegerExpand, Level, LevelTiles, Planes,
-    Region, RegionExpand, Space, StageOwner,
-};
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::partition::GridCount;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::level::{COPIED_LINE_DIMENSION, Level};
+use crate::space::partition::spread::Spread;
+use crate::space::planes::Planes;
+use crate::space::region::{Region, RegionExpand};
+use crate::space::walk::level_tiles::{LevelTiles, LevelTilesExpand};
+use crate::space::walk::portion::{self, Portion};
 
 use super::distribution::{DimensionDistribution, Distribution, Workers, quotient_rounded_up};
 use super::launch_span::launch_tiles;
 use super::swizzled::{in_plane_dimensions, swizzled_positions};
-use crate::COPIED_LINE_DIMENSION;
-use crate::Count;
-use crate::Spread;
-use crate::space::partition::GridCount;
-use crate::space::walk::portion::{self, Portion};
+
+/// The scope, cube plane count and filling plane count of a [`Walk`]: the facts a stage reads off
+/// the walk to decide who owns its allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct WalkScope {
+    pub scope: ComputeScope,
+    pub plane_count: usize,
+    pub filler_count: usize,
+}
 
 /// The runtime odometer over a [`Space`]'s tiles under one [`Level`].
 #[derive(CubeType)]
@@ -75,12 +90,12 @@ impl Walk {
     /// - Where `dimension` is not one of this walk's space, as the kernel expands.
     pub fn routed(self, #[comptime] dimension: Dimension, coord: usize) -> Walk {
         let rank = comptime!(self.space.rank());
-        let at = comptime!(self.space.position(dimension));
         comptime!(assert!(
             self.space.contains(dimension),
             "Walk::routed: {dimension:?} is not a dimension of this walk's space, so it has no \
              coordinate to state"
         ));
+        let at = comptime!(self.space.position(dimension));
 
         let mut counts = Coords::<usize>::new();
         let mut route = Coords::<u32>::new();
@@ -88,7 +103,7 @@ impl Walk {
         for p in 0..rank {
             // Clamped: a data-derived coordinate may be out of range, and a panic here goes unseen.
             if p == at {
-                self.push_routed(dimension, coord, &mut counts, &mut route);
+                self.push_routed(at, coord, &mut counts, &mut route);
             } else {
                 self.push_kept(p, &mut counts, &mut route);
             }
@@ -195,18 +210,20 @@ impl Walk {
 
 #[cube]
 impl Walk {
-    /// Pushes the one step a [`routed`](Walk::routed) walk takes along `dimension`, at `coord`
-    /// clamped to the dimension's last tile.
+    /// Pushes the one step a [`routed`](Walk::routed) walk takes along dimension `at`, at `coord`
+    /// clamped to the dimension's last tile (or zero steps where the dimension has no tiles).
     fn push_routed(
         &self,
-        #[comptime] dimension: Dimension,
+        #[comptime] at: usize,
         coord: usize,
         counts: &mut Coords<usize>,
         route: &mut Coords<u32>,
     ) {
-        // The dimension's own tiles, not `counts`, which is this instance's share.
-        let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
-        counts.push(1usize);
+        // The dimension's own tiles (static or dynamic), not `counts`, which is this instance's
+        // share.
+        let total = self.tiles.at(at);
+        let last = total.max_with(1usize).minus(1usize);
+        counts.push(total.min_with(1usize));
         route.push(coord.min_with(last).cast::<u32>());
     }
 
@@ -244,15 +261,9 @@ impl Walk {
 
         // A level distributed over a scope reaches the IR as one `tile.level` op.
         let tiles = match level.coverage().scope() {
-            Some(_) => intrinsic!(
-                |scope| LevelOp::trace(scope, |scope| Walk::__expand_tiles_of(
-                    scope,
-                    &host,
-                    &level,
-                    distributes.clone(),
-                    &grid
-                ))
-            ),
+            Some(_) => intrinsic!(|scope| trace_level_tiles(scope, |child| {
+                Walk::__expand_tiles_of(child, &host, &level, distributes.clone(), &grid)
+            })),
             None => Walk::tiles_of(&host, &level, distributes.clone(), &grid),
         };
 
@@ -455,18 +466,18 @@ impl Walk {
         }
     }
 
-    /// Who the stages filled along this walk belong to ([`StageOwner`]): each plane, where the
-    /// walk sits under a level handing every plane a region of its own, or hands planes their own
-    /// regions itself; the cube otherwise.
-    pub(crate) fn stage_owner(&self) -> comptime_type!(StageOwner) {
-        comptime!(StageOwner::new(
-            self.parent
+    /// The scope, cube plane count and filling plane count of this walk: what a stage filled
+    /// along it reads to decide its owner.
+    pub(crate) fn walk_scope(&self) -> comptime_type!(WalkScope) {
+        comptime!(WalkScope {
+            scope: self
+                .parent
                 .path()
                 .scope()
                 .min(self.level.coverage().scope().unwrap_or(ComputeScope::Cube)),
-            self.parent.path().planes_per_cube(),
-            self.level.fillers(),
-        ))
+            plane_count: self.parent.path().planes_per_cube(),
+            filler_count: self.level.fillers(),
+        })
     }
 
     /// Whether this instance takes turn `t` of a bounded walk: a constant for a turn every
@@ -910,6 +921,35 @@ fn mixed_radix_digit_of(index: usize, weight: usize, count: usize) -> usize {
     index.divided_by(weight).remainder(count)
 }
 
+/// Traces a distributed level's tiles inside a `tile.level` op, yielding its runtime coordinates
+/// and rebinding them to the op's results.
+fn trace_level_tiles(
+    scope: &Scope,
+    body: impl FnOnce(&Scope) -> LevelTilesExpand,
+) -> LevelTilesExpand {
+    let (mut tiles, results) = LevelOp::trace(scope, |child| {
+        let mut tiles = body(child);
+        let yielded = tiles
+            .counts
+            .runtime_mut()
+            .chain(tiles.positions.runtime_mut())
+            .chain(tiles.scales.runtime_mut())
+            .map(|v| v.expand.value(child))
+            .collect();
+        (tiles, yielded)
+    });
+    for (v, result) in tiles
+        .counts
+        .runtime_mut()
+        .chain(tiles.positions.runtime_mut())
+        .chain(tiles.scales.runtime_mut())
+        .zip(results)
+    {
+        *v = ExpandValue::Value(result).into();
+    }
+    tiles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,5 +1059,44 @@ mod tests {
     fn an_even_or_unknown_deal_has_no_bounds() {
         assert_eq!(bounds(256, Some(64)), None);
         assert_eq!(bounds(256, None), None);
+    }
+
+    #[test]
+    fn walk_scope_reports_scope_planes_and_fillers() {
+        use crate::space::partition::base::Partitioning;
+        use crate::space::partition::levels::Levels;
+        use crate::test_scope::test_scope;
+
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        const K: Dimension = Dimension(2);
+
+        let scope = test_scope();
+        let space = Space::new(&[(M, 64), (N, 64), (K, 128)]);
+        let levels = Levels::leaf(&[(M, 16), (N, 16), (K, 16)])
+            .planes(&[(M, 2), (N, 2)])
+            .walk_every(&[K])
+            .filled_by(1)
+            .cubes(&[M, N])
+            .build();
+        let partitioning = Partitioning::new(space, levels);
+        let space_expand = Space::__expand_with_sizes(
+            &scope,
+            &partitioning.space().clone(),
+            Sequence::<usize>::__expand_new(&scope),
+        );
+        let root =
+            Region::__expand_rooted(&scope, &space_expand, partitioning.levels().to_vec(), 0);
+        let cube_walk = root.__expand_walk_method(&scope);
+        let cube = cube_walk.__expand_region_method(&scope, 0usize.into());
+        let k_walk = cube.__expand_walk_method(&scope);
+        assert_eq!(
+            k_walk.__expand_walk_scope_method(&scope),
+            WalkScope {
+                scope: ComputeScope::Cube,
+                plane_count: 5,
+                filler_count: 1,
+            }
+        );
     }
 }

@@ -8,7 +8,12 @@ use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, WriteOnly, WritesLines,
 };
 
-use crate::*;
+use crate::layout::storage::runtime_geometry::RuntimeGeometry;
+use crate::operand::storage::Write;
+use crate::space::partition::base::Partitioning;
+use crate::spec::base::TileSpec;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::global::GlobalOperand;
 
 /// An output several instances accumulate into, as a single launch argument, in lines of
 /// `vector_value_count` values.

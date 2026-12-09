@@ -15,7 +15,7 @@ use cubecl_std::tensor::{
     WriteOnly, WritesLines,
 };
 
-use crate::Held;
+use crate::tile::held::Held;
 
 /// Which type a [`Raw`] value is, at whatever element it holds.
 pub trait RawKind: 'static {
@@ -66,7 +66,7 @@ impl<K: RawKind> Raw<K> {
         intrinsic!(|scope| RawExpand {
             value: value.expand,
             held: T::elem_type(scope),
-            _kind: PhantomData,
+            _kind: PhantomData
         })
     }
 
@@ -149,7 +149,7 @@ impl<IO: RenamedIo> RawCall<IO> {
     pub fn of<T: Numeric>(call: ErasedTensor<T, IO>) -> RawCall<IO> {
         intrinsic!(|scope| RawCallExpand {
             call: IO::renamed(call),
-            held: T::elem_type(scope),
+            held: T::elem_type(scope)
         })
     }
 

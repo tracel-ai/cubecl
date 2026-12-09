@@ -1,5 +1,9 @@
 //! What a [`Memory`] is: its [`Backing`], its [`Store`], and how it may be touched ([`Access`]).
 
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::storage::{Schedule, Storage};
+use crate::space::extent::Extent;
+use crate::tile::kind::memory::view::windowed::PastEdge;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
@@ -8,20 +12,58 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, CoordsDyn},
 };
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::algebra::unit_share::UnitShare;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::{BufferLayout, BufferLayoutExpand};
+use crate::layout::projection::in_kernel::ProjectionInKernel;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::space::step::Step;
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::payload::base::StageRequest;
 use crate::stage::staged;
+use crate::stage::staged::StageElement;
 use crate::stage::transport::base::Scan;
 use crate::stage::transport::prefetch;
 use crate::stage::transport::scanned;
 use crate::stage::transport::straight;
 use crate::stage::transport::transposed;
 use crate::stage::transport::transposed::RunBlocks;
+use crate::tile::accumulator::accumulate_view::{AccumulateView, InitFrom};
+use crate::tile::base::Tile;
 use crate::tile::index;
+use crate::tile::index::IndexTable;
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::codebook::{Codebook, CodebookExpand};
 use crate::tile::kind::memory::global;
+use crate::tile::kind::memory::global::GlobalOperand;
 use crate::tile::kind::memory::slices;
 use crate::tile::kind::memory::stage;
-use crate::*;
+use crate::tile::kind::memory::stage::{SmemStage, StageForm, StageOwner};
+use crate::tile::kind::memory::view::flat::{FlatView, FlatViewMut};
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::matrix::{MatrixViewMut, ProjectedMatrix};
+use crate::tile::kind::memory::view::projected::TileLayout;
+use crate::tile::kind::memory::window::{SourceWindow, Window, WindowExpand};
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, RawCall, Slice};
+use crate::tile::slices::Broadcast;
 
 /// A lifetime-erased buffer, its fixed `layout`, and the window this tile looks at. The buffer
 /// holds its element as data; what reads or writes it names the element ([`Store::buffer`]).
@@ -185,24 +227,17 @@ impl Memory {
         #[comptime] unit_share: UnitShare,
         #[comptime] split_share: SplitShare,
     ) -> Memory {
-        Memory {
-            address: comptime!(self.address),
-            store: self.store.clone(),
+        self.rebased(
+            self.store.clone(),
             layout,
             window,
-            projection: comptime!(self.projection.clone()),
-            source_window: self.source_window.clone(),
-            map,
-            offsets: self.offsets.clone(),
+            comptime!(self.projection.clone()),
             window_start,
+            map,
             access,
             unit_share,
             split_share,
-            init_from: comptime!(self.init_from),
-            contraction: comptime!(self.contraction),
-            codebook: self.codebook.clone(),
-            index: self.index.clone(),
-        }
+        )
     }
 
     /// Which memory the bytes sit in.
@@ -645,6 +680,30 @@ impl Memory {
     /// `from` known at expansion to be 0 keeps the window's pages.
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Memory {
         access::within(self, dimension, from, until)
+    }
+
+    /// This window at `index` along `dimension`, as a window of the same buffer over its other
+    /// dimensions: the buffer from the line that index lands on, read through the map and the
+    /// window without `dimension`'s axis. `H` is the element the buffer holds.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`Tile::restricted`](crate::Tile::restricted)'s.
+    ///
+    /// # Guarantees
+    ///
+    /// The same buffer, its origin moved by `index` along `dimension`, which no coordinate
+    /// reaches any more.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, as [`Tile::restricted`](crate::Tile::restricted) says.
+    pub fn restricted<H: Numeric>(
+        &self,
+        #[comptime] dimension: Dimension,
+        #[comptime] index: usize,
+    ) -> Memory {
+        access::restricted::<H>(self, dimension, index)
     }
 
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
@@ -1106,6 +1165,54 @@ impl MemoryExpand {
 }
 
 #[cube]
+impl Memory {
+    /// This window over `store`, laid by `layout` as `window` cuts it and addressed through
+    /// `projection` and `map` from line `window_start` on, touched as `access` says and shared as
+    /// `unit_share` and `split_share` say: the rest carried as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebased(
+        &self,
+        store: Store,
+        layout: BufferLayout,
+        window: Window,
+        #[comptime] projection: Projection,
+        window_start: u32,
+        map: RuntimeMap,
+        #[comptime] access: Access,
+        #[comptime] unit_share: UnitShare,
+        #[comptime] split_share: SplitShare,
+    ) -> Memory {
+        Memory {
+            address: comptime!(self.address),
+            store,
+            layout,
+            window,
+            projection,
+            map,
+            offsets: self.offsets.clone(),
+            window_start,
+            access,
+            unit_share,
+            split_share,
+            init_from: comptime!(self.init_from),
+            contraction: comptime!(self.contraction),
+            source_window: self.source_window.clone(),
+            codebook: self.codebook.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl MemoryExpand {
+    /// Moves this window into `address`: a test's stand-in for a buffer of global memory, which
+    /// only a launch argument binds.
+    pub(crate) fn set_address(&mut self, address: AddressSpace) {
+        self.address = address;
+    }
+}
+
+#[cube]
 impl Store {
     /// A store of `backing`'s values, `vector_size` a line, sitting in it by `packing`, its
     /// buffer stored in `stored_tiles`, finest first.
@@ -1266,6 +1373,47 @@ impl Store {
     }
 }
 
+#[cube]
+impl Store {
+    /// This store's buffer from line `start` on, held at `H`: the same bytes, read and written
+    /// as before, its first line moved to `start`. A slice of the buffer counts in its lines,
+    /// [`vector_size`](StoreExpand::vector_size) values each.
+    ///
+    /// # Assumptions
+    ///
+    /// - The store is backed by a buffer, not reached through a call, as a fused read or write
+    ///   is.
+    /// - The buffer holds `H` and `start` lies in it.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the first Assumption is broken: a call has no address to
+    /// move.
+    pub fn starting_at_line<H: Numeric>(&self, start: usize) -> Store {
+        let backing = match &self.backing {
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
+                "Store::starting_at_line: this tile's backing is reached through a call, which has no \
+                 address to move; restrict the buffer the call writes or reads instead"
+            ),
+        };
+        Store::new(
+            backing,
+            comptime!(self.vector_size),
+            comptime!(self.packing),
+            comptime!(self.stored_tiles.clone()),
+        )
+    }
+}
+
+/// `buffer`, holding `H`, from line `start` to its end.
+#[cube]
+fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
+    let all = buffer.at::<H>();
+    Raw::<Slice>::of::<H>(unsafe { all.slice(start, all.len()).as_boxed_unchecked() })
+}
+
 impl StoreExpand {
     /// Physical line size of the destination, readable as the kernel expands.
     pub fn vector_size(&self) -> usize {
@@ -1309,35 +1457,6 @@ pub struct Access {
     /// Who moves this tile's lines into a stage filled from it. Stated by the operand's spec and
     /// carried down its windows; a stage copied onward is copied by its units.
     pub delivery: CopyEngine,
-}
-
-/// What a write to a store does to the cell it lands on; stated by the binding operand. `Replace`
-/// is the writer's own cell, `Accumulate` adds atomically so writers need not know of each other,
-/// `Exclusive` adds with a plain read and write, one writer at a cell at a time in the order its
-/// [`Schedule`] sets.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Write {
-    /// Replaces the cell.
-    Replace,
-    /// Adds into the cell, atomically: the writers' partials land in any order.
-    Accumulate,
-    /// Replaces the cell on its first writer's turn and adds into it, reading it and writing the
-    /// sum back a line at a time, on every later one. One writer reaches a cell at a time, in the
-    /// order the schedule sets, so the sum is the same bits from run to run.
-    Exclusive(Schedule),
-}
-
-/// The order a destination's [`Exclusive`](Write::Exclusive) writers take their turns at a cell in.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Schedule {
-    /// One writer at a time over the whole box, in the order of their runs, handed on through a
-    /// counter: the cubes of a split taking turns at a [`Relay`](crate::launch::Relay)'s carry.
-    Sequential,
-    /// Every writer every round, each on its own chunk of the box: in round `r`, writer `w` takes
-    /// chunk `(w + r) mod writers`, a cube barrier between rounds. The planes of one cube meeting
-    /// in shared memory ([`SmemCyclicAccumulation`](crate::kind::SmemCyclicAccumulation)), where a
-    /// barrier orders them.
-    Cyclic,
 }
 
 /// An accumulation drained into a write: the write, how the accumulation's cells are split, and
@@ -1419,65 +1538,6 @@ pub enum Overhang {
     Run,
 }
 
-/// Boundary handling mode for out-of-bounds reads/writes, carried by `Window`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Boundary {
-    /// Out-of-bounds reads return zero; writes are skipped.
-    Zero,
-    /// Out-of-bounds reads return the identity of the monoid that combines the operand, so a read
-    /// past the problem's edge leaves the combined value unchanged; writes are skipped.
-    Identity(Monoid),
-    /// Out-of-bounds reads clamp to the edge cell; an operand bound so is never written.
-    Clamp,
-}
-
-impl Boundary {
-    /// Whether a position past the edge is masked (read as a fill, written nowhere), as `Zero` and
-    /// `Identity` mask it, rather than clamped onto the edge cell.
-    pub const fn masks(self) -> bool {
-        !matches!(self, Boundary::Clamp)
-    }
-}
-
-/// An operand's boundary mode along each of its coordinate dimensions, as data: what its edges
-/// fill past the edge.
-#[derive(Clone, Copy, Debug)]
-pub struct BoundaryModes<'a> {
-    /// The mode of each coordinate dimension, `None` where unchecked: an Arrival Usage, read in
-    /// order.
-    pub modes: &'a [Option<Boundary>],
-}
-
-impl BoundaryModes<'_> {
-    /// The monoid whose identity a read past the edge returns: the one an
-    /// [`Identity`](Boundary::Identity) names, or `None` where every edge reads zero, the sum's
-    /// identity included, or clamps.
-    ///
-    /// # Assumptions
-    ///
-    /// The modes name at most one monoid, as a servable spec's do: no edge mixes two fills.
-    pub fn identity(&self) -> Option<Monoid> {
-        self.filled_sum_as_zero(true)
-            .find_map(|boundary| match boundary {
-                Boundary::Identity(monoid) => Some(monoid),
-                Boundary::Zero | Boundary::Clamp => None,
-            })
-    }
-
-    /// Each stated boundary, the sum's identity spelled as [`Zero`](Boundary::Zero) where
-    /// `sum_as_zero`: the value a plain operand fills past the edge, which a packed word's raw
-    /// fill is not.
-    pub fn filled_sum_as_zero(&self, sum_as_zero: bool) -> impl Iterator<Item = Boundary> + '_ {
-        self.modes
-            .iter()
-            .flatten()
-            .map(move |&boundary| match boundary {
-                Boundary::Identity(Monoid::Sum) if sum_as_zero => Boundary::Zero,
-                other => other,
-            })
-    }
-}
-
 impl Overhang {
     /// The flag a [`Masked`] is built with.
     pub fn masks(&self) -> bool {
@@ -1499,16 +1559,6 @@ impl Guard {
     pub fn checks(self) -> bool {
         matches!(self, Guard::Checked)
     }
-}
-
-/// How an operand's buffer is stored: what a launched spec states.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Storage {
-    /// Untiled storage: every window lies inside the one storage tile.
-    Strided,
-    /// Storage-tiled, and the window may span several tiles.
-    /// The level is the one whose tile the storage tile is; `None` if no level's.
-    Tiled(Option<usize>),
 }
 
 /// What a storage tile is to the window an operand is read through.
@@ -1566,6 +1616,8 @@ impl WindowStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::operand::storage::Schedule;
 
     fn admit(write: Write, split: SplitShare, monoid: Monoid) {
         AccumulationDrain {
@@ -1667,32 +1719,5 @@ mod tests {
         for monoid in [Monoid::Sum, Monoid::Prod, Monoid::Max, Monoid::Min] {
             admit(Write::Replace, SplitShare::Whole, monoid);
         }
-    }
-
-    /// The sum's identity reads zero, so edges filled with it read no monoid's identity.
-    #[test]
-    fn the_sums_identity_edge_reads_no_identity() {
-        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
-        assert_eq!(BoundaryModes { modes: &modes }.identity(), None);
-    }
-
-    /// An edge filled with a max's identity reads it.
-    #[test]
-    fn a_max_identity_edge_reads_the_max() {
-        let modes = [Some(Boundary::Zero), Some(Boundary::Identity(Monoid::Max))];
-        assert_eq!(
-            BoundaryModes { modes: &modes }.identity(),
-            Some(Monoid::Max)
-        );
-    }
-
-    /// A packed word's fill is not the value zero, so the sum's identity is kept as stated.
-    #[test]
-    fn the_sums_identity_is_kept_where_not_read_as_zero() {
-        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
-        let filled: Vec<Boundary> = BoundaryModes { modes: &modes }
-            .filled_sum_as_zero(false)
-            .collect();
-        assert_eq!(filled, vec![Boundary::Identity(Monoid::Sum)]);
     }
 }

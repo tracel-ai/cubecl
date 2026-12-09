@@ -3,7 +3,7 @@
 use cubecl::ir::HardwareProperties;
 use cubecl::prelude::*;
 
-use crate::Decline;
+use crate::operand::decline::Decline;
 
 /// The limits a device's Hardware Properties put on one launch: the cubes it spawns and the shared
 /// memory a cube holds.

@@ -9,10 +9,6 @@ pub(crate) mod mma_io;
 pub(crate) mod software_matmul;
 pub(crate) mod step;
 
-pub(crate) use descent::Descent;
-pub(crate) use instruction::MmaShape;
-pub(crate) use leaf::*;
-
 pub use leaf::Side;
 pub use leaf::memory::gather::base::LhsVectorDimension;
 pub use mma_io::{KeyOrder, LoadMethod, MmaIo};

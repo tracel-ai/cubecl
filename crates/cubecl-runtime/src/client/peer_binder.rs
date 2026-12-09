@@ -53,12 +53,17 @@ impl<'a> PeerBinder<'a> {
             ..binding
         };
         let pin = whole.memory.clone();
-        let address = answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| server.peer_address(whole)),
-        )?;
-        handle.peer = Some(PeerMemory::new(pin, address, self.client.device().clone()));
+        let address = answer_or_closed(self.client.device().submit_blocking(
+            move |server| -> Result<u64, ServerError> {
+                let memory = whole.memory.clone();
+                let address = server.peer_address(whole)?;
+                // Shared only once the owner's check passed, on its thread: a failure
+                // recorded there before then is one the check already refused.
+                memory.descriptor().share();
+                Ok(address)
+            },
+        ))?;
+        handle.peer = Some(PeerMemory::new(pin, address));
         Ok(handle)
     }
 }

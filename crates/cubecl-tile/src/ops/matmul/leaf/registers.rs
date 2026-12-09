@@ -1,9 +1,17 @@
 //! The `mr × nr` register block: seed it from the accumulator, contract into it, commit it back.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::packing::view::values_at;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::Coords2d;
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::operand::packing::Packing;
+use crate::ops::line_position::LinePosition;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::factor::FactorReader;
+use crate::tile::kind::memory::view::matrix::MatrixView;
 
 /// The `mr × nr` register block a unit contracts into.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -457,6 +465,125 @@ fn assert_spread(contracted_per_step: usize, spread: usize, accumulator_width: u
 /// Whether a spread block's units must be bounds-checked against the sink's `cols`.
 pub fn spread_guard(spread: usize, cols: usize) -> bool {
     spread > 1 && !cols.is_multiple_of(spread)
+}
+
+/// A register block and how it lands in its accumulator: what [`seed`] and [`commit`] read.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AccumulatedBlock {
+    /// The block, its loops unrolled as its unsplit contraction's are.
+    pub block: RegisterBlock,
+    /// The sink cells each block column gathers, in cells.
+    pub spread: usize,
+    /// The accumulator's vector width, in values.
+    pub accumulator_width: usize,
+    /// The sink's columns, in cells.
+    pub cols: usize,
+}
+
+impl AccumulatedBlock {
+    /// The block an in-bounds contraction of a split runs with: unrolled, since a split is in
+    /// register budget.
+    pub fn in_bounds_block(self) -> RegisterBlock {
+        RegisterBlock {
+            unroll: true,
+            ..self.block
+        }
+    }
+
+    /// The block the edge contraction runs with: [`block`](Self::block), or unrolled where a
+    /// `split` block is seeded once for both branches because the accumulator `reduces` across
+    /// the plane, so that the shared block is never indexed at runtime and stays in registers.
+    pub fn edge_block(self, split: bool, reduces: bool) -> RegisterBlock {
+        RegisterBlock {
+            unroll: self.block.unroll || (split && reduces),
+            ..self.block
+        }
+    }
+}
+
+/// `in_bounds` or `edge` contracted into the register block `at` seeds from `acc` and commits
+/// back, `in_bounds` where `split` and `inside`, `edge` otherwise.
+///
+/// # Assumptions
+///
+/// - `in_bounds` contracts with [`AccumulatedBlock::in_bounds_block`] and `edge` with
+///   [`AccumulatedBlock::edge_block`], `split` and whether `acc`'s unit share reduces.
+/// - A `split` block is within the register budget.
+///
+/// # Guarantees
+///
+/// - Where `acc`'s unit share reduces across the plane, the block is seeded and committed once,
+///   outside the runtime branch, so its plane reduction runs on converged lanes.
+/// - Otherwise each branch seeds and commits its own block, the in-bounds one unrolled, so the
+///   block stays in registers on the in-bounds path.
+#[cube]
+pub fn accumulate_split<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] at: AccumulatedBlock,
+    #[comptime] split: bool,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    let unit_share = acc.unit_share();
+    let reduces = comptime!(unit_share.reduces());
+    if split && !reduces {
+        accumulate_per_branch::<E, V, A>(acc, at, inside, in_bounds, edge);
+    } else {
+        let block = at.edge_block(split, reduces);
+        let mut c = seed::<E, V, A>(acc, block, at.spread, at.accumulator_width, at.cols);
+        if split {
+            run_split(&mut c, inside, in_bounds, edge);
+        } else {
+            edge(&mut c);
+        }
+        commit::<E, V, A>(acc, c, block, at.spread, at.accumulator_width, at.cols);
+    }
+}
+
+/// `in_bounds` where `inside`, `edge` otherwise, each on a block of its own seeded from `acc` and
+/// committed back.
+#[cube]
+fn accumulate_per_branch<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] at: AccumulatedBlock,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    if inside {
+        accumulate::<E, V, A>(acc, at, at.in_bounds_block(), in_bounds);
+    } else {
+        accumulate::<E, V, A>(acc, at, at.block, edge);
+    }
+}
+
+/// `contract` into a block of `block`'s shape seeded from `acc`, then committed back.
+#[cube]
+fn accumulate<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] at: AccumulatedBlock,
+    #[comptime] block: RegisterBlock,
+    contract: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    let mut c = seed::<E, V, A>(acc, block, at.spread, at.accumulator_width, at.cols);
+    contract(&mut c);
+    commit::<E, V, A>(acc, c, block, at.spread, at.accumulator_width, at.cols);
+}
+
+/// Run `in_bounds` on `c` where `inside`, else `edge`.
+#[cube]
+fn run_split<E: Numeric, V: Size>(
+    c: &mut Array<Vector<E, V>>,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    if inside {
+        in_bounds(c);
+    } else {
+        edge(c);
+    }
 }
 
 /// Seed the `mr × nr` register block from the accumulator. Summed partials seed unit 0 and start
