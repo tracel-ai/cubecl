@@ -271,7 +271,9 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     }
 }
 
-/// [`rank1_update`] of an rhs lined along the contraction.
+/// [`rank1_update`] of an rhs lined along the contraction. Issues rhs values, rhs scales, and
+/// native-width lhs loads before widening unscaled narrow lhs elements (such as `bf16`) to `E`
+/// on consumption, overlapping memory loads without inflating register pressure.
 #[cube]
 fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
@@ -292,102 +294,136 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     ));
     let summed = comptime!(cell == 1);
     let scale_sum = comptime!(summed && semiring == Semiring::SumProd);
+    let rhs_held = read_rhs_groups::<ER, RL>(rhs, k_line, block.nr / columns, block.unroll);
+    let rhs_scale_vals = preload_rhs_scales(rhs_scales, k_line, block.nr, block.unroll);
     if comptime!(!lhs_scales.scaled) {
-        rank1_update_along_k_raw::<E, EL, L, ER, V, RL>(
-            lhs, rhs, rhs_scales, c, k_line, columns, block, summed, scale_sum, semiring,
+        contract_along_k::<E, EL, L, ER, V, RL>(
+            &read_lhs_raw::<EL, L>(lhs, k_line, block.mr, block.unroll),
+            &rhs_held,
+            &rhs_scale_vals,
+            rhs_scales,
+            c,
+            columns,
+            block,
+            summed,
+            scale_sum,
+            semiring,
         );
     } else {
-        rank1_update_along_k_scaled::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, k_line, columns, block, summed, scale_sum,
+        contract_along_k::<E, E, L, ER, V, RL>(
+            &read_lhs_scaled::<E, EL, L>(lhs, lhs_scales, k_line, block.mr, block.unroll),
+            &rhs_held,
+            &rhs_scale_vals,
+            rhs_scales,
+            c,
+            columns,
+            block,
+            summed,
+            scale_sum,
             semiring,
         );
     }
 }
 
-/// [`rank1_update_along_k`] when the lhs carries no scales: issue rhs value loads, rhs scale
-/// loads, and native-width lhs loads before widening narrow lhs elements (such as `bf16`) to `E`
-/// one element at a time, overlapping memory loads without inflating register pressure.
+/// Preload all `groups` rhs lines for `k_line`.
 #[cube]
-fn rank1_update_along_k_raw<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
-    lhs: &MatrixView<'_, Vector<EL, L>>,
+fn read_rhs_groups<ER: Numeric, RL: Size>(
     rhs: &MatrixView<'_, Vector<ER, RL>>,
-    rhs_scales: &FactorReader,
-    c: &mut Array<Vector<E, V>>,
     k_line: u32,
-    #[comptime] columns: usize,
-    #[comptime] block: RegisterBlock,
-    #[comptime] summed: bool,
-    #[comptime] scale_sum: bool,
-    #[comptime] semiring: Semiring,
-) {
-    let RegisterBlock {
-        mr,
-        nr,
-        contracted_per_step,
-        unroll,
-    } = block;
-    let groups = nr / columns;
-    let rhs_scaled = comptime!(rhs_scales.scaled);
+    #[comptime] groups: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<ER, RL>> {
+    let mut held = Array::<Vector<ER, RL>>::new(groups);
+    #[unroll(unroll)]
+    for g in 0..groups {
+        held[g] = rhs.read((g as u32, k_line));
+    }
+    held
+}
 
-    let mut rhs_held = Array::<Vector<ER, RL>>::new(groups);
-    #[unroll(unroll)]
-    for g in 0..groups {
-        rhs_held[g] = rhs.read((g as u32, k_line));
-    }
-    let mut rhs_scale_vals = Array::<f32>::new(nr);
-    if rhs_scaled {
-        #[unroll(unroll)]
-        for n in 0..nr {
-            rhs_scale_vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
-        }
-    }
-    let mut a_raw = Array::<Vector<EL, L>>::new(mr);
-    #[unroll(unroll)]
-    for i in 0..mr {
-        a_raw[i] = lhs.read((i as u32, k_line));
-    }
-    #[unroll(unroll)]
-    for g in 0..groups {
-        let held = rhs_held[g];
-        #[unroll]
-        for j in 0..columns {
-            let n = g * columns + j;
-            let rhs_scale = if rhs_scaled {
-                rhs_scale_vals[n]
-            } else {
-                1.0f32.runtime()
-            };
-            let values =
-                values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
-            let values = scaled_value_where::<E, L>(values, rhs_scales, rhs_scale, !scale_sum);
-            #[unroll(unroll)]
-            for i in 0..mr {
-                let at = block_cell(i, n, nr);
-                c[at] = run_step_raw::<E, EL, L, V>(
-                    c[at],
-                    a_raw[i],
-                    values,
-                    rhs_scales,
-                    rhs_scale,
-                    contracted_per_step,
-                    summed,
-                    scale_sum,
-                    semiring,
-                );
-            }
-        }
+/// Preload `nr` rhs scales for `k_line` when scaled, or return an unused placeholder array otherwise.
+#[cube]
+fn preload_rhs_scales(
+    rhs_scales: &FactorReader,
+    k_line: u32,
+    #[comptime] nr: usize,
+    #[comptime] unroll: bool,
+) -> Array<f32> {
+    if comptime!(rhs_scales.scaled) {
+        read_rhs_scales(rhs_scales, k_line, nr, unroll)
+    } else {
+        Array::<f32>::new(1usize)
     }
 }
 
-/// [`rank1_update_along_k`] when the lhs carries scales.
+/// Read `nr` rhs scales for `k_line`.
 #[cube]
-fn rank1_update_along_k_scaled<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+fn read_rhs_scales(
+    rhs_scales: &FactorReader,
+    k_line: u32,
+    #[comptime] nr: usize,
+    #[comptime] unroll: bool,
+) -> Array<f32> {
+    let mut vals = Array::<f32>::new(nr);
+    #[unroll(unroll)]
+    for n in 0..nr {
+        vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
+    }
+    vals
+}
+
+/// The preloaded rhs scale for column `n`, or `1.0` when `rhs_scales` is unscaled.
+#[cube]
+fn preloaded_rhs_scale(rhs_scale_vals: &Array<f32>, rhs_scales: &FactorReader, n: usize) -> f32 {
+    if comptime!(rhs_scales.scaled) {
+        rhs_scale_vals[n]
+    } else {
+        1.0f32.runtime()
+    }
+}
+
+/// Read `mr` native-width lhs lines for `k_line` without widening.
+#[cube]
+fn read_lhs_raw<EL: Numeric, L: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    k_line: u32,
+    #[comptime] mr: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<EL, L>> {
+    let mut a = Array::<Vector<EL, L>>::new(mr);
+    #[unroll(unroll)]
+    for i in 0..mr {
+        a[i] = lhs.read((i as u32, k_line));
+    }
+    a
+}
+
+/// Read, widen to `E`, and scale `mr` lhs lines for `k_line`.
+#[cube]
+fn read_lhs_scaled<E: Numeric, EL: Numeric, L: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
-    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    k_line: u32,
+    #[comptime] mr: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<E, L>> {
+    let mut a = Array::<Vector<E, L>>::new(mr);
+    #[unroll(unroll)]
+    for i in 0..mr {
+        let pos = (i as u32, k_line);
+        a[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+    }
+    a
+}
+
+/// Contract preloaded `a` (element `EA`) and `rhs_held` into `c` across the register block.
+#[cube]
+fn contract_along_k<E: Numeric, EA: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    a: &Array<Vector<EA, L>>,
+    rhs_held: &Array<Vector<ER, RL>>,
+    rhs_scale_vals: &Array<f32>,
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
-    k_line: u32,
     #[comptime] columns: usize,
     #[comptime] block: RegisterBlock,
     #[comptime] summed: bool,
@@ -401,46 +437,22 @@ fn rank1_update_along_k_scaled<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V:
         unroll,
     } = block;
     let groups = nr / columns;
-    let rhs_scaled = comptime!(rhs_scales.scaled);
-
-    let mut rhs_held = Array::<Vector<ER, RL>>::new(groups);
-    #[unroll(unroll)]
-    for g in 0..groups {
-        rhs_held[g] = rhs.read((g as u32, k_line));
-    }
-    let mut rhs_scale_vals = Array::<f32>::new(nr);
-    if rhs_scaled {
-        #[unroll(unroll)]
-        for n in 0..nr {
-            rhs_scale_vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
-        }
-    }
-    let mut a_wide = Array::<Vector<E, L>>::new(mr);
-    #[unroll(unroll)]
-    for i in 0..mr {
-        let pos = (i as u32, k_line);
-        a_wide[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
-    }
     #[unroll(unroll)]
     for g in 0..groups {
         let held = rhs_held[g];
         #[unroll]
         for j in 0..columns {
             let n = g * columns + j;
-            let rhs_scale = if rhs_scaled {
-                rhs_scale_vals[n]
-            } else {
-                1.0f32.runtime()
-            };
+            let rhs_scale = preloaded_rhs_scale(rhs_scale_vals, rhs_scales, n);
             let values =
                 values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
             let values = scaled_value_where::<E, L>(values, rhs_scales, rhs_scale, !scale_sum);
             #[unroll(unroll)]
             for i in 0..mr {
                 let at = block_cell(i, n, nr);
-                c[at] = run_step_raw::<E, E, L, V>(
+                c[at] = run_step_raw::<E, EA, L, V>(
                     c[at],
-                    a_wide[i],
+                    a[i],
                     values,
                     rhs_scales,
                     rhs_scale,

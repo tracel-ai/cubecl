@@ -176,28 +176,22 @@ impl DeviceService for HipServer {
             },
         );
         register_supported_types(&mut device_props);
+        // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
+        // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
+        // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.
+        device_props.register_emulated_conversion(cubecl_core::ir::ElemType::Float(
+            cubecl_core::ir::FloatKind::BF16,
+        ));
         // No AMD part converts fp4 itself; cubecl-llvm decodes it in software. Emulated, a packed
         // reader decodes the word's bits as `f16` pairs rather than code by code.
         #[cfg(not(feature = "cpp"))]
         {
-            use cubecl_core::ir::{
-                ElemType, FloatKind,
-                amd::{AmdMatrixCore, AmdMfma, AmdWmma},
-                features::TypeUsage,
-            };
+            use cubecl_core::ir::{ElemType, FloatKind, features::TypeUsage};
             device_props.register_type_usage(
                 ElemType::Float(FloatKind::E2M1x2),
                 TypeUsage::Conversion | TypeUsage::Buffer,
             );
             device_props.register_emulated_conversion(ElemType::Float(FloatKind::E2M1x2));
-            // Only RDNA4 (gfx12+) and CDNA3 (gfx94x+) have native `f32 -> bf16` conversion
-            // (`v_cvt_pk_bf16_f32`); RDNA3 and earlier lower `fptrunc float -> bfloat` in software.
-            if !matches!(
-                matrix_core,
-                Some(AmdMatrixCore::Wmma(AmdWmma::Rdna4) | AmdMatrixCore::Mfma(AmdMfma::Cdna3))
-            ) {
-                device_props.register_emulated_conversion(ElemType::Float(FloatKind::BF16));
-            }
         }
 
         // TODO look into unsafeAtomicAdd (https://github.com/ROCm/HIP/issues/3573120)

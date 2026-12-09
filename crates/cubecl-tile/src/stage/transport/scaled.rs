@@ -221,9 +221,7 @@ impl LoadDecode {
     }
 }
 
-/// Whether a load decodes into `O` by looking each of its `e2m1` codes up in their products with
-/// its scale ([`ScaledDecode`]): 8-bit floats always, and `bf16` when the device emulates `bf16`
-/// conversion in software and has a native byte permute instruction.
+/// Which per-scale product lookup table [`ScaledDecode`] builds for an `e2m1` load.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ProductTable {
     None,
@@ -231,22 +229,23 @@ enum ProductTable {
     Bf16,
 }
 
+/// Which [`ProductTable`] a load decoding into `O` uses: `Fp8` for 8-bit floats, `Bf16` for
+/// `bf16` when the device emulates `bf16` conversion, executes `byte_permute` natively, and
+/// supports plane operations under non-uniform control flow, and `None` otherwise (including when
+/// `mem` carries a codebook or `load` does not hold whole `e2m1` words).
 #[cube]
 fn reads_products<O: Numeric>(
     #[comptime] load: LoadDecode,
     mem: &Memory,
 ) -> comptime_type!(ProductTable) {
+    let eligible_words = comptime!(load.holds_e2m1_words() && !mem.codebook().present());
     let into_fp8 = is_fp8::<O>();
     let into_bf16 = is_bf16::<O>();
     let bf16_table = bf16_product_table_eligible();
-    comptime!(if !load.holds_e2m1_words() || mem.codebook().present() {
-        ProductTable::None
-    } else if into_fp8 {
-        ProductTable::Fp8
-    } else if into_bf16 && bf16_table {
-        ProductTable::Bf16
-    } else {
-        ProductTable::None
+    comptime!(match (eligible_words, into_fp8, into_bf16 && bf16_table) {
+        (true, true, _) => ProductTable::Fp8,
+        (true, false, true) => ProductTable::Bf16,
+        _ => ProductTable::None,
     })
 }
 
@@ -272,10 +271,7 @@ struct ScaledDecode {
 impl ScaledDecode {
     fn under<O: Numeric>(scale: f32, #[comptime] table: ProductTable) -> ScaledDecode {
         let (products_low, products_high, products_hi_low, products_hi_high) = match table {
-            ProductTable::Fp8 => {
-                let (low, high) = e2m1_products_scaled_by::<O>(scale);
-                (low, high, 0u32.runtime(), 0u32.runtime())
-            }
+            ProductTable::Fp8 => e2m1_fp8_products_scaled_by::<O>(scale),
             ProductTable::Bf16 => e2m1_bf16_products_scaled_by(scale),
             ProductTable::None => (
                 0u32.runtime(),
@@ -805,6 +801,26 @@ fn e2m1_word_looked_up(word: u32, products_low: u32, products_high: u32) -> (u32
     )
 }
 
+/// The two FP8 product-table words of [`e2m1_products_scaled_by`], padded to the four-word layout
+/// shared with `bf16` tables.
+#[cube]
+fn e2m1_fp8_products_scaled_by<O: Numeric>(scale: f32) -> (u32, u32, u32, u32) {
+    let (low, high) = e2m1_products_scaled_by::<O>(scale);
+    (low, high, 0u32.runtime(), 0u32.runtime())
+}
+
+/// IEEE-754 `f32` exponent mask, magnitude mask, and safe normal exponent range (`[3, 250]`) whose
+/// `e2m1` multiples (`0.5` through `6.0`) remain normal `bf16` values without overflow or underflow.
+const F32_EXP_MASK: u32 = 0x7f80_0000;
+const F32_ABS_MASK: u32 = 0x7fff_ffff;
+const F32_SAFE_BF16_EXP_MIN: u32 = 0x0180_0000;
+const F32_SAFE_BF16_EXP_MAX: u32 = 0x7d00_0000;
+/// Bit masks and exponent increment for packed `bf16` pairs in a `u32`.
+const BF16_LOW_HALF_MASK: u32 = 0xffff;
+const BF16_SIGN_MASK: u32 = 0x8000;
+const BF16_EXP_STEP: u32 = 0x0080;
+const BF16_ZERO_STEP: u32 = 0x0000;
+
 /// Pack two `f32` values rounded to `bf16` into one `u32` (first in low 16 bits, second in high).
 #[cube]
 fn bf16_pair_bits(a: f32, b: f32) -> u32 {
@@ -813,6 +829,36 @@ fn bf16_pair_bits(a: f32, b: f32) -> u32 {
     pair.insert(1usize, b);
     let bf = Vector::<bf16, Const<2>>::cast_from(pair);
     Vector::<u32, Const<1>>::reinterpret(bf).extract(0usize)
+}
+
+/// Fast-path `bf16` product words for zero or safe-normal `scale` (`exp in [3, 250]`): converts
+/// only `1.0 * scale` and `1.5 * scale`, shifting the `bf16` exponent for the other powers of two.
+#[cube]
+fn e2m1_bf16_products_shifted(scale: f32, is_zero: bool) -> (u32, u32, u32, u32) {
+    let b1_15 = bf16_pair_bits(scale, scale * 1.5f32);
+    let b1 = b1_15 & BF16_LOW_HALF_MASK;
+    let step = select(is_zero, BF16_ZERO_STEP.runtime(), BF16_EXP_STEP.runtime());
+    let step_pair = step | (step << 16u32);
+    let m0 = b1 & BF16_SIGN_MASK;
+    let m1 = b1 - step;
+    (
+        m0 | (m1 << 16u32),
+        b1_15,
+        b1_15 + step_pair,
+        b1_15 + (step_pair << 1u32),
+    )
+}
+
+/// Direct-conversion fallback `bf16` product words for extreme exponents, subnormals, infinities,
+/// and NaNs.
+#[cube]
+fn direct_bf16_products_scaled_by(scale: f32) -> (u32, u32, u32, u32) {
+    (
+        bf16_pair_bits(0.0f32 * scale, 0.5f32 * scale),
+        bf16_pair_bits(1.0f32 * scale, 1.5f32 * scale),
+        bf16_pair_bits(2.0f32 * scale, 3.0f32 * scale),
+        bf16_pair_bits(4.0f32 * scale, 6.0f32 * scale),
+    )
 }
 
 /// The products of the eight magnitudes of an `e2m1` code with `scale`, as `bf16`, split into
@@ -827,34 +873,18 @@ fn bf16_pair_bits(a: f32, b: f32) -> u32 {
 #[cube(harness)]
 fn e2m1_bf16_products_scaled_by(scale: f32) -> (u32, u32, u32, u32) {
     let bits = u32::reinterpret(scale);
-    let exp = bits & 0x7f80_0000u32;
-    let is_zero = (bits & 0x7fff_ffffu32) == 0u32;
-    let exp_in_bounds_low = exp >= 0x0180_0000u32;
-    let exp_in_bounds_high = exp <= 0x7d00_0000u32;
+    let exp = bits & F32_EXP_MASK;
+    let is_zero = (bits & F32_ABS_MASK) == 0u32;
+    let exp_in_bounds_low = exp >= F32_SAFE_BF16_EXP_MIN;
+    let exp_in_bounds_high = exp <= F32_SAFE_BF16_EXP_MAX;
     let is_safe_normal = exp_in_bounds_low && exp_in_bounds_high;
 
     // Use a wave-uniform branch so LLVM does not if-convert the 8-element fallback into the
     // hot path (which would execute all 8 software bf16 conversions unconditionally).
     let (p01, p23, p45, p67) = if plane_all(is_zero || is_safe_normal) {
-        let b1_15 = bf16_pair_bits(scale, scale * 1.5f32);
-        let b1 = b1_15 & 0xffffu32;
-        let step = select(is_zero, 0u32.runtime(), 0x0080u32.runtime());
-        let step_pair = step | (step << 16u32);
-        let m0 = b1 & 0x8000u32;
-        let m1 = b1 - step;
-        (
-            m0 | (m1 << 16u32),
-            b1_15,
-            b1_15 + step_pair,
-            b1_15 + (step_pair << 1u32),
-        )
+        e2m1_bf16_products_shifted(scale, is_zero)
     } else {
-        (
-            bf16_pair_bits(0.0f32 * scale, 0.5f32 * scale),
-            bf16_pair_bits(1.0f32 * scale, 1.5f32 * scale),
-            bf16_pair_bits(2.0f32 * scale, 3.0f32 * scale),
-            bf16_pair_bits(4.0f32 * scale, 6.0f32 * scale),
-        )
+        direct_bf16_products_scaled_by(scale)
     };
 
     let lo_03 = byte_permute(p01, p23, LOW_BYTES_OF_HALVES.runtime());
@@ -916,8 +946,9 @@ fn is_bf16<O: Numeric>() -> comptime_type!(bool) {
     intrinsic!(|scope| matches!(O::elem_type(scope), ElemType::Float(FloatKind::BF16)))
 }
 
-/// Whether the device emulates `bf16` conversion in software and executes `byte_permute` natively,
-/// making the `bf16` product-table decode faster than per-element `f32 -> bf16` conversion.
+/// Whether the device emulates `bf16` conversion in software, executes `byte_permute` natively,
+/// and supports plane operations under non-uniform control flow, making the `bf16` product-table
+/// decode faster than per-element `f32 -> bf16` conversion.
 #[cube]
 fn bf16_product_table_eligible() -> comptime_type!(bool) {
     intrinsic!(|scope| scope
@@ -931,6 +962,7 @@ fn bf16_product_table_eligible() -> comptime_type!(bool) {
                 && !device
                     .features
                     .instruction_is_emulated(EmulatedInstruction::BytePermute)
+                && device.features.plane.contains(Plane::Ops)
                 && device.features.plane.contains(Plane::NonUniformControlFlow)
         }))
 }
@@ -1008,34 +1040,46 @@ mod tests {
         );
     }
 
+    /// The sixteen `e2m1` codes of two words, looked up as 16-bit halves whose low and high bytes
+    /// name the code's magnitude, with negative codes flipping the high byte's sign bit. Runs on
+    /// every backend (pure `u32` + `byte_permute`).
     #[test]
-    fn e2m1_bf16_product_table_matches_f32_rounding_for_every_code_and_scale() {
+    fn e2m1_bf16_word_lookup_matches_magnitudes_and_flips_sign() {
+        let lo_03 = 0x1312_1110u32;
+        let lo_47 = 0x1716_1514u32;
+        let hi_03 = 0x2322_2120u32;
+        let hi_47 = 0x2726_2524u32;
+        for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
+            let (w0, w1, w2, w3) =
+                e2m1_word_looked_up_bf16::harness::<TestRuntime>(word, lo_03, lo_47, hi_03, hi_47);
+            let got: Vec<u16> = [w0, w1, w2, w3]
+                .into_iter()
+                .flat_map(|v| [(v & 0xffff) as u16, (v >> 16) as u16])
+                .collect();
+            let sign = (w as u16) << 15;
+            let want: Vec<u16> = (0u16..8)
+                .map(|c| (((0x20 + c) << 8) | (0x10 + c)) ^ sign)
+                .collect();
+            assert_eq!(got, want, "word {word:#010x}");
+        }
+    }
+
+    fn bf16_product_table_supported() -> bool {
         use cubecl_ir::features::TypeUsage;
         let client = cubecl_runtime::test_client();
-        if !client
-            .properties()
-            .features
+        let features = &client.properties().features;
+        let supported = features
             .type_usage(ElemType::Float(FloatKind::BF16))
             .contains(TypeUsage::Conversion)
-        {
-            return;
+            && features.plane.contains(Plane::Ops);
+        if !supported {
+            eprintln!("skipped: device lacks BF16 conversion or Plane::Ops");
         }
-        let scales = [
-            0.0f32,
-            -0.0f32,
-            1.0f32,
-            -1.0f32,
-            0.12345679f32,
-            -core::f32::consts::PI,
-            1e-30f32,
-            1e30f32,
-            1e-38f32,
-            1e38f32,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-        ];
-        for scale in scales {
+        supported
+    }
+
+    fn assert_bf16_products_match_f32_rounding(scales: &[f32]) {
+        for &scale in scales {
             let (lo_03, lo_47, hi_03, hi_47) =
                 e2m1_bf16_products_scaled_by::harness::<TestRuntime>(scale);
             for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
@@ -1064,5 +1108,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn e2m1_bf16_products_fast_path_matches_f32_rounding() {
+        if !bf16_product_table_supported() {
+            return;
+        }
+        // Zeros, positive/negative rounding normals, and exact safe-normal exponent bounds
+        // (`exp = 3`, `exp = 250` with max mantissa carrying on `1.5 * scale`).
+        let scales = [
+            0.0f32,
+            -0.0f32,
+            0.12345679f32,
+            -core::f32::consts::PI,
+            f32::from_bits(0x0180_0000),
+            f32::from_bits(0x8180_0000),
+            f32::from_bits(0x7d7f_ffff),
+            f32::from_bits(0xfd7f_ffff),
+        ];
+        assert_bf16_products_match_f32_rounding(&scales);
+    }
+
+    #[test]
+    fn e2m1_bf16_products_fallback_path_matches_f32_rounding() {
+        if !bf16_product_table_supported() {
+            return;
+        }
+        // Just outside the fast-path exponent bounds (`exp = 2`, `exp = 251`), subnormal,
+        // overflow, infinities, and NaN.
+        let scales = [
+            f32::from_bits(0x0100_0000),
+            f32::from_bits(0x7d80_0000),
+            1e-40f32,
+            1e38f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        assert_bf16_products_match_f32_rounding(&scales);
     }
 }
