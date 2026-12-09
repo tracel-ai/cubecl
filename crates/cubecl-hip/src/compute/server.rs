@@ -2,7 +2,7 @@
 //! the graphs it has captured.
 //!
 //! Every entry point here is a [`Server`] method, and the ones that
-//! write device memory run inside a [write scope](WriteScoped) — the taint
+//! write device memory run inside a [write scope](ScopedWriter) — the taint
 //! bookkeeping is not spelled out on the failure paths, because a path that
 //! forgot it would be silent.
 
@@ -40,7 +40,7 @@ use cubecl_server::{
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
     storage::{HostRange, ManagedResource},
-    stream::{ExecuteScope, MultiStream, ScopedOutcome, StreamCapture, WriteScoped},
+    stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -379,7 +379,7 @@ impl Server for HipServer {
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| {
                 let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
-                server.graphs.replay(graph, streams.current())
+                server.graphs.replay(graph, streams.current_mut())
             })
             .into_result()
     }
@@ -400,7 +400,7 @@ impl Server for HipServer {
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
         let synced = cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
-        let stream = self.streams.try_stream_mut(&stream_id);
+        let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
             // Claimed rather than reported at large: work on this stream that
@@ -476,7 +476,7 @@ impl Server for HipServer {
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
         // A stream that cannot be created has no memory to report.
-        self.streams.try_stream_mut(&stream_id)?;
+        self.streams.get_mut(&stream_id)?;
         // The stream exists, so resolving it creates nothing and cannot fail.
         self.command_no_inputs(stream_id)
             .ok()
@@ -691,7 +691,7 @@ impl CollectiveServer for HipServer {
     }
 }
 
-impl WriteScoped for HipServer {
+impl ScopedWriter for HipServer {
     type Streams = MultiStream<HipStreamBackend>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
@@ -704,7 +704,7 @@ impl WriteScoped for HipServer {
 
     fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
-            .try_stream_mut(&stream)
+            .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
     }
 }
@@ -823,7 +823,7 @@ impl HipServer {
         entry_point: &'static str,
     ) -> Result<cubecl_hip_sys::hipStream_t, ServerError> {
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
-        let stream = streams.current();
+        let stream = streams.current_mut();
 
         if stream.capturing.is_recording() {
             return Err(ServerError::graph_state(format!(

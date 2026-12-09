@@ -1,4 +1,4 @@
-use super::{EventStreamBackend, EventStreamCreator};
+use super::{EventStreamCreator, EventStreamSyncer};
 use crate::memory_management::{SharedMemoryBindings, release_or_leak};
 use crate::stream::PoolTainter;
 use cubecl_environment::stream::StreamId;
@@ -6,7 +6,7 @@ use std::sync::mpsc::SyncSender;
 
 /// Memory another stream's work still reads, released once `event` is reached.
 #[derive(Debug)]
-pub struct GcTask<B: EventStreamBackend> {
+pub struct GcTask<B: EventStreamSyncer> {
     /// The bindings kept alive until then.
     pub pinned: SharedMemoryBindings,
     /// Reached once the work that reads them is done.
@@ -20,19 +20,19 @@ pub struct GcTask<B: EventStreamBackend> {
 /// before the streams that fed it are, rather than racing whatever tears that runtime down after
 /// them, as a process exiting does.
 #[derive(Debug)]
-pub struct GarbageCollector<B: EventStreamBackend> {
+pub struct GarbageCollector<B: EventStreamSyncer> {
     /// `None` once dropped, which ends the thread's loop.
     sender: Option<SyncSender<GcTask<B>>>,
     thread: Option<cubecl_environment::thread::JoinHandle<()>>,
 }
 
-impl<B: EventStreamBackend> GarbageCollector<B> {
+impl<B: EventStreamSyncer> GarbageCollector<B> {
     /// A collector with its thread started.
     pub fn new() -> Self {
         let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B>>(8);
         let thread = cubecl_environment::thread::spawn(move || {
             while let Ok(task) = recv.recv() {
-                match B::wait_event_sync(task.event) {
+                match B::sync_host(task.event) {
                     Ok(()) => core::mem::drop(task.pinned),
                     Err(err) => release_or_leak(task.pinned, &err),
                 }
@@ -61,7 +61,7 @@ impl<B: EventStreamBackend> GarbageCollector<B> {
         if pinned.is_empty() {
             return;
         }
-        let (pool, graph, _) = tainter.parts_mut();
+        let pool = tainter.pool_mut();
         let stream = pool
             .get_mut(current)
             .expect("the current stream should be created by resolving it")
@@ -70,22 +70,22 @@ impl<B: EventStreamBackend> GarbageCollector<B> {
         if capture.is_recording() {
             return capture.retain_shared(&mut pinned);
         }
-        let consumed = B::flush(stream, graph);
+        let consumed = B::flush(stream);
         let release = pool
             .special_mut(0)
             .expect("the release stream should be created by resolving shared memory")
             .stream_mut();
         // Without the dependency, the release stream's event could be reached while the
         // current stream still reads the pinned memory.
-        if let Err(err) = B::wait_event(release, consumed) {
+        if let Err(err) = B::sync_device(release, consumed) {
             return release_or_leak(pinned, &err);
         }
-        let event = B::flush(release, graph);
+        let event = B::flush(release);
         self.collect(GcTask { pinned, event });
     }
 }
 
-impl<B: EventStreamBackend> GarbageCollector<B> {
+impl<B: EventStreamSyncer> GarbageCollector<B> {
     fn collect(&self, task: GcTask<B>) {
         self.sender
             .as_ref()
@@ -95,7 +95,7 @@ impl<B: EventStreamBackend> GarbageCollector<B> {
     }
 }
 
-impl<B: EventStreamBackend> Drop for GarbageCollector<B> {
+impl<B: EventStreamSyncer> Drop for GarbageCollector<B> {
     fn drop(&mut self) {
         // Closing the channel ends the loop once the queued tasks are released.
         core::mem::drop(self.sender.take());

@@ -1,4 +1,4 @@
-use super::{ScheduledStreamCreator, SchedulerStrategy, SchedulerStreamBackend};
+use super::{ScheduledStreamCreator, SchedulerStrategy, TaskEnqueuer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::{ErrorGraph, ManagedMemoryId};
 use crate::server::BufferBinding;
@@ -20,7 +20,7 @@ pub struct ForeignWrite {
 }
 
 /// One stream's tasks, as the scheduler runs them.
-pub struct Schedule<B: SchedulerStreamBackend> {
+pub struct Schedule<B: TaskEnqueuer> {
     /// The tasks, in order.
     pub tasks: vec::IntoIter<B::Task>,
     /// How many tasks there are.
@@ -44,7 +44,7 @@ pub struct Schedule<B: SchedulerStreamBackend> {
 ///
 /// Not guaranteed: a write is not ordered after another stream's earlier read of the same
 /// buffer.
-pub struct Scheduler<B: SchedulerStreamBackend> {
+pub struct Scheduler<B: TaskEnqueuer> {
     strategy: SchedulerStrategy,
     max_task_count: usize,
     /// The writer of each queued write into a buffer another stream owns. Keyed usage, by owner
@@ -58,7 +58,7 @@ pub struct Scheduler<B: SchedulerStreamBackend> {
     schedules: Vec<Schedule<B>>,
 }
 
-impl<B: SchedulerStreamBackend> core::fmt::Debug for Scheduler<B> {
+impl<B: TaskEnqueuer> core::fmt::Debug for Scheduler<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Scheduler")
             .field("strategy", &self.strategy)
@@ -68,7 +68,7 @@ impl<B: SchedulerStreamBackend> core::fmt::Debug for Scheduler<B> {
     }
 }
 
-impl<B: SchedulerStreamBackend> Scheduler<B> {
+impl<B: TaskEnqueuer> Scheduler<B> {
     /// A scheduler running tasks by `strategy`, a stream at a time once it holds
     /// `max_task_count` of them.
     pub fn new(strategy: SchedulerStrategy, max_task_count: usize) -> Self {
@@ -135,14 +135,13 @@ impl<B: SchedulerStreamBackend> Scheduler<B> {
         let slots = pool.stream_ids().map(|id| pool.stream_index(&id));
         self.slots.extend(slots);
         self.execute_slots(tainter);
-        let (pool, graph, _) = tainter.parts_mut();
-        for stream in pool.streams_mut() {
-            B::flush(stream.stream_mut(), graph);
+        for stream in tainter.pool_mut().streams_mut() {
+            B::flush(stream.stream_mut());
         }
     }
 }
 
-impl<B: SchedulerStreamBackend> Scheduler<B> {
+impl<B: TaskEnqueuer> Scheduler<B> {
     /// Run the queued tasks of every other stream in `args_streams` before `stream_id` queues
     /// more.
     fn align(
@@ -249,7 +248,7 @@ impl<B: SchedulerStreamBackend> Scheduler<B> {
                 B::enqueue(task, stream, graph);
             }
             // Makes sure the tasks are ordered on the compute queue.
-            B::flush(stream, graph);
+            B::flush(stream);
         }
     }
 
@@ -264,7 +263,7 @@ impl<B: SchedulerStreamBackend> Scheduler<B> {
             let stream = pool
                 .get_mut_index(schedule.slot)
                 .expect("a scheduled stream should be created");
-            B::flush(stream.stream_mut(), graph);
+            B::flush(stream.stream_mut());
         }
         let execution = self.schedules[0].slot;
         let stream = pool
@@ -287,7 +286,7 @@ impl<B: SchedulerStreamBackend> Scheduler<B> {
             }
         }
         // Making sure all tasks are registered to the queue.
-        B::flush(stream, graph);
+        B::flush(stream);
         self.schedules.clear();
     }
 }

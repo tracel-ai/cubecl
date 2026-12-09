@@ -1,4 +1,4 @@
-use super::{EventStreamBackend, EventStreamCreator, GarbageCollector};
+use super::{EventStreamCreator, EventStreamSyncer, GarbageCollector};
 use crate::memory_management::{ErrorGraph, SharedMemoryBindings};
 use crate::stream::PoolTainter;
 use cubecl_environment::stream::StreamId;
@@ -8,11 +8,11 @@ use cubecl_environment::stream::StreamId;
 ///
 /// # Guarantees
 ///
-/// - Every lookup but [`get_or_create`](Self::get_or_create) creates no stream.
+/// - No lookup creates a stream: resolving created the current one.
 /// - Once dropped, the memory of other streams the current stream's work binds stays alive until
 ///   that work is done: until a release event the current stream's work precedes, or, while it
 ///   records, for the life of the graph it seals into.
-pub struct ResolvedStreams<'a, B: EventStreamBackend> {
+pub struct ResolvedStreams<'a, B: EventStreamSyncer> {
     tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
     gc: &'a GarbageCollector<B>,
     current: StreamId,
@@ -20,7 +20,7 @@ pub struct ResolvedStreams<'a, B: EventStreamBackend> {
     pinned: SharedMemoryBindings,
 }
 
-impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
+impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     /// The streams of `tainter` with `current` resolved at `cursor`, pinning `pinned` until its
     /// work is done.
     pub(crate) fn new(
@@ -50,7 +50,7 @@ impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
     }
 
     /// The current stream.
-    pub fn current(&mut self) -> &mut B::Stream {
+    pub fn current_mut(&mut self) -> &mut B::Stream {
         self.current_and_failures().0
     }
 
@@ -84,7 +84,7 @@ impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
     }
 
     /// Every created stream; never creates one.
-    pub fn all(&mut self) -> impl Iterator<Item = &mut B::Stream> {
+    pub fn all_mut(&mut self) -> impl Iterator<Item = &mut B::Stream> {
         self.tainter
             .pool_mut()
             .streams_mut()
@@ -92,7 +92,7 @@ impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
     }
 }
 
-impl<B: EventStreamBackend> Drop for ResolvedStreams<'_, B> {
+impl<B: EventStreamSyncer> Drop for ResolvedStreams<'_, B> {
     fn drop(&mut self) {
         // A hand-off: the collector owns what stays pinned from here.
         let pinned = core::mem::take(&mut self.pinned);

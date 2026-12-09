@@ -1,19 +1,19 @@
-use super::SchedulerStreamBackend;
+use super::TaskEnqueuer;
 use crate::memory_management::{ErrorGraph, FailureId};
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{StreamFactory, StreamMemory};
+use crate::stream::{StreamCreator, Tainter};
 use alloc::vec::Vec;
 
 /// A backend stream and the tasks queued on it that the scheduler has not run yet.
 #[derive(Debug)]
-pub struct ScheduledStream<B: SchedulerStreamBackend> {
+pub struct ScheduledStream<B: TaskEnqueuer> {
     /// The tasks queued on this stream. Arrival usage: pushed per task, handed off whole when
     /// the stream executes.
     tasks: Vec<B::Task>,
     stream: B::Stream,
 }
 
-impl<B: SchedulerStreamBackend> ScheduledStream<B> {
+impl<B: TaskEnqueuer> ScheduledStream<B> {
     /// The backend stream.
     pub fn stream(&self) -> &B::Stream {
         &self.stream
@@ -38,7 +38,7 @@ impl<B: SchedulerStreamBackend> ScheduledStream<B> {
     }
 }
 
-impl<B: SchedulerStreamBackend> StreamMemory for ScheduledStream<B> {
+impl<B: TaskEnqueuer> Tainter for ScheduledStream<B> {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.stream.failure(binding)
     }
@@ -54,18 +54,18 @@ impl<B: SchedulerStreamBackend> StreamMemory for ScheduledStream<B> {
 
 /// Creates the [`ScheduledStream`]s of a scheduler's pool from its backend.
 #[derive(Debug)]
-pub struct ScheduledStreamCreator<B: SchedulerStreamBackend> {
+pub struct ScheduledStreamCreator<B: TaskEnqueuer> {
     backend: B,
 }
 
-impl<B: SchedulerStreamBackend> ScheduledStreamCreator<B> {
+impl<B: TaskEnqueuer> ScheduledStreamCreator<B> {
     /// The creator of `backend`'s streams.
     pub fn new(backend: B) -> Self {
         Self { backend }
     }
 }
 
-impl<B: SchedulerStreamBackend> StreamFactory for ScheduledStreamCreator<B> {
+impl<B: TaskEnqueuer> StreamCreator for ScheduledStreamCreator<B> {
     type Stream = ScheduledStream<B>;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {

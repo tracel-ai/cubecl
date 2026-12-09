@@ -3,8 +3,8 @@
 //! sliced and dropped as a server does.
 
 use super::{
-    ExecuteScope, PoolTainter, StreamCapture, StreamFactory, StreamMemory, StreamPool,
-    TainterLender, WriteScoped,
+    ExecuteScope, PoolTainter, ScopedWriter, StreamCapture, StreamCreator, StreamPool, Tainter,
+    TainterLender,
 };
 use crate::logging::ServerLogger;
 use crate::memory_management::{
@@ -33,7 +33,7 @@ impl core::fmt::Debug for TestStream {
     }
 }
 
-impl StreamMemory for TestStream {
+impl Tainter for TestStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory.failure(&binding.memory, binding.range())
     }
@@ -56,7 +56,7 @@ pub struct Factory {
     logger: Arc<ServerLogger>,
 }
 
-impl StreamFactory for Factory {
+impl StreamCreator for Factory {
     type Stream = TestStream;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
@@ -87,7 +87,7 @@ impl TainterLender for Device {
     }
 }
 
-impl WriteScoped for Device {
+impl ScopedWriter for Device {
     type Streams = Self;
 
     fn write_streams(&mut self) -> &mut Self::Streams {

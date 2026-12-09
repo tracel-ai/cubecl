@@ -1,4 +1,4 @@
-use super::{EventStreamBackend, EventStreamCreator};
+use super::{EventStreamCreator, EventStreamSyncer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::SharedMemoryBindings;
 use crate::server::{BufferBinding, ServerError};
@@ -37,7 +37,7 @@ impl Eq for SharedBindingAnalysis {}
 ///
 /// - A binding's cursor, as the backend reports it, is the cursor of its owner's resolution that
 ///   last wrote it.
-pub struct Aligner<B: EventStreamBackend> {
+pub struct Aligner<B: EventStreamSyncer> {
     /// Each foreign binding of the task being aligned: its stream, its slot and its cursor.
     /// Scratch usage: filled and read within one alignment.
     shared: Vec<(StreamId, usize, u64)>,
@@ -46,7 +46,7 @@ pub struct Aligner<B: EventStreamBackend> {
     events: Vec<(usize, u64, B::Event)>,
 }
 
-impl<B: EventStreamBackend> Aligner<B> {
+impl<B: EventStreamSyncer> Aligner<B> {
     /// An aligner with no scratch allocated yet.
     pub fn new() -> Self {
         Self {
@@ -150,13 +150,13 @@ impl<B: EventStreamBackend> Aligner<B> {
         if analysis.origins.is_empty() {
             return Ok(analysis.pinned);
         }
-        let (pool, graph, logger) = tainter.parts_mut();
+        let (pool, _, logger) = tainter.parts_mut();
         self.events.clear();
         for &origin in &analysis.origins {
             let stream = pool
                 .get_mut_index(origin)
                 .expect("an origin stream should be created by the analysis");
-            let event = B::flush(stream.stream_mut(), graph);
+            let event = B::flush(stream.stream_mut());
             self.events.push((origin, stream.cursor(), event));
         }
         let current = pool
@@ -167,7 +167,7 @@ impl<B: EventStreamBackend> Aligner<B> {
                 |level| !matches!(level, StreamingLogLevel::Disabled),
                 || format!("Waiting on slot {origin} from {stream_id}"),
             );
-            B::wait_event(current.stream_mut(), event)?;
+            B::sync_device(current.stream_mut(), event)?;
             // Only once the wait is in place: a stream that did not wait has not synced.
             current.synced(origin, cursor);
         }
@@ -175,7 +175,7 @@ impl<B: EventStreamBackend> Aligner<B> {
     }
 }
 
-impl<B: EventStreamBackend> core::fmt::Debug for Aligner<B> {
+impl<B: EventStreamSyncer> core::fmt::Debug for Aligner<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Aligner").finish_non_exhaustive()
     }

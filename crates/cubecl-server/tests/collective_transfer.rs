@@ -19,7 +19,7 @@ use cubecl_server::{
         BufferBinding, CommunicationId, CommunicationTiming, ComputeWait, CopyDescriptor, Handle,
         ReduceOperation, Reduction, SendOutcome, ServerError,
     },
-    stream::{MultiStream, StreamCapture, WriteScoped},
+    stream::{MultiStream, ScopedWriter, StreamCapture},
 };
 use fake::{Fake, FakeBackend};
 use std::cell::Cell;
@@ -339,7 +339,7 @@ impl CollectiveServer for FakeServer {
     }
 }
 
-impl WriteScoped for FakeServer {
+impl ScopedWriter for FakeServer {
     type Streams = MultiStream<FakeBackend>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
@@ -347,9 +347,7 @@ impl WriteScoped for FakeServer {
     }
 
     fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
-        self.streams
-            .try_stream_mut(&stream)
-            .map(DeviceStream::capturing)
+        self.streams.get_mut(&stream).map(DeviceStream::capturing)
     }
 }
 

@@ -1,5 +1,5 @@
 use super::queue::CREATOR_NEVER_FAILS;
-use super::{ScheduledStreamCreator, Scheduler, SchedulerRelocation, SchedulerStreamBackend};
+use super::{ScheduledStreamCreator, Scheduler, SchedulerRelocation, TaskEnqueuer};
 use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, ManagedMemoryBinding};
 use crate::server::{BufferBinding, ServerError};
@@ -27,7 +27,7 @@ use cubecl_environment::stream::StreamId;
 /// Not guaranteed: a write is not ordered after another stream's earlier read of the same
 /// buffer.
 #[derive(Debug)]
-pub struct SchedulerMultiStream<B: SchedulerStreamBackend> {
+pub struct SchedulerMultiStream<B: TaskEnqueuer> {
     tainter: PoolTainter<ScheduledStreamCreator<B>>,
     scheduler: Scheduler<B>,
 }
@@ -47,12 +47,12 @@ pub struct SchedulerMultiStreamOptions {
     /// How many backend streams the logical streams fold onto.
     pub max_stream_count: u8,
     /// How many tasks a stream queues before they run.
-    pub max_tasks: usize,
+    pub max_task_count: usize,
     /// The scheduling strategy to use.
     pub strategy: SchedulerStrategy,
 }
 
-impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
+impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
     /// A multi-stream of `backend`'s streams, as `options` say.
     ///
     /// # Panics
@@ -67,7 +67,7 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
         let pool = StreamPool::new(creator, options.max_stream_count, 0);
         Self {
             tainter: PoolTainter::new(pool, logger),
-            scheduler: Scheduler::new(options.strategy, options.max_tasks),
+            scheduler: Scheduler::new(options.strategy, options.max_task_count),
         }
     }
 
@@ -77,14 +77,14 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
     }
 
     /// The backend stream on `stream_id`'s slot, created if it does not exist yet.
-    pub fn stream(&mut self, stream_id: &StreamId) -> &mut B::Stream {
-        self.stream_and_failures(stream_id).0
+    pub fn get_or_create(&mut self, stream_id: &StreamId) -> &mut B::Stream {
+        self.get_or_create_and_failures(stream_id).0
     }
 
     /// The backend stream on `stream_id`'s slot, created if it does not exist yet, and the
     /// device's failure graph together, for the paths that hand the graph to the stream's
     /// memory: every reserve, bind and cleanup, where slices shed the failures they carry.
-    pub fn stream_and_failures(
+    pub fn get_or_create_and_failures(
         &mut self,
         stream_id: &StreamId,
     ) -> (&mut B::Stream, &mut ErrorGraph) {
@@ -170,7 +170,7 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
     }
 }
 
-impl<B: SchedulerStreamBackend> TainterLender for SchedulerMultiStream<B> {
+impl<B: TaskEnqueuer> TainterLender for SchedulerMultiStream<B> {
     type Factory = ScheduledStreamCreator<B>;
 
     fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Factory> {

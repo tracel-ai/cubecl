@@ -10,7 +10,7 @@
 use crate::kernel::BufferIOAttr;
 use crate::memory_management::WriteFailureRecord;
 use crate::server::{BufferBinding, IoError, KernelArguments, ServerError};
-use crate::stream::{ExecuteScope, WriteScoped};
+use crate::stream::{ExecuteScope, ScopedWriter};
 use alloc::vec::Vec;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::stream::StreamId;
@@ -65,7 +65,7 @@ impl PeerLaunch {
     /// Otherwise `None`: the launch fails before it runs with [`IoError::HostMemoryRefused`],
     /// which `written`, the memory it may not write and the peer memory it was going to write all
     /// carry.
-    pub fn refuse_forbidden_writes<S: WriteScoped>(
+    pub fn refuse_forbidden_writes<S: ScopedWriter>(
         &self,
         server: &mut S,
         stream: StreamId,

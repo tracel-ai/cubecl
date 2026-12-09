@@ -17,7 +17,7 @@ use cubecl_server::{
     },
     server::BufferBinding,
     storage::BytesStorage,
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -500,7 +500,7 @@ impl std::fmt::Debug for MetalStream {
     }
 }
 
-impl StreamMemory for MetalStream {
+impl Tainter for MetalStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management
             .failure(&binding.memory, binding.range())
@@ -699,7 +699,7 @@ impl MetalStreamBackend {
     }
 }
 
-impl EventStreamBackend for MetalStreamBackend {
+impl EventStreamSyncer for MetalStreamBackend {
     type Stream = MetalStream;
     type Event = MetalEvent;
 
@@ -771,7 +771,7 @@ impl EventStreamBackend for MetalStreamBackend {
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         stream.queue().flush()
     }
 
@@ -785,12 +785,12 @@ impl EventStreamBackend for MetalStreamBackend {
             .unwrap_or(u64::MAX)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(&mut stream.queue());
         Ok(())
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         event.sync_host()
     }
 

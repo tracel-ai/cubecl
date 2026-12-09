@@ -18,7 +18,7 @@ use cubecl_server::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue,
     },
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use std::{mem::MaybeUninit, sync::Arc};
 
@@ -40,7 +40,7 @@ pub struct Stream {
     pub info_memory: InfoMemory<GpuStorage>,
 }
 
-impl StreamMemory for Stream {
+impl Tainter for Stream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management_gpu
             .failure(&binding.memory, binding.range())
@@ -130,7 +130,7 @@ pub(crate) fn create_cuda_stream(
     }
 }
 
-impl EventStreamBackend for CudaStreamBackend {
+impl EventStreamSyncer for CudaStreamBackend {
     type Stream = Stream;
     type Event = Fence;
 
@@ -177,15 +177,15 @@ impl EventStreamBackend for CudaStreamBackend {
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         Fence::new(stream.sys)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(stream.sys)
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         event.sync_host()
     }
 

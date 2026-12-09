@@ -20,11 +20,11 @@ use fake::{Fake, FakeBackend, REFUSALS};
 use std::sync::Arc;
 
 const MIB: u64 = 1024 * 1024;
-/// Backend streams the fake pools: logical streams `n` and `n + STREAMS` share one.
-const STREAMS: u8 = 4;
+/// Backend streams the fake pools: logical streams `n` and `n + STREAM_COUNT` share one.
+const STREAM_COUNT: u8 = 4;
 const OWNER: StreamId = StreamId { value: 1 };
 const NEIGHBOUR: StreamId = StreamId {
-    value: 1 + STREAMS as u64,
+    value: 1 + STREAM_COUNT as u64,
 };
 
 struct FakeServer {
@@ -41,7 +41,7 @@ impl FakeServer {
             streams: MultiStream::new(
                 Arc::new(ServerLogger::default()),
                 FakeBackend::default(),
-                STREAMS,
+                STREAM_COUNT,
             ),
         }
     }

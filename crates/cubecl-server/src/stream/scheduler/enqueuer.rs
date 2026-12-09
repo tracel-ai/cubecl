@@ -1,15 +1,15 @@
 use crate::memory_management::ErrorGraph;
-use crate::stream::{StreamFactory, StreamMemory};
+use crate::stream::{StreamCreator, Tainter};
 
 /// Defines a trait for a scheduler stream backend, specifying the types and behavior for task scheduling.
-pub trait SchedulerStreamBackend {
+pub trait TaskEnqueuer {
     /// Type representing a task.
     type Task: core::fmt::Debug;
     /// Type representing a stream, which exposes the memory its kernels see
-    /// through [`StreamMemory`].
-    type Stream: core::fmt::Debug + StreamMemory;
+    /// through [`Tainter`].
+    type Stream: core::fmt::Debug + Tainter;
     /// Type for the stream factory, which creates streams of type `Self::Stream`.
-    type Factory: StreamFactory<Stream = Self::Stream>;
+    type Factory: StreamCreator<Stream = Self::Stream>;
 
     /// Enqueues a task onto a given stream for execution.
     ///
@@ -18,7 +18,7 @@ pub trait SchedulerStreamBackend {
     /// pool sheds the failures its slices carry.
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, failures: &mut ErrorGraph);
     /// Flush the inner stream queue to ensure ordering between different streams.
-    fn flush(stream: &mut Self::Stream, failures: &mut ErrorGraph);
+    fn flush(stream: &mut Self::Stream);
     /// Returns a mutable reference to the stream factory.
     fn factory(&mut self) -> &mut Self::Factory;
     /// Whether this stream currently requires its own tasks to execute on

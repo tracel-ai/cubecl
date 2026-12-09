@@ -10,7 +10,7 @@ use cubecl_environment::stream::StreamId;
 /// flight, and whether the stream is recording a graph — and gets the scope
 /// for it, which is the only way its launch and host-copy paths should touch
 /// the failure bookkeeping.
-pub trait WriteScoped: Sized {
+pub trait ScopedWriter: Sized {
     /// The multi-stream the server keeps: a
     /// [`MultiStream`](crate::stream::MultiStream) or a
     /// [`SchedulerMultiStream`](crate::stream::SchedulerMultiStream).

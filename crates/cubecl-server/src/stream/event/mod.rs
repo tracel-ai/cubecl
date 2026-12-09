@@ -1,16 +1,16 @@
 mod aligner;
-mod backend;
 mod collector;
 mod event_stream;
 mod multi_stream;
 mod resolved;
+mod syncer;
 
 #[cfg(test)]
 mod test_backend;
 
-pub use backend::EventStreamBackend;
 pub use multi_stream::MultiStream;
 pub use resolved::ResolvedStreams;
+pub use syncer::EventStreamSyncer;
 
 use aligner::Aligner;
 use collector::GarbageCollector;

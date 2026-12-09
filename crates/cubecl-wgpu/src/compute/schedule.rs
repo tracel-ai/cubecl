@@ -13,7 +13,7 @@ use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ErrorGraph, SharedMemoryBindings},
-    stream::{SchedulerStreamBackend, StreamFactory},
+    stream::{StreamCreator, TaskEnqueuer},
 };
 
 /// Defines tasks that can be scheduled on a WGPU stream.
@@ -104,7 +104,7 @@ pub struct WgpuStreamFactory {
     pending_write_count: Option<Arc<AtomicUsize>>,
 }
 
-impl StreamFactory for WgpuStreamFactory {
+impl StreamCreator for WgpuStreamFactory {
     type Stream = WgpuStream;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
@@ -218,7 +218,7 @@ impl BindingsResource {
     }
 }
 
-impl SchedulerStreamBackend for ScheduledWgpuBackend {
+impl TaskEnqueuer for ScheduledWgpuBackend {
     type Task = ScheduleTask;
     type Stream = WgpuStream;
     type Factory = WgpuStreamFactory;
@@ -227,7 +227,7 @@ impl SchedulerStreamBackend for ScheduledWgpuBackend {
         stream.enqueue_task(task, failures);
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
+    fn flush(stream: &mut Self::Stream) {
         stream.submit();
     }
 

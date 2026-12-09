@@ -6,7 +6,7 @@
 //! allocation, so every operation here is the same two steps: resolve each binding to the stream
 //! that allocated it, and tell that stream's memory what happened.
 
-use super::{StreamFactory, StreamMemory, StreamPool};
+use super::{StreamCreator, StreamPool, Tainter};
 use crate::id::KernelId;
 use crate::logging::ServerLogger;
 use crate::memory_management::{
@@ -42,7 +42,7 @@ pub struct ReadFailure {
 /// - A binding whose slot was never created is skipped: it is not this pool's to answer for.
 /// - Memory shared with peers carries a settled failure in its write failure record, never in
 ///   its slice.
-pub struct PoolTainter<F: StreamFactory<Stream: StreamMemory>> {
+pub struct PoolTainter<F: StreamCreator<Stream: Tainter>> {
     pool: StreamPool<F>,
     graph: ErrorGraph,
     /// The write set a scope stages, lent and handed back so a launch allocates nothing for
@@ -51,7 +51,7 @@ pub struct PoolTainter<F: StreamFactory<Stream: StreamMemory>> {
     logger: Arc<ServerLogger>,
 }
 
-impl<F: StreamFactory<Stream: StreamMemory>> PoolTainter<F> {
+impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// A device that has failed at nothing yet, over `pool`.
     pub fn new(pool: StreamPool<F>, logger: Arc<ServerLogger>) -> Self {
         Self {
@@ -239,7 +239,7 @@ impl<F: StreamFactory<Stream: StreamMemory>> PoolTainter<F> {
     }
 }
 
-impl<F: StreamFactory<Stream: StreamMemory>> PoolTainter<F> {
+impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// What claims the bytes `handle` names: its slice, then for memory shared with peers its
     /// record. On shared memory the slice holds only the provisional failure of a write scope
     /// this device left open.
@@ -313,7 +313,7 @@ impl<F: StreamFactory<Stream: StreamMemory>> PoolTainter<F> {
 
 impl<F> core::fmt::Debug for PoolTainter<F>
 where
-    F: StreamFactory<Stream: StreamMemory + core::fmt::Debug> + core::fmt::Debug,
+    F: StreamCreator<Stream: Tainter + core::fmt::Debug> + core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PoolTainter")

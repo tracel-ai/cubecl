@@ -13,7 +13,7 @@ use crate::server::BufferBinding;
 /// binding names a byte range of its allocation ([`BufferBinding::range`]),
 /// and the claim is exactly that range: a launch that failed writing one
 /// region of a buffer says nothing about the rest of it.
-pub trait StreamMemory {
+pub trait Tainter {
     /// The failure claiming any byte the binding names, if one does.
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId>;
 

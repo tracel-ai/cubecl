@@ -12,7 +12,7 @@ use crate::memory_management::drop_queue::{PendingDropQueue, StreamSyncer};
 use crate::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use crate::server::{IoError, LaunchError, ServerError};
 use crate::storage::StorageAllocator;
-use crate::stream::{EventStreamBackend, StreamCapture};
+use crate::stream::{EventStreamSyncer, StreamCapture};
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_zspace::{Shape, Strides, striding::has_pitched_row_major_strides};
@@ -117,7 +117,7 @@ impl<'a> CopyLayout<'a> {
 /// queue may be flushed — is the same whichever driver is underneath.
 pub trait Driver: Sized {
     /// The multi-stream backend whose streams this driver drives.
-    type Backend: EventStreamBackend<Stream = Self::Stream>;
+    type Backend: EventStreamSyncer<Stream = Self::Stream>;
     /// The backend's stream.
     type Stream: DeviceStream;
     /// Whatever the backend needs to launch a compiled kernel — its loaded

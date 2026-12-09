@@ -27,7 +27,7 @@
 //! reaches the exit, a panic mid-launch above all, leaves the write set
 //! claimed, which is exactly what a read of one of its buffers has to fail on.
 
-use super::WriteScoped;
+use super::ScopedWriter;
 use crate::id::KernelId;
 use crate::memory_management::FailureId;
 use crate::server::{BufferBinding, ServerError};
@@ -97,14 +97,14 @@ enum Opened {
 ///   the write set, a failure or a skip dooms the window.
 /// - The write set goes back to the server's pool however the scope ends, a panic in the body
 ///   aside.
-pub struct ExecuteScope<'a, S: WriteScoped> {
+pub struct ExecuteScope<'a, S: ScopedWriter> {
     server: &'a mut S,
     /// The stream this work is for, which is what a failure has to name.
     stream: StreamId,
     opened: Opened,
 }
 
-impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
+impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
     /// A scope over work that writes `written` and reads nothing it has to
     /// trust: a host copy, a graph replay, a launch that never compiled. It
     /// always enters.
@@ -180,7 +180,7 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
 }
 
 /// Enter a scope over `written`, or skip it when an input of `reads` carries a failure.
-fn open<'b, S: WriteScoped>(
+fn open<'b, S: ScopedWriter>(
     server: &mut S,
     kernel: KernelId,
     stream: StreamId,
@@ -205,7 +205,7 @@ fn open<'b, S: WriteScoped>(
 }
 
 /// Run `body` in an entered scope and settle its write set.
-fn settle<S: WriteScoped, R>(
+fn settle<S: ScopedWriter, R>(
     server: &mut S,
     stream: StreamId,
     provisional: Option<FailureId>,
@@ -233,7 +233,7 @@ fn settle<S: WriteScoped, R>(
 }
 
 /// Hand a recording window on `stream` the write set of work that exited clean.
-fn record_in_window<S: WriteScoped>(server: &mut S, stream: StreamId, written: &[BufferBinding]) {
+fn record_in_window<S: ScopedWriter>(server: &mut S, stream: StreamId, written: &[BufferBinding]) {
     if let Some(capture) = server.capturing(stream) {
         capture.record(written.iter().cloned());
     }
@@ -241,7 +241,7 @@ fn record_in_window<S: WriteScoped>(server: &mut S, stream: StreamId, written: &
 
 /// Doom a recording window on `stream`: work inside it failed with `error` or was skipped, so
 /// the recording is missing an operation and must not seal.
-fn doom_window<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerError) {
+fn doom_window<S: ScopedWriter>(server: &mut S, stream: StreamId, error: &ServerError) {
     if let Some(capture) = server.capturing(stream) {
         capture.fail(error.clone());
     }
@@ -249,7 +249,7 @@ fn doom_window<S: WriteScoped>(server: &mut S, stream: StreamId, error: &ServerE
 
 /// Tell the measurement in flight on `stream` and its recording window that a race's launch was
 /// refused with `error`, leave every buffer's claims as they were, and hand `written` back.
-fn refuse_to_race<S: WriteScoped>(
+fn refuse_to_race<S: ScopedWriter>(
     server: &mut S,
     stream: StreamId,
     written: Vec<BufferBinding>,

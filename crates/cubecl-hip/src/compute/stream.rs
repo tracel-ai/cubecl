@@ -19,7 +19,7 @@ use cubecl_server::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue::{self, FlushingPolicy, PendingDropQueue},
     },
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ pub struct Stream {
     pub info_memory: InfoMemory<GpuStorage>,
 }
 
-impl StreamMemory for Stream {
+impl Tainter for Stream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management_gpu
             .failure(&binding.memory, binding.range())
@@ -72,7 +72,7 @@ pub struct HipStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl EventStreamBackend for HipStreamBackend {
+impl EventStreamSyncer for HipStreamBackend {
     type Stream = Stream;
     type Event = Fence;
 
@@ -151,15 +151,15 @@ impl EventStreamBackend for HipStreamBackend {
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         Fence::new(stream.sys)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(stream.sys)
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         event.sync_host()
     }
 

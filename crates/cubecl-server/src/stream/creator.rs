@@ -1,7 +1,7 @@
 use crate::server::ServerError;
 
 /// Trait for creating streams, used by the stream pool to generate streams as needed.
-pub trait StreamFactory {
+pub trait StreamCreator {
     /// The type of stream produced by this factory.
     type Stream;
     /// Creates a new stream instance.

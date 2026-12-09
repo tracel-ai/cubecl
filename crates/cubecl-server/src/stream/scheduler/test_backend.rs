@@ -1,14 +1,12 @@
 //! A scheduler backend whose streams note what runs on them and manage no memory.
 
-use super::{
-    SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy, SchedulerStreamBackend,
-};
+use super::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy, TaskEnqueuer};
 use crate::memory_management::relocation::{
     RelocationNeed, RelocationReason, StreamRelocationState, StreamRelocator, StreamsSubmitted,
 };
 use crate::memory_management::{ErrorGraph, FailureId, ManagedMemoryBinding};
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{StreamFactory, StreamMemory};
+use crate::stream::{StreamCreator, Tainter};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -37,7 +35,7 @@ impl Default for MockStream {
     }
 }
 
-impl StreamMemory for MockStream {
+impl Tainter for MockStream {
     fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
         None
     }
@@ -80,7 +78,7 @@ impl StreamRelocator for MockStream {
 #[derive(Debug, Default)]
 pub struct MockFactory;
 
-impl StreamFactory for MockFactory {
+impl StreamCreator for MockFactory {
     type Stream = MockStream;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
@@ -93,7 +91,7 @@ pub struct MockBackend {
     factory: MockFactory,
 }
 
-impl SchedulerStreamBackend for MockBackend {
+impl TaskEnqueuer for MockBackend {
     type Task = u32;
     type Stream = MockStream;
     type Factory = MockFactory;
@@ -102,7 +100,7 @@ impl SchedulerStreamBackend for MockBackend {
         stream.enqueued.push(task);
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
+    fn flush(stream: &mut Self::Stream) {
         stream.flushes += 1;
     }
 
@@ -127,7 +125,7 @@ pub fn scheduler_with(strategy: SchedulerStrategy) -> SchedulerMultiStream<MockB
         MockBackend::default(),
         SchedulerMultiStreamOptions {
             max_stream_count: MAX_STREAM_COUNT,
-            max_tasks: MAX_TASK_COUNT,
+            max_task_count: MAX_TASK_COUNT,
             strategy,
         },
     )

@@ -1,4 +1,4 @@
-use super::{Aligner, EventStreamBackend, EventStreamCreator, GarbageCollector, ResolvedStreams};
+use super::{Aligner, EventStreamCreator, EventStreamSyncer, GarbageCollector, ResolvedStreams};
 use crate::logging::ServerLogger;
 use crate::memory_management::ManagedMemoryBinding;
 use crate::server::{BufferBinding, ServerError};
@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// stream's earlier read (write after read). While a stream records, its alignment flushes and
 /// waits on other streams' events like any other.
 #[derive(Debug)]
-pub struct MultiStream<B: EventStreamBackend> {
+pub struct MultiStream<B: EventStreamSyncer> {
     /// Declared first, so it drops first: its thread is joined while the streams whose events
     /// it waits on, and whose pinned memory it releases, still exist.
     gc: GarbageCollector<B>,
@@ -37,7 +37,7 @@ pub struct MultiStream<B: EventStreamBackend> {
     aligner: Aligner<B>,
 }
 
-impl<B: EventStreamBackend> MultiStream<B> {
+impl<B: EventStreamSyncer> MultiStream<B> {
     /// A multi-stream of `backend`'s streams, `max_stream_count` of them plus the stream that
     /// releases memory shared between them.
     ///
@@ -65,7 +65,7 @@ impl<B: EventStreamBackend> MultiStream<B> {
 
     /// The backend stream on `stream_id`'s slot, when it was created. Never creates one: on
     /// CUDA and HIP a stream binds to whichever context is current.
-    pub fn try_stream_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
+    pub fn get_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
         Some(self.tainter.pool_mut().get_mut(stream_id)?.stream_mut())
     }
 
@@ -128,7 +128,7 @@ impl<B: EventStreamBackend> MultiStream<B> {
     }
 }
 
-impl<B: EventStreamBackend> TainterLender for MultiStream<B> {
+impl<B: EventStreamSyncer> TainterLender for MultiStream<B> {
     type Factory = EventStreamCreator<B>;
 
     fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Factory> {
@@ -218,7 +218,7 @@ mod tests {
     fn a_recording_stream_hands_a_foreign_binding_to_its_capture() {
         let gate = Arc::new(AtomicBool::new(true));
         let mut streams = multi_stream(&gate);
-        let capture = &mut streams.try_stream_mut(&CONSUMER).unwrap().capturing;
+        let capture = &mut streams.get_mut(&CONSUMER).unwrap().capturing;
         capture.prepare(CONSUMER).unwrap();
         capture.begin().unwrap();
 
@@ -228,7 +228,7 @@ mod tests {
         drop(streams.resolve(CONSUMER, [&binding].into_iter()).unwrap());
         drop(binding);
 
-        let capture = &mut streams.try_stream_mut(&CONSUMER).unwrap().capturing;
+        let capture = &mut streams.get_mut(&CONSUMER).unwrap().capturing;
         capture.end(CONSUMER).unwrap();
         let retained = capture.take_retained_shared();
         assert!(!retained.is_empty(), "the capture holds the binding");

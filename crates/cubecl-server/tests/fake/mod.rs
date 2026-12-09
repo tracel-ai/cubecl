@@ -18,7 +18,7 @@ use cubecl_server::{
     },
     server::{BufferBinding, DeviceCaptures, IoError, LaunchError, ServerError},
     storage::{BytesStorage, StorageAllocator, StorageHandle, StorageId},
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use std::cell::Cell;
 use std::fmt;
@@ -105,7 +105,7 @@ impl fmt::Debug for FakeStream {
     }
 }
 
-impl StreamMemory for FakeStream {
+impl Tainter for FakeStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.device_memory.failure(&binding.memory, binding.range())
     }
@@ -168,7 +168,7 @@ fn memory<S: StorageAllocator + Default>(name: &'static str) -> MemoryManagement
     )
 }
 
-impl EventStreamBackend for FakeBackend {
+impl EventStreamSyncer for FakeBackend {
     type Stream = FakeStream;
     type Event = ();
 
@@ -190,13 +190,13 @@ impl EventStreamBackend for FakeBackend {
         0
     }
 
-    fn flush(_stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {}
+    fn flush(_stream: &mut Self::Stream) -> Self::Event {}
 
-    fn wait_event(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
         Ok(())
     }
 
-    fn wait_event_sync(_event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(_event: Self::Event) -> Result<(), ServerError> {
         Ok(())
     }
 

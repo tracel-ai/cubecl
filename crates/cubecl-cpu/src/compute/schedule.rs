@@ -12,7 +12,7 @@ use cubecl_server::{
     memory_management::ErrorGraph,
     server::ServerError,
     storage::{BytesResource, ManagedResource},
-    stream::{SchedulerStreamBackend, StreamFactory},
+    stream::{StreamCreator, TaskEnqueuer},
 };
 use std::sync::Arc;
 
@@ -100,7 +100,7 @@ pub struct CpuStreamFactory {
     captures: DeviceCaptures,
 }
 
-impl StreamFactory for CpuStreamFactory {
+impl StreamCreator for CpuStreamFactory {
     type Stream = CpuStream;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
@@ -132,7 +132,7 @@ impl ScheduledCpuBackend {
     }
 }
 
-impl SchedulerStreamBackend for ScheduledCpuBackend {
+impl TaskEnqueuer for ScheduledCpuBackend {
     type Task = ScheduleTask;
     type Stream = CpuStream;
     type Factory = CpuStreamFactory;
@@ -141,7 +141,7 @@ impl SchedulerStreamBackend for ScheduledCpuBackend {
         stream.enqueue_task(task, failures);
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
+    fn flush(stream: &mut Self::Stream) {
         stream.submit();
     }
 

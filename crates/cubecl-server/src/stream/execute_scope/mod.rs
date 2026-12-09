@@ -1,5 +1,5 @@
 mod scope;
-mod write_scoped;
+mod scoped_writer;
 
 pub use scope::{ExecuteScope, ScopedOutcome};
-pub use write_scoped::WriteScoped;
+pub use scoped_writer::ScopedWriter;

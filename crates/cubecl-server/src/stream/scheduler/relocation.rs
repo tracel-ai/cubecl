@@ -1,5 +1,5 @@
 use super::queue::CREATOR_NEVER_FAILS;
-use super::{ScheduledStreamCreator, Scheduler, SchedulerStreamBackend};
+use super::{ScheduledStreamCreator, Scheduler, TaskEnqueuer};
 use crate::memory_management::ManagedMemoryBinding;
 use crate::memory_management::relocation::{
     DeviceRelocator, RelocationNeed, RelocationReason, RelocationScope, StreamRelocator,
@@ -11,13 +11,13 @@ use cubecl_environment::stream::StreamId;
 
 /// A scheduler's streams, relocating one stream's memory: every stream's queued tasks run and
 /// are flushed first, since a queued task holds the addresses its buffers resolved to.
-pub struct SchedulerRelocation<'a, B: SchedulerStreamBackend> {
+pub struct SchedulerRelocation<'a, B: TaskEnqueuer> {
     tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
     scheduler: &'a mut Scheduler<B>,
     stream_id: StreamId,
 }
 
-impl<'a, B: SchedulerStreamBackend> SchedulerRelocation<'a, B> {
+impl<'a, B: TaskEnqueuer> SchedulerRelocation<'a, B> {
     /// The streams of `tainter`, run by `scheduler`, relocating `stream_id`'s memory.
     pub(crate) fn new(
         tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
@@ -34,7 +34,7 @@ impl<'a, B: SchedulerStreamBackend> SchedulerRelocation<'a, B> {
 
 impl<B> DeviceRelocator for SchedulerRelocation<'_, B>
 where
-    B: SchedulerStreamBackend,
+    B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
@@ -64,7 +64,7 @@ where
 
 impl<B> SchedulerRelocation<'_, B>
 where
-    B: SchedulerStreamBackend,
+    B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
     /// Move every allocation of `kept` that sits on a graph-guarded page on this stream off the
@@ -99,7 +99,7 @@ fn need_of<B>(
     scope: RelocationScope,
 ) -> RelocationNeed
 where
-    B: SchedulerStreamBackend,
+    B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
     match scope {
@@ -117,7 +117,7 @@ fn stream_need<B>(
     stream_id: StreamId,
 ) -> RelocationNeed
 where
-    B: SchedulerStreamBackend,
+    B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
     let need = pool
@@ -141,7 +141,7 @@ fn relocate<B>(
     reason: RelocationReason,
     submitted: &StreamsSubmitted,
 ) where
-    B: SchedulerStreamBackend,
+    B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
     let (pool, graph, _) = tainter.parts_mut();
@@ -170,7 +170,7 @@ mod tests {
     fn created(stream_ids: &[StreamId]) -> SchedulerMultiStream<MockBackend> {
         let mut scheduler = scheduler();
         for id in stream_ids {
-            scheduler.stream(id);
+            scheduler.get_or_create(id);
         }
         scheduler
     }
@@ -184,7 +184,7 @@ mod tests {
             .move_apart(&[])
             .expect("moving nothing apart should succeed");
 
-        let stream = scheduler.stream(&STREAM);
+        let stream = scheduler.get_or_create(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
     }
@@ -192,13 +192,13 @@ mod tests {
     #[test]
     fn moving_apart_is_refused_while_recording() {
         let mut scheduler = created(&[STREAM]);
-        scheduler.stream(&STREAM).need = RelocationNeed::Recording;
+        scheduler.get_or_create(&STREAM).need = RelocationNeed::Recording;
         let kept = [ManagedMemoryHandle::new().to_binding()];
 
         let result = scheduler.relocating(STREAM).move_apart(&kept);
 
         assert!(result.is_err());
-        let stream = scheduler.stream(&STREAM);
+        let stream = scheduler.get_or_create(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
     }
@@ -213,8 +213,8 @@ mod tests {
             .move_apart(&kept)
             .expect("moving apart should succeed");
 
-        assert!(scheduler.stream(&OTHER).flushes >= 1);
-        let stream = scheduler.stream(&STREAM);
+        assert!(scheduler.get_or_create(&OTHER).flushes >= 1);
+        let stream = scheduler.get_or_create(&STREAM);
         assert!(stream.flushes >= 1);
         assert_eq!(stream.moved_counts, [1]);
     }

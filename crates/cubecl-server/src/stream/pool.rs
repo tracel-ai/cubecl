@@ -1,4 +1,4 @@
-use super::StreamFactory;
+use super::StreamCreator;
 use crate::server::ServerError;
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
@@ -15,14 +15,14 @@ use cubecl_environment::stream::StreamId;
 ///
 /// - A lookup never creates a stream; only the `get_or_create` functions do.
 #[derive(Debug)]
-pub struct StreamPool<F: StreamFactory> {
+pub struct StreamPool<F: StreamCreator> {
     /// Each slot's stream, `None` until it is created. Position usage: indexed by slot.
     streams: Vec<Option<F::Stream>>,
     factory: F,
     max_stream_count: usize,
 }
 
-impl<F: StreamFactory> StreamPool<F> {
+impl<F: StreamCreator> StreamPool<F> {
     /// A pool of `max_stream_count` regular and `special_stream_count` special streams,
     /// each created by `factory` on first use.
     ///
@@ -124,7 +124,7 @@ impl<F: StreamFactory> StreamPool<F> {
     }
 }
 
-impl<F: StreamFactory> StreamPool<F> {
+impl<F: StreamCreator> StreamPool<F> {
     fn get_or_create_index(&mut self, slot: usize) -> Result<&mut F::Stream, ServerError> {
         match &mut self.streams[slot] {
             Some(stream) => Ok(stream),
@@ -140,7 +140,7 @@ mod tests {
     #[derive(Debug)]
     struct Counter(usize);
 
-    impl StreamFactory for Counter {
+    impl StreamCreator for Counter {
         type Stream = usize;
 
         fn create(&mut self) -> Result<usize, ServerError> {

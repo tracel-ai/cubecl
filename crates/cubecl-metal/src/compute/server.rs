@@ -2,7 +2,7 @@
 //! and the graphs it has captured.
 //!
 //! Every entry point here is a [`Server`] method, and the ones that write
-//! device memory run inside a [write scope](WriteScoped) — the taint
+//! device memory run inside a [write scope](ScopedWriter) — the taint
 //! bookkeeping is not spelled out on the failure paths, because a path that
 //! forgot it would be silent.
 
@@ -37,7 +37,7 @@ use cubecl_server::{
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
     storage::{ManagedResource, StorageAllocator},
-    stream::{ExecuteScope, MultiStream, StreamCapture, WriteScoped},
+    stream::{ExecuteScope, MultiStream, ScopedWriter, StreamCapture},
     timestamp_profiler::TimestampProfiler,
 };
 use objc2::rc::Retained;
@@ -242,7 +242,7 @@ impl MetalServer {
 
 impl ServerCommunication for MetalServer {}
 
-impl WriteScoped for MetalServer {
+impl ScopedWriter for MetalServer {
     type Streams = MultiStream<MetalStreamBackend>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
@@ -257,7 +257,7 @@ impl WriteScoped for MetalServer {
 
     fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
-            .try_stream_mut(&stream)
+            .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
     }
 }
@@ -503,7 +503,7 @@ impl Server for MetalServer {
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| {
                 let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
-                server.graphs.replay(graph, streams.current())
+                server.graphs.replay(graph, streams.current_mut())
             })
             .into_result()
     }
@@ -524,7 +524,7 @@ impl Server for MetalServer {
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
         let synced = future::block_on(self.sync(Vec::new(), stream_id));
-        let stream = self.streams.try_stream_mut(&stream_id);
+        let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
             ExecuteScope::fail_writing(self, stream_id, written, err);
@@ -542,7 +542,7 @@ impl Server for MetalServer {
         }
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
         let token = self.timestamps.start();
-        streams.current().queue().profile_windows.open(&token);
+        streams.current_mut().queue().profile_windows.open(&token);
         Ok(token)
     }
 
@@ -561,7 +561,7 @@ impl Server for MetalServer {
         // profile is exactly when the token errors, since a failure anywhere
         // in the window lands in it.
         let buffers = match self.streams.resolve(stream_id, [].into_iter()) {
-            Ok(mut streams) => streams.current().queue().profile_windows.close(&token),
+            Ok(mut streams) => streams.current_mut().queue().profile_windows.close(&token),
             Err(err) => {
                 self.timestamps.abandon(token);
                 return Err(ProfileError::from(&err));
@@ -609,7 +609,7 @@ impl Server for MetalServer {
         // every later flush's command buffers. No sync, which is the whole
         // difference from `end_profile`: nothing is going to read these
         // timestamps.
-        if let Some(stream) = self.streams.try_stream_mut(&stream_id) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.queue().profile_windows.close(&token);
         }
         self.timestamps.abandon(token);

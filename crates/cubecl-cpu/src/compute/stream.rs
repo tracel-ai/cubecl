@@ -31,7 +31,7 @@ use cubecl_server::{
         MemoryManagementOptions,
     },
     storage::{BytesResource, BytesStorage},
-    stream::{StreamCapture, StreamMemory},
+    stream::{StreamCapture, Tainter},
     timestamp_profiler::TimestampProfiler,
 };
 use std::sync::Arc;
@@ -52,7 +52,7 @@ pub struct CpuStream {
     progress: LaunchProgress,
 }
 
-impl StreamMemory for CpuStream {
+impl Tainter for CpuStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management
             .failure(&binding.memory, binding.range())

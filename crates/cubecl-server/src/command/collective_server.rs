@@ -14,7 +14,7 @@ use crate::server::{
     BufferBinding, CollectiveBuffer, CommunicationId, CommunicationTiming, ComputeWait,
     CopyDescriptor, Handle, ReduceOperation, Reduction, SendOutcome, SendReport, ServerError,
 };
-use crate::stream::{ExecuteScope, MultiStream, WriteScoped};
+use crate::stream::{ExecuteScope, MultiStream, ScopedWriter};
 use alloc::{format, vec, vec::Vec};
 use core::convert::Infallible;
 use cubecl_common::device::DeviceId;
@@ -32,7 +32,7 @@ pub const CONNECT_ELEMENT_SIZE: u64 = 4;
 ///
 /// A collective is device work like a launch, so it runs in the server's write scope: a graph
 /// recording it writes its destination on every replay.
-pub trait CollectiveServer: WriteScoped {
+pub trait CollectiveServer: ScopedWriter {
     /// The library collectives run through.
     type Driver: CollectiveDriver;
 

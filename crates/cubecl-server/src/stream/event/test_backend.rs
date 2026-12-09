@@ -1,11 +1,11 @@
 //! A backend whose events complete only once a shared gate opens, emulating device work still in
 //! flight, and whose streams manage no memory.
 
-use super::{EventStreamBackend, EventStreamCreator};
+use super::{EventStreamCreator, EventStreamSyncer};
 use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, FailureId};
 use crate::server::{BufferBinding, Handle, ServerError};
-use crate::stream::{PoolTainter, StreamCapture, StreamMemory, StreamPool};
+use crate::stream::{PoolTainter, StreamCapture, StreamPool, Tainter};
 use core::sync::atomic::{AtomicBool, Ordering};
 use cubecl_environment::stream::StreamId;
 use cubecl_runtime::server::DeviceCaptures;
@@ -44,7 +44,7 @@ pub struct GatedEvent {
     gate: Arc<AtomicBool>,
 }
 
-impl StreamMemory for GatedStream {
+impl Tainter for GatedStream {
     fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
         None
     }
@@ -55,7 +55,7 @@ impl StreamMemory for GatedStream {
     fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
 }
 
-impl EventStreamBackend for GatedBackend {
+impl EventStreamSyncer for GatedBackend {
     type Stream = GatedStream;
     type Event = GatedEvent;
 
@@ -66,17 +66,17 @@ impl EventStreamBackend for GatedBackend {
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         GatedEvent {
             gate: stream.gate.clone(),
         }
     }
 
-    fn wait_event(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
         Ok(())
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         while !event.gate.load(Ordering::Acquire) {
             std::thread::yield_now();
         }

@@ -1,12 +1,12 @@
-use super::EventStreamBackend;
+use super::EventStreamSyncer;
 use crate::memory_management::{ErrorGraph, FailureId};
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{StreamFactory, StreamMemory};
+use crate::stream::{StreamCreator, Tainter};
 use cubecl_environment::collections::HashMap;
 
 /// A backend stream with the order the multi-stream keeps beside it: how far its own work went,
 /// and how far into each other slot's work it has waited.
-pub struct EventStream<B: EventStreamBackend> {
+pub struct EventStream<B: EventStreamSyncer> {
     stream: B::Stream,
     /// The count of resolutions of this stream: the progress a binding's cursor is compared
     /// with.
@@ -15,7 +15,7 @@ pub struct EventStream<B: EventStreamBackend> {
     last_synced: HashMap<usize, u64>,
 }
 
-impl<B: EventStreamBackend> EventStream<B> {
+impl<B: EventStreamSyncer> EventStream<B> {
     /// The backend stream.
     pub fn stream(&self) -> &B::Stream {
         &self.stream
@@ -48,7 +48,7 @@ impl<B: EventStreamBackend> EventStream<B> {
     }
 }
 
-impl<B: EventStreamBackend> StreamMemory for EventStream<B> {
+impl<B: EventStreamSyncer> Tainter for EventStream<B> {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.stream.failure(binding)
     }
@@ -62,7 +62,7 @@ impl<B: EventStreamBackend> StreamMemory for EventStream<B> {
     }
 }
 
-impl<B: EventStreamBackend> core::fmt::Debug for EventStream<B> {
+impl<B: EventStreamSyncer> core::fmt::Debug for EventStream<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EventStream")
             .field("stream", &self.stream)
@@ -74,18 +74,18 @@ impl<B: EventStreamBackend> core::fmt::Debug for EventStream<B> {
 
 /// Creates the [`EventStream`]s of a multi-stream's pool from its backend.
 #[derive(Debug)]
-pub struct EventStreamCreator<B: EventStreamBackend> {
+pub struct EventStreamCreator<B: EventStreamSyncer> {
     backend: B,
 }
 
-impl<B: EventStreamBackend> EventStreamCreator<B> {
+impl<B: EventStreamSyncer> EventStreamCreator<B> {
     /// The creator of `backend`'s streams.
     pub fn new(backend: B) -> Self {
         Self { backend }
     }
 }
 
-impl<B: EventStreamBackend> StreamFactory for EventStreamCreator<B> {
+impl<B: EventStreamSyncer> StreamCreator for EventStreamCreator<B> {
     type Stream = EventStream<B>;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
