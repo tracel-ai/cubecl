@@ -360,7 +360,7 @@ impl FakeServer {
             service: ServiceId::of::<Self>(device),
             ctx: (),
             collectives: Collectives::new(device),
-            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend, 4),
+            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend::default(), 4),
             profiler: EventProfiler::default(),
         }
     }

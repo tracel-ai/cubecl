@@ -72,8 +72,11 @@ impl StorageAllocator for FlakyStorage {
 #[derive(Debug)]
 pub struct Fake;
 
-#[derive(Debug)]
-pub struct FakeBackend;
+/// The fake's streams, which share one record of the device's captures, as a real backend's do.
+#[derive(Debug, Default)]
+pub struct FakeBackend {
+    captures: DeviceCaptures,
+}
 
 pub struct FakeFence;
 
@@ -174,7 +177,7 @@ impl EventStreamBackend for FakeBackend {
             device_memory: memory("device"),
             host_memory: memory("host"),
             drop_queue: Default::default(),
-            capturing: StreamCapture::new(&DeviceCaptures::default()),
+            capturing: StreamCapture::new(&self.captures),
             info_memory: InfoMemory::new(
                 FlakyStorage::default(),
                 &MemoryDeviceProperties::new(512 * MIB, 32),

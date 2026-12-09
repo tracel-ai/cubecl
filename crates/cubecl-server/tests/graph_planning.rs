@@ -38,7 +38,11 @@ impl FakeServer {
         Self {
             ctx: (),
             service: ServiceId::of::<Self>(DeviceId::new(0, 0)),
-            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend, STREAMS),
+            streams: MultiStream::new(
+                Arc::new(ServerLogger::default()),
+                FakeBackend::default(),
+                STREAMS,
+            ),
         }
     }
 
@@ -401,6 +405,42 @@ fn a_buffer_a_planning_run_kept_leaves_the_room_another_graph_replays_over() {
     assert!(
         server.bytes(OWNER, &kept).iter().all(|&byte| byte == 0xAB),
         "the kept buffer moved without its bytes"
+    );
+    let _second = server.seal(OWNER).unwrap();
+}
+
+/// A window refused because another stream records still moves the buffer a planning run kept
+/// once it opens: the refusal leaves the buffer for the next window to move.
+#[test]
+fn a_buffer_a_planning_run_kept_moves_apart_after_a_refused_window() {
+    const OTHER: StreamId = StreamId { value: 2 };
+    let mut server = FakeServer::new();
+    let (_first, replayed) = record_temporary(&mut server, OWNER);
+
+    server.prepare(OWNER);
+    let kept = server.work(OWNER).unwrap();
+    assert_eq!(location(&kept), replayed);
+    assert!(!server.end_run(OWNER).unwrap(), "a first run");
+    server.start_run(OWNER).unwrap();
+    assert!(!server.end_run(OWNER).unwrap(), "it allocated otherwise");
+    server.start_run(OWNER).unwrap();
+    assert!(server.end_run(OWNER).unwrap(), "two runs allocated alike");
+
+    let (_other, _output) = {
+        server.prepare(OTHER);
+        server.plan(OTHER);
+        server.begin(OTHER);
+        let refused = Window::on(&mut server.command(OWNER)).begin();
+        assert!(refused.is_err(), "nothing moves while a stream records");
+        let output = server.work(OTHER).unwrap();
+        (server.seal(OTHER).unwrap(), output)
+    };
+    server.begin(OWNER);
+
+    assert_ne!(
+        location(&kept),
+        replayed,
+        "the kept buffer still sits where the first graph's replays write"
     );
     let _second = server.seal(OWNER).unwrap();
 }

@@ -781,13 +781,14 @@ impl CpuServer {
 
     fn move_planned_kept_apart(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         let mut kept = core::mem::take(&mut self.kept_pool);
-        kept.extend(
+        kept.extend(self.scheduler.stream(&stream_id).capturing().planned_kept());
+        let result = self.scheduler.relocating(stream_id).move_apart(&kept);
+        if result.is_ok() {
             self.scheduler
                 .stream(&stream_id)
                 .capturing()
-                .drain_planned_kept(),
-        );
-        let result = self.scheduler.relocating(stream_id).move_apart(&kept);
+                .forget_planned_kept();
+        }
         kept.clear();
         self.kept_pool = kept;
         result

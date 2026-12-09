@@ -335,8 +335,10 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // Planning carves the room other graphs' replays write as the recording
         // does, so a buffer the work kept from a planning run (a cache's, say)
         // may sit there. Nothing recorded its address yet: move it apart.
-        let kept: Vec<_> = self.stream().capturing().drain_planned_kept().collect();
+        let kept: Vec<_> = self.stream().capturing().planned_kept().collect();
         self.command.move_apart(&kept)?;
+        // Forgotten only once moved: a refusal above leaves it for the next window.
+        self.stream().capturing().forget_planned_kept();
         // The outputs the plan places apart need room there too.
         let outputs: Vec<u64> = self.stream().capturing().planned_output_sizes().collect();
         self.command.reserve_room_apart(&outputs)?;

@@ -30,7 +30,7 @@ impl FakeServer {
         Self {
             ctx: (),
             service: ServiceId::of::<Self>(DeviceId::new(0, 0)),
-            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend, 4),
+            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend::default(), 4),
         }
     }
 

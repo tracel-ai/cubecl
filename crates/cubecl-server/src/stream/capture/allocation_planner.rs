@@ -97,7 +97,7 @@ pub struct AllocationPlanner {
     ended: Vec<PlannedAllocation>,
     /// What the planning runs left alive when they ended, unheld: the outputs the caller let go
     /// of since, and whatever the work kept, a cache's buffer say, which no later run allocates
-    /// again. Arrival usage: pushed as each planning run ends, drained as the window opens.
+    /// again. Arrival usage: pushed as each planning run ends, read and cleared as the window opens.
     kept: Vec<WeakMemoryBinding>,
     /// Whether a run of the work is under way: a planning run, from the capture's prepare or
     /// [`start_run`](Self::start_run) to [`finish_run`](Self::finish_run), or the recorded run.
@@ -181,9 +181,15 @@ impl AllocationPlanner {
         self.running
     }
 
-    /// What the planning runs left alive that still is, taken as the window opens.
-    pub fn drain_kept(&mut self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.kept.drain(..).filter_map(|memory| memory.upgrade())
+    /// What the planning runs left alive that still is, kept until
+    /// [`forget_kept`](Self::forget_kept).
+    pub fn kept(&self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
+        self.kept.iter().filter_map(WeakMemoryBinding::upgrade)
+    }
+
+    /// Forget what the planning runs left alive, once it moved apart.
+    pub fn forget_kept(&mut self) {
+        self.kept.clear();
     }
 
     /// Start the recorded run at the plan's first allocation, its log empty: what was allocated

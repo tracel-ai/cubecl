@@ -277,11 +277,18 @@ impl StreamCapture {
         Ok(())
     }
 
-    /// What the planning runs left alive that still is, taken as the window opens: a buffer
-    /// the work kept from a planning run may sit on room another graph's replay writes, since
-    /// planning carves that room as the recording does.
-    pub fn drain_planned_kept(&mut self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.planner.drain_kept()
+    /// What the planning runs left alive that still is, until
+    /// [`forget_planned_kept`](Self::forget_planned_kept): a buffer the work kept from a
+    /// planning run may sit on room another graph's replay writes, since planning carves that
+    /// room as the recording does.
+    pub fn planned_kept(&self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
+        self.planner.kept()
+    }
+
+    /// Forget what the planning runs left alive, once it moved apart: a window refused before
+    /// then still finds it.
+    pub fn forget_planned_kept(&mut self) {
+        self.planner.forget_kept();
     }
 
     /// See `AllocationPlanner::planned_output_sizes`.
