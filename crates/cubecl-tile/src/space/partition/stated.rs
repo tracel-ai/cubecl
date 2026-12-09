@@ -98,8 +98,14 @@ impl<'a> StatedPartitioning<'a> {
 
     /// As [`Partitioning::cube_count`](crate::Partitioning::cube_count).
     pub fn cube_count(&self) -> CubeCount {
+        self.cube_count_for(crate::space::partition::plane_order::FALLBACK_MAX_CUBE_COUNT)
+    }
+
+    /// As [`Partitioning::cube_count_for`](crate::Partitioning::cube_count_for) within
+    /// `max_cube_count`.
+    pub fn cube_count_for(&self, max_cube_count: (u32, u32, u32)) -> CubeCount {
         match self.levels.first().and_then(Level::launch_order) {
-            Some(order) => self.launch_cube_count(&order),
+            Some(order) => self.launch_cube_count(&order, max_cube_count),
             None => CubeCount::Static(
                 self.cube_instances(CubeAxis::X),
                 self.cube_instances(CubeAxis::Y),
@@ -139,13 +145,26 @@ impl<'a> StatedPartitioning<'a> {
     }
 
     /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
-    /// order.
-    ///
-    /// One walk down the levels, every dimension asked at each: [`overhangs`](Self::overhangs)
-    /// asked dimension by dimension would cut the space down through every level once per
-    /// dimension. A launch asks this once, as it is built, and keeps the answer for every operand
-    /// it binds.
+    /// order, using [`FALLBACK_MAX_CUBE_COUNT`](crate::space::partition::plane_order::FALLBACK_MAX_CUBE_COUNT).
+    #[cfg(test)]
     pub fn overhanging(&self) -> Vec<Dimension> {
+        self.overhanging_for(crate::space::partition::plane_order::FALLBACK_MAX_CUBE_COUNT)
+    }
+
+    /// Every dimension some tile reaches past the end of, whose accesses are masked, in the space's
+    /// order, on a device whose grid axes cap at `max_cube_count`.
+    #[cfg(test)]
+    pub fn overhanging_for(&self, max_cube_count: (u32, u32, u32)) -> Vec<Dimension> {
+        self.overhanging_for_grid(max_cube_count, None)
+    }
+
+    /// [`overhanging_for`](Self::overhanging_for), using an explicitly stated 2D launch `grid`
+    /// for any launch-ordered level when `stated_grid` is `Some((x, y))`.
+    pub fn overhanging_for_grid(
+        &self,
+        max_cube_count: (u32, u32, u32),
+        stated_grid: Option<(usize, usize)>,
+    ) -> Vec<Dimension> {
         let dimensions: Vec<Dimension> = self.space.dimensions().collect();
         for &dimension in &dimensions {
             assert!(
@@ -156,7 +175,10 @@ impl<'a> StatedPartitioning<'a> {
         let mut overhanging = vec![false; dimensions.len()];
         for (level, space) in self.cuts() {
             for (hangs, &dimension) in overhanging.iter_mut().zip(&dimensions) {
-                *hangs |= level.overhangs(&space, &space, dimension);
+                *hangs |= match stated_grid {
+                    Some(grid) => level.overhangs_grid(&space, &space, dimension, grid),
+                    None => level.overhangs_within(&space, &space, dimension, max_cube_count),
+                };
             }
         }
         dimensions
@@ -167,10 +189,19 @@ impl<'a> StatedPartitioning<'a> {
             .collect()
     }
 
-    /// The cube grid of a launch whose planes or units, outermost, `order` groups in cubes.
-    pub fn launch_cube_count(&self, order: &PlaneOrder) -> CubeCount {
-        let (x, y) = order.grid(&self.levels[0], self.space);
-        CubeCount::Static(x as u32, y as u32, 1)
+    /// The cube grid of a launch whose planes or units, outermost, `order` groups in cubes within
+    /// `max_cube_count`.
+    pub fn launch_cube_count(
+        &self,
+        order: &PlaneOrder,
+        max_cube_count: (u32, u32, u32),
+    ) -> CubeCount {
+        let (x, y) = order.grid(&self.levels[0], self.space, max_cube_count);
+        CubeCount::Static(
+            u32::try_from(x).unwrap_or(u32::MAX),
+            u32::try_from(y).unwrap_or(u32::MAX),
+            1,
+        )
     }
 
     /// Planes one cube holds where no plane or unit level spans the launch: the levels' plane

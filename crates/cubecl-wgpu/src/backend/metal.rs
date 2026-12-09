@@ -122,6 +122,8 @@ pub fn register_metal_features(
         props
             .memory
             .set_max_memory(raw.recommendedMaxWorkingSetSize());
+        props.hardware.max_unit_register_count =
+            raw.supportsFamily(MTLGPUFamily::Apple7).then_some(128);
 
         // The native feature profile includes plane and CMMA operations that rely on Metal's
         // SIMD-scoped capabilities. Metal can report those capabilities through overlapping

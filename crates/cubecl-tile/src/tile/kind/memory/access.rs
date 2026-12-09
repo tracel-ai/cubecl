@@ -597,7 +597,11 @@ fn unpacked_fields<T: Numeric, WP: Size, W: Size, C: Coordinates + 'static, L: T
     let words = this
         .window_view_storage::<u32, WP>(comptime!(Guard::Checked))
         .view(layout);
-    let values = PackedView::<WP, T, W, C>::new(words, comptime!(field));
+    let values = PackedView::<WP, T, W, C>::new(
+        words,
+        comptime!(field),
+        comptime!(this.store().is_placed()),
+    );
     this.edged::<T, W, C>(
         values.view(),
         comptime!(guard.checks() && this.access().overhang.masks()),
@@ -823,13 +827,15 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
         rank,
     ));
     let paged = comptime!(this.layout().paging.is_some());
+    let max_cube_count = crate::space::partition::plane_order::device_max_cube_count();
     let cut = comptime!(level_cut(
         edges,
         paged,
         &step.level,
         &step.space,
         space,
-        rank
+        rank,
+        max_cube_count,
     ));
     descended_to(this, step, space, descent, cut)
 }
@@ -1803,13 +1809,14 @@ fn level_cut(
     parent: &Space,
     operand: &Space,
     rank: usize,
+    max_cube_count: (u32, u32, u32),
 ) -> WindowCut {
     let nested = paged
         && (0..rank).all(|p| {
             let dimension = operand.dimension_at(p);
             edges[p].is_none()
                 || (matches!(operand.shape().extent_raw(dimension), Extent::Static(_))
-                    && !level.overhangs(parent, operand, dimension))
+                    && !level.overhangs_within(parent, operand, dimension, max_cube_count))
         });
     WindowCut::Level { edges, nested }
 }

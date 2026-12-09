@@ -167,6 +167,10 @@ pub struct Store {
     /// How the buffer's values sit in it, from [`TileSpec::packed`].
     #[cube(comptime)]
     packing: Packing,
+    /// Whether float codes in this store are read placed (un-lifted), their lift carried by the
+    /// reader's factor ([`Tile::placed`](crate::Tile::placed)).
+    #[cube(comptime)]
+    placed: bool,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
     /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
@@ -1006,7 +1010,8 @@ impl Memory {
     /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
     /// transposed in registers and stored a line of the run a column. Every unit reads all of its
     /// blocks before it stores any where each takes as many, its turns are written out and their
-    /// lines fit the registers a prefetch may hold ([`MOST_FETCHED_REGISTERS`](crate::stage::transport::prefetch::MOST_FETCHED_REGISTERS)); block by block
+    /// lines fit the device's prefetch register budget
+    /// ([`register_budget`](crate::stage::transport::prefetch::register_budget)); block by block
     /// otherwise.
     pub fn fill_transposed<T: Numeric, SW: Size>(
         &mut self,
@@ -1226,6 +1231,7 @@ impl Store {
             backing,
             vector_size,
             packing,
+            placed: false,
             stored_tiles,
         }
     }
@@ -1247,6 +1253,12 @@ impl Store {
     /// How the buffer's values sit in it.
     pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(self.packing)
+    }
+
+    /// Whether float codes in this store are read placed (un-lifted), their lift carried by the
+    /// reader's factor.
+    pub fn is_placed(&self) -> comptime_type!(bool) {
+        comptime!(self.placed)
     }
 
     /// The buffer's stated storage tiles, finest first; empty for a plain buffer and every stage.
@@ -1430,14 +1442,20 @@ impl StoreExpand {
         &self.stored_tiles
     }
 
+    /// Whether float codes in this store are read placed (un-lifted), readable as the kernel
+    /// expands.
+    pub fn is_placed(&self) -> bool {
+        self.placed
+    }
+
     /// Serves the buffer's values as sitting in it by `packing`.
     pub fn set_packing(&mut self, packing: Packing) {
         self.packing = packing;
     }
 
-    /// Serves the buffer's values placed ([`Packing::placed`]).
+    /// Serves the buffer's values placed (un-lifted), leaving their lift to the reader's factor.
     pub fn serve_placed(&mut self) {
-        self.packing = self.packing.placed();
+        self.placed = true;
     }
 }
 

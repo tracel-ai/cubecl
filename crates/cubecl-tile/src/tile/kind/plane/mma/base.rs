@@ -1384,15 +1384,8 @@ fn strided_cell(row: u32, col: u32, stride: u32, #[comptime] transposed: bool) -
 pub fn key_row(row: u32, #[comptime] keys: KeyOrder) -> u32 {
     match keys {
         KeyOrder::AsLaid => row,
-        KeyOrder::AccumulatorRun => accumulator_run_row(row),
+        KeyOrder::AccumulatorRun => crate::ops::matmul::mma_io::accumulator_run_row(row),
     }
-}
-
-/// [`key_row`] under [`KeyOrder::AccumulatorRun`].
-#[cube]
-fn accumulator_run_row(row: u32) -> u32 {
-    let within = row % 16u32;
-    (row - within) + ((within >> 1u32) & 1u32) * 8u32 + (within >> 2u32) * 2u32 + (within & 1u32)
 }
 
 /// Manual load: each unit reads its own cells of `src` through the matrix view, the window's

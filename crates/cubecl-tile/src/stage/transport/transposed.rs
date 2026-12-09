@@ -343,12 +343,14 @@ pub fn fill_transposed<T: Numeric, SW: Size>(
     );
     let size!(R) = comptime!(blocks.run);
     let d = this.lines_storage_mut::<T, R>();
+    let budget = crate::stage::transport::register_budget();
     let held = comptime!(blocks.fetched_lines(&fill).filter(|&lines| {
         blocks.balanced(&fill)
             && Walk::copy_turns_written(&fill, Some(blocks.count))
-            && crate::stage::transport::fits_registers(crate::stage::transport::straight_registers(
-                lines, sw, bits,
-            ))
+            && crate::stage::transport::fits_registers(
+                crate::stage::transport::straight_registers(lines, sw, bits),
+                budget,
+            )
     }));
     #[comptime]
     match held {

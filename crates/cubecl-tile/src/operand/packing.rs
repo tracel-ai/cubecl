@@ -1,13 +1,8 @@
 //! How an operand's values sit in memory.
 
-use cubecl::client::Client;
-use cubecl::e2m1x2;
-use cubecl::ir::features::TypeUsage;
 use cubecl::ir::types::Fp8Format;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::post_processing::fp4::E2M1_F16_LIFT;
-use cubecl::post_processing::minifloat::fp8_f16_lift;
-use cubecl::prelude::Scalar;
 use cubecl::quant::scheme::QuantValue;
 use cubecl::quant::scheme::ScaleDtype;
 
@@ -34,7 +29,7 @@ pub enum Packing {
     },
 }
 
-/// The slot one packed value occupies.
+/// The slot one packed value occupies in memory.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Field {
     Quant(QuantValue),
@@ -44,23 +39,6 @@ pub enum Field {
     /// ([`TileTensorLaunch::codebook`](crate::TileTensorLaunch::codebook)), read as raw bits.
     Index {
         bits: usize,
-    },
-    /// An `e2m1` code on a device that converts `e2m1x2` itself: a word is read as four of them
-    /// and cast, the decode left to the compiler. What [`read_on`](Field::read_on) makes of
-    /// `Quant(E2M1)` there.
-    ConvertedE2M1,
-    /// An `e4m3` or `e5m2` value on a device that converts it itself: a word is read as four of
-    /// them and cast, the decode left to the compiler, rather than decoded from its bits. What
-    /// [`read_on`](Field::read_on) makes of `Fp8(E4M3)` or `Fp8(E5M2)` there.
-    ConvertedFp8(Fp8Format),
-    /// A float code (`e2m1`, `e4m3` or `e5m2`) on a device that emulates converting it: a word is
-    /// decoded as `f16` pairs from its bits, lifted to its values, or, where `lifted` is false,
-    /// each placed `lift` short of its value for a reader whose factor carries the
-    /// lift (a tile read placed). What [`read_on`](Field::read_on) makes of `Quant(value)` there,
-    /// lifted.
-    Placed {
-        value: QuantValue,
-        lifted: bool,
     },
 }
 
@@ -101,9 +79,6 @@ impl Field {
             Field::Fp8(_) => 8,
             Field::Float(kind) => Field::float_bits(kind),
             Field::Index { bits } => bits,
-            Field::ConvertedE2M1 => QuantValue::E2M1.size_bits(),
-            Field::ConvertedFp8(_) => 8,
-            Field::Placed { value, .. } => value.size_bits(),
         }
     }
 
@@ -136,39 +111,6 @@ impl Field {
 }
 
 impl Field {
-    /// This field as the device `client` reads it: a float code (`e2m1`, `e4m3`, `e5m2`) decoded
-    /// from its bits where the device emulates converting it anyway, so a reader's factor can
-    /// carry the decode's lift; an `e2m1` code converted by the device where it converts
-    /// `e2m1x2` itself, and an 8-bit float ([`Field::Fp8`]) where it converts its format itself;
-    /// every other field as it is.
-    pub fn read_on(self, client: &Client) -> Field {
-        let converted_as = match self {
-            Field::Quant(QuantValue::E2M1) => Some(FloatKind::E2M1x2),
-            Field::Quant(QuantValue::E4M3) => Some(FloatKind::E4M3),
-            Field::Quant(QuantValue::E5M2) => Some(FloatKind::E5M2),
-            Field::Fp8(Fp8Format::E4M3) => Some(FloatKind::E4M3),
-            Field::Fp8(Fp8Format::E5M2) => Some(FloatKind::E5M2),
-            _ => None,
-        };
-        let emulated = converted_as.is_some_and(|kind| {
-            client
-                .features()
-                .conversion_is_emulated(ElemType::Float(kind))
-        });
-        let converts = e2m1x2::supported_uses(client).contains(TypeUsage::Conversion);
-        match self {
-            Field::Quant(value) if emulated => Field::Placed {
-                value,
-                lifted: true,
-            },
-            Field::Quant(QuantValue::E2M1) if converts => Field::ConvertedE2M1,
-            Field::Fp8(format) if converted_as.is_some() && !emulated => {
-                Field::ConvertedFp8(format)
-            }
-            other => other,
-        }
-    }
-
     /// The field a float of `kind` occupies.
     pub fn of_float(kind: FloatKind) -> Field {
         match kind {
@@ -189,27 +131,17 @@ impl Field {
 }
 
 impl Field {
-    /// The 8-bit float format the slot holds, however the device reads it
-    /// ([`read_on`](Field::read_on)): decoded from its bits or cast. None for any other slot.
+    /// The 8-bit float format the slot holds, or `None` for any other slot.
     pub(crate) fn fp8(self) -> Option<Fp8Format> {
         match self {
-            Field::Fp8(format) | Field::ConvertedFp8(format) => Some(format),
+            Field::Fp8(format) => Some(format),
             _ => None,
         }
     }
 
-    /// Whether the slot holds an `e2m1` code, however the device reads it
-    /// ([`read_on`](Field::read_on)): what a reader that takes the codes' values whole asks.
+    /// Whether the slot holds an `e2m1` code.
     pub(crate) fn holds_e2m1(self) -> bool {
-        matches!(
-            self,
-            Field::Quant(QuantValue::E2M1)
-                | Field::ConvertedE2M1
-                | Field::Placed {
-                    value: QuantValue::E2M1,
-                    ..
-                }
-        )
+        matches!(self, Field::Quant(QuantValue::E2M1))
     }
 }
 
@@ -317,21 +249,17 @@ impl MinifloatRange {
 }
 
 impl Field {
-    /// The `p` a scale of `dtype` is multiplied into this field's codes by, times `2^p`, in `f16`
-    /// with every product exact: an `e2m1` code placed, `2^14` short of its value. The largest
-    /// such `p` up to that lift, which leaves `2^(14 - p)` to the sum. `None` for any other field,
-    /// or a scale no `p` keeps exact.
+    /// The `p` a scale of `dtype` is multiplied into an `e2m1` code placed `2^14` short of its
+    /// value by, times `2^p`, in `f16` with every product exact. The largest such `p` up to that
+    /// lift, which leaves `2^(14 - p)` to the sum. `None` for any other field, or a scale no `p`
+    /// keeps exact.
     ///
     /// # Guarantees
     ///
     /// - Every scale of `dtype`, subnormals included, times `2^p` is an `f16`, and so is its
-    ///   product with every placed code.
+    ///   product with every placed `e2m1` code.
     pub(crate) fn f16_scale_lift_log2(self, dtype: ScaleDtype) -> Option<i32> {
-        let Field::Placed {
-            value: QuantValue::E2M1,
-            ..
-        } = self
-        else {
+        let Field::Quant(QuantValue::E2M1) = self else {
             return None;
         };
         let lift_log2 = E2M1_F16_LIFT.log2() as i32;
@@ -352,53 +280,25 @@ impl Field {
         Some(products.within(MinifloatRange::of_element(into)?))
     }
 
-    /// This field read placed ([`Tile::placed`](crate::Tile::placed)): a float code decoded
-    /// from its bits, its lift left to the reader's factor; every other field as it is.
-    fn placed(self) -> Field {
-        match self {
-            Field::Placed { value, .. } => Field::Placed {
-                value,
-                lifted: false,
-            },
-            other => other,
-        }
-    }
-
-    /// What a value read this way is short of: [`E2M1_F16_LIFT`] for an `e2m1` code placed, the
-    /// format's [`fp8_f16_lift`] for an `e4m3` or `e5m2` one, one for every value read as itself.
-    fn lift(self) -> f64 {
-        match self.decode() {
-            FieldDecode::Placed { lifted: false } => E2M1_F16_LIFT,
-            FieldDecode::PlacedByte {
-                format,
-                lifted: false,
-            } => fp8_f16_lift(format),
-            _ => 1.0,
-        }
-    }
-
     /// The number format a value of this field is written in: what an encoding copy rounds it to
-    /// ([`Tile::quantize_from`](crate::Tile::quantize_from)). A float code reads back from its
-    /// bits or through the device's conversion, but is written the same way either way.
+    /// ([`Tile::quantize_from`](crate::Tile::quantize_from)).
     ///
     /// # Panics
     ///
     /// For a field no value is quantized to: an index, a whole float, an 8-bit float.
     fn quantized_value(self) -> QuantValue {
         match self {
-            Field::Quant(value) | Field::Placed { value, .. } => value,
-            Field::ConvertedE2M1 => QuantValue::E2M1,
+            Field::Quant(value) => value,
             other => panic!("Field: a value is quantized to a number format, not to {other:?}"),
         }
     }
 
-    /// The number format a code of this field is written in, however the device reads it: `None`
-    /// for a field that holds no code (an index, a whole float, an 8-bit float).
+    /// The number format a code of this field is written in: `None` for a field that holds no
+    /// code (an index, a whole float, an 8-bit float).
     pub(crate) fn code(self) -> Option<QuantValue> {
         match self {
-            Field::Quant(value) | Field::Placed { value, .. } => Some(value),
-            Field::ConvertedE2M1 => Some(QuantValue::E2M1),
-            Field::Fp8(_) | Field::ConvertedFp8(_) | Field::Float(_) | Field::Index { .. } => None,
+            Field::Quant(value) => Some(value),
+            Field::Fp8(_) | Field::Float(_) | Field::Index { .. } => None,
         }
     }
 
@@ -410,7 +310,7 @@ impl Field {
     /// For a field no scale is stored as.
     fn scale_dtype(self) -> ScaleDtype {
         match self {
-            Field::Fp8(Fp8Format::E4M3) | Field::ConvertedFp8(Fp8Format::E4M3) => ScaleDtype::UE4M3,
+            Field::Fp8(Fp8Format::E4M3) => ScaleDtype::UE4M3,
             Field::Fp8(Fp8Format::UE8M0) => ScaleDtype::UE8M0,
             Field::Float(FloatKind::F32) => ScaleDtype::F32,
             Field::Float(FloatKind::F16) => ScaleDtype::F16,
@@ -430,69 +330,6 @@ impl Field {
             ),
         }
     }
-
-    /// How this field reads back.
-    pub(crate) fn decode(self) -> FieldDecode {
-        match self {
-            Field::Quant(
-                QuantValue::Q8F
-                | QuantValue::Q8S
-                | QuantValue::Q4F
-                | QuantValue::Q4S
-                | QuantValue::Q2F
-                | QuantValue::Q2S,
-            ) => FieldDecode::SignExtended,
-            Field::Quant(QuantValue::E2M1) => FieldDecode::Reinterpreted,
-            Field::Quant(QuantValue::E4M3) => FieldDecode::Byte(Fp8Format::E4M3),
-            Field::Quant(QuantValue::E5M2) => FieldDecode::Byte(Fp8Format::E5M2),
-            Field::Quant(
-                value @ (QuantValue::F32
-                | QuantValue::F16
-                | QuantValue::BF16
-                | QuantValue::Index8
-                | QuantValue::Index4
-                | QuantValue::Index2),
-            ) => Field::from(value).decode(),
-            Field::Fp8(format) => FieldDecode::Byte(format),
-            Field::ConvertedFp8(format) => FieldDecode::ConvertedByte(format),
-            Field::Float(kind) => FieldDecode::Bits(kind),
-            Field::Index { .. } => FieldDecode::Unsigned,
-            Field::ConvertedE2M1 => FieldDecode::Converted,
-            // A placed code is the field it was, decoded from its bits instead.
-            Field::Placed { value, lifted } => match Field::Quant(value).decode() {
-                FieldDecode::Reinterpreted => FieldDecode::Placed { lifted },
-                FieldDecode::Byte(format) => FieldDecode::PlacedByte { format, lifted },
-                other => {
-                    panic!("Field::Placed: {value:?} reads back as {other:?}, not a float code")
-                }
-            },
-        }
-    }
-}
-
-/// How a stored field reads back ([`Field::decode`]).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum FieldDecode {
-    /// An integer slot: the top bit is its sign, so the value sign-extends out of its bits.
-    SignExtended,
-    /// An index slot: its bits, unsigned.
-    Unsigned,
-    /// A 4-bit float code, decoded in software from the nibbles of its bytes.
-    Reinterpreted,
-    /// A 4-bit float code the device converts: a word cast as four `e2m1x2`.
-    Converted,
-    /// A 4-bit float code decoded from its bits as `f16` pairs, lifted to its value or placed
-    /// [`E2M1_F16_LIFT`] short of it.
-    Placed { lifted: bool },
-    /// An 8-bit float code decoded from its bits as `f16` pairs, lifted to its value or placed
-    /// [`fp8_f16_lift`] short of it.
-    PlacedByte { format: Fp8Format, lifted: bool },
-    /// An 8-bit float code, read back through the format's own decoder.
-    Byte(Fp8Format),
-    /// An 8-bit float code the device converts: a word cast as four of them.
-    ConvertedByte(Fp8Format),
-    /// A whole float, read back by reinterpreting the bits of its slot.
-    Bits(FloatKind),
 }
 
 impl Packing {
@@ -532,16 +369,6 @@ impl Packing {
         }
     }
 
-    /// This packing read placed ([`Field::placed`]).
-    pub fn placed(self) -> Packing {
-        match self {
-            Packing::Packed { field } => Packing::Packed {
-                field: field.placed(),
-            },
-            Packing::Plain | Packing::Words { .. } => self,
-        }
-    }
-
     /// Whether `into` holds every code of these values times every scale of `scale` exactly
     /// ([`Field::holds_scaled_in`]); `false` for unpacked values, or a scale or element unknown.
     pub fn holds_scaled_in(self, scale: Option<ScaleDtype>, into: Option<ElemType>) -> bool {
@@ -556,42 +383,11 @@ impl Packing {
         self.field()?.f16_scale_lift_log2(scale)
     }
 
-    /// Whether `values` values from `offset` on are whole words of placed `e2m1` codes, which
-    /// byte permutes place in order: `Some(lifted)` where they are, `None` otherwise.
-    pub fn e2m1_words_lifted(self, offset: usize, values: usize) -> Option<bool> {
-        let whole = offset.is_multiple_of(E2M1_PER_WORD) && values.is_multiple_of(E2M1_PER_WORD);
-        match self.field()? {
-            Field::Placed {
-                value: QuantValue::E2M1,
-                lifted,
-            } => whole.then_some(lifted),
-            _ => None,
-        }
-    }
-
     /// The field of packed values; `None` for unpacked ones.
-    fn field(self) -> Option<Field> {
+    pub fn field(self) -> Option<Field> {
         match self {
             Packing::Packed { field } => Some(field),
             Packing::Plain | Packing::Words { .. } => None,
-        }
-    }
-
-    /// What its values are short of ([`Field::lift`]).
-    pub fn lift(self) -> f64 {
-        match self {
-            Packing::Packed { field } => field.lift(),
-            Packing::Plain | Packing::Words { .. } => 1.0,
-        }
-    }
-
-    /// This packing as the device `client` reads it ([`Field::read_on`]).
-    pub fn read_on(self, client: &Client) -> Packing {
-        match self {
-            Packing::Packed { field } => Packing::Packed {
-                field: field.read_on(client),
-            },
-            Packing::Plain | Packing::Words { .. } => self,
         }
     }
 
@@ -732,64 +528,17 @@ mod tests {
         assert_eq!(Field::Float(FloatKind::F32).per_word(), 1);
         assert_eq!(Field::Float(FloatKind::F16).per_word(), 2);
         assert_eq!(Field::Float(FloatKind::BF16).size_bits(), 16);
-        assert_eq!(
-            Field::from(FloatKind::F32).decode(),
-            FieldDecode::Bits(FloatKind::F32)
-        );
     }
 
     #[test]
-    fn a_byte_field_decodes_through_its_format() {
-        assert_eq!(
-            Field::from(QuantValue::E4M3).decode(),
-            FieldDecode::Byte(Fp8Format::E4M3)
-        );
-        assert_eq!(
-            Field::from(Fp8Format::UE8M0).decode(),
-            FieldDecode::Byte(Fp8Format::UE8M0)
-        );
-        assert_eq!(
-            Field::from(QuantValue::E2M1).decode(),
-            FieldDecode::Reinterpreted
-        );
-        assert_eq!(Field::ConvertedE2M1.decode(), FieldDecode::Converted);
-        assert_eq!(Field::ConvertedE2M1.per_word(), 8);
-        assert_eq!(
-            Field::ConvertedFp8(Fp8Format::E4M3).decode(),
-            FieldDecode::ConvertedByte(Fp8Format::E4M3)
-        );
-        assert_eq!(Field::ConvertedFp8(Fp8Format::E4M3).per_word(), 4);
-        assert_eq!(
-            Field::ConvertedFp8(Fp8Format::E4M3).fp8(),
-            Field::Fp8(Fp8Format::E4M3).fp8()
-        );
-    }
-
-    /// An `e2m1` code is one however a device reads it: converted, placed, or from its bits.
-    #[test]
-    fn every_read_of_an_e2m1_code_holds_e2m1() {
-        let placed = |value, lifted| Field::Placed { value, lifted };
-        for field in [
-            Field::from(QuantValue::E2M1),
-            Field::ConvertedE2M1,
-            placed(QuantValue::E2M1, true),
-            placed(QuantValue::E2M1, false),
-        ] {
-            assert!(field.holds_e2m1(), "{field:?}");
-        }
+    fn holds_e2m1_identifies_only_e2m1_codes() {
+        assert!(Field::from(QuantValue::E2M1).holds_e2m1());
         for field in [
             Field::from(QuantValue::E4M3),
-            placed(QuantValue::E4M3, true),
+            Field::from(QuantValue::Q4S),
             Field::from(Fp8Format::E4M3),
         ] {
             assert!(!field.holds_e2m1(), "{field:?}");
-        }
-    }
-
-    fn e2m1_placed() -> Field {
-        Field::Placed {
-            value: QuantValue::E2M1,
-            lifted: true,
         }
     }
 
@@ -797,7 +546,7 @@ mod tests {
     #[test]
     fn a_ue4m3_scale_is_multiplied_into_placed_e2m1_times_2_to_the_7() {
         assert_eq!(
-            e2m1_placed().f16_scale_lift_log2(ScaleDtype::UE4M3),
+            Field::from(QuantValue::E2M1).f16_scale_lift_log2(ScaleDtype::UE4M3),
             Some(7)
         );
     }
@@ -805,14 +554,17 @@ mod tests {
     /// `ue8m0` spans more powers of two than `f16` does: no power of two keeps it exact.
     #[test]
     fn a_ue8m0_scale_is_multiplied_into_no_placed_code_in_f16() {
-        assert_eq!(e2m1_placed().f16_scale_lift_log2(ScaleDtype::UE8M0), None);
+        assert_eq!(
+            Field::from(QuantValue::E2M1).f16_scale_lift_log2(ScaleDtype::UE8M0),
+            None
+        );
     }
 
-    /// A code read from its bits is no placed one.
+    /// Non-`e2m1` codes take no `f16` scale lift.
     #[test]
-    fn a_code_read_from_its_bits_takes_no_f16_scale_lift() {
+    fn a_non_e2m1_field_takes_no_f16_scale_lift() {
         assert_eq!(
-            Field::from(QuantValue::E2M1).f16_scale_lift_log2(ScaleDtype::UE4M3),
+            Field::from(QuantValue::E4M3).f16_scale_lift_log2(ScaleDtype::UE4M3),
             None
         );
     }
@@ -822,14 +574,9 @@ mod tests {
     fn f16_holds_e2m1_times_ue4m3_and_e4m3_does_not() {
         let f16 = ElemType::Float(FloatKind::F16);
         let e4m3 = ElemType::Float(FloatKind::E4M3);
-        assert_eq!(
-            e2m1_placed().holds_scaled_in(ScaleDtype::UE4M3, f16),
-            Some(true)
-        );
-        assert_eq!(
-            e2m1_placed().holds_scaled_in(ScaleDtype::UE4M3, e4m3),
-            Some(false)
-        );
+        let e2m1 = Field::from(QuantValue::E2M1);
+        assert_eq!(e2m1.holds_scaled_in(ScaleDtype::UE4M3, f16), Some(true));
+        assert_eq!(e2m1.holds_scaled_in(ScaleDtype::UE4M3, e4m3), Some(false));
     }
 
     /// Every placed `e2m1` code times every `ue4m3` scale, its subnormals and 448 included,
@@ -849,37 +596,5 @@ mod tests {
             }
         }
         assert!(!exact(448.0 * 256.0));
-    }
-
-    /// A float code placed is the field it was, decoded from its bits, and read placed it is
-    /// short of its value by the gap between its exponent bias and an `f16`'s: `2^14` for
-    /// `e2m1`, `2^8` for `e4m3`, nothing for `e5m2`, which is an `f16`'s top byte. Lifted, it
-    /// is short of nothing.
-    #[test]
-    fn a_placed_code_leaves_its_lift_to_the_reader() {
-        let placed = |value| Field::Placed {
-            value,
-            lifted: true,
-        };
-        for (value, lift) in [
-            (QuantValue::E2M1, 16384.0),
-            (QuantValue::E4M3, 256.0),
-            (QuantValue::E5M2, 1.0),
-        ] {
-            assert_eq!(placed(value).size_bits(), Field::from(value).size_bits());
-            assert_eq!(placed(value).lift(), 1.0, "{value:?}");
-            assert_eq!(placed(value).placed().lift(), lift, "{value:?}");
-        }
-        assert_eq!(
-            placed(QuantValue::E4M3).placed().decode(),
-            FieldDecode::PlacedByte {
-                format: Fp8Format::E4M3,
-                lifted: false
-            }
-        );
-        assert_eq!(
-            placed(QuantValue::E2M1).decode(),
-            FieldDecode::Placed { lifted: true }
-        );
     }
 }

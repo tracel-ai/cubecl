@@ -195,10 +195,9 @@ impl<'a> Arg<'a, Labelled> {
     /// The derivation both builds share, looked up where an earlier launch already made it
     /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address.
     fn realize(self) -> Result<(Bound, Geometry), Decline> {
-        let packing = self.data.packing.read_on(self.data.launch.client());
+        let packing = self.data.packing;
         let stored = self.data.geometry.tiling();
-        let derived =
-            Derivation::view(&self.data, packing).derived(|| self.derive(packing, stored))?;
+        let derived = Derivation::view(&self.data).derived(|| self.derive(packing, stored))?;
         let tensor = self.data.binding.map(|(mut binding, element)| {
             // Its tiling restated over the settled geometry's axes.
             binding.shape = derived.geometry.shape().into();

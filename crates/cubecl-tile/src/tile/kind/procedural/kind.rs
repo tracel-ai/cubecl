@@ -229,11 +229,14 @@ impl Procedural {
                 None => origin.push(self.origin.at(p)),
             }
         }
+        let max_cube_count = crate::space::partition::plane_order::device_max_cube_count();
         let bounded_dimensions = comptime!({
             let mut dimensions = self.bounded_dimensions.clone();
             for dimension in space.dimensions() {
                 if !space.is_dynamic(dimension)
-                    && step.level.overhangs(&step.space, space, dimension)
+                    && step
+                        .level
+                        .overhangs_within(&step.space, space, dimension, max_cube_count)
                     && !dimensions.contains(&dimension)
                 {
                     dimensions.push(dimension);

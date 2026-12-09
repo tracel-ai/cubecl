@@ -9,4 +9,4 @@ pub(crate) mod scanned;
 pub(crate) mod straight;
 pub(crate) mod transposed;
 
-pub(crate) use prefetch::{decoded_registers, fits_registers, straight_registers};
+pub(crate) use prefetch::{decoded_registers, fits_registers, register_budget, straight_registers};
