@@ -94,8 +94,7 @@ impl<B: EventStreamBackend> MultiStream<B> {
         if !analysis.pinned.is_empty() {
             // The release of pinned memory goes through this stream when the resolved
             // streams are dropped, where a failure could not be returned.
-            // SAFETY: the pool is created with one special stream.
-            unsafe { self.streams.get_or_create_special(0) }?;
+            self.streams.get_or_create_special(0)?;
         }
 
         let stream = self.streams.get_mut(&stream_id);
@@ -142,8 +141,7 @@ impl<B: EventStreamBackend> MultiStream<B> {
         // We only consider handles whose stream is different from the current stream.
         for handle in handles.filter(|handle| handle.stream != stream_id) {
             let index = stream_index(&handle.stream, self.max_stream_count);
-            // SAFETY: `stream_index` keeps the index within the regular streams.
-            let stream = unsafe { self.streams.get_or_create_index(index) }?;
+            let stream = self.streams.get_or_create_index(index)?;
             let cursor_handle = B::handle_cursor(&stream.stream, handle);
 
             self.shared_bindings_pool.push((
@@ -204,13 +202,11 @@ impl<B: EventStreamBackend> MultiStream<B> {
 
         let mut events = Vec::with_capacity(analysis.slices.len());
 
-        unsafe {
-            for origin in analysis.slices.keys() {
-                let stream = self.streams.get_mut_index(*origin);
-                let event = B::flush(&mut stream.stream, self.failures.graph_mut());
+        for origin in analysis.slices.keys() {
+            let stream = self.streams.get_mut_index(*origin);
+            let event = B::flush(&mut stream.stream, self.failures.graph_mut());
 
-                events.push(((origin, stream.cursor), event));
-            }
+            events.push(((origin, stream.cursor), event));
         }
 
         let stream = self.streams.get_mut(&stream_id);

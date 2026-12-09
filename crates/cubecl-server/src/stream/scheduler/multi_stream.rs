@@ -253,7 +253,7 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
         let mut schedules = Vec::new();
         let mut isolation = false;
         for index in indices {
-            let stream = unsafe { self.pool.get_mut_index(index) }; // Note: `unsafe` usage assumes valid index.
+            let stream = self.pool.get_mut_index(index);
             isolation |= B::requires_isolation(&stream.stream);
             let tasks = stream.flush();
             let num_tasks = tasks.len();
@@ -284,7 +284,7 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
     /// Executes schedules sequentially, processing each stream's tasks in order.
     fn execute_schedules_sequence(&mut self, schedules: Vec<Schedule<B>>) {
         for schedule in schedules {
-            let stream = unsafe { self.pool.get_mut_index(schedule.stream_index) }; // Note: `unsafe` usage assumes valid index.
+            let stream = self.pool.get_mut_index(schedule.stream_index);
             for task in schedule.tasks {
                 // Enqueue each task on the stream.
                 B::enqueue(task, &mut stream.stream, self.failures.graph_mut());
@@ -304,12 +304,12 @@ impl<B: SchedulerStreamBackend> SchedulerMultiStream<B> {
     fn execute_schedules_interleave(&mut self, mut schedules: Vec<Schedule<B>>) {
         // Makes sure the tasks are ordered on the compute queue.
         for schedule in schedules.iter_mut().skip(1) {
-            let stream = unsafe { self.pool.get_mut_index(schedule.stream_index) };
+            let stream = self.pool.get_mut_index(schedule.stream_index);
             B::flush(&mut stream.stream, self.failures.graph_mut());
         }
 
         let execution_index = schedules.first().expect("At least one stream").stream_index;
-        let stream = unsafe { self.pool.get_mut_index(execution_index) };
+        let stream = self.pool.get_mut_index(execution_index);
 
         // Find the maximum number of tasks across all schedules.
         let num_tasks_max = schedules

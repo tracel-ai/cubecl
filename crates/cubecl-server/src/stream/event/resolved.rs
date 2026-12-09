@@ -97,7 +97,7 @@ impl<'a, B: EventStreamBackend> Drop for ResolvedStreams<'a, B> {
         }
         let event_origin = B::flush(&mut stream.stream, self.failures);
 
-        let stream_gc = &mut unsafe { self.streams.get_special(0) }.stream;
+        let stream_gc = &mut self.streams.get_special(0).stream;
         let pinned = core::mem::take(&mut self.analysis.pinned);
         // Without the dependency, the release stream's fence could be reached while this
         // stream still reads the pinned memory.

@@ -27,13 +27,19 @@ pub struct StreamPool<F: StreamFactory> {
 
 impl<F: StreamFactory> StreamPool<F> {
     /// Creates a new stream pool with the given backend factory and capacity constraints.
+    ///
+    /// # Panics
+    ///
+    /// When `max_stream_count` is zero: a pool folds every logical stream onto one of its
+    /// regular streams, so it holds at least one.
     pub fn new(backend: F, max_stream_count: u8, num_special: u8) -> Self {
-        // Initialize a vector with capacity for regular and special streams.
-        let mut streams = Vec::with_capacity(max_stream_count as usize);
-        // Pre-populate the vector with None to reserve space for all streams.
-        for _ in 0..(max_stream_count.saturating_add(num_special)) {
-            streams.push(None);
-        }
+        assert!(
+            max_stream_count > 0,
+            "a stream pool should hold at least one regular stream"
+        );
+        let len = max_stream_count as usize + num_special as usize;
+        let mut streams = Vec::with_capacity(len);
+        streams.resize_with(len, || None);
 
         Self {
             streams,
@@ -67,29 +73,17 @@ impl<F: StreamFactory> StreamPool<F> {
 
     /// Retrieves a mutable reference to a stream for a given stream ID.
     pub fn get_mut(&mut self, stream_id: &StreamId) -> &mut F::Stream {
-        // Calculate the index for the stream ID.
         let index = self.stream_index(stream_id);
-
-        // Use unsafe method to retrieve the stream, assuming the index is valid.
-        //
-        // # Safety
-        //
-        // * The `stream_index` function ensures the index is within bounds.
-        unsafe { self.get_mut_index(index) }
+        self.get_mut_index(index)
     }
 
     /// Retrieves a mutable reference to a stream at the specified index, initializing it if needed.
     ///
     /// # Panics
     ///
-    /// When a required stream creation fails.
-    ///
-    /// # Safety
-    ///
-    /// * Caller must ensure the index is valid (less than `max_stream_count + num_special`).
-    /// * Lifetimes still follow the Rust rules.
-    pub unsafe fn get_mut_index(&mut self, index: usize) -> &mut F::Stream {
-        unsafe { self.get_or_create_index(index) }
+    /// When a required stream creation fails, or `index` is past the special streams.
+    pub fn get_mut_index(&mut self, index: usize) -> &mut F::Stream {
+        self.get_or_create_index(index)
             .unwrap_or_else(|err| panic!("a stream could not be created: {err}"))
     }
 
@@ -100,8 +94,7 @@ impl<F: StreamFactory> StreamPool<F> {
     /// Returns a [`ServerError`] when a required stream creation fails.
     pub fn get_or_create(&mut self, stream_id: &StreamId) -> Result<&mut F::Stream, ServerError> {
         let index = self.stream_index(stream_id);
-        // SAFETY: `stream_index` keeps the index within the regular streams.
-        unsafe { self.get_or_create_index(index) }
+        self.get_or_create_index(index)
     }
 
     /// The special stream at `index`, created if it does not exist yet.
@@ -110,57 +103,38 @@ impl<F: StreamFactory> StreamPool<F> {
     ///
     /// Same as [`get_or_create`](Self::get_or_create).
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// * Caller must ensure the index corresponds to a valid special stream.
-    pub unsafe fn get_or_create_special(
-        &mut self,
-        index: u8,
-    ) -> Result<&mut F::Stream, ServerError> {
-        unsafe { self.get_or_create_index(self.max_stream_count + index as usize) }
+    /// When `index` is not one of the pool's special streams.
+    pub fn get_or_create_special(&mut self, index: u8) -> Result<&mut F::Stream, ServerError> {
+        self.get_or_create_index(self.max_stream_count + index as usize)
     }
 
     /// The stream at `index`, created if it does not exist yet.
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// * Caller must ensure the index is valid (less than `max_stream_count + num_special`).
-    pub(crate) unsafe fn get_or_create_index(
+    /// When `index` is past the special streams.
+    pub(crate) fn get_or_create_index(
         &mut self,
         index: usize,
     ) -> Result<&mut F::Stream, ServerError> {
-        unsafe {
-            // Access the stream entry without bounds checking for performance.
-            let entry = self.streams.get_unchecked_mut(index);
-            match entry {
-                // If the stream exists, return it.
-                Some(val) => Ok(val),
-                // If the stream is None, create a new one using the factory.
-                None => {
-                    let stream = self.factory.create()?;
-                    // Store the new stream in the vector.
-                    *entry = Some(stream);
-
-                    // Re-access the entry, which is now guaranteed to be Some.
-                    match entry {
-                        Some(val) => Ok(val),
-                        // Unreachable because we just set it to Some.
-                        None => unreachable!(),
-                    }
-                }
-            }
+        let entry = &mut self.streams[index];
+        if entry.is_none() {
+            *entry = Some(self.factory.create()?);
         }
+        Ok(entry
+            .as_mut()
+            .expect("the stream should have just been created"))
     }
 
     /// Retrieves a mutable reference to a special stream at the given index.
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// * Caller must ensure the index corresponds to a valid special stream.
-    /// * Lifetimes still follow the Rust rules.
-    pub unsafe fn get_special(&mut self, index: u8) -> &mut F::Stream {
-        // Calculate the index for the special stream (offset by max_stream_count).
-        unsafe { self.get_mut_index(self.max_stream_count + index as usize) }
+    /// When `index` is not one of the pool's special streams, or its creation fails.
+    pub fn get_special(&mut self, index: u8) -> &mut F::Stream {
+        self.get_mut_index(self.max_stream_count + index as usize)
     }
 
     /// Calculates the index for a given stream ID, mapping it to the pool's capacity.
@@ -281,5 +255,43 @@ pub fn written<'a, F>(
         if let Some(record) = handle.write_failures() {
             record.written(handle.range());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Counter(usize);
+
+    impl StreamFactory for Counter {
+        type Stream = usize;
+
+        fn create(&mut self) -> Result<usize, ServerError> {
+            self.0 += 1;
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_full_pool_reaches_its_special_stream() {
+        let mut pool = StreamPool::new(Counter(0), u8::MAX, 1);
+        let regular = *pool.get_mut(&StreamId {
+            value: u8::MAX as u64 - 1,
+        });
+        let special = *pool.get_special(0);
+        assert_ne!(regular, special, "the special stream has a slot of its own");
+        assert_eq!(
+            pool.streams().count(),
+            2,
+            "the special stream is in the pool"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one regular stream")]
+    fn a_pool_without_streams_is_refused() {
+        StreamPool::new(Counter(0), 0, 1);
     }
 }
