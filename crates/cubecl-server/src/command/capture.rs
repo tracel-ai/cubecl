@@ -290,7 +290,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         let stream = self.stream();
         // Refused before the drain: its fence, on a stream that records, would
         // abort the live capture, and a refused call has no run to reclaim.
-        stream.capturing_mut().ensure_planned_by(caller)?;
+        stream.capturing().ensure_planned_by(caller)?;
         let signal = stream.signal();
         stream.drop_queue().drain(|| D::Stream::fence(signal));
         stream.capturing_mut().end_run(caller)
@@ -319,14 +319,14 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     pub fn begin(&mut self) -> Result<(), ServerError> {
         // Refused before anything is reserved: a reservation the open window cannot serve
         // would fail its live recording.
-        if self.stream().capturing_mut().is_recording() {
+        if self.stream().capturing().is_recording() {
             return Err(ServerError::graph_state(
                 "begin_capture: a graph capture is already recording on this stream",
             ));
         }
         // A recording with no plan could put an output on room another graph's
         // replay writes.
-        if !self.stream().capturing_mut().has_plan() {
+        if !self.stream().capturing().has_plan() {
             return Err(ServerError::graph_state(
                 "a capture records only after its work was planned: run it once or more \
                  after `graph_prepare`, each run ended by `graph_end_run`",
@@ -335,22 +335,18 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         // Planning carves the room other graphs' replays write as the recording
         // does, so a buffer the work kept from a planning run (a cache's, say)
         // may sit there. Nothing recorded its address yet: move it apart.
-        let kept: Vec<_> = self.stream().capturing_mut().planned_kept().collect();
+        let kept: Vec<_> = self.stream().capturing().planned_kept().collect();
         self.command.move_apart(&kept)?;
         // Forgotten only once moved: a refusal above leaves it for the next window.
         self.stream().capturing_mut().forget_planned_kept();
         // The outputs the plan places apart need room there too.
-        let outputs: Vec<u64> = self
-            .stream()
-            .capturing_mut()
-            .planned_output_sizes()
-            .collect();
+        let outputs: Vec<u64> = self.stream().capturing().planned_output_sizes().collect();
         self.command.reserve_room_apart(&outputs)?;
         // The recording allocates nothing, so the info memory holds room for as many misses of
         // each size as the last planning run made: a scalar that changes every run misses in
         // the recording too.
         let stream = self.stream();
-        let update = stream.capturing_mut().page_update();
+        let update = stream.capturing().page_update();
         stream.info_memory_mut().ensure_headroom(update)?;
         // Rejected before the reclaim below runs: a drop-queue flush issued on
         // a stream that is already recording would abort its live capture.
@@ -405,7 +401,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
                 // Closing is the only call the caller has left — a planning run that
                 // failed never reaches `begin` — so a close from `Prepare`
                 // unwinds it, as `begin` does when the driver refuses to open.
-                if stream.capturing_mut().is_active() {
+                if stream.capturing().is_active() {
                     stream.info_memory_mut().capture_discard();
                     stream.capturing_mut().abort();
                 }

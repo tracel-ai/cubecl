@@ -139,7 +139,7 @@ mod tests {
             &mut SharedMemoryBindings::default(),
         );
 
-        assert_eq!(tainter.pool().streams().count(), 0);
+        assert_eq!(tainter.parts().0.streams().count(), 0);
     }
 
     /// A release stream that cannot wait on the work releases the memory only once the device

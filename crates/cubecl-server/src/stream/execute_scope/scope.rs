@@ -159,12 +159,12 @@ impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
     }
 }
 
-impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
+impl<S: ScopedWriter> ExecuteScope<'_, S> {
     /// Tell the measurement in flight on `stream` and its recording window that a race's launch
     /// was refused with `error`, leave every buffer's claims as they were, and hand `written`
     /// back to the pool (see [`ScopedWriter::fail_writing`]).
     pub(crate) fn refuse(
-        server: &'a mut S,
+        server: &mut S,
         stream: StreamId,
         written: Vec<BufferBinding>,
         error: &ServerError,

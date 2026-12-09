@@ -223,7 +223,7 @@ mod tests {
             .update_shared_bindings(&mut tainter, STREAM, bindings.iter())
             .unwrap();
 
-        let slot = tainter.pool().slot_of(&OTHER);
+        let slot = tainter.parts().0.slot_of(&OTHER);
         assert_eq!(analysis.origins, BTreeSet::from([slot]));
         assert!(
             !analysis.pinned.is_empty(),
@@ -272,12 +272,12 @@ mod tests {
             .align(&mut tainter, STREAM, [binding_on(OTHER)].iter())
             .unwrap();
 
-        let slot = tainter.pool().slot_of(&OTHER);
-        let stream = tainter.pool().get(&STREAM).unwrap();
+        let slot = tainter.parts().0.slot_of(&OTHER);
+        let stream = tainter.parts().0.get(&STREAM).unwrap();
         assert_eq!(stream.last_synced(slot), Some(1));
         assert_eq!(cursor, 1);
-        let other = tainter.pool().get(&OTHER).unwrap();
-        assert_eq!(other.last_synced(tainter.pool().slot_of(&STREAM)), None);
+        let other = tainter.parts().0.get(&OTHER).unwrap();
+        assert_eq!(other.last_synced(tainter.parts().0.slot_of(&STREAM)), None);
     }
 
     #[test_log::test]

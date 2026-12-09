@@ -71,11 +71,11 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
 
     /// The server's logger.
     pub fn logger(&self) -> &Arc<ServerLogger> {
-        self.tainter.logger()
+        self.tainter.parts().1
     }
 
     /// The backend stream on `stream_id`'s slot, created if it does not exist yet.
-    pub fn get_or_create(&mut self, stream_id: &StreamId) -> &mut B::Stream {
+    pub fn get_or_insert(&mut self, stream_id: &StreamId) -> &mut B::Stream {
         self.get_or_create_and_failures(stream_id).0
     }
 
@@ -93,12 +93,16 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
 
     /// Every created backend stream.
     pub fn streams(&self) -> impl Iterator<Item = &B::Stream> {
-        self.tainter.pool().streams().map(|stream| stream.stream())
+        self.tainter
+            .parts()
+            .0
+            .streams()
+            .map(|stream| stream.stream())
     }
 
     /// One id per created stream, each of which folds back onto its stream.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.tainter.pool().stream_ids()
+        self.tainter.parts().0.stream_ids()
     }
 
     /// The streams, as relocating `stream_id`'s memory needs them.

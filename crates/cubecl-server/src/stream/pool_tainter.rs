@@ -65,9 +65,9 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
         }
     }
 
-    /// The streams.
-    pub fn pool(&self) -> &StreamPool<F> {
-        &self.pool
+    /// The streams and the server's logger.
+    pub fn parts(&self) -> (&StreamPool<F>, &Arc<ServerLogger>) {
+        (&self.pool, &self.logger)
     }
 
     /// The streams, mutably.
@@ -86,11 +86,6 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     #[cfg(test)]
     pub fn graph(&self) -> &ErrorGraph {
         &self.graph
-    }
-
-    /// The server's logger.
-    pub fn logger(&self) -> &Arc<ServerLogger> {
-        &self.logger
     }
 
     /// Fails when the bytes `handles` name carry a failure: a read of them would hand back
@@ -532,7 +527,7 @@ mod tests {
         tainter.written([&foreign].into_iter());
 
         assert!(harness.graph().is_empty());
-        assert_eq!(harness.device.tainter.pool().streams().count(), 0);
+        assert_eq!(harness.device.tainter.parts().0.streams().count(), 0);
     }
 
     /// The pool keeps no more write sets than it lent: work handed a vector of its own, as a

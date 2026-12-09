@@ -88,7 +88,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         self.align(tainter, stream_id, args_streams);
         for binding in written {
-            self.record_write(tainter.pool(), stream_id, binding);
+            self.record_write(tainter.parts().0, stream_id, binding);
         }
         let queued = tainter.pool_mut().get_or_insert(&stream_id).push(task);
         if queued >= self.max_task_count {
@@ -112,7 +112,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     ) {
         self.slots.clear();
         for id in stream_ids {
-            let slot = tainter.pool().slot_of(id);
+            let slot = tainter.parts().0.slot_of(id);
             push_once(&mut self.slots, slot);
         }
         self.execute_slots(tainter);
@@ -122,7 +122,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
     /// about to touch memory any stream may use waits on first.
     pub fn flush_all(&mut self, tainter: &mut PoolTainter<ScheduledStreamCreator<B>>) {
         self.slots.clear();
-        let pool = tainter.pool();
+        let pool = tainter.parts().0;
         let slots = pool.stream_ids().map(|id| pool.slot_of(&id));
         self.slots.extend(slots);
         self.execute_slots(tainter);
@@ -309,7 +309,7 @@ mod tests {
         scheduler: &mut SchedulerMultiStream<MockTaskEnqueuer>,
         stream: StreamId,
     ) -> Vec<u32> {
-        scheduler.get_or_create(&stream).enqueued.clone()
+        scheduler.get_or_insert(&stream).enqueued.clone()
     }
 
     #[test]
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(enqueued(&mut scheduler, STREAM), [1, 3, 2]);
         assert!(enqueued(&mut scheduler, OTHER).is_empty());
         assert!(
-            scheduler.get_or_create(&OTHER).flushes >= 1,
+            scheduler.get_or_insert(&OTHER).flushes >= 1,
             "flushed first"
         );
     }
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn an_isolated_stream_turns_interleaving_into_a_sequence() {
         let mut scheduler = scheduler_with(SchedulerStrategy::Interleave);
-        scheduler.get_or_create(&OTHER).isolated = true;
+        scheduler.get_or_insert(&OTHER).isolated = true;
 
         run_two_streams(&mut scheduler);
 

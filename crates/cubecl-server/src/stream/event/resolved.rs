@@ -34,7 +34,8 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     /// The current stream.
     pub fn current(&self) -> &B::Stream {
         self.tainter
-            .pool()
+            .parts()
+            .0
             .get(&self.current)
             .expect("the current stream should be created by resolving it")
             .stream()
@@ -71,7 +72,7 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
 
     /// One id per created stream, each of which folds back onto its stream.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.tainter.pool().stream_ids()
+        self.tainter.parts().0.stream_ids()
     }
 
     /// Every created stream; never creates one.

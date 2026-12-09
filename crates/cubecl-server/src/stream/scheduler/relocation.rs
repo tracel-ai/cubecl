@@ -22,7 +22,7 @@ where
     B::Stream: StreamRelocator,
 {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
-        need_of(self.tainter.pool(), self.stream_id, scope)
+        need_of(self.tainter.parts().0, self.stream_id, scope)
     }
 
     fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
@@ -177,7 +177,7 @@ mod tests {
     fn created(stream_ids: &[StreamId]) -> SchedulerMultiStream<MockTaskEnqueuer> {
         let mut scheduler = scheduler();
         for id in stream_ids {
-            scheduler.get_or_create(id);
+            scheduler.get_or_insert(id);
         }
         scheduler
     }
@@ -191,7 +191,7 @@ mod tests {
             .move_apart(&[])
             .expect("moving nothing apart should succeed");
 
-        let stream = scheduler.get_or_create(&STREAM);
+        let stream = scheduler.get_or_insert(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
     }
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn a_stream_never_created_needs_recording_while_another_records() {
         let mut scheduler = created(&[STREAM]);
-        scheduler.get_or_create(&STREAM).need = RelocationNeed::Recording;
+        scheduler.get_or_insert(&STREAM).need = RelocationNeed::Recording;
 
         let need = scheduler
             .relocating(OTHER)
@@ -223,13 +223,13 @@ mod tests {
     #[test]
     fn moving_apart_is_refused_while_recording() {
         let mut scheduler = created(&[STREAM]);
-        scheduler.get_or_create(&STREAM).need = RelocationNeed::Recording;
+        scheduler.get_or_insert(&STREAM).need = RelocationNeed::Recording;
         let kept = [ManagedMemoryHandle::new().to_binding()];
 
         let result = scheduler.relocating(STREAM).move_apart(&kept);
 
         assert!(result.is_err());
-        let stream = scheduler.get_or_create(&STREAM);
+        let stream = scheduler.get_or_insert(&STREAM);
         assert_eq!(stream.flushes, 0);
         assert!(stream.moved_counts.is_empty());
     }
@@ -244,8 +244,8 @@ mod tests {
             .move_apart(&kept)
             .expect("moving apart should succeed");
 
-        assert!(scheduler.get_or_create(&OTHER).flushes >= 1);
-        let stream = scheduler.get_or_create(&STREAM);
+        assert!(scheduler.get_or_insert(&OTHER).flushes >= 1);
+        let stream = scheduler.get_or_insert(&STREAM);
         assert!(stream.flushes >= 1);
         assert_eq!(stream.moved_counts, [1]);
     }
