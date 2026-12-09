@@ -14,7 +14,7 @@ use cubecl_runtime::execution::LaunchPurpose;
 /// # Assumptions
 ///
 /// - [`write_streams`](Self::write_streams) answers the same multi-stream on every call.
-/// - [`capturing`](Self::capturing) answers the capture of the pooled stream `stream` folds
+/// - [`capturing_mut`](Self::capturing_mut) answers the capture of the pooled stream `stream` folds
 ///   onto, or `None` for a server that records no captures.
 pub trait ScopedWriter: Sized {
     /// The multi-stream the server keeps: a
