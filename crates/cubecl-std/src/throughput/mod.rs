@@ -15,10 +15,11 @@ pub use launch::*;
 pub use link::*;
 pub use runners::*;
 
-use operands::{Arithmetic, CooperativeMatrix};
+use operands::{Arithmetic, MatrixInstruction};
 use peak_set::DevicePeakSet;
 use pooling::PooledProbes;
 use repeat::fastest_of;
+use runners::compute_mma;
 pub(crate) use sampler::KernelSampler;
 use shape::ShapeSweep;
 use workers::WorkerSweep;

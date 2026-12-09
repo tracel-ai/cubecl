@@ -10,9 +10,9 @@ use cubecl_runtime::{
 };
 
 use crate::throughput::{
-    Arithmetic, CooperativeMatrix, DevicePeakSet, LaunchConfig, PooledProbes, ShapeSweep,
-    WorkerSweep, cache_read, compute_cmma, compute_direct, fastest_of, launch_overhead,
-    memory_direct, memory_probe, memory_read, memory_write, shared_read,
+    Arithmetic, DevicePeakSet, KernelSampler, LaunchConfig, MatrixInstruction, PooledProbes,
+    ShapeSweep, WorkerSweep, cache_read, compute_cmma, compute_direct, compute_mma, fastest_of,
+    launch_overhead, memory_direct, memory_probe, memory_read, memory_write, shared_read,
 };
 
 /// Measure peak throughput on `device` for each of the given `keys`.
@@ -231,11 +231,16 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
                 .map(|(value, _)| value)
         }
         ThroughputMode::ComputeCmma {
+            dtype,
             config: cmma_config,
-            ..
-        } => ShapeSweep::new(alloc::vec![launch_config])
-            .fastest(|config| compute_cmma::build_kernel(client, key, cmma_config, config))
-            .map(|(value, _)| value),
+        } => {
+            let instruction =
+                MatrixInstruction::resolve(&client.properties().features, dtype, cmma_config)
+                    .ok_or(ThroughputError::Unsupported)?;
+            ShapeSweep::new(alloc::vec![launch_config])
+                .fastest(|config| build_matrix_kernel(client, instruction, config))
+                .map(|(value, _)| value)
+        }
         ThroughputMode::Memory(spec) => {
             let (value, fastest) = ShapeSweep::new(WorkerSweep::shapes(
                 client,
@@ -264,13 +269,37 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
     }
 }
 
+/// Builds a verified sampler for the resolved matrix instruction family.
+fn build_matrix_kernel(
+    client: &Client,
+    instruction: MatrixInstruction,
+    config: LaunchConfig,
+) -> Result<KernelSampler, ThroughputError> {
+    match instruction {
+        MatrixInstruction::Cmma { dtype, config: cfg } => compute_cmma::build_kernel(
+            client,
+            ThroughputKey {
+                mode: ThroughputMode::ComputeCmma { dtype, config: cfg },
+            },
+            cfg,
+            config,
+        ),
+        MatrixInstruction::Mma { dtype, config: cfg } => {
+            compute_mma::build_kernel(client, dtype, cfg, config)
+        }
+        MatrixInstruction::ScaledMma(scaled) => {
+            compute_mma::build_scaled_kernel(client, scaled, config)
+        }
+    }
+}
+
 /// Whether the device properties alone refuse `key`. A type the backend
 /// cannot lower panics rather than answering, so this runs before any probe.
 pub(super) fn declined(features: &Features, key: ThroughputKey) -> bool {
     match key.mode {
         ThroughputMode::ComputeDirect { dtype } => !Arithmetic::computed_in(features, dtype),
         ThroughputMode::ComputeCmma { dtype, config } => {
-            !CooperativeMatrix::implemented(features, dtype, config)
+            MatrixInstruction::resolve(features, dtype, config).is_none()
         }
         ThroughputMode::Memory(_)
         | ThroughputMode::Launch
@@ -499,6 +528,76 @@ mod tests {
         assert!(!declined(&features, cmma_key(DIMS)));
         assert!(declined(&features, cmma_key(CmmaDims { k: 8, ..DIMS })));
         assert!(declined(&Features::default(), cmma_key(DIMS)));
+    }
+
+    #[test]
+    fn an_mma_only_and_scaled_mma_only_key_are_not_declined() {
+        use cubecl_core::ir::features::ScaledMmaConfig;
+
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let mut features = Features::default();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e4m3,
+            b_type: e4m3,
+            cd_type: F32,
+            m: 16,
+            n: 8,
+            k: 32,
+        });
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: F32,
+            scales_type: e4m3,
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        });
+
+        let fp8_key = ThroughputKey {
+            mode: ThroughputMode::ComputeCmma {
+                dtype: e4m3,
+                config: ComputeCmmaConfig {
+                    accumulator_type: F32,
+                    cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
+                },
+            },
+        };
+        let fp4_unpacked = ThroughputKey {
+            mode: ThroughputMode::ComputeCmma {
+                dtype: e2m1,
+                config: ComputeCmmaConfig {
+                    accumulator_type: F32,
+                    cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
+                },
+            },
+        };
+        let fp4_packed = ThroughputKey {
+            mode: ThroughputMode::ComputeCmma {
+                dtype: e2m1x2,
+                config: ComputeCmmaConfig {
+                    accumulator_type: F32,
+                    cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
+                },
+            },
+        };
+        let fp4_wrong_shape = ThroughputKey {
+            mode: ThroughputMode::ComputeCmma {
+                dtype: e2m1,
+                config: ComputeCmmaConfig {
+                    accumulator_type: F32,
+                    cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
+                },
+            },
+        };
+
+        assert!(!declined(&features, fp8_key));
+        assert!(!declined(&features, fp4_unpacked));
+        assert!(!declined(&features, fp4_packed));
+        assert!(declined(&features, fp4_wrong_shape));
     }
 
     #[test]
