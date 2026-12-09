@@ -111,3 +111,58 @@ impl<B: EventStreamSyncer> Drop for GarbageCollector<B> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT, service};
+    use super::*;
+    use crate::logging::ServerLogger;
+    use crate::server::Handle;
+    use crate::stream::StreamPool;
+    use core::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    const STREAM: StreamId = StreamId { value: 1 };
+
+    fn tainter(backend: GatedStreamSyncer) -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
+        let pool = StreamPool::new(EventStreamCreator::new(backend), MAX_STREAM_COUNT, 1);
+        PoolTainter::new(pool, Arc::new(ServerLogger::default()))
+    }
+
+    #[test]
+    fn nothing_pinned_looks_up_no_stream() {
+        let mut tainter = tainter(GatedStreamSyncer::open());
+
+        GarbageCollector::new().collect_pinned(
+            &mut tainter,
+            &STREAM,
+            &mut SharedMemoryBindings::default(),
+        );
+
+        assert_eq!(tainter.pool().streams().count(), 0);
+    }
+
+    /// A release stream that cannot wait on the work releases the memory only once the device
+    /// can no longer read it: on a poisoned device, at once, without the collector's event.
+    #[test]
+    fn a_failed_wait_releases_the_memory_of_a_poisoned_device_at_once() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut backend = GatedStreamSyncer::new(closed);
+        backend.poisoned = true;
+        let mut tainter = tainter(backend);
+        tainter.pool_mut().get_or_create(&STREAM).unwrap();
+        tainter.pool_mut().get_or_create_special(0).unwrap();
+        let handle = Handle::new(service(), STREAM, 10);
+        let observer = handle.memory.clone();
+        let mut pinned = SharedMemoryBindings::default();
+        pinned.push(handle.binding().memory);
+
+        GarbageCollector::new().collect_pinned(&mut tainter, &STREAM, &mut pinned);
+
+        assert!(pinned.is_empty(), "the collector takes what is pinned");
+        assert!(
+            observer.is_free(),
+            "released without waiting on the closed event"
+        );
+    }
+}

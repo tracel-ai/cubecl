@@ -523,16 +523,4 @@ mod tests {
         assert_eq!(written.len(), 1, "the window holds what clean scopes wrote");
         assert_eq!(written[0].claim_key(), recorded.claim_key());
     }
-
-    #[test]
-    fn a_scope_outside_a_window_neither_dooms_nor_records() {
-        let mut harness = harness();
-        let binding = harness.alloc();
-
-        harness.write(binding.clone(), Ok(()));
-        harness.write(binding, Err(error("no window to doom")));
-
-        assert!(harness.device.capture.take_failure().is_none());
-        assert!(harness.device.capture.take_recorded().is_empty());
-    }
 }

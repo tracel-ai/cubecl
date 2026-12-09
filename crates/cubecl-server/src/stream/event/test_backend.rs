@@ -16,6 +16,8 @@ pub const MAX_STREAM_COUNT: u8 = 4;
 pub struct GatedStreamSyncer {
     pub gate: Arc<AtomicBool>,
     pub captures: DeviceCaptures,
+    /// Whether a stream's wait on another's event fails, as on a poisoned device.
+    pub poisoned: bool,
 }
 
 impl GatedStreamSyncer {
@@ -24,6 +26,7 @@ impl GatedStreamSyncer {
         Self {
             gate,
             captures: DeviceCaptures::default(),
+            poisoned: false,
         }
     }
 
@@ -36,6 +39,7 @@ impl GatedStreamSyncer {
 #[derive(Debug)]
 pub struct GatedStream {
     gate: Arc<AtomicBool>,
+    poisoned: bool,
     pub capturing: StreamCapture,
 }
 
@@ -62,6 +66,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
     fn create_stream(&self) -> Result<Self::Stream, ServerError> {
         Ok(GatedStream {
             gate: self.gate.clone(),
+            poisoned: self.poisoned,
             capturing: StreamCapture::new(&self.captures),
         })
     }
@@ -72,8 +77,11 @@ impl EventStreamSyncer for GatedStreamSyncer {
         }
     }
 
-    fn sync_device(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
-        Ok(())
+    fn sync_device(stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
+        match stream.poisoned {
+            true => Err(crate::driver::DevicePoison::new("the test device").into()),
+            false => Ok(()),
+        }
     }
 
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
