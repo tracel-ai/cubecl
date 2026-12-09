@@ -192,6 +192,8 @@ impl AllocationPlanner {
     /// the buffers the planning run before it kept, the same sizes in the same order: what the
     /// recording's seal depends on has settled, and the recording can follow it.
     pub fn finish_run(&mut self) -> bool {
+        // Dropped since: nothing left to move apart, and kept across captures, so pruned here.
+        self.kept.retain(|memory| memory.upgrade().is_some());
         self.kept.extend(
             self.run
                 .iter()
@@ -601,6 +603,21 @@ mod tests {
         planner.clear();
         assert_ne!(planner.plan().origin, PlanOrigin::RefusedRecording);
         assert_eq!(planner.place_bytes(8), Pools);
+    }
+
+    /// What the planning runs kept is pruned of what was dropped since, so captures given up
+    /// over and over do not grow it.
+    #[test]
+    fn kept_buffers_dropped_since_are_pruned() {
+        let mut planner = AllocationPlanner::default();
+        for _ in 0..100 {
+            let _kept_then_dropped = run(&mut planner, &[8], &[true]);
+            planner.clear();
+        }
+
+        let _last = run(&mut planner, &[8], &[true]);
+
+        assert_eq!(planner.kept.len(), 1);
     }
 
     /// A retry of no refused recording is a caller's mistake.
