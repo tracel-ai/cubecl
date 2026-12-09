@@ -424,28 +424,20 @@ pub trait CollectiveServer: ScopedWriter {
         outcome: SendOutcome,
     ) -> Result<(), ServerError> {
         let timing = self.collectives().take_timing();
-        // Staged before the handle is consumed below.
-        let destination = handle.to_binding();
-
-        // Every failure from here leaves the destination holding whatever it
-        // held, so a read of it has to fail on that rather than take those
-        // bytes for a result.
-        let received = receive(self, handle, stream_id, device_id_src, outcome, timing);
-        match &received {
-            // The data is on its way, so an earlier failure that left the
-            // destination stale has nothing left to say about it.
-            Ok(()) => self.streams().written([&destination].into_iter()),
-            Err(error) => self
-                .streams()
-                .taint(error.clone(), [&destination].into_iter()),
-        }
-        if let Some(capture) = self.capturing(stream_id) {
-            match &received {
-                Ok(()) => capture.record([destination]),
-                Err(error) => capture.fail(error.clone()),
+        let mut written = self.write_set();
+        written.push(handle.to_binding());
+        // Every failure from here leaves the destination holding whatever it held, so a read of
+        // it has to fail on that rather than take those bytes for a result.
+        let landing = match land(self, handle, stream_id, device_id_src, timing) {
+            Ok(landing) => landing,
+            Err(error) => {
+                self.fail_writing(stream_id, written, error.clone());
+                return Err(error);
             }
-        }
-        received
+        };
+        ExecuteScope::over(self, stream_id, written)
+            .execute(|server| receive(server, landing, outcome))
+            .into_result()
     }
 }
 
@@ -616,40 +608,56 @@ fn post_send<S: CollectiveServer>(
     Ok(())
 }
 
-/// The receive itself, so every way it can fail settles the destination through one path in
-/// [`CollectiveServer::recv`].
+/// Where a receive from `device_id_src` lands: the pair's transfers joined, and the memory of
+/// `handle` reserved on `stream_id`.
 ///
-/// # Errors
-///
-/// A reservation the device cannot back, a group never joined, a peer outside it, and the
-/// driver's refusal to enqueue.
-fn receive<S: CollectiveServer>(
+/// Joined before anything that can fail or relocate: on a pair's first transfer the peer's
+/// thread waits in its own join until this one arrives.
+fn land<S: CollectiveServer>(
     server: &mut S,
     handle: Handle,
     stream_id: StreamId,
     device_id_src: DeviceId,
-    outcome: SendOutcome,
     timing: Option<CommunicationTiming>,
-) -> Result<(), ServerError> {
-    // Joined before anything that can fail or relocate: on a pair's first
-    // transfer the peer's thread waits in its own join until this one arrives.
+) -> Result<Landing<S>, ServerError> {
     let comm = *server.collectives().transfers_with(device_id_src)?;
     let devices = pair(server.device_id(), device_id_src);
     let peer = server.collectives().peer_rank(&devices)?;
     let size = handle.size_in_used();
     let marks = CommunicationMarks::new(server, timing);
 
-    // A command on the destination server reserves the memory the incoming
-    // data lands in.
+    // A command on the destination server reserves the memory the incoming data lands in. The
+    // task's handle goes to the pool rather than a clone of it, as `initialize_memory`'s does.
     let mut command = server.command(stream_id, [].into_iter())?;
-    // The task's handle goes to the pool rather than a clone of it, as `initialize_memory`'s does.
     let destination = handle.to_binding();
     command.allocate(handle.size(), handle.memory)?;
     let resource = command.resource(destination)?;
-    let mut marks = marks.unless_capturing(command.stream());
+    let marks = marks.unless_capturing(command.stream());
     let stream = command.stream().signal();
-    drop(command);
+    Ok(Landing {
+        comm,
+        peer,
+        size,
+        resource,
+        marks,
+        stream,
+    })
+}
 
+/// Receive into `landing` what its peer sends.
+fn receive<S: CollectiveServer>(
+    server: &mut S,
+    landing: Landing<S>,
+    outcome: SendOutcome,
+) -> Result<(), ServerError> {
+    let Landing {
+        comm,
+        peer,
+        size,
+        resource,
+        mut marks,
+        stream,
+    } = landing;
     // After the reservation, so a refusal has memory to taint. A send that refused posts nothing,
     // and a recv posted without it would wait forever.
     outcome.wait()?;
@@ -661,6 +669,22 @@ fn receive<S: CollectiveServer>(
     let bytes = S::Driver::elements(BYTES, size)?;
     S::Driver::recv(&comm, &resource, bytes, peer, transfers)?;
     marks.ended(transfers, stream, ComputeWait::Now)
+}
+
+/// Where a receive lands, once its pair's transfers joined and its memory is reserved.
+struct Landing<S: CollectiveServer> {
+    /// The pair's transfer communicator.
+    comm: <S::Driver as CollectiveDriver>::Communicator,
+    /// The sender's rank in the pair.
+    peer: usize,
+    /// How many bytes arrive.
+    size: u64,
+    /// The memory they land in.
+    resource: DeviceResource<S::Driver>,
+    /// What times the receive.
+    marks: CommunicationMarks<S>,
+    /// The compute stream the destination was reserved on.
+    stream: StreamSignal<S::Driver>,
 }
 
 /// The marks that time one communication part on its own stream and a compute stream's wait on
